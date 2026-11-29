@@ -4,6 +4,9 @@
 //! and common languages (`rust`, `python`, `ts`/`js`, `go`, `bash`/`sh`, `json`/`toml`/`yaml`) scan
 //! cleanly without slowing down terminal streaming or bloating binary size.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use ratatui::style::Modifier;
 use ratatui::text::Span;
 
@@ -79,13 +82,34 @@ fn line_comment_prefix(lang: Lang) -> Option<&'static str> {
     }
 }
 
-/// Highlights one line of code or diff into styled ratatui spans.
+thread_local! {
+    static LINE_CACHE: RefCell<HashMap<(&'static str, u8, String), Vec<Span<'static>>>> = RefCell::new(HashMap::new());
+}
+
+/// Highlights one line of code or diff into styled ratatui spans (cached across streaming frames).
 pub fn highlight_line(lang: Option<&str>, line: &str, theme: &Theme) -> Vec<Span<'static>> {
     let kind = classify(lang);
     let base = theme.ringo;
     if kind == Lang::Plain {
         return vec![Span::styled(line.to_string(), base)];
     }
+    let lang_id = kind as u8;
+    if let Some(hit) = LINE_CACHE.with(|c| c.borrow().get(&(theme.name, lang_id, line.to_string())).cloned()) {
+        return hit;
+    }
+    let spans = highlight_uncached(kind, line, theme);
+    LINE_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 1024 {
+            map.clear();
+        }
+        map.insert((theme.name, lang_id, line.to_string()), spans.clone());
+    });
+    spans
+}
+
+fn highlight_uncached(kind: Lang, line: &str, theme: &Theme) -> Vec<Span<'static>> {
+    let base = theme.ringo;
     if kind == Lang::Diff {
         let style = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") {
             theme.title.add_modifier(Modifier::BOLD)

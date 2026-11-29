@@ -775,8 +775,23 @@ fn wrap(line: &str, width: usize) -> Vec<String> {
 /// Text as the terminal should show it: line ends as `\n`, a tab as four spaces, and no other control character (an
 /// escape sequence in an agent's output would move the cursor; a raw tab or carriage return spreads a paste out).
 fn clean(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ").chars()
-        .filter(|c| *c == '\n' || !c.is_control()).collect()
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\t' => out.push_str("    "),
+            '\n' => out.push('\n'),
+            c if !c.is_control() => out.push(c),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// A reply still being written, its last line's open `code` or **bold** closed: shown as it will end up instead of
@@ -801,7 +816,7 @@ fn closed(mut text: String) -> String {
 
 /// How long the word being written waits for its end before it shows anyway, and a table for its last row: a
 /// reply's pieces come tens of milliseconds apart, so a pause this long is the agent stopping to think or to work.
-const WORD_HOLD: Duration = Duration::from_millis(45);
+const WORD_HOLD: Duration = Duration::from_millis(25);
 const TABLE_HOLD: Duration = Duration::from_millis(450);
 /// A word, or a link, longer than this shows as it grows (a path, a URL, a `[` that opens no link).
 const HELD_WORD: usize = 32;
@@ -880,6 +895,7 @@ fn steady(text: &str, age: Duration, floor: usize) -> (String, usize, Option<Dur
 struct Stream {
     at: usize,
     raw: String,
+    pending_cr: bool,
     last: Instant,
     floor: usize,
     due: Option<Instant>,
@@ -1905,13 +1921,8 @@ impl App {
     fn splash(&self, panel: bool) -> Vec<Line<'static>> {
         let t = &self.theme;
         let mut rows: Vec<Line<'static>> = Vec::new();
-        if !panel {
-            if let Some(cat) = crate::mascot_art::render("idle", 0, crate::mascot_art::PIXEL_W, t) {
-                rows.extend(cat);
-                rows.push(Line::default());
-            } else if let Some(cat) = mascot("idle").first() {
-                rows.extend(cat.iter().map(|r| Line::styled(r.to_string(), t.brand)));
-            }
+        if !panel && let Some(cat) = mascot("idle").first() {
+            rows.extend(cat.iter().map(|r| Line::styled(r.to_string(), t.brand)));
         }
         rows.push(Line::from(vec![Span::styled("▲▲ ", t.brand), Span::styled("ringo", t.brand.add_modifier(Modifier::BOLD))]));
         rows.push(Line::default());
@@ -2022,16 +2033,19 @@ impl App {
                     // Coalesce consecutive partial deltas arriving in the same poll tick before running `show_stream`
                     // so long replies do not re-clean and re-parse the full buffer once per small delta.
                     Said::Partial(text) => {
+                        let ends_cr = text.ends_with('\r');
                         match self.streams.get_mut(&id) {
                             Some(s) if s.at < self.out.len() => {
-                                s.raw.push_str(&text);
+                                let slice = if s.pending_cr { text.strip_prefix('\n').unwrap_or(&text) } else { &text };
+                                s.raw.push_str(&clean(slice));
+                                s.pending_cr = ends_cr;
                                 s.last = Instant::now();
                             }
                             _ => {
                                 self.gap();
                                 self.out.push(Out::Reply(String::new()));
-                                self.streams.insert(id, Stream { at: self.out.len() - 1, raw: text, last: Instant::now(),
-                                                                 floor: 0, due: None });
+                                self.streams.insert(id, Stream { at: self.out.len() - 1, raw: clean(&text), pending_cr: ends_cr,
+                                                                 last: Instant::now(), floor: 0, due: None });
                             }
                         }
                         streamed = true;
@@ -2105,7 +2119,7 @@ impl App {
     /// shows changed.
     fn show_stream(&mut self, id: usize, age: Duration) -> bool {
         let Some(s) = self.streams.get_mut(&id).filter(|s| s.at < self.out.len()) else { return false };
-        let (text, kept, again) = steady(&clean(&s.raw), age, s.floor);
+        let (text, kept, again) = steady(&s.raw, age, s.floor);
         s.floor = s.floor.max(kept);
         s.due = again.map(|after| s.last + after);
         if matches!(&self.out[s.at], Out::Reply(shown) if *shown == text) {
@@ -4453,10 +4467,7 @@ impl App {
         let fit = |text: &str| one_row(text, width);
         let mut out: Vec<Line<'static>> = Vec::new();
         let ((_, style), (state, frame)) = (self.mood(), self.look());
-        if let Some(rows) = crate::mascot_art::render(state, frame, width, t) {
-            out.extend(rows);
-            out.push(Line::default());
-        } else if let Some(rows) = mascot(state).get(frame) {
+        if let Some(rows) = mascot(state).get(frame) {
             out.extend(rows.iter().map(|r| Line::styled(fit(r), style)));
             out.push(Line::default());
         }
