@@ -4597,12 +4597,34 @@ impl App {
             out.push(head(if job.running() { "THIS TURN" } else { "LAST TURN" }));
             out.push(Line::from(vec![Span::styled(format!("#{} ", job.id), t.dim), Span::styled(who, style),
                                      Span::styled(format!(" · {}", fmt_age(job.age())), t.dim)]));
-            // one cell per 12,500 tokens, eight cells: past 100,000 the gauge turns to a warning
-            let tokens = job.tokens_so_far();
-            let cells = (tokens.div_ceil(12_500) as usize).min(8);
+            // Show actual context fill (ctx / threshold) in the gauge and split fresh tokens from cheap cache_read
+            // underneath, so repeated cached tool-call reads do not look like 100k+ of fresh token burn.
+            let fresh = job.tokens.input + job.tokens.cache_write + job.tokens.output
+                + job.live.input + job.live.cache_write + job.live.output;
+            let cached = job.tokens.cache_read + job.live.cache_read;
+            let (ctx, limit) = match job.kind {
+                Kind::Agent { agent, .. } => self.s.context_fill(agent),
+                Kind::Ringo { .. } => (0, 64_000),
+            };
+            let (cells, warn, label) = if ctx > 0 && limit > 0 {
+                let pct = (ctx as f64 / limit as f64).min(1.0);
+                let cells = ((pct * 8.0).ceil() as usize).clamp(1, 8);
+                (cells, ctx * 100 >= limit * 85, format!(" {}/{} ctx", fmt_tokens(ctx), fmt_tokens(limit)))
+            } else {
+                let cells = (fresh.div_ceil(12_500) as usize).min(8);
+                (cells, fresh > 100_000, format!(" {} new", fmt_tokens(fresh)))
+            };
             let gauge = format!("{}{}", "▰".repeat(cells), "▱".repeat(8 - cells));
-            out.push(Line::from(vec![Span::styled(gauge, if tokens > 100_000 { t.warn } else { t.running }),
-                                     Span::styled(format!(" {} tokens", fmt_tokens(tokens)), t.dim)]));
+            out.push(Line::from(vec![Span::styled(gauge, if warn { t.warn } else { t.running }),
+                                     Span::styled(label, t.dim)]));
+            if fresh > 0 || cached > 0 {
+                let breakdown = if cached > 0 {
+                    format!("{} new · {} cached", fmt_tokens(fresh), fmt_tokens(cached))
+                } else {
+                    format!("{} new", fmt_tokens(fresh))
+                };
+                out.push(Line::styled(fit(&breakdown), t.dim));
+            }
             if job.running() {
                 out.push(Line::styled(fit(&job.activity), t.dim));
                 for sub in job.subs.iter().filter(|s| s.ended.is_none()) {

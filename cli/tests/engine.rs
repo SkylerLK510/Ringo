@@ -2839,8 +2839,13 @@ fn an_agent_asks_another_in_the_middle_of_its_turn() {
     let (id, _) = turn(&mut s, false);
     assert_eq!(s.job(id).unwrap().reply(), "heard: there is no agent nobody to ask here: codex/there is no agent claude to ask here: codex/");
     assert_eq!(s.jobs.len() - before, 1);
-    // Codex is given the same server, in its settings for the run
+    // Solo Codex turn that does not name a peer stays lean (no ask-server MCP mounted)
     let id = s.launch_agent(agent("codex"), false, "the task").unwrap();
+    assert_eq!(wait(&mut s, id), Status::Done);
+    let argv = fs::read_to_string(format!("{}.argv", codex.display())).unwrap();
+    assert!(!argv.contains("mcp_servers.ringo") && !s.job(id).unwrap().can_ask, "{argv}");
+    // Codex turn that names a peer is given the same server, in its settings for the run
+    let id = s.launch_agent(agent("codex"), false, "the task — ask claude what it thinks").unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
     let argv = fs::read_to_string(format!("{}.argv", codex.display())).unwrap();
     let dir = s.job(id).unwrap().dir.display().to_string();
