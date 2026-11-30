@@ -368,15 +368,6 @@ pub enum Tier {
 impl Tier {
     pub const ALL: [Tier; 4] = [Tier::Quick, Tier::Standard, Tier::Deep, Tier::Ultra];
 
-    /// Per-call pipeline timeout in seconds: gives deeper reasoning tiers room to finish long runs.
-    pub fn pipeline_timeout_secs(self) -> &'static str {
-        match self {
-            Tier::Quick | Tier::Standard => "180",
-            Tier::Deep => "300",
-            Tier::Ultra => "480",
-        }
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             Tier::Quick => "quick",
@@ -892,48 +883,49 @@ fn fmt_k(n: u64) -> String {
     format!("{:.1}k", n as f64 / 1e3)
 }
 
-/// Replaces large (>40 line or >1,600 byte) fenced code blocks in an earlier turn's inline handoff reply when that
-/// turn already edited files on disk (`changed`), saving uncached handoff tokens and avoiding stale-code drift.
-pub(crate) fn elide_stale_code_blocks(reply: &str, changed: &[String]) -> String {
-    if !reply.contains("```") || changed.is_empty() {
+/// An earlier turn that changed files often shows big pieces of that code in its reply as well, and later turns may
+/// have changed it since. The inline record leaves out each fenced block of such a reply past 40 lines or 1,600 bytes,
+/// with a line where it was; everything else is kept byte for byte. The whole record keeps the reply as it was, and the
+/// inline record is then not complete, so the agent is told where the whole one is (`record_full`).
+fn elide_code_blocks(reply: &str) -> String {
+    // a fence: three or more backticks or tildes, as Markdown opens a code block
+    let fence = |line: &str| -> Option<(char, usize)> {
+        let text = line.trim_start();
+        let c = text.chars().next().filter(|c| *c == '`' || *c == '~')?;
+        let n = text.chars().take_while(|x| *x == c).count();
+        (n >= 3).then_some((c, n))
+    };
+    if !reply.contains("```") && !reply.contains("~~~") {
         return reply.to_string();
     }
-    let files = changed.iter().take(4).map(String::as_str).collect::<Vec<_>>().join(", ");
-    let suffix = if changed.len() > 4 { format!(" (+{} more)", changed.len() - 4) } else { String::new() };
-    let mut out = String::with_capacity(reply.len().min(4096));
-    let mut lines = reply.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.trim_start().starts_with("```") {
-            let mut block = Vec::new();
-            let mut bytes = 0usize;
-            let mut closed = false;
-            for inner in lines.by_ref() {
-                if inner.trim_start().starts_with("```") {
-                    closed = true;
-                    break;
-                }
-                bytes += inner.len() + 1;
-                block.push(inner);
-            }
-            if closed && (block.len() > 40 || bytes > 1600) {
-                out.push_str(&format!("[code block omitted ({} lines) — current code is on disk in {files}{suffix}]\n", block.len()));
-            } else {
-                out.push_str(line);
-                out.push('\n');
-                for b in block {
-                    out.push_str(b);
-                    out.push('\n');
-                }
-                if closed {
-                    out.push_str("```\n");
-                }
-            }
+    let lines: Vec<&str> = reply.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(reply.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let Some((c, n)) = fence(lines[i]) else {
+            out.push_str(lines[i]);
+            i += 1;
+            continue;
+        };
+        // it closes on the same character, at least as many and nothing else; one that never closes is kept as it is
+        let close = (i + 1..lines.len()).find(|&k| {
+            let text = lines[k].trim();
+            text.len() >= n && text.chars().all(|x| x == c)
+        });
+        let Some(close) = close else {
+            lines[i..].iter().for_each(|line| out.push_str(line));
+            break;
+        };
+        let body = &lines[i + 1..close];
+        if body.len() > 40 || body.iter().map(|line| line.len()).sum::<usize>() > 1600 {
+            let end = &lines[close][lines[close].trim_end_matches(['\r', '\n']).len()..]; // its own line end
+            out.push_str(&format!("[a {}-line code block is left out here; the whole reply is in the record]{end}", body.len()));
         } else {
-            out.push_str(line);
-            out.push('\n');
+            lines[i..=close].iter().for_each(|line| out.push_str(line));
         }
+        i = close + 1;
     }
-    out.trim_end().to_string()
+    out
 }
 
 /// A conversation `ringo --resume` can go on with: its file, when it was kept and the owner's latest message.
@@ -2347,14 +2339,13 @@ impl Session {
             let who = match j.kind { Kind::Agent { agent, .. } => agent.name(), Kind::Ringo { .. } => "ringo" };
             let said = j.title_full.trim();
             let mut part = format!("#{} · the owner to {who}: {}\n", j.id, if full { said.to_string() } else { cut(said, 4000) });
-            let raw_reply = j.reply();
-            let raw_reply = raw_reply.trim();
-            let trimmed_reply = if !full && !j.changed.is_empty() {
-                elide_stale_code_blocks(raw_reply, &j.changed)
-            } else {
-                raw_reply.to_string()
+            let reply = j.reply();
+            // an earlier turn that changed files: its big code blocks go, in the inline record only (elide_code_blocks)
+            let reply = match !full && !j.changed.is_empty() && turns.last().is_some_and(|last| last.id != j.id) {
+                true => elide_code_blocks(reply.trim()),
+                false => reply.trim().to_string(),
             };
-            let reply = trimmed_reply.as_str();
+            let reply = reply.as_str();
             part += &match &j.status {
                 Status::Done if full => format!("{who}: {reply}\n"),
                 Status::Done if whole => format!("{who}: {}\n", cut(reply, 6000)),
@@ -3291,9 +3282,8 @@ impl Session {
     }
 
     fn review_args(&self, repo: &Path, base: &str, head: &str, dir: &Path, pr: Option<&Path>, backend: &str) -> Vec<OsString> {
-        let timeout = self.tier.pipeline_timeout_secs();
         let mut args: Vec<OsString> = vec!["review".into(), "--repo".into(), repo.into()];
-        args.extend(["--base", base, "--head", head, "--backend", backend, "--timeout", timeout].map(Into::into));
+        args.extend(["--base", base, "--head", head, "--backend", backend, "--timeout", "180"].map(Into::into));
         if let Some(pr) = pr {
             args.extend(["--pr-text".into(), pr.into()]);
         }
@@ -3305,9 +3295,8 @@ impl Session {
     pub fn design(&mut self, brief: &str) -> Result<usize, String> {
         let dir = self.next_dir()?;
         fs::write(dir.join("brief.md"), brief).map_err(|e| e.to_string())?;
-        let timeout = self.tier.pipeline_timeout_secs();
         let mut args: Vec<OsString> = vec!["design".into(), "--input".into(), dir.join("brief.md").into()];
-        args.extend(["--backend", &self.backend, "--timeout", timeout].map(Into::into));
+        args.extend(["--backend", &self.backend, "--timeout", "180"].map(Into::into));
         args.extend(["--trace".into(), dir.join("trace").into(), "--out".into(), dir.join("reply.md").into()]);
         self.launch_ringo(brief, args, dir.join("trace"))
     }
@@ -6227,65 +6216,42 @@ mod tests {
     }
 
     #[test]
-    fn elide_stale_code_blocks_strips_large_fenced_blocks_and_measures_10_turn_handoff() {
-        let small_code: String = (0..12).map(|i| format!("    let x_{i} = compute({i});\n")).collect();
-        let small_reply = format!("Updated the helper:\n\n```rust\n{small_code}```\n\nAll tests pass.");
-        assert_eq!(elide_stale_code_blocks(&small_reply, &["src/lib.rs".into()]), small_reply);
+    fn an_earlier_edited_turns_big_code_blocks_leave_the_inline_record_only() {
+        let small: String = (0..12).map(|i| format!("    let x_{i} = compute({i});\n")).collect();
+        let small_reply = format!("Updated the helper:\n\n```rust\n{small}```\n\nAll tests pass.");
+        assert_eq!(elide_code_blocks(&small_reply), small_reply);
+        let large: String = (0..65).map(|i| format!("    let step_{i:02} = transform_stage(input, {i}); // stage {i}\n")).collect();
+        let large_reply = format!("Refactored the handler:\n\n```rust\n{large}```\n\nVerified with cargo test.");
+        assert_eq!(elide_code_blocks(&large_reply),
+                   "Refactored the handler:\n\n[a 65-line code block is left out here; the whole reply is in the record]\n\nVerified with cargo test.");
+        // A longer fence holds a shorter one: kept whole when small, left out whole when big.
+        let nested = "Example:\n````md\n```rust\nfn a() {}\n```\n````\nend";
+        assert_eq!(elide_code_blocks(nested), nested);
+        let nested_big = format!("Example:\n````md\n```rust\n{large}```\n````\nend");
+        assert_eq!(elide_code_blocks(&nested_big), "Example:\n[a 67-line code block is left out here; the whole reply is in the record]\nend");
+        // Tildes, line ends and a block that never closes are kept as they were.
+        let tilde = format!("a\r\n~~~\r\n{large}~~~\r\nb ~~~ c\r\n```\r\nopen");
+        assert_eq!(elide_code_blocks(&tilde), "a\r\n[a 65-line code block is left out here; the whole reply is in the record]\r\nb ~~~ c\r\n```\r\nopen");
+        let crlf = "kept\r\n```\r\nsmall\r\n```\r\n";
+        assert_eq!(elide_code_blocks(crlf), crlf);
 
-        let large_code: String = (0..65).map(|i| format!("    let step_{i:02} = transform_stage(input, {i}); // stage {i}\n")).collect();
-        let large_reply = format!("Refactored the pipeline handler:\n\n```rust\n{large_code}```\n\nVerified with cargo test.");
-        // Unedited turn keeps the code block intact.
-        assert_eq!(elide_stale_code_blocks(&large_reply, &[]), large_reply);
-        // Edited turn replaces the large block with a 1-line pointer.
-        let elided = elide_stale_code_blocks(&large_reply, &["src/pipeline.rs".into(), "src/lib.rs".into()]);
-        assert!(elided.contains("[code block omitted (65 lines) — current code is on disk in src/pipeline.rs, src/lib.rs]"), "{elided}");
-        assert!(elided.contains("Refactored the pipeline handler:"));
-        assert!(elided.contains("Verified with cargo test."));
-        assert!(elided.len() < large_reply.len() / 5);
-
-        // Realistic 10-turn handoff measurement (rich tier cap = 32 KB, as in a >64k fresh handoff).
-        let mut s_new = record_session();
-        let mut s_old = record_session();
-        for t in 1..=10 {
-            let reply = if t == 9 { small_reply.clone() } else { large_reply.clone() };
-            let id_n = record_turn(&mut s_new, &format!("Turn {t}: update pipeline stage {t}"));
-            let id_o = record_turn(&mut s_old, &format!("Turn {t}: update pipeline stage {t}"));
-            fs::write(s_new.jobs[id_n - 1].dir.join("reply.md"), &reply).unwrap();
-            fs::write(s_old.jobs[id_o - 1].dir.join("reply.md"), &reply).unwrap();
-            if t <= 8 {
-                s_new.jobs[id_n - 1].changed = vec![format!("src/stage_{t}.rs")];
-                // Baseline simulates pre-elision behavior (same replies, no elision triggered).
-            }
-        }
-        let turns_new: Vec<&Job> = s_new.jobs.iter().collect();
-        let turns_old: Vec<&Job> = s_old.jobs.iter().collect();
-        let (inline_new, whole_new) = s_new.record_with(&turns_new, 32_000);
-        let (inline_old, _) = s_old.record_with(&turns_old, 32_000);
-        // Whole record on disk stays uncut even when inline record elides stale code.
-        assert!(whole_new.contains("let step_64 = transform_stage"));
-        assert!(inline_new.len() < inline_old.len(), "expected elision to shrink rich handoff: new={} old={}", inline_new.len(), inline_old.len());
-        let saved_bytes = inline_old.len() - inline_new.len();
-        let saved_pct = (saved_bytes as f64 / inline_old.len() as f64) * 100.0;
-        eprintln!(
-            "[BENCH 10-turn handoff] old={} bytes (~{} tok) -> new={} bytes (~{} tok) | saved={} bytes (~{} tok, {:.1}%)",
-            inline_old.len(), inline_old.len() / 4,
-            inline_new.len(), inline_new.len() / 4,
-            saved_bytes, saved_bytes / 4, saved_pct
-        );
-    }
-
-    #[test]
-    fn tier_pipeline_timeouts_scale_with_reasoning_tier() {
-        assert_eq!(Tier::Quick.pipeline_timeout_secs(), "180");
-        assert_eq!(Tier::Standard.pipeline_timeout_secs(), "180");
-        assert_eq!(Tier::Deep.pipeline_timeout_secs(), "300");
-        assert_eq!(Tier::Ultra.pipeline_timeout_secs(), "480");
+        // In the record: only an earlier turn that changed files loses its big blocks, and only inline.
         let mut s = record_session();
-        for (tier, expected) in [(Tier::Quick, "180"), (Tier::Standard, "180"), (Tier::Deep, "300"), (Tier::Ultra, "480")] {
-            s.tier = tier;
-            let args = s.review_args(Path::new("/tmp/r"), "base", "head", Path::new("/tmp/d"), None, "codex-chatgpt");
-            let pos = args.iter().position(|a| a == "--timeout").expect("--timeout flag");
-            assert_eq!(args[pos + 1], expected, "tier {tier:?}");
+        let mut turns = Vec::new();
+        for (t, changed) in [(1, true), (2, false), (3, true)] {
+            let id = record_turn(&mut s, &format!("turn {t}"));
+            fs::write(s.jobs[id - 1].dir.join("reply.md"), &large_reply).unwrap();
+            if changed {
+                s.jobs[id - 1].changed = vec![format!("src/stage_{t}.rs")];
+            }
+            turns.push(id);
         }
+        let jobs: Vec<&Job> = s.jobs.iter().collect();
+        let (inline, whole, complete) = s.record_full(&jobs, 32_000);
+        let pointer = "[a 65-line code block is left out here; the whole reply is in the record]";
+        assert_eq!(inline.matches(pointer).count(), 1, "{inline}");
+        assert_eq!(inline.matches("let step_64").count(), 2, "the unchanged turn and the newest keep theirs: {inline}");
+        assert_eq!(whole.matches("let step_64").count(), 3);
+        assert!(!complete, "a left-out block links the whole record");
     }
 }

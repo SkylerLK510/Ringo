@@ -1178,81 +1178,19 @@ pub fn outline(rows: &[String], spans: &[(i64, i64)], python: bool) -> String {
     lines.join("\n") + "\n"
 }
 
-/// When an edited line sits inside a long function (> `width` lines below its definition header),
-/// extend that span upward (by at most `max_up` lines above the edit) so the edited function's
-/// signature is never chopped off. Unedited neighboring functions at window edges are left alone.
-fn expand_to_enclosing_def(rows: &[String], spans: &[(i64, i64)], points: &BTreeSet<u64>, python: bool, width: i64, max_up: i64) -> Vec<(i64, i64)> {
-    if spans.is_empty() || width <= 0 {
-        return spans.to_vec();
-    }
-    let indent_of = |s: &str| s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
-    let is_def = |row: &String| !text_symbols(&[], std::slice::from_ref(row)).is_empty() || (python && PY_DEF.is_match(row).unwrap_or(false));
-    let mut extras: Vec<(i64, i64)> = Vec::new();
-    for &p_u64 in points {
-        let p = p_u64 as i64;
-        if p < 1 || p as usize > rows.len() {
-            continue;
-        }
-        let line = &rows[(p - 1) as usize];
-        if line.trim().is_empty() || is_def(line) {
-            continue;
-        }
-        let p_indent = indent_of(line);
-        if p_indent == 0 {
-            continue;
-        }
-        let lo = (p - max_up).max(1);
-        for i in (lo..p).rev() {
-            let row = &rows[(i - 1) as usize];
-            if row.trim().is_empty() {
-                continue;
-            }
-            if indent_of(row) < p_indent && is_def(row) {
-                if i < p - width {
-                    extras.push((p, i));
-                }
-                break;
-            }
-        }
-    }
-    if extras.is_empty() {
-        return spans.to_vec();
-    }
-    let mut expanded: Vec<(i64, i64)> = Vec::with_capacity(spans.len());
-    for &(a, b) in spans {
-        let mut start = a;
-        for &(p, def_line) in &extras {
-            if a <= p && p <= b && def_line < start {
-                start = def_line;
-            }
-        }
-        if let Some(last) = expanded.last_mut()
-            && start <= last.1 + 1
-        {
-            last.1 = last.1.max(b);
-        } else {
-            expanded.push((start, b));
-        }
-    }
-    expanded
-}
-
 /// (block text after the label, shown spans 'a-b') of a large changed file: windows of +-width lines around each
-/// changed line (expanded to enclosing definition headers for long edited functions) and the outline of the definitions
-/// outside them. rows are the file's lines, long ones already cut.
+/// changed line and the outline of the definitions outside them. rows are the file's lines, long ones already cut.
 pub fn changed_windows(path: &str, rows: &[String], points: &BTreeSet<u64>, width: i64) -> (String, Vec<String>) {
     let count = rows.len() as i64;
-    let python = path.ends_with(".py");
     let clamped: BTreeSet<u64> = points.iter().map(|&n| n.max(1).min(count as u64)).collect();
     let spans = spans_around(count, &clamped, width);
-    let spans = expand_to_enclosing_def(rows, &spans, &clamped, python, width, 60);
     let mut text = format!(
         "(windowed: {count} lines at head; shown: \u{b1}{width} lines around each change and the outline below; other lines are unchanged since the merge base)\n"
     );
     for &(a, b) in &spans {
         text.push_str(&span_text(rows, a, b));
     }
-    text.push_str(&outline(rows, &spans, python));
+    text.push_str(&outline(rows, &spans, path.ends_with(".py")));
     (text, spans.iter().map(|(a, b)| format!("{a}-{b}")).collect())
 }
 
