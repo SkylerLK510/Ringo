@@ -1640,6 +1640,11 @@ impl Session {
         ))
     }
 
+    /// Current context fill and handoff threshold for `agent` (used by the side panel gauge).
+    pub fn context_fill(&self, agent: Agent) -> (u64, u64) {
+        (self.context.get(&agent).copied().unwrap_or(0), self.static_threshold(agent))
+    }
+
     /// Live context & compaction inspector for `/context`: shows active policy mode, per-agent context fill,
     /// measured fixed base, cache warmth, and next-turn handoff verdict.
     pub fn context_report(&self, agents: &[Agent]) -> String {
@@ -2718,7 +2723,10 @@ impl Session {
                 // The means to ask another agent here in the middle of the turn, as Claude's turn is given them
                 // (`serve_asks`): one MCP server in Codex's settings, for this run only. The values are TOML, and a
                 // JSON string or list of strings reads as the same TOML.
+                // Only mount `ask-server` on Codex turns that actually name another peer agent (matching Claude),
+                // avoiding MCP tool-schema tokens and subprocess startup on solo Codex turns.
                 let others = if write || prompt.trim() == "/compact" { Vec::new() } else { self.askable(agent) };
+                let others: Vec<Agent> = others.into_iter().filter(|_| names_agent(prompt, &self.askable(agent))).collect();
                 if !others.is_empty() {
                     let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
                     args.extend(others.iter().map(|a| a.name().to_string()));

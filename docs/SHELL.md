@@ -284,9 +284,10 @@ How it works:
   way (pinned in a test). An ask that cannot be served (no such agent, the agent at work on something else, the
   limit) is answered at once with the reason, which the asking agent reads and works around. A turn that ends
   takes the turn it asked for with it. In a talk no turn has the tool: the agents hear each other already.
-- **Codex** has the tool whenever another agent is set up: 13,394 tokens a trivial turn against 13,375 without it.
-  The server goes in its settings for the run, with its tool approved ahead; without that Codex refused the call in
-  the modes that allow no approvals.
+- **Codex** has it when your message names another agent here, as Claude does. The tool itself costs little
+  (13,394 tokens a trivial turn against 13,375 without it), but a turn without it starts no ask server and can go to
+  Codex's warm process (see Warm processes), which a turn that can ask cannot. The server goes in its settings for
+  the run, with its tool approved ahead; without that Codex refused the call in the modes that allow no approvals.
 - **Claude** has it when your message names another agent here ("ask codex", "what would agy say"), and not
   otherwise, because the tool costs Claude its safe mode: safe mode drops MCP servers with everything else. A turn
   that has the tool turns off what safe mode drops piece by piece (no `CLAUDE.md` or memory, no commands or skills,
