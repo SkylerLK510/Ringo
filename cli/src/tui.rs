@@ -294,6 +294,7 @@ pub enum Cmd {
     Kill(usize),
     Diff(usize),
     Apply(usize),
+    ApplyAllowProtected(usize),
     Drop(usize),
     ReviewJob(usize),
     ReviewRepo(String, String),
@@ -562,7 +563,12 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "show" => job_number(words.next()).map(Cmd::Show),
             "kill" => job_number(words.next()).map(Cmd::Kill),
             "diff" => job_number(words.next()).map(Cmd::Diff),
-            "apply" => job_number(words.next()).map(Cmd::Apply),
+            "apply" => match (job_number(words.next()), words.next()) {
+                (Ok(n), None) => Ok(Cmd::Apply(n)),
+                (Ok(n), Some("--allow-protected")) => Ok(Cmd::ApplyAllowProtected(n)),
+                (Err(e), _) => Err(e),
+                _ => Err("/apply N [--allow-protected]".into()),
+            },
             "drop" => job_number(words.next()).map(Cmd::Drop),
             "review" => match (words.next(), words.next()) {
                 (Some(w), None) if w.starts_with('#') => job_number(Some(w)).map(Cmd::ReviewJob),
@@ -3843,6 +3849,7 @@ impl App {
                 Some(if patch.is_empty() { format!("  #{id} changed nothing") } else { patch })
             }
             Cmd::Apply(id) => Some(format!("  applied #{id} to your files (not committed):\n{}", self.s.apply(id)?)),
+            Cmd::ApplyAllowProtected(id) => Some(format!("  applied #{id} to your files (protected override; not committed):\n{}", self.s.apply_with_override(id, true)?)),
             Cmd::Drop(id) => {
                 self.s.drop_worktree(id)?;
                 Some(format!("  removed #{id}'s copy; its logs stay in {}", self.s.job(id)?.dir.display()))
@@ -5420,6 +5427,7 @@ mod tests {
         assert_eq!(parse("/review #3", Codex), Ok(Cmd::ReviewJob(3)));
         assert_eq!(parse("/review main", Codex), Ok(Cmd::ReviewRepo("main".into(), "HEAD".into())));
         assert_eq!(parse("/apply 2", Codex), Ok(Cmd::Apply(2)));
+        assert_eq!(parse("/apply 2 --allow-protected", Codex), Ok(Cmd::ApplyAllowProtected(2)));
         assert_eq!(parse("/design a cache for X", Codex), Ok(Cmd::Design("a cache for X".into())));
         assert!(parse("/frobnicate", Codex).is_err());
         assert_eq!(parse("/mode", Codex), Ok(Cmd::Mode(None)));
