@@ -186,6 +186,11 @@ cut a paid turn off mid-way), and lets go a minute after the last turn ends or w
 Set `RINGO_KEEP_AWAKE=0` before starting Ringo to turn this off. If the computer slept during a turn anyway, the job's
 log says so and the record notes how long, so you can tell that from a backend failure.
 
+Claude and Codex stay running between your turns in the folder, so the next message starts sooner. Ringo starts a
+fresh one whenever anything about the turn changes (mode, tier, model, connectors, your rules or the project's
+instructions), after the computer slept or after 30 idle minutes. Set `RINGO_WARM=0` before starting Ringo to start
+every turn fresh.
+
 On a wide terminal the side panel keeps a small gauge for each limit too, so you can see how much is left while you
 work.
 

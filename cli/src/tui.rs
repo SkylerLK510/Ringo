@@ -1069,42 +1069,36 @@ fn fit(line: &Line<'static>, width: usize, indent: usize) -> Vec<Line<'static>> 
         .collect()
 }
 
-/// Finds the last safe top-level `\n\n` boundary where `markdown(prefix)` + blank line + `markdown(tail)` is
-/// identical to `markdown(text)`, turning long streaming replies from O(N^2) into O(1) per frame.
+/// The start of the last top-level block, as the Markdown parser itself sees the text, that follows a blank line
+/// at least 512 bytes in: everything before it is whole blocks the rest cannot change, so `markdown(prefix)` + a
+/// blank row + `markdown(tail)` is `markdown(text)`. None for short text, or text with a link reference definition
+/// (one defined anywhere changes links everywhere). Parsing is cheap next to laying the rows out, which the cache
+/// saves; a line scan instead missed `~~~` fences and HTML blocks that run across blank lines.
 fn safe_markdown_split(text: &str) -> Option<usize> {
-    if text.len() < 1024 || text.contains("]: ") || text.contains("]:\t") {
+    use pulldown_cmark::{Event, Options, Parser};
+    if text.len() < 1024 || text.contains("]:") {
         return None;
     }
-    let mut in_fence = false;
-    let mut last_safe: Option<usize> = None;
-    let mut offset = 0;
-    let lines: Vec<&str> = text.split('\n').collect();
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-        }
-        let next_offset = offset + line.len() + usize::from(idx + 1 < lines.len());
-        if !in_fence && line.is_empty() && idx > 0 && idx + 1 < lines.len() {
-            let prev = lines[idx - 1].trim_start();
-            let next = lines[idx + 1];
-            let next_t = next.trim_start();
-            let is_cont = next.starts_with(' ') || next.starts_with('\t')
-                || next_t.starts_with("- ") || next_t.starts_with("* ") || next_t.starts_with("+ ")
-                || next_t.starts_with('>') || next_t.starts_with('|')
-                || next_t.chars().take_while(|c| c.is_ascii_digit()).count() > 0 && next_t.contains(". ");
-            let prev_cont = prev.starts_with('|') || prev.starts_with('>')
-                || prev.starts_with("- ") || prev.starts_with("* ") || prev.starts_with("+ ");
-            if !prev.is_empty() && !next_t.is_empty() && !is_cont && !prev_cont {
-                last_safe = Some(offset);
+    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let (mut depth, mut last) = (0usize, None);
+    for (event, range) in Parser::new_ext(text, opts).into_offset_iter() {
+        match event {
+            Event::Start(_) => {
+                if depth == 0 && range.start >= 512 && text[..range.start].ends_with("\n\n") {
+                    last = Some(range.start);
+                }
+                depth += 1;
             }
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
         }
-        offset = next_offset;
     }
-    last_safe.filter(|&pos| pos >= 512 && pos + 2 < text.len())
+    last
 }
 
-/// Cached wrapper around `markdown()` that memoizes completed top-level prefix blocks during streaming.
+/// Cached wrapper around `markdown()` that memoizes completed top-level prefix blocks during streaming: a frame
+/// re-lays only the blocks after the split, though it still parses the text and compares the prefix (linear, not
+/// constant, per frame).
 fn markdown_cached(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     use std::cell::RefCell;
     thread_local! {
@@ -7510,5 +7504,23 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         stats("a frame of it with nothing new", us, String::new());
         a.s.shutdown();
         let _ = std::fs::remove_file(&fake);
+    }
+
+    #[test]
+    fn a_long_reply_renders_the_same_with_its_settled_blocks_cached() {
+        let theme = Theme::named("siamese", crate::theme::Depth::TrueColor).unwrap();
+        let pad = "A paragraph that is long enough to put the next block past the cached prefix's floor. ".repeat(8);
+        // blocks that run across a blank line: a split there would render their rest as something else
+        for block in ["~~~\ncode line\n\n# still code\n~~~", "````\n```\nnot the end\n\n# still code\n````",
+                      "<pre>\nline\n\n# still pre\n</pre>", "- item\n\n  its second paragraph\n\n- next item",
+                      "> a quote\n\n> and more of it", "| a | b |\n|---|---|\n| 1 | 2 |"] {
+            let text = format!("{pad}\n\n{block}\n\n{pad}\n\nThe end.");
+            assert!(safe_markdown_split(&text).is_some(), "the cache is used: {block:?}");
+            for width in [40, 100] {
+                assert_eq!(markdown_cached(&text, width, &theme), markdown(&text, width, &theme), "{block:?} at {width}");
+            }
+        }
+        let inside = format!("{pad}\n\n~~~\n{pad}\n\n{pad}\n~~~\n");
+        assert_eq!(safe_markdown_split(&inside), Some(pad.len() + 2), "at the fence's start, never inside it");
     }
 }

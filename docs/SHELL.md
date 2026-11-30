@@ -1121,6 +1121,17 @@ read when the shell opens and again after a turn when the last read is ten minut
   ("could not keep the computer awake: powershell.exe exited"): it is checked on each tick and not started again that session. If that happens between turns, the line goes to
   the log of the next job that starts. The hold/release rule is unit-tested with a fake spawner; the
   real inhibitors have not been run in tests (needs a live check on a WSL host).
+- **Warm processes** (`cli/src/warm.rs`): a turn of Claude's or Codex's in the folder that ends well leaves its process
+  running, and the agent's next turn there goes to it instead of starting the CLI again: Claude is sent the next
+  message, `codex app-server` the next `thread/start` or `thread/resume`. A turn starts a new process instead when the
+  command it would have run differs in anything (program, folder, an argument, the environment, or the content of its
+  instructions file: `/mode`, `/tier`, `/model`, `/connect web`, connectors, an allowed rule, an edited rules.md,
+  CLAUDE.md or specialist file), when Claude's kept process holds another conversation, when it slept or sat idle 30
+  minutes (the job's log says so), or when the process has exited. A turn that can ask another agent, an `@agent!`
+  turn and a trial-broker turn always start their own process, and a turn in the folder that does retires the agent's
+  kept one, whose copy of the conversation is then out of date. A process is retired by closing its input, then
+  stopped if it has not exited within 2 seconds; only a process not yet reaped is ever signalled. Each turn keeps its
+  own `events.jsonl` and its part of the process's stderr. `RINGO_WARM=0` turns this off.
 - **Plans:** asked of each set-up agent in the background, about a second each:
   - **Claude:** Claude Code's `get_usage` control request (2.1.316), sent to a print-mode session that is never given
     a message, so no model call (its answer says cost 0). Claude marks it experimental. When it fails, or succeeds

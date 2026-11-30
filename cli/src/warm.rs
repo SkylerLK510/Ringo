@@ -4,19 +4,26 @@
 //! instead of cold-booting a new CLI process and TLS/WebSocket connection on every message.
 //!
 //! Guardrails:
-//! - Exact spawn-config fingerprint (`WarmKey`): any change to `/mode`, `/tier`, `/model`,
-//!   `/connect web`, connector loading, or worktree mode recycles the warm process automatically.
+//! - Launch fingerprint (`WarmKey`, `launch_fingerprint`): the program, folder, every argument and the
+//!   environment the turn would have started with, an instructions file by its content. Any change (`/mode`,
+//!   `/tier`, `/model`, `/connect web`, connectors, an allowed rule, an edited rules.md, CLAUDE.md or specialist
+//!   file) starts a new process instead.
+//! - A Claude process serves only the conversation it holds (`WarmSlot::session`); a turn that resumes another one
+//!   starts a new process.
+//! - Turns that can ask another agent stay cold: their ask server is bound to their own job folder.
 //! - Host sleep/wake & idle detection (`assess_health`): detects wall-clock vs. monotonic jumps
 //!   (>= 30s sleep) or long idle (>= 30m), recycles the warm process, and warns the user explicitly.
 //! - Session reset guardrail: `recycle()` tears down warm Claude sessions on `/compact`, `/clear`,
 //!   model switches, or fresh-start handoffs (Codex `app-server` is natively multi-thread).
-//! - Live liveness check (`try_wait`) before reuse + clean `Drop` so no orphans linger.
+//! - One owner reaps and signals: the reader thread. A child is signalled only while it has not been reaped, and a
+//!   retired one gets its input closed, a grace period, then a stop.
 //! - Escape hatch: `RINGO_WARM=0` disables warm pooling immediately.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::io::{BufReader, Write};
-use std::path::PathBuf;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -25,32 +32,53 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::framing;
 use crate::parse::{Note, Parser, Style};
-use crate::{stop_group, Agent, Event, EventLog, Gate, Mode, RetryWatch, Status, Tier};
+use crate::{stop_group, Agent, Event, EventLog, Gate, RetryWatch, Status};
 
 /// Wall-clock jump beyond monotonic time that signals the host slept (e.g. lid closed).
 pub const WARM_SLEEP_LIMIT: Duration = Duration::from_secs(30);
 /// Idle duration after which a warm process is recycled to avoid stale TLS/OAuth state.
 pub const WARM_IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// How long a retired process has to exit by itself once its input closes, before it is stopped.
+const RETIRE_GRACE: Duration = Duration::from_secs(2);
 
 /// Returns false when the user explicitly opted out via `RINGO_WARM=0`.
 pub fn enabled() -> bool {
     std::env::var("RINGO_WARM").map(|v| v.trim() != "0").unwrap_or(true)
 }
 
-/// Exact spawn-time configuration fingerprint. Any mismatch forces a clean respawn so harness
-/// permissions, web-access overrides, or connector policies can never leak across turns.
+/// Which warm process a turn may use: its agent's, started with the same launch (`launch_fingerprint`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WarmKey {
     pub agent: Agent,
-    pub cwd: PathBuf,
-    pub program: PathBuf,
-    pub mode: Mode,
-    pub tier: Tier,
-    pub model: Option<String>,
-    pub web_access: bool,
-    pub connectors: bool,
-    pub edits: bool,
-    pub can_ask: bool,
+    pub launch: u64,
+}
+
+/// A fingerprint of everything a process is started with: program, folder, arguments and environment, so harness
+/// permissions, web-access overrides, connector policies or instructions can never leak across turns. Left out: a
+/// resumed turn's session (`--resume ID`, `--system-prompt-snapshot`), which the warm process already holds
+/// (`WarmPool::try_reuse` checks it). An instructions file counts by its content, not its path: each job writes its
+/// own copy, and an edit to the file must start a new process.
+pub fn launch_fingerprint(cmd: &Command) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cmd.get_program().hash(&mut h);
+    cmd.get_current_dir().hash(&mut h);
+    let mut args = cmd.get_args();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--resume" | "--system-prompt-snapshot") => {
+                args.next();
+            }
+            Some("--append-system-prompt-file") => {
+                arg.hash(&mut h);
+                args.next().map(|path| std::fs::read(path).ok()).hash(&mut h);
+            }
+            _ => arg.hash(&mut h),
+        }
+    }
+    let mut envs: Vec<_> = cmd.get_envs().collect();
+    envs.sort();
+    envs.hash(&mut h);
+    h.finish()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +130,37 @@ pub(crate) struct WarmTurn {
     pub(crate) tx: Sender<Event>,
 }
 
+/// Stops the child's process group only while the child has not been reaped: once it is, its pid (and group) may
+/// belong to another process. `try_wait` caches the status of a reaped child, so this never signals one.
+fn stop_if_running(child: &Mutex<Child>, pid: u32, grace: Duration) {
+    let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(c.try_wait(), Ok(None)) {
+        stop_group(pid, grace, false);
+    }
+}
+
+/// Closes the child's input (Claude and `codex app-server` exit at its end), gives it `RETIRE_GRACE` to exit, stops
+/// it if it has not, and reaps it. Only the reader thread calls this.
+fn retire(child: &Mutex<Child>, pid: u32, stdin: &Sender<Option<String>>) -> Option<ExitStatus> {
+    let _ = stdin.send(None);
+    let deadline = Instant::now() + RETIRE_GRACE;
+    loop {
+        {
+            let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
+            match c.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) if Instant::now() >= deadline => {
+                    stop_group(pid, Duration::from_secs(3), false);
+                    return c.wait().ok();
+                }
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 struct WarmSlot {
     pid: u32,
     child: Arc<Mutex<Child>>,
@@ -109,6 +168,8 @@ struct WarmSlot {
     stdin_tx: Sender<Option<String>>,
     turn_tx: Sender<WarmTurn>,
     alive: Arc<AtomicBool>,
+    /// The conversation the process holds, as its last turn named it (Claude's session id).
+    session: Arc<Mutex<Option<String>>>,
     last_wall: Arc<Mutex<SystemTime>>,
     last_mono: Arc<Mutex<Instant>>,
 }
@@ -121,13 +182,10 @@ impl WarmSlot {
         matches!(self.child.lock().ok().and_then(|mut c| c.try_wait().ok()), Some(None))
     }
 
+    /// Takes the process out of service. Dropping the slot drops its turn channel, so the reader retires the process
+    /// (`retire`) as soon as it is idle: at once between turns, after its turn when one is running.
     fn shutdown(self) {
         self.alive.store(false, Ordering::SeqCst);
-        let _ = self.stdin_tx.send(None);
-        stop_group(self.pid, Duration::from_millis(500), false);
-        if let Ok(mut c) = self.child.lock() {
-            let _ = c.wait();
-        }
     }
 }
 
@@ -162,30 +220,44 @@ impl WarmPool {
         }
     }
 
-    /// Attempts to dispatch `turn` + `payload` onto an existing healthy warm process matching `key`.
-    /// Returns `Ok((pid, stdin_tx))` on reuse, or `Err((optional_warning, turn))` when a fresh spawn is needed.
+    /// Takes the slot for `agent` out of service with an optional note.
+    fn drop_slot(&mut self, agent: Agent, note: Option<String>) -> Option<String> {
+        if let Some(old) = self.slots.remove(&agent) {
+            old.shutdown();
+        }
+        note
+    }
+
+    /// Attempts to dispatch `turn` + `payload` onto an existing healthy warm process matching `key` and, when given,
+    /// holding the conversation `session`. Returns `Ok((pid, stdin_tx))` on reuse, or `Err((optional_warning, turn))`
+    /// when a fresh spawn is needed.
     pub(crate) fn try_reuse(
         &mut self,
         key: &WarmKey,
+        session: Option<&str>,
         payload: String,
         turn: WarmTurn,
     ) -> Result<(u32, Sender<Option<String>>), (Option<String>, WarmTurn)> {
+        let agent = key.agent;
         if !enabled() {
-            return Err((None, turn));
+            return Err((self.drop_slot(agent, None), turn));
         }
-        let Some(slot) = self.slots.get(&key.agent) else {
+        let Some(slot) = self.slots.get(&agent) else {
             return Err((None, turn));
         };
         if !slot.is_running() {
-            if let Some(old) = self.slots.remove(&key.agent) {
-                old.shutdown();
-            }
-            return Err((None, turn));
+            return Err((self.drop_slot(agent, None), turn));
         }
         if slot.key != *key {
-            let old = self.slots.remove(&key.agent).unwrap();
-            old.shutdown();
-            return Err((Some(format!("warm {} restarted (settings changed)", key.agent.name())), turn));
+            let note = format!("warm {} restarted (settings changed)", agent.name());
+            return Err((self.drop_slot(agent, Some(note)), turn));
+        }
+        if let Some(want) = session {
+            let held = slot.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if held.as_deref() != Some(want) {
+                let note = format!("warm {} restarted (another conversation)", agent.name());
+                return Err((self.drop_slot(agent, Some(note)), turn));
+            }
         }
         let wall_dt = SystemTime::now()
             .duration_since(*slot.last_wall.lock().unwrap_or_else(|e| e.into_inner()))
@@ -193,40 +265,21 @@ impl WarmPool {
         let mono_dt = Instant::now().saturating_duration_since(*slot.last_mono.lock().unwrap_or_else(|e| e.into_inner()));
         match assess_health(true, wall_dt, mono_dt) {
             WarmHealth::Healthy => {}
-            WarmHealth::Dead => {
-                if let Some(old) = self.slots.remove(&key.agent) {
-                    old.shutdown();
-                }
-                return Err((None, turn));
-            }
-            WarmHealth::Slept(secs) => {
-                if let Some(old) = self.slots.remove(&key.agent) {
-                    old.shutdown();
-                }
-                return Err((Some(sleep_warning(key.agent, secs)), turn));
-            }
-            WarmHealth::Idle(mins) => {
-                if let Some(old) = self.slots.remove(&key.agent) {
-                    old.shutdown();
-                }
-                return Err((Some(idle_warning(key.agent, mins)), turn));
-            }
+            WarmHealth::Dead => return Err((self.drop_slot(agent, None), turn)),
+            WarmHealth::Slept(secs) => return Err((self.drop_slot(agent, Some(sleep_warning(agent, secs))), turn)),
+            WarmHealth::Idle(mins) => return Err((self.drop_slot(agent, Some(idle_warning(agent, mins))), turn)),
         }
 
         let pid = slot.pid;
         let stdin_tx = slot.stdin_tx.clone();
+        // The turn goes to the reader before its input goes to the process, so nothing the process says is unread.
         if let Err(err) = slot.turn_tx.send(turn) {
-            let turn = err.0;
-            if let Some(old) = self.slots.remove(&key.agent) {
-                old.shutdown();
-            }
-            return Err((Some(format!("warm {} disconnected — restarted cleanly", key.agent.name())), turn));
+            let note = format!("warm {} disconnected — restarted cleanly", agent.name());
+            return Err((self.drop_slot(agent, Some(note)), err.0));
         }
         if stdin_tx.send(Some(payload)).is_err() {
-            if let Some(old) = self.slots.remove(&key.agent) {
-                old.shutdown();
-            }
-            return Ok((pid, stdin_tx));
+            // Its input is gone, so the process is: the reader sees its output end and fails the turn.
+            self.drop_slot(agent, None);
         }
         Ok((pid, stdin_tx))
     }
@@ -239,7 +292,8 @@ impl WarmPool {
         initial_stdin: String,
         first_turn: WarmTurn,
     ) -> Result<(u32, Sender<Option<String>>), String> {
-        let stderr = std::fs::File::create(first_turn.dir.join("stderr.txt"))
+        let stderr_path = first_turn.dir.join("stderr.txt");
+        let stderr = std::fs::File::create(&stderr_path)
             .map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr);
         #[cfg(unix)]
@@ -260,6 +314,7 @@ impl WarmPool {
         let (stdin_tx, stdin_rx) = channel::<Option<String>>();
         let (turn_tx, turn_rx) = channel::<WarmTurn>();
         let alive = Arc::new(AtomicBool::new(true));
+        let session = Arc::new(Mutex::new(None));
         let last_wall = Arc::new(Mutex::new(SystemTime::now()));
         let last_mono = Arc::new(Mutex::new(Instant::now()));
 
@@ -276,28 +331,22 @@ impl WarmPool {
 
         let child = Arc::new(Mutex::new(child));
         let _ = turn_tx.send(first_turn);
-        let reader_child = child.clone();
-        let reader_stdin = stdin_tx.clone();
-        let reader_alive = alive.clone();
-        let reader_wall = last_wall.clone();
-        let reader_mono = last_mono.clone();
-        thread::spawn(move || {
-            run_warm_reader(stdout, reader_child, pid, turn_rx, reader_stdin, reader_alive, reader_wall, reader_mono);
-        });
+        let reader = Reader {
+            child: child.clone(),
+            pid,
+            stdin: stdin_tx.clone(),
+            alive: alive.clone(),
+            session: session.clone(),
+            last_wall: last_wall.clone(),
+            last_mono: last_mono.clone(),
+            stderr: stderr_path,
+        };
+        thread::spawn(move || reader.run(stdout, turn_rx));
 
         let agent = key.agent;
         if let Some(old) = self.slots.insert(
             agent,
-            WarmSlot {
-                pid,
-                child,
-                key,
-                stdin_tx: stdin_tx.clone(),
-                turn_tx,
-                alive,
-                last_wall,
-                last_mono,
-            },
+            WarmSlot { pid, child, key, stdin_tx: stdin_tx.clone(), turn_tx, alive, session, last_wall, last_mono },
         ) {
             old.shutdown();
         }
@@ -305,27 +354,53 @@ impl WarmPool {
     }
 }
 
-fn run_warm_reader(
-    stdout: Option<ChildStdout>,
+/// The thread that reads a warm process's output, one turn after another, and the only one that reaps it.
+struct Reader {
     child: Arc<Mutex<Child>>,
     pid: u32,
-    turn_rx: Receiver<WarmTurn>,
-    stdin_tx: Sender<Option<String>>,
+    stdin: Sender<Option<String>>,
     alive: Arc<AtomicBool>,
+    session: Arc<Mutex<Option<String>>>,
     last_wall: Arc<Mutex<SystemTime>>,
     last_mono: Arc<Mutex<Instant>>,
-) {
-    let Some(stdout) = stdout else {
-        alive.store(false, Ordering::SeqCst);
-        if let Ok(mut c) = child.lock() {
-            let _ = c.wait();
-        }
-        return;
-    };
-    let mut frames = framing::FrameReader::new(BufReader::new(stdout), framing::MAX_FRAME);
+    /// The process's stderr, for all its turns (the first job's file); each turn gets its own part in its own folder.
+    stderr: PathBuf,
+}
 
-    while let Ok(mut turn) = turn_rx.recv() {
+/// The stderr the process wrote since `from`: copied into this turn's own folder when the file is another job's.
+fn turn_stderr(file: &Path, from: u64, dir: &Path) -> String {
+    let bytes = std::fs::read(file).unwrap_or_default();
+    let mine = &bytes[(from as usize).min(bytes.len())..];
+    let own = dir.join("stderr.txt");
+    if own != file {
+        let _ = std::fs::write(own, mine);
+    }
+    String::from_utf8_lossy(mine).into_owned()
+}
+
+impl Reader {
+    fn run(self, stdout: Option<ChildStdout>, turn_rx: Receiver<WarmTurn>) {
+        let Some(stdout) = stdout else {
+            self.alive.store(false, Ordering::SeqCst);
+            retire(&self.child, self.pid, &self.stdin);
+            return;
+        };
+        let mut frames = framing::FrameReader::new(BufReader::new(stdout), framing::MAX_FRAME);
+        while let Ok(turn) = turn_rx.recv() {
+            if !self.turn(&mut frames, turn) {
+                return;
+            }
+        }
+        // the slot was dropped (recycled, settings changed, the session ended) while the process was idle
+        self.alive.store(false, Ordering::SeqCst);
+        retire(&self.child, self.pid, &self.stdin);
+    }
+
+    /// Reads one turn to its end. True when the process stays warm for the next one.
+    fn turn<R: std::io::BufRead>(&self, frames: &mut framing::FrameReader<R>, mut turn: WarmTurn) -> bool {
+        let (pid, stdin_tx) = (self.pid, &self.stdin);
         let style = turn.parser.style();
+        let from = std::fs::metadata(&self.stderr).map_or(0, |m| m.len());
         let mut events = EventLog::new(
             std::fs::OpenOptions::new()
                 .create(true)
@@ -347,9 +422,15 @@ fn run_warm_reader(
                     let line = text.trim_end();
                     events.write(line);
                     for note in turn.parser.line(line) {
-                        if matches!(note, Note::Fail(_)) {
-                            fatal = true;
-                            stop_group(pid, Duration::from_secs(3), false);
+                        match &note {
+                            Note::Fail(_) => {
+                                fatal = true;
+                                stop_if_running(&self.child, pid, Duration::from_secs(3));
+                            }
+                            Note::Session(id) if !id.is_empty() => {
+                                *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.clone());
+                            }
+                            _ => {}
                         }
                         let _ = turn.tx.send(Event::Note(turn.id, note));
                     }
@@ -388,7 +469,7 @@ fn run_warm_reader(
                         framing::MAX_FRAME
                     );
                     for note in turn.parser.violation(reason) {
-                        stop_group(pid, Duration::from_secs(3), false);
+                        stop_if_running(&self.child, pid, Duration::from_secs(3));
                         let _ = turn.tx.send(Event::Note(turn.id, note));
                     }
                     break;
@@ -396,7 +477,7 @@ fn run_warm_reader(
                 framing::Frame::InvalidUtf8 => {
                     fatal = true;
                     for note in turn.parser.violation("a protocol frame that is not valid UTF-8".into()) {
-                        stop_group(pid, Duration::from_secs(3), false);
+                        stop_if_running(&self.child, pid, Duration::from_secs(3));
                         let _ = turn.tx.send(Event::Note(turn.id, note));
                     }
                     break;
@@ -415,7 +496,6 @@ fn run_warm_reader(
         for note in turn.parser.leftover() {
             let _ = turn.tx.send(Event::Note(turn.id, note));
         }
-        turn.watch.lock().unwrap_or_else(|e| e.into_inner()).done = true;
 
         let cancelled = turn.cancel.load(Ordering::SeqCst);
         let stalled = turn.watch.lock().unwrap_or_else(|e| e.into_inner()).stalled.clone();
@@ -425,23 +505,29 @@ fn run_warm_reader(
             let _ = std::fs::write(turn.dir.join("reply.md"), turn.parser.reply());
         }
 
-        if !fatal && !eof && !cancelled && stalled.is_none() && finish_res.is_ok() && sent == 0 {
+        let reusable = !fatal && !eof && !cancelled && stalled.is_none() && finish_res.is_ok() && sent == 0
+            && self.alive.load(Ordering::SeqCst);
+        if reusable {
             // Brief yield so a process that exits right after emitting its final result (or fails with non-zero exit)
             // is observed as exited rather than kept warm. Runs after the final reply is already delivered (0 ms TTFT).
             thread::sleep(Duration::from_millis(5));
         }
-        let still_running = matches!(child.lock().ok().and_then(|mut c| c.try_wait().ok()), Some(None));
-        let keep_warm = !fatal && !eof && !cancelled && stalled.is_none() && finish_res.is_ok() && sent == 0 && still_running;
-        if keep_warm {
-            *last_wall.lock().unwrap_or_else(|e| e.into_inner()) = SystemTime::now();
-            *last_mono.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        let still_running = matches!(self.child.lock().ok().and_then(|mut c| c.try_wait().ok()), Some(None));
+        if reusable && still_running {
+            turn_stderr(&self.stderr, from, &turn.dir);
+            turn.watch.lock().unwrap_or_else(|e| e.into_inner()).done = true;
+            *self.last_wall.lock().unwrap_or_else(|e| e.into_inner()) = SystemTime::now();
+            *self.last_mono.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             let _ = turn.tx.send(Event::Ended(turn.id, Status::Done));
-            continue;
+            return true;
         }
 
-        alive.store(false, Ordering::SeqCst);
-        let _ = stdin_tx.send(None);
-        let exit = child.lock().ok().and_then(|mut c| c.wait().ok());
+        self.alive.store(false, Ordering::SeqCst);
+        // Set under the watch's lock before the process is reaped: the runner signals under the same lock, so it
+        // either signals a process that is still there or sees `done` and leaves it alone.
+        turn.watch.lock().unwrap_or_else(|e| e.into_inner()).done = true;
+        let exit = retire(&self.child, pid, stdin_tx);
+        let stderr = turn_stderr(&self.stderr, from, &turn.dir);
         let status = if cancelled {
             Status::Cancelled
         } else if let Some(reason) = stalled {
@@ -452,8 +538,7 @@ fn run_warm_reader(
             match exit {
                 Some(code) if code.success() => Status::Done,
                 Some(code) => {
-                    let tail = std::fs::read_to_string(turn.dir.join("stderr.txt")).unwrap_or_default();
-                    let tail: String = tail.trim().lines().rev().take(2).collect::<Vec<_>>().join(" | ");
+                    let tail: String = stderr.trim().lines().rev().take(2).collect::<Vec<_>>().join(" | ");
                     Status::Failed(format!(
                         "exit {}{}",
                         code.code().unwrap_or(-1),
@@ -466,21 +551,12 @@ fn run_warm_reader(
         if style == Style::Claude
             && turn.parser.was_resumed()
             && matches!(status, Status::Failed(_))
-            && (turn.parser.lost_session_seen()
-                || std::fs::read_to_string(turn.dir.join("stderr.txt"))
-                    .is_ok_and(|e| crate::parse::mentions_lost_session(&e)))
+            && (turn.parser.lost_session_seen() || crate::parse::mentions_lost_session(&stderr))
         {
             let _ = turn.tx.send(Event::Note(turn.id, Note::ResumeLost));
         }
         let _ = turn.tx.send(Event::Ended(turn.id, status));
-        return;
-    }
-
-    alive.store(false, Ordering::SeqCst);
-    let _ = stdin_tx.send(None);
-    stop_group(pid, Duration::from_millis(500), false);
-    if let Ok(mut c) = child.lock() {
-        let _ = c.wait();
+        false
     }
 }
 
@@ -512,5 +588,83 @@ mod tests {
         assert!(sleep_warning(claude, 180).contains("restarted warm claude"));
         assert!(idle_warning(codex, 45).contains("idle 45m"));
         assert!(idle_warning(codex, 45).contains("restarted cleanly"));
+    }
+
+    #[test]
+    fn the_launch_fingerprint_ignores_the_resumed_session_and_follows_everything_else() {
+        let dir = std::env::temp_dir().join(format!("ringo-warm-fp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (one, two) = (dir.join("1.md"), dir.join("2.md"));
+        std::fs::write(&one, "be brief").unwrap();
+        std::fs::write(&two, "be brief").unwrap();
+        let launch = |resume: Option<&str>, file: &Path, extra: &[&str]| {
+            let mut cmd = Command::new("claude");
+            cmd.args(["-p", "--permission-mode", "acceptEdits"]).args(extra);
+            if let Some(id) = resume {
+                cmd.args(["--resume", id, "--system-prompt-snapshot", "off"]);
+            }
+            cmd.arg("--append-system-prompt-file").arg(file).current_dir(&dir).env("RINGO_CHILD", "1");
+            launch_fingerprint(&cmd)
+        };
+        let first = launch(None, &one, &[]);
+        assert_eq!(first, launch(Some("s1"), &one, &[]), "a resumed turn of the same launch matches");
+        assert_eq!(first, launch(Some("s1"), &two, &[]), "the same instructions in another job's copy match");
+        assert_ne!(first, launch(None, &one, &["--allowedTools", "Bash(ls)"]), "a new allowed rule does not");
+        assert_ne!(first, launch(None, &one, &["--tools", "Read"]), "nor a specialist's tools");
+        std::fs::write(&two, "be thorough").unwrap();
+        assert_ne!(first, launch(Some("s1"), &two, &[]), "nor edited instructions");
+        let mut env = Command::new("claude");
+        env.args(["-p", "--permission-mode", "acceptEdits", "--append-system-prompt-file"]).arg(&one)
+            .current_dir(&dir).env("RINGO_CHILD", "1").env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1");
+        assert_ne!(first, launch_fingerprint(&env), "nor another environment");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_warm_process_serves_only_its_own_launch_and_conversation_and_retires_when_dropped() {
+        // A stand-in that answers every input line with a Claude result naming session s1, and exits at its end.
+        let dir = std::env::temp_dir().join(format!("ringo-warm-pool-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = r#"while IFS= read -r line; do
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"s1"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1"}'
+done"#;
+        let (tx, rx) = channel();
+        let turn = |id: usize| WarmTurn {
+            id,
+            dir: dir.clone(),
+            parser: Parser::new(Style::Claude),
+            gate: Arc::default(),
+            watch: Arc::default(),
+            cancel: Arc::default(),
+            tx: tx.clone(),
+        };
+        let ended = |rx: &Receiver<Event>, id: usize| loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("the turn ends") {
+                Event::Ended(n, status) if n == id => break status,
+                _ => {}
+            }
+        };
+        let agent = Agent::from_name("claude").unwrap();
+        let key = WarmKey { agent, launch: 1 };
+        let mut pool = WarmPool::new();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        let (pid, _) = pool.spawn(key.clone(), cmd, "{}\n".into(), turn(1)).unwrap();
+        assert_eq!(ended(&rx, 1), Status::Done);
+        let Ok((again, _)) = pool.try_reuse(&key, Some("s1"), "{}\n".into(), turn(2)) else { panic!("not reused") };
+        assert_eq!((again, ended(&rx, 2)), (pid, Status::Done));
+        let other = pool.try_reuse(&key, Some("s2"), "{}\n".into(), turn(3)).expect_err("another conversation");
+        assert!(other.0.unwrap().contains("another conversation"));
+        assert!(pool.slots.is_empty(), "and the process is retired");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        pool.spawn(key.clone(), cmd, "{}\n".into(), turn(4)).unwrap();
+        assert_eq!(ended(&rx, 4), Status::Done);
+        let changed = WarmKey { agent, launch: 2 };
+        let err = pool.try_reuse(&changed, Some("s1"), "{}\n".into(), turn(5)).expect_err("settings changed");
+        assert!(err.0.unwrap().contains("settings changed"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

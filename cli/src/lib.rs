@@ -3131,27 +3131,26 @@ impl Session {
         let broker_active = self.trial_broker.is_some();
         #[cfg(not(feature = "turnrun"))]
         let broker_active = false;
-        let warm_eligible = !write && !broker_active && warm::enabled() && matches!(spec.adapter, Adapter::Codex | Adapter::Claude);
+        // A turn that can ask another agent stays cold: its ask server writes into its own job's folder, which a
+        // process kept for the next turn would go on using (`take_asks` reads only running jobs' folders).
+        let warm_eligible = !write && !broker_active && !self.jobs[id - 1].can_ask && warm::enabled()
+            && matches!(spec.adapter, Adapter::Codex | Adapter::Claude);
         let launched = if warm_eligible && let Some(init_stdin) = input.clone() {
-            let key = warm::WarmKey {
-                agent,
-                cwd: cwd.clone(),
-                program: self.program(agent),
-                mode: self.mode,
-                tier: self.tier,
-                model: chosen_model.clone(),
-                web_access: self.web_access,
-                connectors,
-                edits,
-                can_ask: !self.peers.is_empty(),
-            };
-            let reuse_payload = match spec.adapter {
-                Adapter::Codex => warm_payload,
-                Adapter::Claude => resume.is_some().then_some(init_stdin.clone()),
+            let key = warm::WarmKey { agent, launch: warm::launch_fingerprint(&cmd) };
+            // what a kept process is sent instead of starting: Codex the thread request (its turn/start follows);
+            // Claude the message, only for the conversation it holds
+            let reuse = match spec.adapter {
+                Adapter::Codex => warm_payload.map(|payload| (None, payload)),
+                Adapter::Claude => resume.clone().map(|session| (Some(session), init_stdin.clone())),
                 _ => None,
             };
-            self.spawn_warm(id, key, reuse_payload, cmd, parser, init_stdin)
+            self.spawn_warm(id, key, reuse, cmd, parser, init_stdin)
         } else {
+            // This turn goes on with the agent's conversation in a process of its own, so a kept process holding that
+            // conversation is out of date from here on. A write turn starts a conversation of its own.
+            if !write && let Some(note) = self.warm.recycle(agent, "this turn runs in its own process") {
+                self.jobs[id - 1].push_log(note);
+            }
             self.spawn(id, cmd, parser, input, None)
         };
         if let Err(e) = launched {
@@ -3316,7 +3315,7 @@ impl Session {
         &mut self,
         id: usize,
         key: warm::WarmKey,
-        reuse_payload: Option<String>,
+        reuse: Option<(Option<String>, String)>,
         cmd: Command,
         parser: Parser,
         initial_stdin: String,
@@ -3331,8 +3330,8 @@ impl Session {
             cancel: job.cancel.clone(),
             tx: self.tx.clone(),
         };
-        let turn = if let Some(payload) = reuse_payload {
-            match self.warm.try_reuse(&key, payload, turn) {
+        let turn = if let Some((session, payload)) = reuse {
+            match self.warm.try_reuse(&key, session.as_deref(), payload, turn) {
                 Ok((pid, stdin_tx)) => {
                     self.jobs[id - 1].pid = Some(pid);
                     self.jobs[id - 1].input = Some(stdin_tx);
@@ -4394,6 +4393,8 @@ impl Session {
     /// Stops every running job (the shell is closing).
     pub fn shutdown(&mut self) {
         if let Ok(checks) = self.check_store() { checks.shutdown(); }
+        // the kept processes between turns: their input closes, and they exit at its end (the stops below are for turns)
+        self.warm.shutdown_all();
         for job in self.jobs.iter().filter(|j| j.running()) {
             if let Some(pid) = job.pid {
                 job.cancel.store(true, Ordering::SeqCst);
