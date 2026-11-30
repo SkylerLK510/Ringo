@@ -653,6 +653,31 @@ class GrepFallbackTest(unittest.TestCase):
         for noisy in extra:
             self.assertNotIn(noisy, blocks(m))
 
+    def test_enclosing_def_expansion_includes_long_function_header_without_pulling_neighbors(self):
+        rows = [
+            'def unrelated_neighbor():',
+            '    return 1',
+            '',
+            'def process_long_pipeline(config, retries=3, timeout=60):',
+            *[f'    step_{i} = compute_stage(config, {i})' for i in range(1, 71)],
+            '    return step_70',
+        ]
+        # Edit at line 50 (46 lines below `def process_long_pipeline` on line 4), width=15.
+        # Without expansion, spans_around gives [35, 65] (signature on line 4 is missing).
+        # With expansion (46 <= max_up=60), span extends up to line 4 while leaving line 1 untouched.
+        body, spans = context.changed_windows('pipeline.py', rows, {50}, width=15)
+        self.assertEqual(spans, ['4-65'])
+        self.assertIn('4: def process_long_pipeline(config, retries=3, timeout=60):', body)
+        self.assertNotIn('1: def unrelated_neighbor():', body.split('--- outline ---')[0])
+
+        # Edit 75 lines below the def exceeds max_up=60, so token growth stays bounded.
+        long_rows = [
+            'def very_long_fn(x):',
+            *[f'    v_{i} = x + {i}' for i in range(1, 95)],
+        ]
+        _, bounded_spans = context.changed_windows('long.py', long_rows, {80}, width=15)
+        self.assertEqual(bounded_spans, ['65-95'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -6225,4 +6225,67 @@ mod tests {
         let row = last_usage_row(&s);
         assert!(row.get("record_inline_bytes").is_none() && row.get("record_whole_bytes").is_none(), "{row}");
     }
+
+    #[test]
+    fn elide_stale_code_blocks_strips_large_fenced_blocks_and_measures_10_turn_handoff() {
+        let small_code: String = (0..12).map(|i| format!("    let x_{i} = compute({i});\n")).collect();
+        let small_reply = format!("Updated the helper:\n\n```rust\n{small_code}```\n\nAll tests pass.");
+        assert_eq!(elide_stale_code_blocks(&small_reply, &["src/lib.rs".into()]), small_reply);
+
+        let large_code: String = (0..65).map(|i| format!("    let step_{i:02} = transform_stage(input, {i}); // stage {i}\n")).collect();
+        let large_reply = format!("Refactored the pipeline handler:\n\n```rust\n{large_code}```\n\nVerified with cargo test.");
+        // Unedited turn keeps the code block intact.
+        assert_eq!(elide_stale_code_blocks(&large_reply, &[]), large_reply);
+        // Edited turn replaces the large block with a 1-line pointer.
+        let elided = elide_stale_code_blocks(&large_reply, &["src/pipeline.rs".into(), "src/lib.rs".into()]);
+        assert!(elided.contains("[code block omitted (65 lines) — current code is on disk in src/pipeline.rs, src/lib.rs]"), "{elided}");
+        assert!(elided.contains("Refactored the pipeline handler:"));
+        assert!(elided.contains("Verified with cargo test."));
+        assert!(elided.len() < large_reply.len() / 5);
+
+        // Realistic 10-turn handoff measurement (rich tier cap = 32 KB, as in a >64k fresh handoff).
+        let mut s_new = record_session();
+        let mut s_old = record_session();
+        for t in 1..=10 {
+            let reply = if t == 9 { small_reply.clone() } else { large_reply.clone() };
+            let id_n = record_turn(&mut s_new, &format!("Turn {t}: update pipeline stage {t}"));
+            let id_o = record_turn(&mut s_old, &format!("Turn {t}: update pipeline stage {t}"));
+            fs::write(s_new.jobs[id_n - 1].dir.join("reply.md"), &reply).unwrap();
+            fs::write(s_old.jobs[id_o - 1].dir.join("reply.md"), &reply).unwrap();
+            if t <= 8 {
+                s_new.jobs[id_n - 1].changed = vec![format!("src/stage_{t}.rs")];
+                // Baseline simulates pre-elision behavior (same replies, no elision triggered).
+            }
+        }
+        let turns_new: Vec<&Job> = s_new.jobs.iter().collect();
+        let turns_old: Vec<&Job> = s_old.jobs.iter().collect();
+        let (inline_new, whole_new) = s_new.record_with(&turns_new, 32_000);
+        let (inline_old, _) = s_old.record_with(&turns_old, 32_000);
+        // Whole record on disk stays uncut even when inline record elides stale code.
+        assert!(whole_new.contains("let step_64 = transform_stage"));
+        assert!(inline_new.len() < inline_old.len(), "expected elision to shrink rich handoff: new={} old={}", inline_new.len(), inline_old.len());
+        let saved_bytes = inline_old.len() - inline_new.len();
+        let saved_pct = (saved_bytes as f64 / inline_old.len() as f64) * 100.0;
+        eprintln!(
+            "[BENCH 10-turn handoff] old={} bytes (~{} tok) -> new={} bytes (~{} tok) | saved={} bytes (~{} tok, {:.1}%)",
+            inline_old.len(), inline_old.len() / 4,
+            inline_new.len(), inline_new.len() / 4,
+            saved_bytes, saved_bytes / 4, saved_pct
+        );
+    }
+
+    #[test]
+    fn tier_pipeline_timeouts_scale_with_reasoning_tier() {
+        assert_eq!(Tier::Quick.pipeline_timeout_secs(), "180");
+        assert_eq!(Tier::Standard.pipeline_timeout_secs(), "180");
+        assert_eq!(Tier::Deep.pipeline_timeout_secs(), "300");
+        assert_eq!(Tier::Ultra.pipeline_timeout_secs(), "480");
+        let mut s = record_session();
+        for (tier, expected) in [(Tier::Quick, "180"), (Tier::Standard, "180"), (Tier::Deep, "300"), (Tier::Ultra, "480")] {
+            s.tier = tier;
+            let args = s.review_args(Path::new("/tmp/r"), "base", "head", Path::new("/tmp/d"), None, "codex-chatgpt");
+            let pos = args.iter().position(|a| a == "--timeout").expect("--timeout flag");
+            assert_eq!(args[pos + 1], expected, "tier {tier:?}");
+        }
+    }
 }
