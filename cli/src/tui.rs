@@ -821,7 +821,7 @@ fn closed_with(mut text: String, fenced: bool) -> String {
 /// How long the word being written waits for its end before it shows anyway, and a table for its last row: a
 /// reply's pieces come tens of milliseconds apart, so a pause this long is the agent stopping to think or to work.
 const WORD_HOLD: Duration = Duration::from_millis(25);
-const TABLE_HOLD: Duration = Duration::from_millis(450);
+const TABLE_HOLD: Duration = Duration::from_millis(1500);
 /// A word, or a link, longer than this shows as it grows (a path, a URL, a `[` that opens no link).
 const HELD_WORD: usize = 32;
 const HELD_LINK: usize = 60;
@@ -5705,20 +5705,23 @@ mod tests {
     }
 
     #[test]
-    fn the_pixel_cat_gives_way_where_it_would_hide_something() {
-        let mut a = app(&["codex", "claude", "agy"]);
-        a.theme = Theme::named("siamese", crate::theme::Depth::TrueColor).unwrap();
+    fn the_cat_gives_way_where_it_would_hide_something() {
+        let a = app(&["codex", "claude", "agy"]);
+        let cat = mascot("idle")[0].clone();
+        let ears = cat[0].trim();
         let has = |rows: &[String], text: &str| rows.iter().any(|r| r.contains(text));
         let tall = plain(&a.panel(31, 30));
-        assert!(has(&tall, "▀") && has(&tall, "agy"), "{tall:#?}");
-        let short = plain(&a.panel(31, 14));
-        assert!(!has(&short, "▀") && has(&short, "agy") && !has(&short, "…"), "{short:#?}");
-        assert!(has(&plain(&a.splash(false, 30)), "▀"));
-        let small = a.splash(false, 10);
-        assert!(small.len() <= 10 && !has(&plain(&small), "▀") && has(&plain(&small), "in your own words"), "{small:?}");
-        assert_eq!(a.splash(false, 4).len(), 4, "no room for either cat: the words alone");
-        let rows = short.iter().position(|r| r == "AGENTS").map(|at| short.len() - at).expect("the agents");
-        assert_eq!(plain(&a.panel(31, rows))[0], "AGENTS", "no room for either cat: the status alone");
+        assert!(has(&tall, ears) && has(&tall, "agy"), "{tall:#?}");
+        // the status under the cat: AGENTS and a row each
+        let status = tall.len() - tall.iter().position(|r| r == "AGENTS").expect("the agents");
+        assert!(has(&plain(&a.panel(31, cat.len() + 1 + status)), ears), "room for the cat, its gap and the status");
+        let short = plain(&a.panel(31, cat.len() + status));
+        assert!(!has(&short, ears) && has(&short, "agy") && !has(&short, "…"), "{short:#?}");
+        assert_eq!(short[0], "AGENTS", "no room for the cat: the status alone");
+        let words = a.splash(false, 0).len();
+        assert!(has(&plain(&a.splash(false, cat.len() + words)), ears));
+        let small = plain(&a.splash(false, cat.len() + words - 1));
+        assert!(small.len() == words && !has(&small, ears) && has(&small, "in your own words"), "{small:?}");
     }
 
     #[test]
