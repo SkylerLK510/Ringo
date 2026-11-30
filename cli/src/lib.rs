@@ -883,6 +883,51 @@ fn fmt_k(n: u64) -> String {
     format!("{:.1}k", n as f64 / 1e3)
 }
 
+/// An earlier turn that changed files often shows big pieces of that code in its reply as well, and later turns may
+/// have changed it since. The inline record leaves out each fenced block of such a reply past 40 lines or 1,600 bytes,
+/// with a line where it was; everything else is kept byte for byte. The whole record keeps the reply as it was, and the
+/// inline record is then not complete, so the agent is told where the whole one is (`record_full`).
+fn elide_code_blocks(reply: &str) -> String {
+    // a fence: three or more backticks or tildes, as Markdown opens a code block
+    let fence = |line: &str| -> Option<(char, usize)> {
+        let text = line.trim_start();
+        let c = text.chars().next().filter(|c| *c == '`' || *c == '~')?;
+        let n = text.chars().take_while(|x| *x == c).count();
+        (n >= 3).then_some((c, n))
+    };
+    if !reply.contains("```") && !reply.contains("~~~") {
+        return reply.to_string();
+    }
+    let lines: Vec<&str> = reply.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(reply.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let Some((c, n)) = fence(lines[i]) else {
+            out.push_str(lines[i]);
+            i += 1;
+            continue;
+        };
+        // it closes on the same character, at least as many and nothing else; one that never closes is kept as it is
+        let close = (i + 1..lines.len()).find(|&k| {
+            let text = lines[k].trim();
+            text.len() >= n && text.chars().all(|x| x == c)
+        });
+        let Some(close) = close else {
+            lines[i..].iter().for_each(|line| out.push_str(line));
+            break;
+        };
+        let body = &lines[i + 1..close];
+        if body.len() > 40 || body.iter().map(|line| line.len()).sum::<usize>() > 1600 {
+            let end = &lines[close][lines[close].trim_end_matches(['\r', '\n']).len()..]; // its own line end
+            out.push_str(&format!("[a {}-line code block is left out here; the whole reply is in the record]{end}", body.len()));
+        } else {
+            lines[i..=close].iter().for_each(|line| out.push_str(line));
+        }
+        i = close + 1;
+    }
+    out
+}
+
 /// A conversation `ringo --resume` can go on with: its file, when it was kept and the owner's latest message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Kept {
@@ -2300,7 +2345,12 @@ impl Session {
             let said = j.title_full.trim();
             let mut part = format!("#{} · the owner to {who}: {}\n", j.id, if full { said.to_string() } else { cut(said, 4000) });
             let reply = j.reply();
-            let reply = reply.trim();
+            // an earlier turn that changed files: its big code blocks go, in the inline record only (elide_code_blocks)
+            let reply = match !full && !j.changed.is_empty() && turns.last().is_some_and(|last| last.id != j.id) {
+                true => elide_code_blocks(reply.trim()),
+                false => reply.trim().to_string(),
+            };
+            let reply = reply.as_str();
             part += &match &j.status {
                 Status::Done if full => format!("{who}: {reply}\n"),
                 Status::Done if whole => format!("{who}: {}\n", cut(reply, 6000)),
@@ -6171,5 +6221,45 @@ mod tests {
         s.end_with(id, Status::Done, "done".into());
         let row = last_usage_row(&s);
         assert!(row.get("record_inline_bytes").is_none() && row.get("record_whole_bytes").is_none(), "{row}");
+    }
+
+    #[test]
+    fn an_earlier_edited_turns_big_code_blocks_leave_the_inline_record_only() {
+        let small: String = (0..12).map(|i| format!("    let x_{i} = compute({i});\n")).collect();
+        let small_reply = format!("Updated the helper:\n\n```rust\n{small}```\n\nAll tests pass.");
+        assert_eq!(elide_code_blocks(&small_reply), small_reply);
+        let large: String = (0..65).map(|i| format!("    let step_{i:02} = transform_stage(input, {i}); // stage {i}\n")).collect();
+        let large_reply = format!("Refactored the handler:\n\n```rust\n{large}```\n\nVerified with cargo test.");
+        assert_eq!(elide_code_blocks(&large_reply),
+                   "Refactored the handler:\n\n[a 65-line code block is left out here; the whole reply is in the record]\n\nVerified with cargo test.");
+        // A longer fence holds a shorter one: kept whole when small, left out whole when big.
+        let nested = "Example:\n````md\n```rust\nfn a() {}\n```\n````\nend";
+        assert_eq!(elide_code_blocks(nested), nested);
+        let nested_big = format!("Example:\n````md\n```rust\n{large}```\n````\nend");
+        assert_eq!(elide_code_blocks(&nested_big), "Example:\n[a 67-line code block is left out here; the whole reply is in the record]\nend");
+        // Tildes, line ends and a block that never closes are kept as they were.
+        let tilde = format!("a\r\n~~~\r\n{large}~~~\r\nb ~~~ c\r\n```\r\nopen");
+        assert_eq!(elide_code_blocks(&tilde), "a\r\n[a 65-line code block is left out here; the whole reply is in the record]\r\nb ~~~ c\r\n```\r\nopen");
+        let crlf = "kept\r\n```\r\nsmall\r\n```\r\n";
+        assert_eq!(elide_code_blocks(crlf), crlf);
+
+        // In the record: only an earlier turn that changed files loses its big blocks, and only inline.
+        let mut s = record_session();
+        let mut turns = Vec::new();
+        for (t, changed) in [(1, true), (2, false), (3, true)] {
+            let id = record_turn(&mut s, &format!("turn {t}"));
+            fs::write(s.jobs[id - 1].dir.join("reply.md"), &large_reply).unwrap();
+            if changed {
+                s.jobs[id - 1].changed = vec![format!("src/stage_{t}.rs")];
+            }
+            turns.push(id);
+        }
+        let jobs: Vec<&Job> = s.jobs.iter().collect();
+        let (inline, whole, complete) = s.record_full(&jobs, 32_000);
+        let pointer = "[a 65-line code block is left out here; the whole reply is in the record]";
+        assert_eq!(inline.matches(pointer).count(), 1, "{inline}");
+        assert_eq!(inline.matches("let step_64").count(), 2, "the unchanged turn and the newest keep theirs: {inline}");
+        assert_eq!(whole.matches("let step_64").count(), 3);
+        assert!(!complete, "a left-out block links the whole record");
     }
 }
