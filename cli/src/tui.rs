@@ -797,8 +797,12 @@ fn clean(text: &str) -> String {
 /// A reply still being written, its last line's open `code` or **bold** closed: shown as it will end up instead of
 /// showing the marks and then changing when they close (two of a real reply's 81 frames did). A mark with nothing
 /// after it yet is left out until its text comes. Inside a code block nothing changes. The whole reply replaces it.
-fn closed(mut text: String) -> String {
+fn closed(text: String) -> String {
     let fenced = text.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1;
+    closed_with(text, fenced)
+}
+
+fn closed_with(mut text: String, fenced: bool) -> String {
     let last = text.rsplit('\n').next().unwrap_or("");
     let odd = |line: &str, mark: &str| line.matches(mark).count() % 2 == 1;
     // bold is counted outside the line's code spans: `2 ** 3` opens nothing
@@ -817,7 +821,7 @@ fn closed(mut text: String) -> String {
 /// How long the word being written waits for its end before it shows anyway, and a table for its last row: a
 /// reply's pieces come tens of milliseconds apart, so a pause this long is the agent stopping to think or to work.
 const WORD_HOLD: Duration = Duration::from_millis(25);
-const TABLE_HOLD: Duration = Duration::from_millis(450);
+const TABLE_HOLD: Duration = Duration::from_millis(1500);
 /// A word, or a link, longer than this shows as it grows (a path, a URL, a `[` that opens no link).
 const HELD_WORD: usize = 32;
 const HELD_LINK: usize = 60;
@@ -836,7 +840,10 @@ const HELD_LINK: usize = 60;
 fn steady(text: &str, age: Duration, floor: usize) -> (String, usize, Option<Duration>) {
     let fenced = text.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1;
     let (mut keep, mut again, mut note) = (text.len(), None, String::new());
-    if !fenced && age < TABLE_HOLD {
+    // Fast-path: skip allocating `lines` unless the last non-empty line actually looks like a table row.
+    let tail_is_table = text.strip_suffix('\n').unwrap_or(text).rsplit('\n').next()
+        .is_some_and(|l| l.trim_start().starts_with('|'));
+    if !fenced && age < TABLE_HOLD && tail_is_table {
         // the lines at the end that start a table's rows; an empty line being started is not yet a line
         let mut lines: Vec<&str> = text.split('\n').collect();
         let open = lines.last().is_some_and(|l| !l.is_empty());
@@ -880,7 +887,11 @@ fn steady(text: &str, age: Duration, floor: usize) -> (String, usize, Option<Dur
             }
         }
     }
-    let shown = closed(text[..keep].to_string());
+    let shown = if keep == text.len() {
+        closed_with(text.to_string(), fenced)
+    } else {
+        closed(text[..keep].to_string())
+    };
     let shown = match (note.is_empty(), shown.trim().is_empty()) {
         (true, _) => shown,
         (false, true) => note,
@@ -1056,6 +1067,72 @@ fn fit(line: &Line<'static>, width: usize, indent: usize) -> Vec<Line<'static>> 
             Line::from(spans)
         })
         .collect()
+}
+
+/// The start of the last top-level block, as the Markdown parser itself sees the text, that follows a blank line
+/// at least 512 bytes in: everything before it is whole blocks the rest cannot change, so `markdown(prefix)` + a
+/// blank row + `markdown(tail)` is `markdown(text)`. None for short text, or text with a link reference definition
+/// (one defined anywhere changes links everywhere). Parsing is cheap next to laying the rows out, which the cache
+/// saves; a line scan instead missed `~~~` fences and HTML blocks that run across blank lines.
+fn safe_markdown_split(text: &str) -> Option<usize> {
+    use pulldown_cmark::{Event, Options, Parser};
+    if text.len() < 1024 || text.contains("]:") {
+        return None;
+    }
+    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let (mut depth, mut last) = (0usize, None);
+    for (event, range) in Parser::new_ext(text, opts).into_offset_iter() {
+        match event {
+            Event::Start(_) => {
+                if depth == 0 && range.start >= 512 && text[..range.start].ends_with("\n\n") {
+                    last = Some(range.start);
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    last
+}
+
+/// Cached wrapper around `markdown()` that memoizes completed top-level prefix blocks during streaming: a frame
+/// re-lays only the blocks after the split, though it still parses the text and compares the prefix (linear, not
+/// constant, per frame).
+fn markdown_cached(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    use std::cell::RefCell;
+    thread_local! {
+        static PREFIX_CACHE: RefCell<Vec<(usize, &'static str, String, Vec<Line<'static>>)>> = const { RefCell::new(Vec::new()) };
+    }
+    let Some(split) = safe_markdown_split(text) else {
+        return markdown(text, width, theme);
+    };
+    let prefix = &text[..split];
+    let tail = text[split..].trim_start_matches('\n');
+    if tail.is_empty() {
+        return markdown(text, width, theme);
+    }
+    let mut out = PREFIX_CACHE.with(|c| {
+        let cache = c.borrow();
+        cache.iter().rev().find(|(w, name, p, _)| *w == width && *name == theme.name && p == prefix)
+            .map(|(_, _, _, rows)| rows.clone())
+    }).unwrap_or_else(|| {
+        let rendered = markdown(prefix, width, theme);
+        PREFIX_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            if cache.len() >= 16 {
+                cache.remove(0);
+            }
+            cache.push((width, theme.name, prefix.to_string(), rendered.clone()));
+        });
+        rendered
+    });
+    let tail_rows = markdown(tail, width, theme);
+    if !out.is_empty() && !tail_rows.is_empty() && !out.last().is_some_and(|l| l.spans.is_empty()) {
+        out.push(Line::default());
+    }
+    out.extend(tail_rows);
+    out
 }
 
 /// An agent's markdown reply as rows of at most `width` columns: headings, emphasis and code styled, list items and
@@ -1455,7 +1532,7 @@ impl Out {
     fn rows(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         match self {
             Out::Line(line, indent) => fit(line, width, *indent),
-            Out::Reply(text) => markdown(text, width.saturating_sub(2), theme).into_iter()
+            Out::Reply(text) => markdown_cached(text, width.saturating_sub(2), theme).into_iter()
                 .map(|mut line| {
                     line.spans.insert(0, Span::raw("  "));
                     line
@@ -5622,20 +5699,23 @@ mod tests {
     }
 
     #[test]
-    fn the_pixel_cat_gives_way_where_it_would_hide_something() {
-        let mut a = app(&["codex", "claude", "agy"]);
-        a.theme = Theme::named("siamese", crate::theme::Depth::TrueColor).unwrap();
+    fn the_cat_gives_way_where_it_would_hide_something() {
+        let a = app(&["codex", "claude", "agy"]);
+        let cat = mascot("idle")[0].clone();
+        let ears = cat[0].trim();
         let has = |rows: &[String], text: &str| rows.iter().any(|r| r.contains(text));
         let tall = plain(&a.panel(31, 30));
-        assert!(has(&tall, "▀") && has(&tall, "agy"), "{tall:#?}");
-        let short = plain(&a.panel(31, 14));
-        assert!(!has(&short, "▀") && has(&short, "agy") && !has(&short, "…"), "{short:#?}");
-        assert!(has(&plain(&a.splash(false, 30)), "▀"));
-        let small = a.splash(false, 10);
-        assert!(small.len() <= 10 && !has(&plain(&small), "▀") && has(&plain(&small), "in your own words"), "{small:?}");
-        assert_eq!(a.splash(false, 4).len(), 4, "no room for either cat: the words alone");
-        let rows = short.iter().position(|r| r == "AGENTS").map(|at| short.len() - at).expect("the agents");
-        assert_eq!(plain(&a.panel(31, rows))[0], "AGENTS", "no room for either cat: the status alone");
+        assert!(has(&tall, ears) && has(&tall, "agy"), "{tall:#?}");
+        // the status under the cat: AGENTS and a row each
+        let status = tall.len() - tall.iter().position(|r| r == "AGENTS").expect("the agents");
+        assert!(has(&plain(&a.panel(31, cat.len() + 1 + status)), ears), "room for the cat, its gap and the status");
+        let short = plain(&a.panel(31, cat.len() + status));
+        assert!(!has(&short, ears) && has(&short, "agy") && !has(&short, "…"), "{short:#?}");
+        assert_eq!(short[0], "AGENTS", "no room for the cat: the status alone");
+        let words = a.splash(false, 0).len();
+        assert!(has(&plain(&a.splash(false, cat.len() + words)), ears));
+        let small = plain(&a.splash(false, cat.len() + words - 1));
+        assert!(small.len() == words && !has(&small, ears) && has(&small, "in your own words"), "{small:?}");
     }
 
     #[test]
@@ -7424,5 +7504,23 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         stats("a frame of it with nothing new", us, String::new());
         a.s.shutdown();
         let _ = std::fs::remove_file(&fake);
+    }
+
+    #[test]
+    fn a_long_reply_renders_the_same_with_its_settled_blocks_cached() {
+        let theme = Theme::named("siamese", crate::theme::Depth::TrueColor).unwrap();
+        let pad = "A paragraph that is long enough to put the next block past the cached prefix's floor. ".repeat(8);
+        // blocks that run across a blank line: a split there would render their rest as something else
+        for block in ["~~~\ncode line\n\n# still code\n~~~", "````\n```\nnot the end\n\n# still code\n````",
+                      "<pre>\nline\n\n# still pre\n</pre>", "- item\n\n  its second paragraph\n\n- next item",
+                      "> a quote\n\n> and more of it", "| a | b |\n|---|---|\n| 1 | 2 |"] {
+            let text = format!("{pad}\n\n{block}\n\n{pad}\n\nThe end.");
+            assert!(safe_markdown_split(&text).is_some(), "the cache is used: {block:?}");
+            for width in [40, 100] {
+                assert_eq!(markdown_cached(&text, width, &theme), markdown(&text, width, &theme), "{block:?} at {width}");
+            }
+        }
+        let inside = format!("{pad}\n\n~~~\n{pad}\n\n{pad}\n~~~\n");
+        assert_eq!(safe_markdown_split(&inside), Some(pad.len() + 2), "at the fence's start, never inside it");
     }
 }
