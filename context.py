@@ -534,14 +534,58 @@ def outline(rows, spans, python):
     return '\n'.join(lines) + '\n'
 
 
+def _expand_to_enclosing_def(rows, spans, points, python, width, max_up=60):
+    """When an edited line sits inside a long function (>width lines below its definition header),
+    extend that span upward (by at most max_up lines above the edit) so the edited function's
+    signature is never chopped off. Unedited neighboring functions at window edges are left alone."""
+    if not spans or width <= 0:
+        return spans
+    extras = {}
+    for p in points:
+        if p < 1 or p > len(rows):
+            continue
+        line = rows[p - 1]
+        if not line.strip() or text_symbols([], [line]) or (python and PY_DEF.match(line)):
+            continue
+        p_indent = len(line) - len(line.lstrip(' \t'))
+        if p_indent == 0:
+            continue
+        lo = max(1, p - max_up)
+        for i in range(p - 1, lo - 1, -1):
+            row = rows[i - 1]
+            if not row.strip():
+                continue
+            if len(row) - len(row.lstrip(' \t')) < p_indent and (text_symbols([], [row]) or (python and PY_DEF.match(row))):
+                if i < p - width:
+                    extras[p] = i
+                break
+    if not extras:
+        return spans
+    expanded = []
+    for a, b in spans:
+        start = a
+        for p, def_line in extras.items():
+            if a <= p <= b and def_line < start:
+                start = def_line
+        if expanded and start <= expanded[-1][1] + 1:
+            expanded[-1] = (expanded[-1][0], max(expanded[-1][1], b))
+        else:
+            expanded.append((start, b))
+    return expanded
+
+
 def changed_windows(path, rows, points, width):
     """(block text after the label, shown spans 'a-b') of a large changed file: windows of +-width lines around each
-    changed line and the outline of the definitions outside them. rows are the file's lines, long ones already cut."""
+    changed line (expanded to enclosing definition headers for long edited functions) and the outline of the definitions
+    outside them. rows are the file's lines, long ones already cut."""
     count = len(rows)
-    spans = spans_around(count, {min(max(n, 1), count) for n in points}, width)
+    python = path.endswith('.py')
+    clamped = {min(max(n, 1), count) for n in points}
+    spans = spans_around(count, clamped, width)
+    spans = _expand_to_enclosing_def(rows, spans, clamped, python, width)
     head = (f'(windowed: {count} lines at head; shown: \u00b1{width} lines around each change and the outline below; '
             'other lines are unchanged since the merge base)\n')
-    return (head + ''.join(span_text(rows, a, b) for a, b in spans) + outline(rows, spans, path.endswith('.py')),
+    return (head + ''.join(span_text(rows, a, b) for a, b in spans) + outline(rows, spans, python),
             [f'{a}-{b}' for a, b in spans])
 
 

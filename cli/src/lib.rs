@@ -368,6 +368,15 @@ pub enum Tier {
 impl Tier {
     pub const ALL: [Tier; 4] = [Tier::Quick, Tier::Standard, Tier::Deep, Tier::Ultra];
 
+    /// Per-call pipeline timeout in seconds: gives deeper reasoning tiers room to finish long runs.
+    pub fn pipeline_timeout_secs(self) -> &'static str {
+        match self {
+            Tier::Quick | Tier::Standard => "180",
+            Tier::Deep => "300",
+            Tier::Ultra => "480",
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Tier::Quick => "quick",
@@ -881,6 +890,50 @@ pub struct Session {
 /// Tokens as a log line says them: 12.3k.
 fn fmt_k(n: u64) -> String {
     format!("{:.1}k", n as f64 / 1e3)
+}
+
+/// Replaces large (>40 line or >1,600 byte) fenced code blocks in an earlier turn's inline handoff reply when that
+/// turn already edited files on disk (`changed`), saving uncached handoff tokens and avoiding stale-code drift.
+pub(crate) fn elide_stale_code_blocks(reply: &str, changed: &[String]) -> String {
+    if !reply.contains("```") || changed.is_empty() {
+        return reply.to_string();
+    }
+    let files = changed.iter().take(4).map(String::as_str).collect::<Vec<_>>().join(", ");
+    let suffix = if changed.len() > 4 { format!(" (+{} more)", changed.len() - 4) } else { String::new() };
+    let mut out = String::with_capacity(reply.len().min(4096));
+    let mut lines = reply.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.trim_start().starts_with("```") {
+            let mut block = Vec::new();
+            let mut bytes = 0usize;
+            let mut closed = false;
+            for inner in lines.by_ref() {
+                if inner.trim_start().starts_with("```") {
+                    closed = true;
+                    break;
+                }
+                bytes += inner.len() + 1;
+                block.push(inner);
+            }
+            if closed && (block.len() > 40 || bytes > 1600) {
+                out.push_str(&format!("[code block omitted ({} lines) — current code is on disk in {files}{suffix}]\n", block.len()));
+            } else {
+                out.push_str(line);
+                out.push('\n');
+                for b in block {
+                    out.push_str(b);
+                    out.push('\n');
+                }
+                if closed {
+                    out.push_str("```\n");
+                }
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// A conversation `ringo --resume` can go on with: its file, when it was kept and the owner's latest message.
@@ -2294,8 +2347,14 @@ impl Session {
             let who = match j.kind { Kind::Agent { agent, .. } => agent.name(), Kind::Ringo { .. } => "ringo" };
             let said = j.title_full.trim();
             let mut part = format!("#{} · the owner to {who}: {}\n", j.id, if full { said.to_string() } else { cut(said, 4000) });
-            let reply = j.reply();
-            let reply = reply.trim();
+            let raw_reply = j.reply();
+            let raw_reply = raw_reply.trim();
+            let trimmed_reply = if !full && !j.changed.is_empty() {
+                elide_stale_code_blocks(raw_reply, &j.changed)
+            } else {
+                raw_reply.to_string()
+            };
+            let reply = trimmed_reply.as_str();
             part += &match &j.status {
                 Status::Done if full => format!("{who}: {reply}\n"),
                 Status::Done if whole => format!("{who}: {}\n", cut(reply, 6000)),
@@ -3232,8 +3291,9 @@ impl Session {
     }
 
     fn review_args(&self, repo: &Path, base: &str, head: &str, dir: &Path, pr: Option<&Path>, backend: &str) -> Vec<OsString> {
+        let timeout = self.tier.pipeline_timeout_secs();
         let mut args: Vec<OsString> = vec!["review".into(), "--repo".into(), repo.into()];
-        args.extend(["--base", base, "--head", head, "--backend", backend, "--timeout", "180"].map(Into::into));
+        args.extend(["--base", base, "--head", head, "--backend", backend, "--timeout", timeout].map(Into::into));
         if let Some(pr) = pr {
             args.extend(["--pr-text".into(), pr.into()]);
         }
@@ -3245,8 +3305,9 @@ impl Session {
     pub fn design(&mut self, brief: &str) -> Result<usize, String> {
         let dir = self.next_dir()?;
         fs::write(dir.join("brief.md"), brief).map_err(|e| e.to_string())?;
+        let timeout = self.tier.pipeline_timeout_secs();
         let mut args: Vec<OsString> = vec!["design".into(), "--input".into(), dir.join("brief.md").into()];
-        args.extend(["--backend", &self.backend, "--timeout", "180"].map(Into::into));
+        args.extend(["--backend", &self.backend, "--timeout", timeout].map(Into::into));
         args.extend(["--trace".into(), dir.join("trace").into(), "--out".into(), dir.join("reply.md").into()]);
         self.launch_ringo(brief, args, dir.join("trace"))
     }
