@@ -18,6 +18,7 @@ pub mod task_check;
 
 pub mod images;
 pub mod turn_policy;
+pub mod warm;
 use parse::{Note, Parser, Permission, Style, Tokens};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -41,18 +42,18 @@ const EVENTS_LOG_MARKER: &str = r#"{"ringo":"events.jsonl reached its size cap; 
 /// A turn's raw event log under an aggregate byte budget. The first record that would pass the budget ends the log
 /// with one marker line (room is kept for it), so a capped log never has a silent gap that reads like a whole
 /// stream; nothing is written after it. The turn itself goes on either way.
-struct EventLog<W: Write> {
+pub(crate) struct EventLog<W: Write> {
     out: Option<W>,
     logged: u64,
     cap: u64,
 }
 
 impl<W: Write> EventLog<W> {
-    fn new(out: Option<W>, cap: u64) -> Self {
+    pub(crate) fn new(out: Option<W>, cap: u64) -> Self {
         EventLog { out, logged: 0, cap }
     }
 
-    fn write(&mut self, line: &str) {
+    pub(crate) fn write(&mut self, line: &str) {
         let Some(out) = self.out.as_mut() else { return };
         let need = line.len() as u64 + 1;
         if self.logged + need + EVENTS_LOG_MARKER.len() as u64 + 1 <= self.cap {
@@ -718,21 +719,21 @@ pub struct JobUsage {
 /// that keeps retrying and then goes quiet is still stopped (`Session::check_retry_stalls`); `stalled` is the message
 /// the output thread ends the job with.
 #[derive(Default)]
-struct RetryWatch {
-    since: Option<Instant>,
-    last: String,
-    stalled: Option<String>,
+pub(crate) struct RetryWatch {
+    pub(crate) since: Option<Instant>,
+    pub(crate) last: String,
+    pub(crate) stalled: Option<String>,
     /// The output thread is about to reap the process: from here on its pid may be reused, so nothing may signal it.
-    done: bool,
+    pub(crate) done: bool,
 }
 
 /// How many of the owner's lines went to a running turn, and whether its stdin has closed: the sender and the reader
 /// take the same lock, so a line is either written before the close (and the reader waits until the agent has taken
 /// it in) or refused, to go as the next turn. None is lost.
 #[derive(Default)]
-struct Gate {
-    sent: usize,
-    closed: bool,
+pub(crate) struct Gate {
+    pub(crate) sent: usize,
+    pub(crate) closed: bool,
 }
 
 /// Something a job adds to the conversation.
@@ -871,6 +872,10 @@ pub struct Session {
     rx: Receiver<Event>,
     /// Holds the computer awake while a model call runs (`awake`); off in tests and with RINGO_KEEP_AWAKE=0.
     awake: Option<awake::KeepAwake<awake::System>>,
+    /// Warm persistent `claude` and `codex app-server` subprocesses (guarded by config fingerprint, sleep/wake, and reset).
+    warm: warm::WarmPool,
+    /// Pending warm-session reset notices to attach to an agent's next job log.
+    warm_notes: HashMap<Agent, String>,
 }
 
 /// Tokens as a log line says them: 12.3k.
@@ -1334,7 +1339,8 @@ impl Session {
                      usage_so_far: HashMap::new(), usage_synced: HashSet::new(), mode: Mode::Ask, tier: Tier::Standard, web_access: true, paused_connectors: Vec::new(), root: resolved(root), claude_limits: None, codex_limits: None, awake_note: None, always_ask, allowed: BTreeSet::new(),
                      routed: VecDeque::new(), tx, rx,
                      awake: (!cfg!(test) && !awake::disabled(std::env::var("RINGO_KEEP_AWAKE").ok().as_deref()))
-                         .then(|| awake::KeepAwake::new(awake::System::new(is_wsl()))) })
+                         .then(|| awake::KeepAwake::new(awake::System::new(is_wsl()))),
+                     warm: warm::WarmPool::new(), warm_notes: HashMap::new() })
     }
 
     pub fn running(&self) -> usize {
@@ -1606,6 +1612,13 @@ impl Session {
     /// its program keeps: for what that one holds on to, as its model does (checked live, Claude Code 2.1.322 and
     /// codex-cli 0.167.0: resumed with no model named, each ran the model it was last given). False when it had none.
     pub fn start_over(&mut self, agent: Agent) -> bool {
+        // Claude's persistent stream-json process is bound to its single session ID, so a session reset recycles it.
+        // Codex app-server is natively multi-thread (`thread/start`), so it stays warm across resets.
+        if agent.spec().adapter == Adapter::Claude
+            && let Some(note) = self.warm.recycle(agent, "session reset")
+        {
+            self.warm_notes.insert(agent, note);
+        }
         let Some(old) = self.threads.remove(&agent) else { return false };
         self.usage_so_far.remove(&(agent, old.clone()));
         self.usage_synced.remove(&(agent, old));
@@ -2676,7 +2689,7 @@ impl Session {
             job.fresh_thread = resume.is_none();
             job.sent_bytes = sent.len() as u64;
         }
-        let (mut input, mut turn) = (Some(sent.clone()), None);
+        let (mut input, mut turn, mut warm_payload) = (Some(sent.clone()), None, None::<String>);
         let style = match spec.adapter {
             #[cfg(feature = "turnrun")]
             Adapter::Codex if self.trial_broker.is_some() => {
@@ -2790,10 +2803,11 @@ impl Session {
                     }
                     None => "thread/start",
                 };
+                let thread_req = serde_json::json!({"id": 2, "method": method, "params": thread});
                 let hello = serde_json::json!({"id": 1, "method": "initialize",
                                                "params": {"clientInfo": {"name": "ringo", "version": env!("CARGO_PKG_VERSION")}}});
-                input = Some(format!("{hello}\n{}\n{}\n", serde_json::json!({"method": "initialized"}),
-                                     serde_json::json!({"id": 2, "method": method, "params": thread})));
+                input = Some(format!("{hello}\n{}\n{thread_req}\n", serde_json::json!({"method": "initialized"})));
+                warm_payload = Some(format!("{thread_req}\n"));
                 // The effort goes with every turn, as well as in `-c` above. turn/start takes `effort` ("Override the
                 // reasoning effort for this turn and subsequent turns", codex-cli 0.170.0's schema), and it sticks:
                 // checked live, after a turn with effort `high` a new app-server process that resumed the thread
@@ -3110,7 +3124,37 @@ impl Session {
             Some(default) => parser.with_effort_default(default),
             None => parser,
         }.resuming(resume.is_some());
-        if let Err(e) = self.spawn(id, cmd, parser, input, None) {
+        if let Some(note) = self.warm_notes.remove(&agent) {
+            self.jobs[id - 1].push_log(note);
+        }
+        #[cfg(feature = "turnrun")]
+        let broker_active = self.trial_broker.is_some();
+        #[cfg(not(feature = "turnrun"))]
+        let broker_active = false;
+        let warm_eligible = !write && !broker_active && warm::enabled() && matches!(spec.adapter, Adapter::Codex | Adapter::Claude);
+        let launched = if warm_eligible && let Some(init_stdin) = input.clone() {
+            let key = warm::WarmKey {
+                agent,
+                cwd: cwd.clone(),
+                program: self.program(agent),
+                mode: self.mode,
+                tier: self.tier,
+                model: chosen_model.clone(),
+                web_access: self.web_access,
+                connectors,
+                edits,
+                can_ask: !self.peers.is_empty(),
+            };
+            let reuse_payload = match spec.adapter {
+                Adapter::Codex => warm_payload,
+                Adapter::Claude => resume.is_some().then_some(init_stdin.clone()),
+                _ => None,
+            };
+            self.spawn_warm(id, key, reuse_payload, cmd, parser, init_stdin)
+        } else {
+            self.spawn(id, cmd, parser, input, None)
+        };
+        if let Err(e) = launched {
             // the agent never got this turn's handoff, so its next turn is told those turns again
             self.roll_back_turn(id, agent, heard, untold);
             return Err(e);
@@ -3266,6 +3310,58 @@ impl Session {
         let dir = self.next_dir()?;
         let args = vec!["work".into(), "--spec".into(), spec.into(), "--out".into(), dir.join("work").into()];
         self.launch_ringo(&format!("work {}", spec.display()), args, dir.join("work"))
+    }
+
+    fn spawn_warm(
+        &mut self,
+        id: usize,
+        key: warm::WarmKey,
+        reuse_payload: Option<String>,
+        cmd: Command,
+        parser: Parser,
+        initial_stdin: String,
+    ) -> Result<(), String> {
+        let job = &self.jobs[id - 1];
+        let turn = warm::WarmTurn {
+            id,
+            dir: job.dir.clone(),
+            parser,
+            gate: job.gate.clone(),
+            watch: job.retry.clone(),
+            cancel: job.cancel.clone(),
+            tx: self.tx.clone(),
+        };
+        let turn = if let Some(payload) = reuse_payload {
+            match self.warm.try_reuse(&key, payload, turn) {
+                Ok((pid, stdin_tx)) => {
+                    self.jobs[id - 1].pid = Some(pid);
+                    self.jobs[id - 1].input = Some(stdin_tx);
+                    return Ok(());
+                }
+                Err((warn, turn)) => {
+                    if let Some(msg) = warn {
+                        self.jobs[id - 1].push_log(msg);
+                    }
+                    turn
+                }
+            }
+        } else {
+            if let Some(msg) = self.warm.recycle(key.agent, "fresh session") {
+                self.jobs[id - 1].push_log(msg);
+            }
+            turn
+        };
+        match self.warm.spawn(key, cmd, initial_stdin, turn) {
+            Ok((pid, stdin_tx)) => {
+                self.jobs[id - 1].pid = Some(pid);
+                self.jobs[id - 1].input = Some(stdin_tx);
+                Ok(())
+            }
+            Err(reason) => {
+                self.end(id, Status::Failed(reason.clone()));
+                Err(reason)
+            }
+        }
     }
 
     fn spawn(&mut self, id: usize, mut cmd: Command, mut parser: Parser, stdin: Option<String>, trace: Option<PathBuf>)
