@@ -797,8 +797,12 @@ fn clean(text: &str) -> String {
 /// A reply still being written, its last line's open `code` or **bold** closed: shown as it will end up instead of
 /// showing the marks and then changing when they close (two of a real reply's 81 frames did). A mark with nothing
 /// after it yet is left out until its text comes. Inside a code block nothing changes. The whole reply replaces it.
-fn closed(mut text: String) -> String {
+fn closed(text: String) -> String {
     let fenced = text.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1;
+    closed_with(text, fenced)
+}
+
+fn closed_with(mut text: String, fenced: bool) -> String {
     let last = text.rsplit('\n').next().unwrap_or("");
     let odd = |line: &str, mark: &str| line.matches(mark).count() % 2 == 1;
     // bold is counted outside the line's code spans: `2 ** 3` opens nothing
@@ -836,7 +840,10 @@ const HELD_LINK: usize = 60;
 fn steady(text: &str, age: Duration, floor: usize) -> (String, usize, Option<Duration>) {
     let fenced = text.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1;
     let (mut keep, mut again, mut note) = (text.len(), None, String::new());
-    if !fenced && age < TABLE_HOLD {
+    // Fast-path: skip allocating `lines` unless the last non-empty line actually looks like a table row.
+    let tail_is_table = text.strip_suffix('\n').unwrap_or(text).rsplit('\n').next()
+        .is_some_and(|l| l.trim_start().starts_with('|'));
+    if !fenced && age < TABLE_HOLD && tail_is_table {
         // the lines at the end that start a table's rows; an empty line being started is not yet a line
         let mut lines: Vec<&str> = text.split('\n').collect();
         let open = lines.last().is_some_and(|l| !l.is_empty());
@@ -880,7 +887,11 @@ fn steady(text: &str, age: Duration, floor: usize) -> (String, usize, Option<Dur
             }
         }
     }
-    let shown = closed(text[..keep].to_string());
+    let shown = if keep == text.len() {
+        closed_with(text.to_string(), fenced)
+    } else {
+        closed(text[..keep].to_string())
+    };
     let shown = match (note.is_empty(), shown.trim().is_empty()) {
         (true, _) => shown,
         (false, true) => note,
@@ -1056,6 +1067,78 @@ fn fit(line: &Line<'static>, width: usize, indent: usize) -> Vec<Line<'static>> 
             Line::from(spans)
         })
         .collect()
+}
+
+/// Finds the last safe top-level `\n\n` boundary where `markdown(prefix)` + blank line + `markdown(tail)` is
+/// identical to `markdown(text)`, turning long streaming replies from O(N^2) into O(1) per frame.
+fn safe_markdown_split(text: &str) -> Option<usize> {
+    if text.len() < 1024 || text.contains("]: ") || text.contains("]:\t") {
+        return None;
+    }
+    let mut in_fence = false;
+    let mut last_safe: Option<usize> = None;
+    let mut offset = 0;
+    let lines: Vec<&str> = text.split('\n').collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+        }
+        let next_offset = offset + line.len() + usize::from(idx + 1 < lines.len());
+        if !in_fence && line.is_empty() && idx > 0 && idx + 1 < lines.len() {
+            let prev = lines[idx - 1].trim_start();
+            let next = lines[idx + 1];
+            let next_t = next.trim_start();
+            let is_cont = next.starts_with(' ') || next.starts_with('\t')
+                || next_t.starts_with("- ") || next_t.starts_with("* ") || next_t.starts_with("+ ")
+                || next_t.starts_with('>') || next_t.starts_with('|')
+                || next_t.chars().take_while(|c| c.is_ascii_digit()).count() > 0 && next_t.contains(". ");
+            let prev_cont = prev.starts_with('|') || prev.starts_with('>')
+                || prev.starts_with("- ") || prev.starts_with("* ") || prev.starts_with("+ ");
+            if !prev.is_empty() && !next_t.is_empty() && !is_cont && !prev_cont {
+                last_safe = Some(offset);
+            }
+        }
+        offset = next_offset;
+    }
+    last_safe.filter(|&pos| pos >= 512 && pos + 2 < text.len())
+}
+
+/// Cached wrapper around `markdown()` that memoizes completed top-level prefix blocks during streaming.
+fn markdown_cached(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    use std::cell::RefCell;
+    thread_local! {
+        static PREFIX_CACHE: RefCell<Vec<(usize, &'static str, String, Vec<Line<'static>>)>> = const { RefCell::new(Vec::new()) };
+    }
+    let Some(split) = safe_markdown_split(text) else {
+        return markdown(text, width, theme);
+    };
+    let prefix = &text[..split];
+    let tail = text[split..].trim_start_matches('\n');
+    if tail.is_empty() {
+        return markdown(text, width, theme);
+    }
+    let mut out = PREFIX_CACHE.with(|c| {
+        let cache = c.borrow();
+        cache.iter().rev().find(|(w, name, p, _)| *w == width && *name == theme.name && p == prefix)
+            .map(|(_, _, _, rows)| rows.clone())
+    }).unwrap_or_else(|| {
+        let rendered = markdown(prefix, width, theme);
+        PREFIX_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            if cache.len() >= 16 {
+                cache.remove(0);
+            }
+            cache.push((width, theme.name, prefix.to_string(), rendered.clone()));
+        });
+        rendered
+    });
+    let tail_rows = markdown(tail, width, theme);
+    if !out.is_empty() && !tail_rows.is_empty() && !out.last().is_some_and(|l| l.spans.is_empty()) {
+        out.push(Line::default());
+    }
+    out.extend(tail_rows);
+    out
 }
 
 /// An agent's markdown reply as rows of at most `width` columns: headings, emphasis and code styled, list items and
@@ -1455,7 +1538,7 @@ impl Out {
     fn rows(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         match self {
             Out::Line(line, indent) => fit(line, width, *indent),
-            Out::Reply(text) => markdown(text, width.saturating_sub(2), theme).into_iter()
+            Out::Reply(text) => markdown_cached(text, width.saturating_sub(2), theme).into_iter()
                 .map(|mut line| {
                     line.spans.insert(0, Span::raw("  "));
                     line
