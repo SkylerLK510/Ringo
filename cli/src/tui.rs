@@ -627,6 +627,28 @@ fn fmt_until(secs: u64) -> String {
 /// How old the side panel's plan gauges may get before a turn's end reads them again.
 const LIMITS_FRESH: Duration = Duration::from_secs(600);
 
+/// The side panel's turn gauge: eight cells of the context the agent fills now against the size past which its next
+/// turn starts fresh (`ctx` of `limit`), or of the turn's fresh tokens at 12,500 a cell when no context is measured;
+/// whether it warns; its label; and the line under it, which tells only what the label does not (fresh tokens apart
+/// from cache reads, so a turn re-reading its cached context a call does not look like 100k of new tokens).
+fn turn_gauge(fresh: u64, cached: u64, ctx: u64, limit: u64) -> (usize, bool, String, Option<String>) {
+    let measured = ctx > 0 && limit > 0;
+    let (cells, warn, label) = if measured {
+        let pct = (ctx as f64 / limit as f64).min(1.0);
+        let cells = ((pct * 8.0).ceil() as usize).clamp(1, 8);
+        (cells, ctx.saturating_mul(100) >= limit.saturating_mul(85), format!(" {}/{} ctx", fmt_tokens(ctx), fmt_tokens(limit)))
+    } else {
+        ((fresh.div_ceil(12_500) as usize).min(8), fresh > 100_000, format!(" {} new", fmt_tokens(fresh)))
+    };
+    let breakdown = match (measured, cached > 0) {
+        (true, true) => Some(format!("{} new · {} cached", fmt_tokens(fresh), fmt_tokens(cached))),
+        (true, false) if fresh > 0 => Some(format!("{} new", fmt_tokens(fresh))),
+        (false, true) => Some(format!("{} cached", fmt_tokens(cached))),
+        _ => None,
+    };
+    (cells, warn, label, breakdown)
+}
+
 fn used_style(percent: f64, t: &Theme) -> Style {
     match percent {
         p if p < 60.0 => t.ok,
@@ -4604,25 +4626,13 @@ impl App {
             let cached = job.tokens.cache_read + job.live.cache_read;
             let (ctx, limit) = match job.kind {
                 Kind::Agent { agent, .. } => self.s.context_fill(agent),
-                Kind::Ringo { .. } => (0, 64_000),
+                Kind::Ringo { .. } => (0, 0),
             };
-            let (cells, warn, label) = if ctx > 0 && limit > 0 {
-                let pct = (ctx as f64 / limit as f64).min(1.0);
-                let cells = ((pct * 8.0).ceil() as usize).clamp(1, 8);
-                (cells, ctx * 100 >= limit * 85, format!(" {}/{} ctx", fmt_tokens(ctx), fmt_tokens(limit)))
-            } else {
-                let cells = (fresh.div_ceil(12_500) as usize).min(8);
-                (cells, fresh > 100_000, format!(" {} new", fmt_tokens(fresh)))
-            };
+            let (cells, warn, label, breakdown) = turn_gauge(fresh, cached, ctx, limit);
             let gauge = format!("{}{}", "▰".repeat(cells), "▱".repeat(8 - cells));
             out.push(Line::from(vec![Span::styled(gauge, if warn { t.warn } else { t.running }),
                                      Span::styled(label, t.dim)]));
-            if fresh > 0 || cached > 0 {
-                let breakdown = if cached > 0 {
-                    format!("{} new · {} cached", fmt_tokens(fresh), fmt_tokens(cached))
-                } else {
-                    format!("{} new", fmt_tokens(fresh))
-                };
+            if let Some(breakdown) = breakdown {
                 out.push(Line::styled(fit(&breakdown), t.dim));
             }
             if job.running() {
@@ -5718,6 +5728,22 @@ mod tests {
         let rows = screen(&mut a, 120, 30);
         assert!(rows.iter().filter(|r| r.contains("( •.• )")).count() == 1 && rows.iter().any(|r| r.contains("▲▲ ringo  ")
                 || r.trim_start().starts_with("▲▲ ringo")), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_turn_gauge_tells_each_number_once() {
+        // measured: the context against the threshold, fresh and cached under it
+        assert_eq!(turn_gauge(3_000, 40_000, 32_000, 64_000),
+                   (4, false, " 32.0k/64.0k ctx".into(), Some("3.0k new · 40.0k cached".into())));
+        assert_eq!(turn_gauge(3_000, 0, 60_000, 64_000).3.as_deref(), Some("3.0k new"));
+        assert!(turn_gauge(0, 0, 60_000, 64_000).1, "past 85% it warns");
+        // a restored count past any real one fills the gauge and warns, without overflowing
+        let full = turn_gauge(0, 0, u64::MAX, 64_000);
+        assert_eq!((full.0, full.1), (8, true));
+        // not measured: the fresh tokens are the label, and the line under it only adds the cache reads
+        assert_eq!(turn_gauge(30_000, 0, 0, 64_000), (3, false, " 30.0k new".into(), None));
+        assert_eq!(turn_gauge(30_000, 90_000, 0, 0).3.as_deref(), Some("90.0k cached"));
+        assert!(turn_gauge(120_000, 0, 0, 64_000).1);
     }
 
     #[test]
