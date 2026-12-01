@@ -7,6 +7,7 @@ pub mod context_policy;
 pub mod evidence;
 pub mod framing;
 pub mod gateway;
+pub mod guardrails;
 pub mod imports;
 pub mod limits;
 pub mod parse;
@@ -3265,10 +3266,37 @@ impl Session {
         };
         let job = self.job(of)?;
         let prompt = job.title_full.clone(); // the task with every line sent while it worked
+        let author_adapter = match job.kind { Kind::Agent { agent, .. } => Some(agent.spec().adapter), _ => None };
+        let guard = guardrails::Guardrails::load(&self.repo)?;
+        let mut effective_backend = backend.to_string();
+        let mut pr_body = format!("The task given to the agent:\n\n{prompt}\n");
+        if let Some(g) = &guard {
+            if g.cross_family_review && let Some(adapter) = author_adapter {
+                let available = |b: &str| {
+                    let agent_name = if b.contains("claude") { "claude" } else if b.contains("codex") { "codex" } else { b };
+                    Agent::from_name(agent_name).is_some_and(|a| self.installed(a))
+                };
+                if let Some((alt, reason)) = guardrails::cross_family_backend(adapter, backend, available) {
+                    effective_backend = alt.to_string();
+                    pr_body.push_str(&format!("\nNote: routed via {reason}.\n"));
+                }
+            }
+            if g.flag_sandbagging_diffs
+                && let Ok(diff_text) = git(&wt, &["diff", "--no-color", &base, &head])
+            {
+                let flags = g.check_diff_sandbagging(&diff_text);
+                if !flags.is_empty() {
+                    pr_body.push_str("\nGuardrail static diff flags (verify these explicitly):\n");
+                    for f in flags {
+                        pr_body.push_str(&format!("- {f}\n"));
+                    }
+                }
+            }
+        }
         let dir = self.next_dir()?;
         let pr = dir.join("pr.txt");
-        fs::write(&pr, format!("The task given to the agent:\n\n{prompt}\n")).map_err(|e| e.to_string())?;
-        let args = self.review_args(&wt, &base, &head, &dir, Some(&pr), backend);
+        fs::write(&pr, &pr_body).map_err(|e| e.to_string())?;
+        let args = self.review_args(&wt, &base, &head, &dir, Some(&pr), &effective_backend);
         self.launch_ringo(&format!("review of #{of}"), args, dir.join("trace"))
     }
 
@@ -3809,9 +3837,27 @@ impl Session {
                 }
                 changed = mine;
             }
+            let protected_note = if !changed.is_empty() {
+                match guardrails::Guardrails::load(&self.repo) {
+                    Ok(Some(g)) => {
+                        let hits = g.protected_hits(&changed);
+                        (!hits.is_empty()).then(|| format!(
+                            "⚠ guardrail: #{id} modified protected path(s): {} — inspect with /diff {id} or revert with /undo",
+                            hits.join(", ")
+                        ))
+                    }
+                    Err(why) => Some(format!("⚠ guardrail: {why}")),
+                    Ok(None) => None,
+                }
+            } else {
+                None
+            };
             let job = &mut self.jobs[id - 1];
             job.changed = changed;
             job.after = Some(after);
+            if let Some(note) = protected_note {
+                job.push_log(note);
+            }
         }
     }
 
@@ -4372,6 +4418,12 @@ impl Session {
     /// moved on (a commit since), a clean tree gets a three-way merge. Anything else that does not apply leaves both
     /// the folder and the job as they were.
     pub fn apply(&mut self, id: usize) -> Result<String, String> {
+        self.apply_with_override(id, false)
+    }
+
+    /// Like `apply`, with an explicit `allow_protected` override for diffs that touch paths listed
+    /// in `ringo.guardrails.json`.
+    pub fn apply_with_override(&mut self, id: usize, allow_protected: bool) -> Result<String, String> {
         let job = self.job(id)?;
         if job.status != Status::Done {
             return Err(format!("#{id} has not finished successfully"));
@@ -4380,6 +4432,20 @@ impl Session {
         let patch = self.diff(id)?;
         if patch.is_empty() {
             return Err(format!("#{id} changed nothing"));
+        }
+        if let Some(g) = guardrails::Guardrails::load(&self.repo)? {
+            let job = self.job(id)?;
+            if let (Some(wt), Some(base)) = (&job.worktree, &job.base) {
+                let names = git(wt, &["diff", "--cached", "--name-only", base])?;
+                let changed: Vec<String> = names.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+                let hits = g.protected_hits(&changed);
+                if !hits.is_empty() && !allow_protected {
+                    return Err(format!(
+                        "guardrail blocked /apply #{id}: touches protected path(s): {}.\nInspect with /diff {id}, or run `/apply {id} --allow-protected` if intentional.",
+                        hits.join(", ")
+                    ));
+                }
+            }
         }
         let file = self.job(id)?.dir.join("change.patch").to_string_lossy().into_owned();
         if git(&self.repo, &["apply", "--check", &file]).is_ok() {
@@ -6261,5 +6327,42 @@ mod tests {
         assert_eq!(inline.matches("let step_64").count(), 2, "the unchanged turn and the newest keep theirs: {inline}");
         assert_eq!(whole.matches("let step_64").count(), 3);
         assert!(!complete, "a left-out block links the whole record");
+    }
+
+    #[test]
+    fn guardrails_block_apply_on_protected_paths_until_explicit_override() {
+        let dir = std::env::temp_dir().join(format!("ringo-guardrail-apply-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        let state = dir.join("state");
+        fs::create_dir_all(repo.join("eval")).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        fs::write(repo.join("eval/metrics.py"), "THRESHOLD = 0.90\n").unwrap();
+        fs::write(repo.join(guardrails::MANIFEST), r#"{"protected_paths": ["eval/**"]}"#).unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]).unwrap();
+        let base = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+
+        let mut s = Session::with_state(&repo, &state).unwrap();
+        let agent = Agent::from_name("codex").unwrap();
+        let id = s.new_job(Kind::Agent { agent, write: true }, "lower threshold").unwrap();
+        let wt = s.jobs[id - 1].dir.join("wt");
+        git(&repo, &["worktree", "add", "--detach", &wt.to_string_lossy(), &base]).unwrap();
+        fs::write(wt.join("eval/metrics.py"), "THRESHOLD = 0.50\n").unwrap();
+        s.jobs[id - 1].worktree = Some(wt);
+        s.jobs[id - 1].base = Some(base);
+        s.jobs[id - 1].status = Status::Done;
+
+        // Default /apply must fail closed and leave eval/metrics.py untouched.
+        let err = s.apply(id).unwrap_err();
+        assert!(err.contains("guardrail blocked /apply"), "{err}");
+        assert!(err.contains("eval/metrics.py"), "{err}");
+        assert_eq!(fs::read_to_string(repo.join("eval/metrics.py")).unwrap(), "THRESHOLD = 0.90\n");
+
+        // Explicit --allow-protected override applies the reviewed patch.
+        let stat = s.apply_with_override(id, true).unwrap();
+        assert!(stat.contains("eval/metrics.py"), "{stat}");
+        assert_eq!(fs::read_to_string(repo.join("eval/metrics.py")).unwrap(), "THRESHOLD = 0.50\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
