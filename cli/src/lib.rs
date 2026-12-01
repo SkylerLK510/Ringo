@@ -70,6 +70,8 @@ impl<W: Write> EventLog<W> {
 /// Maximum UTF-8 bytes of the inline record, including separators and cut notices. This is a text-size bound,
 /// not a token estimate or limit. The current owner's message and the handoff envelope are separate.
 const RECORD_BYTES: usize = 60_000;
+/// The most a fresh start's anchor takes of RECORD_BYTES: a pointer to the task assignment and one failure line.
+const ANCHOR_BYTES: usize = 2_048;
 /// The most of the owner's first message the inline record pins at its top when a long session leaves turn #1 out.
 const OWNER_PIN_BYTES: usize = 2_000;
 /// Files a job remembers it read (the working set the record names), the oldest dropped.
@@ -655,6 +657,10 @@ pub struct Job {
     wall_start: SystemTime,
     /// A turn that started fresh from Ringo's record: the inline handoff text and record.md, in bytes.
     record_bytes: Option<(u64, Option<u64>)>,
+    /// How many times the provider compacted this turn's root conversation in place (`Note::Compacted`).
+    pub compactions: u32,
+    /// The exact byte accounting of the text this turn was sent (`Assembly::report`): the usage row's `assembly`.
+    pub assembly: Option<serde_json::Value>,
 }
 
 /// Per-call contexts split against the agent's fixed base `b` (decompose.py's definitions): fixed = min(c, b),
@@ -877,6 +883,108 @@ pub struct Session {
     warm: warm::WarmPool,
     /// Pending warm-session reset notices to attach to an agent's next job log.
     warm_notes: HashMap<Agent, String>,
+    /// Conversations the provider compacted in place since owner task state was last fully delivered and
+    /// acknowledged on them (`Note::Compacted`). Their cursors are removed on disk; this in-memory copy keeps the next
+    /// assignment complete even if that removal failed. Cleared by a full assignment's acknowledgement, and only once a
+    /// retried removal of every task's cursor on that conversation has succeeded.
+    compacted_threads: HashSet<(Agent, String)>,
+    /// `RINGO_PROMPT_MAX_BYTES`: an opt-in host ceiling on the UTF-8 bytes of the text Ringo assembles for one agent
+    /// turn. None (the default): no ceiling. Past it, the turn is refused before any model call, never clipped.
+    pub prompt_ceiling: Option<usize>,
+    /// `RINGO_PROMPT_MAX_BYTES` was set but is not a positive whole number: every agent turn is refused, saying so,
+    /// rather than run without the ceiling the owner asked for.
+    pub prompt_ceiling_error: Option<String>,
+    /// The last prompt assembly report of each agent's turn (`/context`).
+    last_assembly: HashMap<Agent, serde_json::Value>,
+}
+
+/// `RINGO_PROMPT_MAX_BYTES`: unset or empty is no ceiling; a positive whole number of bytes is the ceiling; anything
+/// else is an error (the owner asked for a ceiling, so turns are refused rather than run without one).
+pub fn prompt_ceiling_from(value: Option<&str>) -> Result<Option<usize>, String> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(text) => match text.parse::<usize>() {
+            Ok(n) if n > 0 => Ok(Some(n)),
+            _ => Err(format!("RINGO_PROMPT_MAX_BYTES={text:?} is not a positive whole number of bytes: no agent turn is \
+                              sent until it is fixed or unset (nothing was sent and no model call was made)")),
+        },
+    }
+}
+
+/// The exact composition of the text Ringo assembled for one agent turn, in UTF-8 bytes. The components are exact
+/// substrings of what is sent: the task assignment, Ringo's records (the handoff record with its anchor, and the
+/// turns before a restart), the owner's current message, and the envelope (everything else Ringo adds: headers,
+/// pointers, the turns still at work, a policy instruction, a connector note, separators), which is the total less
+/// the other three. What the provider adds (its system prompt, tools, a resumed conversation's history) is not in
+/// this text and is reported as unknown, never as zero; no output reserve is known here, so none is reported.
+pub struct Assembly {
+    pub assignment: Option<(usize, task_assignment::AssignmentKind)>,
+    pub record: usize,
+    pub message: usize,
+    pub total: usize,
+    pub resumed: bool,
+}
+
+impl Assembly {
+    fn assignment_bytes(&self) -> usize {
+        self.assignment.map_or(0, |(bytes, _)| bytes)
+    }
+
+    pub fn envelope(&self) -> usize {
+        self.total.saturating_sub(self.assignment_bytes() + self.record + self.message)
+    }
+
+    /// The usage row's and `/context`'s record. Byte counts are measurements; `estimate_tokens` is labelled an
+    /// estimate (bytes / 4, not a tokenizer); `caps` are bounds the code enforces, not sizes.
+    pub fn report(&self, ceiling: Option<usize>) -> serde_json::Value {
+        let kind = self.assignment.map(|(_, kind)| match kind {
+            task_assignment::AssignmentKind::Full => "full",
+            task_assignment::AssignmentKind::Delta => "delta",
+        });
+        let mut caps = serde_json::json!({
+            "record_with_anchor_bytes": RECORD_BYTES, "anchor_bytes": ANCHOR_BYTES,
+            "assignment_bytes": task_assignment::DEFAULT_CONTEXT_BUDGET,
+        });
+        if let Some(ceiling) = ceiling {
+            caps["host_prompt_bytes"] = ceiling.into();
+        }
+        serde_json::json!({
+            "unit": "utf8_bytes",
+            "assignment": self.assignment_bytes(), "assignment_kind": kind,
+            "anchor_record": self.record, "envelope": self.envelope(), "current_message": self.message,
+            "total": self.total,
+            "estimate_tokens": {"total": self.total / 4, "method": "estimate: UTF-8 bytes / 4, not a tokenizer count"},
+            "provider_overhead": "unknown: the provider's system prompt, tools and any resumed history are not in this text",
+            "resumed_conversation": self.resumed,
+            "caps": caps,
+        })
+    }
+
+    /// One line for the job's log.
+    pub fn line(&self) -> String {
+        let kind = match self.assignment {
+            Some((_, task_assignment::AssignmentKind::Full)) => " (full)",
+            Some((_, task_assignment::AssignmentKind::Delta)) => " (delta)",
+            None => "",
+        };
+        format!("prompt assembly: {} bytes = assignment {}{kind} + record {} + envelope {} + your message {}; about {} \
+                 (estimate, bytes/4); the provider's system prompt, tools{} are not counted here",
+                self.total, self.assignment_bytes(), self.record, self.envelope(), self.message, fmt_k(self.total as u64 / 4),
+                if self.resumed { " and the resumed conversation" } else { "" })
+    }
+
+    /// Why the turn must not be sent, if the owner's ceiling refuses it: each component named, nothing clipped.
+    pub fn refusal(&self, ceiling: Option<usize>, error: Option<&str>) -> Option<String> {
+        if let Some(error) = error {
+            return Some(error.to_string());
+        }
+        let ceiling = ceiling?;
+        (self.total > ceiling).then(|| format!(
+            "this turn's text is {} bytes, over RINGO_PROMPT_MAX_BYTES={ceiling}: task assignment {}, Ringo's record {}, \
+             envelope {}, your message {}. Nothing was sent or cut and no model call was made: shorten your message or \
+             the task's required state, start a new conversation (/clear), or raise or unset the ceiling.",
+            self.total, self.assignment_bytes(), self.record, self.envelope(), self.message))
+    }
 }
 
 /// Tokens as a log line says them: 12.3k.
@@ -1372,6 +1480,10 @@ impl Session {
         };
         let at_home = !home.as_os_str().is_empty() && home.starts_with(&repo);
         let (context_mode, context_note) = context_policy::Mode::parse(std::env::var("RINGO_CONTEXT").ok().as_deref());
+        let (prompt_ceiling, prompt_ceiling_error) = match prompt_ceiling_from(std::env::var("RINGO_PROMPT_MAX_BYTES").ok().as_deref()) {
+            Ok(ceiling) => (ceiling, None),
+            Err(why) => (None, Some(why)),
+        };
         let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex"));
         Ok(Session { repo, git: project.is_some(), index, branch, store, no_undo, at_home, codex_home, home: home.clone(), peers: Vec::new(), asker: std::env::current_exe().unwrap_or_default(), dir, jobs: Vec::new(),
                      selected_task: None, selected_task_error: None, max_jobs: 3,
@@ -1386,7 +1498,8 @@ impl Session {
                      routed: VecDeque::new(), tx, rx,
                      awake: (!cfg!(test) && !awake::disabled(std::env::var("RINGO_KEEP_AWAKE").ok().as_deref()))
                          .then(|| awake::KeepAwake::new(awake::System::new(is_wsl()))),
-                     warm: warm::WarmPool::new(), warm_notes: HashMap::new() })
+                     warm: warm::WarmPool::new(), warm_notes: HashMap::new(), compacted_threads: HashSet::new(),
+                     prompt_ceiling, prompt_ceiling_error, last_assembly: HashMap::new() })
     }
 
     pub fn running(&self) -> usize {
@@ -1603,6 +1716,18 @@ impl Session {
                 self.usage_so_far.insert((agent, thread), Tokens { input, cache_write, cache_read, output });
             }
         }
+        // A conversation the provider compacted before the shell ended still owes the complete owner task state: the
+        // pending refresh goes on with it (same thread, same usage), and every acknowledgement cursor of that agent on
+        // it is removed again, so a cursor that survived (a failed removal, or one written back) is never resumed at
+        // an unchanged task revision. A shell before this was kept has none.
+        for (name, thread) in list("refresh") {
+            let Some(agent) = Agent::from_name(&name).filter(|a| self.threads.get(a) == Some(&thread)) else { continue };
+            if let Ok(store) = self.task_store() {
+                let _ = task_assignment::AssignmentStore::new(&self.root, store.repository())
+                    .and_then(|assignments| assignments.invalidate_thread(agent.name(), &thread));
+            }
+            self.compacted_threads.insert((agent, thread));
+        }
         self.source = Some(path.to_path_buf());
         self.about = kept["about"].as_str().unwrap_or_default().to_string();
         self.separate = kept["separate"].as_bool().unwrap_or(false);
@@ -1630,8 +1755,13 @@ impl Session {
             .filter(|((agent, thread), _)| self.threads.get(agent) == Some(thread))
             .map(|((agent, thread), t)| (agent.name(), thread.as_str(), [t.input, t.cache_write, t.cache_read, t.output])).collect();
         usage.sort();
+        // conversations the provider compacted whose complete owner task state is still to be re-sent (see `go_on`)
+        let mut refresh: Vec<(&str, &str)> = self.compacted_threads.iter()
+            .filter(|(agent, thread)| self.threads.get(agent) == Some(thread))
+            .map(|(agent, thread)| (agent.name(), thread.as_str())).collect();
+        refresh.sort();
         let kept = serde_json::json!({"threads": self.threads(), "told": self.carry(), "records": self.carry_record(),
-                                      "separate": self.separate, "reached": reached, "usage": usage,
+                                      "separate": self.separate, "reached": reached, "usage": usage, "refresh": refresh,
                                       "conversation": conversation, "folder": self.repo, "about": about, "saved": saved,
                                       "task": self.selected_task});
         let (path, part) = (self.dir.join(KEPT), self.dir.join(format!("{KEPT}.part")));
@@ -1723,6 +1853,23 @@ impl Session {
                 format!("{} / {} ({pct}%) · base {base_str} · cache {warmth}", fmt_k(fills), fmt_k(threshold))
             };
             lines.push(format!("    {:<8} {status}", agent.name()));
+            if let Some(a) = self.last_assembly.get(&agent) {
+                let n = |key: &str| a[key].as_u64().unwrap_or(0);
+                let kind = a["assignment_kind"].as_str().map_or(String::new(), |k| format!(" ({k})"));
+                lines.push(format!("             last turn sent {} bytes: assignment {}{kind} · record {} · envelope {} · \
+                                    message {} · ~{} tokens (estimate); provider system/tools/history unknown",
+                                   n("total"), n("assignment"), n("anchor_record"), n("envelope"), n("current_message"),
+                                   fmt_k(n("total") / 4)));
+            }
+            if self.has_conversation(agent)
+                && let Some(thread) = self.threads.get(&agent)
+                && self.compacted_threads.contains(&(agent, thread.clone()))
+            {
+                lines.push("             compacted in place by the provider: the next turn re-sends the full task assignment".into());
+            }
+        }
+        if let Some(ceiling) = self.prompt_ceiling {
+            lines.push(format!("  Host prompt ceiling: {ceiling} bytes (RINGO_PROMPT_MAX_BYTES; a turn over it is refused, never cut)"));
         }
         if let Ok(Some(task)) = self.selected_task() {
             lines.push(format!("  Active task anchor: {} ({} constraints, {} decisions)",
@@ -1983,7 +2130,8 @@ impl Session {
     /// past `handoff_at` tokens starts fresh from the record (`resume` goes), when the record is at most half its
     /// size. Ringo's own code writes the record from what it kept of each turn: no model call, and never a summary of
     /// a summary. The record uncut goes in the job's folder.
-    fn handoff(&mut self, id: usize, agent: Agent, resume: &mut Option<String>, prompt: &str) -> Option<(String, String)> {
+    /// The third value is the bytes of Ringo's record (anchor included) inside the text, for the assembly report.
+    fn handoff(&mut self, id: usize, agent: Agent, resume: &mut Option<String>, prompt: &str) -> Option<(String, String, usize)> {
         let fills = self.context.get(&agent).copied().unwrap_or(0);
         let threshold = self.static_threshold(agent);
         let mut notes: Vec<String> = Vec::new();
@@ -2002,7 +2150,8 @@ impl Session {
         // guard that a fresh start must be at most half the conversation it replaces. `rich` is the detail cap its
         // record may fill (0: the lean record); the fourth field is what the text adds around the record, counting
         // the pointer to the whole record even when this build needs none (a richer one may).
-        let build = |fresh: bool, rich: usize| -> Option<(bool, String, u64, usize, String, String, Vec<usize>)> {
+        // The seventh field is the bytes of the record itself (anchor included) inside the text, for the assembly report.
+        let build = |fresh: bool, rich: usize| -> Option<(bool, String, u64, usize, String, String, usize, Vec<usize>)> {
             let turns = if fresh { &lane[..] } else { &unheard[..] };
             let restarted = fresh && self.carried(agent).is_some();
             let span = match (turns.first(), turns.last()) {
@@ -2039,7 +2188,7 @@ impl Session {
             let about = text.len() as u64 / 4; // the owner's message goes either way
             let wrap = text.len() - record.trim_end().len() + if whole_at.is_empty() { pointer.len() } else { 0 };
             let ids: Vec<usize> = turns.iter().map(|j| j.id).collect();
-            Some((fresh, text, about, wrap, span, whole, ids))
+            Some((fresh, text, about, wrap, span, whole, record.trim_end().len(), ids))
         };
         let mut fresh_built = None;
         let mut verdict: Option<context_policy::Verdict> = None;
@@ -2076,11 +2225,19 @@ impl Session {
                     if fills > threshold || context_policy::could_start_fresh(fills, base, calls, cold) {
                         fresh_built = build(true, 0);
                     }
+                    // With a task selected, a fresh start also carries the complete task assignment, where resuming
+                    // carries only a delta (or nothing): the difference is part of what a fresh start sends, never a
+                    // free suffix. Measured exactly (rendered, not persisted); an estimate only in its /4 token form.
+                    let extra = fresh_built.as_ref().map_or(0, |_| self.assignment_extra(agent, resume.as_deref()));
+                    if extra > 0 {
+                        notes.push(format!("ctx {}: a fresh start also sends the full task assignment, {extra} bytes more \
+                                            than resuming (counted in the record estimate)", agent.name()));
+                    }
                     let signals = context_policy::Signals {
                         fills,
                         base,
                         // not built only when even an empty record could not pay (or the size test decides)
-                        record: fresh_built.as_ref().map(|b| b.2).or((base.is_none()).then_some(0)),
+                        record: fresh_built.as_ref().map(|b| b.2 + extra as u64 / 4).or((base.is_none()).then_some(0)),
                         calls,
                         idle_s,
                         ttl_s,
@@ -2092,7 +2249,7 @@ impl Session {
                     let adaptive = mode == context_policy::Mode::Adaptive;
                     // a fresh start the cost model chose gets no more detail than keeps it fresh by the same rule
                     if adaptive && v.saving.is_some() && let Some(base) = base {
-                        cap = cap.min(4 * context_policy::record_room(fills, base, calls, cold) as usize);
+                        cap = cap.min((4 * context_policy::record_room(fills, base, calls, cold) as usize).saturating_sub(extra));
                     }
                     shadow = !adaptive;
                     let action = v.action;
@@ -2148,9 +2305,9 @@ impl Session {
             None if resume.is_none() => heard.clear(), // a new conversation, with nothing to tell it
             None => {}
         }
-        let Some((fresh, text, about, _, span, whole, _)) = picked else {
+        let Some((fresh, text, about, _, span, whole, body, _)) = picked else {
             return busy.map(|busy| (format!("{busy}The owner's new message:\n{prompt}"),
-                                    format!("told {} which turns are still at work here", agent.name())));
+                                    format!("told {} which turns are still at work here", agent.name()), 0));
         };
         let file = self.jobs[id - 1].dir.join("record.md");
         let note = match (fresh, resume.is_some()) {
@@ -2183,7 +2340,23 @@ impl Session {
             // Stashed on the job so a failure before dispatch can put the conversation back.
             self.jobs[id - 1].fresh_rollback = Some((old, usage, context));
         }
-        Some((text, note))
+        Some((text, note, body))
+    }
+
+    /// The UTF-8 bytes a fresh start's complete task assignment adds over what resuming `thread` would send now
+    /// (a delta, or nothing): 0 with no task selected, or when it cannot be measured (the turn's own preparation
+    /// then reports the problem). Rendered without persisting or acknowledging anything, and without a model call.
+    fn assignment_extra(&self, agent: Agent, thread: Option<&str>) -> usize {
+        let Ok(Some(task)) = self.selected_task() else { return 0 };
+        let Ok(store) = task_assignment::AssignmentStore::new(&self.root, &task.repository) else { return 0 };
+        let policy = task_assignment::ContextPolicy::bounded();
+        let thread = thread.filter(|t| !self.compacted_threads.contains(&(agent, t.to_string())));
+        let full = store.measure(&task, agent.name(), None, policy).unwrap_or(0);
+        let resumed = match thread {
+            Some(thread) => store.measure(&task, agent.name(), Some(thread), policy).unwrap_or(full),
+            None => full,
+        };
+        full.saturating_sub(resumed)
     }
 
     /// Undoes this turn's optimistic state after a failure before dispatch: the generic-handoff markers, and a
@@ -2228,31 +2401,17 @@ impl Session {
         (record, whole)
     }
 
-    /// `fresh_record`, and whether the inline record holds everything the whole one does (no pointer needed).
-    /// Compact structured ground-truth anchor prepended to fresh-start handoff records so compacted turns never
-    /// forget active task constraints/decisions or repeat a recent failing approach (zero model calls).
+    /// A short anchor prepended to a fresh start's record (zero model calls). It never repeats the selected task's
+    /// owner state: a fresh start always carries a complete task assignment (a new provider conversation gets the
+    /// full one), so the anchor points at it instead of copying it, and nothing required is ever cut here. It also
+    /// names the latest failed turn, so a fresh agent does not blindly repeat it. At most ANCHOR_BYTES, and the anchor
+    /// and the record share RECORD_BYTES (`fresh_record_full`).
     fn ground_truth_anchor(&self, turns: &[&Job]) -> String {
         let mut items: Vec<String> = Vec::new();
         if let Ok(Some(task)) = self.selected_task() {
-            if !task.objective.text.trim().is_empty() {
-                items.push(format!("- Objective ({}): {}", task.id, task.objective.text.trim()));
-            }
-            if !task.constraints.is_empty() {
-                let list: Vec<&str> = task.constraints.iter().take(6).map(|s| s.text.as_str()).collect();
-                items.push(format!("- Constraints: {}", list.join("; ")));
-            }
-            let accepted: Vec<&str> = task.decisions.iter()
-                .filter(|d| matches!(d.status, task::DecisionStatus::Accepted))
-                .take(5)
-                .map(|d| d.text.as_str())
-                .collect();
-            if !accepted.is_empty() {
-                items.push(format!("- Decisions: {}", accepted.join("; ")));
-            }
-            if !task.unresolved_issues.is_empty() {
-                let issues: Vec<&str> = task.unresolved_issues.iter().take(4).map(|s| s.text.as_str()).collect();
-                items.push(format!("- Open issues: {}", issues.join("; ")));
-            }
+            items.push(format!("- Task {} at revision {}: its complete owner state (objective, constraints, decisions, \
+                                rejected approaches, next action, open issues) is the RINGO TASK ASSIGNMENT block of this \
+                                message; it is not repeated here.", task.id, task.revision));
         }
         if let Some((fid, why)) = turns.iter().rev().find_map(|j| match &j.status {
             Status::Failed(w) if !w.trim().is_empty() => Some((j.id, w.trim())),
@@ -2264,17 +2423,22 @@ impl Session {
         if items.is_empty() {
             return String::new();
         }
-        format!("### Ground truth (pinned across compaction)\n{}\n\n", items.join("\n"))
+        // already bounded by construction (an id, a number, 220 characters); the cut is the hard stop behind that
+        record_head(&format!("### Ground truth (pinned across compaction)\n{}\n\n", items.join("\n")), ANCHOR_BYTES)
     }
 
+    /// `fresh_record`, and whether the inline record holds everything the whole one does (no pointer needed). The
+    /// anchor and the inline record together stay within RECORD_BYTES: the record is built within what the anchor
+    /// leaves (`record_within`), so prepending it never breaks the record's own bound.
     fn fresh_record_full(&self, agent: Agent, turns: &[&Job], cap: usize) -> (String, String, bool) {
         let anchor = self.ground_truth_anchor(turns);
+        let limit = RECORD_BYTES - anchor.len();
         let prepend = |text: String| if anchor.is_empty() { text } else { format!("{anchor}{text}") };
         let Some(before) = self.carried(agent) else {
-            let (rec, whole, complete) = self.record_full(turns, cap.saturating_sub(anchor.len()));
+            let (rec, whole, complete) = self.record_within(turns, cap.saturating_sub(anchor.len()), limit);
             return (prepend(rec), prepend(whole), complete);
         };
-        let (lean, whole, lean_complete) = self.record_full(turns, 0);
+        let (lean, whole, lean_complete) = self.record_within(turns, 0, limit);
         let separator = "\n\n(Ringo restarted here; the turns since are numbered from #1 again)\n\n";
         let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
             (true, _) => b.to_string(),
@@ -2283,11 +2447,11 @@ impl Session {
         };
         // The turns before the restart keep the room the lean record leaves them (the owner's earlier words are
         // worth more than the later paragraphs of newer replies); the rich tier gets only what is left of the cap.
-        let kept = newest(before, RECORD_BYTES.saturating_sub(anchor.len() + lean.len() + separator.len()));
+        let kept = newest(before, limit.saturating_sub(lean.len() + separator.len()));
         let reserved = anchor.len() + if kept.trim_end().is_empty() { 0 } else { kept.trim_end().len() + separator.len() };
         let rich = cap.min(RECORD_BYTES - 128).saturating_sub(reserved);
         let (record, complete) = if rich > lean.len() {
-            let (record, _, complete) = self.record_full(turns, rich);
+            let (record, _, complete) = self.record_within(turns, rich, limit);
             (record, complete)
         } else {
             (lean, lean_complete)
@@ -2319,6 +2483,13 @@ impl Session {
     /// short of its whole form, the files-read line naming every file read, and the diff uncut. Decided from what was
     /// built, not by comparing the texts (the files read are one line inline and a line per turn in the whole record).
     fn record_full(&self, turns: &[&Job], cap: usize) -> (String, String, bool) {
+        self.record_within(turns, cap, RECORD_BYTES)
+    }
+
+    /// `record_full` within `limit` inline bytes instead of RECORD_BYTES (a fresh start's anchor takes the rest).
+    /// `limit` is RECORD_BYTES less an anchor of at most ANCHOR_BYTES, so every bound below keeps its slack.
+    fn record_within(&self, turns: &[&Job], cap: usize, limit: usize) -> (String, String, bool) {
+        debug_assert!(limit <= RECORD_BYTES && limit >= RECORD_BYTES - ANCHOR_BYTES);
         let cut = |text: &str, n: usize| match text.char_indices().nth(n) {
             Some((at, _)) => format!("{}… (cut; the whole is in the record)", &text[..at]),
             None => text.to_string(),
@@ -2423,7 +2594,7 @@ impl Session {
                 let part = render(j, is_whole(i, j), false);
                 // Reserve space for an omission notice; count the join separators too. Even one turn can overflow
                 // through a huge file list, failure message or multibyte text, so the newest turn must also be bounded.
-                let part = record_head(&part, RECORD_BYTES - 128);
+                let part = record_head(&part, limit - 128);
                 if used + part.len() + usize::from(!kept.is_empty()) > limit && !kept.is_empty() {
                     let first = if pinned { turns[1].id } else { turns[0].id };
                     let count = if pinned { i } else { i + 1 };
@@ -2440,7 +2611,7 @@ impl Session {
             }
             (kept, kept_turn, used, left_out)
         };
-        let (mut kept, mut kept_turn, mut used, left_out) = fill(RECORD_BYTES - 128, false);
+        let (mut kept, mut kept_turn, mut used, left_out) = fill(limit - 128, false);
         if left_out && turns.len() > 1 {
             // The first turn is the owner's original request and the newest-first fill leaves it out first, so a long
             // session lost the very words everything after it builds on. Pin those words (to OWNER_PIN_BYTES) at the
@@ -2448,7 +2619,7 @@ impl Session {
             let who = match turns[0].kind { Kind::Agent { agent, .. } => agent.name(), Kind::Ringo { .. } => "ringo" };
             let words = record_head(&format!("#{} · the owner to {who}: {}\n", turns[0].id, turns[0].title_full.trim()), OWNER_PIN_BYTES);
             let pin = format!("{words}(the rest of #{} is in the whole record)\n", turns[0].id);
-            let (mut k, mut kt, u, _) = fill((RECORD_BYTES - 128).saturating_sub(pin.len() + 1), true);
+            let (mut k, mut kt, u, _) = fill((limit - 128).saturating_sub(pin.len() + 1), true);
             k.push(pin.clone());
             kt.push(None);
             used = u + pin.len() + 1;
@@ -2471,7 +2642,7 @@ impl Session {
             args.extend(&files);
             if let Ok(diff) = run_git(self.folder(), &args).map(|d| String::from_utf8_lossy(&d).into_owned()) {
                 let label = "The change these turns made, as git shows it:\n";
-                let room = RECORD_BYTES.saturating_sub(used + label.len() + 1).min(16_000);
+                let room = limit.saturating_sub(used + label.len() + 1).min(16_000);
                 let shown = record_head(&diff, room);
                 diff_cut = shown.len() != diff.len();
                 if !shown.is_empty() {
@@ -2493,7 +2664,7 @@ impl Session {
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let read: Vec<&str> = turns.iter().rev().flat_map(|j| j.read.iter().rev().map(String::as_str))
             .filter(|f| !changed.contains(f) && seen.insert(f)).collect();
-        let (line, named) = read_line(&read, READ_LINE_BYTES.min(RECORD_BYTES.saturating_sub(total(&kept) + 1)));
+        let (line, named) = read_line(&read, READ_LINE_BYTES.min(limit.saturating_sub(total(&kept) + 1)));
         let mut complete = named == read.len();
         if !line.is_empty() {
             let at = kept.len() - usize::from(kept.last().is_some_and(|k| k.starts_with("The change these turns made")));
@@ -2501,7 +2672,7 @@ impl Session {
             kept_turn.insert(at, None);
         }
         // The rich tier: the saving pays for the replies and steps the lean record cut.
-        let mut room = cap.min(RECORD_BYTES - 128).saturating_sub(total(&kept));
+        let mut room = cap.min(limit - 128).saturating_sub(total(&kept));
         for (at, i) in kept_turn.iter().enumerate().rev() {
             let Some(i) = *i else { continue };
             if room == 0 {
@@ -2511,7 +2682,7 @@ impl Session {
             if is_whole(i, j) {
                 continue;
             }
-            let richer = record_head(&render(j, true, false), RECORD_BYTES - 128);
+            let richer = record_head(&render(j, true, false), limit - 128);
             if let Some(extra) = richer.len().checked_sub(kept[at].len()).filter(|extra| *extra <= room) {
                 room -= extra;
                 kept[at] = richer;
@@ -2551,7 +2722,8 @@ impl Session {
                               task_assignment: None, task_thread: None, task_resume: None, fresh_rollback: None,
                               fresh_thread: false, sent_bytes: 0, measured: false, first_base: None, started_fresh: false,
                               call_inputs: Vec::new(), record_bytes: None, wall_start: SystemTime::now(), cli_version: None,
-                              limit: None, rate_limits: None, resume_lost: false, retry: Arc::default() });
+                              limit: None, rate_limits: None, resume_lost: false, retry: Arc::default(),
+                              compactions: 0, assembly: None });
         if let Some(note) = self.awake_note.take() {
             self.jobs[id - 1].push_log(note);
         }
@@ -2660,10 +2832,14 @@ impl Session {
         let connectors = prompt.trim() != "/compact"
             && (names_connector_allowed(prompt, &self.paused_connectors)
                 || (!write && self.paused_connectors.is_empty() && self.reached(agent, id)));
+        // the bytes of Ringo's records inside `sent` (the handoff record, the turns before a restart): the report's
+        // anchor/record component
+        let mut record_bytes = 0usize;
         if !write {
             self.jobs[id - 1].lane = self.separate.then_some(agent);
-            if prompt.trim() != "/compact" && let Some((text, note)) = self.handoff(id, agent, &mut resume, prompt) {
+            if prompt.trim() != "/compact" && let Some((text, note, body)) = self.handoff(id, agent, &mut resume, prompt) {
                 sent = text;
+                record_bytes += body;
                 self.jobs[id - 1].push_log(note);
             }
             // the turns before a /restart that this agent had not heard, once, ahead of anything since
@@ -2672,6 +2848,7 @@ impl Session {
                 sent = format!("Before Ringo restarted, other turns were taken in this conversation. Ringo's record of \
                                 them (the owner's words are exact; the replies and steps are the agents' own account and \
                                 can be wrong; the files here are the truth):\n\n{}\n\n{rest}", before.trim_end());
+                record_bytes += before.trim_end().len();
                 self.jobs[id - 1].push_log(format!("told {} the turns before the restart (about {} tokens)", agent.name(),
                                                    fmt_k(before.len() as u64 / 4)));
             }
@@ -2689,8 +2866,11 @@ impl Session {
             }
         } else { None };
         if let Some(task) = selected {
+            // A conversation the provider compacted since its last complete assignment gets a complete one again
+            // (its cursors were removed on disk too; this holds even if that removal failed).
+            let baseline = resume.as_deref().filter(|thread| !self.compacted_threads.contains(&(agent, thread.to_string())));
             let prepared = task_assignment::AssignmentStore::new(&self.root, &task.repository)
-                .and_then(|store| store.prepare(&task, name, resume.as_deref(), task_assignment::ContextPolicy::bounded()));
+                .and_then(|store| store.prepare(&task, name, baseline, task_assignment::ContextPolicy::bounded()));
             match prepared {
                 Ok(Some(prepared)) => {
                     let kind = match prepared.manifest.kind {
@@ -2731,6 +2911,27 @@ impl Session {
         let sandbox = if edits { "workspace-write" } else { "read-only" };
         if prompt.trim() != "/compact" && !self.turn_policy.instruction.is_empty() {
             sent = format!("{}\n\n{sent}", self.turn_policy.instruction);
+        }
+        // The text is complete: account for it exactly, and hold it to the owner's opt-in ceiling before any model
+        // call. Nothing below changes `sent`.
+        let assembly = Assembly {
+            assignment: self.jobs[id - 1].task_assignment.as_ref().map(|p| (p.text.len(), p.manifest.kind)),
+            record: record_bytes, message: prompt.len(), total: sent.len(), resumed: resume.is_some(),
+        };
+        let report = assembly.report(self.prompt_ceiling);
+        self.jobs[id - 1].push_log(assembly.line());
+        if let Kind::Agent { .. } = self.jobs[id - 1].kind {
+            self.last_assembly.insert(agent, report.clone());
+        }
+        self.jobs[id - 1].assembly = Some(report);
+        if let Some(why) = assembly.refusal(self.prompt_ceiling, self.prompt_ceiling_error.as_deref()) {
+            // Refused before dispatch, never clipped: the generic-handoff markers and a fresh start's replaced
+            // conversation go back, no cursor advanced (a prepared assignment is not an acknowledged one), and no
+            // model call was made.
+            self.roll_back_turn(id, agent, heard.clone(), untold.clone());
+            self.jobs[id - 1].task_assignment = None;
+            self.end(id, Status::Failed(why.clone()));
+            return Err(why);
         }
         // Keep the validated image blocks, with the handoff added to the text alone.
         if let Some(blocks) = content.as_array_mut() {
@@ -3750,6 +3951,14 @@ impl Session {
             if let Some(base) = job.first_base {
                 record["ctx_first_base"] = base.into();
             }
+            // Additive too: what the turn was sent, component by component (exact bytes; tokens only as an estimate),
+            // and how often the provider compacted its conversation in place.
+            if let Some(assembly) = &job.assembly {
+                record["assembly"] = assembly.clone();
+            }
+            if job.compactions > 0 {
+                record["native_compactions"] = job.compactions.into();
+            }
             if let Some(version) = &job.cli_version {
                 record["cli_version"] = version.as_str().into(); // what `ledger.py base` groups by
             }
@@ -3873,16 +4082,73 @@ impl Session {
             self.jobs[id - 1].task_assignment = Some(prepared); // a native activity note can supply it later
             return;
         };
+        let full = prepared.manifest.kind == task_assignment::AssignmentKind::Full;
+        let refreshing = full && self.compacted_threads.contains(&(agent, thread.clone()));
+        // On a conversation compacted earlier, every task's cursor there must be gone before the marker may clear: a
+        // failed removal at compaction time is retried first (under the same per-task cursor locks). If it fails again,
+        // nothing is acknowledged and the marker stays, so every task's next turn on this conversation is complete.
+        let mut stale = None;
         let result = self.task_store().map_err(|e| e.to_string()).and_then(|store| {
             let task = store.load(&prepared.manifest.task_id).map_err(|e| e.to_string())?;
-            task_assignment::AssignmentStore::new(&self.root, &task.repository)
-                .and_then(|assignments| assignments.acknowledge(&task, agent.name(), &thread, &prepared.manifest.assignment_id))
+            let assignments = task_assignment::AssignmentStore::new(&self.root, &task.repository).map_err(|e| e.to_string())?;
+            if refreshing {
+                if let Err(why) = assignments.invalidate_thread(agent.name(), &thread) {
+                    stale = Some(why.to_string());
+                    return Ok(());
+                }
+            }
+            assignments.acknowledge(&task, agent.name(), &thread, &prepared.manifest.assignment_id).map_err(|e| e.to_string())
+        });
+        match result {
+            Ok(()) if stale.is_some() => {
+                let why = stale.unwrap_or_default();
+                self.jobs[id - 1].push_log(format!("task assignment was not acknowledged: this conversation was compacted and \
+                                                    its task assignment cursors still could not be invalidated ({why}); \
+                                                    every task's next turn on it sends complete owner state again"));
+            }
+            // A complete assignment acknowledged on a conversation compacted earlier is the refresh it was owed, once
+            // no other task's cursor on it survives.
+            Ok(()) if refreshing => {
+                self.compacted_threads.remove(&(agent, thread));
+            }
+            Ok(()) => {}
+            Err(why) => {
+                // Do not retry every event in this turn: the durable cursor is authoritative and unadvanced. The next
+                // assignment preparation will repeat the still-pending state.
+                self.jobs[id - 1].push_log(format!("task assignment was not acknowledged: {why}; its state will be included again next turn"));
+            }
+        }
+    }
+
+    /// The provider compacted turn `id`'s root conversation in place (`Note::Compacted`). Its summary is opaque, so
+    /// owner task state delivered on that conversation is no longer known to be retained: an assignment this turn
+    /// prepared and has not yet had acknowledged is never acknowledged now (it was sent before the compaction), and
+    /// every acknowledgement cursor of this agent on the conversation is removed on disk, so the NEXT turn that
+    /// prepares an assignment there sends the complete owner state, at the same task revision too. The conversation
+    /// itself goes on (no reset), and its token accounting is untouched. Nothing is re-injected into the provider's
+    /// current turn: that is opaque to Ringo, so this is a next-turn refresh, not a real-time restoration.
+    fn native_compacted(&mut self, id: usize) {
+        let Kind::Agent { agent, .. } = self.jobs[id - 1].kind else { return };
+        let job = &mut self.jobs[id - 1];
+        let dropped = job.task_assignment.take();
+        if let Some(prepared) = &dropped {
+            job.push_log(format!("the provider compacted the conversation before assignment {} was acknowledged: it is \
+                                  not counted as retained", prepared.manifest.assignment_id));
+        }
+        let Some(thread) = job.task_thread.clone().or(job.task_resume.clone()) else { return };
+        self.compacted_threads.insert((agent, thread.clone()));
+        let invalidated = self.task_store().and_then(|store| {
+            task_assignment::AssignmentStore::new(&self.root, store.repository())
+                .and_then(|assignments| assignments.invalidate_thread(agent.name(), &thread))
                 .map_err(|e| e.to_string())
         });
-        if let Err(why) = result {
-            // Do not retry every event in this turn: the durable cursor is authoritative and unadvanced. The next
-            // assignment preparation will repeat the still-pending state.
-            self.jobs[id - 1].push_log(format!("task assignment was not acknowledged: {why}; its state will be included again next turn"));
+        let job = &mut self.jobs[id - 1];
+        match invalidated {
+            Ok(0) if dropped.is_none() => {}
+            Ok(n) => job.push_log(format!("native compaction: {n} task assignment cursor(s) on this conversation invalidated; \
+                                           the next turn re-sends the complete owner task state (this turn is not restored)")),
+            Err(why) => job.push_log(format!("native compaction: the task assignment cursors could not be invalidated on disk \
+                                              ({why}); this session still sends complete owner task state next turn")),
         }
     }
 
@@ -3992,6 +4258,7 @@ impl Session {
                     // a resumed thread's unchanged cumulative total is history, not work.
                     let acted = note_acknowledges_delivery(&note);
                     let mut used = false;
+                    let compacted = matches!(note, Note::Compacted);
                     let job = &mut self.jobs[id - 1];
                     let so_far = matches!(note, Note::TokensSoFar(_));
                     match note {
@@ -4197,7 +4464,11 @@ impl Session {
                             }
                             job.resume_lost = true;
                         }
+                        Note::Compacted => job.compactions += 1,
                         Note::Permission(_) | Note::Unserved(_) => {} // handled above
+                    }
+                    if compacted {
+                        self.native_compacted(id);
                     }
                     // Provider-backed delivery, not process creation: a model action, or usage this turn added.
                     if acted || used {
@@ -5363,6 +5634,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_anchor_and_the_record_share_one_bound_and_the_anchor_points_at_the_assignment_instead_of_copying_it() {
+        let mut s = record_session();
+        let agent = Agent::from_name("codex").unwrap();
+        // a selected task whose required state alone is far larger than the record (assignment 32 KiB, separately)
+        let store = s.task_store().unwrap();
+        let mut task = store.create("anchor-create", &format!("objective {}", "目標🌍".repeat(3_000))).unwrap();
+        for n in 0..8 {
+            task = store.update(&task.id, task.revision, &format!("anchor-c{n}"),
+                                task::TaskUpdate::AddConstraint(format!("constraint-{n} {}", "制約🌍".repeat(2_000)))).unwrap();
+        }
+        s.select_task(&task.id).unwrap();
+        for n in 0..60 {
+            let id = record_turn(&mut s, &format!("turn-{n}: {}", "界🌍".repeat(700)));
+            let job = &mut s.jobs[id - 1];
+            job.talk = true;
+            fs::write(job.dir.join("reply.md"), "result🌍".repeat(1000)).unwrap();
+        }
+        let last = s.jobs.len();
+        s.jobs[last - 1].status = Status::Failed(format!("broke {}", "💥".repeat(10_000)));
+        s.before.insert(agent, "carried constraint 🌍\n".repeat(10_000));
+        for cap in [0, 20_000, usize::MAX] {
+            let anchor = s.ground_truth_anchor(&s.lane(agent, last + 1));
+            assert!(anchor.len() <= ANCHOR_BYTES, "anchor {} bytes", anchor.len());
+            assert!(anchor.contains(&format!("Task {} at revision {}", task.id, task.revision)), "{anchor}");
+            assert!(anchor.contains("RINGO TASK ASSIGNMENT"), "a clear pointer: {anchor}");
+            assert!(!anchor.contains("制約") && !anchor.contains("目標"), "the task's text is not copied into the anchor");
+            assert!(anchor.contains("Last failure"), "{anchor}");
+            let (inline, whole, _) = s.fresh_record_full(agent, &s.lane(agent, last + 1), cap);
+            assert!(inline.len() <= RECORD_BYTES, "cap {cap}: anchor + record are {} bytes", inline.len());
+            assert!(inline.starts_with(&anchor) && whole.starts_with(&anchor));
+            assert!(inline.contains("turn-59:"), "the newest turn is kept");
+        }
+        // with no carried record too
+        s.before.clear();
+        s.told.clear();
+        let (inline, _, _) = s.fresh_record_full(agent, &s.lane(agent, last + 1), usize::MAX);
+        assert!(inline.len() <= RECORD_BYTES, "{} bytes", inline.len());
+    }
+
     /// A lane of finished turns (oldest first) with the given replies, as `record` sees them.
     fn reply_turns(s: &mut Session, replies: &[String]) {
         for (n, reply) in replies.iter().enumerate() {
@@ -5571,7 +5882,7 @@ mod tests {
             s.jobs[0].read = vec!["src/old.rs".into()];
             let id = s.new_job(Kind::Agent { agent, write: false }, "fix the failing tests").unwrap();
             let mut resume = s.threads.get(&agent).cloned();
-            let (text, note) = s.handoff(id, agent, &mut resume, "fix the failing tests").unwrap();
+            let (text, note, _) = s.handoff(id, agent, &mut resume, "fix the failing tests").unwrap();
             assert!(resume.is_none() && note.starts_with("handoff: codex starts fresh"), "{mode:?}: {note}");
             assert!(text.contains("old-LAST-PARAGRAPH"), "{mode:?}: the older reply is whole: {text}");
             assert!(text.contains("files read (newest first;") && text.contains("src/old.rs"), "{mode:?}: {text}");
@@ -5614,7 +5925,7 @@ mod tests {
         }
         let id = s.new_job(Kind::Agent { agent, write: false }, "fix the failing tests").unwrap();
         let mut resume = s.threads.get(&agent).cloned();
-        let (text, note) = s.handoff(id, agent, &mut resume, "fix the failing tests").unwrap();
+        let (text, note, _) = s.handoff(id, agent, &mut resume, "fix the failing tests").unwrap();
         let log: Vec<String> = s.jobs[id - 1].log.iter().cloned().collect();
         assert!(resume.is_none() && note.starts_with("handoff: codex starts fresh"), "{note} {log:?}");
         assert!(log.iter().any(|l| l.starts_with("ctx codex: fresh")), "{log:?}");
@@ -5945,6 +6256,40 @@ mod tests {
     }
 
     #[test]
+    fn the_cost_model_counts_the_full_assignment_a_fresh_start_adds_over_a_resumed_delta() {
+        // without a task: a 30k conversation of 5-call turns starts fresh under the cost model
+        let (mut s, agent) = ctx_session("codex", 30_000);
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.bases.insert(agent, VecDeque::from([13_000]));
+        assert!(ctx_next(&mut s, agent, "fix the failing tests").0);
+        // with a selected task whose full assignment is ~28 KB and is already acknowledged on the thread: resuming
+        // sends no assignment, a fresh start sends all of it, so the record estimate carries it and the start no
+        // longer pays for itself
+        let (mut s, agent) = ctx_session("codex", 30_000);
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.bases.insert(agent, VecDeque::from([13_000]));
+        let task = s.task_store().unwrap().create("estimate-create", &"o".repeat(28_000)).unwrap();
+        s.select_task(&task.id).unwrap();
+        let store = task_assignment::AssignmentStore::new(&s.root, &task.repository).unwrap();
+        let full = store.prepare(&task, "codex", None, task_assignment::ContextPolicy::bounded()).unwrap().unwrap();
+        store.acknowledge(&task, "codex", "thread-1", &full.manifest.assignment_id).unwrap();
+        assert_eq!(s.assignment_extra(agent, Some("thread-1")), full.text.len());
+        assert_eq!(s.assignment_extra(agent, None), 0, "a new conversation gets the full assignment either way");
+        let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
+        assert!(!fresh, "{log}");
+        assert!(log.contains(&format!("a fresh start also sends the full task assignment, {} bytes more", full.text.len())), "{log}");
+        // the verdict's record is the lean record plus the assignment's bytes / 4 (over 7k tokens here, not ~0.1k)
+        assert!(log.contains("ctx codex: resume — fills 30.0k base 13.0k record 7."), "{log}");
+        // measuring persisted nothing and acknowledged nothing
+        assert_eq!(store.acknowledged(&task, "codex", "thread-1").unwrap(), Some(full.manifest.assignment_id.clone()));
+        // the static rule is unchanged by it: past handoff_at the turn starts fresh, the task selected or not
+        let (mut s, agent) = ctx_session("codex", HANDOFF_AT + 1);
+        let task = s.task_store().unwrap().create("estimate-static", &"o".repeat(28_000)).unwrap();
+        s.select_task(&task.id).unwrap();
+        assert!(ctx_next(&mut s, agent, "fix the failing tests").0);
+    }
+
+    #[test]
     fn adaptive_mode_keeps_the_guards() {
         for (status, prompt, why) in [(Status::Cancelled, "fix the failing tests", "previous turn stopped or failed"),
                                       (Status::Failed("x".into()), "fix the failing tests", "previous turn stopped or failed"),
@@ -6265,7 +6610,7 @@ mod tests {
         let jobs = s.jobs.len();
         let id = s.new_job(Kind::Agent { agent, write: false }, "fix the failing tests").unwrap();
         let mut resume = s.threads.get(&agent).cloned();
-        let sent = s.handoff(id, agent, &mut resume, "fix the failing tests").map(|(text, _)| text.len() as u64);
+        let sent = s.handoff(id, agent, &mut resume, "fix the failing tests").map(|(text, ..)| text.len() as u64);
         assert!(resume.is_none() && s.jobs[id - 1].started_fresh, "past handoff_at the turn starts fresh");
         assert_eq!(s.jobs.len(), jobs + 1);
         s.jobs[id - 1].counted = true;

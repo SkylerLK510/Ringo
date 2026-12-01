@@ -212,6 +212,22 @@ class DriverTest(unittest.TestCase):
         self.assertFalse((Path(fixture['dir']) / '.git' / 'leaked-owner-config').exists())
         self.assertEqual(git(Path(fixture['dir']), 'rev-list', '--all', '--count'), '1')
 
+    def test_clean_env_scrubs_the_owners_context_settings_for_runs_and_campaigns(self):
+        from unittest.mock import patch
+        import turnrun_live
+        with patch.dict(os.environ, {'RINGO_CONTEXT': 'adaptive', 'RINGO_PROMPT_MAX_BYTES': '1000',
+                                     'RINGO_NO_UPDATE_CHECK': '1'}):
+            # the live campaign driver uses this very function for every child it starts
+            self.assertIs(turnrun_live.clean_env, turnrun.clean_env)
+            env = turnrun.clean_env({'RINGO_NO_UPDATE_CHECK': '1'})
+            self.assertNotIn('RINGO_CONTEXT', env)
+            self.assertNotIn('RINGO_PROMPT_MAX_BYTES', env)
+            self.assertEqual(env['RINGO_NO_UPDATE_CHECK'], '1')
+            # only an explicit setting by the driver itself reaches a child
+            self.assertEqual(turnrun.clean_env({'RINGO_PROMPT_MAX_BYTES': '5'})['RINGO_PROMPT_MAX_BYTES'], '5')
+            # the owner's own environment is untouched: the ordinary shell still honours it
+            self.assertEqual(os.environ['RINGO_PROMPT_MAX_BYTES'], '1000')
+
     def test_verify_inventory_needs_fail_at_base_and_pass_at_fix(self):
         work = self.root / 'work'
         code, out, err = self.cli('verify-inventory', '--work', str(work), '--report', str(self.root / 'r.json'))

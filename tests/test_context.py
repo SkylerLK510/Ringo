@@ -574,6 +574,160 @@ class WindowedTest(unittest.TestCase):
             self.assertEqual((trace / 'material.txt').read_bytes().decode('utf-8'), context.build(repo, base, head, mode=mode or 'auto'))
 
 
+def structured_source(bug='    total = total + 1  # the defect sits here\n', extra_class_attr='', long_body=0):
+    """A Python file over WHOLE_FILE: padding functions, a decorated function `target` of about 50 lines with a
+    nested def, a class with an attribute and a method, an optional function of `long_body` lines, more padding."""
+    pad = lambda tag: ''.join(f'def {tag}{i}(x):\n    return x + {i}\n\n\n' for i in range(300))
+    target = ('@decorate\n@other(1)\ndef target(items):\n    total = 0  # edited here\n'
+              + ''.join(f'    step{i} = {i}\n' for i in range(40)) + bug
+              + '    def inner(y):\n        return y\n\n    return inner(total)\n\n\n')
+    klass = f'class Holder:\n    LIMIT = 3\n{extra_class_attr}\n    def method(self):\n        return self.LIMIT\n\n\n'
+    long = ('def long_unit(x):\n' + ''.join(f'    v{i} = x + {i}\n' for i in range(long_body)) + '    return x\n\n\n'
+            if long_body else '')
+    return pad('head') + target + klass + long + pad('tail')
+
+
+def line_of(text, needle):
+    return next(i for i, row in enumerate(text.split('\n'), 1) if needle in row)
+
+
+class StructuredTest(unittest.TestCase):
+    """The opt-in 'structured' mode. Bytes only: whether a review keeps more defects with it is not measured."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def repo(self, files, changes):
+        repo = Path(self.tmp.name) / 'repo'
+        repo.mkdir()
+        git(repo, 'init', '-q')
+        for path, text in files.items():
+            (repo / path).write_text(text)
+        git(repo, 'add', '-A')
+        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base')
+        base = git(repo, 'rev-parse', 'HEAD').strip()
+        for path, text in changes.items():
+            if text is None:
+                (repo / path).unlink()
+            else:
+                (repo / path).write_text(text)
+        git(repo, 'add', '-A')
+        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'head')
+        return repo, base, git(repo, 'rev-parse', 'HEAD').strip()
+
+    def test_a_defect_line_far_from_the_edit_in_the_same_function_is_kept_with_decorators_and_nested_defs(self):
+        old = structured_source()
+        new = old.replace('    total = 0  # edited here', '    total = 1  # edited here')
+        repo, base, head = self.repo({'big.py': old}, {'big.py': new})
+        edited, defect = line_of(new, '# edited here'), line_of(new, '# the defect sits here')
+        self.assertGreater(defect - edited, 25)
+        windowed = section(context.build(repo, base, head, mode='windowed'), 'big.py (after the change)')
+        self.assertNotIn(f'{defect}:     total = total + 1', windowed.split('--- outline ---')[0])
+        m = context.build(repo, base, head, mode='structured')
+        block = section(m, 'big.py (after the change)')
+        self.assertTrue(block.startswith('(structured: '), block[:200])
+        shown = block.split('--- outline ---')[0]
+        start = line_of(new, '@decorate')
+        end = line_of(new, '    return inner(total)')
+        for n, text in ((start, '@decorate'), (start + 1, '@other(1)'), (defect, '    total = total + 1'),
+                        (line_of(new, '    def inner(y):'), '    def inner(y):'), (end, '    return inner(total)')):
+            self.assertIn(f'{n}: {text}', shown)
+        self.assertNotIn(f'{line_of(new, "def head5(x):")}: def head5', shown)  # the rest is outline only (capped)
+        self.assertIn(f'{line_of(new, "def head5(x):")}: def head5(x):', block.split('--- outline ---')[1])
+        self.assertRegex(block, r'\.\.\. and \d+ more\n$')
+        self.assertIn('budget 400000 bytes; changed files: structured.', m)
+        self.assertIn('Large changed files windowed without structure:\n- none', m)
+        # repeat determinism, and smaller than full
+        self.assertEqual(context.build(repo, base, head, mode='structured'), m)
+        self.assertLess(len(m.encode()), len(context.build(repo, base, head, mode='full').encode()))
+
+    def test_units_are_methods_classes_and_deletions_and_module_lines_get_windows_only(self):
+        self.assertEqual(context.python_units('x = 1\n\n\ndef f():\n    return 2\n', {1}), [])
+        src = ('import os\n\n\nclass A:\n    K = 1\n\n    @property\n    def m(self):\n        def n():\n'
+               '            return 1\n        return n()\n\n    class B:\n        J = 2\n')
+        self.assertEqual(context.python_units(src, {10}), [[7, 11, 'm']])  # the method, decorator and nested def
+        self.assertEqual(context.python_units(src, {7}), [[7, 11, 'm']])   # a changed decorator line
+        self.assertEqual(context.python_units(src, {5}), [[4, 14, 'A']])  # the class body outside its methods
+        self.assertEqual(context.python_units(src, {14}), [[13, 14, 'B']])  # the innermost class
+        self.assertEqual(context.python_units(src, {5, 10, 14}), [[4, 14, 'A'], [7, 11, 'm'], [13, 14, 'B']])
+        self.assertIsNone(context.python_units('def broken(:\n', {1}))
+        # a pure deletion inside a function: the function that held it is kept whole
+        old = structured_source()
+        new = old.replace('    step20 = 20\n', '')
+        repo, base, head = self.repo({'big.py': old}, {'big.py': new})
+        block = section(context.build(repo, base, head, mode='structured'), 'big.py (after the change)')
+        self.assertIn(f"{line_of(new, '# the defect sits here')}:     total = total + 1", block)
+
+    def test_unparsable_non_python_and_overlong_units_fall_back_to_windows_and_say_so(self):
+        old = structured_source(long_body=450)
+        broken_old = old + 'def broken(:\n'
+        js_old = ''.join(f'function f{i}(x) {{\n  return x + {i};\n}}\n' for i in range(900))
+        new = old.replace('    v300 = x + 300\n', '    v300 = x + 3000\n')
+        repo, base, head = self.repo({'big.py': old, 'bad.py': broken_old, 'big.js': js_old},
+                                     {'big.py': new, 'bad.py': broken_old.replace('step5 = 5', 'step5 = 50'),
+                                      'big.js': js_old.replace('return x + 450;', 'return x - 450;')})
+        m = context.build(repo, base, head, mode='structured')
+        start = line_of(new, 'def long_unit(x):')
+        self.assertIn(f'Enclosing units over 400 lines, windowed instead of whole:\n- big.py: long_unit lines {start}-', m)
+        self.assertIn('- bad.py: does not parse as Python; windowed\n', m)
+        self.assertIn('- big.js: no structure parser for this language; windowed\n', m)
+        self.assertTrue(section(m, 'bad.py (after the change)').startswith('(windowed: '))
+        self.assertTrue(section(m, 'big.js (after the change)').startswith('(windowed: '))
+        big = section(m, 'big.py (after the change)')
+        changed = line_of(new, 'v300 = x + 3000')
+        self.assertIn(f'--- lines {changed - 25}-{changed + 25} ---', big)  # the overlong unit is windowed
+        # the windowed and structured blocks of a non-Python file are the same bytes
+        self.assertEqual(section(context.build(repo, base, head, mode='windowed'), 'big.js (after the change)'),
+                         section(m, 'big.js (after the change)'))
+
+    def test_a_deletion_at_the_end_of_a_function_keeps_that_function(self):
+        old = structured_source()
+        new = old.replace('        return y\n\n    return inner(total)\n', '        return y\n')
+        self.assertEqual(context.deletion_neighbors('@@ -10,2 +9,0 @@\n@@ -20 +19 @@\n'), {9})
+        repo, base, head = self.repo({'big.py': old}, {'big.py': new})
+        block = section(context.build(repo, base, head, mode='structured'), 'big.py (after the change)')
+        shown = block.split('--- outline ---')[0]
+        # the point below the deletion is the class after `target`; the line above is inside `target`
+        self.assertIn(f"{line_of(new, '@decorate')}: @decorate", shown)
+        self.assertIn(f"{line_of(new, '# edited here')}:     total = 0  # edited here", shown)
+
+    def test_a_unit_with_a_cut_long_line_is_labelled_as_not_its_exact_text(self):
+        long_line = '    blob = "' + 'x' * 1500 + '"\n'
+        old = structured_source(bug='    total = total + 1  # the defect sits here\n' + long_line)
+        new = old.replace('    total = 0  # edited here', '    total = 1  # edited here')
+        repo, base, head = self.repo({'big.py': old}, {'big.py': new})
+        m = context.build(repo, base, head, mode='structured')
+        start, end = line_of(new, '@decorate'), line_of(new, '    return inner(total)')
+        self.assertIn('Enclosing units shown line by line with long lines cut (not their exact text):\n'
+                      f'- big.py: target lines {start}-{end}: 1 line(s) over 1000 characters cut\n', m)
+        self.assertIn('[513 more characters cut]', section(m, 'big.py (after the change)'))
+        plain = structured_source()
+        repo2 = Path(self.tmp.name) / 'second'
+        repo2.mkdir()
+        git(repo2, 'init', '-q')
+        (repo2 / 'big.py').write_text(plain)
+        git(repo2, 'add', '-A')
+        git(repo2, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base')
+        b2 = git(repo2, 'rev-parse', 'HEAD').strip()
+        (repo2 / 'big.py').write_text(plain.replace('total = 0  # edited', 'total = 2  # edited'))
+        git(repo2, '-c', 'commit.gpgsign=false', 'commit', '-qam', 'head')
+        m2 = context.build(repo2, b2, git(repo2, 'rev-parse', 'HEAD').strip(), mode='structured')
+        self.assertIn('Enclosing units shown line by line with long lines cut (not their exact text):\n- none\n', m2)
+
+    def test_auto_never_picks_structured_and_the_other_modes_are_unchanged(self):
+        old = structured_source()
+        new = old.replace('    total = 0  # edited here', '    total = 1  # edited here')
+        repo, base, head = self.repo({'big.py': old}, {'big.py': new})
+        for mode in ('auto', 'full', 'windowed'):
+            m = context.build(repo, base, head, mode=mode)
+            self.assertNotIn('structured', m)
+            self.assertNotIn('Large changed files windowed without structure', m)
+        tight = context.build(repo, base, head, budget=1000)  # auto over budget: windowed, never structured
+        self.assertIn('(windowed: ', tight)
+        self.assertNotIn('(structured: ', tight)
+
+
 class GrepFallbackTest(unittest.TestCase):
     def test_word_matches_are_the_same_with_and_without_pcre(self):
         with tempfile.TemporaryDirectory() as d:

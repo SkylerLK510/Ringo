@@ -264,7 +264,8 @@ pub enum TaskCmd {
 const TASK_USAGE: &str = "/task lists tasks; /task create OBJECTIVE; /task inspect [ID]; /task progress; /task select ID; \
                           /task resume [ID]; /task start; /task assign ROLE AGENT [MODEL]; /task unassign ROLE; \
                           /task capabilities [AGENT]; /task check run REQUEST_ID SECONDS COMMAND; /task check cancel ID; /task attach #N; /task update objective|next TEXT; \
-                          /task update constraint|issue add|remove ...; /task update decision accept|propose|remove ...; \
+                          /task update constraint|issue add|remove ...; /task update constraint replace N TEXT; /task update decision accept|propose|reject TEXT; /task update decision retract N [REASON]; \
+                          /task update decision remove N; \
                           /task update artifact add|remove ...";
 
 #[derive(Debug, PartialEq)]
@@ -449,12 +450,24 @@ fn parse_task_update(tail: &str) -> Result<TaskUpdate, String> {
         ("next", _) if !rest.is_empty() => Ok(TaskUpdate::NextAction(rest.into())),
         ("constraint", ["add", text @ ..]) if !text.is_empty() => Ok(TaskUpdate::AddConstraint(text_value.into())),
         ("constraint", ["remove", index]) => Ok(TaskUpdate::RemoveConstraint(task_index(index)?)),
+        ("constraint", ["replace", index, text @ ..]) if !text.is_empty() => {
+            // `replace N TEXT`: the owner's exact words after the number
+            let text = text_value.split_once(char::is_whitespace).map_or("", |(_, text)| text.trim_start());
+            Ok(TaskUpdate::ReplaceConstraint { index: task_index(index)?, text: text.into() })
+        }
         ("issue", ["add", text @ ..]) if !text.is_empty() => Ok(TaskUpdate::AddIssue(text_value.into())),
         ("issue", ["remove", index]) => Ok(TaskUpdate::RemoveIssue(task_index(index)?)),
         ("decision", ["accept", text @ ..]) if !text.is_empty() =>
             Ok(TaskUpdate::AddDecision { text: text_value.into(), status: DecisionStatus::Accepted }),
         ("decision", ["propose", text @ ..]) if !text.is_empty() =>
             Ok(TaskUpdate::AddDecision { text: text_value.into(), status: DecisionStatus::Proposed }),
+        ("decision", ["reject", text @ ..]) if !text.is_empty() =>
+            Ok(TaskUpdate::AddDecision { text: text_value.into(), status: DecisionStatus::Rejected }),
+        ("decision", ["retract", index, ..]) => {
+            // `retract N [REASON]`: the reason is the owner's exact words after the number, when given
+            let reason = text_value.split_once(char::is_whitespace).map_or("", |(_, reason)| reason.trim());
+            Ok(TaskUpdate::RetractDecision { index: task_index(index)?, reason: (!reason.is_empty()).then(|| reason.to_string()) })
+        }
         ("decision", ["remove", index]) => Ok(TaskUpdate::RemoveDecision(task_index(index)?)),
         ("artifact", ["add", reference]) => Ok(TaskUpdate::AddArtifact(ArtifactRef { reference: (*reference).into(), identity: None })),
         ("artifact", ["add", reference, identity]) => Ok(TaskUpdate::AddArtifact(ArtifactRef {
@@ -6848,10 +6861,26 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
                    }))));
         assert_eq!(parse("/task update constraint remove 2"),
                    Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::RemoveConstraint(2)))));
+        assert_eq!(parse("/task update constraint replace 2 Use port  9090 🌍"),
+                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::ReplaceConstraint { index: 2, text: "Use port  9090 🌍".into() }))));
+        for bad in ["/task update constraint replace 2", "/task update constraint replace two Use 9090",
+                    "/task update constraint replace", "/task update constraint replace -1 x"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
         assert_eq!(parse("/task update decision accept Use the shared parser"),
                    Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddDecision {
                        text: "Use the shared parser".into(), status: DecisionStatus::Accepted,
                    }))));
+        assert_eq!(parse("/task update decision reject Rewrite  everything"),
+                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddDecision {
+                       text: "Rewrite  everything".into(), status: DecisionStatus::Rejected,
+                   }))));
+        assert_eq!(parse("/task update decision retract 2 paths  are unstable"),
+                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::RetractDecision {
+                       index: 2, reason: Some("paths  are unstable".into()),
+                   }))));
+        assert_eq!(parse("/task update decision retract 3"),
+                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::RetractDecision { index: 3, reason: None }))));
         assert_eq!(parse("/task update issue add Owner must choose a scope"),
                    Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddIssue("Owner must choose a scope".into())))));
         assert_eq!(parse("/task update artifact add src/main.rs tree:abc"),

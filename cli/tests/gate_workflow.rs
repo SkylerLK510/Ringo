@@ -194,6 +194,9 @@ H = {
                           list(workflow.DOC_SUFFIXES), workflow.NUMBER.pattern],
     'text_of': workflow.text_of, 'text_message': workflow.text_message, 'render_feedback': workflow.render_feedback,
     'review_material': workflow.review_material, 'matcher': matcher,
+    'review_batches': lambda spec, files, r, obs, cap, extra: workflow.review_batches(
+        spec, files, r, obs, cap, extra=[tuple(e) for e in extra]),
+    'relations': lambda name, text, stem: [workflow.name_stem(name), workflow.mentions(text, stem)],
     'unified': lambda a, b, x, y: ''.join(difflib.unified_diff(a, b, x, y)), 'repr': repr,
     'positive': workflow.positive, 'role_backend': lambda name, opts: workflow.role_backend(harness.backend(name), opts),
     'load_spec': workflow.load_spec, 'digest': workflow.digest, 'write_json': write_json,
@@ -1062,6 +1065,118 @@ fn review_material_matches_python() {
         let observed: Vec<Value> = c[3].as_array().unwrap().clone();
         enc(wf::review_material(&c[0], &files(&c[1]), &c[2], &observed).map(Value::String))
     });
+}
+
+fn review_batches_rust(c: &Value) -> String {
+    let observed: Vec<Value> = c[3].as_array().unwrap().clone();
+    let extra: Vec<(String, String)> =
+        c[5].as_array().unwrap().iter().map(|e| (s(&e[0]).to_string(), s(&e[1]).to_string())).collect();
+    let cap = c[4].as_u64().unwrap() as usize;
+    enc(wf::review_batches(&c[0], &files(&c[1]), &c[2], &observed, cap, &extra)
+        .map(|bs| Value::Array(bs.iter().map(wf::ReviewBatch::to_value).collect())))
+}
+
+#[test]
+fn name_relations_match_python() {
+    let names = ["pkg/calc.py", ".env", "a.tar.gz", "calc", "dir.d/x", "é/ünï.rs", "", "a/", "ab.py"];
+    let texts = ["import calc\n", "calc", "é calc.add", "calculator", "my_calc", "my_calc calc", "écalc", "calcé",
+                 "a b", "ünïünï ünï", "", "calccalc calc_", "ccalc calc"];
+    let stems = ["calc", "a", "ab", "ünï", "abc", ".env", "é"];
+    let mut cases = Vec::new();
+    for name in names {
+        for text in texts {
+            for stem in stems {
+                cases.push(json!([name, text, stem]));
+            }
+        }
+    }
+    gate("relations", &cases, |c| enc(Ok(json!([wf::name_stem(s(&c[0])), wf::mentions(s(&c[1]), s(&c[2]))]))));
+}
+
+#[test]
+fn review_batches_match_python() {
+    let body = |tag: &str, n: usize| (0..n).map(|i| format!("{tag}_{i} = {i}\n")).collect::<String>();
+    let relation = json!({"brief": "B", "material": "Contract: totals are integers.\n",
+                          "files": {"calc.py": body("old", 30), "util.py": body("u", 30)},
+                          "fixtures": {"test_calc.py": "import calc\nassert calc.add(1, 2) == 3\n",
+                                       "test_util.py": "from util import u_1\n", "data.txt": "opaque\n"}});
+    let relation_files = json!({"calc.py": format!("{}def add(a, b):\n    return a + b\n", body("old", 29)),
+                                "util.py": body("u", 31)});
+    let oversize = json!({"brief": "Fix.", "files": {"big.py": body("x", 400), "é.py": "ü = 1\n"},
+                          "fixtures": {"notes.txt": "n ".repeat(3000), "test_é.py": "import é\n"}});
+    let oversize_files = json!({"big.py": format!("{}y = 1\n", body("x", 399)), "é.py": "ü = 2\n"});
+    let checks = vec![json!({"name": "unit", "status": "fail", "stdout": "calc failed\n", "stderr": ""})];
+    let mut cases = Vec::new();
+    for cap in [0u64, 200, 500, 700, 760, 825, 917, 1200, 5000, 100_000] {
+        cases.push(json!([relation, relation_files, "r", [], cap, []]));
+        cases.push(json!([relation, relation_files, "r", checks, cap, [["log", "=== extra log ===\ncalc"]]]));
+        cases.push(json!([oversize, oversize_files, "why", [], cap, []]));
+    }
+    // generated specs: random sizes, names that do and do not mention each other, empty and rewritten files
+    let mut r = Rng(0x5eed_00b4);
+    let stems = ["calc", "util", "é", "io", "parser", "data"];
+    for _ in 0..300 {
+        let mut spec_files = Map::new();
+        let mut after = Map::new();
+        for _ in 0..1 + r.below(3) {
+            let stem = *r.pick(&stems);
+            let name = format!("{}{stem}.py", r.pick(&["", "pkg/", "a.b/"]));
+            let max = *r.pick(&[0, 5, 40]);
+            let before = lines(&mut r, 30, max);
+            let changed = if r.chance(70) { edited(&mut r, &before, 30) } else { lines(&mut r, 30, 20) };
+            spec_files.insert(name.clone(), json!(before.concat()));
+            after.insert(name, json!(changed.concat()));
+        }
+        let mut fixtures = Map::new();
+        for _ in 0..r.below(4) {
+            let stem = *r.pick(&stems);
+            let other = *r.pick(&stems);
+            let name = format!("{}{stem}{}", r.pick(&["test_", "", "fx/"]), r.pick(&[".py", ".txt", ""]));
+            fixtures.insert(name, json!(format!("import {other}\n{}", "z".repeat(r.below(400) as usize))));
+        }
+        let mut spec = json!({"brief": "Fix it.", "files": spec_files, "fixtures": fixtures});
+        if r.chance(50) {
+            spec["material"] = json!(format!("Source: {}", r.pick(&stems)));
+        }
+        let observed: Vec<Value> = (0..r.below(3)).map(|_| check(&mut r)).collect();
+        let extra = if r.chance(30) { json!([["note", "=== note ===\nsee util"]]) } else { json!([]) };
+        let cap = *r.pick(&[0u64, 150, 400, 900, 2000, 8000]);
+        cases.push(json!([spec, after, "r", observed, cap, extra]));
+    }
+    gate("review_batches", &cases, review_batches_rust);
+    // the native batches keep the Python contracts, not only its bytes
+    for c in &cases {
+        let Ok(batches) = wf::review_batches(&c[0], &files(&c[1]), &c[2], c[3].as_array().unwrap(), c[4].as_u64().unwrap() as usize,
+                                             &c[5].as_array().unwrap().iter().map(|e| (s(&e[0]).into(), s(&e[1]).into())).collect::<Vec<_>>())
+        else { continue };
+        let cap = c[4].as_u64().unwrap() as usize;
+        let observed: Vec<Value> = c[3].as_array().unwrap().clone();
+        let parts = wf::material_parts(&c[0], &files(&c[1]), &c[2], &observed,
+                                       &c[5].as_array().unwrap().iter().map(|e| (s(&e[0]).into(), s(&e[1]).into())).collect::<Vec<_>>())
+            .unwrap();
+        let mut covered: Vec<String> = batches.iter().flat_map(|b| b.covers.iter().filter(|n| *n != "brief").cloned()).collect();
+        let mut want: Vec<String> = parts.iter().filter(|p| p.name != "brief").map(|p| p.name.clone()).collect();
+        covered.sort();
+        want.sort();
+        assert_eq!(covered, want, "every part exactly once");
+        for b in &batches {
+            assert_eq!(b.bytes, b.material.len());
+            assert_eq!(b.over, b.bytes > cap);
+            assert!(b.shared.iter().all(|n| !b.covers.contains(n)), "a copy is never also a covered part");
+            if !b.shared.is_empty() {
+                assert!(!b.over, "nothing is copied into a batch over cap");
+            }
+        }
+        for p in parts.iter().filter(|p| p.kind == "diff") {
+            let file = format!("file:{}", &p.name[5..]);
+            let home = |n: &str| batches.iter().position(|b| b.covers.iter().any(|c| c == n)).unwrap();
+            let fits = p.text.len() + parts.iter().find(|q| q.name == file).unwrap().text.len() + 4
+                + parts[0].text.len() + 2 + 31 <= cap;
+            if fits {
+                assert_eq!(home(&p.name), home(&file), "a diff that fits with its file stays with it");
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------------

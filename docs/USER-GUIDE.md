@@ -289,6 +289,7 @@ cannot stop a conversation.
 | `/task update objective TEXT` | change the objective |
 | `/task update next TEXT` | set the next action |
 | `/task update constraint add TEXT`, `constraint remove N` | add or remove a constraint |
+| `/task update constraint replace N TEXT` | correct constraint N in one revision (or not at all: a bad N, empty text, or a stale revision changes nothing); a thread that already had the old text gets a delta naming the removed and added text, a fresh thread only the new one. Ringo never extracts corrections from chat on its own |
 | `/task update decision accept TEXT`, `decision propose TEXT`, `decision remove N` | record an owner decision |
 | `/task update issue add TEXT`, `issue remove N` | record or clear an unresolved issue |
 | `/task update artifact add REF [IDENTITY]`, `artifact remove N` | store an artifact reference |

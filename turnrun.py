@@ -67,8 +67,10 @@ QUOTA = re.compile(r'rate.?limit|usage limit|quota|hit your .{0,20}limit|limit r
 CHECK_CLASSES = {0: 'pass', 1: 'treatment_failure', 2: 'quality_failure', 3: 'check_unavailable'}
 CHECK_TIMEOUT = 45 * 60  # a Rust check builds the tree
 RUNNER_GRACE = 120  # past the run's own wall cap, before the driver stops the runner itself
-SCRUB = ('RINGO_CHILD', 'RINGO_HOME', 'CODEX_HOME', 'RINGO_CONTEXT', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY',
-         'GEMINI_API_KEY', 'GOOGLE_API_KEY')
+# RINGO_CONTEXT and RINGO_PROMPT_MAX_BYTES are the owner's shell settings: an arm's context mode comes from its
+# policy, and a host prompt ceiling the driver's shell happened to export would refuse turns in one arm only
+SCRUB = ('RINGO_CHILD', 'RINGO_HOME', 'CODEX_HOME', 'RINGO_CONTEXT', 'RINGO_PROMPT_MAX_BYTES', 'ANTHROPIC_API_KEY',
+         'OPENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY')
 USAGE_KEYS = ('input', 'cache_write', 'cache_read', 'output')
 
 

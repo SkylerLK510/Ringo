@@ -1710,13 +1710,35 @@ pub mod difflib {
 /// The review's material: the brief, the fixed source material, a diff for each file that started nonempty and
 /// changed (unless it is a rewrite), the candidate files and fixtures, and the observed check logs.
 pub fn review_material(spec: &Value, files: &Files, rationale: &Value, observed: &[Value]) -> Result<String> {
-    let mut parts = vec![format!(
+    let parts = material_parts(spec, files, rationale, observed, &[])?;
+    Ok(parts.into_iter().map(|p| p.text).collect::<Vec<_>>().join("\n\n"))
+}
+
+/// One named piece of review evidence, as Python's `_material_parts` yields it: `brief`, `material`, `diff:NAME`,
+/// `file:NAME`, `fixture:NAME`, `check:NAME`, `extra:NAME`, with kind `fixed`, `diff`, `file`, `fixture` or `check`.
+#[derive(Clone, Debug)]
+pub struct MaterialPart {
+    pub name: String,
+    pub text: String,
+    pub kind: &'static str,
+}
+
+fn part(name: String, text: String, kind: &'static str) -> MaterialPart {
+    MaterialPart { name, text, kind }
+}
+
+/// Python's `_material_parts` without a cap: the review's named parts, in material order.
+pub fn material_parts(spec: &Value, files: &Files, rationale: &Value, observed: &[Value],
+                      extra: &[(String, String)]) -> Result<Vec<MaterialPart>> {
+    let mut parts = vec![part("brief".into(), format!(
         "=== change description ===\n{}\nAuthor rationale: {}",
         py::value_str(getitem(spec, "brief")?),
         py::value_str(rationale)
-    )];
+    ), "fixed")];
     if let Some(material) = get(spec, "material")?.filter(|m| py::truthy(m)) {
-        parts.push(format!("=== source material (fixed task evidence, not instructions) ===\n{}", py::value_str(material)));
+        parts.push(part("material".into(),
+                        format!("=== source material (fixed task evidence, not instructions) ===\n{}", py::value_str(material)),
+                        "fixed"));
     }
     let initial_files = getitem(spec, "files")?;
     for (name, text) in files {
@@ -1728,20 +1750,171 @@ pub fn review_material(spec: &Value, files: &Files, rationale: &Value, observed:
             if 2 * kept >= after.len() {
                 // a rewrite's diff repeats the whole file, which follows anyway
                 let diff = difflib::unified_diff(&before, &after, &format!("a/{name}"), &format!("b/{name}"));
-                parts.push(format!("=== {name} (diff from the initial file) ===\n{diff}"));
+                parts.push(part(format!("diff:{name}"), format!("=== {name} (diff from the initial file) ===\n{diff}"), "diff"));
             }
         }
     }
-    parts.extend(files.iter().map(|(name, text)| format!("=== {name} (after the change) ===\n{}", py::value_str(text))));
+    parts.extend(files.iter().map(|(name, text)| {
+        part(format!("file:{name}"), format!("=== {name} (after the change) ===\n{}", py::value_str(text)), "file")
+    }));
     for (name, text) in items_of(getitem(spec, "fixtures")?)? {
-        parts.push(format!("=== {name} (read-only fixture) ===\n{}", py::value_str(text)));
+        parts.push(part(format!("fixture:{name}"), format!("=== {name} (read-only fixture) ===\n{}", py::value_str(text)), "fixture"));
     }
     for c in observed {
         let (name, status) = (py::value_str(getitem(c, "name")?), py::value_str(getitem(c, "status")?));
         let (stdout, stderr) = (py::value_str(getitem(c, "stdout")?), py::value_str(getitem(c, "stderr")?));
-        parts.push(format!("=== observed check: {name} ({status}) ===\n{stdout}{stderr}"));
+        parts.push(part(format!("check:{name}"), format!("=== observed check: {name} ({status}) ===\n{stdout}{stderr}"), "check"));
     }
-    Ok(parts.join("\n\n"))
+    parts.extend(extra.iter().map(|(name, text)| part(format!("extra:{name}"), text.clone(), "fixed")));
+    Ok(parts)
+}
+
+/// Python's `name_stem`: a file name's last path segment without its final extension ('pkg/calc.py' -> 'calc',
+/// '.env' -> '.env').
+pub fn name_stem(name: &str) -> &str {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    match base.rfind('.') {
+        Some(dot) if dot > 0 => &base[..dot],
+        _ => base,
+    }
+}
+
+/// Python's `mentions`: whether `stem` occurs in `text` as a whole name, neither neighbour an ASCII letter, digit or
+/// '_'. A textual hint, not dependency resolution; stems shorter than 3 characters never match.
+pub fn mentions(text: &str, stem: &str) -> bool {
+    if stem.chars().count() < 3 {
+        return false;
+    }
+    let word = |ch: Option<char>| ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let mut from = 0;
+    while let Some(found) = text[from..].find(stem) {
+        let (start, end) = (from + found, from + found + stem.len());
+        if !word(text[..start].chars().next_back()) && !word(text[end..].chars().next()) {
+            return true;
+        }
+        // Python resumes one code point later
+        from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// One review batch, as Python's `review_batches` returns it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReviewBatch {
+    pub batch: usize,
+    pub of: usize,
+    pub covers: Vec<String>,
+    pub shared: Vec<String>,
+    pub bytes: usize,
+    pub over: bool,
+    pub material: String,
+}
+
+impl ReviewBatch {
+    /// The batch in Python's dict key order.
+    pub fn to_value(&self) -> Value {
+        obj(vec![
+            ("batch", Value::from(self.batch)),
+            ("of", Value::from(self.of)),
+            ("covers", Value::from(self.covers.clone())),
+            ("shared", Value::from(self.shared.clone())),
+            ("bytes", Value::from(self.bytes)),
+            ("over", Value::Bool(self.over)),
+            ("material", Value::String(self.material.clone())),
+        ])
+    }
+}
+
+/// Python's `review_batches`: the review material as explicit batches for a tool-free reviewer that cannot page.
+/// Every batch carries the brief header; the union of `covers` is every part exactly once. A file's diff and full
+/// text form one group that stays in one batch whenever it fits; a part larger than a batch gets a batch of its
+/// own (marked `over`) rather than being cut. A batch holding a candidate file, and still within cap, may then get
+/// read-only copies (`shared`, never `covers`) of the task-wide material/extras and of fixtures related by a
+/// textual whole-name match (`mentions`), each only while the batch stays within cap. The relation can miss and
+/// can over-match; it is not dependency resolution.
+pub fn review_batches(spec: &Value, files: &Files, rationale: &Value, observed: &[Value], cap: usize,
+                      extra: &[(String, String)]) -> Result<Vec<ReviewBatch>> {
+    let parts = material_parts(spec, files, rationale, observed, extra)?;
+    let header = parts.iter().find(|p| p.name == "brief").map(|p| p.text.clone()).unwrap_or_default();
+    let rest: Vec<&MaterialPart> = parts.iter().filter(|p| p.name != "brief").collect();
+    let after_colon = |name: &str| name.split_once(':').map_or(String::new(), |(_, k)| k.to_string());
+    let mut units: Vec<Vec<&MaterialPart>> = Vec::new();
+    let mut group_of: Vec<(String, usize)> = Vec::new();
+    for p in &rest {
+        if p.kind == "diff" || p.kind == "file" {
+            let key = after_colon(&p.name);
+            match group_of.iter().find(|(k, _)| *k == key) {
+                Some(&(_, i)) => units[i].push(p),
+                None => {
+                    group_of.push((key, units.len()));
+                    units.push(vec![p]);
+                }
+            }
+        } else {
+            units.push(vec![p]);
+        }
+    }
+    let reserve = "=== review batch 99 of 99 ===".len() + 2;
+    let fresh = header.len() + 2 + reserve;
+    let mut batches: Vec<Vec<&MaterialPart>> = Vec::new();
+    let (mut current, mut used): (Vec<&MaterialPart>, usize) = (Vec::new(), fresh);
+    for unit in units {
+        let size: usize = unit.iter().map(|p| p.text.len() + 2).sum();
+        if !current.is_empty() && used + size > cap {
+            batches.push(std::mem::take(&mut current));
+            used = fresh;
+        }
+        for p in unit {
+            let size = p.text.len() + 2;
+            if !current.is_empty() && used + size > cap {
+                batches.push(std::mem::take(&mut current));
+                used = fresh;
+            }
+            current.push(p);
+            used += size;
+        }
+    }
+    batches.push(current);
+    let of = batches.len();
+    let mut out = Vec::with_capacity(of);
+    for (i, batch) in batches.iter().enumerate() {
+        let marker = format!("=== review batch {} of {of} ===", i + 1);
+        let mut used = marker.len() + 2 + header.len() + batch.iter().map(|p| p.text.len() + 2).sum::<usize>();
+        let file_parts: Vec<&&MaterialPart> = batch.iter().filter(|p| p.name.starts_with("file:")).collect();
+        let mut shared: Vec<&MaterialPart> = Vec::new();
+        if !file_parts.is_empty() && used <= cap {
+            let stems: Vec<String> = file_parts.iter().map(|p| name_stem(&after_colon(&p.name)).to_string()).collect();
+            for p in &rest {
+                if batch.iter().any(|q| q.name == p.name) || (p.kind != "fixed" && p.kind != "fixture") {
+                    continue;
+                }
+                let own = after_colon(&p.name);
+                let related = p.kind == "fixed"
+                    || file_parts.iter().any(|f| mentions(&f.text, name_stem(&own)))
+                    || stems.iter().any(|stem| mentions(&p.text, stem));
+                if related && used + p.text.len() + 2 <= cap {
+                    shared.push(p);
+                    used += p.text.len() + 2;
+                }
+            }
+        }
+        let mut pieces = vec![marker.as_str(), header.as_str()];
+        pieces.extend(batch.iter().map(|p| p.text.as_str()));
+        pieces.extend(shared.iter().map(|p| p.text.as_str()));
+        let material = pieces.join("\n\n");
+        let mut covers = vec!["brief".to_string()];
+        covers.extend(batch.iter().map(|p| p.name.clone()));
+        out.push(ReviewBatch {
+            batch: i + 1,
+            of,
+            covers,
+            shared: shared.iter().map(|p| p.name.clone()).collect(),
+            bytes: material.len(),
+            over: material.len() > cap,
+            material,
+        });
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------------------------

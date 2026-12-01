@@ -765,28 +765,96 @@ def review_material(spec, files, rationale, observed, cap=None, artifacts=None, 
     return '\n\n'.join(text for _, text, _ in parts)
 
 
+def name_stem(name):
+    """A file name's last path segment without its final extension ('pkg/calc.py' -> 'calc', '.env' -> '.env')."""
+    base = name.rsplit('/', 1)[-1]
+    dot = base.rfind('.')
+    return base[:dot] if dot > 0 else base
+
+
+def mentions(text, stem):
+    """Whether `stem` occurs in `text` as a whole name: neither neighbour is an ASCII letter, digit or '_'. A cheap
+    textual hint that two parts belong together, not dependency resolution: it can miss and it can over-match.
+    Stems shorter than 3 characters never match, so short common words do not pull fixtures everywhere."""
+    if len(stem) < 3:
+        return False
+    word = lambda ch: ch.isascii() and (ch.isalnum() or ch == '_')
+    start = text.find(stem)
+    while start >= 0:
+        end = start + len(stem)
+        if (start == 0 or not word(text[start - 1])) and (end == len(text) or not word(text[end])):
+            return True
+        start = text.find(stem, start + 1)
+    return False
+
+
 def review_batches(spec, files, rationale, observed, cap, artifacts=None, extra=()):
     """The review material as explicit batches, for a tool-free reviewer that cannot page: every batch carries
     the brief header and records which parts it covers, and the union of the covers is every diff, file, fixture
-    and check log exactly once. A part larger than a batch's room gets a batch of its own rather than being
-    cut, so nothing is silently truncated here; its batch is marked over, and the caller decides."""
+    and check log exactly once. A file's diff and its full text are one group and stay in one batch whenever the
+    group fits one. A part larger than a batch's room gets a batch of its own rather than being cut, so nothing
+    is silently truncated here; its batch is marked over, and the caller decides.
+
+    After packing, a batch that carries a candidate file may also get read-only copies of related evidence that
+    lives in another batch: the task-wide source material and extras, and a fixture whose name stem the file
+    mentions (or that mentions the file's stem). A copy is added only while the batch stays within cap, never to
+    a batch already over, and is listed under `shared`, not `covers`, so coverage stays exactly once. The relation
+    is a textual name match (see `mentions`), not dependency resolution: a related fixture may not be shared, and
+    an unrelated one may be."""
     parts, _report = _material_parts(spec, files, rationale, observed, extra)
     header = next(text for name, text, _ in parts if name == 'brief')
-    rest = [(name, text) for name, text, _ in parts if name != 'brief']
+    rest = [(name, text, kind) for name, text, kind in parts if name != 'brief']
+    units, groups = [], {}
+    for name, text, kind in rest:
+        if kind in ('diff', 'file'):
+            key = name.split(':', 1)[1]
+            if key not in groups:
+                groups[key] = []
+                units.append(groups[key])
+            groups[key].append((name, text, kind))
+        else:
+            units.append([(name, text, kind)])
     reserve = bytes_of('=== review batch 99 of 99 ===') + 2
     batches, current, used = [], [], bytes_of(header) + 2 + reserve
-    for name, text in rest:
-        size = bytes_of(text) + 2
+
+    def place(part):
+        nonlocal current, used
+        size = bytes_of(part[1]) + 2
         if current and used + size > cap:
             batches.append(current)
             current, used = [], bytes_of(header) + 2 + reserve
-        current.append((name, text))
+        current.append(part)
         used += size
+
+    for unit in units:
+        size = sum(bytes_of(text) + 2 for _, text, _ in unit)
+        if current and used + size > cap:
+            batches.append(current)
+            current, used = [], bytes_of(header) + 2 + reserve
+        for part in unit:  # a group that fits stays together; one too large for any batch falls back to its parts
+            place(part)
     batches.append(current)
     out = []
     for i, batch in enumerate(batches, 1):
-        text = '\n\n'.join([f'=== review batch {i} of {len(batches)} ===', header, *(t for _, t in batch)])
-        out.append({'batch': i, 'of': len(batches), 'covers': ['brief', *(name for name, _ in batch)],
+        marker = f'=== review batch {i} of {len(batches)} ==='
+        used = bytes_of(marker) + 2 + bytes_of(header) + sum(bytes_of(text) + 2 for _, text, _ in batch)
+        here = {name for name, _, _ in batch}
+        candidates = [name.split(':', 1)[1] for name, _, _ in batch if name.startswith('file:')]
+        shared = []
+        if candidates and used <= cap:
+            stems = [name_stem(name) for name in candidates]
+            texts = [text for name, text, _ in batch if name.startswith('file:')]
+            for name, text, kind in rest:
+                if name in here or kind not in ('fixed', 'fixture'):
+                    continue
+                related = kind == 'fixed' or any(mentions(t, name_stem(name.split(':', 1)[1])) for t in texts) \
+                    or any(mentions(text, stem) for stem in stems)
+                if related and used + bytes_of(text) + 2 <= cap:
+                    shared.append((name, text))
+                    used += bytes_of(text) + 2
+        text = '\n\n'.join([marker, header, *(t for _, t, _ in batch), *(t for _, t in shared)])
+        out.append({'batch': i, 'of': len(batches), 'covers': ['brief', *(name for name, _, _ in batch)],
+                    'shared': [name for name, _ in shared],
                     'bytes': bytes_of(text), 'over': bytes_of(text) > cap, 'material': text})
     return out
 
@@ -1003,7 +1071,8 @@ def run(spec_path, out, call_fn=harness.call, *, progress='auto',
             return merge_review_batches(texts), {'limit': material_cap, 'components': report['components'],
                                                  'dropped': report['dropped'],
                                                  'batches': [{'batch': b['batch'], 'of': b['of'],
-                                                              'covers': b['covers'], 'bytes': b['bytes'],
+                                                              'covers': b['covers'], 'shared': b['shared'],
+                                                              'bytes': b['bytes'],
                                                               'over': b['over']} for b in batches]}
         material = '\n\n'.join(text for _, text, _ in parts)
         text, _ = harness.run_plan(plan, material, backend, accounting, call_fn=bounded,

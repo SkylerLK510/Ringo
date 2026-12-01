@@ -74,6 +74,10 @@ struct TaskState {
     unresolved_issues: Vec<OwnerText>,
     claims: Vec<Claim>,
     proposed_decision_bytes: usize,
+    /// Approaches the owner rejected or retracted, exact, separate from accepted decisions. Absent from records
+    /// written before rejections existed (and left out of the identity when empty, so those IDs do not change).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rejected_decisions: Vec<Decision>,
 }
 
 /// Collection sections are complete on a fresh assignment and occurrence-aware additions/removals on resume.
@@ -102,6 +106,10 @@ pub struct RequiredState {
     pub artifacts: Option<Section<Registration>>,
     #[serde(default)]
     pub unresolved_issues: Option<Section<OwnerText>>,
+    /// Owner-recorded negative evidence: rejected approaches and retracted (superseded) decisions. On a full
+    /// assignment it is present only when there is at least one, so a task without rejections renders as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_decisions: Option<Section<Decision>>,
 }
 
 /// A next action value on an assignment: the owner has none (`Cleared`) or set this one (`Set`).
@@ -230,6 +238,18 @@ impl AssignmentStore {
     /// Prepare and persist an immutable assignment before dispatch. `native_thread` is the existing provider thread;
     /// `None` always forces a complete fresh-thread assignment even if this agent had earlier cursors.
     pub fn prepare(&self, task: &Task, agent: &str, native_thread: Option<&str>, policy: ContextPolicy) -> Result<Option<PreparedAssignment>> {
+        self.assemble(task, agent, native_thread, policy, true)
+    }
+
+    /// The exact UTF-8 bytes `prepare` would render for this thread now (0 when it would send nothing), without
+    /// persisting an assignment, publishing an evidence identity or touching a cursor. Snapshot bytes may be staged
+    /// in the private content-addressed cache, as any preparation stages them; they stay undiscoverable. No model call.
+    pub fn measure(&self, task: &Task, agent: &str, native_thread: Option<&str>, policy: ContextPolicy) -> Result<usize> {
+        Ok(self.assemble(task, agent, native_thread, policy, false)?.map_or(0, |prepared| prepared.text.len()))
+    }
+
+    fn assemble(&self, task: &Task, agent: &str, native_thread: Option<&str>, policy: ContextPolicy, persist: bool)
+                -> Result<Option<PreparedAssignment>> {
         self.check_task(task)?;
         if agent.is_empty() || agent.len() > 128 {
             return Err(AssignmentError::Io("an assignment agent name must be 1-128 bytes".into()));
@@ -326,6 +346,9 @@ impl AssignmentStore {
             && manifest.claims.is_empty()
         {
             return Ok(None);
+        }
+        if !persist {
+            return Ok(Some(PreparedAssignment { manifest, text }));
         }
         // Only now, past every budget check, does an evidence ID become discoverable. A preparation that failed
         // above leaves at most a reusable content-addressed cache: no assignment, no cursor, no evidence grant.
@@ -498,6 +521,7 @@ impl AssignmentStore {
             claims,
             proposed_decision_bytes: task.decisions.iter().filter(|d| d.status == DecisionStatus::Proposed)
                 .map(|d| d.text.len() + d.author.len()).sum(),
+            rejected_decisions: task.decisions.iter().filter(|d| d.status == DecisionStatus::Rejected).cloned().collect(),
         }, registrations))
     }
 
@@ -508,15 +532,72 @@ impl AssignmentStore {
         Ok(())
     }
 
+    /// The provider compacted `native_thread` in place: what it retained of earlier assignments is opaque, so every
+    /// acknowledgement cursor this agent holds on that thread, for any task of this repository, is removed under its
+    /// task's cursor lock. The thread itself is untouched (no reset); its next prepared assignment is a complete one,
+    /// and only that one's provider-backed acknowledgement starts a new delta chain. A missing cursor is not an error.
+    /// Returns how many cursors were invalidated. Assignment records and evidence grants stay as they were.
+    pub fn invalidate_thread(&self, agent: &str, native_thread: &str) -> Result<usize> {
+        if native_thread.is_empty() || native_thread.len() > 1024 || agent.is_empty() || agent.len() > 128 {
+            return Err(AssignmentError::Io("an invalid agent or native thread identity cannot be invalidated".into()));
+        }
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(AssignmentError::Io(format!("{}: {e}", self.dir.display()))),
+        };
+        let mut removed = 0;
+        let mut task_ids: Vec<String> = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| AssignmentError::Io(e.to_string()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // only task folders (`t-<24 hex>`); anything else here is not Ringo's and is left alone
+            if name.len() == 26 && name.starts_with("t-") && name[2..].bytes().all(|b| b.is_ascii_hexdigit())
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+            {
+                task_ids.push(name);
+            }
+        }
+        task_ids.sort();
+        for task_id in task_ids {
+            let path = self.cursor_path_for(&task_id, agent, native_thread);
+            if fs::symlink_metadata(&path).is_err() {
+                continue;
+            }
+            let lock = self.lock_cursors_for(&task_id)?;
+            match fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(AssignmentError::Io(format!("{}: {e}", path.display()))),
+            }
+            drop(lock);
+        }
+        Ok(removed)
+    }
+
+    /// The assignment this native thread has acknowledged for `task`, if any: what a delta would build on.
+    pub fn acknowledged(&self, task: &Task, agent: &str, native_thread: &str) -> Result<Option<String>> {
+        self.check_task(task)?;
+        Ok(read_json_opt::<Cursor>(&self.cursor_path(task, agent, native_thread))?.map(|cursor| cursor.assignment_id))
+    }
+
     fn cursor_path(&self, task: &Task, agent: &str, thread: &str) -> PathBuf {
-        let key = hex(&Sha256::digest(format!("{}\0{agent}\0{thread}", task.id).as_bytes()));
-        self.dir.join(&task.id).join("cursors").join(format!("{key}.json"))
+        self.cursor_path_for(&task.id, agent, thread)
+    }
+
+    fn cursor_path_for(&self, task_id: &str, agent: &str, thread: &str) -> PathBuf {
+        let key = hex(&Sha256::digest(format!("{task_id}\0{agent}\0{thread}").as_bytes()));
+        self.dir.join(task_id).join("cursors").join(format!("{key}.json"))
     }
 
     /// Takes an exclusive lock on the task's cursor directory, so read-validate-write sequences in different
     /// processes cannot interleave (std's File::lock: flock on Unix, LockFileEx on Windows).
     fn lock_cursors(&self, task: &Task) -> Result<fs::File> {
-        let dir = self.dir.join(&task.id).join("cursors");
+        self.lock_cursors_for(&task.id)
+    }
+
+    fn lock_cursors_for(&self, task_id: &str) -> Result<fs::File> {
+        let dir = self.dir.join(task_id).join("cursors");
         fs::create_dir_all(&dir).map_err(|e| AssignmentError::Io(format!("{}: {e}", dir.display())))?;
         if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(AssignmentError::Corrupt(format!("{} is a symlink", dir.display())));
@@ -626,6 +707,8 @@ fn required(current: &TaskState, baseline: Option<&TaskState>, kind: AssignmentK
             accepted_decisions: Some(Section::Complete(current.accepted_decisions.clone())),
             next_action: Some(next_action_value(&current.next_action)), artifacts: Some(Section::Complete(current.artifacts.clone())),
             unresolved_issues: Some(Section::Complete(current.unresolved_issues.clone())),
+            rejected_decisions: (!current.rejected_decisions.is_empty())
+                .then(|| Section::Complete(current.rejected_decisions.clone())),
         };
     }
     fn changed<T: Clone + PartialEq>(old: &[T], current: &[T]) -> Option<Section<T>> {
@@ -658,6 +741,7 @@ fn required(current: &TaskState, baseline: Option<&TaskState>, kind: AssignmentK
         next_action: (old.next_action != current.next_action).then(|| next_action_value(&current.next_action)),
         artifacts: changed(&old.artifacts, &current.artifacts),
         unresolved_issues: changed(&old.unresolved_issues, &current.unresolved_issues),
+        rejected_decisions: changed(&old.rejected_decisions, &current.rejected_decisions),
     }
 }
 
@@ -692,7 +776,12 @@ fn render_parts(manifest: &AssignmentManifest) -> (String, String, String) {
     if let Some(issues) = &required.unresolved_issues {
         prefix += &format!("\nUNRESOLVED ISSUES (exact):\n{}\n", json(issues));
     }
-    prefix += "\nALLOWED HOST OPERATIONS: read-only task and evidence tools through Ringo's host gateway (discover, task_read, evidence_read, batch_read). Evidence IDs name immutable snapshots, never file paths, and a read-only batch makes no model calls. No mutation, shell, JavaScript, routes or nested-agent operation is available.\n";
+    if let Some(rejected) = &required.rejected_decisions {
+        prefix += &format!("\nREJECTED OR RETRACTED APPROACHES (owner-recorded negative evidence, exact; do not follow these, \
+                            and do not treat them as accepted decisions; `was` names a decision the owner superseded):\n{}\n",
+                           json(rejected));
+    }
+    prefix += "\nALLOWED HOST OPERATIONS: read-only task and evidence tools through Ringo's host gateway (`ringo tools`: discover, task_read, evidence_read, evidence_search, batch_read). Evidence IDs name immutable snapshots, never file paths; a search covers one snapshot, and no match there means only that. A read-only batch makes no model calls. No mutation, shell, JavaScript, routes or nested-agent operation is available.\n";
     let mut suffix = String::from("\nINCLUSION MANIFEST / OMISSIONS:\n");
     suffix += &json(&manifest.omissions);
     suffix += "\nEnd of Ringo task assignment. The owner's new message follows separately.\n";
@@ -897,6 +986,100 @@ mod tests {
     }
 
     #[test]
+    fn without_rejections_the_identity_input_and_stored_state_keep_their_earlier_shape() {
+        let temp = Temp::new("no-rejections");
+        let task = rich_task(&temp);
+        let store = assignment(&temp, &task);
+        let (state, _) = store.state(&task).unwrap();
+        let value = serde_json::to_value(&state).unwrap();
+        // the identity hashes this value: with no rejection it has no new key, and no decision gains `was`/`reason`
+        assert!(value.get("rejected_decisions").is_none(), "{value}");
+        let bytes = serde_json::to_string(&value).unwrap();
+        assert!(!bytes.contains("\"was\"") && !bytes.contains("\"reason\""), "{bytes}");
+        // a record state written before rejections existed reads back as the same state
+        assert_eq!(serde_json::from_value::<TaskState>(value).unwrap(), state);
+        let full = store.prepare(&task, "codex", None, ContextPolicy::bounded()).unwrap().unwrap();
+        assert!(serde_json::to_value(&full.manifest).unwrap()["required"].get("rejected_decisions").is_none());
+        store.acknowledge(&task, "codex", "thread", &full.manifest.assignment_id).unwrap();
+        let task = update(&temp, &task, TaskUpdate::NextAction("Only the next action changed.".into()));
+        let delta = store.prepare(&task, "codex", Some("thread"), ContextPolicy::bounded()).unwrap().unwrap();
+        assert_eq!(delta.manifest.kind, AssignmentKind::Delta);
+        assert!(delta.manifest.required.rejected_decisions.is_none() && !delta.text.contains("REJECTED"), "{}", delta.text);
+    }
+
+    #[test]
+    fn rejected_and_retracted_decisions_are_negative_evidence_with_occurrence_aware_deltas() {
+        let temp = Temp::new("rejected");
+        let task = rich_task(&temp);
+        let store = assignment(&temp, &task);
+        // no rejection yet: the full assignment has no rejected section at all (its bytes are as before)
+        let full = store.prepare(&task, "codex", None, ContextPolicy::bounded()).unwrap().unwrap();
+        assert!(!full.text.contains("REJECTED"), "{}", full.text);
+        assert!(full.manifest.required.rejected_decisions.is_none());
+        store.acknowledge(&task, "codex", "thread", &full.manifest.assignment_id).unwrap();
+        // the owner retracts the accepted decision (1) and records a rejected approach
+        let task = update(&temp, &task, TaskUpdate::RetractDecision { index: 1, reason: Some("too slow".into()) });
+        let task = update(&temp, &task, TaskUpdate::AddDecision { text: "Shell out to sed.".into(), status: DecisionStatus::Rejected });
+        let delta = store.prepare(&task, "codex", Some("thread"), ContextPolicy::bounded()).unwrap().unwrap();
+        assert_eq!(delta.manifest.kind, AssignmentKind::Delta);
+        let Some(Section::Changes { added, removed }) = &delta.manifest.required.accepted_decisions else { panic!("{:?}", delta.manifest.required) };
+        assert!(added.is_empty() && removed.len() == 1 && removed[0].text == "Reuse the existing parser.");
+        let Some(Section::Changes { added, removed }) = &delta.manifest.required.rejected_decisions else { panic!("rejections are a delta") };
+        assert!(removed.is_empty());
+        assert_eq!(added.iter().map(|d| (d.text.as_str(), d.was, d.reason.as_deref())).collect::<Vec<_>>(),
+                   vec![("Reuse the existing parser.", Some(DecisionStatus::Accepted), Some("too slow")),
+                        ("Shell out to sed.", None, None)]);
+        assert!(delta.text.contains("REJECTED OR RETRACTED APPROACHES"), "{}", delta.text);
+        store.acknowledge(&task, "codex", "thread", &delta.manifest.assignment_id).unwrap();
+        // a fresh thread gets the rejection complete and never as an accepted decision; a proposal is not promoted
+        let fresh = store.prepare(&task, "codex", None, ContextPolicy::bounded()).unwrap().unwrap();
+        assert_eq!(fresh.manifest.required.accepted_decisions, Some(Section::Complete(Vec::new())));
+        let Some(Section::Complete(rejected)) = &fresh.manifest.required.rejected_decisions else { panic!("complete on full") };
+        assert_eq!(rejected.len(), 2);
+        assert!(!fresh.text.contains("Perhaps rewrite everything."));
+        // removing the rejected approach is itself a delta removal on the acknowledged thread
+        let task = update(&temp, &task, TaskUpdate::RemoveDecision(task.decisions.iter().position(|d| d.text == "Shell out to sed.").unwrap() + 1));
+        let removal = store.prepare(&task, "codex", Some("thread"), ContextPolicy::bounded()).unwrap().unwrap();
+        let Some(Section::Changes { added, removed }) = &removal.manifest.required.rejected_decisions else { panic!("a removal is a delta") };
+        assert!(added.is_empty() && removed.len() == 1 && removed[0].text == "Shell out to sed.");
+    }
+
+    #[test]
+    fn an_owner_correction_by_constraint_replace_is_a_delta_and_a_fresh_thread_gets_only_the_new_one() {
+        let temp = Temp::new("correction");
+        let task = temp.store().create("correction-create", "Ship the fix").unwrap();
+        let task = update(&temp, &task, TaskUpdate::AddConstraint("Use port 8080.".into()));
+        let store = assignment(&temp, &task);
+        let full = store.prepare(&task, "claude", None, ContextPolicy::bounded()).unwrap().unwrap();
+        store.acknowledge(&task, "claude", "s-1", &full.manifest.assignment_id).unwrap();
+        // the documented correction workflow: add the corrected constraint, then remove the wrong one
+        let task = update(&temp, &task, TaskUpdate::AddConstraint("Use port 9090, not 8080.".into()));
+        let task = update(&temp, &task, TaskUpdate::RemoveConstraint(1));
+        let delta = store.prepare(&task, "claude", Some("s-1"), ContextPolicy::bounded()).unwrap().unwrap();
+        let Some(Section::Changes { added, removed }) = &delta.manifest.required.constraints else { panic!("constraints changed") };
+        assert_eq!((added[0].text.as_str(), removed[0].text.as_str()), ("Use port 9090, not 8080.", "Use port 8080."));
+        let fresh = store.prepare(&task, "claude", None, ContextPolicy::bounded()).unwrap().unwrap();
+        assert_eq!(fresh.manifest.required.constraints,
+                   Some(Section::Complete(vec![OwnerText { text: "Use port 9090, not 8080.".into(), provenance: "owner".into() }])));
+        // the one-step correction: `constraint replace 1 TEXT` is one revision, and the same delta shape
+        store.acknowledge(&task, "claude", "s-1", &delta.manifest.assignment_id).unwrap();
+        let before = task.revision;
+        let task = update(&temp, &task, TaskUpdate::ReplaceConstraint { index: 1, text: "Use port 7070 🌍.".into() });
+        assert_eq!(task.revision, before + 1);
+        let replaced = store.prepare(&task, "claude", Some("s-1"), ContextPolicy::bounded()).unwrap().unwrap();
+        assert_eq!(replaced.manifest.kind, AssignmentKind::Delta);
+        let Some(Section::Changes { added, removed }) = &replaced.manifest.required.constraints else { panic!("constraints changed") };
+        assert_eq!((added.len(), removed.len()), (1, 1));
+        assert_eq!((added[0].text.as_str(), removed[0].text.as_str()), ("Use port 7070 🌍.", "Use port 9090, not 8080."));
+        assert!(replaced.text.contains("Use port 7070 🌍."), "{}", replaced.text);
+        let fresh = store.prepare(&task, "claude", None, ContextPolicy::bounded()).unwrap().unwrap();
+        assert_eq!(fresh.manifest.kind, AssignmentKind::Full);
+        assert_eq!(fresh.manifest.required.constraints,
+                   Some(Section::Complete(vec![OwnerText { text: "Use port 7070 🌍.".into(), provenance: "owner".into() }])));
+        assert!(!fresh.text.contains("9090") && !fresh.text.contains("8080"), "{}", fresh.text);
+    }
+
+    #[test]
     fn required_overflow_fails_before_an_assignment_is_persisted_and_never_cuts_unicode() {
         let temp = Temp::new("overflow");
         let task = temp.store().create("overflow-create", &"🌍".repeat(2_000)).unwrap();
@@ -934,6 +1117,52 @@ mod tests {
         // A fresh provider thread never gets only a delta, even after a cursor exists on another thread.
         assert_eq!(reopened.prepare(&task, "codex", None, ContextPolicy::bounded()).unwrap().unwrap().manifest.kind,
                    AssignmentKind::Full);
+    }
+
+    #[test]
+    fn a_native_compaction_makes_the_next_assignment_on_the_same_thread_a_full_refresh() {
+        let temp = Temp::new("compaction");
+        let task = rich_task(&temp);
+        let other = temp.store().create("compaction-other", "A second task on the same thread").unwrap();
+        let store = assignment(&temp, &task);
+        // delivery: full, acknowledged, then a delta, acknowledged
+        let full = store.prepare(&task, "claude", None, ContextPolicy::bounded()).unwrap().unwrap();
+        store.acknowledge(&task, "claude", "s-1", &full.manifest.assignment_id).unwrap();
+        let task = update(&temp, &task, TaskUpdate::AddConstraint("Keep the API.".into()));
+        let delta = store.prepare(&task, "claude", Some("s-1"), ContextPolicy::bounded()).unwrap().unwrap();
+        store.acknowledge(&task, "claude", "s-1", &delta.manifest.assignment_id).unwrap();
+        let other_full = store.prepare(&other, "claude", None, ContextPolicy::bounded()).unwrap().unwrap();
+        store.acknowledge(&other, "claude", "s-1", &other_full.manifest.assignment_id).unwrap();
+        // the same revision has nothing new for this thread before the compaction
+        assert!(store.prepare(&task, "claude", Some("s-1"), ContextPolicy::bounded()).unwrap().is_none());
+        // another agent's and another thread's cursors are not touched
+        store.acknowledge(&task, "claude", "s-2", &full.manifest.assignment_id).unwrap();
+        // compaction of s-1: every task's cursor for (claude, s-1) goes, durably (a reopened store sees it)
+        assert_eq!(store.invalidate_thread("claude", "s-1").unwrap(), 2);
+        assert_eq!(store.invalidate_thread("claude", "s-1").unwrap(), 0, "idempotent");
+        let reopened = assignment(&temp, &task);
+        assert_eq!(reopened.acknowledged(&task, "claude", "s-1").unwrap(), None);
+        assert_eq!(reopened.acknowledged(&task, "claude", "s-2").unwrap(), Some(full.manifest.assignment_id.clone()));
+        // a pre-compaction delta can no longer be acknowledged as retained on that thread
+        assert!(matches!(reopened.acknowledge(&task, "claude", "s-1", &delta.manifest.assignment_id),
+                         Err(AssignmentError::StaleAcknowledgement(_))));
+        // same task revision, same thread, no reset: the next assignment is complete again
+        let refresh = reopened.prepare(&task, "claude", Some("s-1"), ContextPolicy::bounded()).unwrap().unwrap();
+        assert_eq!(refresh.manifest.kind, AssignmentKind::Full);
+        assert_eq!(refresh.manifest.task_revision, task.revision);
+        assert!(refresh.text.contains("Never weaken authentication.") && refresh.text.contains("Keep the API."));
+        // prepare is not acknowledge: until it is acknowledged, a retry is still a full refresh
+        assert_eq!(reopened.prepare(&task, "claude", Some("s-1"), ContextPolicy::bounded()).unwrap().unwrap().manifest.kind,
+                   AssignmentKind::Full);
+        reopened.acknowledge(&task, "claude", "s-1", &refresh.manifest.assignment_id).unwrap();
+        // and a later change is a delta again, built on the refresh
+        assert!(reopened.prepare(&task, "claude", Some("s-1"), ContextPolicy::bounded()).unwrap().is_none());
+        let task = update(&temp, &task, TaskUpdate::NextAction("After compaction.".into()));
+        let later = reopened.prepare(&task, "claude", Some("s-1"), ContextPolicy::bounded()).unwrap().unwrap();
+        assert_eq!(later.manifest.kind, AssignmentKind::Delta);
+        assert_eq!(later.manifest.base_assignment_id.as_deref(), Some(refresh.manifest.assignment_id.as_str()));
+        assert!(!later.text.contains("Never weaken authentication."));
+        assert!(reopened.invalidate_thread("", "s-1").is_err());
     }
 
     #[test]

@@ -116,6 +116,11 @@ pub enum Note {
     /// Claude's saved conversation is gone ("No conversation found with session ID"): the next turn starts fresh from
     /// Ringo's record instead of resuming it again.
     ResumeLost,
+    /// The provider finished compacting the root conversation in place (Claude's `compact_boundary` with no parent
+    /// tool use; Codex's completed `contextCompaction` item on this turn's own thread). A subagent's compaction is
+    /// never this note: it does not replace the parent conversation. What the provider's summary kept is opaque, so
+    /// the session treats owner task state delivered before it as no longer known to be retained (`Session::pump`).
+    Compacted,
 }
 
 /// What Claude says when the session a turn resumes is not in its store any more (Claude Code 2.1.330).
@@ -674,6 +679,8 @@ impl Parser {
                 // As with Claude's compact_boundary, the previous size no longer describes the conversation.
                 // Keep the native summary on the next turn if no later call reports its new size.
                 notes.push(Note::Context(0));
+                // Events of another thread (a subagent's) were dropped above, so this is the turn's own thread.
+                notes.push(Note::Compacted);
             }
             ("turn/plan/updated", _) => {
                 let plan = p.get("plan").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -928,6 +935,7 @@ impl Parser {
                     // as it was, a conversation past the handoff size started fresh at its next turn and the
                     // compaction just paid for was thrown away. The next turn's calls report the real size.
                     notes.push(Note::Context(e.pointer("/compact_metadata/post_tokens").and_then(Value::as_u64).unwrap_or(0)));
+                    notes.push(Note::Compacted);
                 }
             }
             ("assistant", _) => {
@@ -1702,7 +1710,18 @@ mod tests {
         let boundary = r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":41230}}"#;
         // the size it held no longer holds: unknown (0) until the next turn's calls report it, or the size it says
         assert_eq!(run(Style::Claude, &[boundary]).1,
-                   [Note::Log("compacted the conversation (it held 41230 tokens)".into()), Note::Context(0)]);
+                   [Note::Log("compacted the conversation (it held 41230 tokens)".into()), Note::Context(0), Note::Compacted]);
+        // a subagent's own compaction is logged but is not the root conversation's: no Compacted, no size change
+        let sub = boundary.replace(r#""subtype":"compact_boundary","#, r#""subtype":"compact_boundary","parent_tool_use_id":"toolu_1","#);
+        let notes = run(Style::Claude, &[sub.as_str()]).1;
+        assert!(!notes.contains(&Note::Compacted) && !notes.iter().any(|n| matches!(n, Note::Context(_))), "{notes:?}");
+        // Codex: the completed item on this turn's thread is the event; one on a subagent's thread is ignored
+        let own = r#"{"method":"item/completed","params":{"threadId":"t-1","item":{"type":"contextCompaction"}}}"#;
+        let other = r#"{"method":"item/completed","params":{"threadId":"t-sub","item":{"type":"contextCompaction"}}}"#;
+        let start = r#"{"id":2,"result":{"thread":{"id":"t-1"}}}"#;
+        let codex = run(Style::Codex, &[start, other, own]).1;
+        assert_eq!(codex.iter().filter(|n| **n == Note::Compacted).count(), 1, "{codex:?}");
+        assert!(!run(Style::Codex, &[start, other]).1.contains(&Note::Compacted));
         let sized = boundary.replace(r#""pre_tokens":41230"#, r#""pre_tokens":41230,"post_tokens":9100"#);
         assert!(run(Style::Claude, &[sized.as_str()]).1.contains(&Note::Context(9100)));
         let done = r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#;
