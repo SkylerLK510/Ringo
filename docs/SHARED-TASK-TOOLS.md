@@ -12,7 +12,7 @@ Scope of this milestone:
 | Persistent repository-bound tasks, owner updates, attached agent jobs | Phase 1, `/task ...` |
 | Versioned full and delta assignments with durable acknowledgement | Implemented |
 | Registered immutable evidence with opaque, task-scoped IDs | Implemented |
-| Read-only `discover`, `task_read`, `evidence_read`, `batch_read` | Implemented |
+| Read-only `discover`, `task_read`, `evidence_read`, `evidence_search`, `batch_read` | Implemented |
 | `ringo tools` stdin/stdout adapter | Implemented |
 | Configured checks and model-producing reviews | Not in this milestone |
 | MCP transport, JavaScript runtime, arbitrary shell, RAG, automatic routing, local agent loop | Deliberately absent |
@@ -32,16 +32,18 @@ task-evidence/<sha256(repository)>/<task>/
   published/                                   one marker per issued evidence ID
 ```
 
-The modules are `cli/src/task.rs` (unchanged by this milestone), `cli/src/task_assignment.rs`,
+The modules are `cli/src/task.rs`, `cli/src/task_assignment.rs`,
 `cli/src/evidence.rs` and `cli/src/gateway.rs`. The shell wires assignments in `cli/src/lib.rs`.
 
 ## Assignment context
 
-`AssignmentStore::prepare(task, agent, native_thread, policy)` builds a deterministic assignment and persists it
-before dispatch:
+`AssignmentStore::stage(task, agent, native_thread, policy)` builds deterministic text and an unpublished
+candidate. The shell admits the entire assembled prompt before calling `publish`: a refused host byte ceiling
+publishes no assignment, evidence identity or grant. `prepare` remains the stage-and-publish convenience API;
+`measure` renders the same bytes without publishing anything. Staging may populate the private snapshot cache.
 
 - A **full** assignment (no acknowledged cursor on that native thread) carries the exact owner objective,
-  constraints, accepted decisions, next action, unresolved issues, registered artifact metadata and whole attributed
+  constraints, accepted decisions, rejected/retracted approaches as negative evidence, next action, unresolved issues, registered artifact metadata and whole attributed
   agent replies. Proposed decisions are reported as an omission, never promoted to owner instructions.
 - A **delta** assignment (the thread acknowledged an earlier assignment) carries only what changed since that
   acknowledged revision, occurrence-aware, so duplicates and modified sections behave sensibly. A delta with
@@ -57,9 +59,13 @@ before dispatch:
   reference, evidence ID, byte count and reason; if the omission row itself would not fit, the oldest included claims
   are evicted with their own omission rows. Only required state plus full honest accounting can fail closed.
 - The assignment ID is content-derived (`a-<24 hex>`), and the rendered text includes an inclusion/omission manifest
-  plus the exact task revision.
+  plus the exact task revision. Its identity includes a renderer version, so changed text cannot collide with old
+  immutable records. Legacy records and acknowledged delta chains remain readable.
 
 Conflicting delivery acknowledgements invalidate the native thread baseline, so its next assignment is a full refresh.
+A completed root-provider compaction also invalidates every task cursor for that agent and native thread. The native
+conversation stays intact and cumulative token accounting continues. A pending full-refresh marker is saved with `/keep` and normal shell restart and survives invalidation errors; it clears only after cursor invalidation succeeds and the new full assignment is
+acknowledged. Other threads and subagent compactions do not change this baseline.
 Acknowledgement is separate from preparation. A prepared assignment advances a native thread's cursor only after a
 provider note proves the model worked in that turn — a step, a tool action, a partial reply, a reply, or usage this
 turn actually added. A created turn or thread, process start, or a zero-token usage report does not acknowledge
@@ -141,7 +147,8 @@ response limit.
 | `discover` | none | tools, parameters and host limits; kept under 2 KiB |
 | `task_read` | `task_id`, `task_revision?` | bounded owner-state projection and registered evidence IDs; no private job paths, directories or request receipts |
 | `evidence_read` | `task_id`, `evidence_id`, `max_bytes?`, `offset?`, `cursor?`, `assignment_id?` | one bounded slice of an immutable snapshot |
-| `batch_read` | `steps` (≤ 8 `{tool, params}`) | independent `task_read`/`evidence_read` results with per-step status and `complete` |
+| `evidence_search` | `task_id`, `evidence_id`, `query`, `mode?`, `ignore_case?`, `max_matches?`, `offset?`, `cursor?`, `assignment_id?` | matches and bounded excerpts from one verified immutable snapshot |
+| `batch_read` | `steps` (≤ 8 `{tool, params}`) | independent `task_read`/`evidence_read`/`evidence_search` results with per-step status and `complete` |
 
 `evidence_read` details:
 
@@ -163,6 +170,22 @@ response limit.
   agent, and a future identity-bound milestone can tighten this without changing the wire shape.
 - A parameter that is present but malformed (a null `assignment_id`, a string `task_revision`, a numeric `cursor`) is
   refused with `invalid_request`; it is never ignored in favor of a wider scope or an unchecked read.
+
+### Search and recovery
+
+`evidence_search` verifies the complete snapshot through the same authorization and integrity path as `evidence_read`.
+It accepts a literal query by default, or `mode: "regex"` for Rust's linear-time regex syntax (no lookaround or
+backreferences). Queries are 1–256 UTF-8 bytes. Regexes producing zero-length hits are refused; `ignore_case` is
+available only for ASCII literal queries. Search returns 20 matches by default, at most 50, with byte and line ranges
+and excerpts of at most 480 bytes. The 32 KiB response bound and batch deadline still apply.
+
+Paging cursors bind task, evidence ID, content digest, query, mode, case rule and byte position. A read cursor cannot
+be used as a search cursor, and a changed query refuses a stale cursor. Offsets retain whole-buffer regex context,
+so paged word boundaries and anchors have the same meaning as a single search. A no-match result means only no
+match in the scanned range of this snapshot; it establishes nothing about other evidence or the live repository.
+Use `evidence_read` to recover the surrounding bytes when needed. Assignment scope is optional and has exactly the
+same capability semantics as a scoped read. This adds no provider-native MCP transport or automatic tool attachment;
+callers use the existing `ringo tools` adapter.
 
 ### Host limits (fixed in code)
 

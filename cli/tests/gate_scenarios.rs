@@ -38,6 +38,7 @@ impl Case {
         fs::write(self.root.join("scenario.json"), json!({"agent":self.agent, "actions":actions}).to_string()).unwrap();
         fs::write(self.root.join("policy.json"), policy.to_string()).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_scenariorun"));
+        cmd.env("RINGO_PROMPT_MAX_BYTES", "invalid-inherited-ceiling");
         cmd.arg("--project").arg(self.root.join("project"))
             .arg("--scenario").arg(self.root.join("scenario.json"))
             .arg("--policy").arg(self.root.join("policy.json"))

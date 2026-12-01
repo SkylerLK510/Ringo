@@ -81,6 +81,8 @@ fn turnrun(project: &Path, program: &Path, args: &[&str]) -> (i32, Value) {
         .args(args)
         .env("HOME", root().join("home"))
         .env("RINGO_NO_UPDATE_CHECK", "1")
+        // Controlled native runs ignore the owner's host prompt ceiling, even if malformed.
+        .env("RINGO_PROMPT_MAX_BYTES", "invalid-inherited-ceiling")
         .env_remove("RINGO_CHILD").env_remove("RINGO_HOME").env_remove("CODEX_HOME")
         .output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);

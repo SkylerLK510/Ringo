@@ -1258,3 +1258,33 @@ Task capability status is checked in the background without a model call. A pend
 retry the command shortly; a hung status command is stopped after three seconds. Status answers are cached
 for up to ten seconds. `/task start` refuses pending or unavailable workers, queued work and active review
 holds. Its single turn has no Ringo peer-delegation tool and starts no automatic Ultra review.
+
+## Context continuity and prompt admission
+
+Owner corrections are atomic task updates: `/task update constraint replace N TEXT` replaces one constraint in one
+revision. `/task update decision reject TEXT` records an approach not to pursue; `/task update decision retract N
+[REASON]` supersedes an existing decision and keeps its previous text under `was`. Rejected/retracted approaches
+travel as negative evidence in full and delta assignments, separately from accepted instructions. Indexes are
+one-based. Old task records remain readable.
+
+A native root compaction on Claude or Codex marks the same provider thread for a complete task-assignment refresh.
+The next eligible turn carries required owner state again, even at the same task revision; later acknowledged turns
+return to deltas. The refresh survives `/keep` and restart, retries cursor errors, and leaves provider usage totals
+intact. Claude's exact `/compact` control works even when that turn emits no initialization event. Ringo's existing
+zero-model-call `/compact` handoff is still distinct from `/compact llm`.
+
+`/context` shows the most recent assembly whose dispatch is proven by provider activity. Each job and usage row
+also keeps its assembly: exact UTF-8 byte counts for assignment, anchor/record, host envelope, current message and
+total text. A failed admission can have assembled bytes without having sent them. The display's bytes/4 number is
+an estimate; provider system prompts, tools, retained history and image blocks are unknown and excluded. No output
+reserve is inferred.
+
+Optional `RINGO_PROMPT_MAX_BYTES=N` refuses complete host text over N bytes before inference or publication. The
+text is never clipped to pass the ceiling; required owner state also has its own 32 KiB assignment bound. Invalid
+or zero values refuse. The default has no extra host ceiling. Controlled `turnrun` and `scenariorun` sessions ignore
+this inherited setting. Their ordinary mode, policy and budget controls still apply.
+
+The compact handoff anchor points to the authoritative assignment and shares the 60,000-byte record bound; it does
+not duplicate a subset of constraints. Adaptive handoff estimation includes the extra full assignment a fresh
+thread would require versus a resumed delta. Static remains the default. These correctness changes and byte
+accounting do not establish quality, latency or token savings.

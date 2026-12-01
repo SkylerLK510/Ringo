@@ -73,6 +73,15 @@ impl OwnerText {
 pub enum DecisionStatus {
     Proposed,
     Accepted,
+    /// An approach the owner explicitly rejected, or an earlier decision the owner retracted. It is negative evidence:
+    /// never an instruction to follow, never promoted to accepted, and never inferred from conversation.
+    Rejected,
+}
+
+impl DecisionStatus {
+    pub fn word(self) -> &'static str {
+        match self { Self::Proposed => "proposed", Self::Accepted => "accepted", Self::Rejected => "rejected" }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +90,13 @@ pub struct Decision {
     pub text: String,
     pub status: DecisionStatus,
     pub author: String,
+    /// For a decision the owner retracted: the status it had before (`accepted` makes it a superseded decision).
+    /// Absent in records written before rejected decisions existed, and on a decision added directly as rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<DecisionStatus>,
+    /// The owner's own reason for a rejection or retraction, exact. Absent when none was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The owner's explicit choice for one task role. Phase 1 records and displays it; the workflow paths that consume
@@ -185,8 +201,9 @@ impl Task {
         if !self.decisions.is_empty() {
             out.push("Decisions:".into());
             out.extend(self.decisions.iter().enumerate().map(|(i, item)| {
-                let status = match item.status { DecisionStatus::Proposed => "proposed", DecisionStatus::Accepted => "accepted" };
-                format!("  {}. [{}] {} (by {})", i + 1, status, item.text, item.author)
+                let was = item.was.map_or(String::new(), |was| format!(", was {}", was.word()));
+                let reason = item.reason.as_ref().map_or(String::new(), |why| format!(" — reason: {why}"));
+                format!("  {}. [{}{was}] {} (by {}){reason}", i + 1, item.status.word(), item.text, item.author)
             }));
         }
         out.push("Assignments:".into());
@@ -249,6 +266,16 @@ impl Task {
         for item in &self.decisions {
             bounded(&item.text, "decision")?;
             bounded(&item.author, "decision author")?;
+            if let Some(reason) = &item.reason {
+                bounded(reason, "decision reason")?;
+            }
+            let was_ok = match item.was {
+                None => true,
+                Some(was) => item.status == DecisionStatus::Rejected && was != DecisionStatus::Rejected,
+            };
+            if !was_ok {
+                return Err(TaskError::Corrupt("a decision's earlier status is recorded only on a rejected decision".into()));
+            }
         }
         let mut roles = std::collections::BTreeSet::new();
         for item in &self.assignments {
@@ -318,8 +345,14 @@ pub enum TaskUpdate {
     NextAction(String),
     AddConstraint(String),
     RemoveConstraint(usize),
+    /// The owner corrects constraint N in place: one revision, same position, never a remove-then-add pair that a
+    /// concurrent update could split. Only the owner's explicit command makes it; nothing is extracted automatically.
+    ReplaceConstraint { index: usize, text: String },
     AddDecision { text: String, status: DecisionStatus },
     RemoveDecision(usize),
+    /// The owner retracts decision N (proposed or accepted): it stays in the task as rejected, with what it was and
+    /// the owner's optional reason, so a later agent sees it as an approach not to take, not as a lost decision.
+    RetractDecision { index: usize, reason: Option<String> },
     Assign { role: Role, agent: String, model: Option<String> },
     Unassign(Role),
     AddArtifact(ArtifactRef),
@@ -376,6 +409,11 @@ impl TaskStore {
             write_task(&dir, &task)?;
             Ok(task)
         })
+    }
+
+    /// The repository this store's tasks are bound to.
+    pub fn repository(&self) -> &RepositoryBinding {
+        &self.repository
     }
 
     pub fn load(&self, id: &str) -> Result<Task> {
@@ -480,11 +518,32 @@ fn apply(task: &mut Task, update: TaskUpdate) -> Result<()> {
         TaskUpdate::NextAction(text) => { bounded(&text, "next action")?; task.next_action = Some(OwnerText::owner(text)); }
         TaskUpdate::AddConstraint(text) => { bounded(&text, "constraint")?; task.constraints.push(OwnerText::owner(text)); }
         TaskUpdate::RemoveConstraint(index) => remove(&mut task.constraints, index, "constraint")?,
+        TaskUpdate::ReplaceConstraint { index, text } => {
+            bounded(&text, "constraint")?;
+            let Some(item) = index.checked_sub(1).and_then(|i| task.constraints.get_mut(i)) else {
+                return Err(TaskError::Invalid(format!("no constraint {index}; inspect the task for its numbers")));
+            };
+            *item = OwnerText::owner(text);
+        }
         TaskUpdate::AddDecision { text, status } => {
             bounded(&text, "decision")?;
-            task.decisions.push(Decision { text, status, author: "owner".into() });
+            task.decisions.push(Decision { text, status, author: "owner".into(), was: None, reason: None });
         }
         TaskUpdate::RemoveDecision(index) => remove(&mut task.decisions, index, "decision")?,
+        TaskUpdate::RetractDecision { index, reason } => {
+            if let Some(reason) = &reason {
+                bounded(reason, "decision reason")?;
+            }
+            let Some(decision) = index.checked_sub(1).and_then(|i| task.decisions.get_mut(i)) else {
+                return Err(TaskError::Invalid(format!("no decision {index}; inspect the task for its numbers")));
+            };
+            if decision.status == DecisionStatus::Rejected {
+                return Err(TaskError::Invalid(format!("decision {index} is already rejected")));
+            }
+            decision.was = Some(decision.status);
+            decision.status = DecisionStatus::Rejected;
+            decision.reason = reason;
+        }
         TaskUpdate::Assign { role, agent, model } => {
             let item = Assignment { role, agent, model, provenance: "owner".into(), assigned_unix: now() };
             validate_assignment(&item)?;
@@ -519,8 +578,10 @@ fn fingerprint(update: &TaskUpdate) -> String {
         TaskUpdate::NextAction(text) => serde_json::json!(["next_action", text]),
         TaskUpdate::AddConstraint(text) => serde_json::json!(["add_constraint", text]),
         TaskUpdate::RemoveConstraint(index) => serde_json::json!(["remove_constraint", index]),
+        TaskUpdate::ReplaceConstraint { index, text } => serde_json::json!(["replace_constraint", index, text]),
         TaskUpdate::AddDecision { text, status } => serde_json::json!(["add_decision", text, status]),
         TaskUpdate::RemoveDecision(index) => serde_json::json!(["remove_decision", index]),
+        TaskUpdate::RetractDecision { index, reason } => serde_json::json!(["retract_decision", index, reason]),
         TaskUpdate::Assign { role, agent, model } => serde_json::json!(["assign", role, agent, model]),
         TaskUpdate::Unassign(role) => serde_json::json!(["unassign", role]),
         TaskUpdate::AddArtifact(item) => serde_json::json!(["add_artifact", item]),
@@ -776,6 +837,58 @@ mod tests {
     }
 
     #[test]
+    fn an_owner_rejection_and_retraction_are_recorded_as_rejected_never_as_accepted() {
+        let temp = Temp::new("rejected");
+        let store = temp.store();
+        let made = task(&temp);
+        let t = store.update(&made.id, 1, "accept-1", TaskUpdate::AddDecision {
+            text: "Cache by path.".into(), status: DecisionStatus::Accepted }).unwrap();
+        let t = store.update(&made.id, t.revision, "reject-1", TaskUpdate::AddDecision {
+            text: "Rewrite the parser from scratch.".into(), status: DecisionStatus::Rejected }).unwrap();
+        let t = store.update(&made.id, t.revision, "retract-1", TaskUpdate::RetractDecision {
+            index: 1, reason: Some("paths are not stable 🌍".into()) }).unwrap();
+        assert_eq!(t.decisions[0].status, DecisionStatus::Rejected);
+        assert_eq!(t.decisions[0].was, Some(DecisionStatus::Accepted));
+        assert_eq!(t.decisions[0].reason.as_deref(), Some("paths are not stable 🌍"));
+        assert_eq!((t.decisions[1].status, t.decisions[1].was), (DecisionStatus::Rejected, None));
+        // a rejected decision cannot be retracted again, and an unknown number is refused
+        assert!(matches!(store.update(&made.id, t.revision, "retract-2", TaskUpdate::RetractDecision { index: 1, reason: None }),
+                         Err(TaskError::Invalid(_))));
+        assert!(matches!(store.update(&made.id, t.revision, "retract-3", TaskUpdate::RetractDecision { index: 9, reason: None }),
+                         Err(TaskError::Invalid(_))));
+        let loaded = temp.store().load(&made.id).unwrap();
+        assert_eq!(loaded, t);
+        let view = loaded.concise_view();
+        assert!(view.contains("[rejected, was accepted] Cache by path. (by owner) — reason: paths are not stable 🌍"), "{view}");
+        assert!(view.contains("[rejected] Rewrite the parser from scratch."), "{view}");
+    }
+
+    #[test]
+    fn decisions_written_before_rejection_existed_read_with_safe_defaults_and_round_trip_unchanged() {
+        let temp = Temp::new("old-decisions");
+        let made = task(&temp);
+        let t = temp.store().update(&made.id, 1, "accept-old", TaskUpdate::AddDecision {
+            text: "keep".into(), status: DecisionStatus::Accepted }).unwrap();
+        let path = task_json(&temp.store().dir.join(&made.id));
+        let bytes = fs::read_to_string(&path).unwrap();
+        // the new optional fields are not written when absent, so the file has the old shape exactly
+        assert!(!bytes.contains("\"was\"") && !bytes.contains("\"reason\""), "{bytes}");
+        // a schema 1 record (no assignments, no new decision fields) still reads
+        let mut v1: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+        v1["schema_version"] = 1.into();
+        v1.as_object_mut().unwrap().remove("assignments");
+        fs::write(&path, serde_json::to_vec_pretty(&v1).unwrap()).unwrap();
+        let loaded = temp.store().load(&made.id).unwrap();
+        assert_eq!(loaded.decisions, t.decisions);
+        assert_eq!((loaded.decisions[0].was.clone(), loaded.decisions[0].reason.clone()), (None, None));
+        // an earlier status on a decision that is not rejected is refused as corrupt, never reinterpreted
+        let mut bad: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+        bad["decisions"][0]["was"] = "proposed".into();
+        fs::write(&path, serde_json::to_vec_pretty(&bad).unwrap()).unwrap();
+        assert!(matches!(temp.store().load(&made.id), Err(TaskError::Corrupt(_))));
+    }
+
+    #[test]
     fn duplicate_requests_are_idempotent_and_cannot_be_reused_for_another_change() {
         let temp = Temp::new("requests");
         let store = temp.store();
@@ -965,5 +1078,36 @@ mod tests {
         assert!(store.update(&made.id, 1, "remove-missing", TaskUpdate::RemoveIssue(1)).is_err());
         let unchanged = store.load(&made.id).unwrap();
         assert_eq!(unchanged, made);
+    }
+
+    #[test]
+    fn an_owner_constraint_is_replaced_in_place_in_one_revision_or_not_at_all() {
+        let temp = Temp::new("replace-constraint");
+        let store = temp.store();
+        let made = task(&temp);
+        let one = store.update(&made.id, 1, "replace-c1", TaskUpdate::AddConstraint("Use port 8080.".into())).unwrap();
+        let two = store.update(&made.id, one.revision, "replace-c2", TaskUpdate::AddConstraint("Keep the API.".into())).unwrap();
+        // the correction: same position, one revision, the owner's exact words
+        let fixed = store.update(&made.id, two.revision, "replace-1",
+                                 TaskUpdate::ReplaceConstraint { index: 1, text: "Use port 9090, not 8080 🌍".into() }).unwrap();
+        assert_eq!(fixed.revision, two.revision + 1);
+        let texts: Vec<&str> = fixed.constraints.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["Use port 9090, not 8080 🌍", "Keep the API."]);
+        assert!(fixed.constraints.iter().all(|c| c.provenance == "owner"), "{:?}", fixed.constraints);
+        // replayed with the same request id: the same result, no second revision
+        assert_eq!(store.update(&made.id, two.revision, "replace-1",
+                                TaskUpdate::ReplaceConstraint { index: 1, text: "Use port 9090, not 8080 🌍".into() }).unwrap(), fixed);
+        // an invalid index, empty text, or a stale revision changes nothing
+        for (request, revision, update) in [
+            ("replace-0", fixed.revision, TaskUpdate::ReplaceConstraint { index: 0, text: "x".into() }),
+            ("replace-3", fixed.revision, TaskUpdate::ReplaceConstraint { index: 3, text: "x".into() }),
+            ("replace-empty", fixed.revision, TaskUpdate::ReplaceConstraint { index: 2, text: "  ".into() }),
+        ] {
+            assert!(matches!(store.update(&made.id, revision, request, update), Err(TaskError::Invalid(_))), "{request}");
+        }
+        assert!(matches!(store.update(&made.id, two.revision, "replace-stale",
+                                      TaskUpdate::ReplaceConstraint { index: 2, text: "Break the API.".into() }),
+                         Err(TaskError::Conflict { expected, actual }) if expected == two.revision && actual == fixed.revision));
+        assert_eq!(store.load(&made.id).unwrap(), fixed);
     }
 }

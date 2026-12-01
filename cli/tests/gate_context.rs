@@ -85,6 +85,11 @@ FUNCS = {
     'complete': lambda repo, revs: context.complete(repo, *revs),
     'python_symbols': lambda src, lines: context.python_symbols(src, set(lines)),
     'getsource': lambda: inspect.getsource(context.python_symbols),
+    'getsource_units': lambda: inspect.getsource(context.python_units),
+    'python_units': lambda src, points: context.python_units(src, set(points)),
+    'deletion_neighbors': lambda t: sorted(context.deletion_neighbors(t)),
+    'merge_spans': lambda spans: context.merge_spans(spans),
+    'structured_windows': lambda rows, points, width, units, cut: context.structured_windows(rows, set(points), width, units, frozenset(cut)),
     'cp_space': lambda p: cp(p, lambda c: bool(context.text_symbols([], [c + 'ABC = 1']))),
     'cp_word': lambda p: cp(p, lambda c: context.is_test('a_test.' + c)),
     'cp_boundary': lambda p: cp(p, lambda c: context.kind('def abc' + c, 'abc') == 'definition'),
@@ -902,6 +907,150 @@ fn embedded_python_symbols_is_context_py_s() {
         let got = res!(context::python_symbols(s, &l.iter().copied().collect()));
         assert_eq!(&got, w, "{s:?} {l:?}");
     }
+}
+
+#[test]
+fn embedded_python_units_is_context_py_s() {
+    assert_eq!(one("getsource_units", json!([])), json!({"ok": context::PYTHON_UNITS}));
+    let src = "import x\n\n\n@deco\n@other(\n    1)\ndef top(a):\n    def inner(b):\n        def deeper():\n            return b\n        return deeper()\n    return inner(a)\n\n\nclass Box:\n    SIZE = 2\n\n    @property\n    def size(self):\n        return self.SIZE\n\n    class Inner:\n        LIMIT = 1\n\n        async def go(self):\n            return 1\n\n\nTAIL = 1\n";
+    let cases: Vec<(&str, Vec<u64>)> = vec![
+        (src, vec![1]), (src, vec![4]), (src, vec![5]), (src, vec![10]), (src, vec![12]), (src, vec![16]), (src, vec![18]),
+        (src, vec![20]), (src, vec![23]), (src, vec![26]), (src, vec![29]), (src, (1..=30).collect()), (src, vec![0, 999]),
+        ("def (:", vec![1]), ("x = '\0'", vec![1]), ("", vec![1]), ("print 'x'\n", vec![1]),
+        ("class 𝔘:\n    def é(s): pass\n", vec![2]), ("x = 1\ry = 2\rdef f():\r    return 3\r", vec![4]),
+        ("def f[T = int](): pass\n", vec![1]), ("def f():\r\n    return 1\r\n", vec![2]),
+    ];
+    let calls: Vec<(&str, Value)> = cases.iter().map(|(s, l)| ("python_units", json!([s, l]))).collect();
+    let want = oracle(&calls);
+    for ((s, l), w) in cases.iter().zip(&want) {
+        let got = res!(context::python_units(s, &l.iter().copied().collect()));
+        assert_eq!(&got, w, "{s:?} {l:?}");
+    }
+    // deep nesting: the parser's or the walk's limits give None or the same exception
+    for src in [format!("x = {}1\n", "-".repeat(100_000)), format!("{}pass\n", (0..90).map(|i| format!("{}def f{i}():\n", "    ".repeat(i))).collect::<String>())] {
+        let deepest = src.lines().count() as u64;
+        let want = one("python_units", json!([src, [deepest]]));
+        assert_eq!(res!(context::python_units(&src, &BTreeSet::from([deepest]))), want);
+    }
+}
+
+#[test]
+fn structured_helpers_match_python() {
+    let diffs = ["@@ -10,2 +9,0 @@\n@@ -20 +19 @@\n", "@@ -1 +0,0 @@\n", "@@ -3,0 +4,2 @@ def f\n", "@@ -5,3 +7 @@\n", "x\n@@ -1,1 +1,0 @@\n"];
+    let calls: Vec<(&str, Value)> = diffs.iter().map(|d| ("deletion_neighbors", json!([d]))).collect();
+    for (d, w) in diffs.iter().zip(oracle(&calls)) {
+        assert_eq!(json!({"ok": context::deletion_neighbors(d)}), w, "{d:?}");
+    }
+    let spans = vec![vec![(5, 9), (1, 3), (4, 4), (12, 20), (15, 16)], vec![], vec![(3, 2), (1, 1)]];
+    for s in &spans {
+        let got: Vec<[i64; 2]> = context::merge_spans(s.clone()).into_iter().map(|(a, b)| [a, b]).collect();
+        assert_eq!(json!({"ok": got}), one("merge_spans", json!([s.iter().map(|(a, b)| [a, b]).collect::<Vec<_>>()])));
+    }
+    let rows: Vec<String> = (1..=900).map(|i| if i % 97 == 0 { format!("def f{i}():") } else { format!("    x = {i}") }).collect();
+    let units = vec![(1, 5, "a".to_string()), (40, 60, "b".to_string()), (100, 600, "huge".to_string()), (890, 950, "tail".to_string()), (899, 2, "odd".to_string())];
+    for (points, width, cut) in [(vec![50u64], 3i64, vec![45i64]), (vec![1, 300, 900], 0, vec![]), (vec![0, 2000], 25, vec![1, 55, 899])] {
+        let (body, shown, long, clipped) = context::structured_windows(&rows, &points.iter().copied().collect(), width, &units, &cut.iter().copied().collect());
+        let want = one("structured_windows", json!([rows, points, width, units.iter().map(|(a, b, n)| json!([a, b, n])).collect::<Vec<_>>(), cut]));
+        assert_eq!(json!({"ok": [body, shown, long, clipped]}), want, "{points:?} {width} {cut:?}");
+    }
+}
+
+/// Large changed Python files for structured mode: decorators, nested defs, methods and class bodies, a deletion at
+/// the end of a function and one at the start of the file, a unit over UNIT_LINES, a unit with a cut long line
+/// (multi-byte), CRLF and lone-CR line ends, a file that does not parse, a non-Python file, and a small file.
+fn structured_repo() -> (PathBuf, String, String) {
+    let repo = init("structured");
+    let filler = |tag: &str| funcs(500, tag);
+    let decorated = |body_tag: &str, tail: &str| {
+        format!(
+            "{}@decorate\n@other(\n    1)\ndef target(x):\n    def inner(y):\n        return y  # {body_tag}\n{tail}\n\nclass Box:\n    SIZE = 2  # {body_tag}\n\n    @property\n    def size(self):\n        return self.SIZE\n\n{}",
+            filler("p"),
+            filler("q")
+        )
+    };
+    let long_unit = |tag: &str| format!("{}def huge(x):\n{}    return x  # {tag}\n\n{}", filler("h"), "    x += 1\n".repeat(450), filler("i"));
+    let clipped = |tag: &str| format!("{}def wide(x):\n    s = '{}'\n    return x  # {tag}\n\n{}", filler("w"), "é".repeat(1500), filler("v"));
+    let crlf = |t: String| t.replace('\n', "\r\n");
+    let lone_cr = |tag: &str| format!("A = 1\rB = 2\r\n{}", funcs(600, tag));
+    let base_files = vec![
+        f("deco.py", &decorated("a", "\n    return inner(x)\n")),
+        f("ends.py", &decorated("a", "\n    return inner(x)\n")),
+        f("long.py", &long_unit("a")),
+        f("clip.py", &clipped("a")),
+        f("crlf.py", &crlf(filler("c"))),
+        f("cr.py", &lone_cr("a")),
+        f("broken.py", &format!("{}def oops(:\n", filler("b"))),
+        f("web/app.js", &js_funcs(700, "a")),
+        f("small.py", "def tiny(x):\n    return x\n"),
+        f("README.md", "# S\n"),
+    ];
+    let base = commit(&repo, &base_files, &[]);
+    let head_files = vec![
+        f("deco.py", &decorated("b", "\n    return inner(x)\n").replacen("SIZE = 2  # b", "SIZE = 3  # b", 1)),
+        f("ends.py", &decorated("a", "")), // a deletion at the end of a function
+        f("long.py", &long_unit("b")),
+        f("clip.py", &clipped("b")),
+        f("crlf.py", &crlf(filler("c").replacen("return x + 7 ", "return x + 70 ", 1).replacen("def f0(x):\n    return x + 0  # c\n\n", "", 1))),
+        f("cr.py", &lone_cr("a").replacen("return x + 20 ", "return x + 200 ", 1)),
+        f("broken.py", &format!("{}def oops(:\n", filler("b").replacen("return x + 9 ", "return x + 90 ", 1))),
+        f("web/app.js", &js_funcs(700, "a").replacen("return a + 350; // a", "return a + 351; // a", 1)),
+        f("small.py", "def tiny(x):\n    return x + 1\n"),
+        f("README.md", "# S\n"),
+    ];
+    let head = commit(&repo, &head_files, &[&base]);
+    (repo, base, head)
+}
+
+#[test]
+fn structured_material_is_identical_and_defaults_are_untouched() {
+    let (repo, base, head) = structured_repo();
+    let s = context::build_mode(&repo, &base, &head, None, context::BUDGET, "structured", context::CHANGED_WINDOW).unwrap();
+    // the cases this repository is for really occur
+    for needle in [
+        "; changed files: structured.",
+        "(structured: ",
+        "@decorate\n",
+        "Enclosing units over 400 lines, windowed instead of whole:\n- long.py: huge lines ",
+        "Enclosing units shown line by line with long lines cut (not their exact text):\n- clip.py: wide lines ",
+        ": 1 line(s) over 1000 characters cut\n",
+        "Large changed files windowed without structure:\n- broken.py: does not parse as Python; windowed\n- cr.py: lone CR makes AST and git line coordinates differ; windowed\n- web/app.js: no structure parser for this language; windowed\n",
+        "=== small.py (after the change) ===\ndef tiny(x):\n    return x + 1\n",
+    ] {
+        assert!(s.contains(needle), "{needle:?} not in the structured material");
+    }
+    let cr = s.split("=== cr.py (after the change) ===\n").nth(1).unwrap().split("\n=== ").next().unwrap();
+    assert!(cr.split("--- outline ---").next().unwrap().contains(":     return x + 200  # a\n"), "lone CR fallback retains the actual git edit");
+    let ends = s.split("=== ends.py (after the change) ===\n").nth(1).unwrap().split("\n=== ").next().unwrap();
+    assert!(ends.contains(": @decorate\n") && ends.contains(": def target(x):\n"), "the end-of-function deletion keeps its unit");
+    // the other modes never say structured, and auto never chooses it
+    for mode in ["auto", "full", "windowed"] {
+        for budget in [context::BUDGET, 1000] {
+            let m = context::build_mode(&repo, &base, &head, None, budget, mode, context::CHANGED_WINDOW).unwrap();
+            assert!(!m.contains("structured") && !m.contains("Enclosing units"), "{mode} {budget}");
+        }
+    }
+    let need = change_alone(&repo, &base, &head);
+    let mut total = 0;
+    for (mode, window) in [("structured", 25), ("structured", 0), ("structured", 3), ("windowed", 25), ("auto", 25), ("full", 25)] {
+        let mut cases = Vec::new();
+        for (i, budget) in [context::BUDGET, need, need / 2, 20_000, 5_000, 1].into_iter().enumerate() {
+            cases.push((repo.clone(), base.clone(), head.clone(), PRS[i % PRS.len()].map(str::to_string), budget));
+        }
+        total += same_builds_mode(&cases, Some((mode, window)));
+    }
+    // structured on the other repositories: windowed_repo's CRLF, renames, locks, binaries and gitlinks
+    let (wr, wb, wh) = windowed_repo();
+    let (fr, fb_, fh) = fixture(&[]);
+    let cases = vec![
+        (wr.clone(), wb.clone(), wh.clone(), None, context::BUDGET),
+        (wr, wb, wh, Some("PR".to_string()), 20_000),
+        (fr.clone(), fb_.clone(), fh.clone(), None, context::BUDGET),
+        (fr, fb_, fh, None, 1),
+    ];
+    total += same_builds_mode(&cases, Some(("structured", 25)));
+    assert!(total > 30, "{total}");
+    let bad = context::build_mode(&repo, &base, &head, None, 1, "Structured", 25).unwrap_err();
+    assert_eq!(err(&bad), one("build", json!([repo.to_str().unwrap(), base, head, null, 1, "Structured", 25])));
 }
 
 #[test]

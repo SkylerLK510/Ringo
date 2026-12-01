@@ -1725,6 +1725,301 @@ fn task_assignments_cross_agents_and_restart_with_immutable_evidence_and_native_
     assert!(reverse.contains("Preserve undo as well.") && reverse.contains("Retry the pending delta."), "{reverse}");
 }
 
+/// A Codex thread "t-1" whose cumulative usage grows by 100 input tokens a turn. Before its model acts it emits what
+/// `$0.before` holds (once), after its model acts what `$0.after` holds (once); `$0.fail` makes the turn fail.
+fn codex_compacting() -> String {
+    codex_script("", r#"n=$(cat "$0.n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$0.n"
+if [ -f "$0.before" ]; then cat "$0.before"; rm "$0.before"; fi
+if [ -f "$0.fail" ]; then rm "$0.fail"
+  echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"status":"failed","error":{"message":"stopped after compaction"}}}}'; exit 0; fi
+echo '{"method":"item/started","params":{"threadId":"t-1","item":{"type":"commandExecution","command":"ls"}}}'
+if [ -f "$0.after" ]; then cat "$0.after"; rm "$0.after"; fi
+echo '{"method":"item/completed","params":{"threadId":"t-1","item":{"type":"agentMessage","text":"ok"}}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"t-1","tokenUsage":{"total":{"inputTokens":'$((n*100))',"cachedInputTokens":0,"outputTokens":'$n'}}}}'
+echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"status":"completed"}}}'"#)
+}
+
+const CODEX_COMPACTED: &str = "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t-1\",\"item\":{\"type\":\"contextCompaction\"}}}\n";
+
+#[test]
+fn a_native_compaction_makes_the_next_turn_resend_the_full_assignment_on_the_same_thread() {
+    let r = repo("task-compaction");
+    let codex = fake(&root(), "codex-task-compaction", &codex_compacting());
+    let state = root().join("task-compaction-state");
+    let open = || {
+        let mut s = Session::with_state_home(&r, &state, &state).unwrap();
+        s.programs.insert(agent("codex"), codex.clone());
+        s.codex_home = root().join("codex-home-task-compaction");
+        s.context_mode = ringo_cli::context_policy::Mode::Static;
+        s
+    };
+    let mut s = open();
+    let store = s.task_store().unwrap();
+    let mut task = store.create("compaction-create", "Keep the owner's state across compaction 🌍").unwrap();
+    task = store.update(&task.id, task.revision, "compaction-c1", TaskUpdate::AddConstraint("Never drop rollback.".into())).unwrap();
+    s.select_task(&task.id).unwrap();
+    said(&mut s, "codex", "begin");
+    assert!(turn_text(&codex).starts_with("RINGO TASK ASSIGNMENT\nKind: full"));
+    // delivery: a delta reaches the model (acknowledged by its action), then the provider compacts the thread
+    task = store.update(&task.id, task.revision, "compaction-c2", TaskUpdate::AddConstraint("Keep the API stable.".into())).unwrap();
+    fs::write(format!("{}.after", codex.display()), CODEX_COMPACTED).unwrap();
+    let compacted = said(&mut s, "codex", "work on it");
+    assert!(turn_text(&codex).starts_with("RINGO TASK ASSIGNMENT\nKind: delta"));
+    let job = s.job(compacted).unwrap();
+    assert_eq!(job.compactions, 1);
+    assert!(job.log.iter().any(|l| l.contains("task assignment cursor(s) on this conversation invalidated")), "{:?}", job.log);
+    // cumulative usage is untouched by the compaction: the turn counts what it added, as any resumed turn
+    assert_eq!(job.tokens, Tokens { input: 100, cache_read: 0, cache_write: 0, output: 1 });
+    // a restart: the invalidation is durable, not only this process's memory
+    let kept = s.keep(None).unwrap();
+    drop(s);
+    let mut s = open();
+    s.go_on(&kept).unwrap();
+    // same task revision, same thread (resumed, never reset): the complete owner state again
+    said(&mut s, "codex", "go on");
+    let refresh = turn_text(&codex);
+    assert!(refresh.starts_with("RINGO TASK ASSIGNMENT\nKind: full"), "{refresh}");
+    assert!(refresh.contains(&format!("Task: {} at revision {}", task.id, task.revision)), "{refresh}");
+    assert!(refresh.contains("Never drop rollback.") && refresh.contains("Keep the API stable."), "{refresh}");
+    assert_eq!(threads(&codex).last().unwrap()["method"], "thread/resume");
+    assert_eq!(threads(&codex).last().unwrap()["params"]["threadId"], "t-1");
+    // acknowledged: nothing new is repeated, and a later change is a delta again
+    said(&mut s, "codex", "nothing changed");
+    assert!(!turn_text(&codex).contains("RINGO TASK ASSIGNMENT"), "{}", turn_text(&codex));
+    store.update(&task.id, task.revision, "compaction-c3", TaskUpdate::NextAction("Ship it.".into())).unwrap();
+    said(&mut s, "codex", "next");
+    let delta = turn_text(&codex);
+    assert!(delta.starts_with("RINGO TASK ASSIGNMENT\nKind: delta") && delta.contains("Ship it."), "{delta}");
+    assert!(!delta.contains("Never drop rollback."), "{delta}");
+}
+
+/// The task's acknowledgement cursor files under `state` (`<task>/cursors/*.json`), by path.
+fn cursor_files(state: &Path, task: &str) -> Vec<PathBuf> {
+    fn walk(dir: &Path, task: &str, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, task, out);
+            } else if path.extension().is_some_and(|e| e == "json")
+                && path.parent().is_some_and(|p| p.ends_with(Path::new(task).join("cursors"))) {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(state, task, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn a_pending_refresh_survives_a_restart_even_when_a_stale_cursor_is_back_at_the_same_revision() {
+    let r = repo("task-compaction-restart");
+    let codex = fake(&root(), "codex-task-compaction-restart", &codex_compacting());
+    let state = root().join("task-compaction-restart-state");
+    let open = || {
+        let mut s = Session::with_state_home(&r, &state, &state).unwrap();
+        s.programs.insert(agent("codex"), codex.clone());
+        s.codex_home = root().join("codex-home-task-compaction-restart");
+        s.context_mode = ringo_cli::context_policy::Mode::Static;
+        s
+    };
+    let mut s = open();
+    let store = s.task_store().unwrap();
+    let mut task = store.create("restart-create", "Refresh after a restart").unwrap();
+    task = store.update(&task.id, task.revision, "restart-c1", TaskUpdate::AddConstraint("Keep the audit log.".into())).unwrap();
+    s.select_task(&task.id).unwrap();
+    said(&mut s, "codex", "begin");
+    assert!(turn_text(&codex).starts_with("RINGO TASK ASSIGNMENT\nKind: full"));
+    // the cursor the full assignment left, at the task's current revision (nothing changes from here on)
+    let cursors = cursor_files(&state, &task.id);
+    assert_eq!(cursors.len(), 1, "{cursors:?}");
+    let stale = fs::read(&cursors[0]).unwrap();
+    // the provider compacts the thread on a turn with no new owner state
+    fs::write(format!("{}.after", codex.display()), CODEX_COMPACTED).unwrap();
+    let compacted = said(&mut s, "codex", "work on it");
+    assert!(!turn_text(&codex).contains("RINGO TASK ASSIGNMENT"));
+    assert_eq!(s.job(compacted).unwrap().compactions, 1);
+    assert!(cursor_files(&state, &task.id).is_empty(), "the compaction removes the cursor");
+    let usage_before = s.job(compacted).unwrap().tokens;
+    // the stale cursor is back on disk (a removal that did not hold), and the shell restarts
+    fs::write(&cursors[0], &stale).unwrap();
+    let kept = s.keep(None).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
+    assert_eq!(saved["refresh"], serde_json::json!([["codex", "t-1"]]), "{saved}");
+    drop(s);
+    let mut s = open();
+    s.go_on(&kept).unwrap();
+    // the restored refresh removed the stale cursor again; the provider thread and its running usage go on
+    assert!(cursor_files(&state, &task.id).is_empty(), "the stale cursor is not resumed");
+    let refreshed = said(&mut s, "codex", "go on");
+    let refresh = turn_text(&codex);
+    assert!(refresh.starts_with("RINGO TASK ASSIGNMENT\nKind: full"), "{refresh}");
+    assert!(refresh.contains(&format!("Task: {} at revision {}", task.id, task.revision)), "{refresh}");
+    assert!(refresh.contains("Keep the audit log."), "{refresh}");
+    assert_eq!(threads(&codex).last().unwrap()["method"], "thread/resume");
+    assert_eq!(threads(&codex).last().unwrap()["params"]["threadId"], "t-1");
+    // the third turn adds 100 input tokens over the running total the restart handed on, not all 300 again
+    assert_eq!(usage_before, Tokens { input: 100, cache_read: 0, cache_write: 0, output: 1 });
+    assert_eq!(s.job(refreshed).unwrap().tokens, Tokens { input: 100, cache_read: 0, cache_write: 0, output: 1 });
+    // acknowledged once more: the refresh is done, and a later restart owes nothing
+    said(&mut s, "codex", "nothing changed");
+    assert!(!turn_text(&codex).contains("RINGO TASK ASSIGNMENT"), "{}", turn_text(&codex));
+    let kept = s.keep(None).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
+    assert_eq!(saved["refresh"], serde_json::json!([]), "{saved}");
+}
+
+#[test]
+fn a_refresh_stays_owed_to_every_task_on_the_thread_until_all_its_cursors_are_gone() {
+    let r = repo("task-compaction-two");
+    let codex = fake(&root(), "codex-task-compaction-two", &codex_compacting());
+    let state = root().join("task-compaction-two-state");
+    let mut s = Session::with_state_home(&r, &state, &state).unwrap();
+    s.programs.insert(agent("codex"), codex.clone());
+    s.codex_home = root().join("codex-home-task-compaction-two");
+    s.context_mode = ringo_cli::context_policy::Mode::Static;
+    let store = s.task_store().unwrap();
+    let mut a = store.create("two-a-create", "Task A").unwrap();
+    a = store.update(&a.id, a.revision, "two-a-c1", TaskUpdate::AddConstraint("A keeps its audit log.".into())).unwrap();
+    let mut b = store.create("two-b-create", "Task B").unwrap();
+    b = store.update(&b.id, b.revision, "two-b-c1", TaskUpdate::AddConstraint("B never drops rollback.".into())).unwrap();
+    // both tasks are delivered and acknowledged on the same Codex thread t-1
+    s.select_task(&b.id).unwrap();
+    said(&mut s, "codex", "begin B");
+    assert!(turn_text(&codex).starts_with("RINGO TASK ASSIGNMENT\nKind: full"));
+    s.select_task(&a.id).unwrap();
+    said(&mut s, "codex", "begin A");
+    assert!(turn_text(&codex).starts_with("RINGO TASK ASSIGNMENT\nKind: full"));
+    let b_cursors = cursor_files(&state, &b.id);
+    assert_eq!(b_cursors.len(), 1, "{b_cursors:?}");
+    let b_cursor = b_cursors[0].clone();
+    let b_stale = fs::read(&b_cursor).unwrap();
+    // a deterministic removal fault (independent of permissions): B's cursor path is a non-empty directory
+    fs::remove_file(&b_cursor).unwrap();
+    fs::create_dir_all(b_cursor.join("held")).unwrap();
+    fs::write(b_cursor.join("held").join("x"), "x").unwrap();
+    // the provider compacts t-1 during A's turn; B's cursor cannot be removed
+    fs::write(format!("{}.after", codex.display()), CODEX_COMPACTED).unwrap();
+    let compacted = said(&mut s, "codex", "work on A");
+    let log = &s.job(compacted).unwrap().log;
+    assert!(log.iter().any(|l| l.contains("could not be invalidated on disk")), "{log:?}");
+    // A's refresh is complete, but the retried invalidation fails again: nothing is acknowledged, the marker stays
+    let refreshed = said(&mut s, "codex", "go on A");
+    let refresh = turn_text(&codex);
+    assert!(refresh.starts_with("RINGO TASK ASSIGNMENT\nKind: full") && refresh.contains("A keeps its audit log."), "{refresh}");
+    let log = &s.job(refreshed).unwrap().log;
+    assert!(log.iter().any(|l| l.contains("task assignment was not acknowledged") && l.contains("compacted")), "{log:?}");
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(s.keep(None).unwrap()).unwrap()).unwrap();
+    assert_eq!(saved["refresh"], serde_json::json!([["codex", "t-1"]]), "{saved}");
+    // the fault clears and B's stale cursor is back at B's unchanged revision: B is still owed the complete state
+    fs::remove_dir_all(&b_cursor).unwrap();
+    fs::write(&b_cursor, &b_stale).unwrap();
+    s.select_task(&b.id).unwrap();
+    said(&mut s, "codex", "go on B");
+    let refresh = turn_text(&codex);
+    assert!(refresh.starts_with("RINGO TASK ASSIGNMENT\nKind: full"), "{refresh}");
+    assert!(refresh.contains(&format!("Task: {} at revision {}", b.id, b.revision)) && refresh.contains("B never drops rollback."), "{refresh}");
+    assert_eq!(threads(&codex).last().unwrap()["params"]["threadId"], "t-1");
+    // now every cursor on t-1 was removed before B's acknowledgement: the refresh is done
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(s.keep(None).unwrap()).unwrap()).unwrap();
+    assert_eq!(saved["refresh"], serde_json::json!([]), "{saved}");
+    said(&mut s, "codex", "nothing changed for B");
+    assert!(!turn_text(&codex).contains("RINGO TASK ASSIGNMENT"), "{}", turn_text(&codex));
+    // A was never acknowledged after the compaction, so it gets its complete state once more
+    s.select_task(&a.id).unwrap();
+    said(&mut s, "codex", "back to A");
+    assert!(turn_text(&codex).starts_with("RINGO TASK ASSIGNMENT\nKind: full"), "{}", turn_text(&codex));
+}
+
+#[test]
+fn a_compaction_before_delivery_is_never_acknowledged_and_a_subagents_compaction_changes_nothing() {
+    let r = repo("task-compaction-fail");
+    let codex = fake(&root(), "codex-task-compaction-fail", &codex_compacting());
+    let state = root().join("task-compaction-fail-state");
+    let mut s = Session::with_state_home(&r, &state, &state).unwrap();
+    s.programs.insert(agent("codex"), codex.clone());
+    s.codex_home = root().join("codex-home-task-compaction-fail");
+    s.context_mode = ringo_cli::context_policy::Mode::Static;
+    let store = s.task_store().unwrap();
+    let mut task = store.create("compaction-fail-create", "Survive a failed compacted turn").unwrap();
+    s.select_task(&task.id).unwrap();
+    said(&mut s, "codex", "begin");
+    // a subagent's compaction (another thread) does not invalidate the parent: the next turn sends nothing new
+    fs::write(format!("{}.after", codex.display()),
+              "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t-sub\",\"item\":{\"type\":\"contextCompaction\"}}}\n").unwrap();
+    let sub = said(&mut s, "codex", "with a subagent");
+    assert_eq!(s.job(sub).unwrap().compactions, 0);
+    said(&mut s, "codex", "after the subagent");
+    assert!(!turn_text(&codex).contains("RINGO TASK ASSIGNMENT"), "{}", turn_text(&codex));
+    // a delta is prepared; the provider compacts before the model acts, and the turn fails
+    task = store.update(&task.id, task.revision, "compaction-fail-c1", TaskUpdate::AddConstraint("Pending through failure.".into())).unwrap();
+    fs::write(format!("{}.before", codex.display()), CODEX_COMPACTED).unwrap();
+    fs::write(format!("{}.fail", codex.display()), "").unwrap();
+    let failed = s.launch_agent(agent("codex"), false, "this turn fails").unwrap();
+    assert!(matches!(wait(&mut s, failed), Status::Failed(_)));
+    assert!(turn_text(&codex).starts_with("RINGO TASK ASSIGNMENT\nKind: delta"));
+    assert!(s.job(failed).unwrap().log.iter().any(|l| l.contains("is not counted as retained")), "{:?}", s.job(failed).unwrap().log);
+    // the next turn is complete (not a delta from the pre-compaction cursor), and carries the pending constraint
+    said(&mut s, "codex", "retry");
+    let retry = turn_text(&codex);
+    assert!(retry.starts_with("RINGO TASK ASSIGNMENT\nKind: full") && retry.contains("Pending through failure."), "{retry}");
+    let _ = task;
+}
+
+#[test]
+fn every_turn_reports_its_assembly_and_an_opt_in_ceiling_refuses_before_any_model_call() {
+    let r = repo("task-assembly");
+    let codex = fake(&root(), "codex-task-assembly", &codex_compacting());
+    let state = root().join("task-assembly-state");
+    let mut s = Session::with_state_home(&r, &state, &state).unwrap();
+    s.programs.insert(agent("codex"), codex.clone());
+    s.codex_home = root().join("codex-home-task-assembly");
+    s.context_mode = ringo_cli::context_policy::Mode::Static;
+    let store = s.task_store().unwrap();
+    let task = store.create("assembly-create", "Account for every byte").unwrap();
+    s.select_task(&task.id).unwrap();
+    let message = "héllo 🌍 wörld";
+    let first = said(&mut s, "codex", message);
+    let sent = turn_text(&codex);
+    let a = s.job(first).unwrap().assembly.clone().unwrap();
+    assert_eq!(a["total"].as_u64().unwrap() as usize, sent.len(), "exact UTF-8 bytes of what was sent");
+    assert_eq!(a["current_message"].as_u64().unwrap() as usize, message.len());
+    assert_eq!(a["assignment_kind"], "full");
+    let parts: u64 = ["assignment", "anchor_record", "envelope", "current_message"].iter().map(|k| a[*k].as_u64().unwrap()).sum();
+    assert_eq!(parts, a["total"].as_u64().unwrap());
+    assert!(a["estimate_tokens"]["method"].as_str().unwrap().contains("estimate"));
+    assert!(a["provider_overhead"].as_str().unwrap().starts_with("unknown"));
+    assert!(a.get("output_reserve").is_none(), "no output reserve is known, so none is claimed");
+    let rows = usage_rows(&state);
+    assert_eq!(rows.last().unwrap()["assembly"]["total"], a["total"]);
+    assert!(s.context_report(&[agent("codex")]).contains(&format!("last turn sent {} bytes", sent.len())));
+    // an opt-in ceiling: a turn over it is refused before dispatch, nothing clipped, nothing acknowledged
+    let calls = fs::read_to_string(format!("{}.n", codex.display())).unwrap();
+    store.update(&task.id, task.revision, "assembly-c1", TaskUpdate::AddConstraint("x".repeat(3_000))).unwrap();
+    s.prompt_ceiling = Some(1_000);
+    let before_report = s.context_report(&[agent("codex")]);
+    let before_assignments = fs::read_dir(cursor_files(&state, &task.id)[0].parent().unwrap().parent().unwrap().join("assignments")).unwrap().count();
+    let err = s.launch_agent(agent("codex"), false, "a long one").unwrap_err();
+    assert!(err.contains("over RINGO_PROMPT_MAX_BYTES=1000") && err.contains("your message 10") && err.contains("no model call"), "{err}");
+    assert_eq!(fs::read_to_string(format!("{}.n", codex.display())).unwrap(), calls, "the provider was never started");
+    assert_eq!(s.context_report(&[agent("codex")]), before_report, "refused text is never labelled sent");
+    let after_assignments = fs::read_dir(cursor_files(&state, &task.id)[0].parent().unwrap().parent().unwrap().join("assignments")).unwrap().count();
+    assert_eq!(before_assignments, after_assignments, "refused prompts publish no assignment");
+    // the refused turn left the conversation and the pending delta as they were
+    s.prompt_ceiling = None;
+    said(&mut s, "codex", "now it fits");
+    let delta = turn_text(&codex);
+    assert!(delta.starts_with("RINGO TASK ASSIGNMENT\nKind: delta") && delta.contains(&"x".repeat(3_000)), "{delta}");
+    assert_eq!(threads(&codex).last().unwrap()["method"], "thread/resume");
+    // a malformed ceiling refuses rather than silently running without one
+    s.prompt_ceiling_error = ringo_cli::prompt_ceiling_from(Some("lots")).err();
+    assert!(s.launch_agent(agent("codex"), false, "x").unwrap_err().contains("not a positive whole number"));
+    assert_eq!(ringo_cli::prompt_ceiling_from(Some(" 4096 ")), Ok(Some(4096)));
+    assert_eq!(ringo_cli::prompt_ceiling_from(None), Ok(None));
+    assert!(ringo_cli::prompt_ceiling_from(Some("0")).is_err());
+}
+
 #[test]
 fn unchanged_cumulative_usage_does_not_acknowledge_an_undelivered_delta() {
     let r = repo("task-stale-usage");
@@ -1893,22 +2188,27 @@ fn a_read_only_batch_serves_the_same_evidence_across_agents_and_a_restart_withou
         "protocol": 1, "request_id": "discover", "op": "discover", "params": {},
     }));
     assert_eq!(discovery["ok"], serde_json::json!(true), "{discovery}");
-    assert_eq!(discovery["result"]["tools"].as_array().unwrap().len(), 4);
+    let names: Vec<&str> = discovery["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["discover", "task_read", "evidence_read", "evidence_search", "batch_read"]);
+    assert!(handoff.contains("evidence_search"), "the assignment names the tool its agent can reach:\n{handoff}");
     let batch = tools(&state, &r, &serde_json::json!({
         "protocol": 1, "request_id": "batch", "op": "batch_read", "params": { "steps": [
             { "tool": "task_read", "params": { "task_id": task.id } },
             { "tool": "evidence_read", "params": { "task_id": task.id, "evidence_id": spec } },
             { "tool": "evidence_read", "params": { "task_id": task.id, "evidence_id": reply, "max_bytes": 64 } },
+            { "tool": "evidence_search", "params": { "task_id": task.id, "evidence_id": spec, "query": "spec" } },
         ] },
     }));
     assert_eq!(batch["ok"], serde_json::json!(true), "{batch}");
     assert_eq!(batch["task_revision"], serde_json::json!(task.revision));
     assert_eq!(batch["result"]["complete"], serde_json::json!(true), "{batch}");
     let results = batch["result"]["results"].as_array().unwrap();
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 4);
     assert_eq!(results[0]["result"]["revision"], serde_json::json!(task.revision));
     assert_eq!(results[1]["result"]["content"], serde_json::json!("the spec"));
     assert_eq!(results[2]["result"]["content"], serde_json::json!("done"));
+    assert_eq!(results[3]["result"]["matches"][0]["excerpt"], serde_json::json!("the spec"));
+    assert_eq!(results[3]["result"]["matches"][0]["start"], serde_json::json!(4));
     // A structured refusal is a response, not a crash or a model call.
     let refusal = tools(&state, &r, &serde_json::json!({
         "protocol": 1, "request_id": "missing", "op": "task_read", "params": { "task_id": "t-000000000000000000000000" },
@@ -2297,6 +2597,39 @@ fn a_turn_that_dies_while_starting_leaves_its_handoff_for_the_next() {
     // told once: a turn that did read its message keeps what it was told
     said(&mut s, "claude", "again");
     assert_eq!(claude_heard(&claude), ("again".into(), true));
+}
+
+#[test]
+fn a_manual_claude_compaction_without_init_or_assignment_still_refreshes_its_thread() {
+    let r = repo("manual-compact-no-init");
+    // grows past the handoff size on GROW; /compact answers with the boundary Claude Code sends and no words
+    let claude = fake(&root(), "claude-manual-no-init", r#"#!/bin/sh
+for a in "$@"; do printf '%s\n' "$a"; done > "$0.argv"
+head -n 1 > "$0.stdin"
+case "$(cat "$0.stdin")" in
+  *'/compact"}}') echo '{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":70005}}'
+    echo '{"type":"result","subtype":"success","is_error":false,"result":""}'; exit 0 ;;
+  *'GROW"}}') big=70000 ;; *) big=10 ;; esac
+echo '{"type":"system","subtype":"init","session_id":"s-1","apiKeySource":"none"}'
+echo '{"type":"assistant","message":{"id":"m1","content":[],"usage":{"input_tokens":'$big',"output_tokens":5}},"parent_tool_use_id":null}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
+"#);
+    let mut s = session(&r, agent("claude"), &claude);
+    s.context_mode = ringo_cli::context_policy::Mode::Static;
+    let store = s.task_store().unwrap();
+    let task = store.create("manual-compact-task", "Keep this objective exact.").unwrap();
+    s.select_task(&task.id).unwrap();
+    said(&mut s, "claude", "begin");
+    assert!(claude_heard(&claude).0.starts_with("RINGO TASK ASSIGNMENT\nKind: full"));
+    s.selected_task = None;
+    let compact = said(&mut s, "claude", "/compact");
+    assert_eq!(s.job(compact).unwrap().compactions, 1);
+    assert_eq!(claude_heard(&claude).0, "/compact", "the provider control is exact");
+    s.select_task(&task.id).unwrap();
+    said(&mut s, "claude", "continue");
+    let (text, resumed) = claude_heard(&claude);
+    assert!(resumed && text.starts_with("RINGO TASK ASSIGNMENT\nKind: full"), "{text}");
+    assert!(text.contains("Keep this objective exact."));
 }
 
 #[test]

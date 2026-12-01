@@ -39,6 +39,66 @@ const TERMINAL_STATUS_RESERVE: usize = 1024;
 const MIN_STEP_ROOM: usize = 256;
 /// Error details are diagnostics, not required state; they are bounded.
 const MAX_DETAIL_BYTES: usize = 512;
+/// Host policy for `evidence_search`: the longest query or pattern, in UTF-8 bytes.
+pub const MAX_QUERY_BYTES: usize = 256;
+/// Host policy: matches one search returns at most (the default is lower); more continue with `next_cursor`.
+pub const MAX_SEARCH_MATCHES: usize = 50;
+const DEFAULT_SEARCH_MATCHES: usize = 20;
+/// Host policy: one match's excerpt is at most this many bytes of the snapshot, cut on character boundaries.
+pub const MAX_EXCERPT_BYTES: usize = 480;
+/// A pattern's compiled program and lazy DFA are each bounded (Rust's `regex` runs in time linear in the input).
+const SEARCH_REGEX_SIZE: usize = 1 << 20;
+/// Room held back from a search's matches for its own summary: the scanned range, the cursor, the absence note.
+const SEARCH_SUMMARY_RESERVE: usize = 1024;
+
+/// One snapshot that passed every check a read or a search needs (`Gateway::verified_snapshot`).
+struct Verified {
+    task: Task,
+    revision: Option<u64>,
+    evidence_id: String,
+    digest: String,
+    total: u64,
+    bytes: Vec<u8>,
+}
+
+/// One search match: its byte range and 1-based line, and an excerpt of the line(s) around it of at most
+/// MAX_EXCERPT_BYTES (its own byte and line range, and whether the lines go on past it). Per match the work is
+/// bounded by the excerpt, so a search stays linear in the snapshot.
+fn search_hit(bytes: &[u8], a: usize, b: usize, line: usize) -> Value {
+    let continuation = |at: usize| at < bytes.len() && (bytes[at] & 0xC0) == 0x80;
+    // the match itself, cut to the excerpt bound when it alone is larger
+    let shown_end = b.min(a + MAX_EXCERPT_BYTES);
+    let left = (MAX_EXCERPT_BYTES - (shown_end - a)) / 2;
+    let floor = a.saturating_sub(left);
+    let mut start = bytes[floor..a].iter().rposition(|byte| *byte == b'\n').map_or(floor, |at| floor + at + 1);
+    let room = MAX_EXCERPT_BYTES - (shown_end - start);
+    let ceiling = (shown_end + room).min(bytes.len());
+    let mut end = bytes[shown_end..ceiling].iter().position(|byte| *byte == b'\n').map_or(ceiling, |at| shown_end + at);
+    while start < a && continuation(start) { start += 1; }
+    while end > shown_end && continuation(end) { end -= 1; }
+    let mut cut_match = shown_end;
+    while cut_match > a && cut_match < b && continuation(cut_match) { cut_match -= 1; }
+    let end = if shown_end < b { cut_match } else { end };
+    let whole_lines = (start == 0 || bytes[start - 1] == b'\n') && (end == bytes.len() || bytes[end] == b'\n');
+    let excerpt = &bytes[start..end];
+    let last_line = line + bytes[a..end].iter().filter(|byte| **byte == b'\n').count();
+    let mut hit = json!({
+        "start": a, "end": b, "line": line,
+        "excerpt_start": start, "excerpt_end": end, "excerpt_lines": [line, last_line],
+        "excerpt_truncated": !whole_lines || shown_end < b,
+    });
+    match std::str::from_utf8(excerpt) {
+        Ok(text) if serde_json::to_vec(text).is_ok_and(|encoded| encoded.len() <= 2 * MAX_EXCERPT_BYTES) => {
+            hit["encoding"] = json!("utf8");
+            hit["excerpt"] = json!(text);
+        }
+        _ => {
+            hit["encoding"] = json!("base64");
+            hit["excerpt"] = json!(b64url_encode(excerpt));
+        }
+    }
+    hit
+}
 
 /// Everything the caller did wrong or that the store could not honor, as a stable code plus bounded detail.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +222,7 @@ impl Gateway {
             }
             "task_read" => self.task_read(&params),
             "evidence_read" => self.evidence_read(&params, start),
+            "evidence_search" => self.evidence_search(&params, start),
             "batch_read" => self.batch_read(&params, start, &request_id),
             other => Err(GatewayError::invalid(format!(
                 "unknown op {other:?}; run discover for the available tools"))),
@@ -223,7 +284,8 @@ impl Gateway {
                 { "name": "discover", "summary": "list the gateway tools, their parameters and the host limits", "params": [] },
                 { "name": "task_read", "summary": "read a bounded projection of one task and its registered evidence ids", "params": ["task_id", "task_revision?"] },
                 { "name": "evidence_read", "summary": "read a bounded slice of one registered immutable snapshot by opaque evidence id", "params": ["task_id", "evidence_id", "max_bytes?", "offset?", "cursor?", "assignment_id?"] },
-                { "name": "batch_read", "summary": "run up to 8 independent task_read/evidence_read steps in one request; steps are not atomic and may be skipped by budget or deadline", "params": ["steps"] },
+                { "name": "evidence_search", "summary": "literal (or linear-time regex) search of one registered snapshot; bounded excerpts with byte/line ranges; no match = none in the scanned range only", "params": ["task_id", "evidence_id", "query", "mode?", "ignore_case?", "max_matches?", "offset?", "cursor?", "assignment_id?"] },
+                { "name": "batch_read", "summary": "up to 8 independent task_read/evidence_read/evidence_search steps; not atomic; steps may be skipped by budget or deadline", "params": ["steps"] },
             ],
             "limits": {
                 "batch_steps": MAX_BATCH_STEPS,
@@ -231,6 +293,9 @@ impl Gateway {
                 "response_bytes": MAX_RESPONSE_BYTES,
                 "deadline_ms": REQUEST_DEADLINE.as_millis() as u64,
                 "concurrency": MAX_CONCURRENCY,
+                "query_bytes": MAX_QUERY_BYTES,
+                "search_matches": MAX_SEARCH_MATCHES,
+                "excerpt_bytes": MAX_EXCERPT_BYTES,
             },
         })
     }
@@ -319,7 +384,14 @@ impl Gateway {
             "revision": task.revision,
             "objective": task.objective.text,
             "constraints": task.constraints.iter().map(|c| json!({"text": c.text, "provenance": c.provenance})).collect::<Vec<_>>(),
-            "decisions": task.decisions.iter().map(|d| json!({"text": d.text, "status": d.status, "author": d.author})).collect::<Vec<_>>(),
+            // a rejected decision keeps its status, the status it had before a retraction and the owner's reason, so
+            // a reader can never mistake negative evidence for an accepted decision
+            "decisions": task.decisions.iter().map(|d| {
+                let mut item = json!({"text": d.text, "status": d.status, "author": d.author});
+                if let Some(was) = d.was { item["was"] = json!(was); }
+                if let Some(reason) = &d.reason { item["reason"] = json!(reason); }
+                item
+            }).collect::<Vec<_>>(),
             "next_action": task.next_action.as_ref().map(|n| json!({"text": n.text, "provenance": n.provenance})),
             "unresolved_issues": task.unresolved_issues.iter().map(|i| i.text.clone()).collect::<Vec<_>>(),
             "artifacts": artifacts,
@@ -331,38 +403,8 @@ impl Gateway {
     /// A bounded slice of one immutable snapshot. The only access path: an opaque evidence ID that resolves, in
     /// this repository, to a registration of this task. Live sources are never read here.
     fn evidence_read(&self, params: &Value, start: Instant) -> Result<(Value, Option<u64>), GatewayError> {
-        let (task, revision) = self.load_task(params)?;
-        let evidence_id = params.get("evidence_id").and_then(Value::as_str)
-            .ok_or_else(|| GatewayError::invalid("evidence_id is required"))?;
-        // An agent that names the assignment it was given can be held to exactly the evidence that assignment (or
-        // one it builds on) told it about. Without the parameter the read stays task-scoped, which is the host's
-        // coarser grant; the assignment is the narrower capability. A present but non-string value is refused: a
-        // host must never fall back to the wider scope because the caller's narrower one was malformed.
-        let assignment_id = match params.get("assignment_id") {
-            None => None,
-            Some(Value::String(id)) => Some(id.as_str()),
-            Some(_) => return Err(GatewayError::invalid("assignment_id must be a string")),
-        };
-        if let Some(assignment_id) = assignment_id {
-            match self.assignments.allowed_evidence(&task, assignment_id) {
-                Ok(Some(allowed)) if allowed.contains(evidence_id) => {}
-                Ok(Some(_)) => return Err(GatewayError::new("unknown_evidence",
-                    "the evidence id is not part of the named assignment")),
-                Ok(None) => return Err(GatewayError::new("unknown_assignment",
-                    format!("no assignment {assignment_id} belongs to task {}", task.id))),
-                Err(e) => return Err(GatewayError::new("corrupt_assignment", e.to_string())),
-            }
-        }
-        let registration = self.evidence.registration(&task, evidence_id).map_err(|e| match &e {
-            crate::evidence::EvidenceError::NotFound(_) => GatewayError::new("unknown_evidence",
-                format!("no registered evidence {evidence_id} belongs to task {}", task.id)),
-            crate::evidence::EvidenceError::WrongTask(_) => GatewayError::new("unknown_evidence", e.to_string()),
-            crate::evidence::EvidenceError::Invalid(why) => GatewayError::new("invalid_request", why.clone()),
-            crate::evidence::EvidenceError::Corrupt(why) => GatewayError::new("corrupt_snapshot", why.clone()),
-            _ => GatewayError::new("internal", e.to_string()),
-        })?;
-        let digest = registration.digest.clone().expect("a registered record carries its digest");
-        let total = registration.bytes.expect("a registered record carries its size");
+        let Verified { task, revision, evidence_id, digest, total, bytes: verified } = self.verified_snapshot(params)?;
+        let evidence_id = evidence_id.as_str();
         // A cursor continues exactly where its immutable content left off; anything else is stale, never a
         // reinterpretation. An offset is only accepted without a cursor, and a malformed cursor is refused rather
         // than treated as an absent one.
@@ -374,8 +416,9 @@ impl Gateway {
         let offset = match (cursor, params.get("offset")) {
             (Some(cursor), None) => {
                 let decoded = decode_cursor(cursor)?;
+                // a search cursor names a query position, not a page: it never pages a read
                 if decoded.v != GATEWAY_PROTOCOL || decoded.task != task.id || decoded.evidence != evidence_id
-                    || decoded.digest != digest
+                    || decoded.digest != digest || decoded.search.is_some()
                 {
                     return Err(GatewayError::new("stale_cursor",
                         "the cursor does not match this task, this evidence id and its immutable content identity"));
@@ -408,23 +451,6 @@ impl Gateway {
         max_bytes = max_bytes.min(MAX_READ_BYTES);
         if let Some(budget) = self.remaining_single_read_budget() {
             max_bytes = max_bytes.min(budget);
-        }
-        let mut file = self.open_snapshot(&task, evidence_id)?;
-        // Verify the bounded snapshot before slicing it. A same-length corruption would otherwise be served for
-        // every page under the original digest: for snapshots larger than one page, no single page covers the whole
-        // file, so the whole-content check would never run.
-        let mut verified = Vec::new();
-        Read::by_ref(&mut file).take(total + 1).read_to_end(&mut verified)
-            .map_err(|e| GatewayError::new("missing_snapshot", format!("the snapshot could not be read: {e}")))?;
-        if verified.len() as u64 != total {
-            return Err(GatewayError::new("corrupt_snapshot", format!(
-                "the immutable snapshot is {} bytes; its registration says {total}; the live source is not substituted",
-                verified.len())));
-        }
-        let actual = format!("sha256:{}", hex(&Sha256::digest(&verified)));
-        if actual != digest {
-            return Err(GatewayError::new("corrupt_snapshot",
-                "the snapshot bytes no longer match their registered digest; the live source is not substituted"));
         }
         let start_at = usize::try_from(offset).unwrap_or(usize::MAX).min(verified.len());
         let end_at = start_at.saturating_add(max_bytes).min(verified.len());
@@ -460,11 +486,216 @@ impl Gateway {
         }
         if truncated {
             let next = Cursor { v: GATEWAY_PROTOCOL, task: task.id.clone(), evidence: evidence_id.into(),
-                                digest: digest.clone(), offset: offset + returned };
+                                digest: digest.clone(), offset: offset + returned, search: None };
             map.insert("next_cursor".into(), json!(encode_cursor(&next)));
         }
         if past_deadline(start, REQUEST_DEADLINE) {
             // The read finished; the deadline is reported so a host can decide not to continue paging.
+            map.insert("deadline_exceeded".into(), Value::Bool(true));
+        }
+        Ok((result, revision))
+    }
+
+    /// The one access path to snapshot bytes, shared by `evidence_read` and `evidence_search`: the task (and its
+    /// expected revision), the assignment-scoped grant when one is named, the registration of this task's evidence ID,
+    /// and the whole snapshot verified against its registered length and digest. Live sources are never read.
+    fn verified_snapshot(&self, params: &Value) -> Result<Verified, GatewayError> {
+        let (task, revision) = self.load_task(params)?;
+        let evidence_id = params.get("evidence_id").and_then(Value::as_str)
+            .ok_or_else(|| GatewayError::invalid("evidence_id is required"))?;
+        // An agent that names the assignment it was given can be held to exactly the evidence that assignment (or
+        // one it builds on) told it about. Without the parameter the read stays task-scoped, which is the host's
+        // coarser grant; the assignment is the narrower capability. A present but non-string value is refused: a
+        // host must never fall back to the wider scope because the caller's narrower one was malformed.
+        let assignment_id = match params.get("assignment_id") {
+            None => None,
+            Some(Value::String(id)) => Some(id.as_str()),
+            Some(_) => return Err(GatewayError::invalid("assignment_id must be a string")),
+        };
+        if let Some(assignment_id) = assignment_id {
+            match self.assignments.allowed_evidence(&task, assignment_id) {
+                Ok(Some(allowed)) if allowed.contains(evidence_id) => {}
+                Ok(Some(_)) => return Err(GatewayError::new("unknown_evidence",
+                    "the evidence id is not part of the named assignment")),
+                Ok(None) => return Err(GatewayError::new("unknown_assignment",
+                    format!("no assignment {assignment_id} belongs to task {}", task.id))),
+                Err(e) => return Err(GatewayError::new("corrupt_assignment", e.to_string())),
+            }
+        }
+        let registration = self.evidence.registration(&task, evidence_id).map_err(|e| match &e {
+            crate::evidence::EvidenceError::NotFound(_) => GatewayError::new("unknown_evidence",
+                format!("no registered evidence {evidence_id} belongs to task {}", task.id)),
+            crate::evidence::EvidenceError::WrongTask(_) => GatewayError::new("unknown_evidence", e.to_string()),
+            crate::evidence::EvidenceError::Invalid(why) => GatewayError::new("invalid_request", why.clone()),
+            crate::evidence::EvidenceError::Corrupt(why) => GatewayError::new("corrupt_snapshot", why.clone()),
+            _ => GatewayError::new("internal", e.to_string()),
+        })?;
+        let digest = registration.digest.clone().expect("a registered record carries its digest");
+        let total = registration.bytes.expect("a registered record carries its size");
+        let mut file = self.open_snapshot(&task, evidence_id)?;
+        // Verify the bounded snapshot before slicing it. A same-length corruption would otherwise be served for
+        // every page under the original digest: for snapshots larger than one page, no single page covers the whole
+        // file, so the whole-content check would never run.
+        let mut verified = Vec::new();
+        Read::by_ref(&mut file).take(total + 1).read_to_end(&mut verified)
+            .map_err(|e| GatewayError::new("missing_snapshot", format!("the snapshot could not be read: {e}")))?;
+        if verified.len() as u64 != total {
+            return Err(GatewayError::new("corrupt_snapshot", format!(
+                "the immutable snapshot is {} bytes; its registration says {total}; the live source is not substituted",
+                verified.len())));
+        }
+        let actual = format!("sha256:{}", hex(&Sha256::digest(&verified)));
+        if actual != digest {
+            return Err(GatewayError::new("corrupt_snapshot",
+                "the snapshot bytes no longer match their registered digest; the live source is not substituted"));
+        }
+        Ok(Verified { task, revision, evidence_id: evidence_id.to_string(), digest, total, bytes: verified })
+    }
+
+    /// A bounded search of ONE registered immutable snapshot of this task, through exactly the checks a read has
+    /// (`verified_snapshot`): never a filesystem, live-file or cross-evidence search. The query is a literal by
+    /// default; `"mode": "regex"` takes a linear-time pattern (Rust's `regex`, no backreferences or lookaround) of at
+    /// most MAX_QUERY_BYTES that cannot match the empty string; a zero-length hit seen during the search (`\b`) fails
+    /// the request. Matches are non-overlapping, in byte order, from `offset` (or a search cursor) to the end of the
+    /// snapshot, judged in the whole snapshot (anchors and boundaries see the bytes before the offset). Each match returns its byte range, its 1-based line,
+    /// and an excerpt of the line(s) around it of at most MAX_EXCERPT_BYTES with its own byte range. Results stop at
+    /// `max_matches` (at most MAX_SEARCH_MATCHES), the response budget or the deadline; then `next_cursor` resumes at
+    /// the first match not returned. No match is reported as no match in the scanned byte range of this snapshot,
+    /// which says nothing about anything else. Zero model calls.
+    fn evidence_search(&self, params: &Value, start: Instant) -> Result<(Value, Option<u64>), GatewayError> {
+        let query = match params.get("query") {
+            Some(Value::String(query)) if !query.is_empty() && query.len() <= MAX_QUERY_BYTES => query.clone(),
+            Some(Value::String(_)) => return Err(GatewayError::invalid(format!(
+                "query must be 1 to {MAX_QUERY_BYTES} UTF-8 bytes"))),
+            _ => return Err(GatewayError::invalid("query is required and must be a string")),
+        };
+        let regex_mode = match params.get("mode") {
+            None => false,
+            Some(Value::String(mode)) if mode == "literal" => false,
+            Some(Value::String(mode)) if mode == "regex" => true,
+            Some(_) => return Err(GatewayError::invalid("mode must be \"literal\" or \"regex\"")),
+        };
+        let ignore_case = match params.get("ignore_case") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(GatewayError::invalid("ignore_case must be a boolean")),
+        };
+        let max_matches = match params.get("max_matches") {
+            None => DEFAULT_SEARCH_MATCHES,
+            Some(value) => match value.as_u64() {
+                Some(n) if n >= 1 => (n as usize).min(MAX_SEARCH_MATCHES),
+                _ => return Err(GatewayError::invalid("max_matches must be an integer of at least 1")),
+            },
+        };
+        // This build's engine has no Unicode case tables, so case folding is ASCII-only and offered for an ASCII
+        // literal query alone: anything else is refused with the reason, never silently matched with its exact case.
+        if ignore_case && (regex_mode || !query.is_ascii()) {
+            return Err(GatewayError::invalid("ignore_case folds ASCII letters only, for an ASCII literal query; \
+                                              search this one with its exact case (or a class such as [Ee] in regex mode)"));
+        }
+        let pattern = match (regex_mode, ignore_case) {
+            (true, _) => query.clone(),
+            (false, false) => regex::escape(&query),
+            (false, true) => format!("(?i-u:{})", regex::escape(&query)),
+        };
+        let matcher = regex::bytes::RegexBuilder::new(&pattern)
+            .size_limit(SEARCH_REGEX_SIZE)
+            .dfa_size_limit(SEARCH_REGEX_SIZE)
+            .build()
+            .map_err(|e| GatewayError::invalid(format!("the pattern does not compile within the host limits: {e}")))?;
+        if matcher.is_match(b"") {
+            return Err(GatewayError::invalid("a pattern that matches the empty string would match everywhere; it is refused"));
+        }
+        // What a search cursor is bound to beyond the content: the query, its mode and its case rule.
+        let identity = format!("sha256:{}", hex(&Sha256::digest(
+            serde_json::to_vec(&json!([if regex_mode { "regex" } else { "literal" }, ignore_case, query]))
+                .expect("a query identity serializes"))));
+        let Verified { task, revision, evidence_id, digest, total, bytes } = self.verified_snapshot(params)?;
+        let cursor = match params.get("cursor") {
+            None => None,
+            Some(Value::String(cursor)) => Some(cursor.as_str()),
+            Some(_) => return Err(GatewayError::invalid("cursor must be a string")),
+        };
+        let from = match (cursor, params.get("offset")) {
+            (Some(cursor), None) => {
+                let decoded = decode_cursor(cursor)?;
+                if decoded.v != GATEWAY_PROTOCOL || decoded.task != task.id || decoded.evidence != evidence_id
+                    || decoded.digest != digest || decoded.search.as_deref() != Some(identity.as_str())
+                {
+                    return Err(GatewayError::new("stale_cursor",
+                        "the cursor does not match this task, this evidence id, its immutable content and this query"));
+                }
+                decoded.offset
+            }
+            (None, None) => 0,
+            (None, Some(value)) => value.as_u64().ok_or_else(|| GatewayError::invalid("offset must be an unsigned integer"))?,
+            (Some(_), Some(_)) => return Err(GatewayError::invalid(
+                "a cursor already carries its offset; pass either cursor or offset, not both")),
+        };
+        if from > total {
+            return Err(GatewayError::invalid(format!("offset {from} is beyond the {total}-byte snapshot")));
+        }
+        let from = from as usize;
+        // Content room: the aggregate bound less the envelope, the terminal fields and a margin for the scan summary.
+        let mut room = self.remaining_single_read_budget().unwrap_or(0).saturating_sub(SEARCH_SUMMARY_RESERVE);
+        let mut matches: Vec<Value> = Vec::new();
+        // line bookkeeping, linear: newlines are counted once from the last position to the next match
+        let (mut line, mut counted_to) = (1 + bytes[..from].iter().filter(|b| **b == b'\n').count(), from);
+        let mut resume_at: Option<usize> = None;
+        let mut late = false;
+        // Searched in the whole snapshot from `from` (find_at), so anchors, word boundaries and look-behind context
+        // see the bytes before the offset exactly as a search from 0 does: a page is the same matches a whole search
+        // returns from there. A zero-length hit (a pattern such as `\b`, which does not match the empty input but
+        // does match between bytes) is refused when observed, so every match ends past where it starts and every
+        // cursor moves forward.
+        let mut pos = from;
+        while let Some(found) = matcher.find_at(&bytes, pos) {
+            let (a, b) = (found.start(), found.end());
+            if a == b {
+                return Err(GatewayError::invalid(format!(
+                    "the pattern matched the empty string at byte {a}; zero-length matches are refused (match at least one byte)")));
+            }
+            pos = b;
+            if matches.len() == max_matches {
+                resume_at = Some(a);
+                break;
+            }
+            if past_deadline(start, REQUEST_DEADLINE) {
+                late = true;
+                resume_at = Some(a);
+                break;
+            }
+            line += bytes[counted_to..a].iter().filter(|byte| **byte == b'\n').count();
+            counted_to = a;
+            let entry = search_hit(&bytes, a, b, line);
+            let cost = serde_json::to_vec(&entry).map_or(usize::MAX, |encoded| encoded.len() + 1);
+            if cost > room {
+                resume_at = Some(a);
+                break;
+            }
+            room -= cost;
+            matches.push(entry);
+        }
+        let scanned_to = resume_at.unwrap_or(bytes.len());
+        let mut result = json!({
+            "task_id": task.id, "evidence_id": evidence_id, "digest": digest, "total_bytes": total,
+            "mode": if regex_mode { "regex" } else { "literal" }, "ignore_case": ignore_case,
+            "scanned": { "from": from, "to": scanned_to },
+            "returned": matches.len(),
+            "truncated": resume_at.is_some(),
+            "matches": matches,
+        });
+        let map = result.as_object_mut().expect("the result is an object");
+        if let Some(at) = resume_at {
+            let next = Cursor { v: GATEWAY_PROTOCOL, task: task.id.clone(), evidence: evidence_id.clone(),
+                                digest: digest.clone(), offset: at as u64, search: Some(identity) };
+            map.insert("next_cursor".into(), json!(encode_cursor(&next)));
+        } else if map["returned"] == json!(0) {
+            map.insert("absence".into(), json!(format!(
+                "no match in bytes {from}-{total} of this immutable snapshot; this says nothing about other evidence, \
+                 other revisions or live files")));
+        }
+        if late || past_deadline(start, REQUEST_DEADLINE) {
             map.insert("deadline_exceeded".into(), Value::Bool(true));
         }
         Ok((result, revision))
@@ -528,10 +759,11 @@ impl Gateway {
             let outcome = match tool {
                 "task_read" => self.task_read(&step_params),
                 "evidence_read" => self.evidence_read(&step_params, start),
+                "evidence_search" => self.evidence_search(&step_params, start),
                 "batch_read" => Err(GatewayError::invalid("nested batches are not allowed")),
-                "" => Err(GatewayError::invalid("each step names a tool: task_read or evidence_read")),
+                "" => Err(GatewayError::invalid("each step names a tool: task_read, evidence_read or evidence_search")),
                 other => Err(GatewayError::invalid(format!(
-                    "unknown step tool {other:?}; batch steps are task_read or evidence_read only"))),
+                    "unknown step tool {other:?}; batch steps are task_read, evidence_read or evidence_search only"))),
             };
             let mut step_value = match outcome {
                 Ok((result, step_revision)) => {
@@ -605,6 +837,10 @@ struct Cursor {
     evidence: String,
     digest: String,
     offset: u64,
+    /// A search cursor's query identity (mode, case rule, query); absent on a read cursor, so read cursors encode as
+    /// before and neither kind can stand in for the other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search: Option<String>,
 }
 
 fn encode_cursor(cursor: &Cursor) -> String {
@@ -751,10 +987,11 @@ mod tests {
         let temp = Temp::new("discover");
         let response = gateway(&temp).dispatch(&request("discover", json!({})));
         let result = ok(&response);
-        assert_eq!(result["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(result["tools"].as_array().unwrap().len(), 5);
         assert_eq!(result["limits"], json!({
             "batch_steps": 8, "read_bytes": 16_384, "response_bytes": 32_768,
             "deadline_ms": 10_000, "concurrency": 2,
+            "query_bytes": 256, "search_matches": 50, "excerpt_bytes": 480,
         }));
         let bytes = serde_json::to_vec(&response).unwrap().len();
         assert!(bytes < 2_000, "discovery must stay compact: {bytes} bytes");
@@ -864,7 +1101,7 @@ mod tests {
         let id = evidence(&temp, &task).register_task(&task).unwrap().pop().unwrap().evidence_id.unwrap();
         let forged = encode_cursor(&Cursor {
             v: GATEWAY_PROTOCOL, task: task.id.clone(), evidence: id.clone(),
-            digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(), offset: 4,
+            digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(), offset: 4, search: None,
         });
         let response = gateway(&temp).dispatch(&request("evidence_read",
             json!({ "task_id": task.id, "evidence_id": id, "cursor": forged })));
@@ -872,7 +1109,7 @@ mod tests {
         // a cursor naming another task
         let other = encode_cursor(&Cursor {
             v: GATEWAY_PROTOCOL, task: "t-other".into(), evidence: id.clone(),
-            digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(), offset: 0,
+            digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(), offset: 0, search: None,
         });
         let response = gateway(&temp).dispatch(&request("evidence_read",
             json!({ "task_id": task.id, "evidence_id": id, "cursor": other })));
@@ -1275,6 +1512,253 @@ mod tests {
         let results = ok(&response)["results"].as_array().unwrap().clone();
         assert_eq!(results[0]["status"], json!("ok"));
         assert_eq!(results[1]["error"]["code"], json!("unknown_assignment"));
+    }
+
+    fn search(g: &Gateway, params: Value) -> Value {
+        g.dispatch(&request("evidence_search", params))
+    }
+
+    #[test]
+    fn a_search_finds_unicode_literals_with_stable_byte_and_line_ranges_and_bounded_excerpts() {
+        let temp = Temp::new("search-unicode");
+        let text = "première ligne\nle café 🌍 est ici\nrien\nencore café\n";
+        let task = task_with_artifact(&temp, "notes.txt", text);
+        let id = evidence(&temp, &task).register_task(&task).unwrap().pop().unwrap().evidence_id.unwrap();
+        let g = gateway(&temp);
+        let response = search(&g, json!({ "task_id": task.id, "evidence_id": id, "query": "café" }));
+        let result = ok(&response);
+        assert_eq!(result["returned"], json!(2));
+        assert_eq!(result["truncated"], json!(false));
+        assert!(result.get("next_cursor").is_none() && result.get("absence").is_none());
+        let first = &result["matches"][0];
+        let start = text.find("café").unwrap();
+        assert_eq!((first["start"].as_u64().unwrap() as usize, first["end"].as_u64().unwrap() as usize),
+                   (start, start + "café".len()));
+        assert_eq!(first["line"], json!(2));
+        assert_eq!(first["excerpt"], json!("le café 🌍 est ici"), "the whole line");
+        assert_eq!(first["excerpt_lines"], json!([2, 2]));
+        assert_eq!(first["excerpt_truncated"], json!(false));
+        assert_eq!(&text[first["excerpt_start"].as_u64().unwrap() as usize..first["excerpt_end"].as_u64().unwrap() as usize],
+                   "le café 🌍 est ici");
+        assert_eq!(result["matches"][1]["line"], json!(4));
+        // the same search again is the same bytes: immutable content, deterministic ranges
+        assert_eq!(search(&g, json!({ "task_id": task.id, "evidence_id": id, "query": "café" })), response);
+        // case folding is explicit, and a regex is opt-in
+        let folded = search(&g, json!({ "task_id": task.id, "evidence_id": id, "query": "CAF", "ignore_case": true }));
+        assert_eq!(ok(&folded)["returned"], json!(2));
+        // ASCII-only folding: a non-ASCII cased letter is refused with the reason, never silently matched exactly
+        let unicode = search(&g, json!({ "task_id": task.id, "evidence_id": id, "query": "CAFÉ", "ignore_case": true }));
+        assert_eq!(error_code(&unicode), "invalid_request");
+        assert!(unicode["error"]["detail"].as_str().unwrap().contains("ASCII letters only"));
+        let regex = search(&g, json!({ "task_id": task.id, "evidence_id": id, "query": "caf. 🌍", "mode": "regex" }));
+        assert_eq!(ok(&regex)["returned"], json!(1));
+        assert_eq!(ok(&search(&g, json!({ "task_id": task.id, "evidence_id": id, "query": "caf. 🌍" })))["returned"], json!(0),
+                   "a literal query is literal");
+        // no match: an explicit absence for the scanned range of this snapshot, not a claim about the fact
+        let none = search(&g, json!({ "task_id": task.id, "evidence_id": id, "query": "absent" }));
+        let absence = ok(&none)["absence"].as_str().unwrap();
+        assert!(absence.contains(&format!("no match in bytes 0-{}", text.len())) && absence.contains("says nothing"), "{absence}");
+    }
+
+    #[test]
+    fn regex_pages_equal_the_whole_search_with_context_before_the_offset_and_no_zero_length_hits() {
+        let temp = Temp::new("search-paging");
+        let text = "a a\nab ba\ncafé é\n^start\nend$\nab\n";
+        let task = task_with_artifact(&temp, "p.txt", text);
+        let id = evidence(&temp, &task).register_task(&task).unwrap().pop().unwrap().evidence_id.unwrap();
+        let g = gateway(&temp);
+        let starts = |result: &Value| -> Vec<(u64, u64)> {
+            result["matches"].as_array().unwrap().iter()
+                .map(|m| (m["start"].as_u64().unwrap(), m["end"].as_u64().unwrap())).collect()
+        };
+        for (query, mode) in [("\\ba\\b", "regex"), ("\\Ba", "regex"), ("(?m)^a", "regex"), ("^a", "regex"), ("(?m)b$", "regex"),
+                              ("é\\b", "regex"), ("\\bé", "regex"), ("(?m)^ab$", "regex"), ("a", "literal"), ("é", "literal")] {
+            let whole = ok(&search(&g, json!({ "task_id": task.id, "evidence_id": id, "query": query, "mode": mode })))
+                .clone();
+            assert_eq!(whole["truncated"], json!(false), "{query}");
+            // one match per page by cursor
+            let mut paged = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let mut params = json!({ "task_id": task.id, "evidence_id": id, "query": query, "mode": mode, "max_matches": 1 });
+                if let Some(c) = &cursor { params["cursor"] = json!(c); }
+                let result = ok(&search(&g, params)).clone();
+                paged.extend(starts(&result));
+                match result.get("next_cursor") {
+                    Some(next) => {
+                        let next = next.as_str().unwrap().to_string();
+                        assert_ne!(Some(&next), cursor.as_ref(), "a cursor always moves forward");
+                        cursor = Some(next);
+                    }
+                    None => break,
+                }
+                assert!(paged.len() <= text.len(), "{query}: paging does not end");
+            }
+            assert_eq!(paged, starts(&whole), "{query}: pages equal the whole search");
+            // from every offset: the whole search's matches at or after it (context before the offset still counts)
+            for offset in 0..=text.len() {
+                let from = ok(&search(&g, json!({ "task_id": task.id, "evidence_id": id, "query": query, "mode": mode,
+                                                  "offset": offset }))).clone();
+                let want: Vec<(u64, u64)> = starts(&whole).into_iter().filter(|(a, _)| *a as usize >= offset).collect();
+                assert_eq!(starts(&from), want, "{query} from {offset}");
+            }
+        }
+        // the anchors and boundaries really are judged in the whole snapshot
+        let at = |query: &str, offset: usize| {
+            starts(ok(&search(&g, json!({ "task_id": task.id, "evidence_id": id, "query": query, "mode": "regex", "offset": offset }))))
+        };
+        assert_eq!(at("^a", 1), vec![], "^ is the snapshot's start, not the offset's");
+        assert_eq!(at("\\ba\\b", 1), vec![(2, 3)]);
+        assert_eq!(at("\\Ba", 7)[0], (8, 9), "the b before byte 8 is seen from offset 7 and 8 alike");
+        assert_eq!(at("\\Ba", 8)[0], (8, 9));
+        assert_eq!(at("\\ba", 8), vec![(text.rfind("ab").unwrap() as u64, text.rfind("ab").unwrap() as u64 + 1)]);
+        // `\b` does not match the empty input, but matches between bytes: in "a a" at 0, 1, 2 and 3. Each such
+        // zero-length hit is refused when observed, from every offset and with one match per page, so no page or
+        // cursor can stand still.
+        let short = task_with_artifact(&temp, "s.txt", "a a");
+        let sid = evidence(&temp, &short).register_task(&short).unwrap().pop().unwrap().evidence_id.unwrap();
+        for offset in 0..=3 {
+            for max in [1, 50] {
+                let response = search(&g, json!({ "task_id": short.id, "evidence_id": sid, "query": "\\b", "mode": "regex",
+                                                  "offset": offset, "max_matches": max }));
+                assert_eq!(error_code(&response), "invalid_request", "offset {offset}");
+                let detail = response["error"]["detail"].as_str().unwrap();
+                assert!(detail.contains(&format!("empty string at byte {offset};")), "{detail}");
+            }
+        }
+        // a pattern whose zero-length hit comes after real ones is refused too, not paged into a stuck cursor
+        let late = search(&g, json!({ "task_id": short.id, "evidence_id": sid, "query": "a|\\b$", "mode": "regex" }));
+        assert_eq!(error_code(&late), "invalid_request");
+    }
+
+    #[test]
+    fn a_search_of_huge_repeated_matches_pages_by_cursor_within_the_response_bound() {
+        let temp = Temp::new("search-huge");
+        // ~1 MiB is the snapshot quota; stay just under it with a dense, repeated, multibyte match
+        let line = "needle 🌍 hay hay hay\n";
+        let text = line.repeat((1 << 20) / line.len() - 1);
+        let task = task_with_artifact(&temp, "huge.txt", &text);
+        let id = evidence(&temp, &task).register_task(&task).unwrap().pop().unwrap().evidence_id.unwrap();
+        let g = gateway(&temp);
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..3 {
+            let mut params = json!({ "task_id": task.id, "evidence_id": id, "query": "needle", "max_matches": 50 });
+            if let Some(c) = &cursor { params["cursor"] = json!(c); }
+            let response = search(&g, params);
+            assert!(serde_json::to_vec(&response).unwrap().len() <= MAX_RESPONSE_BYTES);
+            let result = ok(&response);
+            assert_eq!(result["returned"], json!(50));
+            assert_eq!(result["truncated"], json!(true));
+            seen.extend(result["matches"].as_array().unwrap().iter().map(|m| m["start"].as_u64().unwrap()));
+            cursor = Some(result["next_cursor"].as_str().unwrap().to_string());
+        }
+        // continuation neither repeats nor skips a match
+        let expected: Vec<u64> = (0..150).map(|n| (n * line.len()) as u64).collect();
+        assert_eq!(seen, expected);
+        // the max_matches request is clamped by host policy
+        let response = search(&g, json!({ "task_id": task.id, "evidence_id": id, "query": "needle", "max_matches": 100_000 }));
+        assert_eq!(ok(&response)["returned"], json!(MAX_SEARCH_MATCHES));
+        // a single match far larger than an excerpt is cut, flagged, and still bounded
+        let wide = search(&g, json!({ "task_id": task.id, "evidence_id": id, "query": "needle[^\\x00]+", "mode": "regex" }));
+        let hit = &ok(&wide)["matches"][0];
+        assert_eq!(hit["end"].as_u64().unwrap() as usize, text.len());
+        assert_eq!(hit["excerpt_truncated"], json!(true));
+        assert!(hit["excerpt"].as_str().unwrap().len() <= MAX_EXCERPT_BYTES);
+        assert!(serde_json::to_vec(&wide).unwrap().len() <= MAX_RESPONSE_BYTES);
+        // a cursor is bound to its query and kind: another query, or a read, cannot use it
+        let other = search(&g, json!({ "task_id": task.id, "evidence_id": id, "query": "hay", "cursor": cursor.clone().unwrap() }));
+        assert_eq!(error_code(&other), "stale_cursor");
+        let read = g.dispatch(&request("evidence_read", json!({ "task_id": task.id, "evidence_id": id, "cursor": cursor.unwrap() })));
+        assert_eq!(error_code(&read), "stale_cursor");
+    }
+
+    #[test]
+    fn a_search_reuses_every_read_check_and_refuses_unbounded_patterns() {
+        let temp = Temp::new("search-checks");
+        let task = task_with_artifact(&temp, "spec.md", "spec bytes with a secret word");
+        let assignments = AssignmentStore::new(&temp.0.join("state"), &task.repository).unwrap();
+        let full = assignments.prepare(&task, "claude", None, ContextPolicy::bounded()).unwrap().unwrap();
+        let spec = assigned_evidence(&full, "spec.md");
+        fs::write(temp.0.join("repo/later.md"), "later secret").unwrap();
+        let task = store(&temp).update(&task.id, task.revision, "later",
+                                      TaskUpdate::AddArtifact(ArtifactRef { reference: "later.md".into(), identity: None })).unwrap();
+        let later = assignments.prepare(&task, "claude", None, ContextPolicy::bounded()).unwrap().unwrap();
+        let later_id = assigned_evidence(&later, "later.md");
+        let other = task_with_artifact(&temp, "other.txt", "another task's secret");
+        let other_id = evidence(&temp, &other).register_task(&other).unwrap().pop().unwrap().evidence_id.unwrap();
+        let g = gateway(&temp);
+        let q = |extra: Value| {
+            let mut params = json!({ "task_id": task.id, "evidence_id": spec, "query": "secret" });
+            for (k, v) in extra.as_object().unwrap() { params[k] = v.clone(); }
+            search(&g, params)
+        };
+        assert_eq!(ok(&q(json!({ "assignment_id": full.manifest.assignment_id })))["returned"], json!(1));
+        // out of the named assignment's grant, an unknown assignment, another task's evidence, a stale revision
+        assert_eq!(error_code(&q(json!({ "evidence_id": later_id, "assignment_id": full.manifest.assignment_id }))), "unknown_evidence");
+        assert_eq!(error_code(&q(json!({ "assignment_id": "a-000000000000000000000000" }))), "unknown_assignment");
+        assert_eq!(error_code(&q(json!({ "assignment_id": 7 }))), "invalid_request");
+        assert_eq!(error_code(&q(json!({ "evidence_id": other_id }))), "unknown_evidence");
+        assert_eq!(error_code(&q(json!({ "task_revision": 1 }))), "stale_task_revision");
+        assert_eq!(error_code(&q(json!({ "evidence_id": "../../etc/passwd" }))), "invalid_request");
+        // bounded queries and patterns
+        assert_eq!(error_code(&q(json!({ "query": "" }))), "invalid_request");
+        assert_eq!(error_code(&q(json!({ "query": "x".repeat(MAX_QUERY_BYTES + 1) }))), "invalid_request");
+        assert_eq!(error_code(&q(json!({ "query": "a*", "mode": "regex" }))), "invalid_request", "matches the empty string");
+        assert_eq!(error_code(&q(json!({ "query": "(", "mode": "regex" }))), "invalid_request");
+        assert_eq!(error_code(&q(json!({ "query": "(a)\\1", "mode": "regex" }))), "invalid_request", "no backreferences");
+        assert_eq!(error_code(&q(json!({ "query": "x", "mode": "glob" }))), "invalid_request");
+        assert_eq!(error_code(&q(json!({ "max_matches": 0 }))), "invalid_request");
+        assert_eq!(error_code(&q(json!({ "offset": 10_000 }))), "invalid_request");
+        // a counted-repetition blowup is refused by the compile bound, never run
+        assert_eq!(error_code(&q(json!({ "query": "(a{1000}){1000}", "mode": "regex" }))), "invalid_request");
+        // a pathological-for-backtracking pattern still runs in linear time on the real engine
+        assert_eq!(ok(&q(json!({ "query": "(x+x+)+y", "mode": "regex" })))["returned"], json!(0));
+        // an offset scans from there: the absence names that range
+        let at = "spec bytes with a ".len();
+        let response = q(json!({ "offset": at }));
+        assert_eq!(ok(&response)["returned"], json!(1));
+        let response = q(json!({ "offset": at + 1 }));
+        assert!(ok(&response)["absence"].as_str().unwrap().starts_with(&format!("no match in bytes {}-", at + 1)));
+        // a corrupted snapshot is refused, never searched and never replaced by the live file
+        let blobs = snapshots(&temp.0.join("state"));
+        for blob in &blobs {
+            let mut bytes = fs::read(blob).unwrap();
+            if bytes.windows(10).any(|w| w == b"spec bytes") {
+                let last = bytes.len() - 1;
+                bytes[last] ^= 1;
+                fs::write(blob, &bytes).unwrap();
+            }
+        }
+        assert_eq!(error_code(&q(json!({}))), "corrupt_snapshot");
+    }
+
+    #[test]
+    fn a_search_runs_in_a_batch_and_honours_the_deadline() {
+        let temp = Temp::new("search-batch");
+        let task = task_with_artifact(&temp, "log.txt", &"ok\nERROR one\n".repeat(200));
+        let id = evidence(&temp, &task).register_task(&task).unwrap().pop().unwrap().evidence_id.unwrap();
+        let g = gateway(&temp);
+        let response = g.dispatch(&request("batch_read", json!({ "steps": [
+            { "tool": "evidence_search", "params": { "task_id": task.id, "evidence_id": id, "query": "ERROR", "max_matches": 3 } },
+            { "tool": "evidence_search", "params": { "task_id": task.id, "evidence_id": id, "query": "" } },
+            { "tool": "evidence_read", "params": { "task_id": task.id, "evidence_id": id, "max_bytes": 16 } },
+        ] })));
+        assert!(serde_json::to_vec(&response).unwrap().len() <= MAX_RESPONSE_BYTES);
+        let results = ok(&response)["results"].as_array().unwrap().clone();
+        assert_eq!(results[0]["status"], json!("ok"));
+        assert_eq!(results[0]["result"]["returned"], json!(3));
+        assert_eq!(results[1]["error"]["code"], json!("invalid_request"));
+        assert_eq!(results[2]["status"], json!("ok"));
+        assert_eq!(ok(&response)["complete"], json!(false), "one step failed");
+        // late: a request is refused before reading; a search that starts late returns no match list as complete
+        let late = Instant::now() - REQUEST_DEADLINE - Duration::from_secs(1);
+        let response = g.dispatch_at(&request("evidence_search", json!({ "task_id": task.id, "evidence_id": id, "query": "ERROR" })), late);
+        assert_eq!(error_code(&response), "deadline_exceeded");
+        let (result, _) = g.evidence_search(&json!({ "task_id": task.id, "evidence_id": id, "query": "ERROR" }), late).unwrap();
+        assert_eq!(result["deadline_exceeded"], json!(true));
+        assert_eq!(result["truncated"], json!(true), "stopped, with a cursor to resume");
+        assert!(result["next_cursor"].is_string() && result.get("absence").is_none(), "{result}");
     }
 
     #[test]

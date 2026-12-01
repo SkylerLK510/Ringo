@@ -1,4 +1,30 @@
-# Context compaction: what we found, and why Ringo does not compact yet
+# Context compaction: current behavior and historical research
+
+## Current implementation, 2026-12-01
+
+The shell now distinguishes a root-provider in-place compaction from a fresh-thread handoff. Claude and Codex
+compaction events invalidate acknowledged task baselines on that same native conversation; required owner state is
+resent in full, then later changes use deltas again. The saved conversation preserves this obligation across normal restart and invalidation failures. Owner rejections and retractions remain negative evidence. Prompt bytes are accounted for
+before dispatch, with optional fail-closed host admission. See [SHELL.md](SHELL.md#context-continuity-and-prompt-admission)
+and [SHARED-TASK-TOOLS.md](SHARED-TASK-TOOLS.md) for behavior, bounds and recovery.
+
+Repository review adds explicit experimental `structured` mode, retaining enclosing Python units while reporting
+fallbacks and clipping; `auto` does not choose it. Review batching helpers keep each diff with its complete file,
+share related fixed evidence only within the cap, and report withheld copies. These are deterministic contracts,
+not measured improvements. No new summarizer call, default adaptive policy, protected evaluator change or release
+activation accompanies this implementation.
+
+`python3 continuity.py --report /outside/checkout/continuity.json` runs the actual focused Python and Rust contracts,
+including restart/failure, owner correction, Unicode/required overflow, scoped recovery and structural/batch parity.
+It writes per-contract JSON, fails missing Rust tests even after exit 0, and uses Cargo `--offline --locked`; populate
+the dependency cache beforehand. It makes no model calls, installs nothing, and refuses report paths inside the
+checkout. Unset `RINGO_CHILD` and `RINGO_PIPELINE_CHILD` when running it. These development tests do not establish
+review recall or efficiency; that requires the existing protected evaluation and a human adoption decision.
+
+## Historical research and offline measurements
+
+The following is the dated October/November record. Descriptions of what was absent then do not describe current
+shell task assignments or the implemented windowed/structured material modes.
 
 Status, 2026-10-29: researched and measured offline, **not adopted, not tested.** Nothing here changes Ringo. It
 records the evidence so a later decision starts from it.

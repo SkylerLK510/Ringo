@@ -338,6 +338,90 @@ class ReviewBatchTest(unittest.TestCase):
             self.assertIn('change description', b['material'])  # the brief header rides along
         oversized = [b for b in batches if b['over']]
         self.assertEqual([b['covers'] for b in oversized], [['brief', 'fixture:notes.txt']])  # marked, not cut
+        self.assertEqual([b['shared'] for b in oversized], [[]])  # nothing is copied into a batch already over
+
+    def relation_spec(self):
+        body = lambda tag, n: ''.join(f'{tag}_{i} = {i}\n' for i in range(n))
+        return ({'brief': 'B', 'material': 'Contract: totals are integers.\n',
+                 'files': {'calc.py': body('old', 30), 'util.py': body('u', 30)},
+                 'fixtures': {'test_calc.py': 'import calc\nassert calc.add(1, 2) == 3\n',
+                              'test_util.py': 'from util import u_1\n', 'data.txt': 'opaque\n'}},
+                {'calc.py': body('old', 29) + 'def add(a, b):\n    return a + b\n', 'util.py': body('u', 31)})
+
+    def test_a_diff_stays_with_its_file_and_related_evidence_is_shared_within_cap(self):
+        spec, files = self.relation_spec()
+        whole = workflow.review_material(spec, files, 'r', [])
+        # a cap that splits the files apart but leaves each file's batch room for its related fixture's copy
+        cap = len(whole.encode()) * 2 // 3
+        batches = workflow.review_batches(spec, files, 'r', [], cap=cap)
+        self.assertGreater(len(batches), 1)
+        where = {name: b['batch'] for b in batches for name in b['covers'] if name != 'brief'}
+        self.assertEqual(sorted(where), sorted(['material', 'diff:calc.py', 'file:calc.py', 'diff:util.py', 'file:util.py',
+                                                'fixture:test_calc.py', 'fixture:test_util.py', 'fixture:data.txt']))
+        self.assertEqual(where['diff:calc.py'], where['file:calc.py'])
+        self.assertEqual(where['diff:util.py'], where['file:util.py'])
+        for b in batches:
+            self.assertLessEqual(b['bytes'], cap)
+            self.assertEqual(b['bytes'], len(b['material'].encode()))
+            self.assertFalse(set(b['shared']) & set(b['covers']))  # a copy is never also the batch's own part
+            for name in b['shared']:
+                self.assertIn(name.split(':', 1)[0], ('material', 'fixture'))
+            files_here = [n[5:] for n in b['covers'] if n.startswith('file:')]
+            if not files_here:
+                self.assertEqual(b['shared'], [])
+            # an unrelated fixture is never pulled in by name; a related one names this batch's file
+            self.assertNotIn('fixture:data.txt', b['shared'])
+            if 'fixture:test_util.py' in b['shared']:
+                self.assertIn('util.py', files_here)
+            if 'fixture:test_calc.py' in b['shared']:
+                self.assertIn('calc.py', files_here)
+        # each file's batch sees its related fixture, as its own part or as a copy; the material is copied too
+        for stem in ('calc', 'util'):
+            home = next(b for b in batches if f'file:{stem}.py' in b['covers'])
+            self.assertTrue(where[f'fixture:test_{stem}.py'] == home['batch'] or f'fixture:test_{stem}.py' in home['shared'],
+                            batches)
+        self.assertTrue(any('material' in b['shared'] for b in batches), batches)
+        self.assertEqual(sum(len(b['shared']) > 0 for b in batches) > 0, True)
+        self.assertEqual(batches, workflow.review_batches(spec, files, 'r', [], cap=cap))  # deterministic
+
+    def test_a_related_copy_that_would_overflow_the_cap_is_left_out_not_forced_in(self):
+        spec, files = self.relation_spec()
+        loose = workflow.review_batches(spec, files, 'r', [], cap=len(workflow.review_material(spec, files, 'r', []).encode()) * 2 // 3)
+        home = next(b for b in loose if 'file:calc.py' in b['covers'])
+        self.assertIn('fixture:test_calc.py', home['shared'])
+        copy = '=== test_calc.py (read-only fixture) ===\nimport calc\nassert calc.add(1, 2) == 3\n'
+        self.assertIn(copy, home['material'])
+        bare = home['bytes'] - len(copy.encode()) - 2
+        tight = workflow.review_batches(spec, files, 'r', [], cap=bare + len(copy.encode()) + 1)
+        self.assertEqual([b['covers'] for b in tight], [b['covers'] for b in loose])  # same packing
+        tight_home = next(b for b in tight if 'file:calc.py' in b['covers'])
+        self.assertNotIn('fixture:test_calc.py', tight_home['shared'])  # one byte short: withheld, coverage intact
+        self.assertTrue(all(not b['over'] for b in tight))
+
+    def test_overflow_keeps_diff_and_file_together_and_accounts_for_unshared_evidence(self):
+        spec, files = self.relation_spec()
+        batches = workflow.review_batches(spec, files, 'r', [], cap=200)
+        for stem in ('calc', 'util'):
+            home = next(b for b in batches if f'file:{stem}.py' in b['covers'])
+            self.assertIn(f'diff:{stem}.py', home['covers'])
+            self.assertTrue(home['over'])
+            self.assertIn('material', home['unshared'])
+            self.assertIn(f'fixture:test_{stem}.py', home['unshared'])
+            self.assertEqual(home['shared'], [])
+
+    def test_name_relations_are_whole_names_of_three_or_more_characters(self):
+        self.assertEqual(workflow.name_stem('pkg/calc.py'), 'calc')
+        self.assertEqual(workflow.name_stem('.env'), '.env')
+        self.assertEqual(workflow.name_stem('a.tar.gz'), 'a.tar')
+        self.assertTrue(workflow.mentions('import calc\n', 'calc'))
+        self.assertTrue(workflow.mentions('calc', 'calc'))
+        self.assertTrue(workflow.mentions('é calc.add', 'calc'))
+        self.assertFalse(workflow.mentions('calculator', 'calc'))
+        self.assertFalse(workflow.mentions('my_calc', 'calc'))
+        self.assertTrue(workflow.mentions('my_calc calc', 'calc'))
+        self.assertTrue(workflow.mentions('écalc', 'calc'))  # non-ASCII neighbours are boundaries
+        self.assertFalse(workflow.mentions('a b', 'a'))
+
     def test_merge_renumbers_findings_across_batches_and_keeps_every_section(self):
         merged = workflow.merge_review_batches([
             'Batch one preamble.\n\n### 1. First (`a.py:1`)\n- Problem: p1.\n\n### 2. Second (`a.py:2`)\n- Problem: p2.'

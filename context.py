@@ -32,7 +32,9 @@ CHANGED_WINDOW = 25   # lines above and below each changed line in a windowed ch
 REFILL_STEPS = (60, 150)  # auto mode re-widens windowed changed files through these, then to the whole file
 LONG_LINE = 1000      # in windowed mode a longer line is cut to this many characters
 OUTLINE_LISTED = 200  # outline lines of one windowed changed file before it summarizes the rest
-MODES = ('auto', 'full', 'windowed')
+UNIT_LINES = 400      # structured mode: an enclosing unit longer than this is windowed instead (not tuned yet)
+# 'structured' is opt-in and experimental: never chosen by 'auto', and recall against 'full' is not measured.
+MODES = ('auto', 'full', 'windowed', 'structured')
 # Lock files and generated files (windowed mode): no file block, no diff section, only a stat line.
 LOCK_NAMES = frozenset({'Cargo.lock', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml',
                         'poetry.lock', 'uv.lock', 'Pipfile.lock', 'composer.lock', 'Gemfile.lock', 'go.sum', 'flake.lock'})
@@ -273,6 +275,18 @@ def new_points(text):
     return points
 
 
+def deletion_neighbors(text):
+    """Structured mode: for each pure deletion of a -U0 diff, the new-side line just above where the deleted lines
+    were (new_points has the one just below). A deletion at the end of a function sits between its last line and the
+    next definition, so both neighbours are looked up for an enclosing unit."""
+    points = set()
+    for line in text.splitlines():
+        m = HUNK.match(line)
+        if m and m[4] is not None and int(m[4]) == 0 and int(m[3]) >= 1:
+            points.add(int(m[3]))
+    return points
+
+
 def python_symbols(source, lines):
     """(names, owners): names of the innermost def/class around each changed line and UPPER_CASE constants assigned
     on one, a dunder method standing for its class; owners are the classes of changed methods, searched for
@@ -311,6 +325,51 @@ def python_symbols(source, lines):
 
     walk(tree, tree)
     return found, owners
+
+
+def python_units(source, points):
+    """Structured mode: for each changed line, the complete unit that encloses it, as sorted [start, end, name]
+    (decorators included in start): the outermost function or method around the line, whole with any defs nested in
+    it; for a line in a class body outside its methods, the innermost class; nothing for a module-level line. None if
+    the source does not parse (the caller falls back to plain windows)."""
+    # AST treats lone CR as a newline; git and line_rows count LF only. Never mix those coordinates.
+    if '\r' in source.replace('\r\n', ''):
+        return None
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
+    defs = funcs + (ast.ClassDef,)
+
+    def span(node):
+        return min([node.lineno, *(d.lineno for d in node.decorator_list)]), node.end_lineno or node.lineno
+
+    def direct(node):
+        """The defs under node that no other def under node encloses, in source order (iterative: no recursion)."""
+        out, stack = [], list(reversed(list(ast.iter_child_nodes(node))))
+        while stack:
+            child = stack.pop()
+            if isinstance(child, defs):
+                out.append(child)
+            else:
+                stack.extend(reversed(list(ast.iter_child_nodes(child))))
+        return out
+
+    found = set()
+    for point in sorted(points):
+        node, unit = tree, None
+        while True:
+            inner = next((d for d in direct(node) if span(d)[0] <= point <= span(d)[1]), None)
+            if inner is None:
+                break
+            if isinstance(inner, funcs):
+                unit = inner  # the outermost function: nested defs are part of it
+                break
+            unit, node = inner, inner  # a class: look for a method inside it
+        if unit is not None:
+            found.add((*span(unit), unit.name))
+    return [list(u) for u in sorted(found)]
 
 
 def text_symbols(headers, changed):
@@ -545,6 +604,44 @@ def changed_windows(path, rows, points, width):
             [f'{a}-{b}' for a, b in spans])
 
 
+def merge_spans(spans):
+    """[a, b] spans sorted and merged when they touch, as spans_around merges its own."""
+    out = []
+    for a, b in sorted(spans):
+        if out and a <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def structured_windows(rows, points, width, units, cut=frozenset()):
+    """Structured mode: (block text after the label, shown spans 'a-b', units too long to keep whole, units kept
+    whole but with lines cut) of a large changed Python file: each changed line's whole enclosing unit (python_units)
+    of at most UNIT_LINES lines, and +-width lines around every changed line, merged, then the outline of the
+    definitions outside them. cut: the line numbers cut_line shortened; a unit with one is every line of it, not
+    its exact text, and the manifest says so."""
+    count = len(rows)
+    spans = spans_around(count, {min(max(n, 1), count) for n in points}, width)
+    long_units, clipped = [], []
+    for a, b, name in units:
+        a, b = max(1, a), min(count, b)
+        if b - a + 1 > UNIT_LINES:
+            long_units.append(f'{name} lines {a}-{b}')
+        else:
+            spans.append([a, b])
+            over = sum(1 for n in cut if a <= n <= b)
+            if over:
+                clipped.append(f'{name} lines {a}-{b}: {over} line(s) over {LONG_LINE} characters cut')
+    spans = merge_spans(spans)
+    head = (f'(structured: {count} lines at head; shown: every line of the function, method or class around each '
+            f'change (decorators included, up to {UNIT_LINES} lines; a line over {LONG_LINE} characters is cut) and '
+            f'±{width} lines around each change, then the outline below; other lines are unchanged since the merge '
+            'base)\n')
+    return (head + ''.join(span_text(rows, a, b) for a, b in spans) + outline(rows, spans, True),
+            [f'{a}-{b}' for a, b in spans], long_units, clipped)
+
+
 def describe(why):
     order = {k: i for i, k in enumerate(KIND_ORDER)}
     words = {'definition': 'defines', 'subclass': 'subclasses or implements', 'reference': 'refers to',
@@ -567,12 +664,15 @@ def build(repo, base, head, pr_text=None, budget=BUDGET, mode='auto', changed_wi
     over WHOLE_FILE as windows of +-changed_window lines around its changes plus an outline, and lock and generated
     files as a stat line; 'auto' builds 'full' and, only if the change alone is over the budget, 'windowed' instead,
     then spends what the budget has left re-widening the windows. If windowed does not fit either, auto returns
-    the smaller of the two builds."""
+    the smaller of the two builds. 'structured' (opt-in, experimental; auto never picks it) is 'windowed' where a
+    large changed Python file also keeps each changed line's whole enclosing function, method or class
+    (python_units); a file that does not parse, or is not Python, is windowed as in 'windowed' and the manifest
+    says so."""
     repo = Path(repo)
     if not isinstance(budget, int) or budget <= 0:
         raise ContextError('the context budget must be a positive number of bytes')
     if mode not in MODES:
-        raise ContextError(f'the context mode must be auto, full or windowed, not {mode!r}')
+        raise ContextError(f'the context mode must be auto, full, windowed or structured, not {mode!r}')
     if not isinstance(changed_window, int) or changed_window < 0:
         raise ContextError('the changed window must be a non-negative number of lines')
     if not repo.is_dir():
@@ -589,7 +689,8 @@ def build(repo, base, head, pr_text=None, budget=BUDGET, mode='auto', changed_wi
             # the plain windowed build (what mode='windowed' gives, without auto's explanation and refill); a tie: full.
             plain = _build(repo, base, head, pr_text, budget, objects, True, changed_window)[0]
             return plain if len(plain.encode()) < len(material.encode()) else material
-        return _build(repo, base, head, pr_text, budget, objects, mode == 'windowed', changed_window)[0]
+        return _build(repo, base, head, pr_text, budget, objects, mode in ('windowed', 'structured'), changed_window,
+                      structured=mode == 'structured')[0]
 
 
 def replace_generated(diff, pairs, stats):
@@ -629,9 +730,11 @@ def generated_kind_of(repo, mb, head, old, new, objects):
     return generated_kind(new or old, blob(repo, head, new, objects) if new else base_text, base_text, new is None, existed)
 
 
-def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CHANGED_WINDOW, auto_need=None):
+def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CHANGED_WINDOW, auto_need=None,
+           structured=False):
     """(material, bytes of the change alone: PR text, diff, changed files, README). auto_need: set when auto mode
-    chose windowed because the full change needed that many bytes; windowed changed files are then re-widened."""
+    chose windowed because the full change needed that many bytes; windowed changed files are then re-widened.
+    structured (with windowed): large changed Python files keep their changed lines' enclosing units whole."""
     base_id, head_id = commit(repo, base, 'base'), commit(repo, head, 'head')
     mb = git(repo, 'merge-base', base_id, head_id).strip()
     complete(repo, *dict.fromkeys((head_id, mb, base_id)))
@@ -640,11 +743,13 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
     pairs = changes(repo, mb, head_id)
     changed = [new for _, new in pairs if new]
     # windowed, by change index: (added, removed) line counts, new-side changed lines, and how it counts as generated
-    stats, points, kinds = {}, {}, {}
+    stats, points, kinds, neighbors = {}, {}, {}, {}
     if windowed:
         for i, ((old, new), text) in enumerate(zip(pairs, diff_texts(repo, mb, head_id, pairs))):
             stats[i], points[i] = change_counts(text), new_points(text)
             kinds[i] = generated_kind_of(repo, mb, head_id, old, new, objects)
+            if structured:
+                neighbors[i] = deletion_neighbors(text)
     pair_of = {new: i for i, (_, new) in enumerate(pairs) if new}
     parts = []
     if pr_text is not None:
@@ -652,6 +757,7 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
     diff_at = len(parts)
     parts.append(f'=== change.diff ===\n{diff}')
     submodules, wfiles = [], []  # wfiles: windowed changed files, in change order
+    fallbacks = []  # structured mode: large changed files windowed without structure, and why
     for path in changed:
         text = blob(repo, head_id, path, objects)
         if text is None:
@@ -666,8 +772,20 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
             parts.append(f'=== {path} (generated or lock file; not shown) ===\n+{added} -{deleted} lines\n')
             continue
         elif windowed and len(text.encode()) > WHOLE_FILE:
-            entry = {'path': path, 'text': text, 'rows': [cut_line(r) for r in line_rows(text)],
-                     'points': points[pair_of[path]], 'index': len(parts), 'whole': False}
+            raw = line_rows(text)
+            entry = {'path': path, 'text': text, 'rows': [cut_line(r) for r in raw],
+                     'points': points[pair_of[path]], 'index': len(parts), 'whole': False, 'units': None, 'long': [],
+                     'clipped': [], 'cut': frozenset(n for n, r in enumerate(raw, 1) if len(r) > LONG_LINE)}
+            if structured and path.endswith('.py'):
+                # a deletion's line above, past blank lines (git may put the deleted lines after a blank one)
+                above = {next((k for k in range(min(n, len(raw)), 0, -1) if raw[k - 1].strip(' \t\x0c')), n)
+                         for n in neighbors[pair_of[path]]}
+                entry['units'] = python_units(text, entry['points'] | above)
+                if entry['units'] is None:
+                    reason = 'lone CR makes AST and git line coordinates differ' if '\r' in text.replace('\r\n', '') else 'does not parse as Python'
+                    fallbacks.append(f'{path}: {reason}; windowed')
+            elif structured:
+                fallbacks.append(f'{path}: no structure parser for this language; windowed')
             wide(entry, window)
             wfiles.append(entry)
             parts.append(entry['block'])
@@ -703,7 +821,8 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
                   else f"{w['path']}: no changed lines of {len(w['rows'])}" for w in wfiles if not w['whole']]
         lines = ['=== context manifest ===',
                  f'Built by Ringo from git objects, read-only: base {base_id}, head {head_id}, merge-base {mb}; '
-                 f'budget {budget} bytes' + ('; changed files: windowed' if windowed else '') + '.',
+                 f'budget {budget} bytes' + ('; changed files: structured' if structured else
+                                             '; changed files: windowed' if windowed else '') + '.',
                  *([f'(auto mode: windowed because the change alone is {auto_need} bytes, over the {budget}-byte budget)']
                    if auto_need is not None else []),
                  'Always included: ' + ', '.join(filter(None, ['the PR description' if pr_text is not None else None,
@@ -712,6 +831,11 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
                  *(['Changed files sent as windows:', *listing(wnotes),
                     'Generated or lock files shown as a stat line (file block and diff):', *listing(cut_notes),
                     'Generated or lock files whose diff was kept:', *listing(kept_notes)] if windowed else []),
+                 *([f'Enclosing units over {UNIT_LINES} lines, windowed instead of whole:',
+                    *listing([f"{w['path']}: {u}" for w in wfiles if not w['whole'] for u in w['long']]),
+                    'Enclosing units shown line by line with long lines cut (not their exact text):',
+                    *listing([f"{w['path']}: {u}" for w in wfiles if not w['whole'] for u in w['clipped']]),
+                    'Large changed files windowed without structure:', *listing(fallbacks)] if structured else []),
                  f'Changed symbols searched with word matches at head ({len(syms)}): ' + (', '.join(syms[:LISTED]) or 'none')
                  + (f', ... and {len(syms) - LISTED} more' if len(syms) > LISTED else '') + '.',
                  f'Classes of changed methods, searched for subclasses only ({len(owners)}): '
@@ -796,7 +920,11 @@ def wide(entry, width):
     """Set a windowed changed file's block, spans and width: windows of +-width lines around its changes. A block
     that is not smaller in bytes than the whole file (a new file, or windows covering nearly all of it, with their
     line numbers and outline) is the whole file instead: windowing never sends more than full mode does."""
-    body, entry['spans'] = changed_windows(entry['path'], entry['rows'], entry['points'], width)
+    if entry.get('units') is not None:
+        body, entry['spans'], entry['long'], entry['clipped'] = structured_windows(
+            entry['rows'], entry['points'], width, entry['units'], entry['cut'])
+    else:
+        body, entry['spans'] = changed_windows(entry['path'], entry['rows'], entry['points'], width)
     block, entry['width'] = f"=== {entry['path']} (after the change) ===\n{body}", width
     if len(block.encode()) >= len(whole_block(entry).encode()):
         block, entry['whole'] = whole_block(entry), True

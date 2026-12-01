@@ -36,7 +36,10 @@ pub const REFILL_STEPS: [i64; 2] = [60, 150];
 pub const LONG_LINE: usize = 1000;
 /// Outline lines of one windowed changed file before it summarizes the rest.
 pub const OUTLINE_LISTED: usize = 200;
-pub const MODES: [&str; 3] = ["auto", "full", "windowed"];
+/// 'structured' is opt-in and experimental: never chosen by 'auto', and recall against 'full' is not measured.
+pub const MODES: [&str; 4] = ["auto", "full", "windowed", "structured"];
+/// Structured mode: an enclosing unit longer than this is windowed instead (not tuned yet).
+pub const UNIT_LINES: i64 = 400;
 /// Lock files and generated files (windowed mode): no file block, no diff section, only a stat line.
 const LOCK_NAMES: [&str; 12] = [
     "Cargo.lock", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock",
@@ -673,6 +676,147 @@ pub fn python_symbols(source: &str, lines: &BTreeSet<u64>) -> Result<Symbols> {
     Ok(python_symbols_many(&[(source, lines)])?.pop().flatten())
 }
 
+/// For each pure deletion of a -U0 diff, the new-side line just above where the deleted lines were (structured mode;
+/// `new_points` has the one just below). context.py's deletion_neighbors.
+pub fn deletion_neighbors(text: &str) -> BTreeSet<u64> {
+    let mut points = BTreeSet::new();
+    for line in text.lines() {
+        if let Some(m) = HUNK.captures(line)
+            && let Some(d) = m.get(4)
+            && digits(d.as_str()) == 0
+        {
+            let c = digits(&m[3]);
+            if c >= 1 {
+                points.insert(c);
+            }
+        }
+    }
+    points
+}
+
+/// Structured-mode units of one source: sorted (start, end, name), or None if it does not parse.
+pub type Units = Option<Vec<(i64, i64, String)>>;
+
+/// context.py's python_units, verbatim (the gate checks it).
+macro_rules! python_units_source {
+    () => {
+        r#"def python_units(source, points):
+    """Structured mode: for each changed line, the complete unit that encloses it, as sorted [start, end, name]
+    (decorators included in start): the outermost function or method around the line, whole with any defs nested in
+    it; for a line in a class body outside its methods, the innermost class; nothing for a module-level line. None if
+    the source does not parse (the caller falls back to plain windows)."""
+    # AST treats lone CR as a newline; git and line_rows count LF only. Never mix those coordinates.
+    if '\r' in source.replace('\r\n', ''):
+        return None
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
+    defs = funcs + (ast.ClassDef,)
+
+    def span(node):
+        return min([node.lineno, *(d.lineno for d in node.decorator_list)]), node.end_lineno or node.lineno
+
+    def direct(node):
+        """The defs under node that no other def under node encloses, in source order (iterative: no recursion)."""
+        out, stack = [], list(reversed(list(ast.iter_child_nodes(node))))
+        while stack:
+            child = stack.pop()
+            if isinstance(child, defs):
+                out.append(child)
+            else:
+                stack.extend(reversed(list(ast.iter_child_nodes(child))))
+        return out
+
+    found = set()
+    for point in sorted(points):
+        node, unit = tree, None
+        while True:
+            inner = next((d for d in direct(node) if span(d)[0] <= point <= span(d)[1]), None)
+            if inner is None:
+                break
+            if isinstance(inner, funcs):
+                unit = inner  # the outermost function: nested defs are part of it
+                break
+            unit, node = inner, inner  # a class: look for a method inside it
+        if unit is not None:
+            found.add((*span(unit), unit.name))
+    return [list(u) for u in sorted(found)]
+"#
+    };
+}
+
+/// The Python function the structured-mode subprocess runs (the gate checks it against context.py's).
+pub const PYTHON_UNITS: &str = python_units_source!();
+
+const UNITS_SCRIPT: &str = concat!(
+    "import ast, json, sys\nsys.setrecursionlimit(sys.getrecursionlimit() - 6)\n\n\n",
+    python_units_source!(),
+    r#"
+
+def main():
+    source, points = json.loads(sys.stdin.buffer.read())
+    try:
+        found = python_units(source, set(points))
+    except BaseException as exc:
+        found = {'raised': [type(exc).__name__, str(exc)]}
+    sys.stdout.write(json.dumps(found))
+
+
+main()
+"#
+);
+
+/// python_units of one source through `python3` (structured mode only: one process per large changed Python file).
+pub fn python_units(source: &str, points: &BTreeSet<u64>) -> Result<Units> {
+    #[cfg(not(unix))]
+    {
+        let _ = (source, points);
+        Err(Error::os(crate::rt::NATIVE_ONLY))
+    }
+    #[cfg(unix)]
+    {
+        let input = serde_json::json!([source, points.iter().collect::<Vec<_>>()]);
+        let program = crate::python();
+        let name = program.to_string_lossy().into_owned();
+        let mut child = Command::new(&program)
+            .args(["-P", "-c", UNITS_SCRIPT])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| Error::io(&e, Some(name.as_str())))?;
+        let mut stdin = child.stdin.take().expect("piped");
+        let written = stdin.write_all(input.to_string().as_bytes());
+        drop(stdin);
+        let mut out = Vec::new();
+        let read = child.stdout.take().expect("piped").read_to_end(&mut out);
+        let status = child.wait()?;
+        written?;
+        read?;
+        let parsed = std::str::from_utf8(&out).ok().filter(|_| status.success()).map(crate::rt::pyjson::loads);
+        let Some(Ok(value)) = parsed else {
+            return Err(Error::os(format!("{name} could not run python_units ({status})")));
+        };
+        if let Some(raised) = value.get("raised") {
+            let exc = raised[0].as_str().unwrap_or("Exception");
+            return Err(Error::new(Exc::from_name(exc), raised[1].as_str().unwrap_or("").to_string()));
+        }
+        if value.is_null() {
+            return Ok(None);
+        }
+        let mut units = Vec::new();
+        for item in value.as_array().into_iter().flatten() {
+            let (Some(a), Some(b), Some(n)) = (item[0].as_i64(), item[1].as_i64(), item[2].as_str()) else {
+                return Err(Error::os(format!("{name} gave python_units an unexpected result")));
+            };
+            units.push((a, b, n.to_string()));
+        }
+        Ok(Some(units))
+    }
+}
+
 /// Names on definition-like changed lines and in hunk headers, for any language.
 pub fn text_symbols(headers: &[String], changed: &[String]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
@@ -1194,6 +1338,58 @@ pub fn changed_windows(path: &str, rows: &[String], points: &BTreeSet<u64>, widt
     (text, spans.iter().map(|(a, b)| format!("{a}-{b}")).collect())
 }
 
+/// (a, b) spans sorted and merged when they touch, as spans_around merges its own.
+pub fn merge_spans(mut spans: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    spans.sort();
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for (a, b) in spans {
+        match out.last_mut() {
+            Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Structured mode: (block text after the label, shown spans 'a-b', units too long to keep whole, units kept whole
+/// but with lines cut) of a large changed Python file: each changed line's whole enclosing unit (python_units) of at
+/// most UNIT_LINES lines, and +-width lines around every changed line, merged, then the outline of the definitions
+/// outside them. cut: the line numbers cut_line shortened; a unit with one is every line of it, not its exact text,
+/// and the manifest says so.
+pub fn structured_windows(
+    rows: &[String],
+    points: &BTreeSet<u64>,
+    width: i64,
+    units: &[(i64, i64, String)],
+    cut: &BTreeSet<i64>,
+) -> (String, Vec<String>, Vec<String>, Vec<String>) {
+    let count = rows.len() as i64;
+    let clamped: BTreeSet<u64> = points.iter().map(|&n| n.max(1).min(count as u64)).collect();
+    let mut spans = spans_around(count, &clamped, width);
+    let (mut long_units, mut clipped) = (Vec::new(), Vec::new());
+    for (a, b, name) in units {
+        let (a, b) = (1.max(*a), count.min(*b));
+        if b - a + 1 > UNIT_LINES {
+            long_units.push(format!("{name} lines {a}-{b}"));
+        } else {
+            spans.push((a, b));
+            let over = cut.range(a..=b.max(a)).filter(|&&n| n <= b).count();
+            if over > 0 {
+                clipped.push(format!("{name} lines {a}-{b}: {over} line(s) over {LONG_LINE} characters cut"));
+            }
+        }
+    }
+    let spans = merge_spans(spans);
+    let mut text = format!(
+        "(structured: {count} lines at head; shown: every line of the function, method or class around each change (decorators included, up to {UNIT_LINES} lines; a line over {LONG_LINE} characters is cut) and \u{b1}{width} lines around each change, then the outline below; other lines are unchanged since the merge base)\n"
+    );
+    for &(a, b) in &spans {
+        text.push_str(&span_text(rows, a, b));
+    }
+    text.push_str(&outline(rows, &spans, true));
+    (text, spans.iter().map(|(a, b)| format!("{a}-{b}")).collect(), long_units, clipped)
+}
+
 pub fn describe(why: &BTreeSet<(&'static str, String)>) -> String {
     let order = |k: &str| KIND_ORDER.iter().position(|o| *o == k).unwrap_or(0);
     let word = |k: &str| match k {
@@ -1235,7 +1431,7 @@ pub fn build_mode(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, bu
         return Err(ctx("the context budget must be a positive number of bytes"));
     }
     if !MODES.contains(&mode) {
-        return Err(ctx(format!("the context mode must be auto, full or windowed, not {}", py::repr(mode))));
+        return Err(ctx(format!("the context mode must be auto, full, windowed or structured, not {}", py::repr(mode))));
     }
     if changed_window < 0 {
         return Err(ctx("the changed window must be a non-negative number of lines"));
@@ -1244,7 +1440,7 @@ pub fn build_mode(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, bu
         return Err(ctx(format!("{} is not a folder", repo.to_string_lossy())));
     }
     let mut objects = Objects::new(&repo);
-    let how = |windowed, auto_need| How { windowed, window: changed_window, auto_need };
+    let how = |windowed, auto_need| How { windowed, structured: false, window: changed_window, auto_need };
     if mode == "auto" {
         let (material, need) = _build(&repo, base, head, pr_text, budget, &mut objects, how(false, None))?;
         if need <= budget {
@@ -1259,7 +1455,9 @@ pub fn build_mode(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, bu
         let plain = _build(&repo, base, head, pr_text, budget, &mut objects, how(true, None))?.0;
         return Ok(if plain.len() < material.len() { plain } else { material });
     }
-    Ok(_build(&repo, base, head, pr_text, budget, &mut objects, how(mode == "windowed", None))?.0)
+    let structured = mode == "structured";
+    let how = How { structured, ..how(mode == "windowed" || structured, None) };
+    Ok(_build(&repo, base, head, pr_text, budget, &mut objects, how)?.0)
 }
 
 struct Added {
@@ -1272,6 +1470,8 @@ struct Added {
 /// many bytes; windowed changed files are then re-widened.
 struct How {
     windowed: bool,
+    /// with windowed: large changed Python files keep their changed lines' enclosing units whole
+    structured: bool,
     window: i64,
     auto_need: Option<i64>,
 }
@@ -1288,6 +1488,12 @@ struct Wide {
     block: String,
     spans: Vec<String>,
     width: i64,
+    /// structured mode: the enclosing units of its changed lines (None: plain windows)
+    units: Units,
+    long: Vec<String>,
+    clipped: Vec<String>,
+    /// line numbers cut_line shortened
+    cut: BTreeSet<i64>,
 }
 
 fn whole_block(entry: &Wide) -> String {
@@ -1298,7 +1504,15 @@ fn whole_block(entry: &Wide) -> String {
 /// not smaller in bytes than the whole file (a new file, or windows covering nearly all of it, with their line
 /// numbers and outline) is the whole file instead: windowing never sends more than full mode does.
 fn wide(entry: &mut Wide, width: i64) {
-    let (body, spans) = changed_windows(&entry.path, &entry.rows, &entry.points, width);
+    let (body, spans) = match &entry.units {
+        Some(units) => {
+            let (body, spans, long, clipped) = structured_windows(&entry.rows, &entry.points, width, units, &entry.cut);
+            entry.long = long;
+            entry.clipped = clipped;
+            (body, spans)
+        }
+        None => changed_windows(&entry.path, &entry.rows, &entry.points, width),
+    };
     let block = format!("=== {} (after the change) ===\n{body}", entry.path);
     entry.spans = spans;
     entry.width = width;
@@ -1356,7 +1570,7 @@ pub fn replace_generated(diff: &str, pairs: &[Pair], stats: &BTreeMap<usize, (us
 
 /// (material, bytes of the change alone: PR text, diff, changed files, README).
 fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i64, objects: &mut Objects, how: How) -> Result<(String, i64)> {
-    let How { windowed, window, auto_need } = how;
+    let How { windowed, structured, window, auto_need } = how;
     let base_id = commit(repo, base, "base")?;
     let head_id = commit(repo, head, "head")?;
     let mb = py::strip(&git(repo, &["merge-base", &base_id, &head_id])?).to_string();
@@ -1377,10 +1591,14 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
     let mut stats: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
     let mut points: HashMap<usize, BTreeSet<u64>> = HashMap::new();
     let mut kinds: BTreeMap<usize, &'static str> = BTreeMap::new();
+    let mut neighbors: HashMap<usize, BTreeSet<u64>> = HashMap::new();
     if windowed {
         for (i, ((old, new), text)) in pairs.iter().zip(diff_texts(repo, &mb, &head_id, &pairs)?).enumerate() {
             stats.insert(i, change_counts(&text));
             points.insert(i, new_points(&text));
+            if structured {
+                neighbors.insert(i, deletion_neighbors(&text));
+            }
             if let Some(kind) = generated_kind_of(repo, &mb, &head_id, old.as_deref(), new.as_deref(), objects)? {
                 kinds.insert(i, kind);
             }
@@ -1396,6 +1614,7 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
     parts.push(format!("=== change.diff ===\n{diff}"));
     let mut submodules = Vec::new();
     let mut wfiles: Vec<Wide> = Vec::new(); // windowed changed files, in change order
+    let mut fallbacks: Vec<String> = Vec::new(); // structured mode: large changed files windowed without structure, and why
     for path in &changed {
         let text = match blob(repo, &head_id, path, Some(objects))? {
             Some(_) if windowed && kinds.contains_key(&pair_of[path.as_str()]) => {
@@ -1404,16 +1623,41 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
                 continue;
             }
             Some(text) if windowed && text.len() > WHOLE_FILE as usize => {
+                let raw = line_rows(&text);
+                let cut: BTreeSet<i64> =
+                    raw.iter().enumerate().filter(|(_, r)| r.chars().count() > LONG_LINE).map(|(n, _)| n as i64 + 1).collect();
+                let at = pair_of[path.as_str()];
+                let mut units = None;
+                if structured && path.ends_with(".py") {
+                    // a deletion's line above, past blank lines (git may put the deleted lines after a blank one)
+                    let blank = |r: &str| r.trim_matches([' ', '\t', '\x0c']).is_empty();
+                    let mut asked = points[&at].clone();
+                    for &n in &neighbors[&at] {
+                        let top = n.min(raw.len() as u64);
+                        asked.insert((1..=top).rev().find(|&k| !blank(&raw[(k - 1) as usize])).unwrap_or(n));
+                    }
+                    units = python_units(&text, &asked)?;
+                    if units.is_none() {
+                        let reason = if text.replace("\r\n", "").contains('\r') { "lone CR makes AST and git line coordinates differ" } else { "does not parse as Python" };
+                        fallbacks.push(format!("{path}: {reason}; windowed"));
+                    }
+                } else if structured {
+                    fallbacks.push(format!("{path}: no structure parser for this language; windowed"));
+                }
                 let mut entry = Wide {
                     path: path.clone(),
-                    rows: line_rows(&text).into_iter().map(cut_line).collect(),
+                    rows: raw.into_iter().map(cut_line).collect(),
                     text,
-                    points: points[&pair_of[path.as_str()]].clone(),
+                    points: points[&at].clone(),
                     index: parts.len(),
                     whole: false,
                     block: String::new(),
                     spans: Vec::new(),
                     width: window,
+                    units,
+                    long: Vec::new(),
+                    clipped: Vec::new(),
+                    cut,
                 };
                 wide(&mut entry, window);
                 parts.push(entry.block.clone());
@@ -1487,7 +1731,13 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
             "=== context manifest ===".to_string(),
             format!(
                 "Built by Ringo from git objects, read-only: base {base_id}, head {head_id}, merge-base {mb}; budget {budget} bytes{}.",
-                if windowed { "; changed files: windowed" } else { "" }
+                if structured {
+                    "; changed files: structured"
+                } else if windowed {
+                    "; changed files: windowed"
+                } else {
+                    ""
+                }
             ),
         ];
         if let Some(need) = auto_need {
@@ -1512,6 +1762,17 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
             lines.extend(listing(&cut_notes));
             lines.push("Generated or lock files whose diff was kept:".to_string());
             lines.extend(listing(&kept_notes));
+        }
+        if structured {
+            let each = |pick: fn(&Wide) -> &Vec<String>| -> Vec<String> {
+                wfiles.iter().filter(|w| !w.whole).flat_map(|w| pick(w).iter().map(move |u| format!("{}: {u}", w.path))).collect()
+            };
+            lines.push(format!("Enclosing units over {UNIT_LINES} lines, windowed instead of whole:"));
+            lines.extend(listing(&each(|w| &w.long)));
+            lines.push("Enclosing units shown line by line with long lines cut (not their exact text):".to_string());
+            lines.extend(listing(&each(|w| &w.clipped)));
+            lines.push("Large changed files windowed without structure:".to_string());
+            lines.extend(listing(&fallbacks));
         }
         lines.extend([
             format!("Changed symbols searched with word matches at head ({}): {}.", syms.len(), names(&syms)),
