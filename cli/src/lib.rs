@@ -6735,6 +6735,8 @@ mod tests {
         let state = dir.join("state");
         fs::create_dir_all(repo.join("eval")).unwrap();
         git(&repo, &["init", "-q"]).unwrap();
+        // This byte-exact fixture uses LF, independent of the runner's global Windows Git settings.
+        git(&repo, &["config", "core.autocrlf", "false"]).unwrap();
         fs::write(repo.join("eval/metrics.py"), "THRESHOLD = 0.90\n").unwrap();
         fs::write(repo.join(guardrails::MANIFEST), r#"{"protected_paths": ["eval/**"]}"#).unwrap();
         git(&repo, &["add", "."]).unwrap();
