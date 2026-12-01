@@ -1234,9 +1234,31 @@ fn private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Git for Windows rejects a verbatim prefix when it appends `/.git` to a worktree destination. Preserve the
+/// absolute drive/UNC path, and translate only that argument at the Git boundary (never arbitrary file content).
+fn git_worktree_target(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return std::borrow::Cow::Owned(format!(r"\\{unc}"));
+    }
+    if let Some(drive) = path.strip_prefix(r"\\?\") {
+        let bytes = drive.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+            return std::borrow::Cow::Borrowed(drive);
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 /// The git command's stdout exactly as written (a patch must stay byte-for-byte intact).
 fn run_git(mut cmd: Command, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = cmd.args(args).output().map_err(|e| format!("git: {e}"))?;
+    for (index, arg) in args.iter().enumerate() {
+        if cfg!(windows) && index == 3 && args.starts_with(&["worktree", "add", "--detach"]) {
+            cmd.arg(&*git_worktree_target(arg));
+        } else {
+            cmd.arg(arg);
+        }
+    }
+    let out = cmd.output().map_err(|e| format!("git: {e}"))?;
     if !out.status.success() {
         return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -6691,6 +6713,15 @@ mod tests {
         assert_eq!(inline.matches("let step_64").count(), 2, "the unchanged turn and the newest keep theirs: {inline}");
         assert_eq!(whole.matches("let step_64").count(), 3);
         assert!(!complete, "a left-out block links the whole record");
+    }
+
+    #[test]
+    fn git_worktree_destinations_preserve_drive_and_unc_paths_without_verbatim_prefixes() {
+        assert_eq!(git_worktree_target(r"\\?\C:\Users\owner\state\job\wt"), r"C:\Users\owner\state\job\wt");
+        assert_eq!(git_worktree_target(r"\\?\UNC\server\share\job\wt"), r"\\server\share\job\wt");
+        for path in [r"C:\ordinary\wt", r"\\server\share\wt", "/tmp/wt", r"\\?\Volume{opaque}\wt", "relative"] {
+            assert_eq!(git_worktree_target(path), path);
+        }
     }
 
     #[test]
