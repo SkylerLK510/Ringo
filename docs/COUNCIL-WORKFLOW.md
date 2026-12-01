@@ -381,3 +381,18 @@ RINGO_COUNCIL_ROOT=/ABSOLUTE/PATH/TO/design-council python3 -m unittest tests.te
 
 Passing tests show that the plumbing and gates behave as written. They are not
 evidence of model judgment quality or comparative quality.
+
+## Experimental material batching API
+
+`workflow.review_batches(...)` and native `rt::workflow::review_batches(...)` keep each candidate file's diff and
+complete text in one indivisible batch. An overlarge group stays whole and is marked `over`; the cap is not a
+truncation license. Every evidence part appears exactly once in `covers`, with the brief in every batch. A batch
+may also copy task-wide fixed material/extras and fixtures related by whole-name text matches. Copies are `shared`;
+related copies withheld for budget are `unshared`, still covered elsewhere. This heuristic can miss real dependencies
+or include irrelevant matches; it does not establish repository-wide completeness.
+
+The existing Python `workflow.run(..., material_cap=N)` opt-in uses these batches and reports their manifests.
+No new CLI/spec cap option is introduced, and native `ringo work` still uses the complete unbatched review material;
+the native batching function is an experimental parity-tested helper. Defaults remain uncapped. Batching can add
+review calls, each retaining existing timeout, accounting and retry bounds. Its bytes are not a quality or total-token
+measurement; no recommendation to enable it by default follows from the offline tests.

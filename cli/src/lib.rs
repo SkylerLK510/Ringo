@@ -659,7 +659,7 @@ pub struct Job {
     record_bytes: Option<(u64, Option<u64>)>,
     /// How many times the provider compacted this turn's root conversation in place (`Note::Compacted`).
     pub compactions: u32,
-    /// The exact byte accounting of the text this turn was sent (`Assembly::report`): the usage row's `assembly`.
+    /// Exact byte accounting of assembled text (`Assembly::report`), including a failed admission: the usage row's `assembly`.
     pub assembly: Option<serde_json::Value>,
 }
 
@@ -2865,14 +2865,20 @@ impl Session {
                 }
             }
         } else { None };
+        // The resumed conversation is known even for the provider's exact /compact control command.
+        self.jobs[id - 1].task_resume = resume.clone();
+        let mut staged_assignment = None;
         if let Some(task) = selected {
             // A conversation the provider compacted since its last complete assignment gets a complete one again
             // (its cursors were removed on disk too; this holds even if that removal failed).
             let baseline = resume.as_deref().filter(|thread| !self.compacted_threads.contains(&(agent, thread.to_string())));
             let prepared = task_assignment::AssignmentStore::new(&self.root, &task.repository)
-                .and_then(|store| store.prepare(&task, name, baseline, task_assignment::ContextPolicy::bounded()));
+                .and_then(|store| store.stage(&task, name, baseline, task_assignment::ContextPolicy::bounded())
+                    .map(|draft| draft.map(|draft| (store, draft))));
             match prepared {
-                Ok(Some(prepared)) => {
+                Ok(Some((store, draft))) => {
+                    let prepared = draft.prepared().clone();
+                    staged_assignment = Some((store, draft));
                     let kind = match prepared.manifest.kind {
                         task_assignment::AssignmentKind::Full => "full assignment",
                         task_assignment::AssignmentKind::Delta => "assignment delta",
@@ -2920,9 +2926,6 @@ impl Session {
         };
         let report = assembly.report(self.prompt_ceiling);
         self.jobs[id - 1].push_log(assembly.line());
-        if let Kind::Agent { .. } = self.jobs[id - 1].kind {
-            self.last_assembly.insert(agent, report.clone());
-        }
         self.jobs[id - 1].assembly = Some(report);
         if let Some(why) = assembly.refusal(self.prompt_ceiling, self.prompt_ceiling_error.as_deref()) {
             // Refused before dispatch, never clipped: the generic-handoff markers and a fresh start's replaced
@@ -2932,6 +2935,15 @@ impl Session {
             self.jobs[id - 1].task_assignment = None;
             self.end(id, Status::Failed(why.clone()));
             return Err(why);
+        }
+        if let Some((store, draft)) = staged_assignment {
+            if let Err(why) = store.publish(draft) {
+                let why = why.to_string();
+                self.roll_back_turn(id, agent, heard.clone(), untold.clone());
+                self.jobs[id - 1].task_assignment = None;
+                self.end(id, Status::Failed(why.clone()));
+                return Err(why);
+            }
         }
         // Keep the validated image blocks, with the handoff added to the text alone.
         if let Some(blocks) = content.as_array_mut() {
@@ -4466,6 +4478,13 @@ impl Session {
                         }
                         Note::Compacted => job.compactions += 1,
                         Note::Permission(_) | Note::Unserved(_) => {} // handled above
+                    }
+                    if acted || used || compacted {
+                        if let Kind::Agent { agent, .. } = self.jobs[id - 1].kind {
+                            if let Some(report) = self.jobs[id - 1].assembly.clone() {
+                                self.last_assembly.insert(agent, report);
+                            }
+                        }
                     }
                     if compacted {
                         self.native_compacted(id);

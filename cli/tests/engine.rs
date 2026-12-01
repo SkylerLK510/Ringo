@@ -1998,9 +1998,14 @@ fn every_turn_reports_its_assembly_and_an_opt_in_ceiling_refuses_before_any_mode
     let calls = fs::read_to_string(format!("{}.n", codex.display())).unwrap();
     store.update(&task.id, task.revision, "assembly-c1", TaskUpdate::AddConstraint("x".repeat(3_000))).unwrap();
     s.prompt_ceiling = Some(1_000);
+    let before_report = s.context_report(&[agent("codex")]);
+    let before_assignments = fs::read_dir(cursor_files(&state, &task.id)[0].parent().unwrap().parent().unwrap().join("assignments")).unwrap().count();
     let err = s.launch_agent(agent("codex"), false, "a long one").unwrap_err();
     assert!(err.contains("over RINGO_PROMPT_MAX_BYTES=1000") && err.contains("your message 10") && err.contains("no model call"), "{err}");
     assert_eq!(fs::read_to_string(format!("{}.n", codex.display())).unwrap(), calls, "the provider was never started");
+    assert_eq!(s.context_report(&[agent("codex")]), before_report, "refused text is never labelled sent");
+    let after_assignments = fs::read_dir(cursor_files(&state, &task.id)[0].parent().unwrap().parent().unwrap().join("assignments")).unwrap().count();
+    assert_eq!(before_assignments, after_assignments, "refused prompts publish no assignment");
     // the refused turn left the conversation and the pending delta as they were
     s.prompt_ceiling = None;
     said(&mut s, "codex", "now it fits");
@@ -2592,6 +2597,39 @@ fn a_turn_that_dies_while_starting_leaves_its_handoff_for_the_next() {
     // told once: a turn that did read its message keeps what it was told
     said(&mut s, "claude", "again");
     assert_eq!(claude_heard(&claude), ("again".into(), true));
+}
+
+#[test]
+fn a_manual_claude_compaction_without_init_or_assignment_still_refreshes_its_thread() {
+    let r = repo("manual-compact-no-init");
+    // grows past the handoff size on GROW; /compact answers with the boundary Claude Code sends and no words
+    let claude = fake(&root(), "claude-manual-no-init", r#"#!/bin/sh
+for a in "$@"; do printf '%s\n' "$a"; done > "$0.argv"
+head -n 1 > "$0.stdin"
+case "$(cat "$0.stdin")" in
+  *'/compact"}}') echo '{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":70005}}'
+    echo '{"type":"result","subtype":"success","is_error":false,"result":""}'; exit 0 ;;
+  *'GROW"}}') big=70000 ;; *) big=10 ;; esac
+echo '{"type":"system","subtype":"init","session_id":"s-1","apiKeySource":"none"}'
+echo '{"type":"assistant","message":{"id":"m1","content":[],"usage":{"input_tokens":'$big',"output_tokens":5}},"parent_tool_use_id":null}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
+"#);
+    let mut s = session(&r, agent("claude"), &claude);
+    s.context_mode = ringo_cli::context_policy::Mode::Static;
+    let store = s.task_store().unwrap();
+    let task = store.create("manual-compact-task", "Keep this objective exact.").unwrap();
+    s.select_task(&task.id).unwrap();
+    said(&mut s, "claude", "begin");
+    assert!(claude_heard(&claude).0.starts_with("RINGO TASK ASSIGNMENT\nKind: full"));
+    s.selected_task = None;
+    let compact = said(&mut s, "claude", "/compact");
+    assert_eq!(s.job(compact).unwrap().compactions, 1);
+    assert_eq!(claude_heard(&claude).0, "/compact", "the provider control is exact");
+    s.select_task(&task.id).unwrap();
+    said(&mut s, "claude", "continue");
+    let (text, resumed) = claude_heard(&claude);
+    assert!(resumed && text.starts_with("RINGO TASK ASSIGNMENT\nKind: full"), "{text}");
+    assert!(text.contains("Keep this objective exact."));
 }
 
 #[test]

@@ -332,6 +332,9 @@ def python_units(source, points):
     (decorators included in start): the outermost function or method around the line, whole with any defs nested in
     it; for a line in a class body outside its methods, the innermost class; nothing for a module-level line. None if
     the source does not parse (the caller falls back to plain windows)."""
+    # AST treats lone CR as a newline; git and line_rows count LF only. Never mix those coordinates.
+    if '\r' in source.replace('\r\n', ''):
+        return None
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
@@ -779,7 +782,8 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
                          for n in neighbors[pair_of[path]]}
                 entry['units'] = python_units(text, entry['points'] | above)
                 if entry['units'] is None:
-                    fallbacks.append(f'{path}: does not parse as Python; windowed')
+                    reason = 'lone CR makes AST and git line coordinates differ' if '\r' in text.replace('\r\n', '') else 'does not parse as Python'
+                    fallbacks.append(f'{path}: {reason}; windowed')
             elif structured:
                 fallbacks.append(f'{path}: no structure parser for this language; windowed')
             wide(entry, window)

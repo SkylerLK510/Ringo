@@ -1013,11 +1013,13 @@ fn structured_material_is_identical_and_defaults_are_untouched() {
         "Enclosing units over 400 lines, windowed instead of whole:\n- long.py: huge lines ",
         "Enclosing units shown line by line with long lines cut (not their exact text):\n- clip.py: wide lines ",
         ": 1 line(s) over 1000 characters cut\n",
-        "Large changed files windowed without structure:\n- broken.py: does not parse as Python; windowed\n- web/app.js: no structure parser for this language; windowed\n",
+        "Large changed files windowed without structure:\n- broken.py: does not parse as Python; windowed\n- cr.py: lone CR makes AST and git line coordinates differ; windowed\n- web/app.js: no structure parser for this language; windowed\n",
         "=== small.py (after the change) ===\ndef tiny(x):\n    return x + 1\n",
     ] {
         assert!(s.contains(needle), "{needle:?} not in the structured material");
     }
+    let cr = s.split("=== cr.py (after the change) ===\n").nth(1).unwrap().split("\n=== ").next().unwrap();
+    assert!(cr.split("--- outline ---").next().unwrap().contains(":     return x + 200  # a\n"), "lone CR fallback retains the actual git edit");
     let ends = s.split("=== ends.py (after the change) ===\n").nth(1).unwrap().split("\n=== ").next().unwrap();
     assert!(ends.contains(": @decorate\n") && ends.contains(": def target(x):\n"), "the end-of-function deletion keeps its unit");
     // the other modes never say structured, and auto never chooses it

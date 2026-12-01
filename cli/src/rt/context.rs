@@ -705,6 +705,9 @@ macro_rules! python_units_source {
     (decorators included in start): the outermost function or method around the line, whole with any defs nested in
     it; for a line in a class body outside its methods, the innermost class; nothing for a module-level line. None if
     the source does not parse (the caller falls back to plain windows)."""
+    # AST treats lone CR as a newline; git and line_rows count LF only. Never mix those coordinates.
+    if '\r' in source.replace('\r\n', ''):
+        return None
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
@@ -1635,7 +1638,8 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
                     }
                     units = python_units(&text, &asked)?;
                     if units.is_none() {
-                        fallbacks.push(format!("{path}: does not parse as Python; windowed"));
+                        let reason = if text.replace("\r\n", "").contains('\r') { "lone CR makes AST and git line coordinates differ" } else { "does not parse as Python" };
+                        fallbacks.push(format!("{path}: {reason}; windowed"));
                     }
                 } else if structured {
                     fallbacks.push(format!("{path}: no structure parser for this language; windowed"));

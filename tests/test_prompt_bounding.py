@@ -398,6 +398,17 @@ class ReviewBatchTest(unittest.TestCase):
         self.assertNotIn('fixture:test_calc.py', tight_home['shared'])  # one byte short: withheld, coverage intact
         self.assertTrue(all(not b['over'] for b in tight))
 
+    def test_overflow_keeps_diff_and_file_together_and_accounts_for_unshared_evidence(self):
+        spec, files = self.relation_spec()
+        batches = workflow.review_batches(spec, files, 'r', [], cap=200)
+        for stem in ('calc', 'util'):
+            home = next(b for b in batches if f'file:{stem}.py' in b['covers'])
+            self.assertIn(f'diff:{stem}.py', home['covers'])
+            self.assertTrue(home['over'])
+            self.assertIn('material', home['unshared'])
+            self.assertIn(f'fixture:test_{stem}.py', home['unshared'])
+            self.assertEqual(home['shared'], [])
+
     def test_name_relations_are_whole_names_of_three_or_more_characters(self):
         self.assertEqual(workflow.name_stem('pkg/calc.py'), 'calc')
         self.assertEqual(workflow.name_stem('.env'), '.env')

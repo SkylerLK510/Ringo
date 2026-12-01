@@ -791,14 +791,15 @@ def mentions(text, stem):
 def review_batches(spec, files, rationale, observed, cap, artifacts=None, extra=()):
     """The review material as explicit batches, for a tool-free reviewer that cannot page: every batch carries
     the brief header and records which parts it covers, and the union of the covers is every diff, file, fixture
-    and check log exactly once. A file's diff and its full text are one group and stay in one batch whenever the
-    group fits one. A part larger than a batch's room gets a batch of its own rather than being cut, so nothing
+    and check log exactly once. A file's diff and its full text form an indivisible group, including when over cap.
+    An overlarge group gets a batch of its own rather than being cut, so nothing
     is silently truncated here; its batch is marked over, and the caller decides.
 
     After packing, a batch that carries a candidate file may also get read-only copies of related evidence that
     lives in another batch: the task-wide source material and extras, and a fixture whose name stem the file
     mentions (or that mentions the file's stem). A copy is added only while the batch stays within cap, never to
-    a batch already over, and is listed under `shared`, not `covers`, so coverage stays exactly once. The relation
+    a batch already over, and is listed under `shared`, not `covers`, so coverage stays exactly once. Related
+    evidence that cannot be copied within cap is listed under `unshared`; it remains covered in another batch. The relation
     is a textual name match (see `mentions`), not dependency resolution: a related fixture may not be shared, and
     an unrelated one may be."""
     parts, _report = _material_parts(spec, files, rationale, observed, extra)
@@ -817,22 +818,14 @@ def review_batches(spec, files, rationale, observed, cap, artifacts=None, extra=
     reserve = bytes_of('=== review batch 99 of 99 ===') + 2
     batches, current, used = [], [], bytes_of(header) + 2 + reserve
 
-    def place(part):
-        nonlocal current, used
-        size = bytes_of(part[1]) + 2
-        if current and used + size > cap:
-            batches.append(current)
-            current, used = [], bytes_of(header) + 2 + reserve
-        current.append(part)
-        used += size
-
     for unit in units:
         size = sum(bytes_of(text) + 2 for _, text, _ in unit)
         if current and used + size > cap:
             batches.append(current)
             current, used = [], bytes_of(header) + 2 + reserve
-        for part in unit:  # a group that fits stays together; one too large for any batch falls back to its parts
-            place(part)
+        # A diff and its file are indivisible, including when the group is over cap.
+        current.extend(unit)
+        used += size
     batches.append(current)
     out = []
     for i, batch in enumerate(batches, 1):
@@ -840,8 +833,8 @@ def review_batches(spec, files, rationale, observed, cap, artifacts=None, extra=
         used = bytes_of(marker) + 2 + bytes_of(header) + sum(bytes_of(text) + 2 for _, text, _ in batch)
         here = {name for name, _, _ in batch}
         candidates = [name.split(':', 1)[1] for name, _, _ in batch if name.startswith('file:')]
-        shared = []
-        if candidates and used <= cap:
+        shared, unshared = [], []
+        if candidates:
             stems = [name_stem(name) for name in candidates]
             texts = [text for name, text, _ in batch if name.startswith('file:')]
             for name, text, kind in rest:
@@ -849,12 +842,15 @@ def review_batches(spec, files, rationale, observed, cap, artifacts=None, extra=
                     continue
                 related = kind == 'fixed' or any(mentions(t, name_stem(name.split(':', 1)[1])) for t in texts) \
                     or any(mentions(text, stem) for stem in stems)
-                if related and used + bytes_of(text) + 2 <= cap:
-                    shared.append((name, text))
-                    used += bytes_of(text) + 2
+                if related:
+                    if used + bytes_of(text) + 2 <= cap:
+                        shared.append((name, text))
+                        used += bytes_of(text) + 2
+                    else:
+                        unshared.append(name)
         text = '\n\n'.join([marker, header, *(t for _, t, _ in batch), *(t for _, t in shared)])
         out.append({'batch': i, 'of': len(batches), 'covers': ['brief', *(name for name, _, _ in batch)],
-                    'shared': [name for name, _ in shared],
+                    'shared': [name for name, _ in shared], 'unshared': unshared,
                     'bytes': bytes_of(text), 'over': bytes_of(text) > cap, 'material': text})
     return out
 
@@ -1072,6 +1068,7 @@ def run(spec_path, out, call_fn=harness.call, *, progress='auto',
                                                  'dropped': report['dropped'],
                                                  'batches': [{'batch': b['batch'], 'of': b['of'],
                                                               'covers': b['covers'], 'shared': b['shared'],
+                                                              'unshared': b['unshared'],
                                                               'bytes': b['bytes'],
                                                               'over': b['over']} for b in batches]}
         material = '\n\n'.join(text for _, text, _ in parts)

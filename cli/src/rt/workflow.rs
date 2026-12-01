@@ -1805,6 +1805,7 @@ pub struct ReviewBatch {
     pub of: usize,
     pub covers: Vec<String>,
     pub shared: Vec<String>,
+    pub unshared: Vec<String>,
     pub bytes: usize,
     pub over: bool,
     pub material: String,
@@ -1818,6 +1819,7 @@ impl ReviewBatch {
             ("of", Value::from(self.of)),
             ("covers", Value::from(self.covers.clone())),
             ("shared", Value::from(self.shared.clone())),
+            ("unshared", Value::from(self.unshared.clone())),
             ("bytes", Value::from(self.bytes)),
             ("over", Value::Bool(self.over)),
             ("material", Value::String(self.material.clone())),
@@ -1827,11 +1829,11 @@ impl ReviewBatch {
 
 /// Python's `review_batches`: the review material as explicit batches for a tool-free reviewer that cannot page.
 /// Every batch carries the brief header; the union of `covers` is every part exactly once. A file's diff and full
-/// text form one group that stays in one batch whenever it fits; a part larger than a batch gets a batch of its
-/// own (marked `over`) rather than being cut. A batch holding a candidate file, and still within cap, may then get
+/// text form an indivisible group; a group larger than a batch gets a batch of its own (marked `over`)
+/// rather than being cut. A batch holding a candidate file, and still within cap, may then get
 /// read-only copies (`shared`, never `covers`) of the task-wide material/extras and of fixtures related by a
 /// textual whole-name match (`mentions`), each only while the batch stays within cap. The relation can miss and
-/// can over-match; it is not dependency resolution.
+/// can over-match; it is not dependency resolution. Related copies that cannot fit are listed in `unshared`.
 pub fn review_batches(spec: &Value, files: &Files, rationale: &Value, observed: &[Value], cap: usize,
                       extra: &[(String, String)]) -> Result<Vec<ReviewBatch>> {
     let parts = material_parts(spec, files, rationale, observed, extra)?;
@@ -1864,15 +1866,8 @@ pub fn review_batches(spec: &Value, files: &Files, rationale: &Value, observed: 
             batches.push(std::mem::take(&mut current));
             used = fresh;
         }
-        for p in unit {
-            let size = p.text.len() + 2;
-            if !current.is_empty() && used + size > cap {
-                batches.push(std::mem::take(&mut current));
-                used = fresh;
-            }
-            current.push(p);
-            used += size;
-        }
+        current.extend(unit);
+        used += size;
     }
     batches.push(current);
     let of = batches.len();
@@ -1882,7 +1877,8 @@ pub fn review_batches(spec: &Value, files: &Files, rationale: &Value, observed: 
         let mut used = marker.len() + 2 + header.len() + batch.iter().map(|p| p.text.len() + 2).sum::<usize>();
         let file_parts: Vec<&&MaterialPart> = batch.iter().filter(|p| p.name.starts_with("file:")).collect();
         let mut shared: Vec<&MaterialPart> = Vec::new();
-        if !file_parts.is_empty() && used <= cap {
+        let mut unshared: Vec<String> = Vec::new();
+        if !file_parts.is_empty() {
             let stems: Vec<String> = file_parts.iter().map(|p| name_stem(&after_colon(&p.name)).to_string()).collect();
             for p in &rest {
                 if batch.iter().any(|q| q.name == p.name) || (p.kind != "fixed" && p.kind != "fixture") {
@@ -1892,9 +1888,13 @@ pub fn review_batches(spec: &Value, files: &Files, rationale: &Value, observed: 
                 let related = p.kind == "fixed"
                     || file_parts.iter().any(|f| mentions(&f.text, name_stem(&own)))
                     || stems.iter().any(|stem| mentions(&p.text, stem));
-                if related && used + p.text.len() + 2 <= cap {
-                    shared.push(p);
-                    used += p.text.len() + 2;
+                if related {
+                    if used + p.text.len() + 2 <= cap {
+                        shared.push(p);
+                        used += p.text.len() + 2;
+                    } else {
+                        unshared.push(p.name.clone());
+                    }
                 }
             }
         }
@@ -1909,6 +1909,7 @@ pub fn review_batches(spec: &Value, files: &Files, rationale: &Value, observed: 
             of,
             covers,
             shared: shared.iter().map(|p| p.name.clone()).collect(),
+            unshared,
             bytes: material.len(),
             over: material.len() > cap,
             material,

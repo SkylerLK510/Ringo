@@ -715,6 +715,16 @@ class StructuredTest(unittest.TestCase):
         m2 = context.build(repo2, b2, git(repo2, 'rev-parse', 'HEAD').strip(), mode='structured')
         self.assertIn('Enclosing units shown line by line with long lines cut (not their exact text):\n- none\n', m2)
 
+    def test_lone_cr_falls_back_without_losing_the_git_changed_line(self):
+        old = structured_source().replace('def target(', '\rdef target(')
+        new = old.replace('    total = 0  # edited here', '    total = 1  # edited here')
+        self.assertIsNone(context.python_units(new, {line_of(new, '# edited here')}))
+        repo, base, head = self.repo({'big.py': old}, {'big.py': new})
+        material = context.build(repo, base, head, mode='structured')
+        self.assertIn('lone CR makes AST and git line coordinates differ; windowed', material)
+        shown = section(material, 'big.py (after the change)').split('--- outline ---')[0]
+        self.assertIn(f"{line_of(new, '# edited here')}:     total = 1  # edited here", shown)
+
     def test_auto_never_picks_structured_and_the_other_modes_are_unchanged(self):
         old = structured_source()
         new = old.replace('    total = 0  # edited here', '    total = 1  # edited here')

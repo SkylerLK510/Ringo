@@ -40,6 +40,7 @@ class ContinuityTest(unittest.TestCase):
             self.assertTrue(argv[0] in ("cargo", sys.executable), argv)
             if argv[0] == "cargo":
                 self.assertIn("--locked", argv)
+                self.assertIn("--offline", argv)
                 self.assertIn("--all-features", argv)
 
     def test_a_failing_exit_fails_its_contract_and_the_run_and_keeps_the_output_tail(self):

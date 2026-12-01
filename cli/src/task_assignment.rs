@@ -16,6 +16,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const ASSIGNMENT_SCHEMA_VERSION: u32 = 1;
+// Text changes get a new immutable identity without invalidating readable legacy records.
+const ASSIGNMENT_RENDERER_VERSION: u32 = 2;
 pub const DEFAULT_CONTEXT_BUDGET: usize = 32 * 1024;
 const MAX_CLAIM_BYTES: usize = 4 * 1024;
 
@@ -172,6 +174,18 @@ pub struct PreparedAssignment {
     pub text: String,
 }
 
+/// Rendered but unpublished: a caller can admit the complete prompt before exposing evidence or a grant.
+#[derive(Clone, Debug)]
+pub struct StagedAssignment {
+    task: Task,
+    prepared: PreparedAssignment,
+    record: AssignmentRecord,
+    registrations: Vec<Registration>,
+}
+impl StagedAssignment {
+    pub fn prepared(&self) -> &PreparedAssignment { &self.prepared }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AssignmentRecord {
@@ -238,18 +252,18 @@ impl AssignmentStore {
     /// Prepare and persist an immutable assignment before dispatch. `native_thread` is the existing provider thread;
     /// `None` always forces a complete fresh-thread assignment even if this agent had earlier cursors.
     pub fn prepare(&self, task: &Task, agent: &str, native_thread: Option<&str>, policy: ContextPolicy) -> Result<Option<PreparedAssignment>> {
-        self.assemble(task, agent, native_thread, policy, true)
+        self.stage(task, agent, native_thread, policy)?.map(|draft| self.publish(draft)).transpose()
     }
 
     /// The exact UTF-8 bytes `prepare` would render for this thread now (0 when it would send nothing), without
     /// persisting an assignment, publishing an evidence identity or touching a cursor. Snapshot bytes may be staged
     /// in the private content-addressed cache, as any preparation stages them; they stay undiscoverable. No model call.
     pub fn measure(&self, task: &Task, agent: &str, native_thread: Option<&str>, policy: ContextPolicy) -> Result<usize> {
-        Ok(self.assemble(task, agent, native_thread, policy, false)?.map_or(0, |prepared| prepared.text.len()))
+        Ok(self.stage(task, agent, native_thread, policy)?.map_or(0, |draft| draft.prepared.text.len()))
     }
 
-    fn assemble(&self, task: &Task, agent: &str, native_thread: Option<&str>, policy: ContextPolicy, persist: bool)
-                -> Result<Option<PreparedAssignment>> {
+    pub fn stage(&self, task: &Task, agent: &str, native_thread: Option<&str>, policy: ContextPolicy)
+                -> Result<Option<StagedAssignment>> {
         self.check_task(task)?;
         if agent.is_empty() || agent.len() > 128 {
             return Err(AssignmentError::Io("an assignment agent name must be 1-128 bytes".into()));
@@ -264,7 +278,7 @@ impl AssignmentStore {
         let base_id = baseline.as_ref().map(|(cursor, _)| cursor.assignment_id.clone());
         let base_revision = baseline.as_ref().map(|(_, record)| record.manifest.task_revision);
         let identity = serde_json::json!({
-            "schema": ASSIGNMENT_SCHEMA_VERSION, "repository": self.repository, "task": task.id,
+            "schema": ASSIGNMENT_SCHEMA_VERSION, "renderer": ASSIGNMENT_RENDERER_VERSION, "repository": self.repository, "task": task.id,
             "task_revision": task.revision, "agent": agent, "kind": kind, "base": base_id,
             "budget": policy.budget_bytes, "state": state,
         });
@@ -347,12 +361,6 @@ impl AssignmentStore {
         {
             return Ok(None);
         }
-        if !persist {
-            return Ok(Some(PreparedAssignment { manifest, text }));
-        }
-        // Only now, past every budget check, does an evidence ID become discoverable. A preparation that failed
-        // above leaves at most a reusable content-addressed cache: no assignment, no cursor, no evidence grant.
-        self.evidence.publish(task, &staged)?;
         // The cumulative grant this assignment and its acknowledged chain have told this agent about. Persisting it
         // keeps a long-lived thread's scoped reads one record deep instead of an unbounded manifest walk.
         let mut grant: BTreeSet<String> = BTreeSet::new();
@@ -371,11 +379,19 @@ impl AssignmentStore {
             }
         }
         let prepared = PreparedAssignment { manifest: manifest.clone(), text: text.clone() };
-        self.persist(&AssignmentRecord {
+        let record = AssignmentRecord {
             schema_version: ASSIGNMENT_SCHEMA_VERSION, repository: self.repository.clone(), task_id: task.id.clone(),
             manifest, state, text, grant: Some(grant.into_iter().collect()),
-        })?;
-        Ok(Some(prepared))
+        };
+        Ok(Some(StagedAssignment { task: task.clone(), prepared, record, registrations: staged }))
+    }
+
+    /// Publish exactly the staged text after the host admits its complete prompt. No cursor is advanced.
+    pub fn publish(&self, draft: StagedAssignment) -> Result<PreparedAssignment> {
+        self.check_task(&draft.task)?;
+        self.evidence.publish(&draft.task, &draft.registrations)?;
+        self.persist(&draft.record)?;
+        Ok(draft.prepared)
     }
 
     /// Advance a native thread only on provider activity, never on spawn or process exit. A stale acknowledgement
@@ -552,19 +568,23 @@ impl AssignmentStore {
             let entry = entry.map_err(|e| AssignmentError::Io(e.to_string()))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             // only task folders (`t-<24 hex>`); anything else here is not Ringo's and is left alone
-            if name.len() == 26 && name.starts_with("t-") && name[2..].bytes().all(|b| b.is_ascii_hexdigit())
-                && entry.file_type().is_ok_and(|t| t.is_dir())
-            {
+            if name.len() == 26 && name.starts_with("t-") && name[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
+                let kind = entry.file_type().map_err(|e| AssignmentError::Io(e.to_string()))?;
+                if !kind.is_dir() {
+                    return Err(AssignmentError::Io(format!("{}: expected a task directory", entry.path().display())));
+                }
                 task_ids.push(name);
             }
         }
         task_ids.sort();
         for task_id in task_ids {
             let path = self.cursor_path_for(&task_id, agent, native_thread);
-            if fs::symlink_metadata(&path).is_err() {
-                continue;
-            }
             let lock = self.lock_cursors_for(&task_id)?;
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {},
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(AssignmentError::Io(format!("{}: {e}", path.display()))),
+            }
             match fs::remove_file(&path) {
                 Ok(()) => removed += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -983,6 +1003,54 @@ mod tests {
         assert_eq!(first.manifest.kind, AssignmentKind::Full);
         assert!(first.manifest.allowed_operations.is_empty(), "host policy grants no mutation");
         assert!(first.text.contains("read-only task and evidence tools"), "{}", first.text);
+    }
+
+    #[test]
+    fn staged_assignments_publish_nothing_until_admitted_and_use_a_versioned_renderer() {
+        let temp = Temp::new("staged-renderer");
+        let task = rich_task(&temp);
+        let store = assignment(&temp, &task);
+        let draft = store.stage(&task, "codex", None, ContextPolicy::bounded()).unwrap().unwrap();
+        let id = draft.prepared.manifest.assignment_id.clone();
+        assert!(!store.assignment_path(&task.id, &id).unwrap().exists());
+        assert!(store.allowed_evidence(&task, &id).unwrap().is_none());
+        // Simulate the pre-change immutable record: same schema/state, no renderer in its identity.
+        let mut legacy = draft.record.clone();
+        let identity = serde_json::json!({
+            "schema": ASSIGNMENT_SCHEMA_VERSION, "repository": store.repository, "task": task.id,
+            "task_revision": task.revision, "agent": "codex", "kind": AssignmentKind::Full, "base": null,
+            "budget": DEFAULT_CONTEXT_BUDGET, "state": legacy.state,
+        });
+        let old_id = format!("a-{}", &hex(&Sha256::digest(serde_json::to_vec(&identity).unwrap()))[..24]);
+        assert_ne!(old_id, id);
+        legacy.manifest.assignment_id = old_id.clone();
+        legacy.text = render(&legacy.manifest).replace(
+            "through Ringo's host gateway (`ringo tools`: discover, task_read, evidence_read, evidence_search, batch_read). Evidence IDs name immutable snapshots, never file paths; a search covers one snapshot, and no match there means only that. A read-only batch makes no model calls.",
+            "through Ringo's host gateway (discover, task_read, evidence_read, batch_read). Evidence IDs name immutable snapshots, never file paths, and a read-only batch makes no model calls.");
+        legacy.manifest.assignment_bytes = legacy.text.len();
+        store.persist(&legacy).unwrap();
+        let old_bytes = fs::read(store.assignment_path(&task.id, &old_id).unwrap()).unwrap();
+        store.acknowledge(&task, "codex", "legacy-thread", &old_id).unwrap();
+        let prepared = store.publish(draft).unwrap();
+        assert_eq!(prepared.manifest.assignment_id, id);
+        assert_eq!(store.load_assignment(&task, &old_id).unwrap().text, legacy.text);
+        assert_eq!(fs::read(store.assignment_path(&task.id, &old_id).unwrap()).unwrap(), old_bytes);
+        assert!(store.prepare(&task, "codex", Some("legacy-thread"), ContextPolicy::bounded()).unwrap().is_none());
+        store.invalidate_thread("codex", "legacy-thread").unwrap();
+        assert_eq!(store.prepare(&task, "codex", Some("legacy-thread"), ContextPolicy::bounded()).unwrap().unwrap().manifest.assignment_id, id);
+    }
+
+    #[test]
+    fn invalidation_propagates_a_non_directory_cursor_component_instead_of_skipping_it() {
+        let temp = Temp::new("invalidate-metadata");
+        let task = rich_task(&temp);
+        let store = assignment(&temp, &task);
+        let dir = store.dir.join(&task.id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cursors"), "not a directory").unwrap();
+        assert!(store.invalidate_thread("codex", "thread").is_err());
+        fs::remove_file(dir.join("cursors")).unwrap();
+        assert_eq!(store.invalidate_thread("codex", "thread").unwrap(), 0);
     }
 
     #[test]

@@ -240,6 +240,8 @@ fn run_set(set: Set) -> Run {
     };
     let mut session = Session::with_state_home(&project, &state, &home)
         .map_err(|e| (json!({"outcome": "refused", "reason": format!("no session: {e}")}), set.record.clone()))?;
+    session.prompt_ceiling = None;
+    session.prompt_ceiling_error = None;
     session.mode = mode;
     session.tier = tier;
     if let Some(path) = &set.policy {

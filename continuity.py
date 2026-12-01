@@ -1,6 +1,7 @@
 """Offline contract check for Ringo's context-continuity work: runs the real focused tests, reports per contract.
 
-No model, provider, network or Ringo call is made, and nothing is installed. Each contract names existing Python
+No model, provider, network or Ringo call is made, and nothing is installed. Cargo runs with --offline and
+--locked: populate its dependency cache beforehand; a missing dependency is a failed check. Each contract names existing Python
 unittest ids and Rust test names, and passes only when every one of its commands exits 0 and every named Rust test
 is reported as run and passed. A filter that matches nothing is a failure, not a pass. Exit status: 0 when every
 contract passes, 1 when any fails, 2 for a usage error such as a report destination inside the repository.
@@ -30,12 +31,13 @@ CONTRACTS = {
             "a_compaction_before_delivery_is_never_acknowledged_and_a_subagents_compaction_changes_nothing",
             "a_restarted_shell_cannot_acknowledge_from_a_provider_total_it_never_observed",
             "a_compacted_conversation_goes_on_instead_of_starting_fresh",
+            "a_manual_claude_compaction_without_init_or_assignment_still_refreshes_its_thread",
         ]),
         ("rust", ["--lib"], [
             "a_native_compaction_makes_the_next_assignment_on_the_same_thread_a_full_refresh",
             "codex_compactions_reset_context_without_resetting_consumption",
-            "a_queued_compaction_checks_its_conversation_again",
         ]),
+        ("rust", ["--bin", "ringo"], ["a_queued_compaction_checks_its_conversation_again"]),
         ("rust", ["--test", "gate_scenarios"], [
             "claude_compact_is_an_exact_control_command_even_with_an_instruction_policy",
         ]),
@@ -52,6 +54,8 @@ CONTRACTS = {
     "required-overflow-unicode-assembly-bounds": [
         ("rust", ["--lib"], [
             "required_overflow_fails_before_an_assignment_is_persisted_and_never_cuts_unicode",
+            "staged_assignments_publish_nothing_until_admitted_and_use_a_versioned_renderer",
+            "invalidation_propagates_a_non_directory_cursor_component_instead_of_skipping_it",
             "large_optional_job_history_stays_bounded_with_evidence_omissions_and_whole_required_state",
             "the_anchor_and_the_record_share_one_bound_and_the_anchor_points_at_the_assignment_instead_of_copying_it",
             "unicode_diffs_and_repeated_restarts_share_the_record_budget",
@@ -95,7 +99,7 @@ def command(check):
     if check[0] == "python":
         return [sys.executable, "-m", "unittest", "-v", *check[1]], []
     _, target, names = check
-    return (["cargo", "test", "--manifest-path", os.path.join("cli", "Cargo.toml"), "--locked", "--all-features",
+    return (["cargo", "test", "--manifest-path", os.path.join("cli", "Cargo.toml"), "--locked", "--offline", "--all-features",
              *target, "--", *names], list(names))
 
 

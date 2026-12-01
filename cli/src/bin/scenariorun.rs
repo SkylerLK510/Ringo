@@ -140,6 +140,8 @@ fn run() -> Result<Value, String> {
     }
     let new_session = || -> Result<Session, String> {
         let mut s = Session::with_state_home(&project, &state, &home)?;
+        s.prompt_ceiling = None;
+        s.prompt_ceiling_error = None;
         s.mode = Mode::Read;
         if let Some(socket) = &broker { s.set_trial_broker(socket.clone()); }
         else { s.programs.insert(agent, program.clone()); }

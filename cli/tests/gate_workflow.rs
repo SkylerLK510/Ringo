@@ -1170,11 +1170,7 @@ fn review_batches_match_python() {
         for p in parts.iter().filter(|p| p.kind == "diff") {
             let file = format!("file:{}", &p.name[5..]);
             let home = |n: &str| batches.iter().position(|b| b.covers.iter().any(|c| c == n)).unwrap();
-            let fits = p.text.len() + parts.iter().find(|q| q.name == file).unwrap().text.len() + 4
-                + parts[0].text.len() + 2 + 31 <= cap;
-            if fits {
-                assert_eq!(home(&p.name), home(&file), "a diff that fits with its file stays with it");
-            }
+            assert_eq!(home(&p.name), home(&file), "a diff and its file are indivisible, including over cap");
         }
     }
 }
