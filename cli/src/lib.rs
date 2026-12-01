@@ -1234,9 +1234,9 @@ fn private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Git for Windows rejects a verbatim prefix when it appends `/.git` to a worktree destination. Preserve the
-/// absolute drive/UNC path, and translate only that argument at the Git boundary (never arbitrary file content).
-fn git_worktree_target(path: &str) -> std::borrow::Cow<'_, str> {
+/// Git for Windows rejects verbatim prefixes in worktree destinations and patch filenames. Preserve the
+/// absolute drive/UNC path, and translate only filesystem arguments at the Git boundary (never file content).
+fn git_path_text(path: &str) -> std::borrow::Cow<'_, str> {
     if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
         return std::borrow::Cow::Owned(format!(r"\\{unc}"));
     }
@@ -1252,8 +1252,11 @@ fn git_worktree_target(path: &str) -> std::borrow::Cow<'_, str> {
 /// The git command's stdout exactly as written (a patch must stay byte-for-byte intact).
 fn run_git(mut cmd: Command, args: &[&str]) -> Result<Vec<u8>, String> {
     for (index, arg) in args.iter().enumerate() {
-        if cfg!(windows) && index == 3 && args.starts_with(&["worktree", "add", "--detach"]) {
-            cmd.arg(&*git_worktree_target(arg));
+        let path_argument = (index == 3 && (args.starts_with(&["worktree", "add", "--detach"])
+            || args.starts_with(&["worktree", "remove", "--force"])))
+            || (args.first() == Some(&"apply") && index > 0 && index + 1 == args.len());
+        if cfg!(windows) && path_argument {
+            cmd.arg(&*git_path_text(arg));
         } else {
             cmd.arg(arg);
         }
@@ -6716,11 +6719,11 @@ mod tests {
     }
 
     #[test]
-    fn git_worktree_destinations_preserve_drive_and_unc_paths_without_verbatim_prefixes() {
-        assert_eq!(git_worktree_target(r"\\?\C:\Users\owner\state\job\wt"), r"C:\Users\owner\state\job\wt");
-        assert_eq!(git_worktree_target(r"\\?\UNC\server\share\job\wt"), r"\\server\share\job\wt");
+    fn git_filesystem_arguments_preserve_drive_and_unc_paths_without_verbatim_prefixes() {
+        assert_eq!(git_path_text(r"\\?\C:\Users\owner\state\job\wt"), r"C:\Users\owner\state\job\wt");
+        assert_eq!(git_path_text(r"\\?\UNC\server\share\job\wt"), r"\\server\share\job\wt");
         for path in [r"C:\ordinary\wt", r"\\server\share\wt", "/tmp/wt", r"\\?\Volume{opaque}\wt", "relative"] {
-            assert_eq!(git_worktree_target(path), path);
+            assert_eq!(git_path_text(path), path);
         }
     }
 
