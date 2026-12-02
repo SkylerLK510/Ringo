@@ -2715,6 +2715,240 @@ fn the_usage_record_says_what_its_counts_are_of_and_keeps_a_turn_that_reported_n
     assert_eq!(s.used_since(86_400).0.get("claude").map(|t| t.total()), Some(11), "/usage sums what was counted");
 }
 
+/// How a run of `observed_scenario` treats the decision ledger.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ledger { On, Off, Denied }
+
+/// Offline: fake agents through the real session, no model and no measure of quality. New, resumed, fresh, compacted
+/// and restarted turns with a task selected. Returns what each turn was sent and did, with this run's own paths and
+/// ids named alike, then the usage rows less what differs by run, then every decision as the ledger joins it.
+fn observed_scenario(r: &Path, ledger: Ledger) -> (Vec<String>, Vec<serde_json::Value>, Vec<ringo_cli::decision_ledger::Joined>) {
+    let name = format!("observed-{ledger:?}");
+    // a run that resumes nothing is a conversation of its own: s-1, then s-2; a version probe is no run
+    let talks = CLAUDE_TALKS.replace("#!/bin/sh\n", "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n").replace("head -n 1", "echo run >> \"$0.runs\"\nn=$(cat \"$0.news\" 2>/dev/null || echo 0)\n\
+        grep -q -x -e --resume \"$0.argv\" || { n=$((n+1)); echo $n > \"$0.news\"; }\nhead -n 1")
+        .replace("\"session_id\":\"s-1\"", "\"session_id\":\"s-'$n'\"");
+    let claude = fake(&root(), &format!("claude-{name}"), &talks);
+    let codex = fake(&root(), &format!("codex-{name}"), &codex_compacting());
+    let state = root().join(format!("{name}-state"));
+    let open = || {
+        let mut s = Session::with_state_home(r, &state, &state).unwrap();
+        s.programs.insert(agent("claude"), claude.clone());
+        s.programs.insert(agent("codex"), codex.clone());
+        s.codex_home = root().join("codex-home-observed");
+        s.context_mode = ringo_cli::context_policy::Mode::Static;
+        s.observe_decisions = ledger != Ledger::Off;
+        s
+    };
+    let mut s = open();
+    let store = s.task_store().unwrap();
+    let mut task = store.create("observed-create", "Observe without touching").unwrap();
+    task = store.update(&task.id, task.revision, "observed-c1", TaskUpdate::AddConstraint("Never drop rollback.".into())).unwrap();
+    s.select_task(&task.id).unwrap();
+    let (mut trace, mut decisions) = (Vec::new(), Vec::new());
+    let turns = [("claude", "begin"), ("claude", "owner words GROW"), ("claude", "next"), ("claude", "after"),
+                 ("codex", "start"), ("codex", "work COMPACT"), ("restart", ""), ("codex", "go on"),
+                 ("codex", "unchanged"), ("claude", "go on")];
+    for (who, text) in turns {
+        if who == "restart" {
+            let kept = s.keep(None).unwrap();
+            drop(s);
+            s = open();
+            s.go_on(&kept).unwrap();
+            continue;
+        }
+        if text == "owner words GROW" {
+            task = store.update(&task.id, task.revision, "observed-c2", TaskUpdate::AddConstraint("Keep the API stable.".into())).unwrap();
+        }
+        if text.ends_with("COMPACT") {
+            fs::write(format!("{}.after", codex.display()), CODEX_COMPACTED).unwrap();
+        }
+        if ledger == Ledger::Denied {
+            // where the ledger's file would be is a directory: it can be neither opened nor written
+            fs::create_dir_all(s.dir.join("jobs").join((s.jobs.len() + 1).to_string()).join("decisions.jsonl")).unwrap();
+        }
+        let id = said(&mut s, who, text);
+        let job = s.job(id).unwrap();
+        let (sent, resumed) = if who == "claude" { claude_heard(&claude) } else {
+            (turn_text(&codex), threads(&codex).last().unwrap()["method"] == "thread/resume")
+        };
+        trace.push(format!("{who} {text} resumed={resumed} status={:?} reply={} tokens={:?} compactions={} cursors={}\n{sent}",
+                           job.status, job.reply(), job.tokens, job.compactions, cursor_files(&state, &task.id).len())
+            .replace(&s.dir.display().to_string(), "SHELL").replace(&task.id, "TASK"));
+        let found = ringo_cli::decision_ledger::read(&job.dir);
+        for d in &found {
+            let row = usage_rows(&state).into_iter().find(|u| u["job"].as_str() == job.dir.to_str()).unwrap();
+            assert_eq!(row["decision_id"], d.planned["decision_id"], "the usage row joins its own decision");
+            let end = d.end.as_ref().expect("the turn ended");
+            assert_eq!(end["decision_id"], d.planned["decision_id"]);
+            assert_eq!(end["task"], serde_json::json!({"id": task.id, "revision": task.revision}));
+            let raw = fs::read_to_string(job.dir.join("decisions.jsonl")).unwrap();
+            for private in ["owner words", "Never drop", "Observe without", "\"s-1\"", "\"s-2\"", "\"t-1\"", r.to_str().unwrap()] {
+                assert!(!raw.contains(private), "{private}: {raw}");
+            }
+        }
+        decisions.extend(found);
+    }
+    for (program, file, calls) in [(&claude, "runs", 5), (&codex, "args", 4)] {
+        let runs = fs::read_to_string(format!("{}.{file}", program.display())).unwrap().lines().count();
+        assert_eq!(runs, calls, "one program run a turn");
+    }
+    let rows = usage_rows(&state).into_iter().map(|mut u| {
+        let o = u.as_object_mut().unwrap();
+        for key in ["at", "job", "ttft_ms", "host_slept_s"] {
+            o.remove(key);
+        }
+        u
+    }).collect();
+    (trace, rows, decisions)
+}
+
+#[test]
+fn observing_decisions_changes_nothing_a_turn_sends_or_does_and_joins_its_usage() {
+    let r = repo("observed");
+    let (trace, rows, decisions) = observed_scenario(&r, Ledger::On);
+    let (off_trace, off_rows, off_decisions) = observed_scenario(&r, Ledger::Off);
+    let (denied_trace, denied_rows, denied_decisions) = observed_scenario(&r, Ledger::Denied);
+    assert_eq!(trace, off_trace, "unobserved: the same prompts, resumes, acknowledgements, replies and counts");
+    assert_eq!(trace, denied_trace, "a ledger that cannot be written changes nothing either");
+    let joinless = |rows: Vec<serde_json::Value>| rows.into_iter().map(|mut u| {
+        u.as_object_mut().unwrap().remove("decision_id");
+        u
+    }).collect::<Vec<_>>();
+    assert!(off_rows.iter().all(|u| u.get("decision_id").is_none()));
+    assert_eq!(rows.iter().filter(|u| u.get("decision_id").is_some()).count(), 7, "nine turns, two of them new conversations");
+    assert_eq!(joinless(rows.clone()), joinless(off_rows.clone()));
+    assert_eq!(joinless(denied_rows), joinless(off_rows));
+    assert!(off_decisions.is_empty() && denied_decisions.is_empty());
+    // the scenario did what it names
+    assert!(trace[1].contains("Kind: delta") && trace[1].contains("Keep the API stable."), "{}", trace[1]);
+    assert!(trace[2].contains("resumed=false") && trace[2].contains("Kind: full") && trace[2].contains("Never drop rollback."), "{}", trace[2]);
+    assert!(trace[5].contains("compactions=1"), "{}", trace[5]);
+    assert!(trace[6].contains("resumed=true") && trace[6].contains("Kind: full"), "the compaction's refresh: {}", trace[6]);
+    assert!(!trace[7].contains("RINGO TASK ASSIGNMENT"), "{}", trace[7]);
+    let selected: Vec<&str> = decisions.iter().map(|d| d.planned["selected"].as_str().unwrap()).collect();
+    assert_eq!(selected, ["resume", "fresh", "resume", "resume", "resume", "resume", "resume"]);
+    for d in &decisions {
+        let end = d.end.as_ref().unwrap();
+        assert_eq!((end["outcome"].as_str(), end["requested"].as_str()), (Some("done"), d.planned["selected"].as_str()));
+        assert_eq!((end["delivered"].as_bool(), &end["observed"]), (Some(true), &d.planned["selected"]));
+        assert_eq!(d.planned["policy_revision"], ringo_cli::context_policy::REVISION);
+        assert_eq!(d.planned["repo_scope"], decisions[0].planned["repo_scope"], "one repository, one scope");
+        assert_eq!((d.planned["mode"].as_str(), d.planned["control"].as_str()), (Some("static"), Some("static")));
+        assert!(end.get("quality").is_none() && end.get("success").is_none());
+    }
+    assert_eq!(decisions[1].planned["signals"]["context_fill"].as_u64(), Some(70_005));
+    // the record alone: less than the usage row's count, which includes the text around it
+    let fresh = rows.iter().find(|u| u["decision_id"] == decisions[1].planned["decision_id"]).unwrap();
+    assert!(decisions[1].planned["record_inline_bytes"].as_u64().is_some_and(|n| n > 0 && n < fresh["record_inline_bytes"].as_u64().unwrap()));
+    assert!(decisions[0].planned["record_inline_bytes"].is_null());
+    assert_eq!(decisions[3].end.as_ref().unwrap()["native_compactions"], 1);
+}
+
+#[test]
+fn a_decisions_end_says_how_the_process_ended_and_claims_nothing_more() {
+    let r = repo("decision-ends");
+    let state = root().join("decision-ends-state");
+    let claude = fake(&root(), "claude-decision-ends", CLAUDE_TALKS);
+    let mut s = Session::with_state_home(&r, &state, &state).unwrap();
+    s.context_mode = ringo_cli::context_policy::Mode::Static;
+    s.programs.insert(agent("claude"), claude.clone());
+    let only = |s: &Session, id: usize| {
+        let mut found = ringo_cli::decision_ledger::read(&s.job(id).unwrap().dir);
+        assert_eq!(found.len(), 1);
+        found.remove(0)
+    };
+    let none = |s: &Session, id: usize| assert!(!s.job(id).unwrap().dir.join("decisions.jsonl").exists());
+    let row = |s: &Session, id: usize| usage_rows(&state).into_iter().find(|u| u["job"].as_str() == s.job(id).unwrap().dir.to_str());
+    // nothing to resume, a manual compaction, an edits job of its own: no decision
+    let first = said(&mut s, "claude", "begin");
+    none(&s, first);
+    let compact = said(&mut s, "claude", "/compact");
+    none(&s, compact);
+    let write = s.launch_agent(agent("claude"), true, "edit").unwrap();
+    wait(&mut s, write);
+    none(&s, write);
+    // a program that cannot start
+    let broken = root().join("claude-decision-ends-broken");
+    fs::write(&broken, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&broken, fs::Permissions::from_mode(0o644)).unwrap();
+    s.programs.insert(agent("claude"), broken);
+    assert!(s.launch_agent(agent("claude"), false, "one").is_err());
+    let failed = s.jobs.last().unwrap().id;
+    let d = only(&s, failed);
+    let end = d.end.unwrap();
+    assert_eq!((end["outcome"].as_str(), end["process"].as_str(), end["requested"].as_str()),
+               (Some("never_dispatched"), Some("failed"), Some("resume")));
+    assert_eq!((end["usage"]["row"].as_str(), end["usage"]["counts"].as_str(), end["conversation"].as_str()),
+               (Some("none"), Some("unknown"), Some("unknown")));
+    assert!(end["delivered"] == false && end["observed"].is_null());
+    assert!(row(&s, failed).is_none());
+    // a process that dies: it started, and that is all that is known
+    s.programs.insert(agent("claude"), fake(&root(), "claude-decision-dies", "#!/bin/sh\nhead -n 1 >/dev/null\nexit 1\n"));
+    let died = s.launch_agent(agent("claude"), false, "one").unwrap();
+    assert!(matches!(wait(&mut s, died), Status::Failed(_)));
+    let retry = only(&s, died);
+    assert_ne!(retry.planned["decision_id"], d.planned["decision_id"], "a retry is its own attempt");
+    let end = retry.end.unwrap();
+    assert!(end["outcome"] == "failed" && end["delivered"] == false && end["observed"].is_null(), "{end}");
+    // planned before dispatch, incomplete until it ends; then stopped, with no count
+    s.programs.insert(agent("claude"), fake(&root(), "claude-decision-sleeps", "#!/bin/sh\nhead -n 1 >/dev/null\nexec sleep 30\n"));
+    let stopped = s.launch_agent(agent("claude"), false, "two").unwrap();
+    assert_eq!(only(&s, stopped).end, None);
+    s.kill(stopped).unwrap();
+    assert_eq!(wait(&mut s, stopped), Status::Cancelled);
+    let end = only(&s, stopped).end.unwrap();
+    assert_eq!((end["outcome"].as_str(), end["usage"]["row"].as_str(), end["usage"]["counts"].as_str()),
+               (Some("cancelled"), Some("none"), Some("unknown")));
+    assert!(end["delivered"] == false && end["observed"].is_null(), "{end}");
+    // ends well and reports no count: done is the process's word, the usage unknown, never zero
+    s.programs.insert(agent("claude"), fake(&root(), "claude-decision-silent", "#!/bin/sh\nhead -n 1 >/dev/null\n\
+        echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-2\",\"apiKeySource\":\"none\",\"model\":\"claude-test-1\"}'\n\
+        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}'\n"));
+    let silent = said(&mut s, "claude", "three");
+    let d = only(&s, silent);
+    let end = d.end.unwrap();
+    assert_eq!((end["outcome"].as_str(), end["usage"]["row"].as_str(), end["usage"]["counts"].as_str(), end["model"].as_str()),
+               (Some("done"), Some("written"), Some("unknown"), Some("claude-test-1")));
+    assert_eq!(end["conversation"], "different", "the provider named another conversation than the one to resume");
+    // no step, reply text or count came before its end, so even a turn that ends well has no evidence of delivery
+    assert_eq!((end["requested"].as_str(), end["delivered"].as_bool(), end["observed"].as_str()),
+               (Some("resume"), Some(false), None), "what was asked and what was seen stay apart");
+    assert!(end["task"].is_null());
+    let usage = row(&s, silent).unwrap();
+    assert_eq!((usage["unknown"].as_bool(), &usage["decision_id"]), (Some(true), &d.planned["decision_id"]));
+}
+
+#[test]
+fn a_decision_is_delivered_by_provider_activity_not_by_a_created_thread() {
+    let r = repo("decision-delivery");
+    let state = root().join("decision-delivery-state");
+    let codex = fake(&root(), "codex-decision-delivery", &codex_compacting());
+    let mut s = Session::with_state_home(&r, &state, &state).unwrap();
+    s.programs.insert(agent("codex"), codex.clone());
+    s.codex_home = root().join("codex-home-decision-delivery");
+    s.context_mode = ringo_cli::context_policy::Mode::Static;
+    said(&mut s, "codex", "begin");
+    // the provider resumes the thread and creates the turn, then fails it: nothing was delivered. With a compaction of
+    // that thread before the failure, the provider did work in it.
+    for (compacted, observed) in [(false, None), (true, Some("resume"))] {
+        if compacted {
+            fs::write(format!("{}.before", codex.display()), CODEX_COMPACTED).unwrap();
+        }
+        fs::write(format!("{}.fail", codex.display()), "").unwrap();
+        let id = s.launch_agent(agent("codex"), false, "work on the parser").unwrap();
+        assert!(matches!(wait(&mut s, id), Status::Failed(_)));
+        let found = ringo_cli::decision_ledger::read(&s.job(id).unwrap().dir);
+        let end = found[0].end.as_ref().unwrap();
+        assert_eq!((end["outcome"].as_str(), end["requested"].as_str(), end["conversation"].as_str()),
+                   (Some("failed"), Some("resume"), Some("same")), "{end}");
+        assert_eq!((end["delivered"].as_bool(), end["observed"].as_str(), end["native_compactions"].as_u64()),
+                   (Some(compacted), observed, Some(compacted as u64)), "{end}");
+        let raw = fs::read_to_string(s.job(id).unwrap().dir.join("decisions.jsonl")).unwrap();
+        assert!(!raw.contains("stopped after compaction") && !raw.contains("t-1\""), "{raw}");
+    }
+}
+
 #[test]
 fn an_older_claude_that_reports_a_running_total_is_counted_once() {
     let r = repo("claude-running-total");

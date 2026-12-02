@@ -85,7 +85,8 @@ included) reads old and new lines alike.
 | `billing` | always | `subscription` for the three CLIs; `unknown` for a plain agent and a pipeline (its per-call billing is in its trace) |
 | `calls` | the job's model calls were reported | Codex and Claude report each model call; a plain agent reports none, so the key is absent, never 0 |
 | `ctx_base`, `ctx_fixed`, `ctx_carry`, `ctx_growth` | the agent's base is measured | the split below |
-| `record_inline_bytes`, `record_whole_bytes` | the turn started fresh from Ringo's record | the inline handoff text sent, and the size of `record.md` |
+| `record_inline_bytes`, `record_whole_bytes` | the turn started fresh from Ringo's record | the whole inline handoff text sent (Ringo's text around the record included), and the size of `record.md` |
+| `decision_id` | the turn's handoff decision was observed | joins the row to its [decision](#handoff-decisions) |
 | `limit` | the turn ran into a usage or rate limit, or a busy provider | `{"kind": "usage" \| "rate" \| "overloaded", "resets_at": unix seconds or null}`; the row exists even when nothing was counted (its counts are then 0) |
 | `cli_version` | the CLI named its version | Codex: from the `initialize` answer's `userAgent` (`codex_cli_rs/0.170.0 ...`); Claude: `claude_code_version` of `system/init`; agy's stream names none, so absent |
 | `ctx_first_base` | the turn began a new conversation | what its first call read beyond the text Ringo sent (input side less sent bytes / 4): this turn's own measure of the fixed base |
@@ -126,6 +127,63 @@ counting would take for a call was not one (`before_turn`, `other_turn`, `behind
 A job counts for the agent its usage row names, so an owner's own agent on the same protocol (a specialist, with its
 own base) is left out and counted as such; a job without a row falls back to its protocol. `--base` is one agent's
 base, so it needs `--agent`. It measures consumption; it makes no claim about what any change saves.
+
+## Handoff decisions
+
+When a read turn could resume an agent's conversation, the shell decides whether it does or starts fresh from Ringo's
+record ([how](SHELL.md)). It also writes down that decision, in `decisions.jsonl` in the job's own folder. This is
+observation only: nothing reads it back into a turn, no default, prompt, threshold or agent cap changed for it, it makes
+no provider call, and a row that cannot be written is dropped without failing or changing the turn. No efficiency or
+quality gain is claimed for it. (`Session::observe_decisions` is a field for tests and diagnosis, on by default; it is
+not an owner setting.) There are at most two small journal appends per observed boundary; local filesystem I/O
+can add latency, which is separate from model token use.
+
+A `planned` row is written before dispatch, a `final` row when the job ends, joined by `decision_id` (the shell's folder
+and the job's number; a retry is a job with its own). The id is local to one state root. When combining roots,
+join on the existing usage row's `job` reference plus `decision_id`, not the id alone.
+
+| Key (`planned`) | Meaning |
+|---|---|
+| `policy_revision` | the revision of the cost model's formula and assumed parameters. Never pool rows of different ones; the number is a label, not evidence |
+| `repo_scope` | SHA-256 of the repository's path, to group rows of one repository without storing the path. It is local, and a guessed path can be checked against it: not anonymization |
+| `agent`, `mode`, `control`, `eligible` | `control` is what decided: `pinned`, `off`, `size_only`, `static` or `adaptive` |
+| `proposal` | the cost model's verdict (`saving_est` is an estimate); with `shadow: true` it decided nothing |
+| `selected`, `refused` | what Ringo chose, and why a wanted fresh start was not chosen (`half_size`, `no_record`) |
+| `signals` | what was known when deciding. `*_est` are estimates and `cache_ttl_assumed_s` is an assumption, not measurements |
+| `record_inline_bytes`, `record_whole_bytes` | on a fresh start, the record as sent, and whole. Unlike the usage row's key of the same name, the first leaves out Ringo's text around the record |
+
+| Key (`final`) | Meaning |
+|---|---|
+| `outcome`, `process` | how the process ended (`done`, `failed`, `cancelled`); `outcome` is `never_dispatched` when none started. `done` says nothing about the reply's quality or whether the task is complete |
+| `selected`, `requested` | the planned choice again, and what the launch asked the CLI for |
+| `delivered` | the provider acted, counted new usage or compacted the turn's root conversation. A process, conversation or turn that was only created is not delivery. `false` means no such evidence was seen, even for a `done` turn that reported only its end |
+| `observed` | `resume` or `fresh`: whether the delivered turn ran in the conversation it could resume; `null` unless it was delivered and the provider named its root conversation |
+| `conversation` | the conversation the provider named against that one (`same`, `different`, `unknown`), delivered or not |
+| `usage` | whether the usage row was written, and whether its counts were `reported`, `partial` or `unknown` |
+| `task` | the selected task's id and revision, when one is selected |
+| `model`, `cli_version`, `native_compactions` | as the provider reported them; `null` model or version when it did not. A compaction in place keeps the conversation, so it stays `resume` |
+
+`null` is unknown, never zero. A planned row without a final one is incomplete (still running, or its end was not
+written): report it as missing outcome coverage, not a failure or zero usage. Exclude it only from comparisons that
+require an observed outcome; keep missing cases and their known usage visible in the coverage denominator.
+The reader skips a malformed row or one of another schema, and
+leaves out an id that was planned or ended twice, or ended before it was planned. No row holds a prompt, a reply, a
+failure's text, a raw path or a conversation id.
+
+Not covered: an ordinary new conversation (nothing to resume, so no choice), a manual `/compact`, and edit (write) jobs.
+Their absence is not a decision to resume.
+
+The offline smoke test runs fake agents through the real session with observing on, off and unwritable, and compares
+the prompts, actions, replies and usage:
+
+```
+cargo test --manifest-path cli/Cargo.toml --locked --offline --all-features --lib decision_ledger
+cargo test --manifest-path cli/Cargo.toml --locked --offline --all-features --test engine decision
+```
+
+Adapting the policy from these rows needs evidence they do not hold: a verified outcome for each task, and whole tasks
+measured in pairs. The quality of ordinary user-facing replies still needs human labels. Ringo cannot silently rewrite
+what a native CLI does inside its own turn. Protected grading and the release rules apply to any such change as they are.
 
 ## Codex call overhead
 
