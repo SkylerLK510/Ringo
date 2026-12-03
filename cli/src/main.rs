@@ -25,6 +25,7 @@ Interactive shell:
 Subscriptions, access & updates:
   ringo setup               connect, re-sign in, or remove coding agents (claude, codex, agy, grok)
   ringo connect             manage connected services (GitHub, Git, ClickUp...) and web access (yes/no)
+  ringo env                 manage local, SSH, Docker/Podman, and cloud workspace targets (--json, add, probe)
   ringo doctor | status     check connected subscriptions, billing hygiene, Python/git & limits (--json, --limits)
   ringo update              check and apply updates for Ringo, connected agents & pipelines (--check, --json, --auto on|off)
 
@@ -49,7 +50,7 @@ Prompts and plans come from RINGO_HOME (default: the checkout ringo was built fr
 
 /// Known top-level subcommands, used for fuzzy "did you mean" suggestions on typos.
 const KNOWN_COMMANDS: &[&str] = &[
-    "setup", "connect", "doctor", "status", "update", "review", "design", "work", "research", "wait", "release", "tools", "version",
+    "setup", "connect", "env", "workspace", "doctor", "status", "update", "review", "design", "work", "research", "wait", "release", "tools", "version",
 ];
 
 /// Levenshtein edit distance between two ASCII/UTF-8 strings (case-insensitive).
@@ -113,6 +114,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("connect") => connect::run_cli(&args[1..]),
+        Some("env" | "workspace") => run_env_cli(&args[1..]),
         Some("doctor" | "status") => doctor::run_cli(&args[1..]),
         Some("update") => updates::run_cli(&args[1..]),
         Some("-V" | "--version" | "version") => {
@@ -278,6 +280,51 @@ fn harness(args: Vec<OsString>) -> ExitCode {
         Ok(status) => ExitCode::from(status.code().unwrap_or(2) as u8),
         Err(err) => {
             eprintln!("ringo: {}: {err}", ringo_cli::python().to_string_lossy());
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Standalone `ringo env [...]` entry point (also serves machine-readable `--json` for ADE/IDE pickers).
+fn run_env_cli(args: &[OsString]) -> ExitCode {
+    let strs: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if strs.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "ringo env — manage local, SSH, Docker/Podman, and cloud workspace targets\n\n\
+             Usage:\n  \
+             ringo env                              list active, saved, and auto-discovered workspaces\n  \
+             ringo env --json                       print machine-readable JSON for ADE/IDE target pickers\n  \
+             ringo env add NAME ssh USER@HOST[:DIR] [--port N] [--url URL] [--local-url URL]\n  \
+             ringo env add NAME docker CTR[:DIR]    [--user U] [--url URL] [--local-url URL]\n  \
+             ringo env add NAME cloud PROV ENDPOINT [--path DIR] [--url URL] [--local-url URL]\n  \
+             ringo env remove NAME                  remove a saved workspace target\n  \
+             ringo env probe [NAME]                 check workspace availability"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let repo = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let state = ringo_cli::state_root();
+    if strs.iter().any(|a| a == "--json") {
+        return match ringo_cli::workspace::json_snapshot(None, &repo, &state) {
+            Ok(val) => {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("ringo env: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    let joined = strs.join(" ");
+    let mut active = None;
+    match ringo_cli::workspace::handle_command(&joined, &state, &repo, &mut active) {
+        Ok(out) => {
+            println!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("ringo env: {e}");
             ExitCode::from(2)
         }
     }

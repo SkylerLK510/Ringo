@@ -20,6 +20,7 @@ pub mod task_check;
 pub mod images;
 pub mod turn_policy;
 pub mod warm;
+pub mod workspace;
 use parse::{Note, Parser, Permission, Style, Tokens};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -849,6 +850,8 @@ pub struct Session {
     pub web_access: bool,
     /// Connector keywords paused by `/connect pause NAME` so Ringo withholds them from agent turns.
     pub paused_connectors: Vec<String>,
+    /// Optional active remote workspace target (SSH, Docker, Podman, or Cloud) attached via `/env use`.
+    pub workspace: Option<workspace::WorkspaceTarget>,
     /// The model each agent's turns run on, where the owner chose one (`/model`): a name the agent's own program
     /// takes (Claude Code's `--model`, Codex's thread `model`). None for an agent: its own default.
     pub models: HashMap<Agent, String>,
@@ -1519,7 +1522,7 @@ impl Session {
                      #[cfg(feature = "turnrun")]
                      trial_broker: None,
                      returned: Vec::new(), start: 1,
-                     usage_so_far: HashMap::new(), usage_synced: HashSet::new(), mode: Mode::Ask, tier: Tier::Standard, web_access: true, paused_connectors: Vec::new(), root: resolved(root), claude_limits: None, codex_limits: None, awake_note: None, always_ask, allowed: BTreeSet::new(),
+                     usage_so_far: HashMap::new(), usage_synced: HashSet::new(), mode: Mode::Ask, tier: Tier::Standard, web_access: true, paused_connectors: Vec::new(), workspace: None, root: resolved(root), claude_limits: None, codex_limits: None, awake_note: None, always_ask, allowed: BTreeSet::new(),
                      routed: VecDeque::new(), tx, rx,
                      awake: (!cfg!(test) && !awake::disabled(std::env::var("RINGO_KEEP_AWAKE").ok().as_deref()))
                          .then(|| awake::KeepAwake::new(awake::System::new(is_wsl()))),
@@ -2940,6 +2943,9 @@ impl Session {
             });
         }
         let sandbox = if edits { "workspace-write" } else { "read-only" };
+        if prompt.trim() != "/compact" && let Some(ws) = &self.workspace {
+            sent.push_str(&ws.prompt_context());
+        }
         if prompt.trim() != "/compact" && !self.turn_policy.instruction.is_empty() {
             sent = format!("{}\n\n{sent}", self.turn_policy.instruction);
         }
