@@ -2331,7 +2331,7 @@ impl Session {
             let plan = decision_ledger::Plan {
                 repo_scope: rt::sha256_hex(self.repo.as_os_str().as_encoded_bytes()),
                 agent: agent.name(), mode, control, eligible,
-                proposal: verdict.clone().map(|v| (v, shadow)),
+                proposal: (control != "pinned").then(|| verdict.clone().map(|v| (v, shadow))).flatten(),
                 proposal_fits,
                 selected: if fresh.is_some() { context_policy::Action::Fresh } else { context_policy::Action::Resume },
                 refused, threshold,
@@ -2340,8 +2340,7 @@ impl Session {
                 record_bytes: fresh.map(|p| (p.6 as u64, p.5.len() as u64)),
                 previous,
             };
-            let shell = self.dir.file_name().unwrap_or_default().to_string_lossy();
-            let seen = decision_ledger::Observation::plan(format!("{shell}/{id}"), &self.jobs[id - 1].dir, prior, plan);
+            let seen = decision_ledger::Observation::plan(&self.jobs[id - 1].dir, prior, plan);
             self.jobs[id - 1].decision = Some(seen);
         }
         if resume.is_some() && let Some(v) = verdict {
@@ -4575,9 +4574,6 @@ impl Session {
                         Note::Permission(_) | Note::Unserved(_) => {} // handled above
                     }
                     if acted || used || compacted {
-                        if let Some(seen) = self.jobs[id - 1].decision.as_mut() {
-                            seen.delivered = true;
-                        }
                         if let Kind::Agent { agent, .. } = self.jobs[id - 1].kind {
                             if let Some(report) = self.jobs[id - 1].assembly.clone() {
                                 self.last_assembly.insert(agent, report);
@@ -4589,6 +4585,9 @@ impl Session {
                     }
                     // Provider-backed delivery, not process creation: a model action, or usage this turn added.
                     if acted || used {
+                        if let Some(seen) = self.jobs[id - 1].decision.as_mut() {
+                            seen.delivered = true;
+                        }
                         self.acknowledge_assignment(id);
                     }
                 }

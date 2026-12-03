@@ -133,14 +133,15 @@ base, so it needs `--agent`. It measures consumption; it makes no claim about wh
 When a read turn could resume an agent's conversation, the shell decides whether it does or starts fresh from Ringo's
 record ([how](SHELL.md)). It also writes down that decision, in `decisions.jsonl` in the job's own folder. This is
 observation only: nothing reads it back into a turn, no default, prompt, threshold or agent cap changed for it, it makes
-no provider call, and a row that cannot be written is dropped without failing or changing the turn. No efficiency or
+no provider call, and a row that cannot be written is dropped without failing or changing the turn. Journal handles must be regular files; symlinks and nonregular paths are refused, with nonblocking opens on Unix. No efficiency or
 quality gain is claimed for it. (`Session::observe_decisions` is a field for tests and diagnosis, on by default; it is
 not an owner setting.) There are at most two small journal appends per observed boundary; local filesystem I/O
 can add latency, which is separate from model token use.
 
-A `planned` row is written before dispatch, a `final` row when the job ends, joined by `decision_id` (the shell's folder
-and the job's number; a retry is a job with its own). The id is local to one state root. When combining roots,
-join on the existing usage row's `job` reference plus `decision_id`, not the id alone.
+A `planned` row is written before dispatch, a `final` row when the job ends, joined by `decision_id`, a hash of the
+full private job-folder path. A retry is a new job with its own id. The reader derives that id from its supplied job
+folder and rejects misplaced journals. Relocating a journal changes this binding; it is not a portable receipt or
+proof of authenticity. Use the existing usage row's `job` reference together with `decision_id` for usage joins.
 
 | Key (`planned`) | Meaning |
 |---|---|
@@ -150,25 +151,25 @@ join on the existing usage row's `job` reference plus `decision_id`, not the id 
 | `proposal` | the cost model's verdict (`saving_est` is an estimate); with `shadow: true` it decided nothing |
 | `selected`, `refused` | what Ringo chose, and why a wanted fresh start was not chosen (`half_size`, `no_record`) |
 | `signals` | what was known when deciding. `*_est` are estimates and `cache_ttl_assumed_s` is an assumption, not measurements |
-| `record_inline_bytes`, `record_whole_bytes` | on a fresh start, the record as sent, and whole. Unlike the usage row's key of the same name, the first leaves out Ringo's text around the record |
+| `record_inline_bytes`, `record_whole_bytes` | on a selected fresh start, the planned inline and whole record as built; neither proves dispatch, delivery or file persistence. Unlike the usage row's key of the same name, the first leaves out Ringo's text around the record |
 
 | Key (`final`) | Meaning |
 |---|---|
 | `outcome`, `process` | how the process ended (`done`, `failed`, `cancelled`); `outcome` is `never_dispatched` when none started. `done` says nothing about the reply's quality or whether the task is complete |
 | `selected`, `requested` | the planned choice again, and what the launch asked the CLI for |
-| `delivered` | the provider acted, counted new usage or compacted the turn's root conversation. A process, conversation or turn that was only created is not delivery. `false` means no such evidence was seen, even for a `done` turn that reported only its end |
+| `delivered` | the provider acted on the turn or counted new usage for it. Compaction alone does not prove that the current request was delivered. A process, conversation or turn that was only created is not delivery. `false` means no such evidence was seen, even for a `done` turn that reported only its end |
 | `observed` | `resume` or `fresh`: whether the delivered turn ran in the conversation it could resume; `null` unless it was delivered and the provider named its root conversation |
 | `conversation` | the conversation the provider named against that one (`same`, `different`, `unknown`), delivered or not |
 | `usage` | whether the usage row was written, and whether its counts were `reported`, `partial` or `unknown` |
 | `task` | the selected task's id and revision, when one is selected |
-| `model`, `cli_version`, `native_compactions` | as the provider reported them; `null` model or version when it did not. A compaction in place keeps the conversation, so it stays `resume` |
+| `model`, `cli_version`, `native_compactions` | adapter-reported metadata, not independently verified identities. Missing, overlong (over 256 UTF-8 bytes) or control-character model/version values are `null`; `metadata_omitted` names rejected diagnostic fields. This bounds journal metadata only, without changing agent output or existing usage records. Compaction keeps the conversation; an observed action still requires delivery evidence |
 
 `null` is unknown, never zero. A planned row without a final one is incomplete (still running, or its end was not
 written): report it as missing outcome coverage, not a failure or zero usage. Exclude it only from comparisons that
 require an observed outcome; keep missing cases and their known usage visible in the coverage denominator.
 The reader skips a malformed row or one of another schema, and
-leaves out an id that was planned or ended twice, or ended before it was planned. No row holds a prompt, a reply, a
-failure's text, a raw path or a conversation id.
+leaves out an id that was planned or ended twice, or ended before it was planned. The journal does not copy prompts, replies, tool/error text, native conversation ids or raw job/repository paths.
+Model and CLI identifiers remain provider-reported metadata, not independently verified identities.
 
 Not covered: an ordinary new conversation (nothing to resume, so no choice), a manual `/compact`, and edit (write) jobs.
 Their absence is not a decision to resume.

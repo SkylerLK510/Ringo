@@ -13,11 +13,23 @@
 use super::context_policy::{self, Action, Mode, Signals, Verdict};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const SCHEMA: u64 = 1;
 pub const FILE: &str = "decisions.jsonl";
+// Bound retained diagnostic identifiers, not an agent's messages, tools, context or output.
+const METADATA_BYTES: usize = 256;
+
+fn metadata(value: Option<&str>) -> Option<&str> {
+    value.filter(|v| !v.is_empty() && v.len() <= METADATA_BYTES && !v.chars().any(char::is_control))
+}
+
+
+/// A local job-folder identity, not a provider id. Copying a journal into another job cannot rebind it.
+fn id_for(dir: &Path) -> String {
+    format!("d-{}", crate::rt::sha256_hex(dir.as_os_str().as_encoded_bytes()))
+}
 
 /// What the handoff knew, as it decided. A signal it did not gather on the branch it took is None.
 pub(crate) struct Plan {
@@ -74,8 +86,8 @@ pub(crate) struct Observation {
     selected: Action,
     /// What the launch asked the agent's CLI for, once it got that far.
     pub requested: Option<Action>,
-    /// The provider acted on the turn, counted new usage for it or compacted its root conversation. A process, a
-    /// conversation or a turn that was only created is not delivery.
+    /// The provider acted on this turn or counted new usage for it. Creating or compacting its conversation alone
+    /// is not proof that the current request reached the model.
     pub delivered: bool,
     /// The selected task's id and revision, once read for this turn.
     pub task: Option<(String, u64)>,
@@ -91,8 +103,9 @@ fn mode_word(mode: Mode) -> &'static str {
 }
 
 impl Observation {
-    /// Writes the planned row. `id` is the job's own (its shell's folder and number), so a retry, a new job, has its own.
-    pub fn plan(id: String, dir: &Path, prior: String, plan: Plan) -> Observation {
+    /// Writes the planned row with an id bound to this job's folder. A retry is a new job with its own id.
+    pub fn plan(dir: &Path, prior: String, plan: Plan) -> Observation {
+        let id = id_for(dir);
         let s = plan.signals.as_ref();
         let previous = s.filter(|_| plan.previous);
         let row = json!({
@@ -128,6 +141,11 @@ impl Observation {
         }
         let observed = end.thread.filter(|_| self.delivered)
             .map(|thread| if thread == self.prior { Action::Resume } else { Action::Fresh });
+        let model = metadata(end.model);
+        let cli_version = metadata(end.cli_version);
+        let omitted: Vec<&str> = [("model", end.model.is_some() && model.is_none()),
+                                 ("cli_version", end.cli_version.is_some() && cli_version.is_none())]
+            .into_iter().filter_map(|(name, skip)| skip.then_some(name)).collect();
         let row = json!({
             "schema": SCHEMA, "event": "final", "decision_id": self.id,
             "outcome": if end.started { end.status } else { "never_dispatched" },
@@ -146,15 +164,34 @@ impl Observation {
                 "counts": end.counts,
             },
             "task": self.task.as_ref().map(|(id, revision)| json!({"id": id, "revision": revision})),
-            "model": end.model, "cli_version": end.cli_version, "native_compactions": end.compactions,
+            "model": model, "cli_version": cli_version, "metadata_omitted": omitted,
+            "native_compactions": end.compactions,
         });
         append(&self.file, &row);
     }
 }
 
+/// Do not follow a redirected journal or block opening a FIFO. Regular filesystem I/O can still add latency.
+fn open_regular(file: &Path, writing: bool) -> Option<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).create(writing).append(writing);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let handle = options.open(file).ok()?;
+    handle.metadata().ok()?.file_type().is_file().then_some(handle)
+}
+
 /// One write, the newline first too, so a torn line before it costs that line alone. Errors are dropped.
 fn append(file: &Path, row: &Value) {
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(file) {
+    if let Some(mut f) = open_regular(file, true) {
         let _ = f.write_all(format!("\n{row}\n").as_bytes());
     }
 }
@@ -180,6 +217,11 @@ fn planned_is_valid(row: &Value) -> bool {
 }
 
 fn final_is_valid(row: &Value) -> bool {
+    let expected_observed = match (row["delivered"].as_bool(), row["conversation"].as_str()) {
+        (Some(true), Some("same")) => json!("resume"),
+        (Some(true), Some("different")) => json!("fresh"),
+        _ => Value::Null,
+    };
     let (requested, observed, task) = (row.get("requested"), row.get("observed"), row.get("task"));
     matches!(row["outcome"].as_str(), Some("done" | "failed" | "cancelled" | "never_dispatched"))
         && matches!(row["process"].as_str(), Some("done" | "failed" | "cancelled"))
@@ -187,10 +229,13 @@ fn final_is_valid(row: &Value) -> bool {
         && is_action(&row["selected"])
         && requested.is_some_and(|v| v.is_null() || is_action(v))
         && row["delivered"].is_boolean()
-        && observed.is_some_and(|v| v.is_null() || is_action(v) && row["delivered"] == true)
+        && observed == Some(&expected_observed)
+        && (row["outcome"] != "never_dispatched" || row["delivered"] == false && row["conversation"] == "unknown")
         && matches!(row["conversation"].as_str(), Some("unknown" | "same" | "different"))
         && matches!(row["usage"]["row"].as_str(), Some("none" | "written" | "write_failed"))
         && matches!(row["usage"]["counts"].as_str(), Some("reported" | "partial" | "unknown"))
+        && ["model", "cli_version"].iter().all(|key| row[*key].is_null()
+            || row[*key].as_str().is_some_and(|s| metadata(Some(s)) == Some(s)))
         && row["native_compactions"].is_u64()
         && task.is_some_and(|t| t.is_null() || t["id"].is_string() && t["revision"].is_u64())
 }
@@ -199,11 +244,15 @@ fn final_is_valid(row: &Value) -> bool {
 /// whose end is, stays incomplete. An id planned or ended twice, or ended before its plan or with another selection, is
 /// ambiguous and left out whole.
 pub fn read(dir: &Path) -> Vec<Joined> {
-    let bytes = fs::read(dir.join(FILE)).unwrap_or_default();
+    let mut bytes = Vec::new();
+    if open_regular(&dir.join(FILE), false).is_none_or(|mut file| file.read_to_end(&mut bytes).is_err()) {
+        return Vec::new();
+    }
+    let expected_id = id_for(dir);
     let mut joined: Vec<Joined> = Vec::new();
     let mut ambiguous: Vec<Value> = Vec::new();
     for row in bytes.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice::<Value>(line).ok()) {
-        if row["schema"] != SCHEMA || !row["decision_id"].is_string() {
+        if row["schema"] != SCHEMA || row["decision_id"].as_str() != Some(expected_id.as_str()) {
             continue;
         }
         let known = joined.iter_mut().find(|j| j.planned["decision_id"] == row["decision_id"]);
@@ -245,7 +294,7 @@ mod tests {
     #[test]
     fn a_planned_row_alone_is_incomplete_and_unknowns_are_null() {
         let dir = folder("unknown");
-        Observation::plan("shell/1".into(), &dir, "t-prior".into(), plan());
+        Observation::plan(&dir, "t-prior".into(), plan());
         let rows = read(&dir);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].end, None);
@@ -262,28 +311,28 @@ mod tests {
 
     #[test]
     fn flags_about_a_previous_turn_are_unknown_without_one() {
-        let dir = folder("previous");
         let signals = Signals { fills: 9, base: None, record: Some(0), calls: None, idle_s: None, ttl_s: 1800,
                                 previous_ended_badly: false, continuation: true, fresh_last_turn: false };
         let verdict = Verdict { action: Action::Fresh, reason: "guard: x".into(), saving: Some(-4) };
         for previous in [false, true] {
-            Observation::plan(format!("shell/{previous}"), &dir, "t".into(), Plan {
+            let dir = folder(&format!("previous-{previous}"));
+            Observation::plan(&dir, "t".into(), Plan {
                 signals: Some(signals.clone()), previous, proposal: Some((verdict.clone(), true)),
                 proposal_fits: Some(false), ..plan() });
+            let rows = read(&dir);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].planned["signals"]["previous_ended_badly"], if previous { json!(false) } else { Value::Null });
+            assert!(rows[0].planned["signals"]["record_est"].is_null(), "a stand-in zero is not an estimate");
+            assert_eq!(rows[0].planned["signals"]["continuation"], true);
+            assert_eq!(rows[0].planned["proposal"],
+                       json!({"action": "fresh", "reason": "guard: x", "saving_est": -4, "shadow": true, "fits": false}));
         }
-        let rows = read(&dir);
-        assert!(rows[0].planned["signals"]["previous_ended_badly"].is_null());
-        assert!(rows[0].planned["signals"]["record_est"].is_null(), "the policy's stand-in zero is not an estimate");
-        assert_eq!(rows[0].planned["signals"]["continuation"], true);
-        assert_eq!(rows[1].planned["signals"]["previous_ended_badly"], false);
-        assert_eq!(rows[1].planned["proposal"],
-                   json!({"action": "fresh", "reason": "guard: x", "saving_est": -4, "shadow": true, "fits": false}));
     }
 
     #[test]
     fn the_final_row_joins_once_past_a_torn_tail_and_a_corrupt_row() {
         let dir = folder("torn");
-        let mut o = Observation::plan("shell/2".into(), &dir, "t-prior".into(), plan());
+        let mut o = Observation::plan(&dir, "t-prior".into(), plan());
         o.requested = Some(Action::Resume);
         o.task = Some(("t-1".into(), 3));
         let mut f = fs::OpenOptions::new().append(true).open(dir.join(FILE)).unwrap();
@@ -304,7 +353,7 @@ mod tests {
     #[test]
     fn a_turn_no_process_took_was_never_dispatched() {
         let dir = folder("never");
-        let mut o = Observation::plan("shell/3".into(), &dir, "t".into(), plan());
+        let mut o = Observation::plan(&dir, "t".into(), plan());
         o.finish(End { status: "cancelled", started: false, ..end() });
         let e = read(&dir)[0].end.clone().unwrap();
         assert_eq!((e["outcome"].as_str(), e["process"].as_str()), (Some("never_dispatched"), Some("cancelled")));
@@ -318,7 +367,7 @@ mod tests {
                      (true, Some("t-prior"), Some("resume")), (true, Some("t-new"), Some("fresh"))];
         for (n, (delivered, thread, observed)) in cases.into_iter().enumerate() {
             let dir = folder(&format!("observed-{n}"));
-            let mut o = Observation::plan("shell/5".into(), &dir, "t-prior".into(), plan());
+            let mut o = Observation::plan(&dir, "t-prior".into(), plan());
             o.requested = Some(Action::Resume);
             o.delivered = delivered;
             o.finish(End { thread, ..end() });
@@ -331,7 +380,7 @@ mod tests {
     #[test]
     fn a_corrupt_ledger_never_reads_as_a_complete_observation() {
         let dir = folder("corrupt");
-        Observation::plan("shell/6".into(), &dir, "t".into(), plan()).finish(end());
+        Observation::plan(&dir, "t".into(), plan()).finish(end());
         let text = fs::read_to_string(dir.join(FILE)).unwrap();
         let rows: Vec<Value> = text.lines().filter(|l| !l.is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
         let (p, e) = (&rows[0], &rows[1]);
@@ -380,8 +429,93 @@ mod tests {
     fn a_file_that_cannot_be_written_is_no_error() {
         let dir = folder("denied");
         fs::create_dir(dir.join(FILE)).unwrap();
-        let mut o = Observation::plan("shell/4".into(), &dir, "t".into(), plan());
+        let mut o = Observation::plan(&dir, "t".into(), plan());
         o.finish(end());
         assert!(read(&dir).is_empty());
     }
+    #[test]
+    fn contradictory_observed_actions_remain_incomplete() {
+        let dir = folder("contradictory");
+        let mut o = Observation::plan(&dir, "prior".into(), plan());
+        o.delivered = true;
+        o.requested = Some(Action::Resume);
+        o.finish(End { thread: Some("prior"), ..end() });
+        let rows: Vec<Value> = fs::read_to_string(dir.join(FILE)).unwrap().lines()
+            .filter_map(|line| serde_json::from_str(line).ok()).collect();
+        for (key, bad) in [("observed", json!("fresh")), ("observed", Value::Null),
+                           ("conversation", json!("different")), ("delivered", json!(false)),
+                           ("outcome", json!("never_dispatched"))] {
+            let mut changed = rows.clone();
+            changed[1][key] = bad;
+            fs::write(dir.join(FILE), changed.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+            let found = read(&dir);
+            assert_eq!(found.len(), 1);
+            assert!(found[0].end.is_none(), "{key}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_complete_journal_cannot_be_rebound_by_copying_it_into_another_job() {
+        let from = folder("origin");
+        let to = folder("misplaced");
+        Observation::plan(&from, "prior".into(), plan()).finish(end());
+        assert!(read(&from)[0].end.is_some());
+        fs::copy(from.join(FILE), to.join(FILE)).unwrap();
+        assert_ne!(id_for(&from), id_for(&to));
+        assert!(read(&to).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_and_symlink_destinations_do_not_block_or_redirect_a_journal_write() {
+        use std::{ffi::CString, os::unix::fs::{OpenOptionsExt, symlink}, sync::mpsc, thread, time::Duration};
+        // Exercise both the pre-dispatch append and a destination replaced before completion.
+        for final_append in [false, true] {
+            let dir = folder(&format!("fifo-{final_append}"));
+            let mut observation = if final_append { Some(Observation::plan(&dir, "prior".into(), plan())) } else { None };
+            let file = dir.join(FILE);
+            if file.exists() { fs::remove_file(&file).unwrap(); }
+            let name = CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let (tx, rx) = mpsc::channel();
+            let worker_dir = dir.clone();
+            let worker = thread::spawn(move || {
+                if let Some(o) = observation.as_mut() { o.finish(end()); }
+                else { Observation::plan(&worker_dir, "prior".into(), plan()); }
+                let _ = tx.send(());
+            });
+            let timely = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            // Release an old blocking implementation before asserting, so a regression cannot hang the suite.
+            let reader = if timely { None } else {
+                fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&file).ok()
+            };
+            worker.join().unwrap();
+            drop(reader);
+            assert!(timely, "a FIFO must never wait for a reader");
+            assert!(read(&dir).is_empty(), "the offline reader also refuses a nonregular destination");
+        }
+        let dir = folder("symlink");
+        let target = dir.join("untouched");
+        fs::write(&target, "unchanged").unwrap();
+        symlink(&target, dir.join(FILE)).unwrap();
+        Observation::plan(&dir, "prior".into(), plan()).finish(end());
+        assert_eq!(fs::read_to_string(target).unwrap(), "unchanged");
+        assert!(read(&dir).is_empty());
+    }
+
+    #[test]
+    fn oversized_or_control_character_metadata_is_omitted_without_changing_the_attempt() {
+        let dir = folder("metadata");
+        let mut o = Observation::plan(&dir, "prior".into(), plan());
+        let too_long = "m".repeat(METADATA_BYTES + 1);
+        o.finish(End { model: Some(&too_long), cli_version: Some("version\nnot an identifier"), ..end() });
+        let rows = read(&dir);
+        let final_row = rows[0].end.as_ref().unwrap();
+        assert!(final_row["model"].is_null() && final_row["cli_version"].is_null());
+        assert_eq!(final_row["metadata_omitted"], json!(["model", "cli_version"]));
+        assert_eq!(final_row["outcome"], "done");
+        let raw = fs::read_to_string(dir.join(FILE)).unwrap();
+        assert!(!raw.contains(&too_long) && !raw.contains("not an identifier"));
+    }
+
 }

@@ -2920,6 +2920,27 @@ fn a_decisions_end_says_how_the_process_ended_and_claims_nothing_more() {
 }
 
 #[test]
+fn a_pinned_handoff_decision_is_not_recorded_as_a_cost_model_proposal() {
+    let r = repo("decision-pinned");
+    let state = root().join("decision-pinned-state");
+    let codex = fake(&root(), "codex-decision-pinned", &codex_ok());
+    let mut s = Session::with_state_home(&r, &state, &state).unwrap();
+    s.programs.insert(agent("codex"), codex);
+    s.codex_home = root().join("codex-home-decision-pinned");
+    s.set_turn_policy(ringo_cli::turn_policy::TurnPolicy::from_json(&serde_json::json!({"handoff_at": 64_000})).unwrap());
+    s.context_mode = ringo_cli::context_policy::Mode::Adaptive;
+    s.resume(&[("codex".into(), "seed-thread".into())], &[],
+             &[("codex".into(), 90_000, "Keep the public API stable.".into())]);
+    let id = said(&mut s, "codex", "inspect and verify the complete implementation");
+    let rows = ringo_cli::decision_ledger::read(&s.job(id).unwrap().dir);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].planned["control"], "pinned");
+    assert_eq!(rows[0].planned["selected"], "fresh");
+    assert!(rows[0].planned["proposal"].is_null());
+    assert_eq!(rows[0].end.as_ref().unwrap()["requested"], "fresh");
+}
+
+#[test]
 fn a_decision_is_delivered_by_provider_activity_not_by_a_created_thread() {
     let r = repo("decision-delivery");
     let state = root().join("decision-delivery-state");
@@ -2929,9 +2950,8 @@ fn a_decision_is_delivered_by_provider_activity_not_by_a_created_thread() {
     s.codex_home = root().join("codex-home-decision-delivery");
     s.context_mode = ringo_cli::context_policy::Mode::Static;
     said(&mut s, "codex", "begin");
-    // the provider resumes the thread and creates the turn, then fails it: nothing was delivered. With a compaction of
-    // that thread before the failure, the provider did work in it.
-    for (compacted, observed) in [(false, None), (true, Some("resume"))] {
+    // Creating or compacting the thread before failure does not prove delivery of this request.
+    for compacted in [false, true] {
         if compacted {
             fs::write(format!("{}.before", codex.display()), CODEX_COMPACTED).unwrap();
         }
@@ -2943,7 +2963,7 @@ fn a_decision_is_delivered_by_provider_activity_not_by_a_created_thread() {
         assert_eq!((end["outcome"].as_str(), end["requested"].as_str(), end["conversation"].as_str()),
                    (Some("failed"), Some("resume"), Some("same")), "{end}");
         assert_eq!((end["delivered"].as_bool(), end["observed"].as_str(), end["native_compactions"].as_u64()),
-                   (Some(compacted), observed, Some(compacted as u64)), "{end}");
+                   (Some(false), None, Some(compacted as u64)), "{end}");
         let raw = fs::read_to_string(s.job(id).unwrap().dir.join("decisions.jsonl")).unwrap();
         assert!(!raw.contains("stopped after compaction") && !raw.contains("t-1\""), "{raw}");
     }
