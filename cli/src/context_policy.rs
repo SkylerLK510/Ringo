@@ -7,9 +7,9 @@ use super::fmt_k;
 /// How the owner asked for context to be managed (`RINGO_CONTEXT`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// The default: the size test `fills > threshold`; the adaptive verdict is only logged when it differs.
+    /// Static size threshold (`fills > threshold`).
     Static,
-    /// The cost model decides.
+    /// The default: Ringo's adaptive cost-model + idle-cache compaction.
     Adaptive,
     /// An existing thread is never started fresh automatically.
     Off,
@@ -19,10 +19,10 @@ impl Mode {
     /// The mode named by the variable's text, and the text itself when it names none (the default mode is used).
     pub fn parse(text: Option<&str>) -> (Mode, Option<String>) {
         match text.map(str::trim) {
-            None | Some("") | Some("static") => (Mode::Static, None),
-            Some("adaptive") => (Mode::Adaptive, None),
+            None | Some("") | Some("adaptive") => (Mode::Adaptive, None),
+            Some("static") => (Mode::Static, None),
             Some("off") => (Mode::Off, None),
-            Some(other) => (Mode::Static, Some(other.to_string())),
+            Some(other) => (Mode::Adaptive, Some(other.to_string())),
         }
     }
 }
@@ -66,10 +66,19 @@ pub fn record_room(fills: u64, base: u64, calls: Option<u64>, cold: bool) -> u64
     (gross / 2).min(gross.saturating_sub(margin.div_ceil(n)))
 }
 
-/// Whether the cost model could say fresh at all, with an empty record (its best case): when not, the record need
-/// not be built to know the answer is resume. Guards and the no-base fallback do not need the record either.
+/// Minimum carried tokens above the fixed base before idle compaction triggers on a cold cache.
+pub const IDLE_COMPACT_MIN_CARRY: u64 = 12_000;
+
+/// Whether the cost model (or idle compaction) could say fresh at all, with an empty record (its best case):
+/// when not, the record need not be built to know the answer is resume.
 pub fn could_start_fresh(fills: u64, base: Option<u64>, calls: Option<u64>, cold: bool) -> bool {
+    if cold && base.is_none() && fills > IDLE_COMPACT_MIN_CARRY * 2 {
+        return true;
+    }
     let Some(base) = base else { return false };
+    if cold && fills.saturating_sub(base) >= IDLE_COMPACT_MIN_CARRY {
+        return true;
+    }
     let best = fills.saturating_sub(base) * RHO_PERCENT_KEPT / 100;
     best > 0 && (cold || calls.unwrap_or(DEFAULT_CALLS).max(1) * best >= MARGIN)
 }
@@ -124,7 +133,21 @@ pub fn decide(s: &Signals, fallback_threshold: u64) -> Verdict {
     if s.fresh_last_turn {
         return guard("fresh start last turn");
     }
+    let cold = s.idle_s.is_some_and(|i| i > s.ttl_s);
+    let idle_note = |cold: bool| match s.idle_s {
+        Some(i) => format!(" idle {}m ({})", i / 60, if cold { "cold" } else { "warm" }),
+        None => String::new(),
+    };
+    // Idle compaction: once the provider's prompt cache has expired, resuming pays full uncached re-read anyway.
+    // Compact cleanly via Ringo's zero-token ground-truth handoff whenever there is meaningful carried history.
     let Some(base) = s.base else {
+        if cold && s.fills > IDLE_COMPACT_MIN_CARRY * 2 {
+            return Verdict {
+                action: Action::Fresh,
+                reason: format!("idle compaction: fills {} cache cold ({}m idle)", fmt_k(s.fills), s.idle_s.unwrap_or(0) / 60),
+                saving: None,
+            };
+        }
         let fresh = s.fills > fallback_threshold;
         return Verdict {
             action: if fresh { Action::Fresh } else { Action::Resume },
@@ -132,12 +155,7 @@ pub fn decide(s: &Signals, fallback_threshold: u64) -> Verdict {
             saving: None,
         };
     };
-    let idle_note = |cold: bool| match s.idle_s {
-        Some(i) => format!(" idle {}m ({})", i / 60, if cold { "cold" } else { "warm" }),
-        None => String::new(),
-    };
     let n = s.calls.unwrap_or(DEFAULT_CALLS).max(1);
-    let cold = s.idle_s.is_some_and(|i| i > s.ttl_s);
     let Some(record) = s.record else {
         // not built: a fresh start could not pay even with an empty record, so no record size or saving is claimed
         return Verdict { action: Action::Resume, saving: None,
@@ -311,11 +329,21 @@ mod tests {
 
     #[test]
     fn the_variable_names_a_mode_and_a_bad_value_is_reported() {
-        assert_eq!(Mode::parse(None), (Mode::Static, None));
+        assert_eq!(Mode::parse(None), (Mode::Adaptive, None));
         assert_eq!(Mode::parse(Some("static")), (Mode::Static, None));
         assert_eq!(Mode::parse(Some(" adaptive ")), (Mode::Adaptive, None));
         assert_eq!(Mode::parse(Some("off")), (Mode::Off, None));
-        assert_eq!(Mode::parse(Some("sometimes")), (Mode::Static, Some("sometimes".into())));
+        assert_eq!(Mode::parse(Some("sometimes")), (Mode::Adaptive, Some("sometimes".into())));
+    }
+
+    #[test]
+    fn idle_compaction_triggers_when_cache_is_cold_even_before_base_is_measured() {
+        let cold_unmeasured = Signals { base: None, idle_s: Some(45 * 60), ..warm(36_000, 2) };
+        let v = decide(&cold_unmeasured, 160_000);
+        assert_eq!(v.action, Action::Fresh);
+        assert!(v.reason.contains("idle compaction"), "{}", v.reason);
+        let warm_unmeasured = Signals { base: None, idle_s: Some(60), ..warm(36_000, 2) };
+        assert_eq!(decide(&warm_unmeasured, 160_000).action, Action::Resume);
     }
 
     #[test]

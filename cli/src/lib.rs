@@ -36,9 +36,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const LOG_LINES: usize = 2000; // per job in memory; the full stream is on disk
-/// Past this many tokens in an agent's window, its next turn starts fresh from Ringo's record of the conversation
-/// instead of re-reading all of it at every call (see `Session::handoff`).
-pub const HANDOFF_AT: u64 = 64_000;
+/// Fallback between-turn handoff ceiling when an agent's fixed base is not yet measured (see `Session::handoff`).
+/// Set high enough (160k) not to prematurely dumb down 200k-1M frontier models; adaptive + idle compaction runs by default.
+pub const HANDOFF_AT: u64 = 160_000;
 /// The last line of a raw `events.jsonl` that reached `framing::MAX_EVENTS_LOG`: nothing after it was logged.
 const EVENTS_LOG_MARKER: &str = r#"{"ringo":"events.jsonl reached its size cap; later events were not logged"}"#;
 
@@ -88,12 +88,8 @@ const READ_LINE_PREFIX: &str = "files read (newest first; re-open what you need,
 const STEP_CHARS: usize = 160;
 /// What a shell keeps in its folder for a later one to go on from (`Session::keep`, `ringo --resume`).
 pub const KEPT: &str = "resume.json";
-/// Native compaction during a running turn, independent of the between-turn record handoff. These control the
-/// context re-read by each call, including cached input, not cumulative token consumption or a hard size cap.
-const CODEX_COMPACT_AT: u64 = 64_000;
-/// Claude Code clamps its auto-compact window to at least 100k; its output reserve and compaction headroom are
-/// subtracted from this window. Passing Codex's 64k here would not produce a 64k window.
-const CLAUDE_COMPACT_WINDOW: u64 = 100_000;
+/// Ringo owns compaction via its own ground-truth handoff + adaptive/idle policy rather than clamping native
+/// provider compaction to 64k/100k. Users can still opt in via their own provider env/config.
 /// A running turn is warned in its log when its tokens so far pass `LIVE_WARN_AT`, then at each doubling (400k, 800k,
 /// …), with `/kill N` named: the owner decides (no turn is stopped behind the owner's back). Doubling, not every
 /// 200k: a turn's sum is mostly cache reads (each model call re-reads the conversation; 95% of the shell's ledger)
@@ -420,9 +416,17 @@ pub const ALWAYS_ASK: [&str; 16] = [
     "Write(~/.gemini/**)",
 ];
 
-/// Whether this Claude Code takes `--system-prompt-snapshot` (2.1.257 on), as its `--version` says (10 ms with
-/// 2.1.332). A failed probe, or none within five seconds, is a no: the turn runs without the flag, as before.
+/// Whether this Claude Code takes `--system-prompt-snapshot` (2.1.257 on), cached per (program, mtime) so resumed
+/// turns do not spawn a synchronous `claude --version` subprocess on every turn.
 fn rebuilds_prompt(program: &std::ffi::OsStr) -> bool {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<HashMap<(OsString, Option<SystemTime>), bool>>> = OnceLock::new();
+    let mtime = fs::metadata(program).and_then(|m| m.modified()).ok();
+    let key = (program.to_os_string(), mtime);
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&hit) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit;
+    }
     let mut ask = Command::new(program);
     ask.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let Ok(mut child) = ask.spawn() else { return false };
@@ -431,16 +435,16 @@ fn rebuilds_prompt(program: &std::ffi::OsStr) -> bool {
         std::thread::sleep(Duration::from_millis(5));
     }
     if !matches!(child.try_wait(), Ok(Some(status)) if status.success()) {
-        // ceiling: only the probe itself is killed, not processes a wrapper script started
         let _ = (child.kill(), child.wait());
         return false;
     }
-    // one read, not to the end: a process the probe left behind may hold the pipe open
     let mut buf = [0; 128];
     let Some(Ok(n)) = child.stdout.take().map(|mut out| std::io::Read::read(&mut out, &mut buf)) else { return false };
     let text = String::from_utf8_lossy(&buf[..n]);
     let mut parts = text.split(['.', ' ', '-', '\n']).map(|p| p.parse::<u32>().ok());
-    matches!((parts.next(), parts.next(), parts.next()), (Some(Some(a)), Some(Some(b)), Some(Some(c))) if (a, b, c) >= (2, 1, 257))
+    let ok = matches!((parts.next(), parts.next(), parts.next()), (Some(Some(a)), Some(Some(b)), Some(Some(c))) if (a, b, c) >= (2, 1, 257));
+    map.lock().unwrap_or_else(|e| e.into_inner()).insert(key, ok);
+    ok
 }
 
 /// Claude Code tools that act outside the agent's turn, denied in every Claude turn Ringo starts.
@@ -855,6 +859,8 @@ pub struct Session {
     pub paused_connectors: Vec<String>,
     /// Optional active remote workspace target (SSH, Docker, Podman, or Cloud) attached via `/env use`.
     pub workspace: Option<workspace::WorkspaceTarget>,
+    /// `/dev` toggle: when true, prints internal prompt-assembly byte breakdowns into the conversation log.
+    pub dev_mode: bool,
     /// The model each agent's turns run on, where the owner chose one (`/model`): a name the agent's own program
     /// takes (Claude Code's `--model`, Codex's thread `model`). None for an agent: its own default.
     pub models: HashMap<Agent, String>,
@@ -1528,7 +1534,7 @@ impl Session {
                      #[cfg(feature = "turnrun")]
                      trial_broker: None,
                      returned: Vec::new(), start: 1,
-                     usage_so_far: HashMap::new(), usage_synced: HashSet::new(), mode: Mode::Ask, tier: Tier::Standard, web_access: true, paused_connectors: Vec::new(), workspace: None, root: resolved(root), claude_limits: None, codex_limits: None, awake_note: None, always_ask, allowed: BTreeSet::new(),
+                     usage_so_far: HashMap::new(), usage_synced: HashSet::new(), mode: Mode::Ask, tier: Tier::Standard, web_access: true, paused_connectors: Vec::new(), workspace: None, dev_mode: false, root: resolved(root), claude_limits: None, codex_limits: None, awake_note: None, always_ask, allowed: BTreeSet::new(),
                      routed: VecDeque::new(), tx, rx,
                      awake: (!cfg!(test) && !awake::disabled(std::env::var("RINGO_KEEP_AWAKE").ok().as_deref()))
                          .then(|| awake::KeepAwake::new(awake::System::new(is_wsl()))),
@@ -2021,6 +2027,7 @@ impl Session {
     /// ceiling: the settings are scanned for the key, not parsed; such an owner's turns still follow the file.
     /// Whether the owner's own Codex config.toml sets `key` (theirs wins over a setting of Ringo's).
     /// ceiling: a key under a profile counts as set too.
+    #[allow(dead_code)]
     fn codex_sets(&self, key: &str) -> bool {
         fs::read(self.codex_home.join("config.toml")).is_ok_and(|b| String::from_utf8_lossy(&b).lines()
             .any(|l| l.trim_start().strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with('='))))
@@ -3002,7 +3009,9 @@ impl Session {
             record: record_bytes, message: prompt.len(), total: sent.len(), resumed: resume.is_some(),
         };
         let report = assembly.report(self.prompt_ceiling);
-        self.jobs[id - 1].push_log(assembly.line());
+        if self.dev_mode {
+            self.jobs[id - 1].push_log(assembly.line());
+        }
         self.jobs[id - 1].assembly = Some(report);
         if let Some(why) = assembly.refusal(self.prompt_ceiling, self.prompt_ceiling_error.as_deref()) {
             // Refused before dispatch, never clipped: the generic-handoff markers and a fresh start's replaced
@@ -3118,12 +3127,8 @@ impl Session {
                 if let Some(effort) = self.tier.effort() {
                     cmd.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
                 }
-                // Compact within long turns too: between-turn handoffs cannot stop one autonomous turn from
-                // repeatedly re-reading a large history. Native compaction preserves the running task and handles
-                // tool boundaries itself; the owner's config.toml can still choose another threshold.
-                if !self.codex_sets("model_auto_compact_token_limit") {
-                    cmd.args(["-c", &format!("model_auto_compact_token_limit={CODEX_COMPACT_AT}")]);
-                }
+                // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy rather than
+                // clamping Codex's native auto-compact limit down to 64k.
                 let mut thread = serde_json::json!({"cwd": cwd, "sandbox": sandbox,
                                                     "approvalPolicy": if auto { "on-request" } else { "never" }});
                 if auto {
@@ -3306,11 +3311,12 @@ impl Session {
                 if let Some(effort) = self.tier.effort() {
                     cmd.args(["--effort", effort]);
                 }
-                // Use Claude Code's minimum supported window, on new and resumed turns. Its native compaction
-                // summarizes history mid-turn while keeping the system prompt and task. An owner who sets the
-                // variable keeps their own; native controls that disable auto-compaction are left alone too.
-                if std::env::var_os("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none() {
-                    cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", CLAUDE_COMPACT_WINDOW.to_string());
+                // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy rather than
+                // letting Claude Code auto-compact at a clamped 100k window (unless the owner opted in via env).
+                if std::env::var_os("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none()
+                    && std::env::var_os("DISABLE_AUTO_COMPACT").is_none()
+                {
+                    cmd.env("DISABLE_AUTO_COMPACT", "1");
                 }
                 if let Some(session) = &resume {
                     cmd.args(["--resume", session]);
@@ -5992,7 +5998,7 @@ mod tests {
 
     #[test]
     fn a_fresh_start_of_a_thread_in_use_carries_the_older_replies_whole_as_the_cap_allows() {
-        for (mode, fills, base) in [(context_policy::Mode::Static, 70_000, None),
+        for (mode, fills, base) in [(context_policy::Mode::Static, HANDOFF_AT + 6_000, None),
                                     (context_policy::Mode::Adaptive, 56_000, Some(13_000))] {
             let (mut s, agent) = ctx_session("codex", fills);
             s.context_mode = mode;
@@ -6327,10 +6333,10 @@ mod tests {
     }
 
     #[test]
-    fn claude_and_agy_keep_the_static_64k_in_the_default_mode() {
-        let (mut s, agent) = ctx_session("claude", 50_000);
+    fn claude_and_agy_respect_the_high_fallback_ceiling_in_default_mode() {
+        let (mut s, agent) = ctx_session("claude", 100_000);
         assert!(!ctx_next(&mut s, agent, "fix the failing tests").0);
-        s.context.insert(agent, 64_001);
+        s.context.insert(agent, HANDOFF_AT + 1);
         assert!(ctx_next(&mut s, agent, "fix the failing tests").0);
         for mode in [context_policy::Mode::Static, context_policy::Mode::Adaptive] {
             let (mut s, agent) = ctx_session("agy", 0); // agy never reports its context
@@ -6364,11 +6370,11 @@ mod tests {
             let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
             assert!(fresh && log.contains("(cold)"), "{log}");
         }
-        // without a measured base it is the static rule, and says so
-        let (mut s, agent) = ctx_session("codex", 70_000);
+        // without a measured base it uses the fallback ceiling, and says so
+        let (mut s, agent) = ctx_session("codex", HANDOFF_AT + 6_000);
         s.context_mode = context_policy::Mode::Adaptive;
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
-        assert!(fresh && log.contains("ctx codex: fresh — no base yet: static 64k"), "{log}");
+        assert!(fresh && log.contains(&format!("ctx codex: fresh — no base yet: static {}k", HANDOFF_AT / 1000)), "{log}");
         // Claude too
         let (mut s, agent) = ctx_session("claude", 56_000);
         s.context_mode = context_policy::Mode::Adaptive;
@@ -6451,10 +6457,10 @@ mod tests {
     #[test]
     fn a_pinned_handoff_beats_off_and_a_policy_naming_adaptive_uses_the_cost_model() {
         // RINGO_CONTEXT=off does not override the owner's pinned number
-        let (mut s, agent) = ctx_session("codex", 70_000);
+        let (mut s, agent) = ctx_session("codex", HANDOFF_AT + 6_000);
         s.context_mode = context_policy::Mode::Off;
         s.handoff_pinned = true;
-        assert!(ctx_next(&mut s, agent, "fix the failing tests").0, "fills 70k > the pinned 64k");
+        assert!(ctx_next(&mut s, agent, "fix the failing tests").0, "fills > pinned handoff_at");
         // an evaluation arm's policy names adaptive with its own handoff_at: the cost model decides
         let (mut s, agent) = ctx_session("codex", 56_000);
         s.set_turn_policy(turn_policy::TurnPolicy::from_json(&serde_json::json!({"handoff_at": 64000, "context": "adaptive"})).unwrap());
@@ -6483,7 +6489,7 @@ mod tests {
 
     #[test]
     fn an_unknown_mode_is_the_default_with_one_log_line() {
-        let (mut s, agent) = ctx_session("codex", 70_000);
+        let (mut s, agent) = ctx_session("codex", HANDOFF_AT + 6_000);
         s.context_note = Some("sometimes".into());
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
         assert!(fresh && log.contains("RINGO_CONTEXT=sometimes"), "{log}");
@@ -6492,14 +6498,16 @@ mod tests {
 
     #[test]
     fn the_shadow_line_appears_only_when_the_verdicts_differ() {
-        // static resumes at 50k (under 64k); five calls per turn, warm, the cost model says fresh: differ
+        // static resumes at 50k (under 160k); five calls per turn, warm, the cost model says fresh: differ
         let (mut s, agent) = ctx_session("codex", 50_000);
+        s.context_mode = context_policy::Mode::Static;
         s.bases.insert(agent, VecDeque::from([13_000]));
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
         assert!(!fresh, "the shadow never changes what the static rule did");
         assert!(log.contains("ctx codex (shadow): adaptive would fresh — fills 50.0k base 13.0k"), "{log}");
         // both say fresh
-        let (mut s, agent) = ctx_session("codex", 70_000);
+        let (mut s, agent) = ctx_session("codex", HANDOFF_AT + 6_000);
+        s.context_mode = context_policy::Mode::Static;
         s.bases.insert(agent, VecDeque::from([13_000]));
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
         assert!(fresh && !log.contains("shadow"), "{log}");
