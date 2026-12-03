@@ -306,6 +306,7 @@ pub enum Cmd {
     Help,
     Setup,
     Connect(String),
+    Env(String),
     Doctor,
     Theme(Option<String>),
     /// `/update` (None) or `/update auto on|off`.
@@ -503,6 +504,7 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "restart" => Ok(Cmd::Restart),
             "setup" => Ok(Cmd::Setup),
             "connect" => Ok(Cmd::Connect(tail.into())),
+            "env" | "workspace" | "ws" => Ok(Cmd::Env(tail.into())),
             "doctor" | "status" => Ok(Cmd::Doctor),
             "undo" => Ok(Cmd::Undo),
             "copy" => Ok(Cmd::Copy),
@@ -3836,6 +3838,11 @@ impl App {
                 self.s.paused_connectors = self.access.paused_keywords();
                 Some(out)
             }
+            Cmd::Env(args) => {
+                let state = self.s.state().to_path_buf();
+                let repo = self.s.repo.clone();
+                Some(ringo_cli::workspace::handle_command(&args, &state, &repo, &mut self.s.workspace)?)
+            }
             Cmd::Backend(spec) => {
                 self.s.backend = spec;
                 Some(format!("  Ringo pipelines now use --backend {}", self.s.backend))
@@ -5441,6 +5448,9 @@ mod tests {
         assert_eq!(parse("/review main", Codex), Ok(Cmd::ReviewRepo("main".into(), "HEAD".into())));
         assert_eq!(parse("/apply 2", Codex), Ok(Cmd::Apply(2)));
         assert_eq!(parse("/apply 2 --allow-protected", Codex), Ok(Cmd::ApplyAllowProtected(2)));
+        assert_eq!(parse("/env", Codex), Ok(Cmd::Env(String::new())));
+        assert_eq!(parse("/env use staging", Codex), Ok(Cmd::Env("use staging".into())));
+        assert_eq!(parse("/workspace local", Codex), Ok(Cmd::Env("local".into())));
         assert_eq!(parse("/design a cache for X", Codex), Ok(Cmd::Design("a cache for X".into())));
         assert!(parse("/frobnicate", Codex).is_err());
         assert_eq!(parse("/mode", Codex), Ok(Cmd::Mode(None)));
