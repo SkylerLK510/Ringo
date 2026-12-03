@@ -1896,6 +1896,7 @@ struct App {
     update: bool,
     /// `/update check` asked for a fresh background check of Ringo and connected agents.
     recheck: bool,
+    update_ringo_now: bool,
     /// The pipelines' release being checked or approved in the background (updates::check_release), and a checked
     /// one waiting for `/update approve`.
     releasing: Option<std::thread::JoinHandle<(String, Option<crate::updates::Release>)>>,
@@ -2005,7 +2006,7 @@ impl App {
               ended_at: None, drawn_look: ("", 0), streams: Default::default(),
               main: first_choice(&agents), queue: VecDeque::new(), pick: 0, menu_off: false, menu_page: 6, choice: 0, ended: Vec::new(),
               last_key: Instant::now(), last: 0, quit_armed: false, quit: false, restart: false, updated: None, staged: None, setup: false, access: crate::connect::AccessConfig::default(), label, agents, theme,
-              started: Instant::now(), asked: None, pending: None, update: false, recheck: false, releasing: None, release: None, plans: Vec::new(), listing: None, offered: Vec::new(), asked_models: false, limits: Vec::new(),
+              started: Instant::now(), asked: None, pending: None, update: false, recheck: false, update_ringo_now: false, releasing: None, release: None, plans: Vec::new(), listing: None, offered: Vec::new(), asked_models: false, limits: Vec::new(),
               limits_at: None, spoke: false, pointed: false, checking: None, talking: None,
               revision: None, revision_id: None, task_turns: Default::default(), quota: None, reviewer: None }
     }
@@ -3792,8 +3793,18 @@ impl App {
                 };
                 // after an agents' update the loop starts it, so the two do not share the machine
                 let pipelines = if self.update { None } else { self.check_pipelines() };
-                // Ringo's own update, said again: the head points here for one that /restart does not apply
-                [self.updated.clone(), agents, pipelines].into_iter().flatten().reduce(|a, b| format!("{a}\n{b}"))
+                // Explicit /update always triggers a Ringo self-update (prebuilt GitHub Release binary first,
+                // isolated worktree fallback) whenever a new binary is not already staged for /restart.
+                let ringo_note = if self.staged.is_some() {
+                    self.updated.clone()
+                } else {
+                    self.update_ringo_now = true;
+                    match &self.updated {
+                        Some(prev) => Some(format!("{prev}\n  updating Ringo to latest release...")),
+                        None => Some("  checking and updating Ringo to latest release...".into()),
+                    }
+                };
+                [ringo_note, agents, pipelines].into_iter().flatten().reduce(|a, b| format!("{a}\n{b}"))
             }
             Cmd::Doctor => Some(crate::doctor::shell_report(&self.agents, &self.s.repo, self.s.git)),
             Cmd::UpdateCheck => {
@@ -5278,6 +5289,16 @@ pub fn run(start: Start) -> ExitCode {
                 (updating, updated_at) = (true, Instant::now());
                 update_ringo(updated.clone(), exe.clone());
             }
+        }
+        if app.update_ringo_now && !updating {
+            app.update_ringo_now = false;
+            (updating, updated_at) = (true, Instant::now());
+            let (tx, exe) = (updated.clone(), exe.clone());
+            std::thread::spawn(move || {
+                let res = crate::updates::update_ringo_explicit(&exe)
+                    .or_else(|| Some(("  Ringo is already up to date.".into(), PathBuf::new())));
+                let _ = tx.send(res);
+            });
         }
         if let Ok(news) = update_news.try_recv() {
             updating = false;
