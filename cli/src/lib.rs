@@ -4,6 +4,7 @@
 
 pub mod awake;
 pub mod context_policy;
+pub mod decision_ledger;
 pub mod evidence;
 pub mod framing;
 pub mod gateway;
@@ -661,6 +662,8 @@ pub struct Job {
     pub compactions: u32,
     /// Exact byte accounting of assembled text (`Assembly::report`), including a failed admission: the usage row's `assembly`.
     pub assembly: Option<serde_json::Value>,
+    /// The observation of this turn's Resume or Fresh decision, when it had one (`decision_ledger`).
+    decision: Option<decision_ledger::Observation>,
 }
 
 /// Per-call contexts split against the agent's fixed base `b` (decompose.py's definitions): fixed = min(c, b),
@@ -896,6 +899,8 @@ pub struct Session {
     pub prompt_ceiling_error: Option<String>,
     /// The last prompt assembly report of each agent's turn (`/context`).
     last_assembly: HashMap<Agent, serde_json::Value>,
+    /// Whether Resume or Fresh decisions are observed (`decision_ledger`); off only for a matched check without them.
+    pub observe_decisions: bool,
 }
 
 /// `RINGO_PROMPT_MAX_BYTES`: unset or empty is no ceiling; a positive whole number of bytes is the ceiling; anything
@@ -1119,18 +1124,19 @@ fn record_cap(fills: u64, base: Option<u64>) -> usize {
 /// a long row can be split by the OS, so two writers could interleave and leave one unreadable line that every
 /// reader then skips. The row is formatted whole (newline included), written with one `write_all` under an exclusive
 /// advisory lock (`File::lock`: flock on Unix, LockFileEx on Windows) and unlocked. A failed write is dropped: a
-/// usage row is a record, never a reason to fail a job.
-fn append_row(path: &Path, record: &serde_json::Value) {
+/// usage row is a record, never a reason to fail a job. Whether it was written.
+fn append_row(path: &Path, record: &serde_json::Value) -> bool {
     let line = format!("{record}\n");
     // Read and append together: on Windows LockFileEx needs read or write access, which an append-only handle may
     // not give `File::lock`. If the lock still cannot be had, the row is written unlocked rather than dropped: a
     // row that might interleave with another is better kept than lost (readers count and skip an unreadable one).
-    let Ok(mut f) = fs::OpenOptions::new().create(true).read(true).append(true).open(path) else { return };
+    let Ok(mut f) = fs::OpenOptions::new().create(true).read(true).append(true).open(path) else { return false };
     let locked = f.lock().is_ok();
-    let _ = f.write_all(line.as_bytes());
+    let written = f.write_all(line.as_bytes()).is_ok();
     if locked {
         let _ = f.unlock();
     }
+    written
 }
 
 /// Every row of a usage file, each line read on its own: the bytes are split on `\n` and a line that is not UTF-8
@@ -1524,7 +1530,7 @@ impl Session {
                      awake: (!cfg!(test) && !awake::disabled(std::env::var("RINGO_KEEP_AWAKE").ok().as_deref()))
                          .then(|| awake::KeepAwake::new(awake::System::new(is_wsl()))),
                      warm: warm::WarmPool::new(), warm_notes: HashMap::new(), compacted_threads: HashSet::new(),
-                     prompt_ceiling, prompt_ceiling_error, last_assembly: HashMap::new() })
+                     prompt_ceiling, prompt_ceiling_error, last_assembly: HashMap::new(), observe_decisions: true })
     }
 
     pub fn running(&self) -> usize {
@@ -2218,11 +2224,14 @@ impl Session {
         let mut fresh_built = None;
         let mut verdict: Option<context_policy::Verdict> = None;
         let mut shadow = false;
+        // Kept for the observation of this decision, and read by nothing else.
+        let (mut control, mut signals_seen, mut record_est, mut previous) = ("size_only", None, None, false);
         let want = if resume.is_none() {
             true
         } else if pinned && !(mode == context_policy::Mode::Adaptive && self.context_from_policy) {
             // the owner's pinned number, exactly, whatever RINGO_CONTEXT says (a policy that also names adaptive
             // asks for the cost model, with its number as the fallback)
+            control = "pinned";
             if mode == context_policy::Mode::Adaptive {
                 verdict = Some(context_policy::Verdict {
                     action: if fills > threshold { context_policy::Action::Fresh } else { context_policy::Action::Resume },
@@ -2230,6 +2239,7 @@ impl Session {
             }
             fills > threshold
         } else if mode == context_policy::Mode::Off {
+            control = "off";
             false
         } else if !eligible {
             fills > threshold
@@ -2277,6 +2287,10 @@ impl Session {
                         cap = cap.min((4 * context_policy::record_room(fills, base, calls, cold) as usize).saturating_sub(extra));
                     }
                     shadow = !adaptive;
+                    control = if adaptive { "adaptive" } else { "static" };
+                    record_est = fresh_built.as_ref().map(|b| b.2 + extra as u64 / 4);
+                    previous = last.is_some();
+                    signals_seen = Some(signals);
                     let action = v.action;
                     verdict = Some(v);
                     if adaptive { action == context_policy::Action::Fresh } else { fills > threshold }
@@ -2285,9 +2299,19 @@ impl Session {
         };
         // the half-size guard below applies to any fresh start, so a verdict is compared after it, like the rule's
         let fits = fresh_built.as_ref().is_some_and(|b| b.2 * 2 <= fills);
+        let proposal_fits = fresh_built.as_ref().map(|_| fits);
+        let mut refused = None; // why a wanted fresh start was not picked, for the observation alone
         let picked = [want, false].into_iter().find_map(|fresh| {
-            let built = if fresh { fresh_built.take().or_else(|| build(true, 0)) } else { build(false, 0) }?;
-            (!fresh || resume.is_none() || built.2 * 2 <= fills).then_some(built)
+            let built = if fresh { fresh_built.take().or_else(|| build(true, 0)) } else { build(false, 0) };
+            if fresh && built.is_none() {
+                refused = Some("no_record");
+            }
+            let built = built?;
+            let ok = !fresh || resume.is_none() || built.2 * 2 <= fills;
+            if !ok {
+                refused = Some("half_size");
+            }
+            ok.then_some(built)
         });
         // Decided on the lean record, a fresh start of a conversation in use then carries the detail its saving pays
         // for: the record rebuilt with the cap less what the text adds around it, so the whole text sent stays within
@@ -2299,6 +2323,25 @@ impl Session {
             if let Some(rich) = build(true, cap - wrap).filter(|r| r.2 >= lean && r.2 * 4 <= cap as u64 && r.2 * 2 <= fills) {
                 picked = Some(rich);
             }
+        }
+        // Observed before anything of this turn is sent. A new conversation had nothing to resume, so there was no
+        // decision to observe.
+        if self.observe_decisions && let Some(prior) = resume.clone() {
+            let fresh = picked.as_ref().filter(|p| p.0);
+            let plan = decision_ledger::Plan {
+                repo_scope: rt::sha256_hex(self.repo.as_os_str().as_encoded_bytes()),
+                agent: agent.name(), mode, control, eligible,
+                proposal: (control != "pinned").then(|| verdict.clone().map(|v| (v, shadow))).flatten(),
+                proposal_fits,
+                selected: if fresh.is_some() { context_policy::Action::Fresh } else { context_policy::Action::Resume },
+                refused, threshold,
+                context_fill: self.context.get(&agent).copied(),
+                base, signals: signals_seen, record_estimate: record_est,
+                record_bytes: fresh.map(|p| (p.6 as u64, p.5.len() as u64)),
+                previous,
+            };
+            let seen = decision_ledger::Observation::plan(&self.jobs[id - 1].dir, prior, plan);
+            self.jobs[id - 1].decision = Some(seen);
         }
         if resume.is_some() && let Some(v) = verdict {
             let did_fresh = matches!(picked, Some((true, ..)));
@@ -2748,7 +2791,7 @@ impl Session {
                               fresh_thread: false, sent_bytes: 0, measured: false, first_base: None, started_fresh: false,
                               call_inputs: Vec::new(), record_bytes: None, wall_start: SystemTime::now(), cli_version: None,
                               limit: None, rate_limits: None, resume_lost: false, retry: Arc::default(),
-                              compactions: 0, assembly: None });
+                              compactions: 0, assembly: None, decision: None });
         if let Some(note) = self.awake_note.take() {
             self.jobs[id - 1].push_log(note);
         }
@@ -2894,6 +2937,9 @@ impl Session {
         self.jobs[id - 1].task_resume = resume.clone();
         let mut staged_assignment = None;
         if let Some(task) = selected {
+            if let Some(seen) = self.jobs[id - 1].decision.as_mut() {
+                seen.task = Some((task.id.clone(), task.revision));
+            }
             // A conversation the provider compacted since its last complete assignment gets a complete one again
             // (its cursors were removed on disk too; this holds even if that removal failed).
             let baseline = resume.as_deref().filter(|thread| !self.compacted_threads.contains(&(agent, thread.to_string())));
@@ -3432,6 +3478,9 @@ impl Session {
         // process kept for the next turn would go on using (`take_asks` reads only running jobs' folders).
         let warm_eligible = !write && !broker_active && !self.jobs[id - 1].can_ask && warm::enabled()
             && matches!(spec.adapter, Adapter::Codex | Adapter::Claude);
+        if let Some(seen) = self.jobs[id - 1].decision.as_mut() {
+            seen.requested = Some(if resume.is_some() { context_policy::Action::Resume } else { context_policy::Action::Fresh });
+        }
         let launched = if warm_eligible && let Some(init_stdin) = input.clone() {
             let key = warm::WarmKey { agent, launch: warm::launch_fingerprint(&cmd) };
             // what a kept process is sent instead of starting: Codex the thread request (its turn/start follows);
@@ -3942,6 +3991,7 @@ impl Session {
             job.uncounted += 1;
         }
         // A turn that ran into a limit is a row too, with nothing used: /usage says which limit was hit and when it ends.
+        let mut usage_row = None;
         if job.counted || used.total() > 0 || unknown || job.limit.is_some() {
             let who = match job.kind { Kind::Agent { agent, .. } => agent.name().to_string(), Kind::Ringo { .. } => "ringo".into() };
             let at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -4019,7 +4069,26 @@ impl Session {
                     record[key] = n.into();
                 },
             }
-            append_row(&self.root.join("usage.jsonl"), &record);
+            if let Some(seen) = &job.decision {
+                record["decision_id"] = seen.id.as_str().into(); // the Resume or Fresh decision this turn began with
+            }
+            usage_row = Some(append_row(&self.root.join("usage.jsonl"), &record));
+        }
+        if let Some(seen) = job.decision.as_mut() {
+            seen.finish(decision_ledger::End {
+                status: match &status { Status::Done => "done", Status::Failed(_) => "failed", _ => "cancelled" },
+                started: job.pid.is_some(),
+                thread: job.task_thread.as_deref(),
+                usage_row,
+                counts: match (job.counted, job.uncounted > 0) {
+                    (true, false) => "reported",
+                    (_, true) if used.total() > 0 => "partial",
+                    _ => "unknown",
+                },
+                model: job.model.as_deref(),
+                cli_version: job.cli_version.as_deref(),
+                compactions: job.compactions,
+            });
         }
         // A turn that failed before its agent counted a token, took a step or said a word never took its message
         // in: what its start marked as told goes back, so the agent's next turn is told it again. Before, only a
@@ -4516,6 +4585,9 @@ impl Session {
                     }
                     // Provider-backed delivery, not process creation: a model action, or usage this turn added.
                     if acted || used {
+                        if let Some(seen) = self.jobs[id - 1].decision.as_mut() {
+                            seen.delivered = true;
+                        }
                         self.acknowledge_assignment(id);
                     }
                 }

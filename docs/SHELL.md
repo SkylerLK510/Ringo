@@ -876,7 +876,8 @@ mode is part of the policy's digest; `turnrun` runs scrub `RINGO_CONTEXT` from t
 The decision is made once, as a read turn starts, from what the shell already holds: no model call, no timer. The bases
 and call history are kept in memory only, so after `/restart` the adaptive rule uses the size test until a fresh
 conversation measures a base. Adaptive stays opt-in until a matched evaluation shows it pays; no saving is claimed for
-it here.
+it here. Each decision is also written to `decisions.jsonl` in the job's folder, which changes nothing a turn does; its
+fields and what it does not cover are in [TOKEN-USAGE.md](TOKEN-USAGE.md#handoff-decisions).
 
 Ringo's own code writes the record, from what it keeps of each turn, with no model call, and rebuilds it from the
 originals every time, so it is never a summary of a summary:
