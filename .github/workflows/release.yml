@@ -1,0 +1,132 @@
+name: Release prebuilt binaries
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: tar.gz
+            bin: ringo
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            bin: ringo
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+            bin: ringo.exe
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build release binary
+        shell: bash
+        env:
+          RINGO_COMMIT: ${{ github.sha }}
+          RINGO_BUILD_HOME: ''
+        run: cargo build --release --locked --manifest-path cli/Cargo.toml
+      - name: Package archive and SHA-256
+        shell: bash
+        run: |
+          mkdir -p dist
+          asset="ringo-${{ matrix.target }}.${{ matrix.ext }}"
+          if [ "${{ matrix.ext }}" = "tar.gz" ]; then
+            tar -czf "dist/${asset}" -C cli/target/release "${{ matrix.bin }}"
+          else
+            (cd cli/target/release && tar -a -cf "../../../dist/${asset}" "${{ matrix.bin }}")
+          fi
+          python3 - "dist/${asset}" "${{ matrix.target }}" > "dist/${{ matrix.target }}.json" <<'PY'
+          import hashlib, json, pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          target = sys.argv[2]
+          digest = hashlib.sha256(p.read_bytes()).hexdigest()
+          print(json.dumps({"target": target, "name": p.name, "sha256": digest}))
+          PY
+          cat "dist/${{ matrix.target }}.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Generate manifest.json and SHA256SUMS.txt
+        shell: bash
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          python3 - <<'PY'
+          import datetime, glob, json, os, pathlib
+
+          dist = pathlib.Path("dist")
+          assets = {}
+          sums = []
+          for path in sorted(dist.glob("*.json")):
+              if path.name == "manifest.json":
+                  continue
+              entry = json.loads(path.read_text())
+              assets[entry["target"]] = {"name": entry["name"], "sha256": entry["sha256"]}
+              sums.append(f"{entry['sha256']}  {entry['name']}\n")
+              path.unlink()
+
+          tag = os.environ["GITHUB_REF_NAME"] if os.environ["GITHUB_REF_TYPE"] == "tag" else "latest"
+          manifest = {
+              "tag": tag,
+              "commit": os.environ["GITHUB_SHA"],
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "assets": assets,
+          }
+          (dist / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          (dist / "SHA256SUMS.txt").write_text("".join(sums))
+          print((dist / "manifest.json").read_text())
+          PY
+      - name: Upload to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="Ringo ${TAG}"
+          else
+            TAG="latest"
+            TITLE="Ringo latest (${GITHUB_SHA:0:7})"
+          fi
+          NOTES="Prebuilt Ringo binaries for commit \`${GITHUB_SHA}\`. Verified with \`SHA256SUMS.txt\` and \`manifest.json\`."
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "${TITLE}" --notes "${NOTES}" --target "${GITHUB_SHA}"
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* --title "${TITLE}" --notes "${NOTES}" --target "${GITHUB_SHA}"
+          fi
