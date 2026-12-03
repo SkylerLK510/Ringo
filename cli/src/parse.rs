@@ -212,6 +212,8 @@ pub struct Parser {
     lost_seen: bool,
     /// The turn resumed a saved conversation (only then can its store be the thing that is gone).
     resumed: bool,
+    /// Live reasoning/thinking text buffered during the current thinking block for the frontend status line.
+    thought: String,
 }
 
 /// What a missing field reads as: borrowed, so no event payload is copied just to be read.
@@ -252,6 +254,29 @@ pub fn short(text: &str, n: usize) -> String {
         format!("{}…", line.chars().take(n.saturating_sub(1)).collect::<String>())
     } else {
         line.to_string()
+    }
+}
+
+/// Formats a live reasoning/thinking stream buffer into a concise frontend status line
+/// (`"thinking"` if empty, otherwise `"thinking · <latest headline/clause>"`).
+fn format_thinking(buf: &str) -> String {
+    let clean_line = |raw: &str| -> String {
+        raw.trim()
+            .trim_start_matches(['#', '*', '-', '•', '>', '`', ' '])
+            .trim_end_matches(['*', '`', ' '])
+            .replace("**", "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let latest = buf
+        .lines()
+        .rev()
+        .map(clean_line)
+        .find(|l| !l.is_empty());
+    match latest {
+        Some(line) => format!("thinking · {}", short(&line, 72)),
+        None => "thinking".into(),
     }
 }
 
@@ -384,7 +409,7 @@ impl Parser {
                  seen: Vec::new(), compacted: false, refused: false, turn: None, thread: String::new(), usage: Value::Null,
                  writes: Vec::new(), counted: false, steered: 0, answered: false, heard: false, writing: None,
                  total: Tokens::default(), turn_id: String::new(), init: false, sends_turn: false, turn_sent: false,
-                 acked: false, clock: Clock::now(), retrying: None, retry_last: String::new(), rate_limits: Value::Null, limit: None, effort_default: None, lost_seen: false, resumed: false }
+                 acked: false, clock: Clock::now(), retrying: None, retry_last: String::new(), rate_limits: Value::Null, limit: None, effort_default: None, lost_seen: false, resumed: false, thought: String::new() }
     }
 
     /// A Codex parser that sends `turn` (a turn/start request without its threadId) once the thread is known.
@@ -596,7 +621,17 @@ impl Parser {
                 self.reply = s(item, "text").to_string();
                 notes.push(Note::Reply(self.reply.clone()));
             }
-            ("item/started", "reasoning") | ("item/reasoning/summaryTextDelta", _) => notes.push(activity("thinking".into())),
+            ("item/started", "reasoning") => {
+                self.thought.clear();
+                notes.push(activity("thinking".into()));
+            }
+            ("item/reasoning/summaryTextDelta", _) => {
+                let delta = s(p, "delta");
+                if !delta.is_empty() && self.thought.len() < 4096 {
+                    self.thought.push_str(delta);
+                }
+                notes.push(activity(format_thinking(&self.thought)));
+            }
             ("item/started", "commandExecution") => notes.push(activity(format!("$ {}", short(bare_command(s(item, "command")), 80)))),
             ("item/completed", "commandExecution") => {
                 notes.extend(self.refused(item));
@@ -894,7 +929,17 @@ impl Parser {
                     ("content_block_delta", "text_delta", _) => {
                         notes.push(Note::Partial(event.pointer("/delta/text").and_then(Value::as_str).unwrap_or("").to_string()));
                     }
-                    ("content_block_start", _, "thinking") => notes.push(Note::Activity { node: None, text: "thinking".into() }),
+                    ("content_block_start", _, "thinking") => {
+                        self.thought.clear();
+                        notes.push(Note::Activity { node: None, text: "thinking".into() });
+                    }
+                    ("content_block_delta", "thinking_delta", _) => {
+                        let delta = event.pointer("/delta/thinking").and_then(Value::as_str).unwrap_or("");
+                        if !delta.is_empty() && self.thought.len() < 4096 {
+                            self.thought.push_str(delta);
+                        }
+                        notes.push(Note::Activity { node: None, text: format_thinking(&self.thought) });
+                    }
                     ("content_block_start", _, "text") => notes.push(Note::Activity { node: None, text: "writing".into() }),
                     // A tool call is named when it starts; its input (a whole file for Write) can take a minute to
                     // write, so its size shows past 1k characters. The whole call replaces this when it comes.
@@ -2224,5 +2269,31 @@ mod tests {
         assert!(resumed(&[quoted]).0.lost_session_seen() && !run(Style::Claude, &[quoted]).0.lost_session_seen());
         assert!(!run(Style::Claude, &[CLAUDE[6]]).1.contains(&Note::ResumeLost));
         assert!(mentions_lost_session("Error: No conversation found with session ID: abc") && !mentions_lost_session("fine"));
+    }
+
+    #[test]
+    fn live_thinking_deltas_surface_concise_reasoning_headlines_for_claude_and_codex() {
+        // Claude thinking_delta
+        let se = |ev: &str| format!(r#"{{"type":"stream_event","parent_tool_use_id":null,"event":{ev}}}"#);
+        let lines = [
+            se(r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#),
+            se(r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"**Inspecting git status**\nChecking recent commits in cli/src"}}"#),
+        ];
+        let mut p = Parser::new(Style::Claude);
+        let acts: Vec<String> = lines.iter().flat_map(|l| p.line(l)).filter_map(|n| match n {
+            Note::Activity { text, .. } => Some(text),
+            _ => None,
+        }).collect();
+        assert_eq!(acts, ["thinking", "thinking · Checking recent commits in cli/src"]);
+
+        // Codex item/reasoning/summaryTextDelta
+        let mut cp = Parser::new(Style::Codex);
+        let c1 = cp.line(r#"{"method":"item/started","params":{"item":{"type":"reasoning","id":"r1"}}}"#);
+        let c2 = cp.line(r#"{"method":"item/reasoning/summaryTextDelta","params":{"delta":"**Auditing compaction thresholds**"}}"#);
+        let c_acts: Vec<String> = c1.into_iter().chain(c2).filter_map(|n| match n {
+            Note::Activity { text, .. } => Some(text),
+            _ => None,
+        }).collect();
+        assert_eq!(c_acts, ["thinking", "thinking · Auditing compaction thresholds"]);
     }
 }

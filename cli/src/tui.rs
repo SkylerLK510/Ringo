@@ -307,6 +307,7 @@ pub enum Cmd {
     Setup,
     Connect(String),
     Env(String),
+    Dev,
     Doctor,
     Theme(Option<String>),
     /// `/update` (None) or `/update auto on|off`.
@@ -505,6 +506,7 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "setup" => Ok(Cmd::Setup),
             "connect" => Ok(Cmd::Connect(tail.into())),
             "env" | "workspace" | "ws" => Ok(Cmd::Env(tail.into())),
+            "dev" => Ok(Cmd::Dev),
             "doctor" | "status" => Ok(Cmd::Doctor),
             "undo" => Ok(Cmd::Undo),
             "copy" => Ok(Cmd::Copy),
@@ -3843,6 +3845,14 @@ impl App {
                 let repo = self.s.repo.clone();
                 Some(ringo_cli::workspace::handle_command(&args, &state, &repo, &mut self.s.workspace)?)
             }
+            Cmd::Dev => {
+                self.s.dev_mode = !self.s.dev_mode;
+                Some(if self.s.dev_mode {
+                    "  dev mode on: internal prompt-assembly diagnostics will print on each turn (/dev to hide)".into()
+                } else {
+                    "  dev mode off: internal prompt-assembly diagnostics hidden (/context still shows them)".into()
+                })
+            }
             Cmd::Backend(spec) => {
                 self.s.backend = spec;
                 Some(format!("  Ringo pipelines now use --backend {}", self.s.backend))
@@ -4524,8 +4534,9 @@ impl App {
         let w = width as usize;
         let t = &self.theme;
         let panel = width >= PANEL_AT;
-        // Without the side panel, the running jobs and the queue sit above the input.
-        let jobs = if panel { Vec::new() } else { self.job_rows(w, (height / 3).max(2) as usize) };
+        // Always keep a compact live thinking/activity bar right above the input while a job runs,
+        // even on wide screens with the side panel, so the user sees live progress where they type.
+        let jobs = if panel { self.job_rows(w, 2) } else { self.job_rows(w, (height / 3).max(2) as usize) };
         let mut queue: Vec<Line<'static>> = Vec::new();
         if !panel {
             queue = self.queue.iter().take(3).map(|(agent, task, _)| {
@@ -5451,6 +5462,7 @@ mod tests {
         assert_eq!(parse("/env", Codex), Ok(Cmd::Env(String::new())));
         assert_eq!(parse("/env use staging", Codex), Ok(Cmd::Env("use staging".into())));
         assert_eq!(parse("/workspace local", Codex), Ok(Cmd::Env("local".into())));
+        assert_eq!(parse("/dev", Codex), Ok(Cmd::Dev));
         assert_eq!(parse("/design a cache for X", Codex), Ok(Cmd::Design("a cache for X".into())));
         assert!(parse("/frobnicate", Codex).is_err());
         assert_eq!(parse("/mode", Codex), Ok(Cmd::Mode(None)));

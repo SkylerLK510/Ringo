@@ -561,7 +561,7 @@ fn agent_commands_are_pinned() {
                 "-c", "include_collaboration_mode_instructions=false", "-c", "analytics.enabled=false",
                 "-c", "features.plugins=false", "-c", "features.apps=false", "-c", "features.image_generation=false",
                 "-c", "features.goals=false", "-c", "skills.include_instructions=false",
-                "-c", "tools.experimental_request_user_input.enabled=false", "-c", "model_auto_compact_token_limit=64000"].map(String::from).to_vec();
+                "-c", "tools.experimental_request_user_input.enabled=false", "-c", "model_auto_compact_token_limit=1000000"].map(String::from).to_vec();
     let mut codex_turn = |write: bool| -> (Vec<String>, String, String) {
         let (argv, _) = turn(agent("codex"), write, &codex);
         let thread = threads(&codex).pop().unwrap().to_string();
@@ -654,10 +654,10 @@ fn codex_is_told_it_is_in_ringo_and_compact_keeps_claudes_commands() {
 /// instead of growing toward the 1M window; the owner's own rules file, when there is one, goes in ahead of the
 /// project's instructions.
 #[test]
-fn claude_turns_compact_at_100k_and_carry_the_owners_rules() {
+fn claude_turns_suppress_native_compaction_and_carry_the_owners_rules() {
     let r = repo("compact-rules");
     fs::write(r.join("AGENTS.md"), "Project rule.\n").unwrap();
-    let claude = fake(&root(), "claude-rules", "#!/bin/sh\nprintf '%s' \"$CLAUDE_CODE_AUTO_COMPACT_WINDOW\" > \"$0.window\"\n\
+    let claude = fake(&root(), "claude-rules", "#!/bin/sh\nprintf '%s|%s' \"$DISABLE_AUTO_COMPACT\" \"$CLAUDE_CODE_AUTO_COMPACT_WINDOW\" > \"$0.window\"\n\
         rm -f \"$0.appended\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = --append-system-prompt-file ] && cat \"$2\" > \"$0.appended\"; shift; done\n\
         head -n 1 > /dev/null\n\
         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-r\",\"apiKeySource\":\"none\"}'\n\
@@ -670,10 +670,15 @@ fn claude_turns_compact_at_100k_and_carry_the_owners_rules() {
         (fs::read_to_string(claude.with_extension("window")).unwrap(),
          fs::read_to_string(claude.with_extension("appended")).unwrap_or_default())
     };
-    // an owner who sets the window keeps it
-    let window = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW").unwrap_or_else(|_| "100000".into());
-    assert_eq!(run(&mut s), (window.clone(), "Project rule.\n".to_string()), "new turn");
-    assert_eq!(run(&mut s), (window, "Project rule.\n".to_string()), "resumed turn keeps the window");
+    // Ringo suppresses Claude's native auto-compactor unless the owner opted in via env
+    let expected_env = match (std::env::var("DISABLE_AUTO_COMPACT").ok(), std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW").ok()) {
+        (Some(d), Some(w)) => format!("{d}|{w}"),
+        (Some(d), None) => format!("{d}|"),
+        (None, Some(w)) => format!("|{w}"),
+        (None, None) => "1|".to_string(),
+    };
+    assert_eq!(run(&mut s), (expected_env.clone(), "Project rule.\n".to_string()), "new turn");
+    assert_eq!(run(&mut s), (expected_env, "Project rule.\n".to_string()), "resumed turn suppresses native auto-compact");
     fs::write(s.rules_path(), "My rule.\n\n").unwrap();
     assert_eq!(run(&mut s).1, "My rule.\n\nProject rule.\n", "the owner's rules first, then the project's");
     fs::remove_file(r.join("AGENTS.md")).unwrap();
@@ -1280,7 +1285,7 @@ echo '{"type":"system","subtype":"init","session_id":"s-1","apiKeySource":"none"
 case "$(cat "$0.stdin")" in *WRITE-O*) echo o > o.txt
   echo '{"type":"assistant","message":{"id":"w1","content":[{"type":"tool_use","id":"tu1","name":"Write","input":{"file_path":"'"$PWD"'/o.txt","content":"o"}}]},"parent_tool_use_id":null}' ;; esac
 case "$(cat "$0.stdin")" in *'BASH"}}') echo '{"type":"assistant","message":{"id":"b1","content":[{"type":"tool_use","id":"tu2","name":"Bash","input":{"command":"true"}}]},"parent_tool_use_id":null}' ;; esac
-case "$(cat "$0.stdin")" in *'GROW"}}') big=70000 ;; *'HUGE"}}') big=300 ;; *) big=10 ;; esac
+case "$(cat "$0.stdin")" in *'GROW"}}') big=170000 ;; *'HUGE"}}') big=300 ;; *) big=10 ;; esac
 echo '{"type":"assistant","message":{"id":"m1","content":[],"usage":{"input_tokens":'$big',"output_tokens":5}},"parent_tool_use_id":null}'
 echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
 "#;
@@ -2399,7 +2404,7 @@ fn the_record_names_the_files_a_turn_edited_where_git_cannot_see_them() {
 }
 
 #[test]
-fn codex_compacts_at_64k_on_new_and_resumed_turns_unless_the_owner_set_it() {
+fn codex_suppresses_native_compaction_on_new_and_resumed_turns_unless_the_owner_set_it() {
     let r = repo("codex-compact");
     let codex = fake(&root(), "codex-compact", &codex_ok());
     let mut s = session(&r, agent("codex"), &codex);
@@ -2410,9 +2415,9 @@ fn codex_compacts_at_64k_on_new_and_resumed_turns_unless_the_owner_set_it() {
         said(s, "codex", "go");
         fs::read_to_string(codex.with_extension("argv")).unwrap()
     };
-    assert!(args(&mut s).lines().any(|l| l == "model_auto_compact_token_limit=64000"));
+    assert!(args(&mut s).lines().any(|l| l == "model_auto_compact_token_limit=1000000"));
     assert_eq!(threads(&codex).last().unwrap()["method"], "thread/start");
-    assert!(args(&mut s).lines().any(|l| l == "model_auto_compact_token_limit=64000"));
+    assert!(args(&mut s).lines().any(|l| l == "model_auto_compact_token_limit=1000000"));
     assert_eq!(threads(&codex).last().unwrap()["method"], "thread/resume");
     fs::write(home.join("config.toml"), "model = \"x\"\nmodel_auto_compact_token_limit = 350000\n").unwrap();
     assert!(!args(&mut s).contains("model_auto_compact_token_limit"), "the owner's own limit stands");
@@ -2643,7 +2648,7 @@ echo '{"type":"system","subtype":"init","session_id":"s-1","apiKeySource":"none"
 case "$(cat "$0.stdin")" in
   *'/compact"}}') echo '{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":70005}}'
     echo '{"type":"result","subtype":"success","is_error":false,"result":""}'; exit 0 ;;
-  *'GROW"}}') big=70000 ;; *) big=10 ;; esac
+  *'GROW"}}') big=170000 ;; *) big=10 ;; esac
 echo '{"type":"assistant","message":{"id":"m1","content":[],"usage":{"input_tokens":'$big',"output_tokens":5}},"parent_tool_use_id":null}'
 echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
 "#);
@@ -2837,7 +2842,7 @@ fn observing_decisions_changes_nothing_a_turn_sends_or_does_and_joins_its_usage(
         assert_eq!((d.planned["mode"].as_str(), d.planned["control"].as_str()), (Some("static"), Some("static")));
         assert!(end.get("quality").is_none() && end.get("success").is_none());
     }
-    assert_eq!(decisions[1].planned["signals"]["context_fill"].as_u64(), Some(70_005));
+    assert_eq!(decisions[1].planned["signals"]["context_fill"].as_u64(), Some(170_005));
     // the record alone: less than the usage row's count, which includes the text around it
     let fresh = rows.iter().find(|u| u["decision_id"] == decisions[1].planned["decision_id"]).unwrap();
     assert!(decisions[1].planned["record_inline_bytes"].as_u64().is_some_and(|n| n > 0 && n < fresh["record_inline_bytes"].as_u64().unwrap()));
@@ -3657,4 +3662,119 @@ fn the_retry_watchdog_leaves_a_process_that_has_exited_alone() {
     assert!(!s.job(id).unwrap().log.iter().any(|l| l.starts_with("stopping:")), "{:?}", s.job(id).unwrap().log);
     let Status::Failed(why) = wait(&mut s, id) else { panic!("a turn with no completion fails") };
     assert!(!why.contains("kept retrying"), "{why}");
+}
+
+/// End-to-end safeguard & streamed-payload regression test for BOTH Claude and Codex:
+/// 1. Both providers have native auto-compaction suppressed while Ringo compaction is active
+///    (`DISABLE_AUTO_COMPACT=1` on Claude, `-c model_auto_compact_token_limit=1000000` on Codex).
+/// 2. Once context crosses `HANDOFF_AT`, Ringo routes the next turn through its own compaction
+///    (fresh thread, zero native compactions) and streams the exact ground-truth payload:
+///    full `RINGO TASK ASSIGNMENT` (objective, constraint, accepted decision, rejected approach),
+///    `### Ground truth (pinned across compaction)`, git diff of edits, and the current user message.
+#[test]
+fn ringo_compaction_suppresses_native_compactors_and_streams_exact_ground_truth_payload() {
+    let r = repo("compaction-e2e-stream");
+    fs::write(r.join("app.txt"), "v1\n").unwrap();
+    let claude = fake(&root(), "claude-compaction-e2e", r#"#!/bin/sh
+for a in "$@"; do printf '%s\n' "$a"; done > "$0.argv"
+printf '%s|%s' "$DISABLE_AUTO_COMPACT" "$CLAUDE_CODE_AUTO_COMPACT_WINDOW" > "$0.env"
+head -n 1 > "$0.stdin"
+echo '{"type":"system","subtype":"init","session_id":"s-e2e","apiKeySource":"none"}'
+case "$(cat "$0.stdin")" in
+  *EDIT-APP*)
+    printf 'v2\n' > app.txt
+    echo '{"type":"assistant","message":{"id":"w1","content":[{"type":"tool_use","id":"tu1","name":"Write","input":{"file_path":"'"$PWD"'/app.txt","content":"v2\\n"}}]},"parent_tool_use_id":null}'
+    big=175000 ;;
+  *) big=12000 ;;
+esac
+echo '{"type":"assistant","message":{"id":"m1","content":[],"usage":{"input_tokens":'$big',"output_tokens":10}},"parent_tool_use_id":null}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"claude ok"}'
+"#);
+    let codex_events = r#"
+case "$turn" in
+  *EDIT-CODEX*)
+    printf 'v3\n' > app.txt
+    echo '{"method":"item/completed","params":{"item":{"type":"fileChange","changes":[{"path":"app.txt"}]}}}'
+    echo '{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":175000,"cachedInputTokens":100000,"outputTokens":10},"last":{"inputTokens":175000,"outputTokens":10}}}}' ;;
+  *)
+    echo '{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":12000,"cachedInputTokens":0,"outputTokens":10},"last":{"inputTokens":12000,"outputTokens":10}}}}' ;;
+esac
+echo '{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"codex ok"}}}'
+echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'
+"#;
+    let codex = fake(&root(), "codex-compaction-e2e", &codex_script("", codex_events));
+
+    let mut s = Session::with_state(&r, &root().join("state-compaction-e2e")).unwrap();
+    s.context_mode = ringo_cli::context_policy::Mode::Static;
+    s.programs.insert(agent("claude"), claude.clone());
+    s.programs.insert(agent("codex"), codex.clone());
+    let codex_home = root().join("codex-home-compaction-e2e");
+    fs::create_dir_all(&codex_home).unwrap();
+    s.codex_home = codex_home;
+
+    // Create a persistent task with objective, constraint, accepted decision, and rejected approach.
+    let store = s.task_store().unwrap();
+    let task = store.create("compaction-e2e", "Ship zero-token ground-truth compaction.").unwrap();
+    let task = store.update(&task.id, task.revision, "req-c1", ringo_cli::task::TaskUpdate::AddConstraint("Never silently truncate owner constraints.".into())).unwrap();
+    let task = store.update(&task.id, task.revision, "req-d1", ringo_cli::task::TaskUpdate::AddDecision {
+        text: "Use Ringo handoff instead of native LLM compaction.".into(),
+        status: ringo_cli::task::DecisionStatus::Accepted,
+    }).unwrap();
+    let task = store.update(&task.id, task.revision, "req-r1", ringo_cli::task::TaskUpdate::AddDecision {
+        text: "Clamp Codex to 64k native auto-compact.".into(),
+        status: ringo_cli::task::DecisionStatus::Rejected,
+    }).unwrap();
+    s.select_task(&task.id).unwrap();
+
+    // --- Claude path: turn 1 edits app.txt and grows past HANDOFF_AT; turn 2 compacts via Ringo ---
+    let c1 = said(&mut s, "claude", "EDIT-APP");
+    assert_eq!(s.job(c1).unwrap().compactions, 0);
+    assert_eq!(fs::read_to_string(claude.with_extension("env")).unwrap(), "1|");
+
+    let c2 = said(&mut s, "claude", "verify claude handoff");
+    assert_eq!(s.job(c2).unwrap().compactions, 0);
+    assert_eq!(fs::read_to_string(claude.with_extension("env")).unwrap(), "1|");
+    let (c_payload, c_resumed) = claude_heard(&claude);
+    assert!(!c_resumed, "Claude must start a fresh thread on Ringo compaction, not resume");
+    for needle in [
+        "RINGO TASK ASSIGNMENT",
+        "Kind: full",
+        "Ship zero-token ground-truth compaction.",
+        "Never silently truncate owner constraints.",
+        "Use Ringo handoff instead of native LLM compaction.",
+        "Clamp Codex to 64k native auto-compact.",
+        "### Ground truth (pinned across compaction)",
+        "Ringo's record of this conversation so far",
+        "+v2",
+        "The owner's new message:\nverify claude handoff",
+    ] {
+        assert!(c_payload.contains(needle), "Claude streamed payload missing {needle:?}:\n{c_payload}");
+    }
+
+    // --- Codex path: turn 1 edits app.txt and grows past HANDOFF_AT; turn 2 compacts via Ringo ---
+    let x1 = said(&mut s, "codex", "EDIT-CODEX");
+    assert_eq!(s.job(x1).unwrap().compactions, 0);
+    let x1_argv = fs::read_to_string(codex.with_extension("argv")).unwrap();
+    assert!(x1_argv.lines().any(|l| l == "model_auto_compact_token_limit=1000000"), "Codex native auto-compact must be suppressed: {x1_argv}");
+
+    let x2 = said(&mut s, "codex", "verify codex handoff");
+    assert_eq!(s.job(x2).unwrap().compactions, 0);
+    let x2_argv = fs::read_to_string(codex.with_extension("argv")).unwrap();
+    assert!(x2_argv.lines().any(|l| l == "model_auto_compact_token_limit=1000000"), "Codex native auto-compact must stay suppressed: {x2_argv}");
+    assert_eq!(threads(&codex).last().unwrap()["method"], "thread/start", "Codex must start a fresh thread on Ringo compaction");
+    let x_payload = turn_text(&codex);
+    for needle in [
+        "RINGO TASK ASSIGNMENT",
+        "Kind: full",
+        "Ship zero-token ground-truth compaction.",
+        "Never silently truncate owner constraints.",
+        "Use Ringo handoff instead of native LLM compaction.",
+        "Clamp Codex to 64k native auto-compact.",
+        "### Ground truth (pinned across compaction)",
+        "Ringo's record of this conversation so far",
+        "+v3",
+        "The owner's new message:\nverify codex handoff",
+    ] {
+        assert!(x_payload.contains(needle), "Codex streamed payload missing {needle:?}:\n{x_payload}");
+    }
 }
