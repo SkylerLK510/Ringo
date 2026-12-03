@@ -416,15 +416,21 @@ pub const ALWAYS_ASK: [&str; 16] = [
     "Write(~/.gemini/**)",
 ];
 
-/// Whether this Claude Code takes `--system-prompt-snapshot` (2.1.257 on), cached per (program, mtime) so resumed
-/// turns do not spawn a synchronous `claude --version` subprocess on every turn.
+/// Whether this Claude Code takes `--system-prompt-snapshot` (2.1.257 on), cached for real binaries (>4 KiB)
+/// per (canonical path, mtime, len) so resumed turns do not spawn a synchronous `claude --version` subprocess on
+/// every turn while tiny test wrapper scripts are always probed fresh.
 fn rebuilds_prompt(program: &std::ffi::OsStr) -> bool {
     use std::sync::OnceLock;
-    static CACHE: OnceLock<Mutex<HashMap<(OsString, Option<SystemTime>), bool>>> = OnceLock::new();
-    let mtime = fs::metadata(program).and_then(|m| m.modified()).ok();
-    let key = (program.to_os_string(), mtime);
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, Option<SystemTime>, u64), bool>>> = OnceLock::new();
+    let meta = fs::metadata(program).ok();
+    let cache_key = meta.as_ref().filter(|m| m.len() > 4096).map(|m| {
+        let path = fs::canonicalize(program).unwrap_or_else(|_| PathBuf::from(program));
+        (path, m.modified().ok(), m.len())
+    });
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&hit) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    if let Some(key) = &cache_key
+        && let Some(&hit) = map.lock().unwrap_or_else(|e| e.into_inner()).get(key)
+    {
         return hit;
     }
     let mut ask = Command::new(program);
@@ -443,7 +449,9 @@ fn rebuilds_prompt(program: &std::ffi::OsStr) -> bool {
     let text = String::from_utf8_lossy(&buf[..n]);
     let mut parts = text.split(['.', ' ', '-', '\n']).map(|p| p.parse::<u32>().ok());
     let ok = matches!((parts.next(), parts.next(), parts.next()), (Some(Some(a)), Some(Some(b)), Some(Some(c))) if (a, b, c) >= (2, 1, 257));
-    map.lock().unwrap_or_else(|e| e.into_inner()).insert(key, ok);
+    if let Some(key) = cache_key {
+        map.lock().unwrap_or_else(|e| e.into_inner()).insert(key, ok);
+    }
     ok
 }
 
@@ -2027,7 +2035,6 @@ impl Session {
     /// ceiling: the settings are scanned for the key, not parsed; such an owner's turns still follow the file.
     /// Whether the owner's own Codex config.toml sets `key` (theirs wins over a setting of Ringo's).
     /// ceiling: a key under a profile counts as set too.
-    #[allow(dead_code)]
     fn codex_sets(&self, key: &str) -> bool {
         fs::read(self.codex_home.join("config.toml")).is_ok_and(|b| String::from_utf8_lossy(&b).lines()
             .any(|l| l.trim_start().strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with('='))))
@@ -3127,8 +3134,14 @@ impl Session {
                 if let Some(effort) = self.tier.effort() {
                     cmd.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
                 }
-                // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy rather than
-                // clamping Codex's native auto-compact limit down to 64k.
+                // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy: raise Codex's
+                // native auto-compact ceiling so Codex does not compact natively on top of Ringo's handoff (unless
+                // the owner set model_auto_compact_token_limit in config.toml or disabled Ringo compaction).
+                if self.context_mode != context_policy::Mode::Off
+                    && !self.codex_sets("model_auto_compact_token_limit")
+                {
+                    cmd.args(["-c", "model_auto_compact_token_limit=1000000"]);
+                }
                 let mut thread = serde_json::json!({"cwd": cwd, "sandbox": sandbox,
                                                     "approvalPolicy": if auto { "on-request" } else { "never" }});
                 if auto {
@@ -3312,8 +3325,10 @@ impl Session {
                     cmd.args(["--effort", effort]);
                 }
                 // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy rather than
-                // letting Claude Code auto-compact at a clamped 100k window (unless the owner opted in via env).
-                if std::env::var_os("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none()
+                // letting Claude Code auto-compact natively on top of Ringo's handoff (unless the owner opted in
+                // via env or disabled Ringo compaction with RINGO_CONTEXT=off).
+                if self.context_mode != context_policy::Mode::Off
+                    && std::env::var_os("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none()
                     && std::env::var_os("DISABLE_AUTO_COMPACT").is_none()
                 {
                     cmd.env("DISABLE_AUTO_COMPACT", "1");
@@ -4247,7 +4262,15 @@ impl Session {
     /// current turn: that is opaque to Ringo, so this is a next-turn refresh, not a real-time restoration.
     fn native_compacted(&mut self, id: usize) {
         let Kind::Agent { agent, .. } = self.jobs[id - 1].kind else { return };
+        let unexpected = self.context_mode != context_policy::Mode::Off
+            && self.jobs[id - 1].title_full.trim() != "/compact";
         let job = &mut self.jobs[id - 1];
+        if unexpected {
+            job.push_log(format!(
+                "warning: {} ran native compaction despite Ringo compaction being active; next turn will re-sync full owner state",
+                agent.name()
+            ));
+        }
         let dropped = job.task_assignment.take();
         if let Some(prepared) = &dropped {
             job.push_log(format!("the provider compacted the conversation before assignment {} was acknowledged: it is \
