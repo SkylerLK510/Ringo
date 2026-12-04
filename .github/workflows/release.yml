@@ -36,6 +36,9 @@ jobs:
             bin: ringo.exe
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
       - name: Build release binary
         shell: bash
         env:
@@ -44,22 +47,34 @@ jobs:
         run: cargo build --release --locked --manifest-path cli/Cargo.toml
       - name: Package archive and SHA-256
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+          BIN: ${{ matrix.bin }}
         run: |
-          mkdir -p dist
-          asset="ringo-${{ matrix.target }}.${{ matrix.ext }}"
-          if [ "${{ matrix.ext }}" = "tar.gz" ]; then
-            tar -czf "dist/${asset}" -C cli/target/release "${{ matrix.bin }}"
-          else
-            (cd cli/target/release && tar -a -cf "../../../dist/${asset}" "${{ matrix.bin }}")
-          fi
-          python3 - "dist/${asset}" "${{ matrix.target }}" > "dist/${{ matrix.target }}.json" <<'PY'
-          import hashlib, json, pathlib, sys
-          p = pathlib.Path(sys.argv[1])
-          target = sys.argv[2]
-          digest = hashlib.sha256(p.read_bytes()).hexdigest()
-          print(json.dumps({"target": target, "name": p.name, "sha256": digest}))
+          python - <<'PY'
+          import hashlib, json, os, pathlib, tarfile, zipfile
+
+          target = os.environ["TARGET"]
+          ext = os.environ["EXT"]
+          bin_name = os.environ["BIN"]
+          src = pathlib.Path("cli/target/release") / bin_name
+          dist = pathlib.Path("dist")
+          dist.mkdir(parents=True, exist_ok=True)
+          asset = dist / f"ringo-{target}.{ext}"
+
+          if ext == "tar.gz":
+              with tarfile.open(asset, "w:gz") as tf:
+                  tf.add(src, arcname=bin_name)
+          else:
+              with zipfile.ZipFile(asset, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                  zf.write(src, arcname=bin_name)
+
+          digest = hashlib.sha256(asset.read_bytes()).hexdigest()
+          meta = {"target": target, "name": asset.name, "sha256": digest}
+          (dist / f"{target}.json").write_text(json.dumps(meta) + "\n")
+          print(json.dumps(meta))
           PY
-          cat "dist/${{ matrix.target }}.json"
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
@@ -71,6 +86,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
       - uses: actions/download-artifact@v4
         with:
           pattern: dist-*
@@ -83,8 +101,8 @@ jobs:
           GITHUB_REF_NAME: ${{ github.ref_name }}
           GITHUB_REF_TYPE: ${{ github.ref_type }}
         run: |
-          python3 - <<'PY'
-          import datetime, glob, json, os, pathlib
+          python - <<'PY'
+          import datetime, json, os, pathlib
 
           dist = pathlib.Path("dist")
           assets = {}
@@ -112,6 +130,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
           GITHUB_REF_TYPE: ${{ github.ref_type }}
@@ -124,9 +143,9 @@ jobs:
             TITLE="Ringo latest (${GITHUB_SHA:0:7})"
           fi
           NOTES="Prebuilt Ringo binaries for commit \`${GITHUB_SHA}\`. Verified with \`SHA256SUMS.txt\` and \`manifest.json\`."
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release edit "${TAG}" --title "${TITLE}" --notes "${NOTES}" --target "${GITHUB_SHA}"
-            gh release upload "${TAG}" dist/* --clobber
+          if gh release view "${TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --repo "${GH_REPO}" --title "${TITLE}" --notes "${NOTES}" --target "${GITHUB_SHA}"
+            gh release upload "${TAG}" dist/* --repo "${GH_REPO}" --clobber
           else
-            gh release create "${TAG}" dist/* --title "${TITLE}" --notes "${NOTES}" --target "${GITHUB_SHA}"
+            gh release create "${TAG}" dist/* --repo "${GH_REPO}" --title "${TITLE}" --notes "${NOTES}" --target "${GITHUB_SHA}"
           fi
