@@ -125,7 +125,7 @@ If fewer than 149 tasks are eligible, because round 1 failed the base tests, add
 
 1. **Install WSL 2:** follow the README's Windows steps. In PowerShell as Administrator, run `wsl --install`, restart, then open **Ubuntu**.
 2. **Work in the Linux home folder** (`~/code/...`), not under `/mnt/c`. Files there are faster, and by default Ringo's owner-only folder permissions (mode 0700) take effect only on the Linux filesystem.
-3. **Clone the repository and run the offline checks** inside Ubuntu: see the README's Linux steps. `python3 -m unittest discover -s tests -q` makes no model calls.
+3. **Clone the repository and run the offline checks** inside Ubuntu: see the [Linux setup steps](GETTING-STARTED.md#linux). `python3 -m unittest discover -s tests -q` makes no model calls.
 4. **Install the model CLIs inside Ubuntu,** not in Windows, so Ringo finds them.
 5. **Sign in to Codex** with `codex login`, which opens your Windows browser. If the sign-in page cannot return to the CLI (a blocked localhost callback), use `codex login --device-auth`. This is a beta, and you enable device-code sign-in in your ChatGPT security settings first ([Codex authentication](https://developers.openai.com/codex/auth)).
 6. **No release is needed on a fresh machine.** It has no active release, so `ringo.py` and `workflow.py` run the checkout you cloned.
