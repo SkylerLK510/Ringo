@@ -1930,12 +1930,11 @@ struct App {
     reviewer: Option<(usize, Pick)>,
 }
 
-/// What the bottom of the screen holds in one frame: the running jobs' rows, the queued lines, the permission
-/// request, the input's rows (when it shows), and the menu.
+/// What the bottom of the screen holds in one frame: the queued lines, the permission request, the input's rows
+/// (when it shows), and the menu. Running job activity flows inline at the bottom of the conversation stream.
 struct Live {
-    /// The side panel shows (a wide enough screen); without it the jobs and the queue sit above the input.
+    /// The side panel shows (a wide enough screen); without it the queue sits above the input.
     panel: bool,
-    jobs: Vec<Line<'static>>,
     queue: Vec<Line<'static>>,
     ask: Option<(String, Vec<Line<'static>>)>,
     ask_h: u16,
@@ -4459,8 +4458,9 @@ impl App {
     /// reply of the one that started first grows above what the other writes): the place is kept as an entry and a
     /// row of it, not as a count of rows from the end.
     fn conversation(&mut self, f: &mut Frame, area: Rect, panel: bool) {
-        let total = self.fit_to(area.width as usize);
         let h = area.height as usize;
+        let live_rows = self.job_rows(area.width as usize, (h / 3).max(2));
+        let total = self.fit_to(area.width as usize) + live_rows.len();
         // `scroll` as the last frame left it: no key or wheel moved it since, so the place it kept still holds
         if self.scroll > 0 && self.scroll == self.scrolled && let Some(at) = self.anchor {
             self.scroll = total.saturating_sub(h + self.row_of(at));
@@ -4469,7 +4469,7 @@ impl App {
         let top = total.saturating_sub(h + self.scroll);
         self.scrolled = self.scroll;
         self.anchor = (self.scroll > 0).then(|| self.place(top));
-        let shown: Vec<Line<'static>> = self.fitted.iter().flatten().skip(top).take(h).cloned().collect();
+        let shown: Vec<Line<'static>> = self.fitted.iter().flatten().chain(live_rows.iter()).skip(top).take(h).cloned().collect();
         f.render_widget(Paragraph::new(shown), area);
         // until the owner says something: where to start, centred a third of the way down, under any notes
         let splash = if self.spoke { Vec::new() } else { self.splash(panel, h.saturating_sub(total + 1)) };
@@ -4545,9 +4545,6 @@ impl App {
         let w = width as usize;
         let t = &self.theme;
         let panel = width >= PANEL_AT;
-        // Always keep a compact live thinking/activity bar right above the input while a job runs,
-        // even on wide screens with the side panel, so the user sees live progress where they type.
-        let jobs = if panel { self.job_rows(w, 2) } else { self.job_rows(w, (height / 3).max(2) as usize) };
         let mut queue: Vec<Line<'static>> = Vec::new();
         if !panel {
             queue = self.queue.iter().take(3).map(|(agent, task, _)| {
@@ -4575,7 +4572,7 @@ impl App {
         let top = (at.0 + 1).saturating_sub(shown);
         let entries = if typing { self.menu_entries() } else { Vec::new() };
         let room = ((height / 4).clamp(1, 6) as usize).min((height as usize)
-            .saturating_sub(4 + shown + ask_h as usize + jobs.len() + queue.len()));
+            .saturating_sub(4 + shown + ask_h as usize + queue.len()));
         let pick = self.pick.min(entries.len().saturating_sub(1));
         let first = (pick + 1).saturating_sub(room);
         let label = entries.iter().map(|(_, l, _)| cols(l)).max().unwrap_or(0).min(w.saturating_sub(4) / 2);
@@ -4589,7 +4586,7 @@ impl App {
                                 Span::styled(detail, if i == pick { t.title } else { t.dim })])
             })
             .collect();
-        Live { panel, jobs, queue, ask, ask_h, typing, rows, at, top, shown, menu, mark, mark_w }
+        Live { panel, queue, ask, ask_h, typing, rows, at, top, shown, menu, mark, mark_w }
     }
 
     /// The cat's state now: asking beats working beats how the last job ended (for MOOD after it) beats idle.
@@ -4746,7 +4743,7 @@ impl App {
         let w = area.width as usize;
         let [head, rule, middle, below, base, asked, input, menu] = Layout::vertical([Constraint::Length(1),
             Constraint::Length(1), Constraint::Min(1),
-            Constraint::Length(live.jobs.len() as u16 + live.queue.len() as u16), Constraint::Length(1),
+            Constraint::Length(live.queue.len() as u16), Constraint::Length(1),
             Constraint::Length(live.ask_h), Constraint::Length(live.input_h()),
             Constraint::Length(live.menu.len() as u16)]).areas(area);
         self.input_view = input;
@@ -4796,9 +4793,7 @@ impl App {
         f.render_widget(Paragraph::new(ruled("┬")), rule);
         f.render_widget(Paragraph::new(ruled("┴")), base);
         self.conversation(f, view, live.panel);
-        let mut rows_below = live.jobs.clone();
-        rows_below.extend(live.queue.iter().cloned());
-        f.render_widget(Paragraph::new(rows_below), below);
+        f.render_widget(Paragraph::new(live.queue.clone()), below);
         f.render_widget(Paragraph::new(live.menu.clone()), menu);
         if let Some((title, lines)) = &live.ask {
             // The request, wrapped, from its first line, under a rule in the warning colour: a long one shows how
