@@ -105,9 +105,13 @@ fn main() -> ExitCode {
             eprint!("{USAGE}");
             ExitCode::from(2)
         }
-        Some("-h" | "--help") => {
+        Some("-h" | "--help" | "help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS
+        }
+        Some("--resume" | "-r") => {
+            eprintln!("ringo: {} opens the shell, which needs a terminal: run it in one", args[0].to_string_lossy());
+            ExitCode::from(2)
         }
         Some("setup") => {
             setup::run();
@@ -143,15 +147,16 @@ fn main() -> ExitCode {
         Some("review" | "design" | "work") => pipeline(args),
         Some("tools") => tools(&args[1..]),
         Some("research" | "release") => harness(args),
-        Some(other) if !other.starts_with('-') => {
-            if let Some(hint) = closest_match(other, KNOWN_COMMANDS, 2) {
-                eprintln!("ringo: unknown command '{other}'. Did you mean '{hint}'?\nRun `ringo --help` for usage.");
-                ExitCode::from(2)
-            } else {
-                harness(args)
+        // A word Ringo does not know is answered here, not by ringo.py's parser, which names a file the owner never
+        // ran and lists two of the commands.
+        Some(other) => {
+            let what = if other.starts_with('-') { "option" } else { "command" };
+            match closest_match(other.trim_start_matches('-'), KNOWN_COMMANDS, 2) {
+                Some(hint) => eprintln!("ringo: unknown {what} '{other}'. Did you mean '{hint}'?\nRun `ringo --help` for usage."),
+                None => eprintln!("ringo: unknown {what} '{other}'.\nRun `ringo --help` for usage."),
             }
+            ExitCode::from(2)
         }
-        _ => harness(args),
     }
 }
 
@@ -343,4 +348,5 @@ mod tests {
         assert_eq!(closest_match("doctr", &cmds, 2), Some("doctor"));
         assert_eq!(closest_match("frobnicate", &cmds, 2), None);
     }
+
 }
