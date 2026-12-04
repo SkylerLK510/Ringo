@@ -60,6 +60,11 @@ directory so the binary can find its prompts, plans and Python runtime. Install
 Python and sign in to an agent as described above. This route uses the published
 binary and skips the Rust build.
 
+When you update a prebuilt binary, use `ringo --version` to identify the installed
+commit. Update your Ringo source to that commit or point `RINGO_HOME` to a matching
+source directory before running pipelines. The binary updater replaces the executable
+and leaves your source directory in place.
+
 ## Use the Python CLI
 
 The Python runtime uses only the standard library. You need:

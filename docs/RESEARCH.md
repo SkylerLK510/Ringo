@@ -12,7 +12,7 @@ fixed. Experiments test those changes and record both the gains and the failures
 |---|---|---|
 | [HumanEval+, 154 paired tasks](EXPERIMENTS.md#7-humaneval-the-review-earns-its-place-on-code-2026-10-28) | Ringo passed 147 tasks and standalone Codex passed 148. Average tokens per task were 3,500 and 50,325, respectively. | Pass counts were close on this benchmark. The token difference needs testing on broader tasks. |
 | [Four refinements on MBPP+](EXPERIMENTS.md#8-mbpp-four-refinements-from-humaneval-failures-rejected-2026-10-29) | The refinements passed 126 of 150 tasks. The prior configuration passed 132. | All four refinements were removed. |
-| [Multiple Design Council judges](EXPERIMENTS.md#1-the-design-council-2026-10-27) | Judging used about seven times as many tokens as checks alone, with no significant quality gain in that study. | Council judging became opt-in. |
+| [Multiple Design Council judges](EXPERIMENTS.md#1-the-design-council-2026-10-27) | Judging used about seven times as many tokens as checks alone, with no reported quality gain in that study. | Council judging became opt-in. |
 
 These project-run studies describe specific tasks and configurations. Token
 counts include cached input, so use the per-study credits for the reported spend.
@@ -63,7 +63,7 @@ The individual documents record their sources and benchmark versions.
 | [Council workflow](COUNCIL-WORKFLOW.md) | Executable checks and separate Design Council assessment | Implementation and tests included |
 | [Engineering objectives](ENGINEERING-OBJECTIVES.md) | Coding ability, design judgment, architectural insight and quality-conditioned token efficiency | Requirements and proposed pilot; no campaign or measured gain |
 | [Research role](RESEARCH-ROLE.md) | `ringo.py research`: one search call, a deterministic quote verifier with a guarded fetcher, one tool-free write call | Implementation and offline tests; unmeasured, no quality or token claim |
-| [Audit-Gated Continual Learning](AGCL.md) | Learning when to stop spending tokens, with labels collected at no added token cost and changes only through releases | The first stopping candidate fell short of its harm bound on HumanEval+ and was removed |
+| [Audit-Gated Continual Learning](AGCL.md) | Learning when to stop spending tokens, with labels collected at no added token cost and changes only through releases | The first HumanEval+ stopping candidate was removed after its one-sided 95% upper harm bound reached 2.9%, above the 2% limit |
 | [CLI usability and readability](RESEARCH-CLI-USABILITY.md) | Command hierarchy, standard streams, error messages, terminal layout and safe non-interactive defaults | Design research |
 
 ## Publication boundary

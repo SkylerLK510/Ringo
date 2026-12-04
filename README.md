@@ -71,11 +71,15 @@ run. Look in `report.json` for checks and usage and in `final/` for files that p
 the checks. The [first-run guide](docs/GETTING-STARTED.md#first-run) also has a Claude
 Code example.
 
+## Experiments
+
+See the [research and experiments guide](docs/RESEARCH.md#experiments) for results,
+failed ideas and what still needs testing.
+
 ## Learn more
 
 - [User guide](docs/USER-GUIDE.md) for handoffs, permissions, images, undo and session recovery.
 - [Pipeline reference](docs/CLI.md) for commands, backends, limits and accounting.
-- [Research and experiments](docs/RESEARCH.md) for results, failed ideas and what still needs testing.
 - [Documentation](docs/README.md), [roadmap](ROADMAP.md) and [contributing](CONTRIBUTING.md).
 
 Ringo is named after one of my three beloved cats.
