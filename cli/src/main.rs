@@ -114,8 +114,12 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Some("--resume" | "-r") => {
+        Some("--resume" | "-r") if args.len() == 1 => {
             eprintln!("ringo: {} opens the shell, which needs a terminal: run it in one", args[0].to_string_lossy());
+            ExitCode::from(2)
+        }
+        Some(flag @ ("--resume" | "-r")) => {
+            eprintln!("ringo: {flag} takes nothing after it: run `ringo {flag}` and pick the conversation there");
             ExitCode::from(2)
         }
         Some("setup") => {

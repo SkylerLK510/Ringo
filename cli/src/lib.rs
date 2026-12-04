@@ -493,15 +493,20 @@ pub(crate) fn stderr_tail(path: &Path) -> String {
     const TAIL: u64 = 64 * 1024;
     let Ok(mut file) = fs::File::open(path) else { return String::new() };
     let size = file.metadata().map_or(0, |m| m.len());
-    if size > TAIL && file.seek(SeekFrom::End(-(TAIL as i64))).is_err() {
+    let cut = size > TAIL;
+    // one byte before the window too, to tell whether the window starts a line
+    if cut && file.seek(SeekFrom::End(-(TAIL as i64 + 1))).is_err() {
         return String::new();
     }
     let mut bytes = Vec::new();
-    let _ = file.take(TAIL).read_to_end(&mut bytes);
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    // a tail that starts inside a line starts at the next one
-    match (size > TAIL, text.find('\n')) {
-        (true, Some(at)) => text[at + 1..].to_string(),
+    let _ = file.take(TAIL + 1).read_to_end(&mut bytes);
+    let Some((&before, window)) = bytes.split_first().filter(|_| cut) else {
+        return String::from_utf8_lossy(&bytes).into_owned();
+    };
+    let text = String::from_utf8_lossy(window).into_owned();
+    // a window that starts inside a line starts at the next one
+    match (before == b'\n', text.find('\n')) {
+        (false, Some(at)) => text[at + 1..].to_string(),
         _ => text,
     }
 }
@@ -5556,6 +5561,11 @@ mod tests {
         fs::write(&path, format!("{}\nError: the real reason\n", "noise line\n".repeat(20_000))).unwrap();
         let tail = super::stderr_tail(&path);
         assert!(tail.len() <= 64 * 1024 && tail.starts_with("noise line\n") && tail.ends_with("Error: the real reason\n"));
+        // a window that starts exactly at a line keeps that line
+        let line = "Error: starts the window\n";
+        let rest = "x".repeat(64 * 1024 - line.len());
+        fs::write(&path, format!("earlier\n{line}{rest}")).unwrap();
+        assert!(super::stderr_tail(&path).starts_with(line));
         fs::write(&path, "short\n").unwrap();
         assert_eq!(super::stderr_tail(&path), "short\n");
         assert_eq!(super::stderr_tail(&dir.join("missing")), "");

@@ -142,27 +142,40 @@ fn stop_if_running(child: &Mutex<Child>, pid: u32, grace: Duration) {
 /// Closes the child's input (Claude and `codex app-server` exit at its end), gives it `RETIRE_GRACE` to exit, stops
 /// it if it has not, and reaps it. Only the reader thread calls this.
 fn retire(child: &Mutex<Child>, pid: u32, stdin: &Sender<Option<String>>) -> Option<ExitStatus> {
-    retire_told(child, pid, stdin).0
-}
-
-/// `retire`, and whether Ringo had to stop the process: its exit is then Ringo's doing, not the program's own.
-fn retire_told(child: &Mutex<Child>, pid: u32, stdin: &Sender<Option<String>>) -> (Option<ExitStatus>, bool) {
     let _ = stdin.send(None);
     let deadline = Instant::now() + RETIRE_GRACE;
     loop {
         {
             let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
             match c.try_wait() {
-                Ok(Some(status)) => return (Some(status), false),
+                Ok(Some(status)) => return Some(status),
                 Ok(None) if Instant::now() >= deadline => {
                     stop_group(pid, Duration::from_secs(3), false);
-                    return (c.wait().ok(), true);
+                    return c.wait().ok();
                 }
                 Ok(None) => {}
-                Err(_) => return (None, false),
+                Err(_) => return None,
             }
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// How long a process whose output ended is given to exit on its own before Ringo closes its input.
+const OWN_EXIT: Duration = Duration::from_millis(500);
+
+/// The exit of a process that ends by itself within `within`: a program that crashes or gives up closes its output
+/// as it exits. One still running then exits, if it does, because Ringo closes its input or stops it, and that exit
+/// says nothing about why the turn failed.
+fn exits_by_itself(child: &Mutex<Child>, within: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + within;
+    loop {
+        match child.lock().unwrap_or_else(|e| e.into_inner()).try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => {}
+            _ => return None,
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -531,16 +544,17 @@ impl Reader {
         // Set under the watch's lock before the process is reaped: the runner signals under the same lock, so it
         // either signals a process that is still there or sees `done` and leaves it alone.
         turn.watch.lock().unwrap_or_else(|e| e.into_inner()).done = true;
-        let (exit, stopped) = retire_told(&self.child, pid, stdin_tx);
+        // seen before Ringo closes its input, a failed turn's exit is the program's own (`exits_by_itself`)
+        let own = (eof && finish_res.is_err() && !cancelled && stalled.is_none())
+            .then(|| exits_by_itself(&self.child, OWN_EXIT)).flatten();
+        let exit = retire(&self.child, pid, stdin_tx);
         let stderr = turn_stderr(&self.stderr, from, &turn.dir);
         let status = if cancelled {
             Status::Cancelled
         } else if let Some(reason) = stalled {
             Status::Failed(reason)
         } else if let Err(reason) = finish_res {
-            // only a process whose output ended and that then exited without Ringo stopping it exited on its own
-            let own = exit.as_ref().filter(|_| eof && !stopped);
-            Status::Failed(crate::stopped_short(reason, turn.parser.failed_explicitly(), own, || stderr.clone()))
+            Status::Failed(crate::stopped_short(reason, turn.parser.failed_explicitly(), own.as_ref(), || stderr.clone()))
         } else {
             match exit {
                 Some(code) if code.success() => Status::Done,

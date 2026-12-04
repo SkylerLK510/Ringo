@@ -2620,6 +2620,11 @@ fn a_crashed_agent_says_why_instead_of_no_result_event() {
     let mut s = session(&r, agent("claude"), &lingers);
     let id = s.launch_agent(agent("claude"), false, "go").unwrap();
     assert_eq!(wait(&mut s, id), Status::Failed("no result event".into()));
+    // one that closes its output and fails only once Ringo closes its input: that exit is Ringo's doing too
+    let waits = fake(&root(), "claude-says-why-waits", "#!/bin/sh\nhead -n 1 >/dev/null\nexec 1>&-\ncat >/dev/null\necho 'Error: input closed' >&2\nexit 1\n");
+    let mut s = session(&r, agent("claude"), &waits);
+    let id = s.launch_agent(agent("claude"), false, "go").unwrap();
+    assert_eq!(wait(&mut s, id), Status::Failed("no result event".into()));
     // a process that ends cleanly having said nothing still names the gap in its stream
     let quiet = fake(&root(), "claude-says-why-quiet", "#!/bin/sh\nhead -n 1 >/dev/null\nexit 0\n");
     let mut s = session(&r, agent("claude"), &quiet);
