@@ -13,7 +13,7 @@ Start with a task you want to do. The references and research notes can wait unt
 | [Shell reference](SHELL.md) | Commands, configuration, platform behavior and session handling |
 | [Shared tasks and evidence](SHARED-TASK-TOOLS.md) | Task assignments, cross-agent handoffs, immutable evidence and the read-only gateway |
 | [Pipeline reference](CLI.md) | Review, design, work, research, backends, time limits and accounting |
-| [Research](RESEARCH.md) | Source gathering, verification and report rules |
+| [Research pipeline](RESEARCH-ROLE.md) | Source gathering, verification and report rules |
 | [Token usage](TOKEN-USAGE.md) | Which tokens are counted and how unknown usage is represented |
 
 ## Understand the runtime
@@ -32,6 +32,7 @@ Start with a task you want to do. The references and research notes can wait unt
 
 | Document | What you will find |
 | --- | --- |
+| [Research overview](RESEARCH.md) | Study highlights, project status and an index of research notes |
 | [Experiments](EXPERIMENTS.md) | Study methods, outcomes, failed ideas and limitations |
 | [Improvement log](IMPROVEMENT-LOG.md) | Generated results backed by committed, pinned evidence |
 | [HarBenchmark](../HarBenchmark.md) | Public development cases and an offline scorer |

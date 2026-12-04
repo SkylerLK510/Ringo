@@ -3,8 +3,8 @@
 //! this terminal; with `/update auto on` the shell runs package-manager updates (Homebrew, npm, `claude update`) by
 //! itself when it opens. No model call is made. RINGO_NO_UPDATE_CHECK=1 turns the release lookup off.
 //!
-//! Ringo updates itself too (`update_ringo`): the newest `main` is built in the background and put where this
-//! binary is, and the shell says `/restart` applies it.
+//! Ringo also stages its own updates. It prefers a SHA-256-verified GitHub Release binary and can fall back
+//! to building `main` in an isolated worktree. In the shell, `/restart` applies the staged update.
 
 use ringo_cli::Agent;
 use sha2::{Digest, Sha256};
@@ -581,10 +581,8 @@ fn update_from_release(
     ))
 }
 
-/// Ringo's own background update: prefers checksum-verified prebuilt GitHub Release binaries (instant, zero
-/// Rust toolchain required) and falls back to building `main` in an isolated worktree. Background checks never
-/// silently overwrite a local dev/branch build; use `update_ringo_explicit` (via `/update` or `ringo update`)
-/// to explicitly switch any build to latest `main`.
+/// Checks for a prebuilt GitHub Release in the background, with an isolated build of `main` as fallback.
+/// If the current installation requires an explicit update, the shell can direct the owner to `/update`.
 pub fn update_ringo(exe: &Path) -> Option<(String, PathBuf)> {
     update_ringo_mode(exe, false)
 }

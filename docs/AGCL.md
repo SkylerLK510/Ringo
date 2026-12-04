@@ -6,7 +6,7 @@ AGCL is how Ringo learns when it can stop spending tokens without changing its b
 
 ## Why a method, not a model
 
-Our private benchmark (93 graded runs; aggregates only, see the README's Experiments section) showed:
+Our private benchmark (93 graded runs, reported here in aggregate) showed:
 - **Most spending comes after round 1:** 71% of all tokens (31% of credits) went into rounds after round 1, and those rounds changed the hidden-test score in 8 runs: 5 better, 3 worse.
 - **On code, a rule captures the saving:** "stop when round-1 checks pass" would have cut 73% of tokens with 0 of 58 runs made worse (95% upper bound 5.0%), and it would have avoided 2 regressions. A learned model has nothing left to win there.
 - **Memos are the one real learning problem,** with 5 helpful later rounds in 35 runs. That is too few to train anything on: a small neural network would memorize them.

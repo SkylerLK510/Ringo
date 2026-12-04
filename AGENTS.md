@@ -29,5 +29,6 @@ the log and in their own reports.
 
 Keep credentials, private research, task contents, hidden tests and run traces outside
 this repository. The exceptions are published improvement evidence (above) and the experiment
-summaries the owner publishes in the README's Experiments section and docs/EXPERIMENTS.md: designs, aggregate results
-and lessons, never task contents. Preserve human review of proposed artifacts and policy adoption.
+summaries the owner publishes in `docs/RESEARCH.md` and `docs/EXPERIMENTS.md`. Summaries include
+designs, aggregate results and lessons. Task contents remain private. Preserve human review of
+proposed artifacts and policy adoption.
