@@ -119,7 +119,8 @@ fn start_over_without_a_conversation_fails_before_launch() {
 #[test]
 fn handoff_preserves_prior_constraint_and_exact_new_message() {
     let case = Case::new();
-    let (code, record, requests) = case.run(json!([seed(64001), {"op":"restart"},
+    // past the default threshold, whatever it is now (#114 moved it from 64k to 160k and left this test behind)
+    let (code, record, requests) = case.run(json!([seed(ringo_cli::HANDOFF_AT + 1), {"op":"restart"},
         {"op":"turn","message":"Do this next.\nKeep this text exact."}]), json!({}), false);
     assert_eq!(code, 0, "{record}");
     assert_eq!(requests[0]["thread"]["method"], "thread/start");
