@@ -348,6 +348,7 @@ Every turn and pipeline is a numbered job.
 | Ctrl-A, Ctrl-E | the start or end of the line; Ctrl-U and Ctrl-K cut to either |
 | Alt-Left, Alt-Right | a word back or on (also Alt-B, Alt-F); Ctrl-W cuts the word before |
 | Shift-Tab | change the mode |
+| ? | with nothing typed, these keys at once (a `?` inside a line is text) |
 | Ctrl-C | copy selected input; otherwise clear a typed line (Up restores it); with the input empty, stop the turn; with nothing running, twice to quit |
 
 A paste keeps its lines and is not sent until you press Enter. Shift-Enter works where the terminal can report it

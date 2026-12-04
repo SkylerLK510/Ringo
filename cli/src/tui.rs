@@ -2048,11 +2048,28 @@ impl App {
                         Line::styled("/usrman how it works · / commands · ? keys", t.dim)];
         let mut rows: Vec<Line<'static>> = Vec::new();
         if !panel && let Some(cat) = mascot("idle").first().filter(|cat| cat.len() + text.len() <= room) {
-            // a cat only where the words under it still fit, since a splash too tall is not drawn at all
-            rows.extend(cat.iter().map(|r| Line::styled(r.to_string(), t.brand)));
+            // a cat only where the words under it still fit, since a splash too tall is not drawn at all; its rows
+            // padded to one width, so centring them keeps the ears over the face
+            let wide = cat.iter().map(|r| cols(r)).max().unwrap_or(0);
+            rows.extend(cat.iter().map(|r| Line::styled(format!("{r}{}", " ".repeat(wide - cols(r))), t.brand)));
         }
         rows.extend(text);
         rows
+    }
+
+    /// The keys, read from their first line.
+    fn show_keys(&mut self) {
+        let at = self.out.len();
+        self.reply(&keys());
+        self.read_from(at);
+    }
+
+    /// Shows the conversation from entry `at` down, so a guide taller than the screen is read from its start rather
+    /// than its end; one that fits is shown as it is. The place holds as more is written below, as any scrolled-up
+    /// place does, and End goes back to the latest.
+    fn read_from(&mut self, at: usize) {
+        self.anchor = Some((at, 0));
+        (self.scroll, self.scrolled) = (1, 1);
     }
 
     fn say(&mut self, text: impl AsRef<str>) {
@@ -3555,13 +3572,14 @@ impl App {
                 Some("  image attached; add a message and press Enter to send. Delete its [image:…] marker to remove it".into())
             }
             Cmd::Help => {
-                let intro = self.intro();
+                let (intro, at) = (self.intro(), self.out.len());
                 self.say(intro);
                 self.reply(MANUAL);
+                self.read_from(at);
                 Some(self.settings())
             }
             Cmd::Keys => {
-                self.reply(&keys());
+                self.show_keys();
                 None
             }
             Cmd::Undo => Some(format!("  {}", self.s.undo()?)),
@@ -4287,6 +4305,12 @@ impl App {
             KeyCode::Left if alt || ctrl => self.cursor = word_start(&self.input, self.cursor),
             KeyCode::Right if alt || ctrl => self.cursor = word_end(&self.input, self.cursor),
             KeyCode::Char('j') if ctrl => self.insert("\n"),
+            // `?` typed on an empty line shows the keys at once, as the hint beside the input says; a `?` that
+            // starts a paste (more keys right behind it) is text
+            KeyCode::Char('?') if !alt && self.input.is_empty() && !burst && !event::poll(Duration::ZERO).unwrap_or(false) => {
+                self.scroll = 0;
+                self.show_keys();
+            }
             KeyCode::Char(c) if !ctrl => self.insert(c.encode_utf8(&mut [0; 4])),
             KeyCode::Enter if alt || shift => self.insert("\n"),
             KeyCode::Enter if self.cursor > 0 && self.input[self.cursor - 1] == '\\' => self.input[self.cursor - 1] = '\n',
@@ -4460,8 +4484,10 @@ impl App {
     /// row of it, not as a count of rows from the end.
     fn conversation(&mut self, f: &mut Frame, area: Rect, panel: bool) {
         let h = area.height as usize;
-        let live_rows = self.job_rows(area.width as usize, (h / 3).max(2));
-        let total = self.fit_to(area.width as usize) + live_rows.len();
+        // text stops short of the side panel's bar (two columns, as it starts two in) or of the terminal's edge
+        let width = (area.width as usize).saturating_sub(if panel { 2 } else { 1 }).max(1);
+        let live_rows = self.job_rows(width, (h / 3).max(2));
+        let total = self.fit_to(width) + live_rows.len();
         // `scroll` as the last frame left it: no key or wheel moved it since, so the place it kept still holds
         if self.scroll > 0 && self.scroll == self.scrolled && let Some(at) = self.anchor {
             self.scroll = total.saturating_sub(h + self.row_of(at));
@@ -5575,6 +5601,82 @@ mod tests {
         let b = terminal.backend().buffer();
         b.content.chunks(b.area.width as usize)
             .map(|r| r.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_string()).collect()
+    }
+
+    /// An App whose last key was long ago, so the next one is typed, not part of a paste.
+    fn idle(mut a: App) -> App {
+        a.last_key = Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now);
+        a
+    }
+
+    #[test]
+    fn conversation_text_stops_short_of_the_side_panel_and_the_edge() {
+        // (terminal width, the last column text may use, the column the view ends at): two clear of the panel's bar,
+        // one clear of the terminal's edge
+        let bar = 120 - PANEL_W as usize - 1;
+        for (width, last, end) in [(120u16, bar - 3, bar), (80, 78, 80)] {
+            let mut a = app(&["claude"]);
+            a.spoke = true;
+            a.reply(&"word ".repeat(300));
+            let rows = screen(&mut a, width, 30);
+            let text: Vec<Vec<char>> = rows.iter().filter(|r| r.contains("word word")).map(|r| r.chars().collect()).collect();
+            assert!(text.len() > 5, "{rows:#?}");
+            for row in &text {
+                assert!(row.iter().take(end).skip(last + 1).all(|c| *c == ' '), "width {width}: text past column {last}: {:?}",
+                        row.iter().collect::<String>());
+            }
+            // and the room is used: some row ends within a word's length of the last column
+            let widest = text.iter().map(|r| r.iter().take(end).rposition(|c| *c != ' ').unwrap_or(0)).max().unwrap();
+            assert!(widest + 5 >= last, "width {width}: rows end by column {widest}");
+        }
+    }
+
+    #[test]
+    fn a_question_mark_on_an_empty_line_shows_the_keys_and_in_a_line_is_text() {
+        let mut a = idle(app(&["claude"]));
+        a.key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT));
+        assert!(a.input.is_empty(), "the ? is not left in the input");
+        assert!(a.out.iter().any(|o| matches!(o, Out::Reply(t) if t.starts_with("## Keys"))));
+        let shown = a.out.len();
+        for c in "why?".chars() {
+            a.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(a.input.iter().collect::<String>(), "why?");
+        assert_eq!(a.out.len(), shown, "a ? inside a line shows nothing");
+    }
+
+    #[test]
+    fn the_guide_and_the_keys_open_at_their_start_and_end_goes_back_to_the_latest() {
+        let mut a = idle(app(&["claude"]));
+        a.spoke = true;
+        a.reply("an earlier answer");
+        a.input = "/help".chars().collect();
+        a.submit();
+        let rows = screen(&mut a, 120, 30);
+        let first = rows.iter().skip(2).map(|r| r.split('│').next().unwrap_or("")).find(|r| !r.trim().is_empty()).unwrap_or_default().to_string();
+        assert!(first.trim_start().starts_with("Ringo in "), "the guide's first line at the top, not its last: {rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("scrolled up")), "{rows:#?}");
+        a.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        let rows = screen(&mut a, 120, 30);
+        assert!(!rows.iter().any(|r| r.trim_start().starts_with("Ringo in ")) && !rows.iter().any(|r| r.contains("scrolled up")),
+                "End goes back to the latest: {rows:#?}");
+        let mut a = idle(a); // typed a moment later, not right behind End as a paste's keys come
+        a.key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        let rows = screen(&mut a, 120, 30);
+        let first = rows.iter().skip(2).map(|r| r.split('│').next().unwrap_or("")).find(|r| !r.trim().is_empty()).unwrap_or_default().to_string();
+        assert!(first.contains("Keys"), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_splash_cat_is_centred_whole_so_its_ears_stay_over_its_face() {
+        for width in [60u16, 61, 80, 81] {
+            let mut a = app(&["claude"]);
+            let rows = screen(&mut a, width, 22);
+            let at = |part: &str| rows.iter().find_map(|r| r.find(part).map(|i| r[..i].chars().count()));
+            let (ears, face) = (at("/\\_/\\"), at("( "));
+            assert!(ears.is_some() && face.is_some(), "{rows:#?}");
+            assert_eq!(ears.unwrap(), face.unwrap() + 1, "width {width}: {rows:#?}");
+        }
     }
 
     #[test]
