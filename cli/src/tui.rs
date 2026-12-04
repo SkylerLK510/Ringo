@@ -2311,8 +2311,9 @@ impl App {
             if let Some(model) = self.s.models.get(&agent) {
                 lines.push(Line::styled(format!("  it ran on {model}, your choice for {0}: /model {0} default goes back to its own", agent.name()), t.dim));
             }
-            if let Some(hint) = crate::doctor::failure_hint(agent, reason, &self.agents) {
-                lines.push(Line::styled(format!("  hint: {hint}"), t.warn));
+            match crate::doctor::failure_hint(agent, reason, &self.agents) {
+                Some(hint) => lines.push(Line::styled(format!("  hint: {hint}"), t.warn)),
+                None => lines.push(Line::styled(format!("  /show {} reads its log", job.id), t.dim)),
             }
         }
         lines

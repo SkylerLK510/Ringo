@@ -2605,6 +2605,24 @@ fn a_turn_that_dies_while_starting_leaves_its_handoff_for_the_next() {
 }
 
 #[test]
+fn a_crashed_agent_says_why_instead_of_no_result_event() {
+    let r = repo("crash-says-why");
+    // a Node-style crash: the error first, its frames under it, the runtime's version last
+    let crash = fake(&root(), "claude-crash", "#!/bin/sh\nhead -n 1 >/dev/null\nprintf 'Error: connect ECONNREFUSED 127.0.0.1:443\\n    at TCPConnectWrap.afterConnect (node:net:1555:16)\\n\\nNode.js v22.1.0\\n' >&2\nexit 1\n");
+    // warm (a read-only turn) and one-shot (a turn that writes) processes alike
+    for write in [false, true] {
+        let mut s = session(&r, agent("claude"), &crash);
+        let id = s.launch_agent(agent("claude"), write, "go").unwrap();
+        assert_eq!(wait(&mut s, id), Status::Failed("exit 1: Error: connect ECONNREFUSED 127.0.0.1:443".into()), "write {write}");
+    }
+    // a process that ends cleanly having said nothing still names the gap in its stream
+    let quiet = fake(&root(), "claude-quiet", "#!/bin/sh\nhead -n 1 >/dev/null\nexit 0\n");
+    let mut s = session(&r, agent("claude"), &quiet);
+    let id = s.launch_agent(agent("claude"), false, "go").unwrap();
+    assert_eq!(wait(&mut s, id), Status::Failed("no result event".into()));
+}
+
+#[test]
 fn a_manual_claude_compaction_without_init_or_assignment_still_refreshes_its_thread() {
     let r = repo("manual-compact-no-init");
     // grows past the handoff size on GROW; /compact answers with the boundary Claude Code sends and no words

@@ -257,6 +257,16 @@ pub fn short(text: &str, n: usize) -> String {
     }
 }
 
+/// The line of a program's stderr that says what went wrong: the last one that is not blank and not a stack frame or
+/// a runtime's footer. A Node trace puts its error first with `at …` frames under it and its version last; a Python
+/// traceback puts the exception last, under its `File …` frames; a Rust panic puts its message above a backtrace note.
+pub fn stderr_gist(text: &str) -> Option<String> {
+    let noise = |l: &str| l.starts_with("at ") || l.starts_with("File \"") || l.starts_with("Traceback (")
+        || l.starts_with("Node.js v") || l.starts_with("note: run with `RUST_BACKTRACE") || l.starts_with("(Use `node --trace")
+        || l.chars().all(|c| matches!(c, '^' | '~' | ' '));
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).rev().find(|l| !noise(l)).map(str::to_string)
+}
+
 /// Formats a live reasoning/thinking stream buffer into a concise frontend status line
 /// (`"thinking"` if empty, otherwise `"thinking · <latest headline/clause>"`).
 fn format_thinking(buf: &str) -> String {
@@ -505,6 +515,12 @@ impl Parser {
             Style::Agy => self.agy(&event),
             _ => self.trace(&event),
         }
+    }
+
+    /// Whether the stream itself said why the turn failed (an error event, a refused API key, a framing violation),
+    /// as against a stream that only stopped short of its end.
+    pub fn failed_explicitly(&self) -> bool {
+        self.failure.is_some()
     }
 
     /// A framing violation: the stream cannot be trusted past this point. Fails the turn closed.
@@ -1369,6 +1385,26 @@ mod tests {
         let mut p = Parser::new(style);
         let notes = lines.iter().flat_map(|l| p.line(l)).collect();
         (p, notes)
+    }
+
+    #[test]
+    fn the_gist_of_a_crash_is_its_error_line_not_its_frames_or_footer() {
+        let node = "/app/cli.js:10\n    throw e;\n    ^\n\nError: connect ECONNREFUSED 127.0.0.1:443\n    at TCPConnectWrap.afterConnect (node:net:1555:16)\n\nNode.js v22.1.0\n";
+        assert_eq!(stderr_gist(node).as_deref(), Some("Error: connect ECONNREFUSED 127.0.0.1:443"));
+        let python = "Traceback (most recent call last):\n  File \"x.py\", line 1, in <module>\n    f()\n    ~^^\nValueError: bad input\n";
+        assert_eq!(stderr_gist(python).as_deref(), Some("ValueError: bad input"));
+        let rust = "thread 'main' panicked at src/main.rs:2:5:\nno config\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
+        assert_eq!(stderr_gist(rust).as_deref(), Some("no config"));
+        assert_eq!(stderr_gist("  one line  \n\n").as_deref(), Some("one line"));
+        assert_eq!(stderr_gist(" \n\n"), None);
+    }
+
+    #[test]
+    fn only_a_reason_the_stream_gave_counts_as_explicit() {
+        let (p, _) = run(Style::Claude, &[]);
+        assert!(!p.failed_explicitly() && p.finish() == Err("no result event".into()));
+        let (p, _) = run(Style::Claude, &[r#"{"type":"system","subtype":"init","session_id":"s","apiKeySource":"ANTHROPIC_API_KEY"}"#]);
+        assert!(p.failed_explicitly(), "a refused API key is a reason of its own: {:?}", p.finish());
     }
 
     #[test]

@@ -533,18 +533,13 @@ impl Reader {
         } else if let Some(reason) = stalled {
             Status::Failed(reason)
         } else if let Err(reason) = finish_res {
-            Status::Failed(reason)
+            // only a process whose output ended on its own exited by itself: otherwise `retire` ended it
+            let own = exit.as_ref().filter(|_| eof);
+            Status::Failed(crate::stopped_short(reason, turn.parser.failed_explicitly(), own, &stderr))
         } else {
             match exit {
                 Some(code) if code.success() => Status::Done,
-                Some(code) => {
-                    let tail: String = stderr.trim().lines().rev().take(2).collect::<Vec<_>>().join(" | ");
-                    Status::Failed(format!(
-                        "exit {}{}",
-                        code.code().unwrap_or(-1),
-                        if tail.is_empty() { String::new() } else { format!(": {}", crate::parse::short(&tail, 200)) }
-                    ))
-                }
+                Some(code) => Status::Failed(crate::exit_reason(&code, &stderr)),
                 None => Status::Failed("child wait failed".into()),
             }
         };

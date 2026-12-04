@@ -455,6 +455,35 @@ fn rebuilds_prompt(program: &std::ffi::OsStr) -> bool {
     ok
 }
 
+/// What a process's failed exit says: its code, or the signal that ended it, and the line of its stderr that says why.
+pub(crate) fn exit_reason(code: &std::process::ExitStatus, stderr: &str) -> String {
+    let how = match code.code() {
+        Some(n) => format!("exit {n}"),
+        #[cfg(unix)]
+        None => match std::os::unix::process::ExitStatusExt::signal(code) {
+            Some(signal) => format!("ended by signal {signal}"),
+            None => "exit -1".into(),
+        },
+        #[cfg(not(unix))]
+        None => "exit -1".into(),
+    };
+    match parse::stderr_gist(stderr) {
+        Some(why) => format!("{how}: {}", parse::short(&why, 200)),
+        None => how,
+    }
+}
+
+/// Why a turn whose stream stopped short failed. A reason the stream stated is kept. One that only stopped short
+/// ("no result event") names the symptom, not the cause: when the process ended on its own with a failure, its exit and
+/// stderr say why (a crash, a refused connection, a missing login), so they are shown instead. `exit` is None when
+/// Ringo ended the process itself, since that exit says nothing about the turn.
+pub(crate) fn stopped_short(reason: String, stated: bool, exit: Option<&std::process::ExitStatus>, stderr: &str) -> String {
+    match exit {
+        Some(code) if !stated && !code.success() => exit_reason(code, stderr),
+        _ => reason,
+    }
+}
+
 /// Claude Code tools that act outside the agent's turn, denied in every Claude turn Ringo starts.
 pub const OUT_OF_TURN_TOOLS: [&str; 15] = ["CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "RemoteTrigger",
     "PushNotification", "SendToProject", "SendToProjectContext", "EnterWorktree", "ExitWorktree", "DesignSync",
@@ -3938,16 +3967,12 @@ impl Session {
             } else if let Some(reason) = stalled {
                 Status::Failed(reason)
             } else if let Err(reason) = parser.finish() {
-                Status::Failed(reason)
+                let stderr = fs::read_to_string(dir.join("stderr.txt")).unwrap_or_default();
+                Status::Failed(stopped_short(reason, parser.failed_explicitly(), exit.as_ref().ok(), &stderr))
             } else {
                 match exit {
                     Ok(code) if code.success() => Status::Done,
-                    Ok(code) => {
-                        let tail = fs::read_to_string(dir.join("stderr.txt")).unwrap_or_default();
-                        let tail: String = tail.trim().lines().rev().take(2).collect::<Vec<_>>().join(" | ");
-                        Status::Failed(format!("exit {}{}", code.code().unwrap_or(-1),
-                                               if tail.is_empty() { String::new() } else { format!(": {}", parse::short(&tail, 200)) }))
-                    }
+                    Ok(code) => Status::Failed(exit_reason(&code, &fs::read_to_string(dir.join("stderr.txt")).unwrap_or_default())),
                     Err(e) => Status::Failed(e.to_string()),
                 }
             };
@@ -5481,6 +5506,23 @@ pub fn codex_plan(r: &serde_json::Value) -> Plan {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_exit_names_its_code_or_signal_and_why_and_a_stated_reason_wins() {
+        use std::os::unix::process::ExitStatusExt;
+        let (one, killed, ok) = (std::process::ExitStatus::from_raw(1 << 8), std::process::ExitStatus::from_raw(9),
+                                 std::process::ExitStatus::from_raw(0));
+        let trace = "Error: boom\n    at x (y.js:1:1)\n";
+        assert_eq!(super::exit_reason(&one, trace), "exit 1: Error: boom");
+        assert_eq!(super::exit_reason(&one, ""), "exit 1");
+        assert_eq!(super::exit_reason(&killed, ""), "ended by signal 9");
+        let short = |stated, exit| super::stopped_short("no result event".into(), stated, exit, trace);
+        assert_eq!(short(false, Some(&one)), "exit 1: Error: boom", "the cause, not the symptom");
+        assert_eq!(short(true, Some(&one)), "no result event", "a reason the stream stated is kept");
+        assert_eq!(short(false, Some(&ok)), "no result event", "a clean exit says nothing more");
+        assert_eq!(short(false, None), "no result event", "an exit Ringo caused says nothing about the turn");
+    }
 
     #[test]
     fn the_event_log_ends_at_its_cap_with_one_marker_and_writes_nothing_after() {

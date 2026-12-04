@@ -183,23 +183,22 @@ pub fn probe_subscriptions(configured: &[Agent], include_limits: bool) -> Vec<Su
         .collect()
 }
 
-/// Actionable hint when an agent turn fails due to rate limits or expired subscription authentication.
+/// Whether `needle` is in `text` as a word of its own: "429" in "HTTP 429", not in "pid 14290".
+fn has_word(text: &str, needle: &str) -> bool {
+    text.match_indices(needle).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + needle.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
+/// What to do next when an agent's turn fails for a reason Ringo recognizes: a usage or rate limit, a subscription
+/// login, or a network it cannot reach. Plain text; the caller marks it as a hint.
 pub fn failure_hint(agent: Agent, reason: &str, configured: &[Agent]) -> Option<String> {
     let lower = reason.to_ascii_lowercase();
-    let rate_limited = [
-        "rate limit",
-        "rate_limit",
-        "429",
-        "usage limit",
-        "quota",
-        "too many requests",
-        "limit reached",
-        "overloaded",
-        "capacity",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle));
-    if rate_limited {
+    let any = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+    if any(&["rate limit", "rate_limit", "usage limit", "quota", "too many requests", "limit reached", "overloaded", "capacity"])
+        || has_word(&lower, "429") {
         let others: Vec<String> = configured
             .iter()
             .filter(|a| **a != agent && a.spec().read)
@@ -213,32 +212,24 @@ pub fn failure_hint(agent: Agent, reason: &str, configured: &[Agent]) -> Option<
                 others.join(" or ")
             )
         };
-        return Some(format!(
-            "  hint: {} hit a usage/rate limit — {switch}",
-            agent.name()
-        ));
+        return Some(format!("{} hit a usage/rate limit — {switch}", agent.name()));
     }
-    let auth_error = [
-        "not logged in",
-        "not signed in",
-        "unauthorized",
-        "401",
-        "authentication",
-        "auth_error",
-        "token expired",
-        "login required",
-        "api key",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle));
-    if auth_error {
+    if any(&["not logged in", "not signed in", "unauthorized", "authentication", "auth_error", "token expired",
+             "login required", "api key"]) || has_word(&lower, "401") {
         let cmd = match agent.spec().adapter {
             Adapter::Codex => "codex login",
             Adapter::Claude => "claude auth login",
             _ => "/setup",
         };
         return Some(format!(
-            "  hint: {}'s subscription login needs attention — run `{cmd}` (or `/setup`), then `/doctor` to verify",
+            "{}'s subscription login needs attention — run `{cmd}` (or `/setup`), then `/doctor` to verify",
+            agent.name()
+        ));
+    }
+    if any(&["econnrefused", "enotfound", "etimedout", "econnreset", "eai_again", "getaddrinfo", "connection refused",
+             "could not resolve host", "network is unreachable", "dns error"]) {
+        return Some(format!(
+            "{} could not reach its service — check your network (and any VPN or proxy), then send the line again",
             agent.name()
         ));
     }
@@ -484,5 +475,11 @@ mod tests {
         assert!(auth.contains("codex login") && auth.contains("/doctor"), "{auth}");
 
         assert!(failure_hint(claude, "syntax error in user code", &both).is_none());
+        assert!(!rl.contains("hint:") && !auth.contains("hint:"), "the shell adds the label: {rl} / {auth}");
+        // a number inside another is not a status code
+        assert!(failure_hint(claude, "exit 1: worker pid 14290 crashed", &both).is_none());
+        assert!(failure_hint(claude, "exit 1: line 4011 is bad", &both).is_none());
+        let net = failure_hint(claude, "exit 1: Error: connect ECONNREFUSED 127.0.0.1:443", &both).unwrap();
+        assert!(net.contains("network"), "{net}");
     }
 }
