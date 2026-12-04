@@ -460,11 +460,15 @@ mod tests {
             let checks = CheckStore::new(&base.join("state"), &task.repository).unwrap();
             Self { base, store, checks, task }
         }
+        /// A finished check: its record says so and its worker has let go of its live handle. The worker saves the
+        /// record first, so a test that read only the record could still find the handle (and cancel it).
         fn wait(&self, id: &str) -> Check {
             let until = Instant::now() + Duration::from_secs(8);
+            let dir = self.checks.directory(&self.task, id).unwrap();
             loop {
                 let check = self.checks.load(&self.task, id).unwrap();
-                if check.finished_unix.is_some() { return check; }
+                let held = live().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&dir);
+                if check.finished_unix.is_some() && !held { return check; }
                 assert!(Instant::now() < until, "check never finished");
                 thread::sleep(Duration::from_millis(20));
             }
@@ -474,7 +478,7 @@ mod tests {
     impl Drop for Fixture { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.base); } }
     #[test]
     fn outcomes_duplicate_conflict_and_restart() {
-        let _guard = SERIAL.lock().unwrap(); let f = Fixture::new("outcomes");
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner()); let f = Fixture::new("outcomes");
         let c = f.checks.run(&f.task, "pass", 5, "printf success; printf problem >&2").unwrap();
         assert_eq!(f.wait(&c.id).outcome, "passed");
         let latest = f.latest(); assert_eq!(latest.revision, f.task.revision + 1);
@@ -498,7 +502,7 @@ mod tests {
     }
     #[test]
     fn cancellation_timeout_and_background_cleanup() {
-        let _guard = SERIAL.lock().unwrap(); let f = Fixture::new("cancel");
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner()); let f = Fixture::new("cancel");
         let c = f.checks.run(&f.task, "cancel", 5, "sleep 30 & wait").unwrap();
         f.checks.cancel(&f.task, &c.id).unwrap(); assert_eq!(f.wait(&c.id).outcome, "cancelled");
         let c = f.checks.run(&f.latest(), "timeout", 1, "sleep 30 & wait").unwrap();
@@ -509,7 +513,7 @@ mod tests {
     }
     #[test]
     fn prelaunch_cancel_shutdown_and_declared_identity() {
-        let _guard = SERIAL.lock().unwrap(); let f = Fixture::new("lifecycle");
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner()); let f = Fixture::new("lifecycle");
         let c = f.checks.run(&f.task, "prepare", 5, "true").unwrap();
         let mut check = f.wait(&c.id);
         let handle = Arc::new(Handle::default()); handle.cancel();
@@ -542,7 +546,7 @@ mod tests {
     }
     #[test]
     fn stale_revision_crash_claim_and_bounded_evidence() {
-        let _guard = SERIAL.lock().unwrap(); let f = Fixture::new("claims");
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner()); let f = Fixture::new("claims");
         f.store.update(&f.task.id, f.task.revision, "new", TaskUpdate::NextAction("next".into())).unwrap();
         assert!(f.checks.run(&f.task, "stale", 5, "touch NEVER").is_err());
         assert!(!f.task.repository.path.join("NEVER").exists());

@@ -299,7 +299,7 @@ fn malformed_output_and_api_key_logins_fail_closed() {
 #[test]
 fn limits_are_refused_clearly() {
     let r = repo("limits");
-    let slow = fake(&root(), "codex-limit", "#!/bin/sh\nsleep 30\n");
+    let slow = fake(&root(), "codex-limit-slow", "#!/bin/sh\nsleep 30\n");
     let mut s = session(&r, agent("codex"), &slow);
     s.max_jobs = 1;
     let id = s.launch_agent(agent("codex"), true, "x").unwrap();
@@ -2602,6 +2602,34 @@ fn a_turn_that_dies_while_starting_leaves_its_handoff_for_the_next() {
     // told once: a turn that did read its message keeps what it was told
     said(&mut s, "claude", "again");
     assert_eq!(claude_heard(&claude), ("again".into(), true));
+}
+
+#[test]
+fn a_crashed_agent_says_why_instead_of_no_result_event() {
+    let r = repo("crash-says-why");
+    // a Node-style crash: the error first, its frames under it, the runtime's version last
+    let crash = fake(&root(), "claude-says-why-crash", "#!/bin/sh\nhead -n 1 >/dev/null\nprintf 'Error: connect ECONNREFUSED 127.0.0.1:443\\n    at TCPConnectWrap.afterConnect (node:net:1555:16)\\n\\nNode.js v22.1.0\\n' >&2\nexit 1\n");
+    // warm (a read-only turn) and one-shot (a turn that writes) processes alike
+    for write in [false, true] {
+        let mut s = session(&r, agent("claude"), &crash);
+        let id = s.launch_agent(agent("claude"), write, "go").unwrap();
+        assert_eq!(wait(&mut s, id), Status::Failed("exit 1: Error: connect ECONNREFUSED 127.0.0.1:443".into()), "write {write}");
+    }
+    // a warm process that closes its output and lingers is stopped by Ringo: that kill is not the turn's cause
+    let lingers = fake(&root(), "claude-says-why-lingers", "#!/bin/sh\nhead -n 1 >/dev/null\nexec 1>&-\necho 'still here' >&2\nsleep 6\n");
+    let mut s = session(&r, agent("claude"), &lingers);
+    let id = s.launch_agent(agent("claude"), false, "go").unwrap();
+    assert_eq!(wait(&mut s, id), Status::Failed("no result event".into()));
+    // one that closes its output and fails only once Ringo closes its input: that exit is Ringo's doing too
+    let waits = fake(&root(), "claude-says-why-waits", "#!/bin/sh\nhead -n 1 >/dev/null\nexec 1>&-\ncat >/dev/null\necho 'Error: input closed' >&2\nexit 1\n");
+    let mut s = session(&r, agent("claude"), &waits);
+    let id = s.launch_agent(agent("claude"), false, "go").unwrap();
+    assert_eq!(wait(&mut s, id), Status::Failed("no result event".into()));
+    // a process that ends cleanly having said nothing still names the gap in its stream
+    let quiet = fake(&root(), "claude-says-why-quiet", "#!/bin/sh\nhead -n 1 >/dev/null\nexit 0\n");
+    let mut s = session(&r, agent("claude"), &quiet);
+    let id = s.launch_agent(agent("claude"), false, "go").unwrap();
+    assert_eq!(wait(&mut s, id), Status::Failed("no result event".into()));
 }
 
 #[test]

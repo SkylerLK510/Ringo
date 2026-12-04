@@ -161,6 +161,24 @@ fn retire(child: &Mutex<Child>, pid: u32, stdin: &Sender<Option<String>>) -> Opt
     }
 }
 
+/// How long a process whose output ended is given to exit on its own before Ringo closes its input.
+const OWN_EXIT: Duration = Duration::from_millis(500);
+
+/// The exit of a process that ends by itself within `within`: a program that crashes or gives up closes its output
+/// as it exits. One still running then exits, if it does, because Ringo closes its input or stops it, and that exit
+/// says nothing about why the turn failed.
+fn exits_by_itself(child: &Mutex<Child>, within: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + within;
+    loop {
+        match child.lock().unwrap_or_else(|e| e.into_inner()).try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => {}
+            _ => return None,
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 struct WarmSlot {
     pid: u32,
     child: Arc<Mutex<Child>>,
@@ -526,6 +544,9 @@ impl Reader {
         // Set under the watch's lock before the process is reaped: the runner signals under the same lock, so it
         // either signals a process that is still there or sees `done` and leaves it alone.
         turn.watch.lock().unwrap_or_else(|e| e.into_inner()).done = true;
+        // seen before Ringo closes its input, a failed turn's exit is the program's own (`exits_by_itself`)
+        let own = (eof && finish_res.is_err() && !cancelled && stalled.is_none())
+            .then(|| exits_by_itself(&self.child, OWN_EXIT)).flatten();
         let exit = retire(&self.child, pid, stdin_tx);
         let stderr = turn_stderr(&self.stderr, from, &turn.dir);
         let status = if cancelled {
@@ -533,18 +554,11 @@ impl Reader {
         } else if let Some(reason) = stalled {
             Status::Failed(reason)
         } else if let Err(reason) = finish_res {
-            Status::Failed(reason)
+            Status::Failed(crate::stopped_short(reason, turn.parser.failed_explicitly(), own.as_ref(), || stderr.clone()))
         } else {
             match exit {
                 Some(code) if code.success() => Status::Done,
-                Some(code) => {
-                    let tail: String = stderr.trim().lines().rev().take(2).collect::<Vec<_>>().join(" | ");
-                    Status::Failed(format!(
-                        "exit {}{}",
-                        code.code().unwrap_or(-1),
-                        if tail.is_empty() { String::new() } else { format!(": {}", crate::parse::short(&tail, 200)) }
-                    ))
-                }
+                Some(code) => Status::Failed(crate::exit_reason(&code, &stderr)),
                 None => Status::Failed("child wait failed".into()),
             }
         };
