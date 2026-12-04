@@ -94,6 +94,11 @@ fn main() -> ExitCode {
         eprintln!("ringo: refusing recursive execution (RINGO_CHILD); shell agents may use review, design or wait");
         return ExitCode::from(2);
     }
+    // a first word that is not UTF-8 is a word Ringo does not know, not the absence of one (which opens the shell)
+    if let Some(first) = args.first().filter(|a| a.to_str().is_none()) {
+        eprintln!("ringo: unknown command {first:?}.\nRun `ringo --help` for usage.");
+        return ExitCode::from(2);
+    }
     match args.first().and_then(|a| a.to_str()) {
         None if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => tui::run(tui::Start::New),
         Some("--resume" | "-r") if args.len() == 1 && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => {

@@ -2615,6 +2615,11 @@ fn a_crashed_agent_says_why_instead_of_no_result_event() {
         let id = s.launch_agent(agent("claude"), write, "go").unwrap();
         assert_eq!(wait(&mut s, id), Status::Failed("exit 1: Error: connect ECONNREFUSED 127.0.0.1:443".into()), "write {write}");
     }
+    // a warm process that closes its output and lingers is stopped by Ringo: that kill is not the turn's cause
+    let lingers = fake(&root(), "claude-lingers", "#!/bin/sh\nhead -n 1 >/dev/null\nexec 1>&-\necho 'still here' >&2\nsleep 6\n");
+    let mut s = session(&r, agent("claude"), &lingers);
+    let id = s.launch_agent(agent("claude"), false, "go").unwrap();
+    assert_eq!(wait(&mut s, id), Status::Failed("no result event".into()));
     // a process that ends cleanly having said nothing still names the gap in its stream
     let quiet = fake(&root(), "claude-quiet", "#!/bin/sh\nhead -n 1 >/dev/null\nexit 0\n");
     let mut s = session(&r, agent("claude"), &quiet);

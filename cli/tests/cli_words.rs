@@ -14,6 +14,14 @@ fn unknown_words_and_options_get_ringo_s_own_answer_not_ringo_py_s() {
         assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
         assert!(err.contains(says) && !err.contains("ringo.py"), "{args:?}: {err}");
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let out = Command::new(ringo).arg(std::ffi::OsStr::from_bytes(b"re\xffview")).env_remove("RINGO_CHILD")
+            .stdin(Stdio::null()).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code() == Some(2) && err.contains("unknown command"), "a word that is not UTF-8: {err}");
+    }
     let help = Command::new(ringo).arg("help").env_remove("RINGO_CHILD").output().unwrap();
     assert!(help.status.success() && String::from_utf8_lossy(&help.stdout).contains("Interactive shell:"));
 }

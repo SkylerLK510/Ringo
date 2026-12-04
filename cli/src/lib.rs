@@ -477,10 +477,32 @@ pub(crate) fn exit_reason(code: &std::process::ExitStatus, stderr: &str) -> Stri
 /// ("no result event") names the symptom, not the cause: when the process ended on its own with a failure, its exit and
 /// stderr say why (a crash, a refused connection, a missing login), so they are shown instead. `exit` is None when
 /// Ringo ended the process itself, since that exit says nothing about the turn.
-pub(crate) fn stopped_short(reason: String, stated: bool, exit: Option<&std::process::ExitStatus>, stderr: &str) -> String {
+/// stderr is read only then, and only its tail.
+pub(crate) fn stopped_short(reason: String, stated: bool, exit: Option<&std::process::ExitStatus>,
+                            stderr: impl FnOnce() -> String) -> String {
     match exit {
-        Some(code) if !stated && !code.success() => exit_reason(code, stderr),
+        Some(code) if !stated && !code.success() => exit_reason(code, &stderr()),
         _ => reason,
+    }
+}
+
+/// The last 64 KiB of a turn's stderr file, where the reason a program failed is: an agent that logged a great deal
+/// before it died is not read whole into the shell's memory.
+pub(crate) fn stderr_tail(path: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 64 * 1024;
+    let Ok(mut file) = fs::File::open(path) else { return String::new() };
+    let size = file.metadata().map_or(0, |m| m.len());
+    if size > TAIL && file.seek(SeekFrom::End(-(TAIL as i64))).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    let _ = file.take(TAIL).read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    // a tail that starts inside a line starts at the next one
+    match (size > TAIL, text.find('\n')) {
+        (true, Some(at)) => text[at + 1..].to_string(),
+        _ => text,
     }
 }
 
@@ -3967,12 +3989,12 @@ impl Session {
             } else if let Some(reason) = stalled {
                 Status::Failed(reason)
             } else if let Err(reason) = parser.finish() {
-                let stderr = fs::read_to_string(dir.join("stderr.txt")).unwrap_or_default();
-                Status::Failed(stopped_short(reason, parser.failed_explicitly(), exit.as_ref().ok(), &stderr))
+                Status::Failed(stopped_short(reason, parser.failed_explicitly(), exit.as_ref().ok(),
+                                             || stderr_tail(&dir.join("stderr.txt"))))
             } else {
                 match exit {
                     Ok(code) if code.success() => Status::Done,
-                    Ok(code) => Status::Failed(exit_reason(&code, &fs::read_to_string(dir.join("stderr.txt")).unwrap_or_default())),
+                    Ok(code) => Status::Failed(exit_reason(&code, &stderr_tail(&dir.join("stderr.txt")))),
                     Err(e) => Status::Failed(e.to_string()),
                 }
             };
@@ -5517,11 +5539,27 @@ mod tests {
         assert_eq!(super::exit_reason(&one, trace), "exit 1: Error: boom");
         assert_eq!(super::exit_reason(&one, ""), "exit 1");
         assert_eq!(super::exit_reason(&killed, ""), "ended by signal 9");
-        let short = |stated, exit| super::stopped_short("no result event".into(), stated, exit, trace);
+        let short = |stated, exit| super::stopped_short("no result event".into(), stated, exit, || trace.to_string());
         assert_eq!(short(false, Some(&one)), "exit 1: Error: boom", "the cause, not the symptom");
         assert_eq!(short(true, Some(&one)), "no result event", "a reason the stream stated is kept");
         assert_eq!(short(false, Some(&ok)), "no result event", "a clean exit says nothing more");
         assert_eq!(short(false, None), "no result event", "an exit Ringo caused says nothing about the turn");
+        let unread = super::stopped_short("no result event".into(), true, Some(&one), || panic!("stderr read for nothing"));
+        assert_eq!(unread, "no result event");
+    }
+
+    #[test]
+    fn a_long_stderr_is_read_from_its_tail_on_a_line_boundary() {
+        let dir = std::env::temp_dir().join(format!("ringo-stderr-tail-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stderr.txt");
+        fs::write(&path, format!("{}\nError: the real reason\n", "noise line\n".repeat(20_000))).unwrap();
+        let tail = super::stderr_tail(&path);
+        assert!(tail.len() <= 64 * 1024 && tail.starts_with("noise line\n") && tail.ends_with("Error: the real reason\n"));
+        fs::write(&path, "short\n").unwrap();
+        assert_eq!(super::stderr_tail(&path), "short\n");
+        assert_eq!(super::stderr_tail(&dir.join("missing")), "");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

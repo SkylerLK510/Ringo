@@ -263,8 +263,11 @@ pub fn short(text: &str, n: usize) -> String {
 pub fn stderr_gist(text: &str) -> Option<String> {
     let noise = |l: &str| l.starts_with("at ") || l.starts_with("File \"") || l.starts_with("Traceback (")
         || l.starts_with("Node.js v") || l.starts_with("note: run with `RUST_BACKTRACE") || l.starts_with("(Use `node --trace")
-        || l.chars().all(|c| matches!(c, '^' | '~' | ' '));
-    text.lines().map(str::trim).filter(|l| !l.is_empty()).rev().find(|l| !noise(l)).map(str::to_string)
+        || l.starts_with("note: Some details are omitted") || l.chars().all(|c| matches!(c, '^' | '~' | ' '));
+    // a Rust backtrace (RUST_BACKTRACE set) goes under its panic: only what is above it
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let end = lines.iter().rposition(|l| *l == "stack backtrace:").unwrap_or(lines.len());
+    lines[..end].iter().filter(|l| !l.is_empty()).rev().find(|l| !noise(l)).map(|l| l.to_string())
 }
 
 /// Formats a live reasoning/thinking stream buffer into a concise frontend status line
@@ -1395,6 +1398,8 @@ mod tests {
         assert_eq!(stderr_gist(python).as_deref(), Some("ValueError: bad input"));
         let rust = "thread 'main' panicked at src/main.rs:2:5:\nno config\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
         assert_eq!(stderr_gist(rust).as_deref(), Some("no config"));
+        let traced = "thread 'main' panicked at src/main.rs:2:5:\nno config\nstack backtrace:\n   0: rust_begin_unwind\n             at /rustc/abc/library/std/src/panicking.rs:665:5\n   1: main::run\nnote: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\n";
+        assert_eq!(stderr_gist(traced).as_deref(), Some("no config"), "the panic, not its backtrace");
         assert_eq!(stderr_gist("  one line  \n\n").as_deref(), Some("one line"));
         assert_eq!(stderr_gist(" \n\n"), None);
     }
