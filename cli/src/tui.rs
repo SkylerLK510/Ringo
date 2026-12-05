@@ -3864,9 +3864,7 @@ impl App {
                     false => self.s.models.insert(agent, model.clone()),
                 };
                 let again = own && was.is_some() && self.s.start_over(agent);
-                let all: serde_json::Map<String, serde_json::Value> = self.s.models.iter()
-                    .map(|(a, m)| (a.name().to_string(), serde_json::json!(m))).collect();
-                let saved = crate::theme::set_setting("models", all.into()).err()
+                let saved = crate::theme::set_model(&name, (!own).then_some(model.as_str())).err()
                     .map_or(" (saved)".to_string(), |e| format!(" (not saved: {e})"));
                 Some(match own {
                     true => format!("  {name} runs on its own default again from its next turn{saved}{}", match again {

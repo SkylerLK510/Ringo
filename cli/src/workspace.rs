@@ -175,12 +175,17 @@ impl WorkspaceStore {
     }
 
     pub fn save(&self, state_root: &Path) -> Result<(), String> {
-        fs::create_dir_all(state_root).map_err(|e| format!("{}: {e}", state_root.display()))?;
-        let p = Self::path(state_root);
-        let part = state_root.join(format!("{STORE_FILE}.part"));
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&part, json).and_then(|_| fs::rename(&part, &p))
-            .map_err(|e| format!("{}: {e}", p.display()))
+        let path = Self::path(state_root);
+        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        crate::state_file::replace(&path, &json).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn change(state_root: &Path, apply: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        let path = Self::path(state_root);
+        let _lock = crate::state_file::lock(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut store = Self::load(state_root)?;
+        apply(&mut store)?;
+        store.save(state_root)
     }
 
     pub fn upsert(&mut self, target: WorkspaceTarget) -> Result<(), String> {
@@ -577,10 +582,9 @@ pub fn handle_command(
     active: &mut Option<WorkspaceTarget>,
 ) -> Result<String, String> {
     let words: Vec<&str> = args.split_whitespace().collect();
-    let mut store = WorkspaceStore::load(state_root)?;
     if words.is_empty() || words[0].eq_ignore_ascii_case("list") {
         let discovered = discover();
-        return Ok(format_dashboard(active.as_ref(), repo, &store, &discovered));
+        return Ok(format_dashboard(active.as_ref(), repo, &WorkspaceStore::load(state_root)?, &discovered));
     }
     match words[0].to_ascii_lowercase().as_str() {
         "local" => {
@@ -594,7 +598,7 @@ pub fn handle_command(
                 return Ok(format!("  Using local workspace prompt context ({})", repo.display()));
             }
             let discovered = discover();
-            let target = resolve_target(name, &store, &discovered)
+            let target = resolve_target(name, &WorkspaceStore::load(state_root)?, &discovered)
                 .ok_or_else(|| format!("workspace `{name}` not found in saved targets or running containers; run `/env` to list"))?;
             let msg = format!("  Workspace prompt context: {} ({})", target.name, target.summary());
             *active = Some(target);
@@ -603,16 +607,14 @@ pub fn handle_command(
         "add" => {
             let target = parse_add_args(&words[1..])?;
             let msg = format!("  Saved workspace `{}` ({}) — switch to it with `/env use {}`", target.name, target.summary(), target.name);
-            store.upsert(target)?;
-            store.save(state_root)?;
+            WorkspaceStore::change(state_root, |store| store.upsert(target))?;
             Ok(msg)
         }
         "remove" | "rm" | "delete" => {
             let name = words.get(1).copied().ok_or("usage: /env remove <name>")?;
-            if !store.remove(name) {
-                return Err(format!("no saved workspace named `{name}`"));
-            }
-            store.save(state_root)?;
+            WorkspaceStore::change(state_root, |store| {
+                if store.remove(name) { Ok(()) } else { Err(format!("no saved workspace named `{name}`")) }
+            })?;
             if active.as_ref().is_some_and(|a| a.name == name) {
                 *active = None;
             }
@@ -624,7 +626,7 @@ pub fn handle_command(
                     WorkspaceTarget { name: "local".into(), kind: TargetKind::Local { path: repo.display().to_string() }, local_url: None, notes: None }
                 } else {
                     let discovered = discover();
-                    resolve_target(name, &store, &discovered)
+                    resolve_target(name, &WorkspaceStore::load(state_root)?, &discovered)
                         .ok_or_else(|| format!("workspace `{name}` not found"))?
                 }
             } else if let Some(cur) = active.clone() {

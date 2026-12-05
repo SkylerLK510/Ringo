@@ -213,20 +213,42 @@ pub fn settings_all() -> serde_json::Value {
     std::fs::read_to_string(settings()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-/// Remembers a shell setting for the next start, keeping the others.
+/// Update settings while holding the lock from the initial read through replacement.
+pub fn update_settings(change: impl FnOnce(&mut serde_json::Value)) -> Result<(), String> {
+    update_settings_at(&settings(), change)
+}
+
+fn update_settings_at(path: &std::path::Path, change: impl FnOnce(&mut serde_json::Value)) -> Result<(), String> {
+    let _lock = ringo_cli::state_file::lock(path).map_err(|e| e.to_string())?;
+    let mut all = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !all.is_object() {
+        return Err("shell settings must be a JSON object".into());
+    }
+    change(&mut all);
+    ringo_cli::state_file::replace(path, format!("{all}\n").as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Remembers a shell setting for the next start.
 pub fn set_setting(key: &str, value: serde_json::Value) -> Result<(), String> {
-    let path = settings();
-    let mut all = std::fs::read_to_string(&path).ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .filter(|v| v.is_object()).unwrap_or_else(|| serde_json::json!({}));
-    all[key] = value;
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    // Written whole, then renamed: a shell that ends mid-write left half a file, which reads as no settings at all
-    // (the mode back to ask, the theme and auto updates forgotten).
-    let part = path.with_extension(format!("json.part{}", std::process::id()));
-    std::fs::write(&part, format!("{all}\n")).and_then(|_| std::fs::rename(&part, &path)).map_err(|e| {
-        let _ = std::fs::remove_file(&part);
-        e.to_string()
+    update_settings(|all| all[key] = value)
+}
+
+/// Merge only this agent's model; other shells may have changed their own entries.
+pub fn set_model(name: &str, model: Option<&str>) -> Result<(), String> {
+    update_settings(|all| {
+        if !all["models"].is_object() {
+            all["models"] = serde_json::json!({});
+        }
+        let models = all["models"].as_object_mut().expect("initialized object");
+        if let Some(model) = model {
+            models.insert(name.into(), serde_json::json!(model));
+        } else {
+            models.remove(name);
+        }
     })
 }
 
@@ -238,6 +260,28 @@ pub fn save(name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_settings_transactions_merge_every_change() {
+        let dir = std::env::temp_dir().join(ringo_cli::task::request_id());
+        let path = dir.join("settings.json");
+        std::thread::scope(|scope| {
+            for n in 0..12 {
+                let key = n.to_string();
+                let path = &path;
+                scope.spawn(move || {
+                    update_settings_at(path, |all| {
+                        all[&key] = serde_json::json!(n);
+                    }).unwrap();
+                });
+            }
+        });
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for n in 0..12 {
+            assert_eq!(saved[n.to_string()], n);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn depth_follows_the_environment() {

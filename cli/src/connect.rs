@@ -150,19 +150,26 @@ impl AccessConfig {
     }
 
     pub fn save_web_access(&mut self, allow: bool) -> Result<(), String> {
+        theme::set_setting("web_access", serde_json::json!(allow))?;
         self.web_access = allow;
-        theme::set_setting("web_access", serde_json::json!(allow))
+        Ok(())
     }
 
     pub fn set_paused(&mut self, id: &str, paused: bool) -> Result<(), String> {
         let key = id.trim().to_ascii_lowercase();
-        if paused {
-            self.paused.insert(key);
-        } else {
-            self.paused.remove(&key);
-        }
-        let list: Vec<&String> = self.paused.iter().collect();
-        theme::set_setting("paused_connectors", serde_json::json!(list))
+        let mut merged = None;
+        theme::update_settings(|settings| {
+            let mut access = Self::from_settings(settings);
+            if paused {
+                access.paused.insert(key);
+            } else {
+                access.paused.remove(&key);
+            }
+            settings["paused_connectors"] = serde_json::json!(access.paused);
+            merged = Some(access.paused);
+        })?;
+        self.paused = merged.expect("the transaction ran");
+        Ok(())
     }
 
     pub fn is_paused(&self, id: &str) -> bool {

@@ -9,6 +9,7 @@ pub mod evidence;
 pub mod framing;
 pub mod gateway;
 pub mod guardrails;
+pub mod state_file;
 pub mod imports;
 pub mod limits;
 pub mod parse;
