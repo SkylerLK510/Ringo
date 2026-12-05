@@ -2,6 +2,7 @@
 bound the aggregate without losing coverage, and multi-round prompts keep constraints, failures and evidence.
 
 Offline: real executable checks on temp files, stubbed model calls, a temp git repository for context.py."""
+import pathsetup  # noqa: F401
 import json
 import os
 import re
@@ -11,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src' / 'ringo'))
 import context  # noqa: E402
 import workflow  # noqa: E402
 

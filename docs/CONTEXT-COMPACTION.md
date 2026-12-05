@@ -145,7 +145,7 @@ preregistered, paired study worth its model calls.
   windows to 60 lines, then 150, then the whole file, a step taken for a file only if all the material still fits. Under
   the budget, `auto` is `full` byte for byte.
 
-`ringo.py review --repo` (so ReviewBench and the adapter in `adapters/reviewbench`) now defaults to `auto`. It is
+`ringo.py review --repo` (so ReviewBench and the adapter in `src/ringo/adapters/reviewbench`) now defaults to `auto`. It is
 identical to `full` whenever the change alone fits the budget, but a comparison that needs the control, or a run that
 must reproduce older material, has to pass `--context-mode full`.
 

@@ -24,10 +24,12 @@ from turnrun_campaign import Campaign, admission_schedule, digest, policy, valid
 from turnrun_isolation import DockerSandbox, IMAGE, bundle
 from turnrun_native import NativeAttemptError, NativeBroker, prompt_fits
 
-ROOT = Path(__file__).resolve().parent
-SOURCES = ('turnrun_live.py', 'turnrun_native.py', 'turnrun_native_bridge.py', 'turnrun_campaign.py',
-           'turnrun_broker.py', 'turnrun_isolation.py', 'turnrun.py', 'cli/src/lib.rs',
-           'cli/src/parse.rs', 'cli/src/turn_policy.rs', 'cli/src/bin/scenariorun.rs')
+from _paths import PACKAGE, REPO
+ROOT = REPO
+PACKAGE_SOURCES = ('turnrun_live.py', 'turnrun_native.py', 'turnrun_native_bridge.py', 'turnrun_campaign.py',
+                   'turnrun_broker.py', 'turnrun_isolation.py', 'turnrun.py')
+REPO_SOURCES = ('cli/src/lib.rs', 'cli/src/parse.rs', 'cli/src/turn_policy.rs', 'cli/src/bin/scenariorun.rs')
+SOURCES = PACKAGE_SOURCES + REPO_SOURCES
 
 
 def policy_wire_hash(selected):
@@ -242,10 +244,12 @@ class SessionTransport:
 
 
 def source_pins(config=None):
-    names = SOURCES
+    package_names = list(PACKAGE_SOURCES)
     if config is not None and config.get('profile') == 'codex-luna-low':
-        names += ('turnrun_codex.py', 'turnrun_codex_bridge.py')
-    return {name: sha256_file(ROOT / name) for name in names}
+        package_names.extend(('turnrun_codex.py', 'turnrun_codex_bridge.py'))
+    out = {name: sha256_file(PACKAGE / name) for name in package_names}
+    out.update({name: sha256_file(REPO / name) for name in REPO_SOURCES})
+    return out
 
 
 def profile(config):

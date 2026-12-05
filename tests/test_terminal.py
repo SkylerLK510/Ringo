@@ -1,4 +1,5 @@
 """Terminal behavior and honest wall-clock throughput, with offline backends only."""
+import pathsetup  # noqa: F401
 import io
 import json
 import os

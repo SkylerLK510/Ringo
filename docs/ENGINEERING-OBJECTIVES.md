@@ -94,7 +94,7 @@ are useful only while required quality and completion hold. See
 ## Current limits and implementation sequence
 
 The protected [evaluator](../evaluate.py) accepts review tasks only. Existing
-guarded improvement searches review prompts/plans. [HarBenchmark](../HarBenchmark.md)
+guarded improvement searches review prompts/plans. [HarBenchmark](benchmarks/HarBenchmark.md)
 has narrow repair-expression and design-arithmetic development fixtures; its
 scores do not establish repository implementation, interaction design or
 architecture quality. Do not relabel those results as coverage of this objective.

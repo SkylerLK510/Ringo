@@ -4,6 +4,7 @@ Offline. The CLI is pointed at a local capture server that answers every request
 provider is reached and no tokens are spent. Skipped when no `codex` is installed. It fails when a Codex
 upgrade starts sending its agent prompt or tool schemas again, before that shows up as token bloat.
 """
+import pathsetup  # noqa: F401
 import http.server
 import json
 import os

@@ -118,7 +118,7 @@ def verify(*, tasks, source, image, work, ids=None, runtime=None, seconds=300,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tasks', required=True)
-    parser.add_argument('--source', default=str(Path(__file__).parent))
+    parser.add_argument('--source', default=str((__import__('_paths').REPO)))
     parser.add_argument('--image', required=True)
     parser.add_argument('--work', required=True)
     parser.add_argument('--ids', help='comma-separated private task IDs')

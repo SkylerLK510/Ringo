@@ -23,7 +23,7 @@ was fixed in Python, by giving each call's private Codex home the owner's cached
   which need Python when the task does.
 
 **The published results still describe it, because it sends the same requests.** The benchmark numbers in the
-[README](../README.md) were measured on the Python runtime. The port counts only where it sends the model the same bytes:
+[experiment log](EXPERIMENTS.md) were measured on the Python runtime. The port counts only where it sends the model the same bytes:
 - **Module by module.** Each module was ported against its Python original with differential tests on generated,
   corpus and git-history inputs: over a million cases in all, most of them generated JSON inputs. No mismatch was
   accepted. The deviations left (a JSON nesting limit near 1,000 levels instead of about 116,000, 128-bit integers)

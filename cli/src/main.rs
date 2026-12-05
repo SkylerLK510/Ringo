@@ -9,6 +9,7 @@ mod setup;
 mod theme;
 mod tui;
 mod updates;
+mod workflows;
 
 use std::ffi::OsString;
 use std::io::IsTerminal;

@@ -5,8 +5,8 @@ from __future__ import annotations
 import http.client
 import json
 from abc import ABC, abstractmethod
-from dataclasses import asdict, dataclass, field
-from typing import Any, Callable
+from dataclasses import asdict, dataclass
+from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 

@@ -93,7 +93,7 @@ this study: it becomes the candidate for the confirmatory study. The rules:
    (round 1 passes the hidden tests, the delivered files fail them) than A. If either arm has fewer than 20 reviewed
    round-1 drafts that pass the hidden tests, the alarm rate is not measured and this change fails its rule.
 
-Clipped changes are recorded in the README's experiments log and removed from the code.
+Clipped changes are recorded in the [experiment log](../EXPERIMENTS.md) and removed from the code.
 
 ## Limits stated in advance
 
@@ -129,4 +129,4 @@ Clipped changes are recorded in the README's experiments log and removed from th
 The bundle fails both conditions: 6 delivered harms and no gains (V3 132/150, B 126/150; exact McNemar p = 0.031,
 in favour of V3), and +35 tokens per task (95% interval -43 to +118). Nothing is adopted and all four changes are
 removed. The official evaluator agrees with the study's grader on all 300 graded files. Spend: 51.88 credits. The
-per-change readings and the mechanism are in the README's experiments log, section 8.
+per-change readings and the mechanism are in [section 8 of the experiment log](../EXPERIMENTS.md#8-mbpp-four-refinements-from-humaneval-failures-rejected-2026-10-29).

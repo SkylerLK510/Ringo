@@ -47,6 +47,7 @@ add a dark mode switch to the settings page
   when it happens. Within one turn, Codex also compacts at a 64,000-token context threshold; Claude uses its
   minimum 100,000-token window, minus its own output reserve and compaction headroom. Your explicit native
   overrides take precedence. `/compact` compacts any agent with zero model calls (starting a fresh thread from Ringo's ground-truth handoff; `/compact llm` runs Claude's native summary), `/handoff @AGENT` hands the conversation over to another agent with full context at zero model cost, and `/context` shows live fill, cache warmth, adaptive next-turn status, and session savings.
+- `/use [NAME] [TASK]` (also `/skills` or `/workflows`) auto-discovers your existing Claude Code skills (`.claude/skills`), commands (`.claude/commands`), agents (`.claude/agents`), and Codex skills (`.codex/skills`)—both project-local and user-home—and lets you run any of them on any connected subscription (e.g. `/use @codex my-claude-skill fix auth`).
 - To give every Claude turn your own rules (how you push, what never to do), write them in `rules.md` in Ringo's
   state folder (`~/.local/share/ringo/rules.md`). Keep it short: every line is read on every call.
 
@@ -239,6 +240,22 @@ For one question and not a whole talk, name the agent to consult in your message
 `@claude would you move the timeout into config.rs? ask codex first`. Claude asks Codex in the middle of its turn,
 Codex's answer shows under its own name, and Claude goes on with it. The turn it asks for looks and does not
 touch, and one turn asks at most three times.
+
+## MCP servers and peer messages
+
+Ringo is an MCP client. It loads stdio servers from, in rising priority, `~/.local/share/ringo/mcp.json`,
+`~/.cursor/mcp.json`, and the project's `.mcp.json` (Cursor/Claude shape: `{ "mcpServers": { "name": {
+"command", "args", "env" } } }`). When `vendor/deepiri-polylogue` is present or `deepiri-polylogue-mcp` is on
+`PATH`, Ringo also registers the built-in polylogue server so agents can share a journal and live bridge.
+
+| You type | What happens |
+|---|---|
+| `/mcp` | list configured MCP servers and their tools (connects each server once to discover tools) |
+| `/message @codex look at the failing test` | send a live bridge message to that peer via polylogue (also `/msg`) |
+
+On each agent turn, when polylogue is available, Ringo injects a turn-start sync pack into the prompt and mounts
+the polylogue tools (`polylogue_turn_aware`, `polylogue_bridge_send`, `polylogue_peers`, `polylogue_bridge_inbox`)
+so auto-dispatched peers can message each other the same way.
 
 ## Give each agent its own task
 
