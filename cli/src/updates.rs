@@ -506,6 +506,11 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// A bundled runtime can sit under an unrelated checkout (including a home dotfiles repo).
+fn checkout_git(home: &Path, args: &[&str]) -> Option<String> {
+    home.join(".git").exists().then(|| git(home, args)).flatten()
+}
+
 const DEFAULT_RELEASE_REPO: &str = "SkylerLK510/Ringo";
 
 /// Prebuilt GitHub Release manifest published by `.github/workflows/release.yml`.
@@ -564,10 +569,7 @@ fn release_repo() -> String {
 /// else the GitHub repository's `latest` release. Any other scheme is refused rather than read in the clear.
 fn release_base_url() -> Result<String, String> {
     let Some(url) = std::env::var("RINGO_RELEASE_URL").ok().filter(|s| !s.trim().is_empty()) else {
-        return Ok(format!(
-            "https://github.com/{}/releases/download/latest",
-            release_repo()
-        ));
+        return Ok(github_release_url(&release_repo()));
     };
     let url = url.trim().trim_end_matches('/').to_string();
     if url.starts_with("https://") || url.starts_with("file://") {
@@ -577,6 +579,10 @@ fn release_base_url() -> Result<String, String> {
             "RINGO_RELEASE_URL must start with https:// or file:// (it is {url})"
         ))
     }
+}
+
+fn github_release_url(repo: &str) -> String {
+    format!("https://github.com/{repo}/releases/download/latest")
 }
 
 /// The GitHub token for `url`, only when it is GitHub's own over HTTPS: a token is never sent to a host
@@ -623,6 +629,7 @@ fn fetch_url_bytes(url: &str, timeout_secs: u64) -> Option<Vec<u8>> {
     }
     let mut cmd = Command::new("curl");
     cmd.args([
+        "--disable",
         "-fsSL",
         "--proto",
         "=https",
@@ -670,69 +677,33 @@ fn fetch_release_manifest(base_url: &str) -> Result<ReleaseManifest, String> {
             .map_err(|e| format!("its manifest.json could not be read ({e})"))
             .and_then(valid_manifest)
     };
-    if let Some(bytes) = fetch_url_bytes(&format!("{base_url}/manifest.json"), 10) {
-        return parse(&bytes);
-    }
-    if base_url.starts_with("https://github.com/") {
+    let bytes = fetch_release_file(base_url, "manifest.json", 10)
+        .ok_or_else(|| format!("the release at {base_url} could not be reached"))?;
+    parse(&bytes)
+}
+
+fn fetch_release_file(base_url: &str, name: &str, timeout: u64) -> Option<Vec<u8>> {
+    fetch_url_bytes(&format!("{base_url}/{name}"), timeout).or_else(|| {
+        let repo = release_repo();
+        if base_url != github_release_url(&repo) {
+            return None;
+        }
         let out = Command::new("gh")
-            .args([
-                "release",
-                "download",
-                "latest",
-                "-R",
-                &release_repo(),
-                "-p",
-                "manifest.json",
-                "-O",
-                "-",
-            ])
+            .args(["release", "download", "latest", "-R", &repo, "-p", name, "-O", "-"])
+            .env("GH_PROMPT_DISABLED", "1")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .output();
-        if let Some(out) = out.ok().filter(|o| o.status.success()) {
-            return parse(&out.stdout);
-        }
-    }
-    Err(format!("the release at {base_url} could not be reached"))
+            .output()
+            .ok()?;
+        out.status.success().then_some(out.stdout)
+    })
 }
 
 fn fetch_release_asset(base_url: &str, asset_name: &str, dest: &Path) -> Result<Vec<u8>, String> {
-    if let Some(bytes) = fetch_url_bytes(&format!("{base_url}/{asset_name}"), 120) {
-        fs::write(dest, &bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
-        return Ok(bytes);
-    }
-    if base_url.starts_with("https://github.com/")
-        && let Some(parent) = dest.parent()
-    {
-        let ok = Command::new("gh")
-            .args([
-                "release",
-                "download",
-                "latest",
-                "-R",
-                &release_repo(),
-                "-p",
-                asset_name,
-                "-D",
-            ])
-            .arg(parent)
-            .arg("--clobber")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if ok {
-            let downloaded = parent.join(asset_name);
-            if downloaded != dest {
-                let _ = fs::rename(&downloaded, dest);
-            }
-            if let Ok(bytes) = fs::read(dest) {
-                return Ok(bytes);
-            }
-        }
-    }
-    Err(format!("could not download {asset_name} from {base_url}"))
+    let bytes = fetch_release_file(base_url, asset_name, 120)
+        .ok_or_else(|| format!("could not download {asset_name} from {base_url}"))?;
+    fs::write(dest, &bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
+    Ok(bytes)
 }
 
 /// What one check of Ringo's own update found.
@@ -763,9 +734,10 @@ enum Relation {
 
 fn relation(commit: &str, new: &str, home: &Path, repo: Option<&Path>) -> Relation {
     let ancestor = |at: &Path, a: &str, b: &str| git(at, &["merge-base", "--is-ancestor", a, b]).is_some();
-    if repo.is_some_and(|r| ancestor(r, commit, new)) || ancestor(home, commit, new) {
+    let in_checkout = |a, b| checkout_git(home, &["merge-base", "--is-ancestor", a, b]).is_some();
+    if repo.is_some_and(|r| ancestor(r, commit, new)) || in_checkout(commit, new) {
         Relation::Behind
-    } else if ancestor(home, new, commit) || repo.is_some_and(|r| ancestor(r, new, commit)) {
+    } else if in_checkout(new, commit) || repo.is_some_and(|r| ancestor(r, new, commit)) {
         Relation::Ahead
     } else {
         Relation::Unknown
@@ -778,7 +750,7 @@ fn history(home: &Path, install: &Path, new: &str) -> Option<PathBuf> {
     fs::create_dir_all(install).ok()?;
     let (repo, log) = (install.join("repo.git"), install.join("update.log"));
     if !repo.join("HEAD").is_file() {
-        let url = git(home, &["remote", "get-url", "origin"])
+        let url = checkout_git(home, &["remote", "get-url", "origin"])
             .unwrap_or_else(|| format!("https://github.com/{}.git", release_repo()));
         let tmp = install.join(format!("repo-{}.tmp", std::process::id()));
         let mut clone = git_cmd(install);
@@ -1050,8 +1022,8 @@ fn update_to_release(
     if commit == new {
         return Outcome::Current;
     }
-    let head = git(home, &["rev-parse", "HEAD"]);
-    let changed = git(home, &["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
+    let head = checkout_git(home, &["rev-parse", "HEAD"]);
+    let changed = checkout_git(home, &["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
     let yours = yours.or(match () {
         _ if commit.is_empty() => Some("it was built with changes of its own"),
         _ if head.as_deref().is_some_and(|h| h != commit) => Some("its checkout has moved on since it was built"),
@@ -1220,9 +1192,6 @@ fn build(repo: &Path, new: &str, dir: &Path, bin: &Path, install: &Path, cargo: 
 /// `ringo` starting meanwhile runs one or the other. Windows cannot write over a running program but can rename it,
 /// so the old one moves aside first.
 pub fn install(exe: &Path, new: &Path) -> Result<(), String> {
-    if fs::read(exe).ok() == fs::read(new).ok() {
-        return Ok(());
-    }
     let say = |e: std::io::Error| {
         format!(
             "{} could not be replaced ({e}); {} is the new one",
@@ -1230,7 +1199,12 @@ pub fn install(exe: &Path, new: &Path) -> Result<(), String> {
             new.display()
         )
     };
-    let tmp = exe.with_extension(format!("new{}", std::process::id()));
+    let staged = fs::read(new).map_err(say)?;
+    if fs::read(exe).is_ok_and(|installed| installed == staged) {
+        return Ok(());
+    }
+    drop(staged);
+    let tmp = exe.with_extension(format!("new-{}", ringo_cli::task::request_id()));
     fs::copy(new, &tmp).map_err(say)?; // the permissions come with it
     // Asked onto disk before it takes the old one's place: a rename can outlive a power cut that the copied bytes do
     // not. Best effort: where the copy cannot be synced (not every filesystem can, nor every handle), the install goes
@@ -1448,16 +1422,16 @@ pub fn ringo_status(fetch_remote: bool) -> serde_json::Value {
     let install = ringo_cli::state_root().join("install");
     let commit = ringo_cli::COMMIT;
     let short_commit = &commit[..commit.len().min(7)];
-    let head = git(&home, &["rev-parse", "HEAD"]);
+    let head = checkout_git(&home, &["rev-parse", "HEAD"]);
     let compare_from = if commit.is_empty() {
         head.as_deref().unwrap_or("")
     } else {
         commit
     };
-    let dirty = git(&home, &["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
+    let dirty = checkout_git(&home, &["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
     let (mut release, mut behind_count, mut changes, mut error) = (None, 0u64, Vec::new(), None);
     let mut state = "unchecked";
-    if fetch_remote && std::env::var_os("RINGO_NO_UPDATE_CHECK").is_none() {
+    if fetch_remote {
         match release_base_url().and_then(|url| fetch_release_manifest(&url)) {
             Err(why) => error = Some(why),
             Ok(m) if m.commit == compare_from => {
@@ -1470,11 +1444,24 @@ pub fn ringo_status(fetch_remote: bool) -> serde_json::Value {
                 } else {
                     relation(compare_from, &m.commit, &home, repo.as_deref())
                 };
-                state = match (rel, &repo) {
-                    (Relation::Behind, _) => "behind",
-                    (Relation::Ahead, _) => "ahead",
-                    (Relation::Unknown, Some(_)) => "diverged",
-                    (Relation::Unknown, None) => "unknown",
+                let comparable = |folder: &Path| {
+                    !compare_from.is_empty()
+                        && git(folder, &["cat-file", "-e", &format!("{compare_from}^{{commit}}")]).is_some()
+                        && git(folder, &["cat-file", "-e", &format!("{}^{{commit}}", m.commit)]).is_some()
+                };
+                state = match rel {
+                    Relation::Behind => "behind",
+                    Relation::Ahead => "ahead",
+                    Relation::Unknown
+                        if (home.join(".git").exists() && comparable(&home))
+                            || repo.as_deref().is_some_and(comparable) =>
+                    {
+                        "diverged"
+                    }
+                    Relation::Unknown => {
+                        error = Some("the installed build and release histories could not be compared".into());
+                        "unknown"
+                    }
                 };
                 if let (Relation::Behind, Some(repo)) = (rel, &repo) {
                     behind_count = git(repo, &["rev-list", "--count", &format!("{compare_from}..{}", m.commit)])
@@ -1504,42 +1491,53 @@ pub fn ringo_status(fetch_remote: bool) -> serde_json::Value {
 /// Crisp, aligned status summary for `/update status` and `ringo update --check`.
 pub fn format_status(agents: &[Agent], state: &Path, force: bool, auto_update: bool) -> String {
     let r = ringo_status(force);
+    let statuses = agent_statuses(agents, state, force);
+    status_text(Some(&r), &statuses, auto_update, releases_on())
+}
+
+fn status_text(
+    ringo: Option<&serde_json::Value>,
+    statuses: &[AgentUpdateStatus],
+    auto_update: bool,
+    pipelines: bool,
+) -> String {
     let mut out = Vec::new();
-    let ver = r["version"].as_str().unwrap_or("0.1.0");
-    let commit = r["commit"].as_str().unwrap_or("");
-    let commit_tag = if commit.is_empty() {
-        String::new()
-    } else {
-        format!(" ({commit})")
-    };
-    let behind = r["behind_commits"].as_u64().unwrap_or(0);
-    let release = r["release_commit"].as_str().unwrap_or("the release");
-    let ringo_state = match (r["relation"].as_str().unwrap_or(""), r["error"].as_str()) {
-        (_, Some(why)) => format!("update not checked: {why}"),
-        ("behind", _) if behind > 0 => {
-            format!(
-                "update available -> {release} ({behind} new commit{})",
-                if behind == 1 { "" } else { "s" }
-            )
-        }
-        ("behind", _) => format!("update available -> {release}"),
-        ("diverged", _) => format!("release {release} is not on this build's branch (/update switches to it)"),
-        ("unknown", _) => format!("release {release} is out; this build's history could not be compared with it"),
-        ("current" | "ahead", _) => "up to date".into(),
-        _ => "not checked (/update checks)".into(),
-    };
-    out.push(format!(
-        "  Ringo {ver}{commit_tag} · {ringo_state} · auto agent updates: {}",
-        if auto_update { "on" } else { "off" }
-    ));
-    if let Some(items) = r["recent_changes"].as_array() {
-        for item in items.iter().filter_map(|v| v.as_str()) {
-            out.push(format!("    · {item}"));
+    if let Some(r) = ringo {
+        let ver = r["version"].as_str().unwrap_or("0.1.0");
+        let commit = r["commit"].as_str().unwrap_or("");
+        let commit_tag = if commit.is_empty() {
+            String::new()
+        } else {
+            format!(" ({commit})")
+        };
+        let behind = r["behind_commits"].as_u64().unwrap_or(0);
+        let release = r["release_commit"].as_str().unwrap_or("the release");
+        let ringo_state = match (r["relation"].as_str().unwrap_or(""), r["error"].as_str()) {
+            (_, Some(why)) => format!("update not checked: {why}"),
+            ("behind", _) if behind > 0 => {
+                format!(
+                    "update available -> {release} ({behind} new commit{})",
+                    if behind == 1 { "" } else { "s" }
+                )
+            }
+            ("behind", _) => format!("update available -> {release}"),
+            ("diverged", _) => format!("release {release} is not on this build's branch (/update switches to it)"),
+            ("unknown", _) => format!("release {release} is out; this build's history could not be compared with it"),
+            ("current" | "ahead", _) => "up to date".into(),
+            _ => "not checked (/update checks)".into(),
+        };
+        out.push(format!(
+            "  Ringo {ver}{commit_tag} · {ringo_state} · auto agent updates: {}",
+            if auto_update { "on" } else { "off" }
+        ));
+        if let Some(items) = r["recent_changes"].as_array() {
+            for item in items.iter().filter_map(|v| v.as_str()) {
+                out.push(format!("    · {item}"));
+            }
         }
     }
-    let statuses = agent_statuses(agents, state, force);
     let pad = statuses.iter().map(|s| s.name.len()).max().unwrap_or(6).max(6);
-    for s in &statuses {
+    for s in statuses {
         let detail = if !s.installed {
             "not installed".to_string()
         } else {
@@ -1552,7 +1550,7 @@ pub fn format_status(agents: &[Agent], state: &Path, force: bool, auto_update: b
         };
         out.push(format!("  {:<pad$}  {detail}", s.name));
     }
-    if releases_on() {
+    if pipelines {
         let (line, _) = check_release(false);
         if line.is_empty() {
             out.push("  pipelines  up to date with this Ringo".into());
@@ -1569,7 +1567,7 @@ usage: ringo update [OPTIONS]
 Check and apply updates for Ringo, connected agent CLIs, and local pipeline releases.
 
 Options:
-  --check           Check for updates without modifying anything
+  --check           Check for updates without installing them
   --json            Emit machine-readable JSON (implies --check)
   --agents-only     Only check/update connected agent CLIs
   --ringo-only      Only check/update Ringo itself
@@ -1639,29 +1637,21 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     if check_only {
-        // a release that could not be read is a check that did not finish, not "up to date"
-        let unchecked;
+        let r = (!agents_only).then(|| ringo_status(true));
+        let agents = if ringo_only {
+            Vec::new()
+        } else {
+            agent_statuses(&agents, &state, true)
+        };
+        let pipelines = !ringo_only && !agents_only && releases_on();
         if json_out {
-            let r = if agents_only {
-                serde_json::Value::Null
-            } else {
-                ringo_status(true)
-            };
-            unchecked = r["error"].is_string();
-            let a = if ringo_only {
-                Vec::new()
-            } else {
-                agent_statuses(&agents, &state, true)
-            };
             let payload =
-                serde_json::json!({"ringo": r, "auto_update": auto, "agents": a, "releases_active": releases_on()});
+                serde_json::json!({"ringo": r, "auto_update": auto, "agents": agents, "releases_active": pipelines});
             println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
         } else {
-            let text = format_status(&agents, &state, true, auto);
-            unchecked = !agents_only && text.contains("update not checked:");
-            println!("{text}");
+            println!("{}", status_text(r.as_ref(), &agents, auto, pipelines));
         }
-        return if unchecked {
+        return if r.as_ref().is_some_and(|status| status["error"].is_string()) {
             std::process::ExitCode::FAILURE
         } else {
             std::process::ExitCode::SUCCESS
@@ -1707,7 +1697,7 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
             }
             Outcome::Current => println!("  Ringo itself is up to date."),
         }
-        if releases_on() {
+        if !ringo_only && releases_on() {
             let (line, _) = check_release(false);
             if !line.is_empty() {
                 println!("{line}");
@@ -2176,17 +2166,21 @@ mod tests {
         let target = "aarch64-apple-darwin";
         let asset_name = format!("ringo-{target}.tar.gz");
         let archive = release_dir.join(&asset_name);
-        let ok = Command::new("tar")
-            .args(["-czf"])
-            .arg(&archive)
-            .arg("-C")
-            .arg(&payload_dir)
-            .arg(".")
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok, "tar archive creation");
-        let good_sha = sha256_hex(&fs::read(&archive).unwrap());
+        let package = |member: &str| {
+            assert!(
+                Command::new("tar")
+                    .arg("-czf")
+                    .arg(&archive)
+                    .arg("-C")
+                    .arg(&payload_dir)
+                    .arg(member)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "tar archive creation"
+            );
+            sha256_hex(&fs::read(&archive).unwrap())
+        };
         let new_commit = "1c9c856786962e50417e9037cdc112c29b0d0f49";
         let write_manifest = |sha: &str| {
             let mut assets = HashMap::new();
@@ -2210,7 +2204,24 @@ mod tests {
         };
         let base_url = format!("file://{}", release_dir.display());
 
+        // A verified archive still needs the matching runtime.
+        write_manifest(&package("ringo"));
+        let incomplete = update_to_release(
+            "aaaaaaa",
+            &dir,
+            &install,
+            &base_url,
+            Some(target),
+            OsStr::new("cargo"),
+            true,
+            None,
+        );
+        assert!(matches!(incomplete, Outcome::Failed(line) if line.contains("has no ringo.py")));
+        assert!(checkout_git(&dir, &["remote", "get-url", "origin"]).is_some());
+        assert_eq!(checkout_git(&payload_dir, &["remote", "get-url", "origin"]), None);
+
         // 1. Tampered / mismatched SHA-256 must be rejected before extraction.
+        let good_sha = package(".");
         write_manifest(&"0".repeat(64));
         let Outcome::Failed(bad_line) = update_to_release(
             "aaaaaaa",

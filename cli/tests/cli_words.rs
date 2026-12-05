@@ -142,3 +142,33 @@ fn standalone_environment_selection_directs_users_to_the_shell() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("/env use NAME"));
 }
+
+#[test]
+fn update_check_honors_its_scope_and_reports_feed_failure() {
+    let dir = std::env::temp_dir().join(ringo_cli::task::request_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ringo"))
+            .args(["update", "--check"])
+            .args(args)
+            .env_remove("RINGO_CHILD")
+            .env("RINGO_RELEASE_HOME", dir.join("state"))
+            .env("RINGO_RELEASE_URL", format!("file://{}", dir.join("missing").display()))
+            .env("RINGO_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap()
+    };
+    let failed = run(&["--ringo-only"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("update not checked"));
+    assert!(!dir.join("state/engine-versions.json").exists());
+    let failed = run(&["--ringo-only", "--json"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert!(json["ringo"]["error"].is_string());
+    assert!(json["agents"].as_array().unwrap().is_empty());
+    let agents = run(&["--agents-only"]);
+    assert!(agents.status.success());
+    assert!(!String::from_utf8_lossy(&agents.stdout).contains("update not checked"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
