@@ -3,6 +3,7 @@
 //! the IDE drive a `Session` and render its jobs.
 
 pub mod awake;
+pub mod base_prompt;
 pub mod context_policy;
 pub mod decision_ledger;
 pub mod evidence;
@@ -525,12 +526,6 @@ pub const OUT_OF_TURN_TOOLS: [&str; 15] = ["CronCreate", "CronDelete", "CronList
 const CODEX_IN_RINGO: &str = "Ringo launched this conversation, so do not read Ringo's guides or run Ringo inside it, \
     even where other instructions say to; do the task directly and check it as you normally would.";
 
-/// Words that name a service reached through the owner's connectors (MCP servers). A Claude turn whose task names
-/// one, or that follows a turn that called one, runs with the owner's connectors loaded; any other runs without them (16.6k tokens a trivial turn instead of
-/// 27.5k, measured with Claude Code 2.1.316).
-const CONNECTOR_WORDS: [&str; 18] = ["jira", "confluence", "atlassian", "clickup", "gmail", "email", "emails", "inbox",
-    "calendar", "gdrive", "slack", "linear", "notion", "figma", "datadog", "intercom", "connector", "mcp"];
-const CONNECTOR_PHRASES: [&str; 4] = ["google drive", "my drive", "google doc", "google docs"];
 
 /// Whether a Claude permission rule (`Tool`, `Tool(exact)`, `Bash(prefix:*)`, `Edit(~/dir/**)`) covers an action.
 /// A `Bash(prefix:*)` rule matches the prefix as a command anywhere in the line (after `;`, `&&`, `|`, `$(`, a
@@ -574,14 +569,7 @@ pub fn names_connector(task: &str) -> bool {
 
 /// Same as `names_connector`, excluding connector keywords paused by the user in `/connect`.
 pub fn names_connector_allowed(task: &str, paused: &[String]) -> bool {
-    let lower = task.to_lowercase();
-    let words: Vec<&str> = lower.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
-    let is_paused = |w: &str| paused.iter().any(|p| p == w);
-    let word_hit = words.iter().any(|w| CONNECTOR_WORDS.contains(w) && !is_paused(w));
-    let phrase_hit = CONNECTOR_PHRASES.iter().any(|p| {
-        !is_paused("gdrive") && !is_paused("google") && words.windows(2).any(|w| w.join(" ") == *p)
-    });
-    word_hit || phrase_hit
+    base_prompt::names_connector_smart(task, paused, &[])
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1016,6 +1004,10 @@ pub struct Session {
     pub prompt_ceiling_error: Option<String>,
     /// The last prompt assembly report of each agent's turn (`/context`).
     last_assembly: HashMap<Agent, serde_json::Value>,
+    /// Exact byte breakdown of Ringo-appended base instructions per agent (`/context`).
+    last_base_parts: HashMap<Agent, base_prompt::BaseBreakdown>,
+    /// Locally configured MCP server names discovered once when the session opens.
+    configured_mcps: Vec<String>,
     /// Whether Resume or Fresh decisions are observed (`decision_ledger`); off only for a matched check without them.
     pub observe_decisions: bool,
 }
@@ -1633,6 +1625,7 @@ impl Session {
             Err(why) => (None, Some(why)),
         };
         let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex"));
+        let configured_mcps = base_prompt::discover_configured_mcps(&home, &codex_home, &repo);
         Ok(Session { repo, git: project.is_some(), index, branch, store, no_undo, at_home, codex_home, home: home.clone(), peers: Vec::new(), asker: std::env::current_exe().unwrap_or_default(), dir, jobs: Vec::new(),
                      selected_task: None, selected_task_error: None, max_jobs: 3,
                      backend: "codex-chatgpt".into(), models: HashMap::new(), thread_models: HashMap::new(),
@@ -1647,7 +1640,7 @@ impl Session {
                      awake: (!cfg!(test) && !awake::disabled(std::env::var("RINGO_KEEP_AWAKE").ok().as_deref()))
                          .then(|| awake::KeepAwake::new(awake::System::new(is_wsl()))),
                      warm: warm::WarmPool::new(), warm_notes: HashMap::new(), compacted_threads: HashSet::new(),
-                     prompt_ceiling, prompt_ceiling_error, last_assembly: HashMap::new(), observe_decisions: true })
+                     prompt_ceiling, prompt_ceiling_error, last_assembly: HashMap::new(), last_base_parts: HashMap::new(), configured_mcps, observe_decisions: true })
     }
 
     pub fn running(&self) -> usize {
@@ -2060,7 +2053,9 @@ impl Session {
                 Some(i) => format!("warm ({}m idle)", i / 60),
                 None => "—".into(),
             };
-            let base_str = base.map(fmt_k).unwrap_or_else(|| "unmeasured".into());
+            let base_parts = self.last_base_parts.get(&agent);
+            let base_detail = base_parts.and_then(|b| b.format_detail(base)).map(|d| format!(" {d}")).unwrap_or_default();
+            let base_str = format!("{}{base_detail}", base.map(fmt_k).unwrap_or_else(|| "unmeasured".into()));
             let pct = if threshold > 0 { (fills * 100) / threshold } else { 0 };
             let status = if !active {
                 "fresh next turn".to_string()
@@ -2076,6 +2071,9 @@ impl Session {
                 format!("{} / {} ceiling ({pct}%) · base {base_str} · cache {warmth}{next_note}", fmt_k(fills), fmt_k(threshold))
             };
             lines.push(format!("    {:<8} {status}", agent.name()));
+            if let Some(hint) = base_parts.and_then(|b| b.heavy_doc_hint()) {
+                lines.push(format!("             {hint}"));
+            }
             if let Some(a) = self.last_assembly.get(&agent) {
                 let n = |key: &str| a[key].as_u64().unwrap_or(0);
                 let kind = a["assignment_kind"].as_str().map_or(String::new(), |k| format!(" ({k})"));
@@ -3097,7 +3095,7 @@ impl Session {
         // put back if the turn never starts: what the handoff took as heard, and the turns before a restart it took as told
         let (heard, untold) = (self.heard.get(&agent).cloned(), self.told.get(&agent).cloned());
         let connectors = prompt.trim() != "/compact"
-            && (names_connector_allowed(prompt, &self.paused_connectors)
+            && (base_prompt::names_connector_smart(prompt, &self.paused_connectors, &self.configured_mcps)
                 || (!write && self.paused_connectors.is_empty() && self.reached(agent, id)));
         // the bytes of Ringo's records inside `sent` (the handoff record, the turns before a restart): the report's
         // anchor/record component
@@ -3185,8 +3183,17 @@ impl Session {
             });
         }
         let sandbox = if edits { "workspace-write" } else { "read-only" };
-        if prompt.trim() != "/compact" && let Some(ws) = &self.workspace {
-            sent.push_str(&ws.prompt_context());
+        let ws_ctx = (prompt.trim() != "/compact")
+            .then(|| self.workspace.as_ref().map(|ws| ws.prompt_context()))
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        // Claude and Codex carry active `/env use` workspace context inside their cached system/developer prefix
+        // (falling back to the user message only if Codex has user-defined `developer_instructions` and no specialist).
+        let ws_in_prefix = ws_ctx.is_some()
+            && (spec.adapter == Adapter::Claude
+                || (spec.adapter == Adapter::Codex && (own.is_some() || !self.codex_sets("developer_instructions"))));
+        if !ws_in_prefix && let Some(ctx) = &ws_ctx {
+            sent.push_str(ctx);
         }
         if prompt.trim() != "/compact" && !self.turn_policy.instruction.is_empty() {
             sent = format!("{}\n\n{sent}", self.turn_policy.instruction);
@@ -3334,16 +3341,38 @@ impl Session {
                 if let Some(model) = &chosen_model {
                     thread["model"] = model.as_str().into();
                 }
-                // Kept by the thread once it is given; given on resuming too, for a thread started without it. A
-                // specialist's instructions go the same way, ahead of it: for its turns they stand in for any
-                // developer instructions in the owner's Codex settings, which the thread's replace.
+                // Kept by the thread once it is given; given on resuming too, for a thread started without it.
+                // Parity with Claude: Ringo's `rules.md` and active `/env use` workspace context go into Codex's
+                // cached `developerInstructions` unless the user set custom `developer_instructions` in config.toml.
+                let codex_can_set_dev = own.is_some() || !self.codex_sets("developer_instructions");
+                let rules_for_codex = if codex_can_set_dev {
+                    match fs::read(self.rules_path()) {
+                        Ok(bytes) => Some(bytes).filter(|b| !b.trim_ascii().is_empty()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => {
+                            self.jobs[id - 1].push_log(format!("your rules.md is left out of this turn: {e}"));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let ws_for_codex = ws_in_prefix.then_some(ws_ctx.as_deref()).flatten();
                 let told = self.codex_told_to_use_ringo().then_some(CODEX_IN_RINGO);
-                match (&own, told) {
-                    (Some(own), told) => thread["developerInstructions"] =
-                        [&*String::from_utf8_lossy(own), told.unwrap_or("")].join("\n\n").trim_end().into(),
-                    (None, Some(told)) => thread["developerInstructions"] = told.into(),
-                    (None, None) => {}
+                if let Some(dev) = base_prompt::compose_codex_developer_instructions(
+                    rules_for_codex.as_deref(),
+                    own.as_deref(),
+                    ws_for_codex,
+                    told,
+                ) {
+                    thread["developerInstructions"] = dev.into();
                 }
+                self.last_base_parts.insert(agent, base_prompt::BaseBreakdown {
+                    rules_bytes: rules_for_codex.as_ref().map_or(0, Vec::len),
+                    agent_bytes: own.as_ref().map_or(0, Vec::len),
+                    workspace_bytes: ws_for_codex.map_or(0, |s| s.trim().len()),
+                    ..Default::default()
+                });
                 let method = match &resume {
                     Some(id) => {
                         thread["threadId"] = id.clone().into();
@@ -3528,6 +3557,10 @@ impl Session {
                 // The owner's own rules (`rules_path`), which safe mode would otherwise drop with their CLAUDE.md, go
                 // first; with the repository's file as well, the two go in one file of the job's, as bytes, so neither
                 // needs to be UTF-8. Nothing here stops the turn: a file that cannot be read or written is said in its log.
+                let mut breakdown = base_prompt::BaseBreakdown {
+                    agent_bytes: own.as_ref().map_or(0, Vec::len),
+                    ..Default::default()
+                };
                 let doc = ["CLAUDE.md", "AGENTS.md"].iter().map(|d| cwd.join(d)).find(|p| p.is_file());
                 // Claude's own loading of that file is off, so its `@path` imports are expanded here (see `imports`): a
                 // CLAUDE.md that is only `@AGENTS.md` otherwise reaches Claude as that literal line (Claude Code
@@ -3543,6 +3576,9 @@ impl Session {
                         let copy = dir.join("project.md");
                         match fs::write(&copy, &done.text) {
                             Ok(()) => {
+                                breakdown.project_doc_name = file.file_name().map(|n| n.to_string_lossy().into_owned());
+                                breakdown.project_doc_bytes = done.text.len();
+                                breakdown.project_imports = done.imported.len();
                                 if !done.imported.is_empty() {
                                     let names: Vec<String> = done.imported.iter().map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
                                     self.jobs[id - 1].push_log(format!("{}'s @imports are expanded for this turn: {}", file.file_name().unwrap_or_default().to_string_lossy(), names.join(", ")));
@@ -3570,15 +3606,19 @@ impl Session {
                         None
                     }
                 };
-                let append = match (rules, &own, doc) {
-                    (None, None, doc) => doc,
-                    (Some(_), None, None) => Some(self.rules_path()),
-                    (None, Some(_), None) => Some(dir.join("agent.md")),
-                    // the owner's rules, then what makes this agent a specialist, then the project's own file
-                    (rules, own, doc) => {
+                breakdown.rules_bytes = rules.as_ref().map_or(0, Vec::len);
+                let ws_bytes = ws_in_prefix.then(|| ws_ctx.as_deref().map(|s| s.trim().as_bytes())).flatten();
+                breakdown.workspace_bytes = ws_bytes.map_or(0, |b| b.len());
+                self.last_base_parts.insert(agent, breakdown);
+                let append = match (rules, &own, doc, ws_bytes) {
+                    (None, None, doc, None) => doc,
+                    (Some(_), None, None, None) => Some(self.rules_path()),
+                    (None, Some(_), None, None) => Some(dir.join("agent.md")),
+                    // the owner's rules, then what makes this agent a specialist, then the project's own file, then active /env
+                    (rules, own, doc, ws_bytes) => {
                         let both = dir.join("instructions.md");
                         let joined = doc.as_ref().map(fs::read).transpose().map(|text| {
-                            [rules.as_deref().map(<[u8]>::trim_ascii_end), own.as_deref(), text.as_deref()]
+                            [rules.as_deref().map(<[u8]>::trim_ascii_end), own.as_deref(), text.as_deref(), ws_bytes]
                                 .into_iter().flatten().collect::<Vec<_>>().join(&b"\n\n"[..])
                         });
                         match joined.and_then(|bytes| fs::write(&both, bytes)) {
@@ -5424,11 +5464,11 @@ pub fn plan(agent: Agent, program: &Path) -> Result<Plan, String> {
     }
 }
 
-/// Whether the owner's message names one of `agents`, as a word of its own in any case ("ask codex", "Codex:").
+/// Whether the owner's message names one of `agents`, as a natural word ("ask codex", "Codex:", "@codex")
+/// without falsely triggering on code paths (`cli/src/codex.rs`), flags (`--codex`), or scoped symbols (`Adapter::Codex`).
 fn names_agent(prompt: &str, agents: &[Agent]) -> bool {
-    let prompt = prompt.to_lowercase();
-    let mut words = prompt.split(|c: char| !(c.is_alphanumeric() || "-_.".contains(c))).map(|w| w.trim_matches('.'));
-    words.any(|w| agents.iter().any(|a| a.name() == w))
+    let names: Vec<&str> = agents.iter().map(|a| a.name()).collect();
+    base_prompt::names_agent_smart(prompt, &names)
 }
 
 /// Asks one turn may make of other agents: with its own turn, an owner's message costs at most `1 + MAX_ASKS` turns
