@@ -7,9 +7,10 @@
 
 use crate::theme::Theme;
 use ringo_cli::{Agent, SignIn};
+use std::ffi::OsString;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, ExitCode};
 
 fn ask(prompt: &str) -> Option<String> {
     print!("{prompt}");
@@ -136,7 +137,7 @@ fn unknown(typed: &str, answer: &str) -> Option<Agent> {
 
 /// The first start: the agents Ringo knows that are installed here, signed in on Enter. None when none is installed;
 /// empty when the owner would rather type names.
-fn found(t: &Theme) -> Option<Vec<Agent>> {
+fn found(t: &Theme) -> Result<Option<Vec<Agent>>, String> {
     println!("{}", t.paint(t.title.patch(t.running), "Welcome to Ringo."));
     println!("Ringo works with the AI coding agents already on this computer, on your own subscription logins.\n");
     let known: Vec<Agent> = Agent::all().into_iter().filter(|a| !a.spec().custom).collect();
@@ -152,13 +153,13 @@ fn found(t: &Theme) -> Option<Vec<Agent>> {
     if here.is_empty() {
         println!("\nNone is installed yet. Install one with the command after its name (Claude Code is the one Ringo \
                   uses for code), then type ringo again.");
-        return None;
+        return Ok(None);
     }
     let names: Vec<&str> = here.iter().map(|a| a.name()).collect();
-    let answer = ask(&format!("\nPress Enter to use {} (Ringo signs you in where needed), or type n to choose: ",
-                              names.join(" and "))).unwrap_or_default();
+    let Some(answer) = ask(&format!("\nPress Enter to use {} (Ringo signs you in where needed), or type n to choose: ",
+                                  names.join(" and "))) else { return Ok(None) };
     if !answer.is_empty() {
-        return Some(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let mut agents = Vec::new();
     for agent in here {
@@ -166,25 +167,56 @@ fn found(t: &Theme) -> Option<Vec<Agent>> {
             agents.push(agent);
         }
     }
-    if let Err(e) = ringo_cli::save_agents(&agents) {
-        println!("  could not save the setup: {e}");
+    if !agents.is_empty() {
+        save(&agents)?;
     }
-    Some(agents)
+    Ok(Some(agents))
 }
 
-/// Adds agents to the owner's setup. Returns the agents now set up.
-pub fn run() -> Vec<Agent> {
+const USAGE: &str = "\
+usage: ringo setup [-h | --help]
+
+Interactively connect, re-authenticate, or remove coding agents.
+Exit status 0 means setup completed, 1 means it was cancelled or failed,
+and 2 means invalid arguments.
+";
+
+pub fn run_cli(args: &[OsString]) -> ExitCode {
+    match args {
+        [] => match run() {
+            Ok(Some(_)) => ExitCode::SUCCESS,
+            Ok(None) => ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("ringo setup: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        [flag] if flag == "-h" || flag == "--help" => {
+            print!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("ringo setup: unexpected arguments\n{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn save(agents: &[Agent]) -> Result<(), String> {
+    ringo_cli::save_agents(agents).map_err(|e| format!("could not save the setup: {e}"))
+}
+
+/// Adds agents to the owner's setup. EOF cancels the interaction.
+pub fn run() -> Result<Option<Vec<Agent>>, String> {
     let t = Theme::load();
     let mut agents = ringo_cli::configured_agents().unwrap_or_default();
     if agents.is_empty() {
-        agents = match found(&t) {
-            Some(agents) => agents,
-            None => return Vec::new(),
-        };
+        let Some(found) = found(&t)? else { return Ok(None) };
+        agents = found;
         if !agents.is_empty() {
             let names: Vec<&str> = agents.iter().map(|a| a.name()).collect();
             println!("Ready: {}. Next time just type ringo; /setup adds another agent.", names.join(", "));
-            return agents;
+            return Ok(Some(agents));
         }
     } else {
         let names: Vec<&str> = agents.iter().map(|a| a.name()).collect();
@@ -209,9 +241,10 @@ pub fn run() -> Vec<Agent> {
     }
     let known: Vec<&str> = Agent::all().into_iter().map(|a| a.name()).collect();
     println!("Known agents: {}.", known.join(", "));
-    while let Some(answer) = ask("agent> ") {
+    loop {
+        let Some(answer) = ask("agent> ") else { return Ok(None) };
         if answer.is_empty() {
-            if agents.is_empty() { continue } else { break }
+            break;
         }
         let lower = answer.to_lowercase();
         let mut parts = lower.split_whitespace();
@@ -222,10 +255,8 @@ pub fn run() -> Vec<Agent> {
                         println!("  Cannot remove {target}: keep at least one agent configured, or add another first.");
                     } else {
                         agents.retain(|a| *a != agent);
-                        match ringo_cli::save_agents(&agents) {
-                            Ok(()) => println!("  Removed {target} from Ringo (the CLI itself is untouched)."),
-                            Err(e) => println!("  could not save the setup: {e}"),
-                        }
+                        save(&agents)?;
+                        println!("  Removed {target} from Ringo (the CLI itself is untouched).");
                     }
                 } else {
                     println!("  {target} is not currently configured in Ringo.");
@@ -253,19 +284,22 @@ pub fn run() -> Vec<Agent> {
         if let Some(agent) = Agent::from_name(&typed).or_else(|| unknown(&typed, &answer))
             && connect(agent, &t) && !agents.contains(&agent) {
             agents.push(agent);
-            if let Err(e) = ringo_cli::save_agents(&agents) {
-                println!("  could not save the setup: {e}");
-            }
+            save(&agents)?;
         }
-        if !agents.is_empty() && !yes("Would you like to add or manage another agent [y/n] ") {
-            break;
+        if !agents.is_empty() {
+            let Some(answer) = ask("Would you like to add or manage another agent [y/n] ") else {
+                return Ok(None);
+            };
+            if !answer.eq_ignore_ascii_case("y") && !answer.eq_ignore_ascii_case("yes") {
+                break;
+            }
         }
     }
     let names: Vec<&str> = agents.iter().map(|a| a.name()).collect();
     if !names.is_empty() {
         println!("Set up: {}. Next time just type ringo.", names.join(", "));
     }
-    agents
+    Ok((!agents.is_empty()).then_some(agents))
 }
 
 #[cfg(test)]

@@ -123,10 +123,7 @@ fn main() -> ExitCode {
             eprintln!("ringo: {flag} takes nothing after it: run `ringo {flag}` and pick the conversation there");
             ExitCode::from(2)
         }
-        Some("setup") => {
-            setup::run();
-            ExitCode::SUCCESS
-        }
+        Some("setup") => setup::run_cli(&args[1..]),
         Some("connect") => connect::run_cli(&args[1..]),
         Some("env" | "workspace") => run_env_cli(&args[1..]),
         Some("doctor" | "status") => doctor::run_cli(&args[1..]),

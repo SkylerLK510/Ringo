@@ -5193,7 +5193,13 @@ pub fn run(start: Start) -> ExitCode {
     let exe = std::env::current_exe().map(|e| std::fs::canonicalize(&e).unwrap_or(e)).unwrap_or_default();
     let agents = match ringo_cli::configured_agents() {
         Some(agents) if !agents.is_empty() => agents,
-        _ => crate::setup::run(), // the first start: connect at least one agent
+        _ => match crate::setup::run() {
+            Ok(result) => result.or_else(ringo_cli::configured_agents).unwrap_or_default(),
+            Err(e) => {
+                eprintln!("ringo setup: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
     };
     if agents.is_empty() {
         eprintln!("ringo: no agent is set up yet; run ringo again once one is installed");
@@ -5334,7 +5340,10 @@ pub fn run(start: Start) -> ExitCode {
         if app.setup {
             close(&mut terminal); // the agents' own sign-in runs in the plain terminal
             end_signals(false);
-            app.agents = crate::setup::run();
+            let setup = crate::setup::run();
+            if let Some(agents) = ringo_cli::configured_agents() {
+                app.agents = agents;
+            }
             end_signals(true);
             match open() {
                 Ok(t) => terminal = t,
@@ -5342,8 +5351,14 @@ pub fn run(start: Start) -> ExitCode {
             }
             app.setup = false;
             dirty = true;
-            let names: Vec<&str> = app.agents.iter().map(|a| a.name()).collect();
-            app.say(format!("  agents set up: {}", names.join(", ")));
+            match setup {
+                Err(e) => app.say(format!("  setup failed: {e}")),
+                Ok(None) => app.say("  setup cancelled"),
+                Ok(Some(_)) => {
+                    let names: Vec<&str> = app.agents.iter().map(|a| a.name()).collect();
+                    app.say(format!("  agents set up: {}", names.join(", ")));
+                }
+            }
         }
         dirty |= app.s.pump();
         // A line a turn ended before taking in goes next, ahead of the lines typed after it; one for a turn you
