@@ -5052,6 +5052,9 @@ impl Session {
         if job.status != Status::Done {
             return Err(format!("#{id} has not finished successfully"));
         }
+        if job.applied {
+            return Err(format!("#{id} was already applied"));
+        }
         self.idle(&format!("/apply {id}"))?;
         let patch = self.diff(id)?;
         if patch.is_empty() {
@@ -7122,6 +7125,8 @@ mod tests {
 
         // Explicit --allow-protected override applies the reviewed patch.
         let stat = s.apply_with_override(id, true).unwrap();
+        assert!(s.apply(id).unwrap_err().contains("already applied"));
+        assert!(s.apply_with_override(id, true).unwrap_err().contains("already applied"));
         assert!(stat.contains("eval/metrics.py"), "{stat}");
         assert_eq!(fs::read_to_string(repo.join("eval/metrics.py")).unwrap(), "THRESHOLD = 0.50\n");
         let _ = fs::remove_dir_all(&dir);
