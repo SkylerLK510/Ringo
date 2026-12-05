@@ -1308,13 +1308,34 @@ pub fn state_root() -> PathBuf {
     PathBuf::from(home).join(".local/share/ringo")
 }
 
+/// What `.github/workflows/release.yml` builds with as RINGO_BUILD_HOME: a prebuilt binary, which cannot know at build
+/// time where it will live. Its runtime files (ringo.py, prompts, plans) come in the same release archive.
+pub const RELEASE_HOME: &str = "@release";
+
 /// The Ringo checkout whose ringo.py runs the pipelines: RINGO_HOME, else the one this binary was built from (the
-/// updater's copy of that version, or the checkout `cargo install` ran in).
+/// updater's copy of that version, or the checkout `cargo install` ran in); for a prebuilt binary, its release
+/// archive's files (see `release_home`).
 pub fn ringo_home() -> PathBuf {
     std::env::var_os("RINGO_HOME").map(PathBuf::from).unwrap_or_else(|| match env!("RINGO_BUILD_HOME") {
         "" => Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf(),
+        RELEASE_HOME => {
+            let exe = std::env::current_exe().ok().map(|e| std::fs::canonicalize(&e).unwrap_or(e));
+            release_home(exe.as_deref(), &state_root(), COMMIT)
+        }
         home => PathBuf::from(home),
     })
+}
+
+/// Where a prebuilt binary's runtime files are: beside the binary when its archive was unpacked in place, else the
+/// folder the updater and install.sh unpack each version's archive into (`install/COMMIT` in Ringo's state).
+pub fn release_home(exe: Option<&Path>, state: &Path, commit: &str) -> PathBuf {
+    exe.and_then(Path::parent).filter(|dir| dir.join("ringo.py").is_file()).map(Path::to_path_buf)
+        .unwrap_or_else(|| state.join("install").join(commit))
+}
+
+/// Whether this binary is a prebuilt release's (its runtime files are its archive's, not a checkout's).
+pub fn is_release_build() -> bool {
+    env!("RINGO_BUILD_HOME") == RELEASE_HOME
 }
 
 /// The commit this binary was built from; empty for a build outside git.
@@ -7146,5 +7167,19 @@ mod tests {
         s.separate = true;
         assert!(s.handoff_to(codex, claude).is_err(), "refuses handoff in separate mode");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod release_home_tests {
+    #[test]
+    fn bundle_resolution() {
+        let dir = std::env::temp_dir().join(format!("ringo-home-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("ringo");
+        assert_eq!(super::release_home(Some(&exe), &dir, "commit"), dir.join("install/commit"));
+        std::fs::write(dir.join("ringo.py"), "").unwrap();
+        assert_eq!(super::release_home(Some(&exe), &dir, "commit"), dir);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

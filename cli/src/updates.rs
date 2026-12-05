@@ -3,7 +3,7 @@
 //! this terminal; with `/update auto on` the shell runs package-manager updates (Homebrew, npm, `claude update`) by
 //! itself when it opens. No model call is made. RINGO_NO_UPDATE_CHECK=1 turns the release lookup off.
 //!
-//! Ringo updates itself too (`update_ringo`): the newest `main` is built in the background and put where this
+//! Ringo updates itself too (`update_ringo`): the published release is staged in the background for this
 //! binary is, and the shell says `/restart` applies it.
 
 use ringo_cli::Agent;
@@ -110,12 +110,13 @@ fn fetch_version(url: &str) -> Option<String> {
 }
 
 /// `PROGRAM --version`, given 10 seconds: an agent that hangs is stopped and skipped, not waited on.
-fn installed_version(path: &Path) -> Option<String> {
-    let log = ringo_cli::state_root().join(format!("version-probe-{}-{:?}.txt", std::process::id(),
+fn installed_version(path: &Path, state_dir: &Path) -> Option<String> {
+    fs::create_dir_all(state_dir).ok()?;
+    let log = state_dir.join(format!("version-probe-{}-{:?}.txt", std::process::id(),
                                                     std::thread::current().id()));
     let mut cmd = Command::new(path);
     cmd.arg("--version");
-    let ok = bounded(cmd, &log, Duration::from_secs(10)).is_some();
+    let ok = bounded(cmd, &log, Duration::from_secs(10)) == Some(true);
     let text = fs::read_to_string(&log).unwrap_or_default();
     let _ = fs::remove_file(&log);
     version(&text).filter(|_| ok)
@@ -147,11 +148,11 @@ fn save(state: &Path, memo: &serde_json::Value) {
 /// The program's version, from `--version` only when the program changed since the last check: a new path
 /// (Homebrew and Claude keep each version in a folder of its own) or a new modification time (an install over it).
 /// Otherwise the last answer in `memo` stands, and no process starts.
-fn version_of(memo: &mut serde_json::Value, name: &str, path: &Path) -> Option<String> {
+fn version_of(memo: &mut serde_json::Value, name: &str, path: &Path, state_dir: &Path) -> Option<String> {
     let stamp = fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|t| format!("{}\t{}", path.display(), t.as_nanos()));
     let known = memo["installed"][name].as_str().filter(|_| stamp.is_some() && memo["stamp"][name].as_str() == stamp.as_deref());
-    let have = known.map(str::to_string).or_else(|| installed_version(path))?;
+    let have = known.map(str::to_string).or_else(|| installed_version(path, state_dir))?;
     memo["stamp"][name] = stamp.into();
     memo["installed"][name] = have.clone().into();
     Some(have)
@@ -159,7 +160,7 @@ fn version_of(memo: &mut serde_json::Value, name: &str, path: &Path) -> Option<S
 
 /// Installed version of `agent` on PATH, or None if not installed or `--version` did not answer.
 pub fn agent_version(agent: Agent) -> Option<String> {
-    locate(&agent.spec().program).and_then(|p| installed_version(&p))
+    locate(&agent.spec().program).and_then(|p| installed_version(&p, &ringo_cli::state_root()))
 }
 
 /// Human-readable install method inferred from the resolved executable path.
@@ -210,7 +211,7 @@ pub fn check_fresh(agents: &[Agent], state: &Path, force: bool) -> (Vec<String>,
         let name = agent.name();
         let Some(path) = locate(&agent.spec().program) else { continue };
         let before = memo["installed"][name].as_str().map(str::to_string);
-        let Some(have) = version_of(&mut memo, name, &path) else { continue };
+        let Some(have) = version_of(&mut memo, name, &path, &ringo_cli::state_root()) else { continue };
         if let Some(before) = before.filter(|b| *b != have) {
             lines.push(format!("  {name} changed {before} -> {have} since the last session; answers and token use \
                                 can change with it"));
@@ -246,7 +247,7 @@ pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentU
             });
             continue;
         };
-        let current = version_of(&mut memo, &name, &path);
+        let current = version_of(&mut memo, &name, &path, &ringo_cli::state_root());
         let method = install_method(agent, &path).to_string();
         let (mut latest, mut command) = (None, None);
         if let Some((feed, update)) = source(agent, &path) {
@@ -280,7 +281,7 @@ fn shell(command: &str) -> Command {
 /// What an agent reports after its update ran, and whether it is now newer than when the check ran.
 fn after(update: &Update, ran: Option<bool>, log: Option<&Path>) -> (String, bool) {
     let name = update.agent.name();
-    let now = locate(&update.agent.spec().program).and_then(|p| installed_version(&p));
+    let now = locate(&update.agent.spec().program).and_then(|p| installed_version(&p, &ringo_cli::state_root()));
     let output = log.map_or("its output is above the shell".into(), |l| format!("its output is in {}", l.display()));
     let line = match (ran, &now) {
         (Some(true), Some(v)) if newer(v, &update.have) => format!("  {name} updated: {} -> {v}", update.have),
@@ -463,24 +464,35 @@ fn fetch_url_bytes(url: &str, timeout_secs: u64) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
-fn fetch_release_manifest(base_url: &str) -> Option<ReleaseManifest> {
+/// A manifest Ringo will act on: a full commit, and asset names that are plain file names.
+fn valid_manifest(m: ReleaseManifest) -> Result<ReleaseManifest, String> {
+    let plain = |n: &str| !n.is_empty() && !n.starts_with('.') && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if m.commit.len() != 40 || !m.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("its manifest.json names no commit".into());
+    }
+    if !m.assets.values().all(|a| plain(&a.name)) {
+        return Err("its manifest.json names a file that is not a plain file name".into());
+    }
+    Ok(m)
+}
+
+fn fetch_release_manifest(base_url: &str) -> Result<ReleaseManifest, String> {
+    let parse = |bytes: &[u8]| serde_json::from_slice::<ReleaseManifest>(bytes)
+        .map_err(|e| format!("its manifest.json could not be read ({e})")).and_then(valid_manifest);
     if let Some(bytes) = fetch_url_bytes(&format!("{base_url}/manifest.json"), 10) {
-        if let Ok(m) = serde_json::from_slice::<ReleaseManifest>(&bytes) {
-            return Some(m);
-        }
+        return parse(&bytes);
     }
     if base_url.starts_with("https://github.com/") {
         let out = Command::new("gh")
             .args(["release", "download", "latest", "-R", &release_repo(), "-p", "manifest.json", "-O", "-"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if out.status.success() {
-            return serde_json::from_slice::<ReleaseManifest>(&out.stdout).ok();
+            .output();
+        if let Some(out) = out.ok().filter(|o| o.status.success()) {
+            return parse(&out.stdout);
         }
     }
-    None
+    Err(format!("the release at {base_url} could not be reached"))
 }
 
 fn fetch_release_asset(base_url: &str, asset_name: &str, dest: &Path) -> Result<Vec<u8>, String> {
@@ -513,146 +525,227 @@ fn fetch_release_asset(base_url: &str, asset_name: &str, dest: &Path) -> Result<
     Err(format!("could not download {asset_name} from {base_url}"))
 }
 
-/// Downloads, SHA-256 verifies, and stages the prebuilt Ringo binary from GitHub Releases.
-/// Returns `None` when already up to date, offline, or when no prebuilt asset exists for `target`
-/// (allowing the caller to fall back cleanly to source-based updates).
-fn update_from_release(
-    commit: &str,
-    home: &Path,
-    install: &Path,
-    base_url: &str,
-    target: &str,
-    explicit: bool,
-    yours: Option<&str>,
-) -> Option<(String, PathBuf)> {
-    let manifest = fetch_release_manifest(base_url)?;
-    let asset = manifest.assets.get(target)?;
-    if manifest.commit.is_empty() {
-        return None;
+/// What one check of Ringo's own update found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// Nothing newer that this build takes: it is the release, or holds all of it already.
+    Current,
+    /// The release is downloaded and verified, or built, ready to go in when the shell ends: the line and its binary.
+    Staged(String, PathBuf),
+    /// A newer release that this build does not take by itself; the line says why and how to take it.
+    Available(String),
+    /// An automatic check was disabled.
+    Unavailable,
+    /// The check did not finish (offline, no release, a download or build that failed); the line says why.
+    Failed(String),
+}
+
+/// Where this build stands against the release: whether taking it moves forward along main.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Relation {
+    /// The release holds this build's commit: it is newer.
+    Behind,
+    /// This build holds the release's commit already: taking it would go back.
+    Ahead,
+    /// Not on one line (a branch), or the history to tell could not be read.
+    Unknown,
+}
+
+fn relation(commit: &str, new: &str, home: &Path, repo: Option<&Path>) -> Relation {
+    let ancestor = |at: &Path, a: &str, b: &str| git(at, &["merge-base", "--is-ancestor", a, b]).is_some();
+    if repo.is_some_and(|r| ancestor(r, commit, new)) || ancestor(home, commit, new) {
+        Relation::Behind
+    } else if ancestor(home, new, commit) || repo.is_some_and(|r| ancestor(r, new, commit)) {
+        Relation::Ahead
+    } else {
+        Relation::Unknown
     }
-    let head = git(home, &["rev-parse", "HEAD"]);
-    let effective_commit = if commit.is_empty() { head.as_deref().unwrap_or("") } else { commit };
-    if !effective_commit.is_empty() && manifest.commit == effective_commit {
-        return None; // already running this exact release commit
-    }
-    let short = &manifest.commit[..manifest.commit.len().min(7)];
-    if !explicit {
-        let changed = git(home, &["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
-        let dev_reason = yours.or_else(|| {
-            if commit.is_empty() {
-                Some("built with local changes")
-            } else if head.as_deref().is_some_and(|h| h != commit) {
-                Some("checkout moved on since build")
-            } else if changed {
-                Some("checkout has local changes")
-            } else {
-                None
-            }
-        });
-        if let Some(why) = dev_reason {
-            return Some((
-                format!("  Ringo {short} is out (prebuilt binary available). Run /update to install it ({why})"),
-                PathBuf::new(),
-            ));
+}
+
+/// Ringo's own copy of its history (install/repo.git), fetched so it holds the release's commit `new`: None when
+/// it cannot be (offline, no git). No checkout of the owner's is ever written to.
+fn history(home: &Path, install: &Path, new: &str) -> Option<PathBuf> {
+    fs::create_dir_all(install).ok()?;
+    let (repo, log) = (install.join("repo.git"), install.join("update.log"));
+    if !repo.join("HEAD").is_file() {
+        let url = git(home, &["remote", "get-url", "origin"])
+            .unwrap_or_else(|| format!("https://github.com/{}.git", release_repo()));
+        let tmp = install.join(format!("repo-{}.tmp", std::process::id()));
+        let mut clone = git_cmd(install);
+        clone.args(["clone", "--bare", "--quiet", &url]).arg(&tmp);
+        if bounded(clone, &log, Duration::from_secs(120)) != Some(true) || fs::rename(&tmp, &repo).is_err() {
+            let _ = fs::remove_dir_all(&tmp); // offline, or another shell made it first
         }
     }
-    let dir = install.join(&manifest.commit);
-    let bin_name = if cfg!(windows) { "ringo.exe" } else { "ringo" };
-    let bin = dir.join(bin_name);
-    if bin.is_file() {
-        return Some((
-            format!("  Ringo updated to {short} (prebuilt binary, SHA-256 verified) · /restart to apply"),
-            bin,
-        ));
+    if !repo.join("HEAD").is_file() {
+        return None;
     }
-    fs::create_dir_all(&dir).ok()?;
-    let archive = dir.join(format!("{}.{}.part", asset.name, std::process::id()));
+    let has = || git(&repo, &["cat-file", "-e", &format!("{new}^{{commit}}")]).is_some();
+    let mut fetch = git_cmd(&repo);
+    fetch.args(["fetch", "--quiet", "origin", "+refs/heads/main:refs/heads/main"]);
+    let _ = bounded(fetch, &log, Duration::from_secs(60));
+    if !has() {
+        // a tagged release off main's tip: asked for by name
+        let mut fetch = git_cmd(&repo);
+        fetch.args(["fetch", "--quiet", "origin", new]);
+        let _ = bounded(fetch, &log, Duration::from_secs(60));
+    }
+    has().then_some(repo)
+}
+
+/// The file in a prebuilt version's folder that says what was unpacked there, so a later check can verify it.
+const PREBUILT: &str = ".prebuilt.json";
+
+fn bin_name() -> &'static str {
+    if cfg!(windows) { "ringo.exe" } else { "ringo" }
+}
+
+/// Whether `dir` holds this release's prebuilt version whole: the same archive, and a binary whose bytes are still
+/// the ones unpacked from it.
+fn cached_prebuilt(dir: &Path, asset: &ReleaseAsset) -> bool {
+    let Some(meta) = fs::read(dir.join(PREBUILT)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
+        return false;
+    };
+    meta["archive_sha256"].as_str() == Some(asset.sha256.as_str())
+        && dir.join("ringo.py").is_file()
+        && dir.join("prompts").is_dir()
+        && dir.join("plans").is_dir()
+        && fs::read(dir.join(bin_name())).ok().is_some_and(|b| verify_sha256(&b, meta["binary_sha256"].as_str().unwrap_or("")))
+}
+
+/// The names in an archive, refused when one would land outside the folder it is unpacked into.
+fn safe_members(archive: &Path) -> Result<(), String> {
+    let out = Command::new("tar").arg("-tf").arg(archive).stdin(Stdio::null()).stderr(Stdio::null()).output()
+        .map_err(|e| format!("tar could not run: {e}"))?;
+    if !out.status.success() {
+        return Err("it is not an archive tar can read".into());
+    }
+    let types = Command::new("tar").arg("-tvf").arg(archive).stdin(Stdio::null()).stderr(Stdio::null()).output()
+        .map_err(|e| format!("tar could not run: {e}"))?;
+    if !types.status.success() || String::from_utf8_lossy(&types.stdout).lines()
+        .any(|line| !line.starts_with(['-', 'd']))
+    {
+        return Err("it contains links or special files".into());
+    }
+    let names = String::from_utf8_lossy(&out.stdout);
+    match names.lines().find(|n| n.starts_with('/') || n.contains('\\') || n.contains(':')
+                                  || n.split('/').any(|part| part == "..")) {
+        Some(bad) => Err(format!("it holds a file outside its folder ({bad})")),
+        None => Ok(()),
+    }
+}
+
+/// Downloads, verifies and unpacks a release's prebuilt archive (the binary and its runtime files) into
+/// `install/COMMIT`, whole or not at all: it is unpacked beside, checked, then renamed into place.
+fn stage_prebuilt(manifest: &ReleaseManifest, asset: &ReleaseAsset, base_url: &str, install: &Path, lacks: &str) -> Outcome {
+    let short = &manifest.commit[..7];
+    let dir = install.join(&manifest.commit);
+    let bin = dir.join(bin_name());
+    let staged = || Outcome::Staged(format!("  Ringo updated to {short}{lacks} (prebuilt, SHA-256 verified) · /restart to apply"), bin.clone());
+    if cached_prebuilt(&dir, asset) {
+        return staged();
+    }
+    let failed = |why: String| Outcome::Failed(format!("  Ringo {short} is out, but {why}"));
+    if fs::create_dir_all(install).is_err() {
+        return failed(format!("{} could not be made", install.display()));
+    }
+    let pid = std::process::id();
+    let (archive, unpack) = (install.join(format!("{}.{pid}.part", asset.name)), install.join(format!("unpack-{short}-{pid}")));
+    let cleanup = || {
+        let _ = fs::remove_file(&archive);
+        let _ = fs::remove_dir_all(&unpack);
+    };
     let bytes = match fetch_release_asset(base_url, &asset.name, &archive) {
         Ok(b) => b,
         Err(why) => {
-            let _ = fs::remove_file(&archive);
-            return Some((format!("  Ringo {short} is out, but download failed: {why}"), PathBuf::new()));
+            cleanup();
+            return failed(format!("the download failed: {why}"));
         }
     };
     if !verify_sha256(&bytes, &asset.sha256) {
-        let _ = fs::remove_file(&archive);
-        return Some((
-            format!("  Ringo {short} update rejected: SHA-256 checksum mismatch for {}", asset.name),
-            PathBuf::new(),
-        ));
+        cleanup();
+        return Outcome::Failed(format!("  Ringo {short} update rejected: SHA-256 checksum mismatch for {}", asset.name));
     }
-    let unpack = dir.join(format!("unpack-{}", std::process::id()));
+    if let Err(why) = safe_members(&archive) {
+        cleanup();
+        return failed(format!("archive {} was refused: {why}", asset.name));
+    }
     let _ = fs::remove_dir_all(&unpack);
-    if fs::create_dir_all(&unpack).is_err() {
-        let _ = fs::remove_file(&archive);
-        return None;
-    }
-    let mut tar = Command::new("tar");
-    if asset.name.ends_with(".tar.gz") || asset.name.ends_with(".tgz") {
-        tar.args(["-xzf"]);
-    } else {
-        tar.args(["-xf"]);
-    }
-    let extracted = tar.arg(&archive).arg("-C").arg(&unpack).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .status().is_ok_and(|s| s.success());
+    let extracted = fs::create_dir_all(&unpack).is_ok()
+        && Command::new("tar").arg("-xf").arg(&archive).arg("-C").arg(&unpack)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
     let _ = fs::remove_file(&archive);
-    let staged_src = unpack.join(bin_name);
-    if !extracted || !staged_src.is_file() {
-        let _ = fs::remove_dir_all(&unpack);
-        return Some((format!("  Ringo {short} is out, but archive {} could not be extracted", asset.name), PathBuf::new()));
+    let unpacked_bin = unpack.join(bin_name());
+    if !extracted || !unpacked_bin.is_file() {
+        cleanup();
+        return failed(format!("archive {} could not be extracted", asset.name));
+    }
+    // a binary without its runtime files cannot run a pipeline: such an archive is not staged
+    let required = [("ringo.py", unpack.join("ringo.py").is_file()),
+                    ("prompts", unpack.join("prompts").is_dir()), ("plans", unpack.join("plans").is_dir())];
+    if let Some((missing, _)) = required.into_iter().find(|(_, present)| !present) {
+        cleanup();
+        return failed(format!("archive {} has no {missing}, so it was not staged", asset.name));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&staged_src, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&unpacked_bin, fs::Permissions::from_mode(0o755));
     }
-    let part = bin.with_extension(format!("part{}", std::process::id()));
-    let moved = fs::rename(&staged_src, &part).or_else(|_| fs::copy(&staged_src, &part).map(|_| ()));
-    let _ = fs::remove_dir_all(&unpack);
-    if moved.and_then(|_| fs::rename(&part, &bin)).is_err() {
-        let _ = fs::remove_file(&part);
-        return Some((format!("  Ringo {short} is out, but the binary could not be staged in {}", dir.display()), PathBuf::new()));
+    let binary_sha256 = fs::read(&unpacked_bin).map(|b| sha256_hex(&b)).unwrap_or_default();
+    let meta = serde_json::json!({"commit": manifest.commit, "asset": asset.name, "archive_sha256": asset.sha256,
+                                  "binary_sha256": binary_sha256});
+    if fs::write(unpack.join(PREBUILT), meta.to_string()).is_err() {
+        cleanup();
+        return failed(format!("{} could not be written", unpack.display()));
     }
-    Some((
-        format!("  Ringo updated to {short} (prebuilt binary, SHA-256 verified) · /restart to apply"),
-        bin,
-    ))
+    // what was there is a damaged or older copy of this version (cached_prebuilt said no)
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    if fs::rename(&unpack, &dir).is_err() {
+        cleanup();
+        // another shell put it there first
+        return if cached_prebuilt(&dir, asset) { staged() } else { failed(format!("it could not be staged in {}", dir.display())) };
+    }
+    staged()
 }
 
-/// Ringo's own background update: prefers checksum-verified prebuilt GitHub Release binaries (instant, zero
-/// Rust toolchain required) and falls back to building `main` in an isolated worktree. Background checks never
-/// silently overwrite a local dev/branch build; use `update_ringo_explicit` (via `/update` or `ringo update`)
-/// to explicitly switch any build to latest `main`.
-pub fn update_ringo(exe: &Path) -> Option<(String, PathBuf)> {
+/// Ringo's own background update: checks the release (`.github/workflows/release.yml` publishes one only after the
+/// tests pass for its commit) and stages it, a verified prebuilt archive where one is published for this platform,
+/// else that same commit built from source in an isolated worktree. A build never goes back, and background checks
+/// never replace a build of the owner's own (a branch, a dirty or moved checkout, RINGO_HOME): `/update` and
+/// `ringo update` take the release for those.
+pub fn update_ringo(exe: &Path) -> Outcome {
     update_ringo_mode(exe, false)
 }
 
-/// Explicit Ringo self-update invoked by `/update` or `ringo update`: downloads and verifies the latest prebuilt
-/// GitHub Release binary (falling back to an isolated worktree build if no prebuilt asset exists yet), even if
-/// the current binary came from a feature branch or dirty checkout.
-pub fn update_ringo_explicit(exe: &Path) -> Option<(String, PathBuf)> {
+/// Explicit Ringo self-update invoked by `/update` or `ringo update`: takes the release even when the current binary
+/// came from a feature branch or dirty checkout (never one that holds the release already).
+pub fn update_ringo_explicit(exe: &Path) -> Outcome {
     update_ringo_mode(exe, true)
 }
 
-fn update_ringo_mode(exe: &Path, explicit: bool) -> Option<(String, PathBuf)> {
+fn update_ringo_mode(exe: &Path, explicit: bool) -> Outcome {
     let (home, install) = (ringo_cli::ringo_home(), ringo_cli::state_root().join("install"));
     if home.starts_with(&install) {
         let _ = fs::write(home.join(".used"), ""); // this version is open: pruning leaves it (see prune)
     }
-    if (!explicit && std::env::var_os("RINGO_NO_UPDATE_CHECK").is_some()) || exe.as_os_str().is_empty() {
-        return None;
+    if !explicit && std::env::var_os("RINGO_NO_UPDATE_CHECK").is_some() {
+        return Outcome::Unavailable;
+    }
+    if exe.as_os_str().is_empty() {
+        return Outcome::Failed("  Ringo was not updated: it could not find its own program".into());
     }
     if cfg!(windows) {
         let _ = fs::remove_file(exe.with_extension("old")); // the one the last install moved aside
     }
     let yours = std::env::var_os("RINGO_HOME").map(|_| "RINGO_HOME is set");
-    if let Some(target) = current_target() {
-        let Ok(base_url) = release_base_url() else { return None };
-        if let Some(result) = update_from_release(ringo_cli::COMMIT, &home, &install, &base_url, target, explicit, yours) {
-            return Some(result);
-        }
+    match release_base_url() {
+        Ok(base_url) => update_to_release(ringo_cli::COMMIT, &home, &install, &base_url, current_target(),
+                                          OsStr::new("cargo"), explicit, yours),
+        Err(why) => Outcome::Failed(format!("  Ringo was not updated: {why}")),
     }
-    update_from(ringo_cli::COMMIT, &home, &install, OsStr::new("cargo"), yours, explicit)
 }
 
 /// The binary a shell's pipelines run: its version's own copy when the updater built it (never replaced), so they
@@ -662,81 +755,104 @@ pub fn own_binary(exe: &Path) -> PathBuf {
     if ringo_cli::ringo_home().starts_with(ringo_cli::state_root().join("install")) && own.is_file() { own } else { exe.to_path_buf() }
 }
 
-/// `yours`: why this build is the owner's to update whatever its commit (RINGO_HOME is set).
-/// When `force` is true (explicit `/update` or `ringo update`), builds latest `main` in the isolated `install/`
-/// worktree even if the current binary is from a branch or dirty checkout, never touching `home`.
-fn update_from(commit: &str, home: &Path, install: &Path, cargo: &OsStr, yours: Option<&str>, force: bool) -> Option<(String, PathBuf)> {
-    let head = git(home, &["rev-parse", "HEAD"])?;
-    let changed = !git(home, &["status", "--porcelain", "--untracked-files=no"])?.is_empty();
+/// `commit`: this binary's (empty for a build with changes of its own). `yours`: why this build is the owner's to
+/// update whatever its commit (RINGO_HOME is set). `explicit`: `/update` or `ringo update`, which take the release
+/// even for such a build, never touching `home`.
+#[allow(clippy::too_many_arguments)]
+fn update_to_release(commit: &str, home: &Path, install: &Path, base_url: &str, target: Option<&str>, cargo: &OsStr,
+                     explicit: bool, yours: Option<&str>) -> Outcome {
+    let manifest = match fetch_release_manifest(base_url) {
+        Ok(m) => m,
+        Err(why) => return Outcome::Failed(format!("  Ringo's update was not checked: {why}")),
+    };
+    let new = manifest.commit.as_str();
+    if commit == new {
+        return Outcome::Current;
+    }
+    let head = git(home, &["rev-parse", "HEAD"]);
+    let changed = git(home, &["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
     let yours = yours.or(match () {
         _ if commit.is_empty() => Some("it was built with changes of its own"),
-        _ if head != commit => Some("its checkout has moved on since it was built"),
+        _ if head.as_deref().is_some_and(|h| h != commit) => Some("its checkout has moved on since it was built"),
         _ if changed => Some("its checkout has changes of its own"),
         _ => None,
     });
-    // what main is compared with: the commit this binary is, or where its checkout is when it has none
-    let commit = if commit.is_empty() { head.as_str() } else { commit };
-    fs::create_dir_all(install).ok()?;
-    let (repo, log) = (install.join("repo.git"), install.join("update.log"));
-    if !repo.join("HEAD").is_file() {
-        // Ringo's own copy of the history, so no checkout of the owner's is ever written to
-        let url = git(home, &["remote", "get-url", "origin"])?;
-        let tmp = install.join(format!("repo-{}.tmp", std::process::id()));
-        let mut clone = git_cmd(install);
-        clone.args(["clone", "--bare", "--quiet", &url]).arg(&tmp);
-        if bounded(clone, &log, Duration::from_secs(120)) != Some(true) || fs::rename(&tmp, &repo).is_err() {
-            let _ = fs::remove_dir_all(&tmp); // offline, or another shell made it first
-        }
+    // what the release is compared with: the commit this binary is, or where its checkout is when it has none
+    let commit = if commit.is_empty() { head.as_deref().unwrap_or("") } else { commit };
+    if commit == new {
+        return Outcome::Current;
     }
-    let mut fetch = git_cmd(&repo);
-    fetch.args(["fetch", "--quiet", "origin", "+refs/heads/main:refs/heads/main"]);
-    if bounded(fetch, &log, Duration::from_secs(60)) != Some(true) {
-        return None; // offline: say nothing, ask again next time
+    let short = &new[..7];
+    let repo = history(home, install, new);
+    let rel = if commit.is_empty() { Relation::Unknown } else { relation(commit, new, home, repo.as_deref()) };
+    if rel == Relation::Ahead {
+        return Outcome::Current; // it holds the release already: taking it would go back
     }
-    let new = git(&repo, &["rev-parse", "main"])?;
-    if new == commit {
-        return None; // up to date
-    }
-    let short = &new[..new.len().min(7)];
-    let on_main = git(&repo, &["merge-base", "--is-ancestor", commit, &new]).is_some();
-    // a branch that already holds main's newest lacks nothing (asked of the checkout, which has the branch)
-    if !on_main && git(home, &["merge-base", "--is-ancestor", &new, commit]).is_some() {
-        return None;
-    }
-    // how many of main's changes it lacks; not known for a commit main's history does not have
-    let changes = git(&repo, &["rev-list", "--count", &format!("{commit}..{new}")]).unwrap_or_default();
-    if !force && let Some(why) = yours.or((!on_main).then_some("it is from a commit that is not on main")) {
-        let lacks = match changes.as_str() {
-            "" | "0" => String::new(),
-            "1" => " (1 new change)".into(),
-            n => format!(" ({n} new changes)"),
+    // how many of the release's changes it lacks; not known for a commit the release's history does not have
+    let changes = repo.as_deref().filter(|_| rel == Relation::Behind)
+        .and_then(|r| git(r, &["rev-list", "--count", &format!("{commit}..{new}")])).unwrap_or_default();
+    let lacks = match changes.as_str() {
+        "" | "0" => String::new(),
+        "1" => " (1 new change)".into(),
+        n => format!(" ({n} new changes)"),
+    };
+    let not_forward = match (rel, &repo) {
+        (Relation::Behind, _) => None,
+        (_, None) => Some("its history could not be compared with the release's"),
+        _ => Some("it is from a commit that is not on main"),
+    };
+    if !explicit && let Some(why) = yours.or(not_forward) {
+        let pull = if head.is_some() {
+            format!(", or git pull in {}, then cargo install --path cli there", home.display())
+        } else {
+            String::new()
         };
-        return Some((format!("  Ringo {short} is out{lacks}. This build does not update itself ({why}): run /update to switch to latest main, or git pull in {}, then \
-                              cargo install --path cli there", home.display()), PathBuf::new()));
+        return Outcome::Available(format!("  Ringo {short} is out{lacks}. This build does not update itself ({why}): \
+                                          run /update to switch to it{pull}"));
     }
-    let dir = install.join(&new);
-    let bin = dir.join(if cfg!(windows) { "ringo.exe" } else { "ringo" });
-    if !bin.is_file() {
+    let outcome = match target.and_then(|t| manifest.assets.get(t)) {
+        Some(asset) => stage_prebuilt(&manifest, asset, base_url, install, &lacks),
+        None => {
+            let platform = target.map_or_else(|| "this platform".to_string(), str::to_string);
+            match repo.as_deref() {
+                Some(repo) => build_release(repo, new, install, cargo, &lacks, &platform),
+                None => Outcome::Failed(format!("  Ringo {short} is out, with no prebuilt for {platform}, and its source \
+                                                 could not be fetched to build it")),
+            }
+        }
+    };
+    if let (Outcome::Staged(..), Some(repo)) = (&outcome, repo.as_deref()) {
+        prune(repo, install);
+    }
+    outcome
+}
+
+/// The release's commit built from source, for a platform the release has no prebuilt archive for.
+fn build_release(repo: &Path, new: &str, install: &Path, cargo: &OsStr, lacks: &str, platform: &str) -> Outcome {
+    let short = &new[..new.len().min(7)];
+    let dir = install.join(new);
+    let bin = dir.join(bin_name());
+    if !bin.is_file() || !dir.join(".git").is_file() || dir.join(PREBUILT).exists() {
         // One build at a time, every version's: they share one build folder. A shell that finds one under way leaves
         // it be (a lock older than the build's limit is from a shell that ended mid-build).
         let lock = install.join("build.lock");
         if fs::create_dir(&lock).is_err() {
             let age = fs::metadata(&lock).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
             if age.is_none_or(|a| a < BUILD_LIMIT) {
-                return None;
+                return Outcome::Failed(format!("  Ringo {short} is being built by another Ringo shell"));
             }
             let _ = fs::remove_dir(&lock);
-            fs::create_dir(&lock).ok()?;
+            if fs::create_dir(&lock).is_err() {
+                return Outcome::Failed(format!("  Ringo {short} is being built by another Ringo shell"));
+            }
         }
-        let built = build(&repo, &new, &dir, &bin, install, cargo);
+        let built = build(repo, new, &dir, &bin, install, cargo);
         let _ = fs::remove_dir(&lock);
         if let Err(why) = built {
-            return Some((format!("  Ringo {short} is out, but it did not build: {why}"), PathBuf::new()));
+            return Outcome::Failed(format!("  Ringo {short} is out, but it did not build: {why}"));
         }
     }
-    prune(&repo, install);
-    let s = if changes == "1" { "" } else { "s" };
-    Some((format!("  Ringo updated to {short} ({changes} new change{s}) · /restart to apply"), bin))
+    Outcome::Staged(format!("  Ringo updated to {short}{lacks} (built from source: no prebuilt for {platform}) · /restart to apply"), bin)
 }
 
 const BUILD_LIMIT: Duration = Duration::from_secs(1800);
@@ -813,7 +929,11 @@ fn prune(repo: &Path, install: &Path) {
     versions.sort_by_key(|v| std::cmp::Reverse(v.0));
     for (_, dir) in versions.into_iter().skip(3) {
         if age(&dir.join(".used")).is_none_or(|a| a > Duration::from_secs(3 * DAY_S)) {
-            let _ = git(repo, &["worktree", "remove", "--force", &dir.to_string_lossy()]);
+            if !dir.join(".git").is_file() {
+                let _ = fs::remove_dir_all(&dir); // unpacked from a release archive, not a worktree
+            } else {
+                let _ = git(repo, &["worktree", "remove", "--force", &dir.to_string_lossy()]);
+            }
         }
     }
 }
@@ -919,7 +1039,8 @@ pub fn recent_changes(repo: &Path, from: &str, to: &str, max: usize) -> Vec<Stri
         .unwrap_or_default()
 }
 
-/// Read-only status of Ringo's own build and how it compares to `origin/main` (fetches when `fetch_remote` is true).
+/// Read-only status of Ringo's own build and how it compares to the published release (read when `fetch_remote`
+/// is true; otherwise `relation` is "unchecked"). A release that could not be read is an `error`, never "up to date".
 pub fn ringo_status(fetch_remote: bool) -> serde_json::Value {
     let home = ringo_cli::ringo_home();
     let install = ringo_cli::state_root().join("install");
@@ -928,51 +1049,44 @@ pub fn ringo_status(fetch_remote: bool) -> serde_json::Value {
     let head = git(&home, &["rev-parse", "HEAD"]);
     let compare_from = if commit.is_empty() { head.as_deref().unwrap_or("") } else { commit };
     let dirty = git(&home, &["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
-    let repo = install.join("repo.git");
-    let mut latest = None;
-    let mut behind_count: u64 = 0;
-    let mut changes = Vec::new();
+    let (mut release, mut behind_count, mut changes, mut error) = (None, 0u64, Vec::new(), None);
+    let mut state = "unchecked";
     if fetch_remote && std::env::var_os("RINGO_NO_UPDATE_CHECK").is_none() {
-        let _ = fs::create_dir_all(&install);
-        let log = install.join("update.log");
-        if !repo.join("HEAD").is_file() {
-            if let Some(url) = git(&home, &["remote", "get-url", "origin"]) {
-                let tmp = install.join(format!("repo-{}.tmp", std::process::id()));
-                let mut clone = git_cmd(&install);
-                clone.args(["clone", "--bare", "--quiet", &url]).arg(&tmp);
-                if bounded(clone, &log, Duration::from_secs(120)) != Some(true) || fs::rename(&tmp, &repo).is_err() {
-                    let _ = fs::remove_dir_all(&tmp);
-                }
+        match release_base_url().and_then(|url| fetch_release_manifest(&url)) {
+            Err(why) => error = Some(why),
+            Ok(m) if m.commit == compare_from => {
+                (release, state) = (Some(m.commit), "current");
             }
-        }
-        if repo.join("HEAD").is_file() {
-            let mut fetch = git_cmd(&repo);
-            fetch.args(["fetch", "--quiet", "origin", "+refs/heads/main:refs/heads/main"]);
-            let _ = bounded(fetch, &log, Duration::from_secs(60));
-        }
-    }
-    if repo.join("HEAD").is_file() {
-        latest = git(&repo, &["rev-parse", "main"]);
-        if let Some(new) = &latest {
-            if !compare_from.is_empty() && new != compare_from {
-                let on_main = git(&repo, &["merge-base", "--is-ancestor", compare_from, new]).is_some();
-                let already_has = !on_main && git(&home, &["merge-base", "--is-ancestor", new, compare_from]).is_some();
-                if !already_has {
-                    behind_count = git(&repo, &["rev-list", "--count", &format!("{compare_from}..{new}")])
+            Ok(m) => {
+                let repo = history(&home, &install, &m.commit);
+                let rel = if compare_from.is_empty() { Relation::Unknown } else { relation(compare_from, &m.commit, &home, repo.as_deref()) };
+                state = match (rel, &repo) {
+                    (Relation::Behind, _) => "behind",
+                    (Relation::Ahead, _) => "ahead",
+                    (Relation::Unknown, Some(_)) => "diverged",
+                    (Relation::Unknown, None) => "unknown",
+                };
+                if let (Relation::Behind, Some(repo)) = (rel, &repo) {
+                    behind_count = git(repo, &["rev-list", "--count", &format!("{compare_from}..{}", m.commit)])
                         .and_then(|c| c.parse().ok()).unwrap_or(0);
-                    changes = recent_changes(&repo, compare_from, new, 5);
+                    changes = recent_changes(repo, compare_from, &m.commit, 5);
                 }
+                release = Some(m.commit);
             }
         }
     }
+    let release_short = release.as_deref().map(|s| &s[..s.len().min(7)]);
     serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "commit": short_commit,
         "home": home.display().to_string(),
         "dirty_checkout": dirty,
-        "latest_main": latest.as_deref().map(|s| &s[..s.len().min(7)]),
+        "release_commit": release_short,
+        "latest_main": release_short, // the release's commit: kept under its old name for readers of this JSON
+        "relation": state,
         "behind_commits": behind_count,
         "recent_changes": changes,
+        "error": error,
     })
 }
 
@@ -984,11 +1098,17 @@ pub fn format_status(agents: &[Agent], state: &Path, force: bool, auto_update: b
     let commit = r["commit"].as_str().unwrap_or("");
     let commit_tag = if commit.is_empty() { String::new() } else { format!(" ({commit})") };
     let behind = r["behind_commits"].as_u64().unwrap_or(0);
-    let ringo_state = if behind > 0 {
-        let latest = r["latest_main"].as_str().unwrap_or("main");
-        format!("update available -> {latest} ({behind} new commit{})", if behind == 1 { "" } else { "s" })
-    } else {
-        "up to date".into()
+    let release = r["release_commit"].as_str().unwrap_or("the release");
+    let ringo_state = match (r["relation"].as_str().unwrap_or(""), r["error"].as_str()) {
+        (_, Some(why)) => format!("update not checked: {why}"),
+        ("behind", _) if behind > 0 => {
+            format!("update available -> {release} ({behind} new commit{})", if behind == 1 { "" } else { "s" })
+        }
+        ("behind", _) => format!("update available -> {release}"),
+        ("diverged", _) => format!("release {release} is not on this build's branch (/update switches to it)"),
+        ("unknown", _) => format!("release {release} is out; this build's history could not be compared with it"),
+        ("current" | "ahead", _) => "up to date".into(),
+        _ => "not checked (/update checks)".into(),
     };
     out.push(format!("  Ringo {ver}{commit_tag} · {ringo_state} · auto agent updates: {}",
                      if auto_update { "on" } else { "off" }));
@@ -1080,15 +1200,20 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
     let state = ringo_cli::state_root().join("engine-versions.json");
     let auto = crate::theme::settings_all().get("auto_update").and_then(|v| v.as_bool()).unwrap_or(false);
     if check_only {
+        // a release that could not be read is a check that did not finish, not "up to date"
+        let unchecked;
         if json_out {
             let r = if agents_only { serde_json::Value::Null } else { ringo_status(true) };
+            unchecked = r["error"].is_string();
             let a = if ringo_only { Vec::new() } else { agent_statuses(&agents, &state, true) };
             let payload = serde_json::json!({"ringo": r, "auto_update": auto, "agents": a, "releases_active": releases_on()});
             println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
         } else {
-            println!("{}", format_status(&agents, &state, true, auto));
+            let text = format_status(&agents, &state, true, auto);
+            unchecked = !agents_only && text.contains("update not checked:");
+            println!("{text}");
         }
-        return std::process::ExitCode::SUCCESS;
+        return if unchecked { std::process::ExitCode::FAILURE } else { std::process::ExitCode::SUCCESS };
     }
     let mut any_failed = false;
     if !ringo_only {
@@ -1111,7 +1236,7 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
     if !agents_only {
         let exe = std::env::current_exe().map(|e| fs::canonicalize(&e).unwrap_or(e)).unwrap_or_default();
         match update_ringo_explicit(&exe) {
-            Some((line, bin)) if bin.is_file() => {
+            Outcome::Staged(line, bin) => {
                 println!("{line}");
                 if let Err(e) = install(&exe, &bin) {
                     eprintln!("ringo update: {e}");
@@ -1120,8 +1245,13 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
                     println!("  Installed new Ringo binary at {}", exe.display());
                 }
             }
-            Some((line, _)) => println!("{line}"),
-            None => println!("  Ringo itself is up to date."),
+            Outcome::Unavailable => println!("  Ringo update checks are disabled."),
+            Outcome::Available(line) => println!("{line}"),
+            Outcome::Failed(line) => {
+                eprintln!("{line}");
+                any_failed = true;
+            }
+            Outcome::Current => println!("  Ringo itself is up to date."),
         }
         if releases_on() {
             let (line, _) = check_release(false);
@@ -1160,7 +1290,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn ringo_updates_itself_from_main_and_only_from_main() {
+    fn ringo_updates_only_to_the_published_release() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("ringo-self-update-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1188,35 +1318,43 @@ mod tests {
         fs::write(&cargo, format!("#!/bin/sh\necho x >> '{}/builds'\nmkdir -p \"$CARGO_TARGET_DIR/release\"\n\
             printf 'new %s %s' \"$RINGO_COMMIT\" \"$RINGO_BUILD_HOME\" > \"$CARGO_TARGET_DIR/release/ringo\"\n", dir.display())).unwrap();
         fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
-        let update = |commit: &str| update_from(commit, &home, &install, cargo.as_os_str(), None, false);
+        let release_dir = dir.join("release");
+        fs::create_dir_all(&release_dir).unwrap();
+        let publish = |sha: &str| fs::write(release_dir.join("manifest.json"),
+            serde_json::json!({"tag":"latest", "commit":sha, "assets":{}}).to_string()).unwrap();
+        publish(&b);
+        let base_url = format!("file://{}", release_dir.display());
+        let update = |commit: &str| update_to_release(commit, &home, &install, &base_url, None, cargo.as_os_str(), false, None);
         let builds = || fs::read_to_string(dir.join("builds")).map(|t| t.lines().count()).unwrap_or(0);
 
-        let said = format!("  Ringo updated to {} (1 new change) · /restart to apply", &b[..7]);
-        let (line, bin) = update(&a).unwrap();
+        let said = format!("  Ringo updated to {} (1 new change) (built from source: no prebuilt for this platform) · /restart to apply", &b[..7]);
+        let Outcome::Staged(line, bin) = update(&a) else { panic!("not staged") };
         assert_eq!(line, said);
         assert_eq!(fs::read_to_string(&bin).unwrap(), format!("new {b} {}", install.join(&b).display()),
                    "the version's own binary, whose prompts are its own version's");
         assert_eq!(fs::read_to_string(install.join(&b).join("a.txt")).unwrap(), "two");
         assert_eq!(fs::read_to_string(&exe).unwrap(), "old", "an open shell keeps its version until it ends");
-        assert_eq!(update(&a), Some((said, bin.clone())), "said again (the shell shows a line once)");
+        assert_eq!(update(&a), Outcome::Staged(said, bin.clone()), "said again (the shell shows a line once)");
         assert_eq!(builds(), 1, "a version is built once");
         super::install(&exe, &bin).unwrap();
         assert_eq!(fs::read(&exe).unwrap(), fs::read(&bin).unwrap(), "in place when the shell ends");
-        assert_eq!(update(&b), None, "up to date");
+        assert_eq!(update(&b), Outcome::Current, "up to date");
         assert_eq!(fs::read_to_string(home.join("a.txt")).unwrap(), "one", "the owner's checkout is never written");
 
         fs::create_dir(install.join("build.lock")).unwrap();
         let c = commit(&origin, "three");
-        assert_eq!(update(&a), None, "another shell is building: this one leaves it be");
+        assert!(matches!(update(&a), Outcome::Staged(_, _)), "unpublished main is ignored");
+        publish(&c);
+        assert!(matches!(update(&a), Outcome::Failed(s) if s.contains("another Ringo shell")));
         fs::remove_dir(install.join("build.lock")).unwrap();
-        assert!(update(&a).is_some_and(|(l, _)| l.contains(&c[..7]) && l.contains("2 new changes")));
+        assert!(matches!(update(&a), Outcome::Staged(l, _) if l.contains(&c[..7]) && l.contains("2 new changes")));
 
         // Background check does not silently overwrite a dev/branch build, and tells how to update
         let (built, out) = (builds(), format!("  Ringo {} is out", &c[..7]));
-        let how = format!("run /update to switch to latest main, or git pull in {}, then cargo install --path cli there", home.display());
+        let how = format!("run /update to switch to it, or git pull in {}, then cargo install --path cli there", home.display());
         let told = |commit: &str, yours: Option<&str>| {
-            let (line, bin) = update_from(commit, &home, &install, cargo.as_os_str(), yours, false).expect("told");
-            assert!(bin.as_os_str().is_empty() && line.ends_with(&how), "{line}");
+            let Outcome::Available(line) = update_to_release(commit, &home, &install, &base_url, None, cargo.as_os_str(), false, yours) else { panic!("not available") };
+            assert!(line.ends_with(&how), "{line}");
             line
         };
         fs::write(home.join("a.txt"), "mine").unwrap();
@@ -1228,14 +1366,15 @@ mod tests {
         assert!(told("", None).contains("(it was built with changes of its own)"), "a build with no commit is compared from its checkout");
         assert_eq!(builds(), built, "none of them is built on background check");
         // Explicit /update (force=true) switches even a branch build to latest main without touching home
-        let (forced_line, forced_bin) = update_from(&d, &home, &install, cargo.as_os_str(), None, true).expect("explicit update");
+        let Outcome::Staged(forced_line, forced_bin) = update_to_release(&d, &home, &install, &base_url, None, cargo.as_os_str(), true, None) else { panic!("not staged") };
         assert!(forced_line.contains(&c[..7]) && forced_bin.is_file(), "{forced_line}");
         // a branch that already holds main's newest lacks nothing, and neither does a build at main's newest
         run(&home, &["fetch", "-q", "origin"]);
         run(&home, &["reset", "-q", "--hard", "origin/main"]);
-        assert_eq!(update(""), None, "at main's newest, with no commit of its own");
+        assert_eq!(update(""), Outcome::Current, "at main's newest, with no commit of its own");
         let e = commit(&home, "ahead");
-        assert_eq!((update(&e), update("")), (None, None), "ahead of main with all of main in it");
+        assert_eq!((update(&e), update("")), (Outcome::Current, Outcome::Current), "ahead of main with all of main in it");
+        assert_eq!(update_to_release(&e, &home, &install, &base_url, None, cargo.as_os_str(), true, None), Outcome::Current);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1301,15 +1440,14 @@ mod tests {
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         };
         let probes = || fs::read_to_string(&calls).map(|t| t.lines().count()).unwrap_or(0);
-        fs::create_dir_all(ringo_cli::state_root()).unwrap(); // the probe's output goes there, as the shell has made it
         let mut memo = load(&dir.join("none.json"));
         write("0.165.0");
-        assert_eq!(version_of(&mut memo, "codex", &bin).as_deref(), Some("0.165.0"));
-        assert_eq!(version_of(&mut memo, "codex", &bin).as_deref(), Some("0.165.0"));
+        assert_eq!(version_of(&mut memo, "codex", &bin, &dir).as_deref(), Some("0.165.0"));
+        assert_eq!(version_of(&mut memo, "codex", &bin, &dir).as_deref(), Some("0.165.0"));
         assert_eq!(probes(), 1, "an unchanged program is not asked again");
         std::thread::sleep(Duration::from_millis(20));
         write("0.166.0"); // installed over it: a new modification time
-        assert_eq!(version_of(&mut memo, "codex", &bin).as_deref(), Some("0.166.0"));
+        assert_eq!(version_of(&mut memo, "codex", &bin, &dir).as_deref(), Some("0.166.0"));
         assert_eq!(probes(), 2);
         let _ = fs::remove_dir_all(dir);
     }
@@ -1380,10 +1518,15 @@ mod tests {
         fs::write(&exe, b"old-binary").unwrap();
         fs::write(payload_dir.join("ringo"), b"#!/bin/sh\necho new-prebuilt-ringo\n").unwrap();
 
+        assert!(Command::new("git").args(["init", "-q"]).arg(&dir).status().unwrap().success());
+        assert!(Command::new("git").arg("-C").arg(&dir).args(["remote", "add", "origin"]).arg(dir.join("missing-origin")).status().unwrap().success());
+        fs::write(payload_dir.join("ringo.py"), "# runtime").unwrap();
+        fs::create_dir(payload_dir.join("prompts")).unwrap();
+        fs::create_dir(payload_dir.join("plans")).unwrap();
         let target = "aarch64-apple-darwin";
         let asset_name = format!("ringo-{target}.tar.gz");
         let archive = release_dir.join(&asset_name);
-        let ok = Command::new("tar").args(["-czf"]).arg(&archive).arg("-C").arg(&payload_dir).arg("ringo")
+        let ok = Command::new("tar").args(["-czf"]).arg(&archive).arg("-C").arg(&payload_dir).arg(".")
             .status().unwrap().success();
         assert!(ok, "tar archive creation");
         let good_sha = sha256_hex(&fs::read(&archive).unwrap());
@@ -1398,24 +1541,29 @@ mod tests {
 
         // 1. Tampered / mismatched SHA-256 must be rejected before extraction.
         write_manifest(&"0".repeat(64));
-        let (bad_line, bad_bin) = update_from_release("aaaaaaa", &dir, &install, &base_url, target, true, None).unwrap();
-        assert!(bad_line.contains("SHA-256 checksum mismatch") && bad_bin.as_os_str().is_empty(), "{bad_line}");
+        let Outcome::Failed(bad_line) = update_to_release("aaaaaaa", &dir, &install, &base_url, Some(target), OsStr::new("cargo"), true, None) else { panic!("checksum not rejected") };
+        assert!(bad_line.contains("SHA-256 checksum mismatch"), "{bad_line}");
         assert!(!install.join(new_commit).join("ringo").exists());
 
         // 2. Background check on a dev build (RINGO_HOME set) notifies without overwriting.
         write_manifest(&good_sha);
-        let (dev_line, dev_bin) = update_from_release("aaaaaaa", &dir, &install, &base_url, target, false, Some("RINGO_HOME is set")).unwrap();
-        assert!(dev_line.contains("Run /update to install it") && dev_bin.as_os_str().is_empty(), "{dev_line}");
+        let Outcome::Available(dev_line) = update_to_release("aaaaaaa", &dir, &install, &base_url, Some(target), OsStr::new("cargo"), false, Some("RINGO_HOME is set")) else { panic!("not available") };
+        assert!(dev_line.contains("run /update to switch to it"), "{dev_line}");
 
         // 3. Explicit /update downloads, verifies SHA-256, extracts, and stages the binary.
-        let (ok_line, staged) = update_from_release("aaaaaaa", &dir, &install, &base_url, target, true, Some("RINGO_HOME is set")).unwrap();
+        let Outcome::Staged(ok_line, staged) = update_to_release("aaaaaaa", &dir, &install, &base_url, Some(target), OsStr::new("cargo"), true, Some("RINGO_HOME is set")) else { panic!("not staged") };
         assert!(ok_line.contains("1c9c856") && ok_line.contains("SHA-256 verified"), "{ok_line}");
         assert_eq!(fs::read(&staged).unwrap(), b"#!/bin/sh\necho new-prebuilt-ringo\n");
 
         // 4. Atomic install swaps the binary in place; subsequent check at same commit returns None.
         super::install(&exe, &staged).unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"#!/bin/sh\necho new-prebuilt-ringo\n");
-        assert_eq!(update_from_release(new_commit, &dir, &install, &base_url, target, true, None), None);
+        assert_eq!(update_to_release(new_commit, &dir, &install, &base_url, Some(target), OsStr::new("cargo"), true, None), Outcome::Current);
+        fs::write(&staged, "tampered").unwrap();
+        assert!(matches!(update_to_release("aaaaaaa", &dir, &install, &base_url, Some(target), OsStr::new("cargo"), true, None), Outcome::Staged(..)));
+        assert_eq!(fs::read(&staged).unwrap(), fs::read(&exe).unwrap());
+        fs::remove_file(release_dir.join("manifest.json")).unwrap();
+        assert!(matches!(update_to_release(new_commit, &dir, &install, &base_url, Some(target), OsStr::new("cargo"), true, None), Outcome::Failed(_)));
         let _ = fs::remove_dir_all(&dir);
     }
 }

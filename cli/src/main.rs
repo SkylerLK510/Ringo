@@ -278,7 +278,12 @@ fn pipeline(args: Vec<OsString>) -> ExitCode {
 fn harness(args: Vec<OsString>) -> ExitCode {
     let script = ringo_cli::ringo_home().join("ringo.py");
     if !script.is_file() {
-        eprintln!("ringo: {} not found; set RINGO_HOME to your Ringo checkout", script.display());
+        if std::env::var_os("RINGO_HOME").is_none() && ringo_cli::is_release_build() {
+            eprintln!("ringo: this Ringo's runtime files are missing ({} not found): run install.sh again, or set \
+                       RINGO_HOME to a Ringo checkout", script.display());
+        } else {
+            eprintln!("ringo: {} not found; set RINGO_HOME to your Ringo checkout", script.display());
+        }
         return ExitCode::from(2);
     }
     let mut cmd = Command::new(ringo_cli::python());

@@ -5271,9 +5271,10 @@ pub fn run(start: Start) -> ExitCode {
     });
     // Ringo's own update: when the shell opens, then hourly, one at a time
     let (updated, update_news) = std::sync::mpsc::channel();
-    let update_ringo = |tx: std::sync::mpsc::Sender<Option<(String, PathBuf)>>, exe: PathBuf| {
+    // (the outcome, and whether the owner asked for it: a background check that could not finish says nothing)
+    let update_ringo = |tx: std::sync::mpsc::Sender<(crate::updates::Outcome, bool)>, exe: PathBuf| {
         std::thread::spawn(move || {
-            let _ = tx.send(crate::updates::update_ringo(&exe));
+            let _ = tx.send((crate::updates::update_ringo(&exe), false));
         });
     };
     update_ringo(updated.clone(), exe.clone());
@@ -5432,17 +5433,26 @@ pub fn run(start: Start) -> ExitCode {
             (updating, updated_at) = (true, Instant::now());
             let (tx, exe) = (updated.clone(), exe.clone());
             std::thread::spawn(move || {
-                let res = crate::updates::update_ringo_explicit(&exe)
-                    .or_else(|| Some(("  Ringo is already up to date.".into(), PathBuf::new())));
-                let _ = tx.send(res);
+                let _ = tx.send((crate::updates::update_ringo_explicit(&exe), true));
             });
         }
-        if let Ok(news) = update_news.try_recv() {
+        if let Ok((news, asked)) = update_news.try_recv() {
+            use crate::updates::Outcome;
             updating = false;
-            if let Some((line, bin)) = news.filter(|(l, _)| app.updated.as_ref() != Some(l)) {
+            let (line, bin) = match news {
+                Outcome::Staged(line, bin) => (Some(line), Some(bin).filter(|b| b.is_file())),
+                Outcome::Available(line) => (Some(line), None),
+                Outcome::Unavailable => (None, None),
+                Outcome::Failed(line) => (asked.then_some(line), None),
+                Outcome::Current => (asked.then(|| "  Ringo is up to date.".to_string()), None),
+            };
+            // the shell shows a line once, unless the owner asked again
+            if let Some(line) = line.filter(|l| asked || app.updated.as_ref() != Some(l)) {
                 app.say(&line);
+                if bin.is_some() || app.staged.is_none() {
+                    app.staged = bin;
+                }
                 app.updated = Some(line);
-                app.staged = Some(bin).filter(|b| b.is_file());
                 dirty = true;
             }
         }
