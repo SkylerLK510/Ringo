@@ -611,19 +611,28 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
                 _ => Err("/update, /update check, /update status, /update approve, or /update auto on|off".into()),
             },
             "backend" if !tail.is_empty() => Ok(Cmd::Backend(tail.into())),
-            "show" => job_number(words.next()).map(Cmd::Show),
-            "kill" => job_number(words.next()).map(Cmd::Kill),
-            "diff" => job_number(words.next()).map(Cmd::Diff),
-            "apply" => match (job_number(words.next()), words.next()) {
-                (Ok(n), None) => Ok(Cmd::Apply(n)),
-                (Ok(n), Some("--allow-protected")) => Ok(Cmd::ApplyAllowProtected(n)),
-                (Err(e), _) => Err(e),
+            "show" | "kill" | "diff" | "drop" => {
+                let id = job_number(words.next())?;
+                if words.next().is_some() {
+                    return Err(format!("/{name} expects exactly one job number"));
+                }
+                Ok(match name {
+                    "show" => Cmd::Show(id),
+                    "kill" => Cmd::Kill(id),
+                    "diff" => Cmd::Diff(id),
+                    _ => Cmd::Drop(id),
+                })
+            }
+            "apply" => match (job_number(words.next()), words.next(), words.next()) {
+                (Ok(n), None, None) => Ok(Cmd::Apply(n)),
+                (Ok(n), Some("--allow-protected"), None) => Ok(Cmd::ApplyAllowProtected(n)),
+                (Err(e), _, _) => Err(e),
                 _ => Err("/apply N [--allow-protected]".into()),
             },
-            "drop" => job_number(words.next()).map(Cmd::Drop),
-            "review" => match (words.next(), words.next()) {
-                (Some(w), None) if w.starts_with('#') => job_number(Some(w)).map(Cmd::ReviewJob),
-                (Some(base), head) => Ok(Cmd::ReviewRepo(base.into(), head.unwrap_or("HEAD").into())),
+            "review" => match (words.next(), words.next(), words.next()) {
+                (Some(w), None, None) if w.starts_with('#') => job_number(Some(w)).map(Cmd::ReviewJob),
+                (Some(base), head, None) if !base.starts_with('#') =>
+                    Ok(Cmd::ReviewRepo(base.into(), head.unwrap_or("HEAD").into())),
                 _ => Err("/review #N, or /review BASE [HEAD]".into()),
             },
             "design" if !tail.is_empty() => Ok(Cmd::Design(tail.into())),
