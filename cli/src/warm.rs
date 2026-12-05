@@ -219,6 +219,8 @@ impl Drop for WarmPool {
     }
 }
 
+type ReuseResult = Result<(u32, Sender<Option<String>>), (Option<String>, WarmTurn)>;
+
 impl WarmPool {
     pub fn new() -> Self {
         Self { slots: HashMap::new() }
@@ -249,13 +251,15 @@ impl WarmPool {
     /// Attempts to dispatch `turn` + `payload` onto an existing healthy warm process matching `key` and, when given,
     /// holding the conversation `session`. Returns `Ok((pid, stdin_tx))` on reuse, or `Err((optional_warning, turn))`
     /// when a fresh spawn is needed.
+    // A cold launch is a normal result. Return the owned turn without an extra allocation.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn try_reuse(
         &mut self,
         key: &WarmKey,
         session: Option<&str>,
         payload: String,
         turn: WarmTurn,
-    ) -> Result<(u32, Sender<Option<String>>), (Option<String>, WarmTurn)> {
+    ) -> ReuseResult {
         let agent = key.agent;
         if !enabled() {
             return Err((self.drop_slot(agent, None), turn));

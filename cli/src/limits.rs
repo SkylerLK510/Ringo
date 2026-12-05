@@ -266,11 +266,10 @@ pub fn agy_limit(text: &str, now: u64) -> Option<Limit> {
 /// the thread's model's `default_reasoning_level` in `models_cache.json` (both in `codex_home`), else None.
 /// `model` is the one the thread answered with, or the one chosen.
 pub fn codex_default_effort(codex_home: &std::path::Path, model: Option<&str>) -> Option<String> {
-    if let Ok(text) = std::fs::read(codex_home.join("config.toml")) {
-        if let Some(effort) = toml_top_level_string(&String::from_utf8_lossy(&text), "model_reasoning_effort") {
+    if let Ok(text) = std::fs::read(codex_home.join("config.toml"))
+        && let Some(effort) = toml_top_level_string(&String::from_utf8_lossy(&text), "model_reasoning_effort") {
             return Some(effort);
         }
-    }
     let cache: Value = serde_json::from_slice(&std::fs::read(codex_home.join("models_cache.json")).ok()?).ok()?;
     let model = model?;
     cache["models"].as_array()?.iter().find(|m| m["slug"].as_str() == Some(model))

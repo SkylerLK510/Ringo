@@ -62,7 +62,7 @@ impl<W: Write> EventLog<W> {
     pub(crate) fn write(&mut self, line: &str) {
         let Some(out) = self.out.as_mut() else { return };
         let need = line.len() as u64 + 1;
-        if self.logged + need + EVENTS_LOG_MARKER.len() as u64 + 1 <= self.cap {
+        if self.logged + need + (EVENTS_LOG_MARKER.len() as u64) < self.cap {
             self.logged += need;
             let _ = writeln!(out, "{line}");
         } else {
@@ -424,7 +424,8 @@ pub const ALWAYS_ASK: [&str; 16] = [
 /// every turn while tiny test wrapper scripts are always probed fresh.
 fn rebuilds_prompt(program: &std::ffi::OsStr) -> bool {
     use std::sync::OnceLock;
-    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, Option<SystemTime>, u64), bool>>> = OnceLock::new();
+    type PathStamp = (PathBuf, Option<SystemTime>, u64);
+    static CACHE: OnceLock<Mutex<HashMap<PathStamp, bool>>> = OnceLock::new();
     let meta = fs::metadata(program).ok();
     let cache_key = meta.as_ref().filter(|m| m.len() > 4096).map(|m| {
         let path = fs::canonicalize(program).unwrap_or_else(|_| PathBuf::from(program));
@@ -1349,7 +1350,7 @@ fn release_runtime_home(exe: Option<&Path>, state: &Path, commit: &str) -> (Path
 
 /// Whether this binary is a prebuilt release's (its runtime files are its archive's, not a checkout's).
 pub fn is_release_build() -> bool {
-    env!("RINGO_BUILD_HOME") == RELEASE_HOME
+    matches!(env!("RINGO_BUILD_HOME"), RELEASE_HOME)
 }
 
 /// The commit this binary was built from; empty for a build outside git.
@@ -1917,11 +1918,10 @@ impl Session {
         self.reached_before = list_names(&kept["reached"]).filter_map(Agent::from_name).collect();
         self.selected_task = None;
         self.selected_task_error = None;
-        if let Some(id) = kept["task"].as_str() {
-            if let Err(why) = self.select_task(id) {
+        if let Some(id) = kept["task"].as_str()
+            && let Err(why) = self.select_task(id) {
                 self.selected_task_error = Some(why);
             }
-        }
         Some(kept)
     }
 
@@ -2096,7 +2096,7 @@ impl Session {
                 None => "—".into(),
             };
             let base_str = base.map(fmt_k).unwrap_or_else(|| "unmeasured".into());
-            let pct = if threshold > 0 { (fills * 100) / threshold } else { 0 };
+            let pct = (fills * 100).checked_div(threshold).unwrap_or(0);
             let status = if !active {
                 "fresh next turn".to_string()
             } else {
@@ -2584,15 +2584,14 @@ impl Session {
             self.end(id, Status::Failed(why.clone()));
             return Err(why);
         }
-        if let Some((store, draft)) = staged_assignment {
-            if let Err(why) = store.publish(draft) {
+        if let Some((store, draft)) = staged_assignment
+            && let Err(why) = store.publish(draft) {
                 let why = why.to_string();
                 self.roll_back_turn(id, agent, heard.clone(), untold.clone());
                 self.jobs[id - 1].task_assignment = None;
                 self.end(id, Status::Failed(why.clone()));
                 return Err(why);
             }
-        }
         // Keep the validated image blocks, with the handoff added to the text alone.
         if let Some(blocks) = content.as_array_mut() {
             blocks[0]["text"] = sent.clone().into();
@@ -3182,14 +3181,13 @@ impl Session {
             if job.calls > 0 {
                 record["calls"] = job.calls.into();
             }
-            if let (Kind::Agent { .. }, Some(b)) = (&job.kind, base) {
-                if let Some((fixed, carry, growth)) = attribute(&job.call_inputs, b) {
+            if let (Kind::Agent { .. }, Some(b)) = (&job.kind, base)
+                && let Some((fixed, carry, growth)) = attribute(&job.call_inputs, b) {
                     record["ctx_base"] = b.into();
                     record["ctx_fixed"] = fixed.into();
                     record["ctx_carry"] = carry.into();
                     record["ctx_growth"] = growth.into();
                 }
-            }
             if let Some((inline, whole)) = job.record_bytes {
                 record["record_inline_bytes"] = inline.into();
                 if let Some(whole) = whole {
@@ -3358,12 +3356,11 @@ impl Session {
         let result = self.task_store().map_err(|e| e.to_string()).and_then(|store| {
             let task = store.load(&prepared.manifest.task_id).map_err(|e| e.to_string())?;
             let assignments = task_assignment::AssignmentStore::new(&self.root, &task.repository).map_err(|e| e.to_string())?;
-            if refreshing {
-                if let Err(why) = assignments.invalidate_thread(agent.name(), &thread) {
+            if refreshing
+                && let Err(why) = assignments.invalidate_thread(agent.name(), &thread) {
                     stale = Some(why.to_string());
                     return Ok(());
                 }
-            }
             assignments.acknowledge(&task, agent.name(), &thread, &prepared.manifest.assignment_id).map_err(|e| e.to_string())
         });
         match result {
@@ -3742,13 +3739,11 @@ impl Session {
                         Note::Compacted => job.compactions += 1,
                         Note::Permission(_) | Note::Unserved(_) => {} // handled above
                     }
-                    if acted || used || compacted {
-                        if let Kind::Agent { agent, .. } = self.jobs[id - 1].kind {
-                            if let Some(report) = self.jobs[id - 1].assembly.clone() {
+                    if (acted || used || compacted)
+                        && let Kind::Agent { agent, .. } = self.jobs[id - 1].kind
+                            && let Some(report) = self.jobs[id - 1].assembly.clone() {
                                 self.last_assembly.insert(agent, report);
                             }
-                        }
-                    }
                     if compacted {
                         self.native_compacted(id);
                     }

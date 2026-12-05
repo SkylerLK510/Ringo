@@ -880,7 +880,7 @@ mod tests {
         fs::write(&path, serde_json::to_vec_pretty(&v1).unwrap()).unwrap();
         let loaded = temp.store().load(&made.id).unwrap();
         assert_eq!(loaded.decisions, t.decisions);
-        assert_eq!((loaded.decisions[0].was.clone(), loaded.decisions[0].reason.clone()), (None, None));
+        assert_eq!((loaded.decisions[0].was, loaded.decisions[0].reason.clone()), (None, None));
         // an earlier status on a decision that is not rejected is refused as corrupt, never reinterpreted
         let mut bad: serde_json::Value = serde_json::from_str(&bytes).unwrap();
         bad["decisions"][0]["was"] = "proposed".into();

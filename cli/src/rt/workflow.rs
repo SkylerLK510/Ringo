@@ -1271,11 +1271,10 @@ fn check_spec(spec: &mut Value, path: &str) -> Result<()> {
             return Err(Error::value(format!("{key} is required")));
         }
     }
-    if let Some(cap) = m.get("max_tokens").filter(|v| !v.is_null()) {
-        if !is_int(cap) || !py::int_of(cap).is_some_and(|n| n >= 0) {
+    if let Some(cap) = m.get("max_tokens").filter(|v| !v.is_null())
+        && (!is_int(cap) || !py::int_of(cap).is_some_and(|n| n >= 0)) {
             return Err(Error::value("max_tokens must be a non-negative integer or None"));
         }
-    }
     need(!m.get("material").is_none_or(Value::is_string), "material must be text")?;
     file_map(m.get("files").unwrap_or(&Value::Null), "files")?;
     let m = spec.as_object_mut().expect("checked above");

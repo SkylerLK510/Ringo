@@ -208,7 +208,7 @@ pub struct Parser {
     limit: Option<Limit>,
     /// Codex: what effort to send when the turn's request names none (given the model the thread answered with):
     /// see `limits::codex_default_effort`.
-    effort_default: Option<Box<dyn Fn(Option<&str>) -> Option<String> + Send>>,
+    effort_default: Option<Box<DefaultEffort>>,
     /// A result frame of a resumed turn carried the lost-session diagnostic (whether or not it marked itself an error).
     lost_seen: bool,
     /// The turn resumed a saved conversation (only then can its store be the thing that is gone).
@@ -216,6 +216,8 @@ pub struct Parser {
     /// Live reasoning/thinking text buffered during the current thinking block for the frontend status line.
     thought: String,
 }
+
+type DefaultEffort = dyn Fn(Option<&str>) -> Option<String> + Send;
 
 /// What a missing field reads as: borrowed, so no event payload is copied just to be read.
 static NULL: Value = Value::Null;
@@ -2080,7 +2082,8 @@ mod tests {
     #[test]
     fn codex_a_completion_before_the_thread_answer_is_ignored() {
         // (only a parser that sends the turn itself knows when it was requested; a bare one reads stream fragments)
-        for mut p in [Parser::new(Style::Codex).with_turn(json!({"id": 3, "method": "turn/start", "params": {}}))] {
+        {
+            let mut p = Parser::new(Style::Codex).with_turn(json!({"id": 3, "method": "turn/start", "params": {}}));
             p.line(r#"{"id":1,"result":{}}"#);
             p.line(r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"OLD","status":"completed"}}}"#);
             assert!(!p.completed(), "not this turn's");

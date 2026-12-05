@@ -1078,7 +1078,7 @@ impl Run {
                     group_thousands(&cap.py_str())
                 )));
             }
-            if matches!(recorded.py_cmp(cap.clone()), Some(Ordering::Greater | Ordering::Equal)) {
+            if matches!(recorded.py_cmp(*cap), Some(Ordering::Greater | Ordering::Equal)) {
                 return Err(budget_exceeded(format!(
                     "token cap reached ({} of {} tokens)",
                     grouped_number(recorded),
@@ -1160,7 +1160,7 @@ impl Run {
             let has_fields = fields.is_some(); // `fields` borrows `rec`, which the overshoot below may change
             if t.max_tokens.is_some() {
                 let recorded = py_sum(&t.tokens.iter().cloned().map(Ok).collect::<Vec<Operand>>())?;
-                if matches!(recorded.py_cmp(t.max_tokens.clone().expect("checked above")), Some(Ordering::Greater)) {
+                if matches!(recorded.py_cmp(t.max_tokens.expect("checked above")), Some(Ordering::Greater)) {
                     let over = match (recorded, t.max_tokens.expect("checked above")) {
                         (Num::Int(a), Num::Int(b)) => Num::Int(a.checked_sub(b).ok_or_else(py::too_big)?),
                         (a, b) => Num::Float(a.as_f64() - b.as_f64()),
@@ -1224,13 +1224,12 @@ impl Run {
                         ("head", Value::String(String::from_utf8_lossy(&data[..excerpt]).into_owned())),
                     ].into_iter().map(|(k, v)| (k.into(), v)))),
                 );
-                if failed {
-                    if let Some(Value::Object(excerpt)) = rec.get_mut("raw_excerpt") {
+                if failed
+                    && let Some(Value::Object(excerpt)) = rec.get_mut("raw_excerpt") {
                         // nothing beyond the head is recoverable
                         excerpt.insert("omission_note".into(), Value::String(ARTIFACT_ERROR.into()));
                         excerpt.insert("artifact_error".into(), Value::String(ARTIFACT_ERROR.into()));
                     }
-                }
             }
             let path = py::join(trace, "trace.jsonl");
             let mut f = fs::OpenOptions::new().append(true).create(true).open(&path).map_err(|e| py::path_error(&e, &path))?;

@@ -8,6 +8,18 @@ permissions:
   contents: read
 
 jobs:
+  rust-style:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned Rust style tools
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+      - name: Check Rust formatting
+        run: cargo +1.99.1 fmt --manifest-path cli/Cargo.toml --all --check
+      - name: Lint all Rust targets
+        run: cargo +1.99.1 clippy --manifest-path cli/Cargo.toml --locked --all-targets --all-features -- -D warnings
+
   local-worker-containment:
     runs-on: ubuntu-24.04
     timeout-minutes: 5

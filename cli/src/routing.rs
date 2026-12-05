@@ -135,7 +135,7 @@ pub fn agent_capability(
             corrective: "install it and run /setup".into(),
         }
     } else if let SignIn::No(why) = sign_in {
-        Readiness::Unavailable { reason: format!("not signed in ({why})"), corrective: sign_in_action(spec).into() }
+        Readiness::Unavailable { reason: format!("not signed in ({why})"), corrective: sign_in_action(spec) }
     } else if !git && !spec.read {
         Readiness::Unavailable {
             reason: "its only edit mode is its own git worktree copy, which needs a git repository".into(),

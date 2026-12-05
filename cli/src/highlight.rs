@@ -82,8 +82,10 @@ fn line_comment_prefix(lang: Lang) -> Option<&'static str> {
     }
 }
 
+type HighlightedLines = HashMap<(&'static str, u8, String), Vec<Span<'static>>>;
+
 thread_local! {
-    static LINE_CACHE: RefCell<HashMap<(&'static str, u8, String), Vec<Span<'static>>>> = RefCell::new(HashMap::new());
+    static LINE_CACHE: RefCell<HighlightedLines> = RefCell::new(HashMap::new());
 }
 
 /// Highlights one line of code or diff into styled ratatui spans (cached across streaming frames).

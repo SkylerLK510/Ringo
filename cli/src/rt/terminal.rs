@@ -80,7 +80,7 @@ fn grouped(n: i128) -> String {
     text.chars()
         .enumerate()
         .map(|(i, c)| {
-            if i > 0 && (text.len() - i) % 3 == 0 {
+            if i > 0 && (text.len() - i).is_multiple_of(3) {
                 format!(",{c}")
             } else {
                 c.to_string()

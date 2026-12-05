@@ -1207,8 +1207,9 @@ fn safe_markdown_split(text: &str) -> Option<usize> {
 /// constant, per frame).
 fn markdown_cached(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     use std::cell::RefCell;
+    type CachedPrefix = (usize, &'static str, String, Vec<Line<'static>>);
     thread_local! {
-        static PREFIX_CACHE: RefCell<Vec<(usize, &'static str, String, Vec<Line<'static>>)>> = const { RefCell::new(Vec::new()) };
+        static PREFIX_CACHE: RefCell<Vec<CachedPrefix>> = const { RefCell::new(Vec::new()) };
     }
     let Some(split) = safe_markdown_split(text) else {
         return markdown(text, width, theme);
@@ -1886,8 +1887,10 @@ type Mark = (usize, usize, usize);
 /// How many entries the conversation keeps on screen before the oldest go (all of it is saved when the shell ends).
 const KEEP: usize = 20_000;
 
+type CapabilityProbe = (PathBuf, Instant, std::sync::mpsc::Receiver<ringo_cli::SignIn>, Option<ringo_cli::SignIn>);
+
 struct App {
-    capability_probes: std::cell::RefCell<std::collections::HashMap<Agent, (PathBuf, Instant, std::sync::mpsc::Receiver<ringo_cli::SignIn>, Option<ringo_cli::SignIn>)>>,
+    capability_probes: std::cell::RefCell<std::collections::HashMap<Agent, CapabilityProbe>>,
     s: Session,
     input: Vec<char>,
     cursor: usize,

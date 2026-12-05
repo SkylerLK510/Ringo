@@ -287,11 +287,10 @@ pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentU
         let (mut latest, mut command) = (None, None);
         if let Some((feed, update)) = source(agent, &path) {
             command = Some(update.command);
-            if releases && (force || memo["latest"][&feed]["checked"].as_u64().is_none_or(|t| now.saturating_sub(t) >= DAY_S)) {
-                if let Some(v) = fetch_version(&feed) {
+            if releases && (force || memo["latest"][&feed]["checked"].as_u64().is_none_or(|t| now.saturating_sub(t) >= DAY_S))
+                && let Some(v) = fetch_version(&feed) {
                     memo["latest"][&feed] = serde_json::json!({"version": v, "checked": now});
                 }
-            }
             latest = memo["latest"][&feed]["version"].as_str().map(str::to_string);
         }
         let update_available = match (&latest, &current) {
@@ -536,8 +535,8 @@ fn fetch_release_asset(base_url: &str, asset_name: &str, dest: &Path) -> Result<
         fs::write(dest, &bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
         return Ok(bytes);
     }
-    if base_url.starts_with("https://github.com/") {
-        if let Some(parent) = dest.parent() {
+    if base_url.starts_with("https://github.com/")
+        && let Some(parent) = dest.parent() {
             let ok = Command::new("gh")
                 .args(["release", "download", "latest", "-R", &release_repo(), "-p", asset_name, "-D"])
                 .arg(parent)
@@ -557,7 +556,6 @@ fn fetch_release_asset(base_url: &str, asset_name: &str, dest: &Path) -> Result<
                 }
             }
         }
-    }
     Err(format!("could not download {asset_name} from {base_url}"))
 }
 

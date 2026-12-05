@@ -1132,7 +1132,7 @@ fn review_batches_match_python() {
             let stem = *r.pick(&stems);
             let other = *r.pick(&stems);
             let name = format!("{}{stem}{}", r.pick(&["test_", "", "fx/"]), r.pick(&[".py", ".txt", ""]));
-            fixtures.insert(name, json!(format!("import {other}\n{}", "z".repeat(r.below(400) as usize))));
+            fixtures.insert(name, json!(format!("import {other}\n{}", "z".repeat(r.below(400)))));
         }
         let mut spec = json!({"brief": "Fix it.", "files": spec_files, "fixtures": fixtures});
         if r.chance(50) {

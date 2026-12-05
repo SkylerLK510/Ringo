@@ -1634,7 +1634,7 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
                     let mut asked = points[&at].clone();
                     for &n in &neighbors[&at] {
                         let top = n.min(raw.len() as u64);
-                        asked.insert((1..=top).rev().find(|&k| !blank(&raw[(k - 1) as usize])).unwrap_or(n));
+                        asked.insert((1..=top).rev().find(|&k| !blank(raw[(k - 1) as usize])).unwrap_or(n));
                     }
                     units = python_units(&text, &asked)?;
                     if units.is_none() {

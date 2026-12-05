@@ -76,7 +76,8 @@ impl Session {
         // record may fill (0: the lean record); the fourth field is what the text adds around the record, counting
         // the pointer to the whole record even when this build needs none (a richer one may).
         // The seventh field is the bytes of the record itself (anchor included) inside the text, for the assembly report.
-        let build = |fresh: bool, rich: usize| -> Option<(bool, String, u64, usize, String, String, usize, Vec<usize>)> {
+        type Candidate = (bool, String, u64, usize, String, String, usize, Vec<usize>);
+        let build = |fresh: bool, rich: usize| -> Option<Candidate> {
             let turns = if fresh { &lane[..] } else { &unheard[..] };
             let restarted = fresh && self.carried(agent).is_some();
             let span = match (turns.first(), turns.last()) {
@@ -453,7 +454,7 @@ impl Session {
     /// `record_full` within `limit` inline bytes instead of RECORD_BYTES (a fresh start's anchor takes the rest).
     /// `limit` is RECORD_BYTES less an anchor of at most ANCHOR_BYTES, so every bound below keeps its slack.
     pub(super) fn record_within(&self, turns: &[&Job], cap: usize, limit: usize) -> (String, String, bool) {
-        debug_assert!(limit <= RECORD_BYTES && limit >= RECORD_BYTES - ANCHOR_BYTES);
+        debug_assert!((RECORD_BYTES - ANCHOR_BYTES..=RECORD_BYTES).contains(&limit));
         let cut = |text: &str, n: usize| match text.char_indices().nth(n) {
             Some((at, _)) => format!("{}… (cut; the whole is in the record)", &text[..at]),
             None => text.to_string(),

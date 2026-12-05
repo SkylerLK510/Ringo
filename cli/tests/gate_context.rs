@@ -1412,7 +1412,8 @@ fn windowed_helpers_match_on_many_inputs() {
         ("a.py", "# @generated"), ("a.py", "a\nb\nc\nd\n// DO NOT EDIT\n"), ("a.py", "a\nb\nc\nd\ne\nDO NOT EDIT\n"), ("a.py", "do not edit\n"), ("a.rs", "x @generated y\n"),
         ("flake.lock", "x"), ("pnpm-lock.yaml", ""), ("sub\n/Gemfile.lock", ""), ("./uv.lock", ""), ("x.MAP", ""),
     ];
-    let mut paths_texts: Vec<(String, Option<String>, Option<String>, bool, bool)> = Vec::new();
+    type GeneratedFileCase = (String, Option<String>, Option<String>, bool, bool);
+    let mut paths_texts: Vec<GeneratedFileCase> = Vec::new();
     for (p, t) in &named {
         for base in [None, Some(t.to_string()), Some("plain\n".to_string()), Some("# @generated\n".to_string())] {
             for deleted in [false, true] {
@@ -1433,7 +1434,8 @@ fn windowed_helpers_match_on_many_inputs() {
     ];
     let headers = ["diff --git a/a.py b/a.py", "diff --git a/n.py b/n.py", "diff --git a/o.py b/o.py", "diff --git a/old.py b/new.py",
         "diff --git a/t.lock b/t.lock", "diff --git a/odd dir/x b/odd dir/x", "diff --git a/y.lock b/y.lock", "diff --git a/zzz b/zzz"];
-    let mut replaces: Vec<(String, Vec<(usize, (usize, usize))>)> = Vec::new();
+    type DiffStats = Vec<(usize, (usize, usize))>;
+    let mut replaces: Vec<(String, DiffStats)> = Vec::new();
     {
         let mut q = Lcg(21);
         for _ in 0..120 {
@@ -1465,8 +1467,8 @@ fn windowed_helpers_match_on_many_inputs() {
         })
         .collect();
     let mut cases: Vec<(String, Vec<u64>, i64)> = Vec::new(); // (path, points, width)
-    for i in 0..texts.len() {
-        let n = texts[i].split('\n').count() as u64;
+    for (i, text) in texts.iter().enumerate() {
+        let n = text.split('\n').count() as u64;
         cases.push((if i % 2 == 0 { "m.py" } else { "m.js" }.to_string(), (0..r.next(5)).map(|_| r.next(n + 6)).collect(), r.next(12) as i64));
     }
     let mut calls: Vec<(&str, Value)> = vec![

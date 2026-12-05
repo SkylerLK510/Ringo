@@ -91,8 +91,7 @@ fn dedupe(records: &[Value], gaps: &mut Vec<Value>) -> Vec<Value> {
             gaps.push(gap("unparseable_trace_line", "a trace line that is not a JSON object was skipped"));
             continue;
         }
-        let mut opts = crate::rt::pyjson::Opts::default();
-        opts.sort_keys = true;
+        let opts = crate::rt::pyjson::Opts { sort_keys: true, ..Default::default() };
         let identity = crate::rt::sha256_hex(crate::rt::pyjson::dumps_with(rec, opts).as_bytes());
         if !seen.insert(identity) {
             duplicates += 1;
@@ -216,8 +215,8 @@ fn discontinuities(rows: &[Value], gaps: &mut Vec<Value>) {
             }
             let Some(value) = nonneg_int(value) else { continue };
             let key = format!("{}\u{0}{}", o.get("step").map(py::value_str).unwrap_or_default(), field);
-            if let Some(previous) = last.get(&key) {
-                if value < *previous {
+            if let Some(previous) = last.get(&key)
+                && value < *previous {
                     let mut g = gap(
                         "counter_discontinuity",
                         "a cumulative-style counter fell between requests; the ledger sums the normalized per-request counts, never the raw cumulative fields",
@@ -232,7 +231,6 @@ fn discontinuities(rows: &[Value], gaps: &mut Vec<Value>) {
                     go.insert("note".into(), note);
                     gaps.push(g);
                 }
-            }
             let high = value.max(*last.get(&key).unwrap_or(&value));
             last.insert(key, high);
         }
@@ -257,7 +255,7 @@ fn ledger(rows: &[Value]) -> Result<(Value, Value, i64)> {
             for (i, k) in TOKEN_KEYS.iter().enumerate() {
                 let v = if counters[*k].is_null() { Value::from(0) } else { counters[*k].clone() };
                 let x = Num::from_value(&v).ok_or_else(py::too_big)?;
-                sums[i] = num_add(sums[i].clone(), x, "+=")?;
+                sums[i] = num_add(sums[i], x, "+=")?;
             }
             if known.iter().any(|b| !*b) {
                 unknown_inputs += 1;
@@ -422,11 +420,10 @@ pub fn hostname() -> Option<String> {
 /// `getpass.getuser()`: the login name from the environment, or None when unset.
 pub fn getuser() -> Option<String> {
     for key in ["LOGNAME", "USER", "LNAME", "USERNAME"] {
-        if let Ok(name) = std::env::var(key) {
-            if !name.is_empty() {
+        if let Ok(name) = std::env::var(key)
+            && !name.is_empty() {
                 return Some(name);
             }
-        }
     }
     None
 }
