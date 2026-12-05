@@ -75,7 +75,7 @@ fn only_the_staged_releases_own_binary_runs_pinned() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("usage: ringo.py design"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("usage: ringo design"));
     let ok = run(
         &pinned_binary,
         &["design", "--help"],
@@ -186,7 +186,7 @@ fn only_the_staged_releases_own_binary_runs_pinned() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("usage: ringo.py design"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("usage: ringo design"));
     let mut other = active.clone();
     other["approval"] = json!("1".repeat(64));
     refused(
