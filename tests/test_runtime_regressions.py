@@ -1,4 +1,5 @@
 """Offline regressions for trace preservation, review parsing and campaign gates."""
+import pathsetup  # noqa: F401
 import hashlib
 import json
 import shutil

@@ -13,7 +13,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
+from _paths import REPO as HERE
 LOG = HERE / 'docs/improvements/log.json'
 PAGE = HERE / 'docs/IMPROVEMENT-LOG.md'
 REPO = 'https://github.com/SkylerLK510/Ringo'

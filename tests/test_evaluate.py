@@ -1,4 +1,5 @@
 """Offline checks of evaluate.py: a fake case pool, fake reviewers and fake graders; no model calls."""
+import pathsetup  # noqa: F401
 import json
 import math
 import os
@@ -10,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src' / 'ringo'))
 import evaluate as ev  # noqa: E402
 from tests.support import echo_cli  # noqa: E402
 

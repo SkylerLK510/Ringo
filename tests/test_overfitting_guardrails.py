@@ -1,4 +1,5 @@
 """Adversarial guardrail cases with synthetic data, no real campaigns or model calls."""
+import pathsetup  # noqa: F401
 import copy
 import tempfile
 from pathlib import Path

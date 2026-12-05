@@ -23,18 +23,15 @@ or secret and ask for a private reporting route.
 | --- | --- |
 | `cli/src/` | Rust terminal UI, agent sessions and native pipeline runtime |
 | `cli/tests/` | Engine, shell, runtime parity and scenario integration tests |
-| `ringo.py`, `harness.py`, `workflow.py`, `backends.py` | Python entrypoint, orchestration, file work and model execution |
-| `research.py`, `context.py`, `findings.py` | Source verification, review context and findings output |
-| `evaluate.py`, `improve.py`, `releases.py` | Evaluation, improvement search and release gates |
-| `turnrun*.py`, `cli/src/turn_policy.rs` | Experimental turn measurement, isolation and policy campaigns |
-| `plans/`, `prompts/` | Pipeline configuration and instructions |
+| `ringo.py` | Thin launcher; Python runtime lives under `src/ringo/` |
+| `src/ringo/` | Harness, workflow, backends, research, releases, turnrun, local_worker, adapters, plans, prompts |
+| `scripts/` | Offline benches and maintainer utilities |
+| `cli/src/turn_policy.rs` | Experimental turn measurement policy (with `src/ringo/turnrun*.py`) |
 | `examples/`, `tests/` | Starter task specs and Python tests |
 | `docs/` | User documentation, technical references and experiment records |
-| `adapters/` | External benchmark integration |
 
-Root-level Python modules are part of the runtime layout. Keep structural refactors
-separate from presentation cleanup so imports, release inventories and entrypoints can
-be reviewed and tested together.
+Keep structural refactors separate from presentation cleanup so imports, release
+inventories and entrypoints can be reviewed and tested together.
 
 ## Work on a change
 

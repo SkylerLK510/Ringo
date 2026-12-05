@@ -1317,6 +1317,19 @@ pub fn ringo_home() -> PathBuf {
     })
 }
 
+/// Directory that holds the Python runtime modules, `prompts/`, and `plans/`.
+///
+/// Checkouts use `src/ringo/`; staged release bundles keep the flat layout at the bundle root.
+pub fn runtime_home() -> PathBuf {
+    let home = ringo_home();
+    let nested = home.join("src").join("ringo");
+    if nested.join("harness.py").is_file() || nested.join("prompts").is_dir() {
+        nested
+    } else {
+        home
+    }
+}
+
 /// The commit this binary was built from; empty for a build outside git.
 pub const COMMIT: &str = env!("RINGO_COMMIT");
 
@@ -3867,7 +3880,7 @@ impl Session {
         material.push_str(&format!("Question: {question}\n"));
         let dir = self.next_dir()?;
         fs::write(dir.join("ask.md"), &material).map_err(|e| e.to_string())?;
-        let mut args: Vec<OsString> = vec!["design".into(), "--pipeline".into(), self.ringo_home.join("plans/ask.json").into(),
+        let mut args: Vec<OsString> = vec!["design".into(), "--pipeline".into(), runtime_home().join("plans/ask.json").into(),
                                            "--input".into(), dir.join("ask.md").into()];
         args.extend(["--backend", &self.backend, "--timeout", "180"].map(Into::into));
         args.extend(["--trace".into(), dir.join("trace").into(), "--out".into(), dir.join("reply.md").into()]);

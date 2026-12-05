@@ -1,6 +1,7 @@
 """Archive attacks plus actual Docker containment tests (opt in with RINGO_TEST_IMAGE).
 The image must contain python3, /bin/sh and tar. No provider calls or credentials are used.
 """
+import pathsetup  # noqa: F401
 import io
 import json
 import os

@@ -1,4 +1,5 @@
 """Codex profile accounting, authority and real offline container/Session gates."""
+import pathsetup  # noqa: F401
 import json
 import os
 from pathlib import Path

@@ -1,4 +1,5 @@
 """The EvalPlus study's offline parts: specs, hidden-test grading rules, seeded defects and delivered files."""
+import pathsetup  # noqa: F401
 import json
 import sys
 import tempfile
@@ -6,7 +7,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src' / 'ringo'))
 import evalplus_study as study
 import workflow
 

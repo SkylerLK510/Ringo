@@ -1,4 +1,5 @@
 """Native adapter boundary and accounting tests. No provider inference."""
+import pathsetup  # noqa: F401
 import copy
 import http.client
 import io

@@ -1,5 +1,6 @@
 """Soft time limits: a call past --timeout is checked and probed, not killed; the person may stop it (one retry);
 the limiter stops it at twice the soft limit, never under HARD_FLOOR_S. Offline, with stand-in backends."""
+import pathsetup  # noqa: F401
 import io
 import json
 import os

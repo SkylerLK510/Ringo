@@ -1,4 +1,5 @@
 """Offline checks of harness.py and pipelines.py: fake backends only, no model calls."""
+import pathsetup  # noqa: F401
 import hashlib
 import io
 import json
@@ -14,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src' / 'ringo'))
 import backends  # noqa: E402
 import harness  # noqa: E402
 import pipelines as pl  # noqa: E402

@@ -1,6 +1,7 @@
 """Research: consent and capability checks, the guarded fetcher, quote verification, rendering and the call bounds.
 Offline: a fake codex program and a local HTTP server. The private-address guard stays on: the resolver and the one
 allowed address (the server's 127.0.0.1) are a test-only parameter of research.main, never a flag."""
+import pathsetup  # noqa: F401
 import contextlib
 import gzip
 import hashlib
