@@ -10,6 +10,16 @@ Ask one agent to explore a project, hand the conversation to another for a secon
 opinion, and see their edits and token usage as they work. You can also run repeatable
 review, design, work and research jobs from a script.
 
+## Peer messaging (Deepiri Polylogue)
+
+Ringo vendors [deepiri-polylogue](https://github.com/Team-Deepiri/deepiri-polylogue) under `vendor/deepiri-polylogue` for Claude-Code-style agent messaging over MCP.
+
+```sh
+git submodule update --init --recursive
+```
+
+Release staging and `ringo.py release update` also refresh submodules when `.gitmodules` is present.
+
 ## Quick start
 
 Install git, [stable Rust](https://www.rust-lang.org/tools/install), Python 3.11+,

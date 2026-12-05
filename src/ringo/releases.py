@@ -237,6 +237,7 @@ def stage(source, root, candidate_plan=None, evaluation_store=None, digest=None,
         raise ValueError('a native binary needs its gate report, and a gate report its binary (--native, --native-gate)')
     if native is not None and os.name == 'nt':
         raise ValueError('the native runtime runs on macOS and Linux')
+    sync_submodules(source)
     files = inventory(source)
     if native is not None:
         binary = Path(native).read_bytes()
@@ -472,6 +473,30 @@ def bench(out, active, root):
         bench_latency.run(None, out, baseline_release=active, baseline_state=root, execution='active-fixture')
 
 
+
+def sync_submodules(source=HERE):
+    """Update git submodules for this checkout (including vendor/deepiri-polylogue).
+
+    Release staging and `/update` call this so peer-messaging dependencies match the
+    commits recorded in `.gitmodules`. No-op when there is no git metadata.
+    """
+    import subprocess
+    source = Path(source).resolve()
+    root = source.parents[1] if source.name == 'ringo' and source.parent.name == 'src' else source
+    if not (root / '.gitmodules').is_file():
+        return {'updated': False, 'reason': 'no .gitmodules'}
+    if not (root / '.git').exists():
+        return {'updated': False, 'reason': 'not a git checkout'}
+    proc = subprocess.run(
+        ['git', '-C', str(root), 'submodule', 'update', '--init', '--recursive'],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or str(proc.returncode)).strip()
+        raise ValueError(f'submodule update failed: {detail}')
+    return {'updated': True, 'stdout': (proc.stdout or '').strip()}
+
+
 def update(root, source=HERE, check=False, measure=bench):
     """The shell's `/update`. Says whether the active release was staged from other sources than `source`. If it
     was, `source` is staged and measured against it offline with simulated backends, so no provider is called.
@@ -485,6 +510,7 @@ def update(root, source=HERE, check=False, measure=bench):
     # the bundle's own copies of the sources (a candidate-plan release, with its rewritten plan, always differs)
     staged = {k: v for k, v in manifest['files'].items() if not k.startswith('__pycache__/') and k not in NATIVE.values()}
     result = {'active': active, 'behind': inventory(source) != staged}
+    sync_submodules(source)
     if check or not result['behind']:
         return result
 
