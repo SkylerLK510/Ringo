@@ -5523,7 +5523,7 @@ pub fn run(start: Start) -> ExitCode {
 /// each had yet to be told and this one's text, so an update applies without the conversation starting over.
 fn restart(exe: &Path, kept: &Path) -> ExitCode {
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--resume").arg(kept);
+    cmd.arg("--restart-from").arg(kept);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

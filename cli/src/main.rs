@@ -100,13 +100,13 @@ fn main() -> ExitCode {
         eprintln!("ringo: unknown command {first:?}.\nRun `ringo --help` for usage.");
         return ExitCode::from(2);
     }
-    match args.first().and_then(|a| a.to_str()) {
-        None if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => tui::run(tui::Start::New),
-        Some("--resume" | "-r") if args.len() == 1 && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => {
-            tui::run(tui::Start::Pick)
-        }
-        // what /restart hands the next shell
-        Some("--resume") if args.len() == 2 => tui::run(tui::Start::Restarted(args[1].clone().into())),
+    let terminal = || std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    match command {
+        None if terminal() => tui::run(tui::Start::New),
+        Some("--resume" | "-r") if args.len() == 1 && terminal() => tui::run(tui::Start::Pick),
+        // Keep accepting the handoff from shells built before --restart-from existed.
+        Some("--restart-from" | "--resume" | "-r") if args.len() == 2 && terminal() =>
+            tui::run(tui::Start::Restarted(args[1].clone().into())),
         None => {
             eprint!("{USAGE}");
             ExitCode::from(2)
@@ -115,12 +115,16 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Some("--resume" | "-r") if args.len() == 1 => {
+        Some("--resume" | "-r") if args.len() <= 2 => {
             eprintln!("ringo: {} opens the shell, which needs a terminal: run it in one", args[0].to_string_lossy());
             ExitCode::from(2)
         }
+        Some("--restart-from") => {
+            eprintln!("ringo: an internal restart needs a saved session path and a terminal");
+            ExitCode::from(2)
+        }
         Some(flag @ ("--resume" | "-r")) => {
-            eprintln!("ringo: {flag} takes nothing after it: run `ringo {flag}` and pick the conversation there");
+            eprintln!("ringo: {flag} takes at most one path: run `ringo {flag}` and pick the conversation there");
             ExitCode::from(2)
         }
         Some("setup") => setup::run_cli(&args[1..]),

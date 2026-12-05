@@ -9,8 +9,10 @@ fn unknown_words_and_options_get_ringo_s_own_answer_not_ringo_py_s() {
                          (&["--frob"][..], "unknown option '--frob'."),
                          (&["--updte"][..], "unknown option '--updte'. Did you mean 'update'?"),
                          (&["--resume"][..], "opens the shell, which needs a terminal"),
-                         (&["-r", "extra"][..], "-r takes nothing after it"),
-                         (&["--resume", "a", "b"][..], "--resume takes nothing after it")] {
+                         (&["-r", "extra"][..], "opens the shell, which needs a terminal"),
+                         (&["--resume", "extra"][..], "opens the shell, which needs a terminal"),
+                         (&["--restart-from", "extra"][..], "restart needs a saved session path and a terminal"),
+                         (&["--resume", "a", "b"][..], "--resume takes at most one path")] {
         let out = Command::new(ringo).args(args).env_remove("RINGO_CHILD").stdin(Stdio::null()).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
