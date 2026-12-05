@@ -3994,6 +3994,7 @@ impl App {
                 })
             }
             Cmd::Backend(spec) => {
+                ringo_cli::rt::harness::backend(&spec).map_err(|e| e.msg)?;
                 self.s.backend = spec;
                 Some(format!("  Ringo pipelines now use --backend {}", self.s.backend))
             }
