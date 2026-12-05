@@ -69,3 +69,17 @@ fn tools_help_explains_its_json_protocol() {
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && help.contains("usage: ringo tools") && help.contains("JSON from stdin"), "{out:?}");
 }
+
+#[test]
+fn child_can_request_exact_help_or_version() {
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_ringo")).args(args)
+        .env("RINGO_CHILD", "1").env("RINGO_PIPELINE_CHILD", "1").stdin(Stdio::null()).output().unwrap();
+    for flag in ["--help", "-h", "--version", "-V", "help", "version"] {
+        assert!(run(&[flag]).status.success(), "{flag}");
+    }
+    for args in [["--help", "extra"], ["update", "--help"], ["review", "--help"]] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("refusing recursive execution"));
+    }
+}

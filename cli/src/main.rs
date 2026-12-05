@@ -89,7 +89,8 @@ fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Shell agents can request bounded reviews/designs; pipeline models cannot launch more pipelines.
     let command = args.first().and_then(|a| a.to_str());
-    let allowed = command == Some("ask-server") || command == Some("tools") ||
+    let info = args.len() == 1 && matches!(command, Some("-h" | "--help" | "help" | "-V" | "--version" | "version"));
+    let allowed = info || command == Some("ask-server") || command == Some("tools") ||
         (std::env::var_os("RINGO_PIPELINE_CHILD").is_none() && matches!(command, Some("review" | "design" | "wait")));
     if std::env::var_os("RINGO_CHILD").is_some() && !allowed {
         eprintln!("ringo: refusing recursive execution (RINGO_CHILD); shell agents may use review, design or wait");
