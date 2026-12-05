@@ -1,4 +1,5 @@
 """Live integration gates using deterministic transports; no provider inference."""
+import pathsetup  # noqa: F401
 import copy
 import json
 import os

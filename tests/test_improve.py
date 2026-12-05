@@ -1,4 +1,5 @@
 """Offline checks of improve.py: a fake case pool, fake reviewers, graders and proposer; no model calls."""
+import pathsetup  # noqa: F401
 import contextlib
 import json
 import re
@@ -8,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src' / 'ringo'))
 import evaluate as ev  # noqa: E402
 import improve as im  # noqa: E402
 

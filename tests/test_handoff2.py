@@ -1,4 +1,5 @@
 """Regression probes for the numbered second handoff; entirely offline."""
+import pathsetup  # noqa: F401
 import contextlib
 import io
 import json

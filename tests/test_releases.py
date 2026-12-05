@@ -1,4 +1,5 @@
 """Release integrity, approval, rollback, isolation and in-flight pinning; no model calls."""
+import pathsetup  # noqa: F401
 import copy
 import contextlib
 import io

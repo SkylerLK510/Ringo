@@ -4,6 +4,7 @@ The report is a measurement artifact: every fixture here is reconciled against a
 stays unknown, and the builder stays pure — same records in, same dict out, nothing written, nothing that could
 flow back into a prompt.
 """
+import pathsetup  # noqa: F401
 import hashlib
 import json
 import sys
@@ -12,7 +13,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src' / 'ringo'))
 import harness  # noqa: E402
 import taskreport  # noqa: E402
 

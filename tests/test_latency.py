@@ -1,4 +1,5 @@
 """Synthetic policy tests, not observed model or machine performance claims."""
+import pathsetup  # noqa: F401
 import copy
 import json
 from pathlib import Path
