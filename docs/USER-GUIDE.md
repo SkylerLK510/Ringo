@@ -47,6 +47,7 @@ add a dark mode switch to the settings page
   when it happens. Within one turn, Codex also compacts at a 64,000-token context threshold; Claude uses its
   minimum 100,000-token window, minus its own output reserve and compaction headroom. Your explicit native
   overrides take precedence. `/compact` compacts any agent with zero model calls (starting a fresh thread from Ringo's ground-truth handoff; `/compact llm` runs Claude's native summary), and `/context` shows live fill, cache warmth, and policy.
+- `/use [NAME] [TASK]` (also `/skills` or `/workflows`) auto-discovers your existing Claude Code skills (`.claude/skills`), commands (`.claude/commands`), agents (`.claude/agents`), and Codex skills (`.codex/skills`)—both project-local and user-home—and lets you run any of them on any connected subscription (e.g. `/use @codex my-claude-skill fix auth`).
 - To give every Claude turn your own rules (how you push, what never to do), write them in `rules.md` in Ringo's
   state folder (`~/.local/share/ringo/rules.md`). Keep it short: every line is read on every call.
 
