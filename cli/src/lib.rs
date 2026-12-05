@@ -3037,6 +3037,9 @@ impl Session {
                                 (or run git init here). @{} without ! works in any folder", agent.name(), agent.name()));
         }
         let (name, spec) = (agent.name(), agent.spec());
+        if name == "grok" && self.mode == Mode::Ask {
+            return Err("Grok cannot request permission for tools in ask mode. Choose an ask-capable agent, or switch to /mode auto to run @grok! with tool approval.".into());
+        }
         // Validate before creating a job or taking a snapshot. A failed attachment starts no model call.
         let mut content = images::content(spec.adapter, prompt, prompt)?;
         // With the trial broker the turn runs through this process (the client holds no provider program or
@@ -7071,6 +7074,18 @@ mod tests {
         for path in [r"C:\ordinary\wt", r"\\server\share\wt", "/tmp/wt", r"\\?\Volume{opaque}\wt", "relative"] {
             assert_eq!(git_path_text(path), path);
         }
+    }
+
+    #[test]
+    fn grok_turn_is_refused_before_creating_an_ask_mode_job() {
+        let dir = std::env::temp_dir().join(format!("ringo-grok-ask-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut session = Session::new(&dir).unwrap();
+        session.mode = Mode::Ask;
+        let agent = Agent::from_name("grok").unwrap();
+        assert!(session.launch_agent(agent, false, "hello").unwrap_err().contains("ask mode"));
+        assert!(session.jobs.is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -144,10 +144,11 @@ fn found(t: &Theme) -> Result<Option<Vec<Agent>>, String> {
     let here: Vec<Agent> = known.iter().copied().filter(|a| ringo_cli::installed(&PathBuf::from(&a.spec().program))).collect();
     for agent in &known {
         let spec = agent.spec();
+        let mode = if agent.name() == "grok" { " (auto mode only)" } else { "" };
         if here.contains(agent) {
-            println!("  {} {:<7} {}", t.paint(t.ok, "✓"), agent.name(), spec.company);
+            println!("  {} {:<7} {}{mode}", t.paint(t.ok, "✓"), agent.name(), spec.company);
         } else {
-            println!("  · {:<7} {} is not installed; to add it: {}", agent.name(), spec.company, spec.install);
+            println!("  · {:<7} {}{mode} is not installed; to add it: {}", agent.name(), spec.company, spec.install);
         }
     }
     if here.is_empty() {
@@ -234,7 +235,8 @@ pub fn run() -> Result<Option<Vec<Agent>>, String> {
                     SignIn::Unknown => t.paint(t.dim, "· installed (status unknown)"),
                 }
             };
-            println!("  {:<8}{ver}  {status}", agent.name());
+            let mode = if agent.name() == "grok" { " (auto mode only)" } else { "" };
+            println!("  {:<8}{ver}  {status}{mode}", agent.name());
         }
         println!("\nAgents set up: {}.", names.join(", "));
         println!("Commands: type an agent name to add or re-sign in, `login NAME` to re-authenticate, `remove NAME` to disconnect, or Enter to finish.");

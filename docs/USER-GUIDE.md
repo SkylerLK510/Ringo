@@ -108,7 +108,8 @@ agent's settings.
 
 Shift-Tab cycles the modes, `/mode ask|auto|read` sets one, and `/auto` turns auto on (never off: `/mode ask` does). A new mode
 applies to the turns started after it and is remembered for next time. Codex cannot stop to ask, so in `ask` mode it
-changes files in this folder but has no network.
+changes files in this folder but has no network. Grok runs only as `@grok!` in `auto` mode. Its tools run
+with automatic approval inside the job's worktree.
 
 ## Choose how hard agents think
 
