@@ -17,13 +17,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DAY_S: u64 = 24 * 3600;
 
-/// An update Ringo can run: the agent, the shell command, and whether it is a package-manager update (the only
-/// kind run unattended; an installer script waits for `/update`).
+/// An update Ringo can run explicitly, with a separate pinned command when eligible for unattended updates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Update {
     pub agent: Agent,
     pub command: String,
-    pub unattended: bool,
+    pub unattended_command: Option<String>,
     /// The version installed when the check ran.
     pub have: String,
 }
@@ -67,18 +66,50 @@ fn source(agent: Agent, path: &Path) -> Option<(String, Update)> {
         .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@+".contains(c)))
         .map(str::to_string);
     let npm_feed = format!("https://registry.npmjs.org/{package}/latest");
-    let (feed, command, unattended) = if let Some(cask) = brew("/Caskroom/") {
-        (format!("https://formulae.brew.sh/api/cask/{cask}.json"), format!("brew upgrade --cask {cask}"), true)
+    let (feed, command) = if let Some(cask) = brew("/Caskroom/") {
+        (format!("https://formulae.brew.sh/api/cask/{cask}.json"), format!("brew upgrade --cask {cask}"))
     } else if let Some(formula) = brew("/Cellar/") {
-        (format!("https://formulae.brew.sh/api/formula/{formula}.json"), format!("brew upgrade {formula}"), true)
+        (format!("https://formulae.brew.sh/api/formula/{formula}.json"), format!("brew upgrade {formula}"))
     } else if real.contains("/node_modules/") || real.ends_with(".cmd") {
-        (npm_feed, format!("npm install -g {package}@latest"), true) // a .cmd is npm's Windows shim
+        (npm_feed, format!("npm install -g {package}@latest")) // a .cmd is npm's Windows shim
     } else if let Some(own) = &spec.self_update {
-        (npm_feed, own.clone(), true)
+        (npm_feed, own.clone())
     } else {
-        (npm_feed, spec.installer.clone()?, false)
+        (npm_feed, spec.installer.clone()?)
     };
-    Some((feed, Update { agent, command, unattended, have: String::new() }))
+    Some((feed, Update { agent, command, unattended_command: None, have: String::new() }))
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Compatibility {
+    pub status: &'static str,
+    pub tested_versions: &'static [&'static str],
+}
+
+pub fn compatibility(agent: Agent, installed: Option<&str>) -> Compatibility {
+    // Exact versions exercised in docs/SHELL.md and the pinned containment workflow. Versions
+    // between these points may work, but the project has no test evidence for all of them.
+    let tested_versions: &[_] = match agent.name() {
+        "claude" => &["2.1.290", "2.1.316", "2.1.322"],
+        "codex" => &["0.165.0", "0.166.0", "0.167.0", "0.169.0", "0.170.0"],
+        "agy" => &["1.4.12", "1.5.5", "1.5.8"],
+        _ => &[],
+    };
+    let status = match installed {
+        Some(version) if tested_versions.contains(&version) => "tested",
+        Some(_) => "untested",
+        None => "version unknown",
+    };
+    Compatibility { status, tested_versions }
+}
+
+fn pinned_update(update: &Update, version: &str) -> Option<String> {
+    if compatibility(update.agent, Some(version)).status != "tested" {
+        return None;
+    }
+    let package = update.agent.spec().npm.as_deref()?;
+    (update.command == format!("npm install -g {package}@latest"))
+        .then(|| format!("npm install -g {package}@{version}"))
 }
 
 /// Runs `cmd` with stdin closed and its output in `log`; kills it past `limit`. Returns whether it exited 0.
@@ -224,8 +255,12 @@ pub fn check_fresh(agents: &[Agent], state: &Path, force: bool) -> (Vec<String>,
             }
         }
         if let Some(out) = memo["latest"][&feed]["version"].as_str().filter(|out| newer(out, &have)) {
-            lines.push(format!("  {name} {out} is out (you have {have}); /update installs it ({})", update.command));
-            pending.push(Update { have: have.clone(), ..update });
+            let unattended_command = pinned_update(&update, out);
+            let hold = if unattended_command.is_some() { "" } else {
+                "; automatic update held (requires a tested version and a version-pinned installer)"
+            };
+            lines.push(format!("  {name} {out} is out (you have {have}); /update installs it ({}{hold})", update.command));
+            pending.push(Update { have: have.clone(), unattended_command, ..update });
         }
     }
     save(state, &memo);
@@ -302,12 +337,13 @@ fn after(update: &Update, ran: Option<bool>, log: Option<&Path>) -> (String, boo
 pub fn apply_unattended(pending: Vec<Update>, state: &Path) -> (Vec<String>, Vec<Update>) {
     let (mut lines, mut left) = (Vec::new(), Vec::new());
     for update in pending {
-        if !update.unattended {
+        let Some(command) = &update.unattended_command else {
             left.push(update);
             continue;
-        }
+        };
         let log = state.with_file_name(format!("engine-update-{}.log", update.agent.name()));
-        let (line, done) = after(&update, bounded(shell(&update.command), &log, Duration::from_secs(600)), Some(&log));
+        let ran = bounded(shell(command), &log, Duration::from_secs(600));
+        let (line, done) = after(&Update { command: command.clone(), ..update.clone() }, ran, Some(&log));
         lines.push(line);
         if !done {
             left.push(update);
@@ -1395,7 +1431,8 @@ mod tests {
         let (codex, claude) = (Agent::from_name("codex").unwrap(), Agent::from_name("claude").unwrap());
         let (feed, update) = at(codex, "/opt/homebrew/Caskroom/codex/0.165.0/bin/codex");
         assert_eq!(feed, "https://formulae.brew.sh/api/cask/codex.json");
-        assert_eq!((update.command.as_str(), update.unattended), ("brew upgrade --cask codex", true));
+        assert_eq!(update.command, "brew upgrade --cask codex");
+        assert_eq!(pinned_update(&update, "0.169.0"), None);
         let (feed, update) = at(claude, "/opt/homebrew/Caskroom/claude-code/2.1.314/claude");
         assert_eq!(feed, "https://formulae.brew.sh/api/cask/claude-code.json");
         assert_eq!(update.command, "brew upgrade --cask claude-code");
@@ -1404,9 +1441,12 @@ mod tests {
                    "npm install -g @openai/codex@latest");
         let shim = at(codex, r"C:\Users\u\AppData\Roaming\npm\codex.cmd");
         assert_eq!(shim.1.command, "npm install -g @openai/codex@latest");
+        assert_eq!(pinned_update(&shim.1, "0.169.0").as_deref(), Some("npm install -g @openai/codex@0.169.0"));
+        assert_eq!(pinned_update(&shim.1, "0.168.0"), None);
+        assert_eq!(pinned_update(&shim.1, "0.999.0"), None);
         assert_eq!(at(claude, "/Users/u/.local/share/claude/versions/2.1.314").1.command, "claude update");
         let native = at(codex, "/Users/u/.local/bin/codex").1;
-        assert!(native.command.contains("chatgpt.com/codex/install") && !native.unattended);
+        assert!(native.command.contains("chatgpt.com/codex/install") && pinned_update(&native, "0.169.0").is_none());
         assert!(source(Agent::from_name("grok").unwrap(), Path::new("/usr/local/bin/grok")).is_none());
         assert!(source(Agent::from_name("agy").unwrap(), Path::new("/opt/homebrew/bin/agy")).is_none());
         // A path segment that is not a Homebrew name never reaches a shell command.

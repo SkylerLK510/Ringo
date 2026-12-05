@@ -373,7 +373,7 @@ after every turn, so a crash loses at most the turn it cut short.
 | `/status` | alias for `/doctor` |
 | `/env [COMMAND]` | manage workspace targets and select prompt context. Agent processes run in the local project or job worktree |
 | `/dev` | toggle prompt-assembly diagnostics |
-| `/update` | update the agents that are out of date, with no tokens; `/update auto on` does it when Ringo opens. If you use releases, it also checks whether the pipelines' release is behind this Ringo |
+| `/update` | update the agents that are out of date, with no tokens; `/update auto on` installs only tested versions with a version-pinned package manager when Ringo opens. If you use releases, it also checks whether the pipelines' release is behind this Ringo |
 | `/update check` | re-check Ringo, connected agents, and pipelines for updates right now |
 | `/update status` | show current Ringo and connected agent versions and update status |
 | `/update approve` | move the pipelines to the release `/update` checked |

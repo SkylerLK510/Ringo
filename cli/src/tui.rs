@@ -5418,9 +5418,9 @@ pub fn run(start: Start) -> ExitCode {
             dirty = true;
             if applied {
                 app.s.hold = None;
-            } else if auto && app.s.running() == 0 && pending.iter().any(|u| u.unattended) {
+            } else if auto && app.s.running() == 0 && pending.iter().any(|u| u.unattended_command.is_some()) {
                 // Updates start only with no job running, and no job starts until they finish.
-                let names: Vec<&str> = pending.iter().filter(|u| u.unattended).map(|u| u.agent.name()).collect();
+                let names: Vec<&str> = pending.iter().filter(|u| u.unattended_command.is_some()).map(|u| u.agent.name()).collect();
                 app.s.hold = Some(format!("updating {}", names.join(", ")));
                 app.say(format!("  updating {}; jobs wait until it finishes (/update auto off: not next time)",
                                 names.join(", ")));
@@ -5429,7 +5429,7 @@ pub fn run(start: Start) -> ExitCode {
                     let _ = done.send((true, crate::updates::apply_unattended(pending, &state)));
                 });
                 continue;
-            } else if auto && pending.iter().any(|u| u.unattended) {
+            } else if auto && pending.iter().any(|u| u.unattended_command.is_some()) {
                 app.say("  jobs were already running, so the automatic update waits: /update when they finish");
             }
             app.pending = Some(pending);

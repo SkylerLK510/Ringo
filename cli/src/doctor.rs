@@ -73,6 +73,7 @@ pub struct SubscriptionCheck {
     pub configured: bool,
     pub installed: bool,
     pub version: Option<String>,
+    pub compatibility: crate::updates::Compatibility,
     pub signed_in: Option<bool>,
     pub sign_in_detail: String,
     pub fix: Option<String>,
@@ -110,6 +111,7 @@ fn probe_one(agent: Agent, configured: bool, include_limits: bool) -> Subscripti
             configured,
             installed: false,
             version: None,
+            compatibility: crate::updates::compatibility(agent, None),
             signed_in: Some(false),
             sign_in_detail: "not installed".into(),
             fix: fix_for(agent, false, &SignIn::Unknown),
@@ -152,6 +154,7 @@ fn probe_one(agent: Agent, configured: bool, include_limits: bool) -> Subscripti
         company: spec.company.clone(),
         configured,
         installed: true,
+        compatibility: crate::updates::compatibility(agent, version.as_deref()),
         version,
         signed_in,
         sign_in_detail,
@@ -236,6 +239,12 @@ pub fn failure_hint(agent: Agent, reason: &str, configured: &[Agent]) -> Option<
     None
 }
 
+fn compatibility_line(check: &SubscriptionCheck) -> String {
+    let tested = check.compatibility.tested_versions;
+    let list = if tested.is_empty() { "none recorded".into() } else { tested.join(", ") };
+    format!("compatibility: {} (tested versions: {list})", check.compatibility.status)
+}
+
 /// Concise multi-line report for `/doctor` and `/status` inside the TUI shell (zero model calls).
 pub fn shell_report(configured: &[Agent], repo: &Path, git: bool) -> String {
     let checks = probe_subscriptions(configured, false);
@@ -282,6 +291,7 @@ pub fn shell_report(configured: &[Agent], repo: &Path, git: bool) -> String {
         let ver_str = c.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
         let tag = if c.configured { "" } else { " [detected, not in /setup]" };
         out.push(format!("    {mark} {:<pad$}{ver_str}  {}{tag}", c.name, c.sign_in_detail));
+        out.push(format!("      {}", compatibility_line(c)));
         if let Some(fix) = &c.fix {
             out.push(format!("      fix: {fix}"));
         }
@@ -368,7 +378,7 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
         )
     );
     println!("  Home:       {}", ringo_cli::ringo_home().display());
-    println!("  Auto-update: {}", if auto_update { "on (agent package managers)" } else { "off (`ringo update --auto on` to enable)" });
+    println!("  Auto-update: {}", if auto_update { "on (tested, version-pinned agent updates)" } else { "off (`ringo update --auto on` to enable)" });
     match py_ver {
         Some((maj, min, pat)) if py_ok => {
             println!("  Python:     {} {py_bin} ({maj}.{min}.{pat})", t.paint(t.ok, "✓"));
@@ -413,6 +423,7 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
             let ver = c.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
             let tag = if c.configured { "" } else { " (detected, not yet in `ringo setup`)" };
             println!("  {mark} {:<pad$}{ver}  {}{tag}", c.name, c.sign_in_detail);
+            println!("      {}", compatibility_line(c));
             if let Some(plan) = &c.plan_summary {
                 println!("      plan: {plan}");
             }
