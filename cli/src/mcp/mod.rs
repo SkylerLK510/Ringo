@@ -313,6 +313,44 @@ while True:
         assert!(resolve_polylogue(&dir, &dir).is_none());
     }
 
+    /// Live vendor smoke: needs `vendor/deepiri-polylogue` with a `.venv` (see scripts/setup-polylogue.sh).
+    #[test]
+    fn real_vendor_polylogue_lists_tools_and_turn_aware() {
+        let checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("cli parent is checkout")
+            .to_path_buf();
+        let vendor = checkout.join("vendor/deepiri-polylogue");
+        let venv_mcp = vendor.join(".venv/bin/deepiri-polylogue-mcp");
+        if !venv_mcp.is_file() {
+            eprintln!("skip: run scripts/setup-polylogue.sh first ({})", venv_mcp.display());
+            return;
+        }
+        let Some(cfg) = resolve_polylogue(&checkout, &checkout) else {
+            panic!("resolve_polylogue should find vendor at {}", vendor.display());
+        };
+        assert_eq!(cfg.name, POLYLOGUE_SERVER);
+        assert!(
+            cfg.command.contains("deepiri-polylogue-mcp") || cfg.args.iter().any(|a| a.contains("deepiri_polylogue")),
+            "unexpected launch: {} {:?}",
+            cfg.command,
+            cfg.args
+        );
+        let mgr = Manager {
+            servers: vec![cfg],
+            clients: Mutex::new(HashMap::new()),
+            repo: checkout.clone(),
+        };
+        let tools = mgr.tools(POLYLOGUE_SERVER).expect("connect + tools/list");
+        assert!(
+            tools.iter().any(|t| t.name == "polylogue_turn_aware"),
+            "missing polylogue_turn_aware: {:?}",
+            tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>()
+        );
+        let pack = mgr.turn_sync_pack("smoke").expect("turn_aware should return a pack");
+        assert!(pack.to_ascii_lowercase().contains("polylogue") || pack.contains("sync"), "{pack}");
+    }
+
     /// Smoke: Content-Length framed *replies* are accepted (older SDK style). The client still
     /// writes newline JSON, which this fake server reads; only its responses use Content-Length.
     #[test]

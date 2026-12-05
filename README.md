@@ -16,8 +16,10 @@ Ringo vendors [deepiri-polylogue](https://github.com/Team-Deepiri/deepiri-polylo
 
 ```sh
 git submodule update --init --recursive
+./scripts/setup-polylogue.sh    # vendor/.venv + deepiri-polylogue-mcp
 ```
 
+Then in the shell: `/mcp` lists tools; `/message @claude hello` sends a live peer message.
 Release staging and `ringo.py release update` also refresh submodules when `.gitmodules` is present.
 
 ## Quick start
