@@ -84,7 +84,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/restart", "start Ringo again (an update applies), the conversations going on"),
     ("/theme NAME", "colours"),
     ("/backend SPEC", "backend for the pipelines"),
-    ("/quit", "leave (or Ctrl-C twice)"),
+    ("/quit", "leave; /quit --force confirms stopping active work"),
 ];
 
 /// The menu under the input for the word before the cursor: commands while the line's first word starts with `/`,
@@ -343,7 +343,7 @@ pub enum Cmd {
     Usage,
     /// `/restart`: this shell ends and the installed `ringo` takes over the conversations.
     Restart,
-    Quit,
+    Quit(bool),
 }
 
 /// How many times each agent speaks in a talk (/discuss) at most, a line of the owner's aside: with `n` agents a talk
@@ -491,7 +491,7 @@ fn parse_task_update(tail: &str) -> Result<TaskUpdate, String> {
 /// One input line as a command. A line without `/` or `@` is for the agent the owner is talking to; @all means every
 /// set-up agent.
 /// Commands that take nothing after them.
-const BARE: [&str; 23] = ["usrman", "instructions", "manual", "help", "?", "quit", "exit", "q", "restart", "setup", "undo",
+const BARE: [&str; 20] = ["usrman", "instructions", "manual", "help", "?", "restart", "setup", "undo",
                           "copy", "clear", "new", "context", "ctx", "separate", "together", "auto", "usage", "cost", "doctor", "status"];
 
 pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
@@ -509,7 +509,11 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
         }
         return match name {
             "usrman" | "instructions" | "manual" | "help" | "?" => Ok(Cmd::Help),
-            "quit" | "exit" | "q" => Ok(Cmd::Quit),
+            "quit" | "exit" | "q" => match tail {
+                "" => Ok(Cmd::Quit(false)),
+                "--force" => Ok(Cmd::Quit(true)),
+                _ => Err("/quit [--force]".into()),
+            },
             "restart" => Ok(Cmd::Restart),
             "setup" => Ok(Cmd::Setup),
             "connect" => Ok(Cmd::Connect(tail.into())),
@@ -3959,11 +3963,13 @@ impl App {
                     .map_or(" (saved)".to_string(), |e| format!(" (not saved: {e})"));
                 Some(format!("  automatic agent updates {} when the shell opens{saved}", if on { "on" } else { "off" }))
             }
-            Cmd::Quit => {
+            Cmd::Quit(false) if self.has_active_work() =>
+                Some("  a job or task check is running; run /quit --force to stop it and leave".into()),
+            Cmd::Quit(_) => {
                 self.quit = true;
                 None
             }
-            Cmd::Restart if self.s.running() > 0 || self.s.check_store().is_ok_and(|c| c.running() > 0) => {
+            Cmd::Restart if self.has_active_work() => {
                 Some("  a job or task check is running: restart once it ends; /task check cancel CHECK_ID stops a check".into())
             }
             Cmd::Restart => {
@@ -4252,6 +4258,10 @@ impl App {
         true
     }
 
+    fn has_active_work(&self) -> bool {
+        self.s.running() > 0 || self.s.check_store().is_ok_and(|checks| checks.running() > 0)
+    }
+
     fn key(&mut self, k: KeyEvent) {
         if k.kind != KeyEventKind::Press {
             return;
@@ -4380,10 +4390,10 @@ impl App {
                     self.quit = true;
                 } else {
                     self.quit_armed = true;
-                    let n = self.s.running();
-                    self.say(match n {
-                        0 => "  Ctrl-C again quits".to_string(),
-                        n => format!("  Ctrl-C again stops {} and quits", if n == 1 { "the job running".into() } else { format!("the {n} jobs running") }),
+                    self.say(if self.has_active_work() {
+                        "  Ctrl-C again stops active jobs and task checks and quits"
+                    } else {
+                        "  Ctrl-C again quits"
                     });
                 }
             }
@@ -7267,6 +7277,11 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         a.task(TaskCmd::CheckRun { request: "restart".into(), seconds: 5, command: "sleep 0.2; printf checked".into() }).unwrap();
         assert!(a.run(Cmd::Restart, "/restart").unwrap().unwrap().contains("check is running"));
         assert!(!a.restart && !a.quit);
+        let confirmation = a.run(parse("/quit", &[]).unwrap(), "/quit").unwrap().unwrap();
+        assert!(confirmation.contains("/quit --force") && !a.quit);
+        assert!(parse("/quit --force extra", &[]).is_err());
+        assert!(a.run(parse("/quit --force", &[]).unwrap(), "/quit --force").unwrap().is_none());
+        assert!(a.quit);
         let task = a.s.selected_task().unwrap().unwrap();
         let id = task.artifacts[0].reference.strip_prefix("check:").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

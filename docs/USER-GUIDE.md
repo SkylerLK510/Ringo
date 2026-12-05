@@ -382,7 +382,7 @@ after every turn, so a crash loses at most the turn it cut short.
 | `/tier NAME` | how hard agents think: quick, standard, deep or ultra (above) |
 | `/usage` | what you have used, and how much of your plans is left |
 | `/theme NAME` | colours: siamese, siamese-light, pink, midnight or mono |
-| `/quit` | leave |
+| `/quit` | leave. If jobs or task checks are active, use `/quit --force` to confirm stopping them |
 
 Long conversations start fresh from Ringo's record once an agent's window passes 64k (Codex compacts itself at 64k,
 so by default its thread goes on: a fresh start was found to cost more plan credits than it saves). Set `RINGO_CONTEXT=adaptive` before starting Ringo to try a cost-based rule instead, `RINGO_CONTEXT=off` to never
