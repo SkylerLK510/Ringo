@@ -167,6 +167,17 @@ fn main() -> ExitCode {
     }
 }
 
+const TOOLS_USAGE: &str = "\
+usage: ringo tools [--repo PATH] [--state DIR]
+
+Read one task or evidence request as JSON from stdin and write one JSON response.
+Protocol refusals return JSON with ok=false and exit 0.
+
+  --repo PATH    Bind requests to this repository (default: current folder)
+  --state DIR    Read from this state directory (default: Ringo's state directory)
+  -h, --help     Show this help message
+";
+
 /// `ringo tools [--repo PATH] [--state DIR]`: one read-only gateway request on stdin, one JSON response on stdout.
 /// This is a transport for agents, not a pipeline: it starts no model, shell or nested Ringo run and mutates no task.
 /// A structured refusal still exits 0; a host reads the response's `ok`, as the protocol says.
@@ -187,7 +198,7 @@ fn tools(args: &[OsString]) -> ExitCode {
                 None => return tools_usage("--state needs a path"),
             },
             Some("-h" | "--help") => {
-                print!("{USAGE}");
+                print!("{TOOLS_USAGE}");
                 return ExitCode::SUCCESS;
             }
             other => return tools_usage(&format!("unknown argument {other:?}")),
@@ -227,7 +238,7 @@ fn tools(args: &[OsString]) -> ExitCode {
 
 fn tools_usage(why: &str) -> ExitCode {
     eprintln!("ringo tools: {why}\n");
-    eprint!("{USAGE}");
+    eprint!("{TOOLS_USAGE}");
     ExitCode::from(2)
 }
 

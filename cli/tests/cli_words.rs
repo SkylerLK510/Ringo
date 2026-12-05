@@ -60,3 +60,10 @@ fn setup_eof_does_not_log_into_a_discovered_agent() {
     assert!(!called.exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn tools_help_explains_its_json_protocol() {
+    let out = Command::new(env!("CARGO_BIN_EXE_ringo")).args(["tools", "--help"]).stdin(Stdio::null()).output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && help.contains("usage: ringo tools") && help.contains("JSON from stdin"), "{out:?}");
+}
