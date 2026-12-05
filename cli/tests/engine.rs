@@ -212,7 +212,7 @@ fn agents_get_no_api_keys_and_cannot_start_ringo() {
     let env = fs::read_to_string(format!("{}.env", codex.display())).unwrap();
     assert!(!env.contains("OPENAI_API_KEY") && !env.contains("ANTHROPIC_AUTH_TOKEN"));
     assert!(env.lines().any(|l| l == "RINGO_CHILD=1"));
-    let ringo = Command::new(env!("CARGO_BIN_EXE_ringo")).arg("--help").env("RINGO_CHILD", "1").output().unwrap();
+    let ringo = Command::new(env!("CARGO_BIN_EXE_ringo")).args(["update", "--help"]).env("RINGO_CHILD", "1").output().unwrap();
     assert_eq!(ringo.status.code(), Some(2));
     let python = Command::new(ringo_cli::python()).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../ringo.py"))
         .arg("--help").env("RINGO_CHILD", "1").output().unwrap();
@@ -541,6 +541,10 @@ fn agent_commands_are_pinned() {
     s.programs.insert(agent("grok"), grok.clone());
     let repo = s.repo.to_string_lossy().into_owned();
     let mut turn = |agent: Agent, write: bool, program: &Path| -> (Vec<String>, String) {
+        if agent.name() == "grok" {
+            assert!(s.launch_agent(agent, write, "the task").unwrap_err().contains("ask mode"));
+            s.mode = Mode::Auto;
+        }
         let id = s.launch_agent(agent, write, "the task").unwrap();
         assert_eq!(wait(&mut s, id), Status::Done);
         let job = s.job(id).unwrap();
@@ -3478,7 +3482,7 @@ fn an_agent_asks_another_in_the_middle_of_its_turn() {
     // Ringo still does not start inside a turn it launched: only its ask server does
     let run = |arg: &str| Command::new(env!("CARGO_BIN_EXE_ringo")).arg(arg).env("RINGO_CHILD", "1").stdin(std::process::Stdio::null())
         .output().unwrap().status.code();
-    assert_eq!((run("--version"), run("ask-server")), (Some(2), Some(2)), "refused; and the server wants its folder");
+    assert_eq!((run("--version"), run("ask-server")), (Some(0), Some(2)), "version is informational; the server needs its folder");
     let served = Command::new(env!("CARGO_BIN_EXE_ringo")).args(["ask-server", "/nonexistent", "codex"]).env("RINGO_CHILD", "1")
         .stdin(std::process::Stdio::null()).output().unwrap();
     assert_eq!(served.status.code(), Some(0), "with nothing asked it ends when its input does");

@@ -36,55 +36,69 @@ mod legacy;
 const MANUAL: &str = include_str!("../../docs/USER-GUIDE.md");
 
 /// What the menu offers as a line starts with `/`: each command as it reads, and what it does.
-const COMMANDS: &[(&str, &str)] = &[
-    ("/help", "the guide (also /usrman)"),
-    ("/undo", "take back the last change an agent made here"),
-    ("/copy", "copy the last answer"),
-    ("/export [PATH]", "save this conversation as Markdown (zero model calls)"),
-    ("/attach PATH", "attach an image; /attach clipboard or Ctrl-V pastes a screenshot on macOS"),
-    ("/clear", "start a new conversation"),
-    ("/compact", "shrink a long conversation so later turns cost less (zero model calls; /compact llm for Claude)"),
-    ("/handoff @AGENT", "hand this conversation over to another agent with full context (0 tokens)"),
-    ("/context", "show live context fill, cache warmth, and compaction policy"),
-    ("/separate", "a conversation of its own for each agent, so none is told what the others do"),
-    ("/together", "the agents back in one conversation, still working side by side"),
-    ("/discuss TOPIC", "the agents talk it over among themselves, in turn, while you read (alone: the last turn)"),
-    ("/ask TEXT", "a quick answer from one cheap call, without your files"),
-    ("/mode ask|auto|read", "what agents may do without asking"),
-    ("/tier quick|standard|deep|ultra", "how hard agents think; ultra also reviews each change and fixes what it finds"),
-    ("/model", "which model each agent runs on; with a space after it, a list to pick from"),
-    ("/model NAME", "that model, for the agent it belongs to (/model opus); /model AGENT NAME says whose"),
-    ("/use [NAME] [TASK]", "list or run your Claude/Codex skills, commands, and agents on any subscription"),
-    ("/agent", "your own agents: a specialist made from a file of instructions"),
-    ("/agent add NAME FILE", "make one, on claude (or: codex after FILE; skills: your Claude Code skills too)"),
-    ("/agent remove NAME", "take one of your own agents away"),
-    ("/usage", "what you have used, and how much of your plans is left"),
-    ("/auto", "auto mode on"),
-    ("/review #N", "review job N's change"),
-    ("/review BASE [HEAD]", "review BASE...HEAD of this repository"),
-    ("/design TEXT", "the one-call design pipeline"),
-    ("/research TOPIC", "live web search, every quoted source checked"),
-    ("/work SPEC.json", "the checked work loop on a task spec"),
-    ("/task ...", "persistent tasks: create, inspect, select, resume, update and attach agent jobs"),
-    ("/show N", "print job N's log"),
-    ("/diff N", "job N's change"),
-    ("/apply N", "put job N's change in your tree"),
-    ("/drop N", "remove job N's worktree"),
-    ("/kill N", "stop job N"),
-    ("/setup", "add an agent and sign in to it"),
-    ("/connect [NAME|web yes|no]", "manage connected services (GitHub, Git, ClickUp...) and web access yes/no"),
-    ("/doctor", "check connected subscriptions, billing hygiene, versions and environment"),
-    ("/status", "alias for /doctor"),
-    ("/env [COMMAND]", "manage workspace targets and select prompt context"),
-    ("/dev", "toggle prompt-assembly diagnostics"),
-    ("/update", "update the agents found out of date, and check the pipelines' release"),
-    ("/update check", "re-check Ringo and agent updates right now"),
-    ("/update status", "show installed vs. latest versions for Ringo and connected agents"),
-    ("/update approve", "move the pipelines to the release /update checked"),
-    ("/restart", "start Ringo again (an update applies), the conversations going on"),
-    ("/theme NAME", "colours"),
-    ("/backend SPEC", "backend for the pipelines"),
-    ("/quit", "leave; /quit --force confirms stopping active work"),
+struct CommandHelp {
+    name: &'static str,
+    usage: &'static str,
+    description: &'static str,
+    aliases: &'static [&'static str],
+    takes_args: bool,
+}
+
+impl CommandHelp {
+    fn head(&self) -> &str {
+        self.usage.split_whitespace().next().expect("command syntax").trim_start_matches('/')
+    }
+}
+
+const COMMANDS: &[CommandHelp] = &[
+    CommandHelp { name: "help", usage: "/help", description: "the guide (also /usrman)", aliases: &["usrman", "instructions", "manual", "?"], takes_args: false },
+    CommandHelp { name: "undo", usage: "/undo", description: "take back the last change an agent made here", aliases: &[], takes_args: false },
+    CommandHelp { name: "copy", usage: "/copy", description: "copy the last answer", aliases: &[], takes_args: false },
+    CommandHelp { name: "export", usage: "/export [PATH]", description: "save this conversation as Markdown (zero model calls)", aliases: &[], takes_args: true },
+    CommandHelp { name: "attach", usage: "/attach PATH", description: "attach an image; /attach clipboard or Ctrl-V pastes a screenshot on macOS", aliases: &[], takes_args: true },
+    CommandHelp { name: "clear", usage: "/clear", description: "start a new conversation", aliases: &["new"], takes_args: false },
+    CommandHelp { name: "compact", usage: "/compact", description: "shrink a long conversation so later turns cost less (zero model calls; /compact llm for Claude)", aliases: &[], takes_args: true },
+    CommandHelp { name: "handoff", usage: "/handoff @AGENT", description: "hand this conversation over to another agent with full context (0 tokens)", aliases: &[], takes_args: true },
+    CommandHelp { name: "context", usage: "/context", description: "show live context fill, cache warmth, and compaction policy", aliases: &["ctx"], takes_args: false },
+    CommandHelp { name: "separate", usage: "/separate", description: "a conversation of its own for each agent, so none is told what the others do", aliases: &[], takes_args: false },
+    CommandHelp { name: "together", usage: "/together", description: "the agents back in one conversation, still working side by side", aliases: &[], takes_args: false },
+    CommandHelp { name: "discuss", usage: "/discuss TOPIC", description: "the agents talk it over among themselves, in turn, while you read (alone: the last turn)", aliases: &["talk"], takes_args: true },
+    CommandHelp { name: "ask", usage: "/ask TEXT", description: "a quick answer from one cheap call, without your files", aliases: &[], takes_args: true },
+    CommandHelp { name: "mode", usage: "/mode ask|auto|read", description: "what agents may do without asking", aliases: &[], takes_args: true },
+    CommandHelp { name: "tier", usage: "/tier quick|standard|deep|ultra", description: "how hard agents think; ultra also reviews each change and fixes what it finds", aliases: &["effort"], takes_args: true },
+    CommandHelp { name: "model", usage: "/model", description: "which model each agent runs on; with a space after it, a list to pick from", aliases: &["models"], takes_args: true },
+    CommandHelp { name: "model", usage: "/model NAME", description: "that model, for the agent it belongs to (/model opus); /model AGENT NAME says whose", aliases: &["models"], takes_args: true },
+    CommandHelp { name: "use", usage: "/use [NAME] [TASK]", description: "list or run your Claude/Codex skills, commands, and agents on any subscription", aliases: &["skill", "skills", "workflow", "workflows"], takes_args: true },
+    CommandHelp { name: "agent", usage: "/agent", description: "your own agents: a specialist made from a file of instructions", aliases: &["agents"], takes_args: true },
+    CommandHelp { name: "agent", usage: "/agent add NAME FILE", description: "make one, on claude (or: codex after FILE; skills: your Claude Code skills too)", aliases: &["agents"], takes_args: true },
+    CommandHelp { name: "agent", usage: "/agent remove NAME", description: "take one of your own agents away", aliases: &["agents"], takes_args: true },
+    CommandHelp { name: "usage", usage: "/usage", description: "what you have used, and how much of your plans is left", aliases: &["cost"], takes_args: false },
+    CommandHelp { name: "auto", usage: "/auto", description: "auto mode on", aliases: &[], takes_args: false },
+    CommandHelp { name: "review", usage: "/review #N", description: "review job N's change", aliases: &[], takes_args: true },
+    CommandHelp { name: "review", usage: "/review BASE [HEAD]", description: "review BASE...HEAD of this repository", aliases: &[], takes_args: true },
+    CommandHelp { name: "design", usage: "/design TEXT", description: "the one-call design pipeline", aliases: &[], takes_args: true },
+    CommandHelp { name: "research", usage: "/research TOPIC", description: "live web search, every quoted source checked", aliases: &[], takes_args: true },
+    CommandHelp { name: "work", usage: "/work SPEC.json", description: "the checked work loop on a task spec", aliases: &[], takes_args: true },
+    CommandHelp { name: "task", usage: "/task ...", description: "persistent tasks: create, inspect, select, resume, update and attach agent jobs", aliases: &[], takes_args: true },
+    CommandHelp { name: "show", usage: "/show N", description: "print job N's log", aliases: &[], takes_args: true },
+    CommandHelp { name: "diff", usage: "/diff N", description: "job N's change", aliases: &[], takes_args: true },
+    CommandHelp { name: "apply", usage: "/apply N", description: "put job N's change in your tree", aliases: &[], takes_args: true },
+    CommandHelp { name: "drop", usage: "/drop N", description: "remove job N's worktree", aliases: &[], takes_args: true },
+    CommandHelp { name: "kill", usage: "/kill N", description: "stop job N", aliases: &[], takes_args: true },
+    CommandHelp { name: "setup", usage: "/setup", description: "add an agent and sign in to it", aliases: &[], takes_args: false },
+    CommandHelp { name: "connect", usage: "/connect [NAME|web yes|no]", description: "manage connected services (GitHub, Git, ClickUp...) and web access yes/no", aliases: &[], takes_args: true },
+    CommandHelp { name: "doctor", usage: "/doctor", description: "check connected subscriptions, billing hygiene, versions and environment", aliases: &[], takes_args: false },
+    CommandHelp { name: "doctor", usage: "/status", description: "alias for /doctor", aliases: &[], takes_args: false },
+    CommandHelp { name: "env", usage: "/env [COMMAND]", description: "manage workspace targets and select prompt context", aliases: &["workspace", "ws"], takes_args: true },
+    CommandHelp { name: "dev", usage: "/dev", description: "toggle prompt-assembly diagnostics", aliases: &[], takes_args: false },
+    CommandHelp { name: "update", usage: "/update", description: "update the agents found out of date, and check the pipelines' release", aliases: &[], takes_args: true },
+    CommandHelp { name: "update", usage: "/update check", description: "re-check Ringo and agent updates right now", aliases: &[], takes_args: true },
+    CommandHelp { name: "update", usage: "/update status", description: "show installed vs. latest versions for Ringo and connected agents", aliases: &[], takes_args: true },
+    CommandHelp { name: "update", usage: "/update approve", description: "move the pipelines to the release /update checked", aliases: &[], takes_args: true },
+    CommandHelp { name: "restart", usage: "/restart", description: "start Ringo again (an update applies), the conversations going on", aliases: &[], takes_args: false },
+    CommandHelp { name: "theme", usage: "/theme NAME", description: "colours", aliases: &[], takes_args: true },
+    CommandHelp { name: "backend", usage: "/backend SPEC", description: "backend for the pipelines", aliases: &[], takes_args: true },
+    CommandHelp { name: "quit", usage: "/quit", description: "leave; /quit --force confirms stopping active work", aliases: &["exit", "q"], takes_args: true },
 ];
 
 /// The menu under the input for the word before the cursor: commands while the line's first word starts with `/`,
@@ -94,10 +108,10 @@ fn menu(before: &str, agents: &[(&str, bool)]) -> Vec<(String, String, String)> 
     let word = before.rsplit([' ', '\n']).next().unwrap_or("");
     if word.starts_with('/') && word.len() == before.len() {
         return COMMANDS.iter()
-            .filter(|(c, _)| c.split(' ').next().is_some_and(|head| head.starts_with(word)))
-            .map(|(c, what)| {
-                let head = c.split(' ').next().unwrap_or(c);
-                (format!("{head}{}", if c.contains(' ') { " " } else { "" }), c.to_string(), what.to_string())
+            .filter(|command| command.head().starts_with(&word[1..]))
+            .map(|command| {
+                let space = if command.usage.contains(' ') { " " } else { "" };
+                (format!("/{}{space}", command.head()), command.usage.to_string(), command.description.to_string())
             })
             .collect();
     }
@@ -490,10 +504,6 @@ fn parse_task_update(tail: &str) -> Result<TaskUpdate, String> {
 
 /// One input line as a command. A line without `/` or `@` is for the agent the owner is talking to; @all means every
 /// set-up agent.
-/// Commands that take nothing after them.
-const BARE: [&str; 20] = ["usrman", "instructions", "manual", "help", "?", "restart", "setup", "undo",
-                          "copy", "clear", "new", "context", "ctx", "separate", "together", "auto", "usage", "cost", "doctor", "status"];
-
 pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
     let line = line.trim();
     if line == "?" {
@@ -501,15 +511,16 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
     }
     if let Some(rest) = line.strip_prefix('/') {
         let mut words = rest.split_whitespace();
-        let name = words.next().unwrap_or("");
-        let tail = rest[name.len()..].trim();
-        // what comes after a command that takes nothing would otherwise be dropped unseen
-        if BARE.contains(&name) && !tail.is_empty() {
-            return Err(format!("/{name} takes nothing after it: send the rest on a line of its own"));
+        let typed = words.next().unwrap_or("");
+        let tail = rest[typed.len()..].trim();
+        let command = COMMANDS.iter().find(|cmd| cmd.head() == typed || cmd.aliases.contains(&typed));
+        if command.is_some_and(|cmd| !cmd.takes_args) && !tail.is_empty() {
+            return Err(format!("/{typed} takes nothing after it: send the rest on a line of its own"));
         }
+        let name = command.map_or(typed, |cmd| cmd.name);
         return match name {
-            "usrman" | "instructions" | "manual" | "help" | "?" => Ok(Cmd::Help),
-            "quit" | "exit" | "q" => match tail {
+            "help" => Ok(Cmd::Help),
+            "quit" => match tail {
                 "" => Ok(Cmd::Quit(false)),
                 "--force" => Ok(Cmd::Quit(true)),
                 _ => Err("/quit [--force]".into()),
@@ -517,15 +528,15 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "restart" => Ok(Cmd::Restart),
             "setup" => Ok(Cmd::Setup),
             "connect" => Ok(Cmd::Connect(tail.into())),
-            "env" | "workspace" | "ws" => Ok(Cmd::Env(tail.into())),
+            "env" => Ok(Cmd::Env(tail.into())),
             "dev" => Ok(Cmd::Dev),
-            "doctor" | "status" => Ok(Cmd::Doctor),
+            "doctor" => Ok(Cmd::Doctor),
             "undo" => Ok(Cmd::Undo),
             "copy" => Ok(Cmd::Copy),
             "export" => Ok(Cmd::Export((!tail.is_empty()).then(|| tail.to_string()))),
             "attach" => Ok(Cmd::Attach(tail.into())),
-            "clear" | "new" => Ok(Cmd::Clear),
-            "context" | "ctx" => Ok(Cmd::Context),
+            "clear" => Ok(Cmd::Clear),
+            "context" => Ok(Cmd::Context),
             "compact" => match (words.next(), words.next()) {
                 (None, _) => Ok(Cmd::Compact(false)),
                 (Some("llm"), None) => Ok(Cmd::Compact(true)),
@@ -543,20 +554,20 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "together" => Ok(Cmd::Separate(false)),
             "ask" if !tail.is_empty() => Ok(Cmd::Ask(tail.into())),
             "auto" => Ok(Cmd::Auto),
-            "usage" | "cost" => Ok(Cmd::Usage),
-            "tier" | "effort" => match words.next() {
+            "usage" => Ok(Cmd::Usage),
+            "tier" => match words.next() {
                 None => Ok(Cmd::Tier(None)),
                 Some(t) => Tier::from_name(t).map(|t| Cmd::Tier(Some(t)))
                     .ok_or("/tier quick, /tier standard, /tier deep or /tier ultra".into()),
             },
-            "model" | "models" => match (words.next(), words.next(), words.next()) {
+            "model" => match (words.next(), words.next(), words.next()) {
                 (None, ..) => Ok(Cmd::Model(None)),
                 (Some(model), None, _) => Ok(Cmd::Model(Some((String::new(), model.into())))),
                 (Some(agent), Some(model), None) => Ok(Cmd::Model(Some((agent.trim_start_matches('@').into(), model.into())))),
                 _ => Err("/model shows who runs on what; /model NAME sets one (/model opus), /model AGENT NAME says whose, and \
                           /model AGENT default goes back".into()),
             },
-            "discuss" | "talk" => {
+            "discuss" => {
                 let (mut agents, mut topic) = (Vec::new(), tail);
                 while let Some(word) = topic.split_whitespace().next().filter(|w| w.starts_with('@')) {
                     agents.push(Agent::from_name(&word[1..]).ok_or(format!("no agent {}", &word[1..]))?);
@@ -564,7 +575,7 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
                 }
                 Ok(Cmd::Discuss(agents, topic.to_string()))
             }
-            "use" | "skill" | "skills" | "workflow" | "workflows" => {
+            "use" => {
                 if tail.is_empty() {
                     Ok(Cmd::Workflow(None))
                 } else {
@@ -584,7 +595,7 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
                     Ok(Cmd::Workflow(Some((target, wf_name.to_string(), task))))
                 }
             }
-            "agent" | "agents" => match (words.next(), words.next()) {
+            "agent" => match (words.next(), words.next()) {
                 (None, _) => Ok(Cmd::Agent(None)),
                 (Some("add"), Some(name)) => {
                     let (mut file, mut base, mut skills) = (None, None, false);
@@ -647,7 +658,7 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "task" => task_command(tail),
             _ => {
                 let heads: Vec<&str> = COMMANDS.iter()
-                    .filter_map(|(c, _)| c.strip_prefix('/')?.split_whitespace().next())
+                    .map(CommandHelp::head)
                     .collect();
                 let did_you_mean = crate::closest_match(name, &heads, 2)
                     .map(|m| format!(" — did you mean /{m}?"))
@@ -7521,7 +7532,8 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
 
     #[test]
     fn the_manual_covers_every_command_and_fits_the_terminal() {
-        for (command, _) in COMMANDS {
+        for entry in COMMANDS {
+            let command = entry.usage;
             let head = command.split(' ').next().unwrap();
             assert!(MANUAL.contains(&format!("`{head}")), "the manual does not explain {head}");
         }
