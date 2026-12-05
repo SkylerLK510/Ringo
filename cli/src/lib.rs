@@ -11,6 +11,7 @@ pub mod gateway;
 pub mod guardrails;
 pub mod imports;
 pub mod limits;
+pub mod mcp;
 pub mod parse;
 pub mod routing;
 pub mod rt;
@@ -39,6 +40,14 @@ const LOG_LINES: usize = 2000; // per job in memory; the full stream is on disk
 /// Fallback between-turn handoff ceiling when an agent's fixed base is not yet measured (see `Session::handoff`).
 /// Set high enough (160k) not to prematurely dumb down 200k-1M frontier models; adaptive + idle compaction runs by default.
 pub const HANDOFF_AT: u64 = 160_000;
+/// Claude `--allowedTools` names for the built-in polylogue peer bridge (server id has a hyphen).
+const POLYLOGUE_ALLOWED_TOOLS: &[&str] = &[
+    "mcp__deepiri-polylogue__polylogue_turn_aware",
+    "mcp__deepiri-polylogue__polylogue_bridge_send",
+    "mcp__deepiri-polylogue__polylogue_peers",
+    "mcp__deepiri-polylogue__polylogue_bridge_inbox",
+    "mcp__deepiri-polylogue__polylogue_sync_pack",
+];
 /// The last line of a raw `events.jsonl` that reached `framing::MAX_EVENTS_LOG`: nothing after it was logged.
 const EVENTS_LOG_MARKER: &str = r#"{"ringo":"events.jsonl reached its size cap; later events were not logged"}"#;
 
@@ -1018,6 +1027,8 @@ pub struct Session {
     last_assembly: HashMap<Agent, serde_json::Value>,
     /// Whether Resume or Fresh decisions are observed (`decision_ledger`); off only for a matched check without them.
     pub observe_decisions: bool,
+    /// MCP servers loaded for this session (project / Cursor / Ringo configs + built-in polylogue when present).
+    pub mcp: mcp::Manager,
 }
 
 /// `RINGO_PROMPT_MAX_BYTES`: unset or empty is no ceiling; a positive whole number of bytes is the ceiling; anything
@@ -1646,10 +1657,17 @@ impl Session {
             Err(why) => (None, Some(why)),
         };
         let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex"));
+        let ringo_checkout = ringo_home();
+        let mcp = if cfg!(test) {
+            // Unit tests stay offline and do not spawn MCP servers from the owner's machine.
+            mcp::Manager::empty(&repo)
+        } else {
+            mcp::Manager::load(&repo, &home, &resolved(root), &ringo_checkout)
+        };
         Ok(Session { repo, git: project.is_some(), index, branch, store, no_undo, at_home, codex_home, home: home.clone(), peers: Vec::new(), asker: std::env::current_exe().unwrap_or_default(), dir, jobs: Vec::new(),
                      selected_task: None, selected_task_error: None, max_jobs: 3,
                      backend: "codex-chatgpt".into(), models: HashMap::new(), thread_models: HashMap::new(),
-                     ringo_home: ringo_home(), pipeline: None, programs, hold: None, threads: HashMap::new(), told: HashMap::new(), before: HashMap::new(), source: None, about: String::new(), reached_before: HashSet::new(),
+                     ringo_home: ringo_checkout, pipeline: None, programs, hold: None, threads: HashMap::new(), told: HashMap::new(), before: HashMap::new(), source: None, about: String::new(), reached_before: HashSet::new(),
                      context: HashMap::new(), heard: HashMap::new(), handoff_at: HANDOFF_AT, handoff_pinned: false, context_mode, compactions: 0, context_saved: 0, context_note, context_from_policy: false,
                      bases: HashMap::new(), turn_policy: Default::default(), separate: false,
                      #[cfg(feature = "turnrun")]
@@ -1660,7 +1678,7 @@ impl Session {
                      awake: (!cfg!(test) && !awake::disabled(std::env::var("RINGO_KEEP_AWAKE").ok().as_deref()))
                          .then(|| awake::KeepAwake::new(awake::System::new(is_wsl()))),
                      warm: warm::WarmPool::new(), warm_notes: HashMap::new(), compacted_threads: HashSet::new(),
-                     prompt_ceiling, prompt_ceiling_error, last_assembly: HashMap::new(), observe_decisions: true })
+                     prompt_ceiling, prompt_ceiling_error, last_assembly: HashMap::new(), observe_decisions: true, mcp })
     }
 
     pub fn running(&self) -> usize {
@@ -2123,6 +2141,40 @@ impl Session {
     /// The agents `agent`'s turn may ask (`peers`): the others set up that work in this folder and are installed.
     fn askable(&self, agent: Agent) -> Vec<Agent> {
         self.peers.iter().copied().filter(|a| *a != agent && a.spec().read && self.installed(*a)).collect()
+    }
+
+    /// Claude `--mcp-config` blob: optional ask-server plus deepiri-polylogue when configured.
+    fn peer_mcp_config(&self, agent: Agent, others: &[Agent], can_ask: bool, dir: &Path) -> serde_json::Value {
+        let mut servers = serde_json::Map::new();
+        if can_ask {
+            let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
+            args.extend(others.iter().map(|a| a.name().to_string()));
+            servers.insert(
+                "ringo".into(),
+                serde_json::json!({"command": self.asker, "args": args}),
+            );
+        }
+        if let Some(cfg) = self.mcp.launch_for_agent(mcp::POLYLOGUE_SERVER, agent.name()) {
+            let mut entry = serde_json::json!({
+                "command": cfg.command,
+                "args": cfg.args,
+            });
+            if !cfg.env.is_empty() {
+                entry["env"] = serde_json::json!(cfg.env);
+            }
+            servers.insert(mcp::POLYLOGUE_SERVER.into(), entry);
+        }
+        serde_json::json!({ "mcpServers": servers })
+    }
+
+    /// `/mcp` listing for the shell.
+    pub fn mcp_status(&self) -> String {
+        self.mcp.status_text()
+    }
+
+    /// `/message @agent TEXT` via polylogue bridge.
+    pub fn mcp_message(&self, from: Agent, to: &str, text: &str) -> Result<String, String> {
+        self.mcp.bridge_send(from.name(), to, text)
     }
 
     /// Starts what the running turns have asked of other agents since the last look (`serve_asks` wrote each ask
@@ -3201,6 +3253,14 @@ impl Session {
         if prompt.trim() != "/compact" && let Some(ws) = &self.workspace {
             sent.push_str(&ws.prompt_context());
         }
+        // Peer awareness: when deepiri-polylogue is configured, inject a turn-start sync pack so
+        // auto-dispatched peers share the same journal/inbox picture (Ringo is the MCP client).
+        if prompt.trim() != "/compact" && !write {
+            if let Some(pack) = self.mcp.turn_sync_pack(agent.name()) {
+                sent = format!("{pack}\n\n{sent}");
+                self.jobs[id - 1].push_log("polylogue turn pack loaded for peer awareness".into());
+            }
+        }
         if prompt.trim() != "/compact" && !self.turn_policy.instruction.is_empty() {
             sent = format!("{}\n\n{sent}", self.turn_policy.instruction);
         }
@@ -3279,6 +3339,7 @@ impl Session {
                 // avoiding MCP tool-schema tokens and subprocess startup on solo Codex turns.
                 let others = if write || prompt.trim() == "/compact" { Vec::new() } else { self.askable(agent) };
                 let others: Vec<Agent> = others.into_iter().filter(|_| names_agent(prompt, &self.askable(agent))).collect();
+                let want_poly = !write && prompt.trim() != "/compact" && self.mcp.has_polylogue();
                 if !others.is_empty() {
                     let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
                     args.extend(others.iter().map(|a| a.name().to_string()));
@@ -3289,6 +3350,17 @@ impl Session {
                     // approvals", codex-cli 0.167.0). The turn it starts looks and does not touch.
                     cmd.args(["-c", "mcp_servers.ringo.default_tools_approval_mode=\"approve\""]);
                     self.jobs[id - 1].can_ask = true;
+                }
+                if want_poly {
+                    if let Some(cfg) = self.mcp.launch_for_agent(mcp::POLYLOGUE_SERVER, agent.name()) {
+                        let key = mcp::POLYLOGUE_SERVER.replace('-', "_");
+                        cmd.args(["-c", &format!("mcp_servers.{key}.command={}", serde_json::json!(cfg.command))]);
+                        cmd.args(["-c", &format!("mcp_servers.{key}.args={}", serde_json::json!(cfg.args))]);
+                        if !cfg.env.is_empty() {
+                            cmd.args(["-c", &format!("mcp_servers.{key}.env={}", serde_json::json!(cfg.env))]);
+                        }
+                        cmd.args(["-c", &format!("mcp_servers.{key}.default_tools_approval_mode=\"approve\"")]);
+                    }
                 }
                 let auto = edits && self.mode == Mode::Auto;
                 let net = auto && self.web_access;
@@ -3399,8 +3471,11 @@ impl Session {
                 let others = if write || prompt.trim() == "/compact" { Vec::new() } else { self.askable(agent) };
                 let others: Vec<Agent> = others.into_iter().filter(|_| names_agent(prompt, &self.askable(agent))).collect();
                 let can_ask = !others.is_empty();
+                // Peer bridge MCP (deepiri-polylogue) when configured: agents can call polylogue_* tools directly.
+                let want_poly = !write && prompt.trim() != "/compact" && self.mcp.has_polylogue();
+                let need_mcp = can_ask || want_poly;
                 // a turn that would have run in safe mode, and has the tool instead (see below)
-                let lean_asks = can_ask && !(self.mode != Mode::Read && (spec.skills || connectors));
+                let lean_asks = need_mcp && !(self.mode != Mode::Read && (spec.skills || connectors));
                 if self.mode != Mode::Read && (spec.skills || connectors) {
                     // The owner's connectors (MCP servers, plugins) load, but not their CLAUDE.md, memory, skills or
                     // main agent: 27.5k tokens a trivial turn instead of 57.8k with all of it (Claude Code 2.1.316).
@@ -3424,7 +3499,7 @@ impl Session {
                     if prompt.trim() != "/compact" {
                         cmd.arg("--disable-slash-commands");
                     }
-                    match can_ask {
+                    match need_mcp {
                         false => cmd.arg("--safe-mode"),
                         // Safe mode would drop the one tool this turn is given with the rest (checked live, Claude
                         // Code 2.1.322: the tool was not there). So what it drops is turned off piece by piece: no
@@ -3486,13 +3561,16 @@ impl Session {
                 // this program from the turn's own folder, allowed without asking in every mode, because the turn
                 // it starts looks and does not touch. Not for a turn in its own copy, which hears no one.
                 let mut allowed: Vec<String> = if self.mode != Mode::Read { self.allowed.iter().cloned().collect() } else { Vec::new() };
-                if can_ask {
-                    let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
-                    args.extend(others.iter().map(|a| a.name().to_string()));
-                    cmd.arg("--mcp-config")
-                        .arg(serde_json::json!({"mcpServers": {"ringo": {"command": self.asker, "args": args}}}).to_string());
-                    allowed.push("mcp__ringo__ask_agent".into());
-                    self.jobs[id - 1].can_ask = true;
+                if need_mcp {
+                    let mcp_blob = self.peer_mcp_config(agent, &others, can_ask, &dir);
+                    cmd.arg("--mcp-config").arg(mcp_blob.to_string());
+                    if can_ask {
+                        allowed.push("mcp__ringo__ask_agent".into());
+                        self.jobs[id - 1].can_ask = true;
+                    }
+                    if want_poly {
+                        allowed.extend(POLYLOGUE_ALLOWED_TOOLS.iter().map(|s| (*s).to_string()));
+                    }
                     // A resumed session can send its first request before the MCP server has connected, and the ask
                     // tool is then missing from that turn (T3 Code's `ClaudeAdapterV2.ts` waits for it on resume for
                     // that reason). 0 makes Claude Code wait for the connection first; Ringo's own turn runner already

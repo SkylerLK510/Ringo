@@ -49,6 +49,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/separate", "a conversation of its own for each agent, so none is told what the others do"),
     ("/together", "the agents back in one conversation, still working side by side"),
     ("/discuss TOPIC", "the agents talk it over among themselves, in turn, while you read (alone: the last turn)"),
+    ("/mcp", "list MCP servers and their tools (project .mcp.json, ~/.cursor/mcp.json, polylogue)"),
+    ("/message @AGENT TEXT", "send a live peer message via polylogue bridge"),
     ("/ask TEXT", "a quick answer from one cheap call, without your files"),
     ("/mode ask|auto|read", "what agents may do without asking"),
     ("/tier quick|standard|deep|ultra", "how hard agents think; ultra also reviews each change and fixes what it finds"),
@@ -338,6 +340,10 @@ pub enum Cmd {
     /// `/discuss [@AGENT ...] [TOPIC]`: those agents (none named: every one that works in this folder) talk the
     /// topic over (none: the last turn).
     Discuss(Vec<Agent>, String),
+    /// `/mcp`: list configured MCP servers and tools.
+    Mcp,
+    /// `/message @AGENT TEXT`: send via polylogue bridge.
+    Message(String, String),
     Usage,
     /// `/restart`: this shell ends and the installed `ringo` takes over the conversations.
     Restart,
@@ -536,6 +542,17 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "separate" => Ok(Cmd::Separate(true)),
             "together" => Ok(Cmd::Separate(false)),
             "ask" if !tail.is_empty() => Ok(Cmd::Ask(tail.into())),
+            "mcp" => Ok(Cmd::Mcp),
+            "message" | "msg" => {
+                let mut parts = tail.splitn(2, char::is_whitespace);
+                let to = parts.next().unwrap_or("").trim();
+                let text = parts.next().unwrap_or("").trim();
+                if to.is_empty() || text.is_empty() {
+                    Err("/message @agent TEXT sends a live peer message via polylogue".into())
+                } else {
+                    Ok(Cmd::Message(to.trim_start_matches('@').into(), text.into()))
+                }
+            }
             "auto" => Ok(Cmd::Auto),
             "usage" | "cost" => Ok(Cmd::Usage),
             "tier" | "effort" => match words.next() {
@@ -3632,6 +3649,11 @@ impl App {
             Cmd::Talk(text) if self.talking.is_some() => Some(self.join_talk(text)),
             Cmd::Talk(text) => return self.talk(self.main, text, line.to_string()),
             Cmd::Discuss(agents, topic) => return self.discuss(agents, topic),
+            Cmd::Mcp => Some(self.s.mcp_status()),
+            Cmd::Message(to, text) => {
+                let out = self.s.mcp_message(self.main, &to, &text)?;
+                Some(format!("  message to @{to}: {}", ringo_cli::parse::short(&out, 200)))
+            }
             Cmd::Attach(source) => {
                 let marker = if source.is_empty() || source == "clipboard" {
                     ringo_cli::images::clipboard(&self.s.dir)?
@@ -5602,6 +5624,11 @@ mod tests {
         assert_eq!(parse("/doctor", Codex), Ok(Cmd::Doctor));
         assert_eq!(parse("/status", Codex), Ok(Cmd::Doctor));
         assert!(parse("/doctor extra", Codex).is_err());
+        assert_eq!(parse("/mcp", Codex), Ok(Cmd::Mcp));
+        assert_eq!(parse("/message @codex look at this", Codex),
+                   Ok(Cmd::Message("codex".into(), "look at this".into())));
+        assert_eq!(parse("/msg claude hi", Codex), Ok(Cmd::Message("claude".into(), "hi".into())));
+        assert!(parse("/message @codex", Codex).is_err());
         assert_eq!(parse("/export", Codex), Ok(Cmd::Export(None)));
         assert_eq!(parse("/export notes.md", Codex), Ok(Cmd::Export(Some("notes.md".into()))));
         assert!(parse("/updtae", Codex).unwrap_err().contains("did you mean /update?"));
