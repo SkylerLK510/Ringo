@@ -403,25 +403,63 @@ fn release_repo() -> String {
         .unwrap_or_else(|| DEFAULT_RELEASE_REPO.to_string())
 }
 
-fn release_base_url() -> String {
-    std::env::var("RINGO_RELEASE_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim_end_matches('/').to_string())
-        .unwrap_or_else(|| format!("https://github.com/{}/releases/download/latest", release_repo()))
+/// Where Ringo's releases are read from: RINGO_RELEASE_URL (HTTPS, or `file://` for a release on this computer),
+/// else the GitHub repository's `latest` release. Any other scheme is refused rather than read in the clear.
+fn release_base_url() -> Result<String, String> {
+    let Some(url) = std::env::var("RINGO_RELEASE_URL").ok().filter(|s| !s.trim().is_empty()) else {
+        return Ok(format!("https://github.com/{}/releases/download/latest", release_repo()));
+    };
+    let url = url.trim().trim_end_matches('/').to_string();
+    if url.starts_with("https://") || url.starts_with("file://") {
+        Ok(url)
+    } else {
+        Err(format!("RINGO_RELEASE_URL must start with https:// or file:// (it is {url})"))
+    }
 }
 
-/// Reads raw bytes from a `file://` URL (for hermetic offline tests) or an HTTPS URL via `curl`.
+/// The GitHub token for `url`, only when it is GitHub's own over HTTPS: a token is never sent to a host
+/// RINGO_RELEASE_URL names. curl does not carry a header given this way on to a redirect's other host (GitHub
+/// serves the release files from one), so the token stays with GitHub.
+fn token_for(url: &str) -> Option<String> {
+    let authority = url.strip_prefix("https://")?.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    if !matches!(authority.as_str(), "github.com" | "api.github.com") {
+        return None;
+    }
+    std::env::var("GITHUB_TOKEN").ok().or_else(|| std::env::var("GH_TOKEN").ok()).filter(|t| !t.trim().is_empty())
+}
+
+/// curl's configuration for a token, given on its standard input so the token is in no program's arguments
+/// (which other users of the computer can list).
+fn curl_token_config(token: &str) -> String {
+    let quoted: String = token.trim().chars().filter(|c| !c.is_control()).flat_map(|c| match c {
+        '"' | '\\' => vec!['\\', c],
+        c => vec![c],
+    }).collect();
+    format!("header = \"Authorization: Bearer {quoted}\"\n")
+}
+
+/// Reads raw bytes from a `file://` URL (for hermetic offline tests) or an HTTPS URL via `curl`, which is held to
+/// HTTPS through every redirect.
 fn fetch_url_bytes(url: &str, timeout_secs: u64) -> Option<Vec<u8>> {
     if let Some(path) = url.strip_prefix("file://") {
         return fs::read(path).ok();
     }
-    let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "-m", &timeout_secs.to_string()]);
-    if let Some(token) = std::env::var("GITHUB_TOKEN").ok().or_else(|| std::env::var("GH_TOKEN").ok()).filter(|t| !t.is_empty()) {
-        cmd.args(["-H", &format!("Authorization: Bearer {token}")]);
+    if !url.starts_with("https://") {
+        return None;
     }
-    let out = cmd.arg(url).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-m", &timeout_secs.to_string()]);
+    let token = token_for(url);
+    if token.is_some() {
+        cmd.args(["--config", "-"]);
+    }
+    let mut child = cmd.arg(url).stdin(if token.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    if let (Some(token), Some(mut stdin)) = (token, child.stdin.take()) {
+        use std::io::Write;
+        let _ = stdin.write_all(curl_token_config(&token).as_bytes()); // dropped here: curl reads to its end
+    }
+    let out = child.wait_with_output().ok()?;
     out.status.success().then_some(out.stdout)
 }
 
@@ -609,7 +647,7 @@ fn update_ringo_mode(exe: &Path, explicit: bool) -> Option<(String, PathBuf)> {
     }
     let yours = std::env::var_os("RINGO_HOME").map(|_| "RINGO_HOME is set");
     if let Some(target) = current_target() {
-        let base_url = release_base_url();
+        let Ok(base_url) = release_base_url() else { return None };
         if let Some(result) = update_from_release(ringo_cli::COMMIT, &home, &install, &base_url, target, explicit, yours) {
             return Some(result);
         }
@@ -1301,6 +1339,22 @@ mod tests {
         fs::write(&log, "line one\nlast useful line\n").unwrap();
         assert_eq!(build_error_tail(&log).as_deref(), Some("last useful line"));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_token_goes_only_to_github_over_https_and_never_in_arguments() {
+        // SAFETY: tests in this module that read these variables run in this one test
+        unsafe { std::env::set_var("GITHUB_TOKEN", "ghp_secret\"x") };
+        assert_eq!(token_for("https://github.com/o/r/releases/download/latest/manifest.json").as_deref(), Some("ghp_secret\"x"));
+        assert!(token_for("https://api.github.com/repos/o/r").is_some());
+        for url in ["http://github.com/o/r", "https://evil.example/github.com/", "https://github.com@evil.example/x",
+                    "https://github.com.evil.example/x", "https://github.com:8443/x", "file:///tmp/x"] {
+            assert_eq!(token_for(url), None, "{url}");
+        }
+        assert_eq!(curl_token_config("ghp_secret\"x\n"), "header = \"Authorization: Bearer ghp_secret\\\"x\"\n");
+        unsafe { std::env::remove_var("GITHUB_TOKEN") };
+        assert_eq!(token_for("https://github.com/o/r"), None, "no token set");
+        assert_eq!(fetch_url_bytes("http://127.0.0.1:9/manifest.json", 1), None, "plain http is never fetched");
     }
 
     #[test]
