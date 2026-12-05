@@ -3838,6 +3838,16 @@ fn work_interrupted_by_sigint_matches_python() {
             .env("RINGO_RELEASE_HOME", &state)
             .env_remove("RINGO_CHILD")
             .env_remove("RINGO_PINNED");
+        // Ctrl-C as a terminal sends it: a test run started with SIGINT ignored (in a script's background) would
+        // otherwise hand that on, and Python, which keeps an inherited ignore, would never see the interrupt.
+        // SAFETY: the closure runs between fork and exec and calls only signal, which is async-signal-safe.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
         let child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let log = out.join("round-1/check-1.out");
         let started = std::time::Instant::now();

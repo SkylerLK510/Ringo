@@ -3432,6 +3432,16 @@ fn interrupted_run(python: bool, base: &Path) -> (Option<i32>, Value) {
     ])
     .current_dir(&dir);
     cli_env(&mut cmd, &dir, "80");
+    // Ctrl-C as a terminal sends it: a test run started with SIGINT ignored (in a script's background) would
+    // otherwise hand that on, and Python, which keeps an inherited ignore, would never see the interrupt.
+    // SAFETY: the closure runs between fork and exec and calls only signal, which is async-signal-safe.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())

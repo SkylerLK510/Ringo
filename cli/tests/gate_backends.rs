@@ -1507,9 +1507,11 @@ fn run_isolated_soft_limit_peeks_and_stops() {
         (&json!("warn é"), &json!(true), &json!(true))
     );
     let seen = same(
+        // the peek comes at the soft limit: long enough that a busy machine has started the stand-in and it has
+        // printed, or the two runtimes' peeks can differ by timing alone
         Case::new("soft-limit", &["{bin}/codex"])
-            .timeout(0.3)
-            .watch(1.0, false)
+            .timeout(1.0)
+            .watch(2.0, false)
             .env("FAKE_SLEEP", "30"),
     );
     assert_eq!(

@@ -3974,11 +3974,17 @@ fn codex_suppresses_native_compaction_on_new_and_resumed_turns_unless_the_owner_
 #[test]
 fn separate_agents_work_at_once_and_undo_keeps_their_work_apart() {
     let r = repo("separate");
+    // The slow turn waits for the test to let it go (up to 30s), not for a fixed second a busy machine can outlast.
+    let gate = root().join("separate-gate");
+    let _ = fs::remove_file(&gate);
     let codex = fake(
         &root(),
         "codex-separate",
         &codex_script(
-            &format!("case \"$turn\" in *SLOW*) sleep 1 ;; esac\n{CODEX_EDITS}"),
+            &format!(
+                "case \"$turn\" in *SLOW*) i=0; while [ ! -e '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done ;; esac\n{CODEX_EDITS}",
+                gate.display()
+            ),
             &codex_done("all done", (10, 4, 2)),
         ),
     );
@@ -4000,6 +4006,7 @@ fn separate_agents_work_at_once_and_undo_keeps_their_work_apart() {
         s.job(slow).unwrap().running(),
         "claude finished while codex still works"
     );
+    fs::write(&gate, "").unwrap();
     assert_eq!(
         claude_heard(&claude),
         ("WRITE-O".into(), false),
@@ -4026,9 +4033,12 @@ fn separate_agents_work_at_once_and_undo_keeps_their_work_apart() {
         "only its own file went back"
     );
     // A command the other turn ran could have written any file without saying so: the turn keeps none for /undo.
+    fs::remove_file(&gate).unwrap();
     let slow = s.launch_agent(agent("codex"), false, "SLOW again").unwrap();
     let other = s.launch_agent(agent("claude"), false, "BASH").unwrap();
-    assert_eq!((wait(&mut s, other), wait(&mut s, slow)), (Status::Done, Status::Done));
+    assert_eq!(wait(&mut s, other), Status::Done);
+    fs::write(&gate, "").unwrap();
+    assert_eq!(wait(&mut s, slow), Status::Done);
     assert!(
         s.job(slow).unwrap().changed.is_empty(),
         "made.txt came back, but #{other} ran a command meanwhile"
@@ -5747,10 +5757,14 @@ fn an_agent_asks_another_in_the_middle_of_its_turn() {
     s.forget();
     let (_, argv) = turn(&mut s, false);
     let env = fs::read_to_string(format!("{}.env", claude.display())).unwrap();
+    // Ringo adds nothing; a value the test itself inherited (it runs inside a resumed turn) passes through as is.
+    let inherited = std::env::var("MCP_CONNECTION_NONBLOCKING")
+        .ok()
+        .map(|v| format!("MCP_CONNECTION_NONBLOCKING={v}"));
     assert!(
         !argv.iter().any(|a| a == "--resume")
             && argv.iter().any(|a| a == "--mcp-config")
-            && !env.contains("MCP_CONNECTION_NONBLOCKING"),
+            && env.lines().find(|l| l.starts_with("MCP_CONNECTION_NONBLOCKING=")) == inherited.as_deref(),
         "{argv:?}\n{env}"
     );
     // at most MAX_ASKS of them a turn: the next is told so, and no turn starts for it
