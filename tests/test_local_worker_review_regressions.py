@@ -1,4 +1,5 @@
 """Regression coverage for worker review findings; no live inference."""
+import pathsetup  # noqa: F401
 import json
 import os
 import subprocess

@@ -1,4 +1,5 @@
 """Fail-closed Windows launch/privacy contracts, with native ACL checks on Windows CI."""
+import pathsetup  # noqa: F401
 import contextlib
 import ctypes
 from ctypes import wintypes

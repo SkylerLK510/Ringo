@@ -99,7 +99,7 @@ python3 ringo.py design --input BRIEF.txt --backend codex-chatgpt --timeout 180 
   `claude:<command>` for another Claude-style command, `codex:<command>` for your own Codex command line (must pass
   `--json`; web search only if it passes `--search`), or any command that reads stdin.
 - `--findings-json FILE` (review) also writes the findings as ReviewBench contract JSON, files checked at
-  head with `--repo`; see `adapters/reviewbench/` for the benchmark image.
+  head with `--repo`; see `src/ringo/adapters/reviewbench/` for the benchmark image.
 - `--checker-backend SPEC` (same forms as `--backend`) runs the plan's verdicts pass and its repair on another
   backend, so a different model or provider checks the findings. The plan must have a verdicts pass; the default
   plans do not, so the flag is refused with them. Plan files cannot name backends.

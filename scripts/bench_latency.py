@@ -5,6 +5,10 @@ active-fixture mode creates a labeled synthetic approval ONLY in the new private
 experiment store, to time approval loading and real dispatch. It never promotes
 anything in the normal user store. Preview is separately available.
 """
+import sys
+from pathlib import Path as _Path
+sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / 'src' / 'ringo'))
+
 import argparse
 import json
 import os

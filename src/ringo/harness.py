@@ -1021,8 +1021,11 @@ class Run:
 
 def outside_repo(path, what):
     """Sensitive runtime artifacts belong outside this public repository."""
-    p, root = Path(path).resolve(), Path(__file__).resolve().parent
-    roots = {root}
+    p = Path(path).resolve()
+    package = Path(__file__).resolve().parent
+    # Checkout layout is src/ringo/; staged release bundles stay flat at the bundle root.
+    repo = package.parents[1] if package.name == 'ringo' and package.parent.name == 'src' else package
+    roots = {package, repo}
     pinned = getattr(sys, '_ringo_release', None)
     if pinned and pinned.get('checkout_root'):
         roots.add(Path(pinned['checkout_root']).resolve())

@@ -80,7 +80,7 @@ also needs human verification. [NIST examples](https://www.nist.gov/caissi/cheat
 
 The implementation links are [evaluation](../evaluate.py),
 [improvement](../improve.py), [release management](../releases.py),
-[latency assessment](../latency.py) and [experiment runner](../bench_latency.py).
+[latency assessment](../src/ringo/latency.py) and [experiment runner](../scripts/bench_latency.py).
 
 ## New adversarial cases
 

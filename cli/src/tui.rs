@@ -54,6 +54,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/tier quick|standard|deep|ultra", "how hard agents think; ultra also reviews each change and fixes what it finds"),
     ("/model", "which model each agent runs on; with a space after it, a list to pick from"),
     ("/model NAME", "that model, for the agent it belongs to (/model opus); /model AGENT NAME says whose"),
+    ("/use [NAME] [TASK]", "list or run your Claude/Codex skills, commands, and agents on any subscription"),
     ("/agent", "your own agents: a specialist made from a file of instructions"),
     ("/agent add NAME FILE", "make one, on claude (or: codex after FILE; skills: your Claude Code skills too)"),
     ("/agent remove NAME", "take one of your own agents away"),
@@ -330,6 +331,8 @@ pub enum Cmd {
     /// `/model` (None: show who runs on what), `/model AGENT NAME`, or `/model NAME` (no agent named: the one the
     /// model belongs to).
     Model(Option<(String, String)>),
+    /// `/use` (None: list discovered Claude/Codex skills, commands, and agents) or run one on an agent.
+    Workflow(Option<(Option<Agent>, String, String)>),
     /// `/agent` (None: the owner's own agents, and the Claude Code agent files found) or one made or taken away.
     Agent(Option<OwnAgent>),
     /// `/discuss [@AGENT ...] [TOPIC]`: those agents (none named: every one that works in this folder) talk the
@@ -554,6 +557,26 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
                     topic = topic[word.len()..].trim_start();
                 }
                 Ok(Cmd::Discuss(agents, topic.to_string()))
+            }
+            "use" | "skill" | "skills" | "workflow" | "workflows" => {
+                if tail.is_empty() {
+                    Ok(Cmd::Workflow(None))
+                } else {
+                    let mut rest = tail;
+                    let target = if let Some(word) = rest.split_whitespace().next().filter(|w| w.starts_with('@')) {
+                        let a = Agent::from_name(&word[1..]).ok_or(format!("no agent {}", &word[1..]))?;
+                        rest = rest[word.len()..].trim_start();
+                        Some(a)
+                    } else {
+                        None
+                    };
+                    let mut parts = rest.split_whitespace();
+                    let Some(wf_name) = parts.next() else {
+                        return Err("/use [@AGENT] NAME [TASK] runs a discovered Claude/Codex skill, command, or agent".into());
+                    };
+                    let task = rest[wf_name.len()..].trim().to_string();
+                    Ok(Cmd::Workflow(Some((target, wf_name.to_string(), task))))
+                }
             }
             "agent" | "agents" => match (words.next(), words.next()) {
                 (None, _) => Ok(Cmd::Agent(None)),
@@ -894,7 +917,8 @@ const HELD_LINK: usize = 60;
 /// Measured on the 14.8k guide written in pieces of 4 to 24 characters at 120 columns: rows above the one being
 /// written changed in 85 of 1,060 frames before, and the row being written took text back in 18.
 fn steady(text: &str, age: Duration, floor: usize) -> (String, usize, Option<Duration>) {
-    let fenced = text.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1;
+    let has_fence = text.contains("```");
+    let fenced = has_fence && text.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1;
     let (mut keep, mut again, mut note) = (text.len(), None, String::new());
     // Fast-path: skip allocating `lines` unless the last non-empty line actually looks like a table row.
     let tail_is_table = text.strip_suffix('\n').unwrap_or(text).rsplit('\n').next()
@@ -943,8 +967,8 @@ fn steady(text: &str, age: Duration, floor: usize) -> (String, usize, Option<Dur
             }
         }
     }
-    let shown = if keep == text.len() {
-        closed_with(text.to_string(), fenced)
+    let shown = if keep == text.len() || !has_fence {
+        closed_with(text[..keep].to_string(), fenced)
     } else {
         closed(text[..keep].to_string())
     };
@@ -1912,6 +1936,8 @@ struct App {
     /// one waiting for `/update approve`.
     releasing: Option<std::thread::JoinHandle<(String, Option<crate::updates::Release>)>>,
     release: Option<crate::updates::Release>,
+    /// Background `/status` / `/doctor` probe so subscription/environment checks never block the UI thread.
+    doctor_job: Option<std::thread::JoinHandle<String>>,
     /// Plan reads under way, one thread an agent, each with whether its answer goes into the conversation (/usage)
     /// or only into `limits` (the side panel's gauges).
     plans: Vec<(bool, std::thread::JoinHandle<PlanRead>)>,
@@ -1984,28 +2010,35 @@ const PANEL_W: u16 = 32;
 const MASCOT_MS: u128 = 240;
 const MOOD: Duration = Duration::from_secs(4);
 
-/// The cat's frames for a state, from mascot.txt (idle's when the file has none for it); each frame its rows.
-fn mascot(state: &str) -> Vec<Vec<&'static str>> {
-    const ART: &str = include_str!("mascot.txt");
-    let read = |want: &str| {
-        let (mut frames, mut inside): (Vec<Vec<&'static str>>, bool) = (Vec::new(), false);
+/// The cat's frames for a state, from mascot.txt (idle's when the file has none for it); parsed once and cached
+/// globally so frame draws and look() ticks perform zero heap allocations.
+fn mascot(state: &str) -> &'static [Vec<&'static str>] {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<HashMap<&'static str, Vec<Vec<&'static str>>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| {
+        const ART: &str = include_str!("mascot.txt");
+        let mut all: HashMap<&'static str, Vec<Vec<&'static str>>> = HashMap::new();
+        let mut cur: Option<&'static str> = None;
         for line in ART.lines() {
             if let Some(name) = line.strip_prefix("== ") {
-                inside = name.trim() == want;
-                if inside {
-                    frames.push(Vec::new());
+                let name = name.trim();
+                cur = Some(name);
+                all.entry(name).or_default().push(Vec::new());
+            } else if line == "--" {
+                if let Some(name) = cur {
+                    all.entry(name).or_default().push(Vec::new());
                 }
-            } else if inside && line == "--" {
-                frames.push(Vec::new());
-            } else if inside && let Some(frame) = frames.last_mut() {
+            } else if let Some(name) = cur && let Some(frame) = all.entry(name).or_default().last_mut() {
                 frame.push(line);
             }
         }
-        frames.retain(|f| !f.is_empty());
-        frames
-    };
-    let frames = read(state);
-    if frames.is_empty() { read("idle") } else { frames }
+        for frames in all.values_mut() {
+            frames.retain(|f| !f.is_empty());
+        }
+        all
+    });
+    map.get(state).filter(|f| !f.is_empty()).or_else(|| map.get("idle")).map(Vec::as_slice).unwrap_or(&[])
 }
 
 impl App {
@@ -2016,7 +2049,7 @@ impl App {
               ended_at: None, drawn_look: ("", 0), streams: Default::default(),
               main: first_choice(&agents), queue: VecDeque::new(), pick: 0, menu_off: false, menu_page: 6, choice: 0, ended: Vec::new(),
               last_key: Instant::now(), last: 0, quit_armed: false, quit: false, restart: false, updated: None, staged: None, setup: false, access: crate::connect::AccessConfig::default(), label, agents, theme,
-              started: Instant::now(), asked: None, pending: None, update: false, recheck: false, update_ringo_now: false, releasing: None, release: None, plans: Vec::new(), listing: None, offered: Vec::new(), asked_models: false, limits: Vec::new(),
+              started: Instant::now(), asked: None, pending: None, update: false, recheck: false, update_ringo_now: false, releasing: None, release: None, doctor_job: None, plans: Vec::new(), listing: None, offered: Vec::new(), asked_models: false, limits: Vec::new(),
               limits_at: None, spoke: false, pointed: false, checking: None, talking: None,
               revision: None, revision_id: None, task_turns: Default::default(), quota: None, reviewer: None }
     }
@@ -3003,6 +3036,24 @@ impl App {
         true
     }
 
+    /// Background `/status` / `/doctor` probe result once finished.
+    fn doctor_done(&mut self) -> bool {
+        if !self.doctor_job.as_ref().is_some_and(|h| h.is_finished()) {
+            return false;
+        }
+        match self.doctor_job.take().map(|h| h.join()) {
+            Some(Ok(report)) => {
+                self.say(report);
+                true
+            }
+            Some(Err(_)) => {
+                self.say("  subscription and environment check failed (background worker panicked)");
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The plan reads that have answered: kept for the side panel, and as gauges in the conversation for /usage.
     fn plans_done(&mut self) -> bool {
         let (done, running): (Vec<_>, Vec<_>) = std::mem::take(&mut self.plans).into_iter().partition(|(_, h)| h.is_finished());
@@ -3712,6 +3763,25 @@ impl App {
                 Tier::ALL.iter().filter(|t| **t != self.s.tier).map(|t| t.name()).collect::<Vec<_>>().join(", "))),
             Cmd::Tier(Some(tier)) => Some(self.set_tier(tier)),
             Cmd::Usage => self.usage(),
+            Cmd::Workflow(None) => {
+                let found = crate::workflows::discover(&self.s.repo, &self.s.home);
+                Some(crate::workflows::format_list(&found))
+            }
+            Cmd::Workflow(Some((target, name, task))) => {
+                let agent = match target {
+                    Some(a) => {
+                        if !self.agents.contains(&a) {
+                            return Err(format!("{} is not set up here; /setup adds it", a.name()));
+                        }
+                        self.main = a;
+                        a
+                    }
+                    None => self.main,
+                };
+                let wf = crate::workflows::find(&self.s.repo, &self.s.home, &name)?;
+                let prompt = crate::workflows::render_prompt(&wf, &task)?;
+                return self.talk(agent, prompt, line.to_string());
+            }
             Cmd::Agent(None) => {
                 self.own_agents();
                 None
@@ -3851,7 +3921,14 @@ impl App {
                 };
                 [ringo_note, agents, pipelines].into_iter().flatten().reduce(|a, b| format!("{a}\n{b}"))
             }
-            Cmd::Doctor => Some(crate::doctor::shell_report(&self.agents, &self.s.repo, self.s.git)),
+            Cmd::Doctor => {
+                if self.doctor_job.is_some() {
+                    return Ok(Some("  subscription and environment check is already running...".into()));
+                }
+                let (agents, repo, git) = (self.agents.clone(), self.s.repo.clone(), self.s.git);
+                self.doctor_job = Some(std::thread::spawn(move || crate::doctor::shell_report(&agents, &repo, git)));
+                Some("  checking subscriptions, billing hygiene, and environment...".into())
+            }
             Cmd::UpdateCheck => {
                 self.pending = None;
                 self.recheck = true;
@@ -5233,7 +5310,7 @@ pub fn run(start: Start) -> ExitCode {
         // Job events arrive on a channel, not as terminal input, so the poll timeout is how late one is shown: 25 ms
         // while jobs run (a pump is a few microseconds; redraws still happen only when something changed). Every event
         // already queued is taken before the next redraw.
-        let wait = if !app.streams.is_empty() { 8 } else if app.s.running() > 0 || app.toast.is_some() || !app.plans.is_empty() || app.listing.is_some() { 25 } else { 250 };
+        let wait = if !app.streams.is_empty() { 16 } else if app.s.running() > 0 || app.toast.is_some() || !app.plans.is_empty() || app.listing.is_some() || app.doctor_job.is_some() { 25 } else { 250 };
         if event::poll(Duration::from_millis(wait)).unwrap_or(false) {
             loop {
                 match event::read() {
@@ -5297,6 +5374,7 @@ pub fn run(start: Start) -> ExitCode {
         }
         dirty |= app.release_done();
         dirty |= app.models_done();
+        dirty |= app.doctor_done();
         let asking = app.s.pending().map(|(_, p)| p.id.clone());
         if asking != app.asked.as_ref().map(|(id, _)| id.clone()) {
             app.asked = asking.map(|id| (id, Instant::now()));

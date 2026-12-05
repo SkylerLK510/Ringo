@@ -4,6 +4,7 @@ These are correctness tests, not performance observations or an RRSI campaign.
 Subprocess scheduling is mocked only in the measurement-runner cases; release
 cases launch real fresh Python processes against a local fixture backend.
 """
+import pathsetup  # noqa: F401
 import contextlib
 import copy
 import io

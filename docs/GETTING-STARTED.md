@@ -47,6 +47,24 @@ checkout, set `RINGO_HOME` to its new absolute path.
 - **Build failure:** update to stable Rust, check that Cargo and git are on your
   `PATH`, and include the compiler error when [reporting a problem](https://github.com/SkylerLK510/Ringo/issues/new/choose).
 
+## Use a prebuilt binary
+
+The [latest GitHub release](https://github.com/SkylerLK510/Ringo/releases/tag/latest)
+offers binaries for Apple Silicon macOS, x86-64 Linux and x86-64 Windows.
+Download the archive for your platform, verify its SHA-256 against the release's
+`SHA256SUMS.txt`, and extract the binary into a directory on your `PATH`.
+
+For pipelines, get the Ringo source at the commit listed in the release notes.
+Set the `RINGO_HOME` environment variable to the absolute path of that source
+directory so the binary can find its prompts, plans and Python runtime. Install
+Python and sign in to an agent as described above. This route uses the published
+binary and skips the Rust build.
+
+When you update a prebuilt binary, use `ringo --version` to identify the installed
+commit. Update your Ringo source to that commit or point `RINGO_HOME` to a matching
+source directory before running pipelines. The binary updater replaces the executable
+and leaves your source directory in place.
+
 ## Use the Python CLI
 
 The Python runtime uses only the standard library. You need:

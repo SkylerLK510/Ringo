@@ -1,4 +1,5 @@
 """Portable fixtures shared by the tests: fake command-line programs, and what this platform's file system allows."""
+import pathsetup  # noqa: F401
 import os
 import sys
 import tempfile

@@ -1,4 +1,5 @@
 """Bounded revision, execution integrity and failure checks, using offline fixtures."""
+import pathsetup  # noqa: F401
 import json
 import os
 import shutil
@@ -9,7 +10,7 @@ import time
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src' / 'ringo'))
 import harness
 import workflow
 from unittest import mock

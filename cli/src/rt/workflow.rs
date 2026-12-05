@@ -2670,7 +2670,7 @@ pub fn run_with_progress(
 ) -> Result<Value> {
     let call_fn = call_fn.cloned().unwrap_or_else(CallFn::real);
     let started = std::time::Instant::now();
-    let here = py::realpath(&crate::ringo_home())?;
+    let here = py::realpath(&crate::runtime_home())?;
     let spec = load_spec_with(spec_path, overrides)?;
     let out = harness::outside_repo(out, "workflow run")?;
     let accounting = std::sync::Arc::new(harness::Run::new_with_options(Some(&out), spec.get("max_cost"), spec.get("unpriced_call_usd"), spec.get("max_tokens"), Some(&Value::from(3)))?);
