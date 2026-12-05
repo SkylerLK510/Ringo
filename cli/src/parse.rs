@@ -25,8 +25,12 @@ impl Tokens {
     }
     /// What was added since `before`, a total the same conversation reported earlier.
     pub fn since(self, before: Tokens) -> Tokens {
-        Tokens { input: self.input.saturating_sub(before.input), cache_write: self.cache_write.saturating_sub(before.cache_write),
-                 cache_read: self.cache_read.saturating_sub(before.cache_read), output: self.output.saturating_sub(before.output) }
+        Tokens {
+            input: self.input.saturating_sub(before.input),
+            cache_write: self.cache_write.saturating_sub(before.cache_write),
+            cache_read: self.cache_read.saturating_sub(before.cache_read),
+            output: self.output.saturating_sub(before.output),
+        }
     }
 }
 
@@ -50,7 +54,10 @@ pub enum Note {
     /// The id that resumes this conversation.
     Session(String),
     /// What the agent (node None) or one of its subagents is doing now.
-    Activity { node: Option<String>, text: String },
+    Activity {
+        node: Option<String>,
+        text: String,
+    },
     /// A line for the job's log, shown as it is.
     Log(String),
     /// The agent's own words: its reply, as markdown.
@@ -62,9 +69,18 @@ pub enum Note {
     Step(String),
     /// A step that only looked (read a file, searched, listed a folder) and went through: the shell counts these
     /// instead of giving each a line. `kind` is read, search or list; `text` is the step as a log line.
-    Looked { kind: &'static str, text: String },
-    Subagent { id: String, label: String },
-    SubagentEnd { id: String, ok: bool },
+    Looked {
+        kind: &'static str,
+        text: String,
+    },
+    Subagent {
+        id: String,
+        label: String,
+    },
+    SubagentEnd {
+        id: String,
+        ok: bool,
+    },
     Tokens(Tokens),
     /// The conversation's running total where a turn's own count is not reported (Claude Code before 2.1.316 on a
     /// resumed session): the job counts what it adds to the total before it.
@@ -102,7 +118,10 @@ pub enum Note {
     /// A control request Ringo does not serve (its id): it is refused at once, so the turn never waits on it.
     Unserved(String),
     /// Codex: the thread and the turn now running, which a `turn/steer` names.
-    Turn { thread: String, turn: String },
+    Turn {
+        thread: String,
+        turn: String,
+    },
     /// Codex refused the owner's nth line for the running turn (it had ended): the line goes next instead.
     Refused(usize),
     /// Claude's `rate_limit_event` (its `rate_limit_info`): how much of the owner's plan is used, for /usage.
@@ -247,8 +266,12 @@ pub fn fmt_tokens(n: u64) -> String {
 /// turn's cache reads past its input were dropped: one turn's 3.6M were counted as 249k.) Thinking is part of
 /// `output_tokens`.
 fn agy_tokens(usage: &Value) -> Tokens {
-    Tokens { input: u(usage, "input_tokens"), cache_read: u(usage, "cache_read_tokens"), cache_write: 0,
-             output: u(usage, "output_tokens") }
+    Tokens {
+        input: u(usage, "input_tokens"),
+        cache_read: u(usage, "cache_read_tokens"),
+        cache_write: 0,
+        output: u(usage, "output_tokens"),
+    }
 }
 
 pub fn short(text: &str, n: usize) -> String {
@@ -264,12 +287,22 @@ pub fn short(text: &str, n: usize) -> String {
 /// a runtime's footer. A Node trace puts its error first with `at …` frames under it and its version last; a Python
 /// traceback puts the exception last, under its `File …` frames; a Rust panic puts its message above a backtrace note.
 pub fn stderr_gist(text: &str) -> Option<String> {
-    let noise = |l: &str| l.starts_with("at ") || l.starts_with("File \"") || l.starts_with("Traceback (")
-        || l.starts_with("Node.js v") || l.starts_with("note: run with `RUST_BACKTRACE") || l.starts_with("(Use `node --trace")
-        || l.starts_with("note: Some details are omitted") || l.chars().all(|c| matches!(c, '^' | '~' | ' '));
+    let noise = |l: &str| {
+        l.starts_with("at ")
+            || l.starts_with("File \"")
+            || l.starts_with("Traceback (")
+            || l.starts_with("Node.js v")
+            || l.starts_with("note: run with `RUST_BACKTRACE")
+            || l.starts_with("(Use `node --trace")
+            || l.starts_with("note: Some details are omitted")
+            || l.chars().all(|c| matches!(c, '^' | '~' | ' '))
+    };
     // a Rust backtrace (RUST_BACKTRACE set) is its heading, numbered frames and their `at` lines: skipped as a block,
     // so neither a frame nor the footer stands for the panic above it, and a line after it still counts
-    let frame = |l: &str| l.split_once(": ").is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let frame = |l: &str| {
+        l.split_once(": ")
+            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
     let mut trace = false;
     let mut kept: Vec<&str> = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -295,11 +328,7 @@ fn format_thinking(buf: &str) -> String {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let latest = buf
-        .lines()
-        .rev()
-        .map(clean_line)
-        .find(|l| !l.is_empty());
+    let latest = buf.lines().rev().map(clean_line).find(|l| !l.is_empty());
     match latest {
         Some(line) => format!("thinking · {}", short(&line, 72)),
         None => "thinking".into(),
@@ -325,14 +354,21 @@ fn outcome(tool: &str, result: &Value, ok: bool) -> String {
     let lines = |what: &str| format!(" · {n} {what}{}", if n == 1 { "" } else { "s" });
     match tool {
         _ if !ok => format!(" · {}", short(&text, 120)),
-        "Grep" | "Glob" if first.starts_with("Found ") || first.starts_with("No ") => match first.split_once(" limit: ") {
-            // "Found 50 files limit: 50, offset: 0": the search stopped at its limit
-            Some((found, limit)) => format!(" · {found} (limit {})", limit.split(',').next().unwrap_or(limit)),
-            None => format!(" · {}", short(first, 60)),
-        },
+        "Grep" | "Glob" if first.starts_with("Found ") || first.starts_with("No ") => {
+            match first.split_once(" limit: ") {
+                // "Found 50 files limit: 50, offset: 0": the search stopped at its limit
+                Some((found, limit)) => format!(" · {found} (limit {})", limit.split(',').next().unwrap_or(limit)),
+                None => format!(" · {}", short(first, 60)),
+            }
+        }
         "Grep" => lines("line"),
         "Glob" => lines("file"),
-        "Read" if result.get("content").and_then(Value::as_array).is_some_and(|p| p.iter().any(|p| s(p, "type") == "image")) => {
+        "Read"
+            if result
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|p| p.iter().any(|p| s(p, "type") == "image")) =>
+        {
             " · image".into()
         }
         "Read" => lines("line"),
@@ -362,12 +398,22 @@ const NEW_FILE_PREVIEW: usize = 4;
 /// at most `limit` of them and a count of the rest.
 fn preview(rows: &[(char, String)], limit: usize) -> String {
     let shown = &rows[..rows.len().min(limit)];
-    let indent = shown.iter().filter(|(_, l)| !l.trim().is_empty())
-        .map(|(_, l)| l.len() - l.trim_start().len()).min().unwrap_or(0);
-    let mut out: String = shown.iter().map(|(sign, l)| format!("\n{sign} {}", l.get(indent..).unwrap_or(l.trim_start())))
+    let indent = shown
+        .iter()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(_, l)| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    let mut out: String = shown
+        .iter()
+        .map(|(sign, l)| format!("\n{sign} {}", l.get(indent..).unwrap_or(l.trim_start())))
         .collect();
     if rows.len() > limit {
-        out += &format!("\n… {} more line{}", rows.len() - limit, if rows.len() - limit == 1 { "" } else { "s" });
+        out += &format!(
+            "\n… {} more line{}",
+            rows.len() - limit,
+            if rows.len() - limit == 1 { "" } else { "s" }
+        );
     }
     out
 }
@@ -378,24 +424,34 @@ fn preview(rows: &[(char, String)], limit: usize) -> String {
 fn edit_rows(old: &str, new: &str) -> Vec<(char, String)> {
     let (o, n): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
     let head = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
-    let tail = o[head..].iter().rev().zip(n[head..].iter().rev()).take_while(|(a, b)| a == b).count();
-    o[head..o.len() - tail].iter().map(|l| ('-', l.to_string()))
-        .chain(n[head..n.len() - tail].iter().map(|l| ('+', l.to_string()))).collect()
+    let tail = o[head..]
+        .iter()
+        .rev()
+        .zip(n[head..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    o[head..o.len() - tail]
+        .iter()
+        .map(|l| ('-', l.to_string()))
+        .chain(n[head..n.len() - tail].iter().map(|l| ('+', l.to_string())))
+        .collect()
 }
 
 /// A unified diff's changed lines (Codex's file changes): its `---`/`+++` file lines are skipped only before the first
 /// hunk, so a changed line whose text starts with `--` or `++` (a SQL comment, `++i`) still counts.
 fn diff_rows(diff: &str) -> Vec<(char, String)> {
     let mut in_hunk = false;
-    diff.lines().filter_map(|l| {
-        in_hunk |= l.starts_with("@@");
-        match l.as_bytes().first() {
-            _ if !in_hunk && (l.starts_with("+++") || l.starts_with("---")) => None,
-            Some(b'+') => Some(('+', l[1..].to_string())),
-            Some(b'-') => Some(('-', l[1..].to_string())),
-            _ => None,
-        }
-    }).collect()
+    diff.lines()
+        .filter_map(|l| {
+            in_hunk |= l.starts_with("@@");
+            match l.as_bytes().first() {
+                _ if !in_hunk && (l.starts_with("+++") || l.starts_with("---")) => None,
+                Some(b'+') => Some(('+', l[1..].to_string())),
+                Some(b'-') => Some(('-', l[1..].to_string())),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// An edit's step: its file and how many lines went and came (`+3 −1`), with the changed lines under it.
@@ -404,13 +460,24 @@ fn edit_step(file: &str, rows: &[(char, String)]) -> (String, String) {
         return (format!("Edit {file}"), String::new()); // an agent that does not say what changed
     }
     let added = rows.iter().filter(|(sign, _)| *sign == '+').count();
-    (format!("Edit {file} · +{added} −{}", rows.len() - added), preview(rows, PREVIEW))
+    (
+        format!("Edit {file} · +{added} −{}", rows.len() - added),
+        preview(rows, PREVIEW),
+    )
 }
 
 /// A shell command as Codex runs it (`/bin/zsh -lc 'ls'`), without the shell around it.
 fn bare_command(command: &str) -> &str {
-    let inner = ["/bin/zsh -lc ", "/bin/bash -lc ", "/bin/sh -c ", "bash -lc ", "zsh -lc "].iter()
-        .find_map(|shell| command.strip_prefix(shell)).unwrap_or(command);
+    let inner = [
+        "/bin/zsh -lc ",
+        "/bin/bash -lc ",
+        "/bin/sh -c ",
+        "bash -lc ",
+        "zsh -lc ",
+    ]
+    .iter()
+    .find_map(|shell| command.strip_prefix(shell))
+    .unwrap_or(command);
     match (inner.strip_prefix('\''), inner.strip_suffix('\'')) {
         (Some(_), Some(_)) if inner.len() >= 2 => &inner[1..inner.len() - 1],
         _ => inner,
@@ -426,16 +493,50 @@ impl Parser {
             return None;
         }
         self.refused = true;
-        Some(Note::Log("a read there was refused (Operation not permitted, macOS's privacy protection on a Mac): what \
-                        it could not read may still be there".into()))
+        Some(Note::Log(
+            "a read there was refused (Operation not permitted, macOS's privacy protection on a Mac): what \
+                        it could not read may still be there"
+                .into(),
+        ))
     }
 
     pub fn new(style: Style) -> Parser {
-        Parser { style, line_number: 0, reply: String::new(), failure: None, completed: 0, subagents: Vec::new(), calls: Vec::new(),
-                 seen: Vec::new(), compacted: false, refused: false, turn: None, thread: String::new(), usage: Value::Null,
-                 writes: Vec::new(), counted: false, steered: 0, answered: false, heard: false, writing: None,
-                 total: Tokens::default(), turn_id: String::new(), init: false, sends_turn: false, turn_sent: false,
-                 acked: false, clock: Clock::now(), retrying: None, retry_last: String::new(), rate_limits: Value::Null, limit: None, effort_default: None, lost_seen: false, resumed: false, thought: String::new() }
+        Parser {
+            style,
+            line_number: 0,
+            reply: String::new(),
+            failure: None,
+            completed: 0,
+            subagents: Vec::new(),
+            calls: Vec::new(),
+            seen: Vec::new(),
+            compacted: false,
+            refused: false,
+            turn: None,
+            thread: String::new(),
+            usage: Value::Null,
+            writes: Vec::new(),
+            counted: false,
+            steered: 0,
+            answered: false,
+            heard: false,
+            writing: None,
+            total: Tokens::default(),
+            turn_id: String::new(),
+            init: false,
+            sends_turn: false,
+            turn_sent: false,
+            acked: false,
+            clock: Clock::now(),
+            retrying: None,
+            retry_last: String::new(),
+            rate_limits: Value::Null,
+            limit: None,
+            effort_default: None,
+            lost_seen: false,
+            resumed: false,
+            thought: String::new(),
+        }
     }
 
     /// A Codex parser that sends `turn` (a turn/start request without its threadId) once the thread is known.
@@ -519,7 +620,13 @@ impl Parser {
         if self.style == Style::Plain {
             self.reply.push_str(line);
             self.reply.push('\n');
-            return vec![Note::Log(line.to_string()), Note::Activity { node: None, text: "writing".into() }];
+            return vec![
+                Note::Log(line.to_string()),
+                Note::Activity {
+                    node: None,
+                    text: "writing".into(),
+                },
+            ];
         }
         let event: Value = match serde_json::from_str(line) {
             Ok(v @ Value::Object(_)) => v,
@@ -527,7 +634,11 @@ impl Parser {
             _ => {
                 const PREVIEW_CHARS: usize = 96;
                 let mut chars = line.chars();
-                let preview: String = chars.by_ref().take(PREVIEW_CHARS).flat_map(char::escape_default).collect();
+                let preview: String = chars
+                    .by_ref()
+                    .take(PREVIEW_CHARS)
+                    .flat_map(char::escape_default)
+                    .collect();
                 let suffix = if chars.next().is_some() { "…" } else { "" };
                 let adapter = match self.style {
                     Style::Claude => "claude",
@@ -535,7 +646,10 @@ impl Parser {
                     Style::Agy => "agy",
                     _ => unreachable!("plain and trace streams are handled above"),
                 };
-                return self.fail(format!("{adapter} line {} is not a JSON event: \"{preview}{suffix}\"", self.line_number));
+                return self.fail(format!(
+                    "{adapter} line {} is not a JSON event: \"{preview}{suffix}\"",
+                    self.line_number
+                ));
             }
         };
         match self.style {
@@ -569,8 +683,11 @@ impl Parser {
         let method = s(m, "method");
         if let Some(id) = m.get("id") {
             if !method.is_empty() {
-                self.writes.push(serde_json::json!({"id": id, "error": {"code": -32601,
-                    "message": "Ringo does not serve this request"}}).to_string());
+                self.writes.push(
+                    serde_json::json!({"id": id, "error": {"code": -32601,
+                    "message": "Ringo does not serve this request"}})
+                    .to_string(),
+                );
                 return vec![Note::Log(format!("refused codex's {method} request"))];
             }
             if id.as_u64().is_some_and(|id| id >= STEER_ID) {
@@ -582,7 +699,10 @@ impl Parser {
                 };
             }
             if let Some(e) = m.get("error") {
-                return self.fail(format!("codex: {}", short(e.get("message").and_then(Value::as_str).unwrap_or("an error"), 200)));
+                return self.fail(format!(
+                    "codex: {}",
+                    short(e.get("message").and_then(Value::as_str).unwrap_or("an error"), 200)
+                ));
             }
             // Ringo asks three things (1 initialize, 2 the thread, 3 the turn), each once: an answer that repeats, or
             // that answers a request never made, is a replay or a confused stream, and the turn fails closed.
@@ -590,26 +710,44 @@ impl Parser {
                 if !self.thread.is_empty() {
                     return self.fail("codex: the thread was answered twice".into());
                 }
-                self.thread = m.pointer("/result/thread/id").and_then(Value::as_str).unwrap_or("").to_string();
+                self.thread = m
+                    .pointer("/result/thread/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 if self.thread.is_empty() {
                     return self.fail("codex: the thread answer names no thread".into());
                 }
-                let model = m.pointer("/result/model").and_then(Value::as_str).filter(|m| !m.is_empty());
+                let model = m
+                    .pointer("/result/model")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.is_empty());
                 let mut told = Vec::new();
                 if let Some(mut turn) = self.turn.take() {
                     turn["params"]["threadId"] = self.thread.clone().into();
-                    if turn["params"].get("effort").is_none() && let Some(default) = &self.effort_default {
+                    if turn["params"].get("effort").is_none()
+                        && let Some(default) = &self.effort_default
+                    {
                         match default(model) {
                             Some(effort) => turn["params"]["effort"] = effort.into(),
-                            None => told.push(Note::Log("could not tell which reasoning effort this thread would use, so \
-                                                         none is sent: it keeps the one an earlier turn set".into())),
+                            None => told.push(Note::Log(
+                                "could not tell which reasoning effort this thread would use, so \
+                                                         none is sent: it keeps the one an earlier turn set"
+                                    .into(),
+                            )),
                         }
                     }
                     self.writes.push(turn.to_string());
                     self.turn_sent = true;
                 }
-                return [Some(Note::Session(self.thread.clone())), model.map(|m| Note::Model(m.to_string()))].into_iter().flatten()
-                    .chain(told).collect();
+                return [
+                    Some(Note::Session(self.thread.clone())),
+                    model.map(|m| Note::Model(m.to_string())),
+                ]
+                .into_iter()
+                .flatten()
+                .chain(told)
+                .collect();
             }
             if id.as_u64() == Some(3) {
                 if self.thread.is_empty() || self.turn.is_some() {
@@ -627,7 +765,10 @@ impl Parser {
                     return self.fail("codex: the turn answer names another turn than its completion".into());
                 }
                 self.turn_id = turn.to_string();
-                return vec![Note::Turn { thread: self.thread.clone(), turn: turn.to_string() }];
+                return vec![Note::Turn {
+                    thread: self.thread.clone(),
+                    turn: turn.to_string(),
+                }];
             }
             if id.as_u64() != Some(1) {
                 return self.fail(format!("codex: an answer to a request never made (id {id})"));
@@ -636,18 +777,29 @@ impl Parser {
                 return self.fail("codex: initialize was answered twice".into());
             }
             // `userAgent` is "codex_cli_rs/0.170.0 (Ubuntu 22.04; x86_64) ...": the version follows the first slash
-            return match m.pointer("/result/userAgent").and_then(Value::as_str).and_then(version_of) {
+            return match m
+                .pointer("/result/userAgent")
+                .and_then(Value::as_str)
+                .and_then(version_of)
+            {
                 Some(version) => vec![Note::CliVersion(version)],
                 None => Vec::new(),
             };
         }
         let p = m.get("params").unwrap_or(&NULL);
         // The main thread's own: a subagent's thread reports through its parent's collab items.
-        if !self.thread.is_empty() && p.get("threadId").and_then(Value::as_str).is_some_and(|t| t != self.thread) {
+        if !self.thread.is_empty()
+            && p.get("threadId")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t != self.thread)
+        {
             return Vec::new();
         }
         // Any event but a retry's error (or a warning, or the plan's numbers) is progress, and ends a run of retries.
-        if !matches!(method, "error" | "warning" | "configWarning" | "account/rateLimits/updated") {
+        if !matches!(
+            method,
+            "error" | "warning" | "configWarning" | "account/rateLimits/updated"
+        ) {
             self.retrying = None;
         }
         let item = p.get("item").unwrap_or(&NULL);
@@ -677,7 +829,9 @@ impl Parser {
                 }
                 notes.push(activity(format_thinking(&self.thought)));
             }
-            ("item/started", "commandExecution") => notes.push(activity(format!("$ {}", short(bare_command(s(item, "command")), 80)))),
+            ("item/started", "commandExecution") => {
+                notes.push(activity(format!("$ {}", short(bare_command(s(item, "command")), 80))))
+            }
             ("item/completed", "commandExecution") => {
                 notes.extend(self.refused(item));
                 // One line once it ran: the command, and its exit code when it failed.
@@ -689,37 +843,66 @@ impl Parser {
                 };
                 // Codex says what a command did (read a file, searched, listed a folder): a command that only looked,
                 // and went through, is counted as Claude's reads and searches are.
-                let actions = item.get("commandActions").and_then(Value::as_array).cloned().unwrap_or_default();
-                let looks: Vec<Note> = actions.iter().filter_map(|a| {
-                    let (kind, what) = match s(a, "type") {
-                        "read" => ("read", s(a, "name")),
-                        "search" => ("search", s(a, "query")),
-                        "listFiles" => ("list", s(a, "path")),
-                        _ => return None,
-                    };
-                    Some(Note::Looked { kind, text: format!("{kind} {}", short(what, 120)) })
-                }).collect();
+                let actions = item
+                    .get("commandActions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let looks: Vec<Note> = actions
+                    .iter()
+                    .filter_map(|a| {
+                        let (kind, what) = match s(a, "type") {
+                            "read" => ("read", s(a, "name")),
+                            "search" => ("search", s(a, "query")),
+                            "listFiles" => ("list", s(a, "path")),
+                            _ => return None,
+                        };
+                        Some(Note::Looked {
+                            kind,
+                            text: format!("{kind} {}", short(what, 120)),
+                        })
+                    })
+                    .collect();
                 if how.is_empty() && !actions.is_empty() && looks.len() == actions.len() {
                     notes.extend(looks);
                 } else {
                     let mark = if how.is_empty() { "" } else { FAILED };
-                    notes.push(Note::Step(format!("{mark}$ {}{how}", short(bare_command(s(item, "command")), 300))));
+                    notes.push(Note::Step(format!(
+                        "{mark}$ {}{how}",
+                        short(bare_command(s(item, "command")), 300)
+                    )));
                     notes.push(Note::Ran);
                 }
                 // The files a command that went through read: the turn's working set.
                 if how.is_empty() {
-                    notes.extend(actions.iter().filter(|a| s(a, "type") == "read" && !s(a, "path").is_empty())
-                        .map(|a| Note::Read(s(a, "path").to_string())));
+                    notes.extend(
+                        actions
+                            .iter()
+                            .filter(|a| s(a, "type") == "read" && !s(a, "path").is_empty())
+                            .map(|a| Note::Read(s(a, "path").to_string())),
+                    );
                 }
             }
             ("item/started" | "item/completed", "fileChange") => {
-                let changes = item.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
-                let names = changes.iter().map(|c| base_name(s(c, "path"))).collect::<Vec<_>>().join(", ");
+                let changes = item
+                    .get("changes")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let names = changes
+                    .iter()
+                    .map(|c| base_name(s(c, "path")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 if method == "item/started" {
                     notes.push(activity(format!("editing {names}")));
                     notes.extend(changes.iter().map(|c| Note::Touched(s(c, "path").to_string())));
                 } else if matches!(s(item, "status"), "failed" | "declined") || changes.is_empty() {
-                    let mark = if matches!(s(item, "status"), "failed" | "declined") { FAILED } else { "" };
+                    let mark = if matches!(s(item, "status"), "failed" | "declined") {
+                        FAILED
+                    } else {
+                        ""
+                    };
                     notes.push(Note::Step(format!("{mark}edit {names}").trim_end().to_string()));
                 } else {
                     // each file's step with its changed lines, from the change's diff
@@ -729,12 +912,19 @@ impl Parser {
                             Some("delete") => (format!("Delete {name}"), String::new()),
                             Some("add") => {
                                 // a new file's content as it is, unless it opens as a diff does
-                                let rows: Vec<(char, String)> = match diff.starts_with("--- ") || diff.starts_with("@@") {
+                                let rows: Vec<(char, String)> = match diff.starts_with("--- ") || diff.starts_with("@@")
+                                {
                                     true => diff_rows(diff),
                                     false => diff.lines().map(|l| ('+', l.to_string())).collect(),
                                 };
-                                (format!("Write {name} · {} line{}", rows.len(), if rows.len() == 1 { "" } else { "s" }),
-                                 preview(&rows, NEW_FILE_PREVIEW))
+                                (
+                                    format!(
+                                        "Write {name} · {} line{}",
+                                        rows.len(),
+                                        if rows.len() == 1 { "" } else { "s" }
+                                    ),
+                                    preview(&rows, NEW_FILE_PREVIEW),
+                                )
                             }
                             _ => edit_step(name, &diff_rows(diff)),
                         };
@@ -751,7 +941,9 @@ impl Parser {
                 notes.push(Note::Step(format!("{mark}{}.{}", s(item, "server"), s(item, "tool"))));
             }
             ("item/started", "webSearch") => notes.push(activity(format!("search {}", short(s(item, "query"), 60)))),
-            ("item/completed", "webSearch") => notes.push(Note::Step(format!("search {}", short(s(item, "query"), 120)))),
+            ("item/completed", "webSearch") => {
+                notes.push(Note::Step(format!("search {}", short(s(item, "query"), 120))))
+            }
             ("item/completed", "collabAgentToolCall") => notes.extend(self.codex_subagents(item)),
             ("item/started", "contextCompaction") => notes.push(activity("compacting the conversation".into())),
             ("item/completed", "contextCompaction") => {
@@ -777,22 +969,32 @@ impl Parser {
             // is ignored with a note: the last good count stays, and a missing count stays unknown, not zero.
             ("thread/tokenUsage/updated", _) => {
                 let total = p.pointer("/tokenUsage/total").cloned().unwrap_or_default();
-                let whole = ["inputTokens", "outputTokens"].iter().all(|k| total.get(k).and_then(Value::as_u64).is_some());
-                let behind = ["inputTokens", "outputTokens"].iter().any(|k| u(&total, k) < u(&self.usage, k));
+                let whole = ["inputTokens", "outputTokens"]
+                    .iter()
+                    .all(|k| total.get(k).and_then(Value::as_u64).is_some());
+                let behind = ["inputTokens", "outputTokens"]
+                    .iter()
+                    .any(|k| u(&total, k) < u(&self.usage, k));
                 if !whole || behind {
                     return vec![Note::Log("ignored a token count that is malformed or went down".into())];
                 }
                 // each model call of this turn reports a new total; a repeated one is the same call, and one before
                 // the turn is known, or tagged with another turn, is a resumed thread's replay of its last turn
                 let tagged = p.get("turnId").and_then(Value::as_str);
-                if total != self.usage && p.pointer("/tokenUsage/last").is_some() && !self.turn_id.is_empty()
-                    && tagged.is_none_or(|t| t == self.turn_id) {
+                if total != self.usage
+                    && p.pointer("/tokenUsage/last").is_some()
+                    && !self.turn_id.is_empty()
+                    && tagged.is_none_or(|t| t == self.turn_id)
+                {
                     notes.push(Note::Call);
-                    notes.push(Note::CallInput(p.pointer("/tokenUsage/last").map_or(0, |last| u(last, "inputTokens"))));
+                    notes.push(Note::CallInput(
+                        p.pointer("/tokenUsage/last").map_or(0, |last| u(last, "inputTokens")),
+                    ));
                 }
                 self.usage = total;
                 notes.push(Note::Live(self.thread_tokens()));
-                if let Some(last) = p.pointer("/tokenUsage/last") { // the latest call alone; its input counts the cached part
+                if let Some(last) = p.pointer("/tokenUsage/last") {
+                    // the latest call alone; its input counts the cached part
                     notes.push(Note::Context(u(last, "inputTokens") + u(last, "outputTokens")));
                 }
             }
@@ -802,7 +1004,9 @@ impl Parser {
                 // turn than the acknowledged one (one naming no turn contradicts nothing and counts, as it always did). Codex may complete a turn before answering its turn/start: that
                 // completion counts, and the turn id it names (if any) must match the answer that follows.
                 let other = s(p.get("turn").unwrap_or(&NULL), "id");
-                if (self.sends_turn && !self.turn_sent) || (!self.turn_id.is_empty() && !other.is_empty() && other != self.turn_id) {
+                if (self.sends_turn && !self.turn_sent)
+                    || (!self.turn_id.is_empty() && !other.is_empty() && other != self.turn_id)
+                {
                     return vec![Note::Log("ignored a completion that is not this turn's".into())];
                 }
                 if self.turn_id.is_empty() && !other.is_empty() && self.completed == 0 {
@@ -837,7 +1041,11 @@ impl Parser {
                 return self.codex_failure(&error, "an error");
             }
             ("warning" | "configWarning", _) => {
-                let text = p.get("message").or_else(|| p.get("summary")).and_then(Value::as_str).unwrap_or("");
+                let text = p
+                    .get("message")
+                    .or_else(|| p.get("summary"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 notes.push(Note::Log(format!("warning: {}", short(text, 200))));
             }
             _ => {}
@@ -867,19 +1075,36 @@ impl Parser {
             _ if message.contains("hit your usage limit") => Some(LimitKind::Usage),
             _ => None,
         };
-        let Some(kind) = kind else { return self.fail(format!("codex: {}", short(message, 200))) };
+        let Some(kind) = kind else {
+            return self.fail(format!("codex: {}", short(message, 200)));
+        };
         let (now, offset) = (self.clock.unix, limits::local_offset(self.clock.unix));
-        let resets_at = (kind != LimitKind::Overloaded).then(|| {
-            limits::codex_reset_from_snapshot(&self.rate_limits, now).or_else(|| limits::codex_reset_from_text(message, now, offset))
-        }).flatten();
-        self.limit_hit(Limit { agent: "codex", kind, resets_at, message: short(message, 200) })
+        let resets_at = (kind != LimitKind::Overloaded)
+            .then(|| {
+                limits::codex_reset_from_snapshot(&self.rate_limits, now)
+                    .or_else(|| limits::codex_reset_from_text(message, now, offset))
+            })
+            .flatten();
+        self.limit_hit(Limit {
+            agent: "codex",
+            kind,
+            resets_at,
+            message: short(message, 200),
+        })
     }
 
     /// A limit the turn ran into: told to the job, and the turn fails with it said plainly.
     fn limit_hit(&mut self, limit: Limit) -> Vec<Note> {
-        let limit = match &self.limit { Some(before) => before.refined_by(limit), None => limit };
+        let limit = match &self.limit {
+            Some(before) => before.refined_by(limit),
+            None => limit,
+        };
         self.limit = Some(limit.clone());
-        let reason = format!("{}: {}", limit.agent, limit.describe_at(self.clock.unix, limits::local_offset(self.clock.unix)));
+        let reason = format!(
+            "{}: {}",
+            limit.agent,
+            limit.describe_at(self.clock.unix, limits::local_offset(self.clock.unix))
+        );
         let mut notes = vec![Note::Limit(limit)];
         notes.extend(self.fail(reason));
         notes
@@ -888,7 +1113,10 @@ impl Parser {
     /// The Codex thread's usage so far, as the turn's count (the runner takes off what earlier turns had used).
     fn codex_tokens(&mut self) -> Note {
         self.counted = true;
-        if !["inputTokens", "outputTokens"].iter().all(|k| self.usage.get(k).and_then(Value::as_u64).is_some()) {
+        if !["inputTokens", "outputTokens"]
+            .iter()
+            .all(|k| self.usage.get(k).and_then(Value::as_u64).is_some())
+        {
             return Note::Uncounted;
         }
         Note::Tokens(self.thread_tokens())
@@ -898,8 +1126,12 @@ impl Parser {
     fn thread_tokens(&self) -> Tokens {
         let usage = &self.usage;
         let cached = u(usage, "cachedInputTokens").min(u(usage, "inputTokens"));
-        Tokens { input: u(usage, "inputTokens") - cached, cache_read: cached,
-                 cache_write: u(usage, "cacheWriteInputTokens"), output: u(usage, "outputTokens") }
+        Tokens {
+            input: u(usage, "inputTokens") - cached,
+            cache_read: cached,
+            cache_write: u(usage, "cacheWriteInputTokens"),
+            output: u(usage, "outputTokens"),
+        }
     }
 
     /// What the stream left unsaid when it ended: a Codex turn that failed or was stopped before turn/completed still
@@ -914,20 +1146,37 @@ impl Parser {
     /// Codex's multi-agent tool calls: spawned agents become subagent nodes, their states update them.
     fn codex_subagents(&mut self, item: &Value) -> Vec<Note> {
         let mut notes = Vec::new();
-        for id in item.get("receiverThreadIds").and_then(Value::as_array).into_iter().flatten() {
+        for id in item
+            .get("receiverThreadIds")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             let id = id.as_str().unwrap_or("").to_string();
             if !id.is_empty() && !self.subagents.contains(&id) {
                 self.subagents.push(id.clone());
-                notes.push(Note::Subagent { id, label: short(s(item, "prompt"), 50) });
+                notes.push(Note::Subagent {
+                    id,
+                    label: short(s(item, "prompt"), 50),
+                });
             }
         }
         if let Some(states) = item.get("agentsStates").and_then(Value::as_object) {
             for (id, state) in states {
                 let status = s(state, "status");
                 match status {
-                    "completed" | "shutdown" => notes.push(Note::SubagentEnd { id: id.clone(), ok: true }),
-                    "errored" | "notFound" | "interrupted" => notes.push(Note::SubagentEnd { id: id.clone(), ok: false }),
-                    _ => notes.push(Note::Activity { node: Some(id.clone()), text: status.to_string() }),
+                    "completed" | "shutdown" => notes.push(Note::SubagentEnd {
+                        id: id.clone(),
+                        ok: true,
+                    }),
+                    "errored" | "notFound" | "interrupted" => notes.push(Note::SubagentEnd {
+                        id: id.clone(),
+                        ok: false,
+                    }),
+                    _ => notes.push(Note::Activity {
+                        node: Some(id.clone()),
+                        text: status.to_string(),
+                    }),
                 }
             }
         }
@@ -941,7 +1190,9 @@ impl Parser {
             ("system", "init") => {
                 let source = s(e, "apiKeySource");
                 if !source.is_empty() && source != "none" {
-                    return self.fail(format!("claude is using an API key ({source}), not the subscription login"));
+                    return self.fail(format!(
+                        "claude is using an API key ({source}), not the subscription login"
+                    ));
                 }
                 notes.push(Note::Session(s(e, "session_id").to_string()));
                 if !s(e, "claude_code_version").is_empty() && parent.is_none() {
@@ -955,11 +1206,17 @@ impl Parser {
             // Claude Code 2.1.316 says each model request, then thinking's size about once a second (a 12 s think
             // otherwise read "starting" until it ended). Neither changes any tokens.
             ("system", "status") if s(e, "status") == "requesting" && parent.is_none() => {
-                notes.push(Note::Activity { node: None, text: "thinking".into() });
+                notes.push(Note::Activity {
+                    node: None,
+                    text: "thinking".into(),
+                });
             }
             // a compaction takes a minute or more (82 s at 171k tokens, Claude Code 2.1.317), so the row says so
             ("system", "status") if s(e, "status") == "compacting" && parent.is_none() => {
-                notes.push(Note::Activity { node: None, text: "compacting the conversation".into() });
+                notes.push(Note::Activity {
+                    node: None,
+                    text: "compacting the conversation".into(),
+                });
             }
             ("system", "thinking_tokens") if parent.is_none() => {
                 let text = format!("thinking (~{} tokens)", fmt_tokens(u(e, "estimated_tokens")));
@@ -970,35 +1227,65 @@ impl Parser {
                 // conversation only; each text block's whole Reply follows them.
                 let event = e.get("event").unwrap_or(&NULL);
                 let block = event.get("content_block").unwrap_or(&NULL);
-                match (s(event, "type"), event.pointer("/delta/type").and_then(Value::as_str).unwrap_or(""), s(block, "type")) {
+                match (
+                    s(event, "type"),
+                    event.pointer("/delta/type").and_then(Value::as_str).unwrap_or(""),
+                    s(block, "type"),
+                ) {
                     ("content_block_delta", "text_delta", _) => {
-                        notes.push(Note::Partial(event.pointer("/delta/text").and_then(Value::as_str).unwrap_or("").to_string()));
+                        notes.push(Note::Partial(
+                            event
+                                .pointer("/delta/text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                        ));
                     }
                     ("content_block_start", _, "thinking") => {
                         self.thought.clear();
-                        notes.push(Note::Activity { node: None, text: "thinking".into() });
+                        notes.push(Note::Activity {
+                            node: None,
+                            text: "thinking".into(),
+                        });
                     }
                     ("content_block_delta", "thinking_delta", _) => {
                         let delta = event.pointer("/delta/thinking").and_then(Value::as_str).unwrap_or("");
                         if !delta.is_empty() && self.thought.len() < 4096 {
                             self.thought.push_str(delta);
                         }
-                        notes.push(Note::Activity { node: None, text: format_thinking(&self.thought) });
+                        notes.push(Note::Activity {
+                            node: None,
+                            text: format_thinking(&self.thought),
+                        });
                     }
-                    ("content_block_start", _, "text") => notes.push(Note::Activity { node: None, text: "writing".into() }),
+                    ("content_block_start", _, "text") => notes.push(Note::Activity {
+                        node: None,
+                        text: "writing".into(),
+                    }),
                     // A tool call is named when it starts; its input (a whole file for Write) can take a minute to
                     // write, so its size shows past 1k characters. The whole call replaces this when it comes.
                     ("content_block_start", _, "tool_use") => {
                         self.writing = Some((s(block, "name").to_string(), 0));
-                        notes.push(Note::Activity { node: None, text: s(block, "name").to_string() });
+                        notes.push(Note::Activity {
+                            node: None,
+                            text: s(block, "name").to_string(),
+                        });
                     }
-                    ("content_block_delta", "input_json_delta", _) => if let Some((name, n)) = self.writing.as_mut() {
-                        let before = *n / 1000;
-                        *n += event.pointer("/delta/partial_json").and_then(Value::as_str).map_or(0, str::len);
-                        if *n / 1000 > before {
-                            notes.push(Note::Activity { node: None, text: format!("{name} ({} characters so far)", fmt_tokens(*n as u64)) });
+                    ("content_block_delta", "input_json_delta", _) => {
+                        if let Some((name, n)) = self.writing.as_mut() {
+                            let before = *n / 1000;
+                            *n += event
+                                .pointer("/delta/partial_json")
+                                .and_then(Value::as_str)
+                                .map_or(0, str::len);
+                            if *n / 1000 > before {
+                                notes.push(Note::Activity {
+                                    node: None,
+                                    text: format!("{name} ({} characters so far)", fmt_tokens(*n as u64)),
+                                });
+                            }
                         }
-                    },
+                    }
                     ("content_block_stop", _, _) => self.writing = None,
                     _ => {}
                 }
@@ -1009,22 +1296,35 @@ impl Parser {
                     // A rejected request with no overage to fall back on is the plan's usage limit; `resetsAt`
                     // says when it starts over. The turn then ends with an error result of its own (below), which
                     // names the limit: nothing stops here.
-                    let overage = s(info, "overageStatus").starts_with("allowed") || info.get("isUsingOverage") == Some(&Value::Bool(true));
+                    let overage = s(info, "overageStatus").starts_with("allowed")
+                        || info.get("isUsingOverage") == Some(&Value::Bool(true));
                     if s(info, "status") == "rejected" && !overage {
-                        notes.extend(self.claude_limit(LimitKind::Usage, info.get("resetsAt").and_then(Value::as_u64),
-                                                       format!("rejected: {}", s(info, "rateLimitType"))));
+                        notes.extend(self.claude_limit(
+                            LimitKind::Usage,
+                            info.get("resetsAt").and_then(Value::as_u64),
+                            format!("rejected: {}", s(info, "rateLimitType")),
+                        ));
                     }
                 }
             }
             ("system", "compact_boundary") => {
-                let before = e.pointer("/compact_metadata/pre_tokens").and_then(Value::as_u64).unwrap_or(0);
-                notes.push(Note::Log(format!("compacted the conversation (it held {before} tokens)")));
+                let before = e
+                    .pointer("/compact_metadata/pre_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                notes.push(Note::Log(format!(
+                    "compacted the conversation (it held {before} tokens)"
+                )));
                 self.compacted = true;
                 if parent.is_none() {
                     // The size it had no longer holds, and nothing later in a /compact turn reports the new one: left
                     // as it was, a conversation past the handoff size started fresh at its next turn and the
                     // compaction just paid for was thrown away. The next turn's calls report the real size.
-                    notes.push(Note::Context(e.pointer("/compact_metadata/post_tokens").and_then(Value::as_u64).unwrap_or(0)));
+                    notes.push(Note::Context(
+                        e.pointer("/compact_metadata/post_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    ));
                     notes.push(Note::Compacted);
                 }
             }
@@ -1036,9 +1336,17 @@ impl Parser {
                 // A message whose model is "<synthetic>" is a notice Claude Code wrote itself ("You've hit your
                 // limit"), not an API call: it has no usage of its own and is no model call, so it is not counted.
                 let synthetic = e.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>");
-                if let (Some(id), Some(usage), false) = (e.pointer("/message/id").and_then(Value::as_str), e.pointer("/message/usage"), synthetic) {
-                    let t = Tokens { input: u(usage, "input_tokens"), cache_write: u(usage, "cache_creation_input_tokens"),
-                                     cache_read: u(usage, "cache_read_input_tokens"), output: u(usage, "output_tokens") };
+                if let (Some(id), Some(usage), false) = (
+                    e.pointer("/message/id").and_then(Value::as_str),
+                    e.pointer("/message/usage"),
+                    synthetic,
+                ) {
+                    let t = Tokens {
+                        input: u(usage, "input_tokens"),
+                        cache_write: u(usage, "cache_creation_input_tokens"),
+                        cache_read: u(usage, "cache_read_input_tokens"),
+                        output: u(usage, "output_tokens"),
+                    };
                     match self.seen.iter_mut().find(|(seen, _)| seen == id) {
                         Some((_, before)) if t.total() > before.total() => *before = t,
                         Some(_) => {}
@@ -1055,15 +1363,27 @@ impl Parser {
                     let mut so_far = Tokens::default();
                     self.seen.iter().for_each(|(_, t)| so_far.add(*t));
                     notes.push(Note::Live(so_far));
-                    if parent.is_none() { // a subagent's calls read its own window
+                    if parent.is_none() {
+                        // a subagent's calls read its own window
                         notes.push(Note::Context(t.total()));
                     }
                 }
-                for block in e.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
+                for block in e
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
                     match s(block, "type") {
                         "text" if parent.is_none() => notes.push(Note::Reply(s(block, "text").to_string())),
-                        "text" => notes.push(Note::Activity { node: parent.clone(), text: short(s(block, "text"), 60) }),
-                        "thinking" => notes.push(Note::Activity { node: parent.clone(), text: "thinking".into() }),
+                        "text" => notes.push(Note::Activity {
+                            node: parent.clone(),
+                            text: short(s(block, "text"), 60),
+                        }),
+                        "thinking" => notes.push(Note::Activity {
+                            node: parent.clone(),
+                            text: "thinking".into(),
+                        }),
                         "tool_use" => notes.extend(self.claude_tool(block, &parent)),
                         _ => {}
                     }
@@ -1080,7 +1400,12 @@ impl Parser {
                 self.heard = true;
             }
             ("user", _) => {
-                for block in e.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
+                for block in e
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
                     let id = s(block, "tool_use_id");
                     if s(block, "type") != "tool_result" {
                         continue;
@@ -1105,7 +1430,11 @@ impl Parser {
                 self.answered = true;
                 self.seen.clear(); // a run after this one counts its own messages
                 // calls whose result never came (the turn stopped first) are shown as they were made
-                notes.extend(self.calls.drain(..).map(|(_, _, text, _)| Note::Step(format!("{UNFINISHED}{text}"))));
+                notes.extend(
+                    self.calls
+                        .drain(..)
+                        .map(|(_, _, text, _)| Note::Step(format!("{UNFINISHED}{text}"))),
+                );
                 notes.extend(claude_tokens(e));
                 if let Some(text) = e.get("result").and_then(Value::as_str) {
                     self.reply = text.to_string();
@@ -1117,7 +1446,12 @@ impl Parser {
                 // exits unsuccessfully, that is the same loss (`lost_session_seen`).
                 let failed = e.get("is_error") == Some(&Value::Bool(true)) || subtype != "success";
                 if self.resumed
-                    && mentions_lost_session(&format!("{} {}", self.reply, e.get("errors").map(Value::to_string).unwrap_or_default())) {
+                    && mentions_lost_session(&format!(
+                        "{} {}",
+                        self.reply,
+                        e.get("errors").map(Value::to_string).unwrap_or_default()
+                    ))
+                {
                     self.lost_seen = true;
                     if failed {
                         notes.push(Note::ResumeLost);
@@ -1141,10 +1475,16 @@ impl Parser {
                             let said = short(&self.reply.clone(), 200);
                             notes.extend(self.claude_limit(kind, None, said));
                             let limit = self.limit.clone().expect("set just above");
-                            let reason = format!("claude: {}", limit.describe_at(self.clock.unix, limits::local_offset(self.clock.unix)));
+                            let reason = format!(
+                                "claude: {}",
+                                limit.describe_at(self.clock.unix, limits::local_offset(self.clock.unix))
+                            );
                             notes.extend(self.fail(reason));
                         }
-                        None => notes.extend(self.fail(format!("claude ended with {subtype}: {}", short(&self.reply.clone(), 200)))),
+                        None => notes.extend(self.fail(format!(
+                            "claude ended with {subtype}: {}",
+                            short(&self.reply.clone(), 200)
+                        ))),
                     }
                 }
             }
@@ -1154,24 +1494,47 @@ impl Parser {
                     return vec![Note::Unserved(id)];
                 }
                 let (tool, input) = (s(r, "tool_name").to_string(), r.get("input").unwrap_or(&NULL));
-                let target = ["command", "file_path", "url", "path", "pattern", "query"].iter()
-                    .map(|k| s(input, k)).find(|v| !v.is_empty());
+                let target = ["command", "file_path", "url", "path", "pattern", "query"]
+                    .iter()
+                    .map(|k| s(input, k))
+                    .find(|v| !v.is_empty());
                 // The whole action, every line of it: a prompt must not hide the part after a first newline.
-                let name = match s(r, "display_name") { "" => tool.as_str(), shown => shown };
+                let name = match s(r, "display_name") {
+                    "" => tool.as_str(),
+                    shown => shown,
+                };
                 let what = match target {
                     Some(t) => format!("{name} {t}"),
                     None => format!("{name} {input}"),
                 };
                 // Claude's own suggestion when it makes one (Bash: the exact command); otherwise the tool itself.
-                let rule = r.get("permission_suggestions").and_then(Value::as_array).into_iter().flatten()
+                let rule = r
+                    .get("permission_suggestions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
                     .filter(|p| s(p, "type") == "addRules" && s(p, "behavior") == "allow")
                     .find_map(|p| p.pointer("/rules/0").cloned())
-                    .map(|x| match s(&x, "ruleContent") { "" => s(&x, "toolName").to_string(),
-                                                          content => format!("{}({content})", s(&x, "toolName")) })
+                    .map(|x| match s(&x, "ruleContent") {
+                        "" => s(&x, "toolName").to_string(),
+                        content => format!("{}({content})", s(&x, "toolName")),
+                    })
                     .filter(|r| !r.is_empty())
-                    .unwrap_or_else(|| match s(input, "command") { "" => tool.clone(), c => format!("{tool}({c})") });
-                notes.push(Note::Activity { node: None, text: format!("waiting for you: {}", short(&what, 60)) });
-                notes.push(Note::Permission(Permission { id, tool, input: input.clone(), what, rule }));
+                    .unwrap_or_else(|| match s(input, "command") {
+                        "" => tool.clone(),
+                        c => format!("{tool}({c})"),
+                    });
+                notes.push(Note::Activity {
+                    node: None,
+                    text: format!("waiting for you: {}", short(&what, 60)),
+                });
+                notes.push(Note::Permission(Permission {
+                    id,
+                    tool,
+                    input: input.clone(),
+                    what,
+                    rule,
+                }));
             }
             _ => {}
         }
@@ -1181,8 +1544,16 @@ impl Parser {
     /// A limit Claude reported, kept once it is known and again when more of it is (a reset time): the notes that
     /// tell the job. It does not stop the turn: Claude's own error result does, naming it.
     fn claude_limit(&mut self, kind: LimitKind, resets_at: Option<u64>, message: String) -> Vec<Note> {
-        let new = Limit { agent: "claude", kind, resets_at, message };
-        let limit = match &self.limit { Some(before) => before.refined_by(new), None => new };
+        let new = Limit {
+            agent: "claude",
+            kind,
+            resets_at,
+            message,
+        };
+        let limit = match &self.limit {
+            Some(before) => before.refined_by(new),
+            None => new,
+        };
         if self.limit.as_ref() == Some(&limit) {
             return Vec::new();
         }
@@ -1198,20 +1569,35 @@ impl Parser {
             let label = format!("{}: {}", s(input, "subagent_type"), short(s(input, "description"), 40));
             return vec![Note::Subagent { id, label }];
         }
-        let target = ["command", "file_path", "pattern", "path", "url", "query"].iter()
-            .map(|k| s(input, k)).find(|v| !v.is_empty()).unwrap_or("");
-        let target = if input.get("file_path").is_some() { base_name(target) } else { target };
-        let mut notes = vec![Note::Activity { node: parent.clone(), text: format!("{name} {}", short(target, 70)) }];
+        let target = ["command", "file_path", "pattern", "path", "url", "query"]
+            .iter()
+            .map(|k| s(input, k))
+            .find(|v| !v.is_empty())
+            .unwrap_or("");
+        let target = if input.get("file_path").is_some() {
+            base_name(target)
+        } else {
+            target
+        };
+        let mut notes = vec![Note::Activity {
+            node: parent.clone(),
+            text: format!("{name} {}", short(target, 70)),
+        }];
         if matches!(name, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
             notes.push(Note::Touched(s(input, "file_path").to_string()));
         }
         if matches!(name, "Read" | "NotebookRead") {
-            let path = if s(input, "file_path").is_empty() { s(input, "notebook_path") } else { s(input, "file_path") };
+            let path = if s(input, "file_path").is_empty() {
+                s(input, "notebook_path")
+            } else {
+                s(input, "file_path")
+            };
             if !path.is_empty() {
                 notes.push(Note::Read(path.to_string()));
             }
         }
-        if name == "Bash" { // a subagent's command writes the same folder
+        if name == "Bash" {
+            // a subagent's command writes the same folder
             notes.push(Note::Ran);
         }
         if name.starts_with("mcp__") {
@@ -1230,19 +1616,32 @@ impl Parser {
                 "Bash" => (format!("$ {}", short(target, 300)), String::new()),
                 "Edit" => edit_step(target, &edit_rows(s(input, "old_string"), s(input, "new_string"))),
                 "MultiEdit" => {
-                    let edits = input.get("edits").and_then(Value::as_array).cloned().unwrap_or_default();
-                    let rows: Vec<(char, String)> = edits.iter()
-                        .flat_map(|e| edit_rows(s(e, "old_string"), s(e, "new_string"))).collect();
+                    let edits = input
+                        .get("edits")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let rows: Vec<(char, String)> = edits
+                        .iter()
+                        .flat_map(|e| edit_rows(s(e, "old_string"), s(e, "new_string")))
+                        .collect();
                     edit_step(target, &rows)
                 }
                 "Write" => {
                     let rows: Vec<(char, String)> = s(input, "content").lines().map(|l| ('+', l.to_string())).collect();
-                    (format!("Write {target} · {} line{}", rows.len(), if rows.len() == 1 { "" } else { "s" }),
-                     preview(&rows, NEW_FILE_PREVIEW))
+                    (
+                        format!(
+                            "Write {target} · {} line{}",
+                            rows.len(),
+                            if rows.len() == 1 { "" } else { "s" }
+                        ),
+                        preview(&rows, NEW_FILE_PREVIEW),
+                    )
                 }
                 _ => (format!("{name} {}{place}", short(target, 120)), String::new()),
             };
-            self.calls.push((s(block, "id").to_string(), name.to_string(), text, rows));
+            self.calls
+                .push((s(block, "id").to_string(), name.to_string(), text, rows));
         }
         notes
     }
@@ -1258,13 +1657,23 @@ impl Parser {
                 let step = e.get("step_update").unwrap_or(&NULL);
                 let (state, tool) = (s(step, "state"), s(step, "tool_name"));
                 let params = step.pointer("/tool_info/parameters").unwrap_or(&NULL);
-                let target = ["Path", "TargetFile", "AbsolutePath", "CommandLine", "Query", "Url"].iter()
-                    .map(|k| s(params, k)).find(|v| !v.is_empty()).unwrap_or("");
+                let target = ["Path", "TargetFile", "AbsolutePath", "CommandLine", "Query", "Url"]
+                    .iter()
+                    .map(|k| s(params, k))
+                    .find(|v| !v.is_empty())
+                    .unwrap_or("");
                 match (s(step, "step_type"), state) {
                     ("tool", "ACTIVE") => {
-                        let shown = if params.get("CommandLine").is_some() { target } else { base_name(target) };
+                        let shown = if params.get("CommandLine").is_some() {
+                            target
+                        } else {
+                            base_name(target)
+                        };
                         let text = format!("{tool} {}", short(shown, 70));
-                        notes.push(Note::Activity { node: None, text: text.clone() });
+                        notes.push(Note::Activity {
+                            node: None,
+                            text: text.clone(),
+                        });
                         notes.push(Note::Step(format!("{STARTED}{text}")));
                         let reads = tool.starts_with("view") || tool.starts_with("read");
                         if tool.contains("file") && !reads && !target.is_empty() {
@@ -1272,11 +1681,17 @@ impl Parser {
                         }
                     }
                     ("tool", "ERROR") => {
-                        let why = step.pointer("/tool_info/error/message").and_then(Value::as_str).unwrap_or("");
+                        let why = step
+                            .pointer("/tool_info/error/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
                         notes.push(Note::Step(format!("{FAILED}{tool} refused: {}", short(why, 160))));
                     }
                     ("agent_response", "ACTIVE") => {
-                        notes.push(Note::Activity { node: None, text: "writing".into() });
+                        notes.push(Note::Activity {
+                            node: None,
+                            text: "writing".into(),
+                        });
                         if let Some(delta) = step.get("text_delta").and_then(Value::as_str).filter(|d| !d.is_empty()) {
                             notes.push(Note::Partial(delta.to_string()));
                         }
@@ -1300,17 +1715,28 @@ impl Parser {
                 self.completed += 1;
                 let r = e.get("result").unwrap_or(&NULL);
                 let usage = r.get("usage").unwrap_or(&NULL);
-                if ["input_tokens", "output_tokens"].iter().all(|k| usage.get(k).and_then(Value::as_u64).is_some()) {
+                if ["input_tokens", "output_tokens"]
+                    .iter()
+                    .all(|k| usage.get(k).and_then(Value::as_u64).is_some())
+                {
                     notes.push(Note::Tokens(agy_tokens(usage)));
                 } else {
                     notes.push(Note::Uncounted);
                 }
                 self.reply = s(r, "response").to_string();
-                let denied: Vec<&str> = r.get("denied_actions").and_then(Value::as_array).into_iter().flatten()
-                    .map(|d| s(d, "action")).collect();
+                let denied: Vec<&str> = r
+                    .get("denied_actions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|d| s(d, "action"))
+                    .collect();
                 if s(r, "status") != "SUCCESS" {
                     // the reason is in `error` (agy 1.4.12: an effort its model lacks); `response` is empty then
-                    let said = [s(r, "error"), self.reply.as_str()].into_iter().find(|t| !t.trim().is_empty()).unwrap_or("");
+                    let said = [s(r, "error"), self.reply.as_str()]
+                        .into_iter()
+                        .find(|t| !t.trim().is_empty())
+                        .unwrap_or("");
                     // A quota is in agy's own error text, with when it starts over (`limits::agy_limit`); a status that
                     // says refusal is how its SDK stops a turn on one.
                     let text = format!("{} {} {}", s(r, "status"), s(r, "error"), self.reply);
@@ -1327,10 +1753,12 @@ impl Parser {
                     notes.push(Note::Reply(self.reply.clone()));
                 }
             }
-            "error" => return match limits::agy_limit(&e.to_string(), self.clock.unix) {
-                Some(limit) => self.limit_hit(limit),
-                None => self.fail(format!("agy: {}", short(&e.to_string(), 200))),
-            },
+            "error" => {
+                return match limits::agy_limit(&e.to_string(), self.clock.unix) {
+                    Some(limit) => self.limit_hit(limit),
+                    None => self.fail(format!("agy: {}", short(&e.to_string(), 200))),
+                };
+            }
             _ => {}
         }
         notes
@@ -1340,16 +1768,31 @@ impl Parser {
     fn trace(&mut self, e: &Value) -> Vec<Note> {
         let step = s(e, "step");
         match s(e, "status") {
-            "started" | "reserved" => vec![Note::Activity { node: None, text: format!("{step}: calling {}", s(e, "backend")) }],
+            "started" | "reserved" => vec![Note::Activity {
+                node: None,
+                text: format!("{step}: calling {}", s(e, "backend")),
+            }],
             status @ ("ok" | "malformed" | "error") => {
                 let usage = e.get("usage").unwrap_or(&NULL);
                 if usage.get("input").is_none() && usage.get("output").is_none() {
                     // the call reported no counts (Ringo's own record leaves them out): unknown, not zero
-                    return vec![Note::Call, Note::Uncounted, Note::Log(format!("{step}: {status}, tokens not reported"))];
+                    return vec![
+                        Note::Call,
+                        Note::Uncounted,
+                        Note::Log(format!("{step}: {status}, tokens not reported")),
+                    ];
                 }
-                let tokens = Tokens { input: u(usage, "input"), cache_write: u(usage, "cache_write"),
-                                      cache_read: u(usage, "cache_read"), output: u(usage, "output") };
-                vec![Note::Call, Note::Tokens(tokens), Note::Log(format!("{step}: {status}, {} tokens", tokens.total()))]
+                let tokens = Tokens {
+                    input: u(usage, "input"),
+                    cache_write: u(usage, "cache_write"),
+                    cache_read: u(usage, "cache_read"),
+                    output: u(usage, "output"),
+                };
+                vec![
+                    Note::Call,
+                    Note::Tokens(tokens),
+                    Note::Log(format!("{step}: {status}, {} tokens", tokens.total())),
+                ]
             }
             _ => Vec::new(),
         }
@@ -1365,7 +1808,9 @@ impl Parser {
             // Claude ends with a result of its own for a line of the owner's it took in after its first (`settled`)
             Style::Claude if self.completed == 0 => Err("no result event".into()),
             Style::Agy if self.completed != 1 => Err("no result event".into()),
-            Style::Codex | Style::Claude | Style::Agy | Style::Plain if self.reply.trim().is_empty() => Err("no final reply".into()),
+            Style::Codex | Style::Claude | Style::Agy | Style::Plain if self.reply.trim().is_empty() => {
+                Err("no final reply".into())
+            }
             _ => Ok(()),
         }
     }
@@ -1385,8 +1830,12 @@ fn claude_tokens(e: &Value) -> Option<Note> {
     let sum = |models: &serde_json::Map<String, Value>| {
         let mut t = Tokens::default();
         for m in models.values() {
-            t.add(Tokens { input: u(m, "inputTokens"), cache_write: u(m, "cacheCreationInputTokens"),
-                           cache_read: u(m, "cacheReadInputTokens"), output: u(m, "outputTokens") });
+            t.add(Tokens {
+                input: u(m, "inputTokens"),
+                cache_write: u(m, "cacheCreationInputTokens"),
+                cache_read: u(m, "cacheReadInputTokens"),
+                output: u(m, "outputTokens"),
+            });
         }
         t
     };
@@ -1398,11 +1847,18 @@ fn claude_tokens(e: &Value) -> Option<Note> {
         return Some(Note::TokensSoFar(sum(total)));
     }
     let usage = e.get("usage").filter(|u| u.is_object())?;
-    if !["input_tokens", "output_tokens"].iter().all(|k| usage.get(k).and_then(Value::as_u64).is_some()) {
+    if !["input_tokens", "output_tokens"]
+        .iter()
+        .all(|k| usage.get(k).and_then(Value::as_u64).is_some())
+    {
         return None;
     }
-    Some(Note::Tokens(Tokens { input: u(usage, "input_tokens"), cache_write: u(usage, "cache_creation_input_tokens"),
-                               cache_read: u(usage, "cache_read_input_tokens"), output: u(usage, "output_tokens") }))
+    Some(Note::Tokens(Tokens {
+        input: u(usage, "input_tokens"),
+        cache_write: u(usage, "cache_creation_input_tokens"),
+        cache_read: u(usage, "cache_read_input_tokens"),
+        output: u(usage, "output_tokens"),
+    }))
 }
 
 #[cfg(test)]
@@ -1416,7 +1872,10 @@ mod tests {
             parser.line(&format!("\x1b[31m{}", "x".repeat(1000)));
             let reason = parser.finish().unwrap_err();
             assert!(reason.starts_with(&format!("{adapter} line 2 is not a JSON event")));
-            assert!(reason.contains(r"\u{1b}") && reason.contains('…') && reason.len() < 200, "{reason}");
+            assert!(
+                reason.contains(r"\u{1b}") && reason.contains('…') && reason.len() < 200,
+                "{reason}"
+            );
         }
     }
 
@@ -1432,16 +1891,31 @@ mod tests {
     #[test]
     fn the_gist_of_a_crash_is_its_error_line_not_its_frames_or_footer() {
         let node = "/app/cli.js:10\n    throw e;\n    ^\n\nError: connect ECONNREFUSED 127.0.0.1:443\n    at TCPConnectWrap.afterConnect (node:net:1555:16)\n\nNode.js v22.1.0\n";
-        assert_eq!(stderr_gist(node).as_deref(), Some("Error: connect ECONNREFUSED 127.0.0.1:443"));
+        assert_eq!(
+            stderr_gist(node).as_deref(),
+            Some("Error: connect ECONNREFUSED 127.0.0.1:443")
+        );
         let python = "Traceback (most recent call last):\n  File \"x.py\", line 1, in <module>\n    f()\n    ~^^\nValueError: bad input\n";
         assert_eq!(stderr_gist(python).as_deref(), Some("ValueError: bad input"));
         let rust = "thread 'main' panicked at src/main.rs:2:5:\nno config\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
         assert_eq!(stderr_gist(rust).as_deref(), Some("no config"));
         let traced = "thread 'main' panicked at src/main.rs:2:5:\nno config\nstack backtrace:\n   0: rust_begin_unwind\n             at /rustc/abc/library/std/src/panicking.rs:665:5\n   1: main::run\nnote: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\n";
-        assert_eq!(stderr_gist(traced).as_deref(), Some("no config"), "the panic, not its backtrace");
+        assert_eq!(
+            stderr_gist(traced).as_deref(),
+            Some("no config"),
+            "the panic, not its backtrace"
+        );
         let after = format!("{traced}Error: connection refused\n");
-        assert_eq!(stderr_gist(&after).as_deref(), Some("Error: connection refused"), "a line after a backtrace counts");
-        assert_eq!(stderr_gist("404: not found\n").as_deref(), Some("404: not found"), "a number outside a backtrace is no frame");
+        assert_eq!(
+            stderr_gist(&after).as_deref(),
+            Some("Error: connection refused"),
+            "a line after a backtrace counts"
+        );
+        assert_eq!(
+            stderr_gist("404: not found\n").as_deref(),
+            Some("404: not found"),
+            "a number outside a backtrace is no frame"
+        );
         assert_eq!(stderr_gist("  one line  \n\n").as_deref(), Some("one line"));
         assert_eq!(stderr_gist(" \n\n"), None);
     }
@@ -1450,8 +1924,15 @@ mod tests {
     fn only_a_reason_the_stream_gave_counts_as_explicit() {
         let (p, _) = run(Style::Claude, &[]);
         assert!(!p.failed_explicitly() && p.finish() == Err("no result event".into()));
-        let (p, _) = run(Style::Claude, &[r#"{"type":"system","subtype":"init","session_id":"s","apiKeySource":"ANTHROPIC_API_KEY"}"#]);
-        assert!(p.failed_explicitly(), "a refused API key is a reason of its own: {:?}", p.finish());
+        let (p, _) = run(
+            Style::Claude,
+            &[r#"{"type":"system","subtype":"init","session_id":"s","apiKeySource":"ANTHROPIC_API_KEY"}"#],
+        );
+        assert!(
+            p.failed_explicitly(),
+            "a refused API key is a reason of its own: {:?}",
+            p.finish()
+        );
     }
 
     #[test]
@@ -1462,11 +1943,28 @@ mod tests {
         let bare = r#"{"type":"control_request","request_id":"r3","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"make"}}}"#;
         let other = r#"{"type":"control_request","request_id":"r4","request":{"subtype":"hook_callback"}}"#;
         let (_, notes) = run(Style::Claude, &[bash, mcp, bare, other]);
-        let asked: Vec<&Permission> = notes.iter().filter_map(|n| match n { Note::Permission(p) => Some(p), _ => None }).collect();
-        assert_eq!((asked[0].id.as_str(), asked[0].what.as_str(), asked[0].rule.as_str()), ("r1", "Bash mkdir -p d && ls", "Bash(mkdir -p d && ls)"));
-        assert_eq!(asked[0].input["description"], "x", "the input goes back exactly as sent");
-        assert_eq!((asked[1].what.as_str(), asked[1].rule.as_str()),
-                   ("GetVisibleJiraProjects {\"cloudId\":\"c\"}", "mcp__plugin_design_atlassian__getVisibleJiraProjects"));
+        let asked: Vec<&Permission> = notes
+            .iter()
+            .filter_map(|n| match n {
+                Note::Permission(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            (asked[0].id.as_str(), asked[0].what.as_str(), asked[0].rule.as_str()),
+            ("r1", "Bash mkdir -p d && ls", "Bash(mkdir -p d && ls)")
+        );
+        assert_eq!(
+            asked[0].input["description"], "x",
+            "the input goes back exactly as sent"
+        );
+        assert_eq!(
+            (asked[1].what.as_str(), asked[1].rule.as_str()),
+            (
+                "GetVisibleJiraProjects {\"cloudId\":\"c\"}",
+                "mcp__plugin_design_atlassian__getVisibleJiraProjects"
+            )
+        );
         assert_eq!(asked[2].rule, "Bash(make)", "no suggestion: the exact command");
         assert!(notes.contains(&Note::Unserved("r4".into())));
     }
@@ -1497,9 +1995,15 @@ mod tests {
         let call = r#"{"type":"assistant","message":{"id":"a1","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep 8"}}]},"parent_tool_use_id":null}"#;
         let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"first\n\nKIWI"}"#;
         let (taken, _) = run(Style::Claude, &[replay, call, replay, result]);
-        assert!(taken.settled(1) && !taken.settled(2), "taken with the tool result: one result answers both");
+        assert!(
+            taken.settled(1) && !taken.settled(2),
+            "taken with the tool result: one result answers both"
+        );
         let (mut late, _) = run(Style::Claude, &[replay, call, result]);
-        assert!(late.settled(0) && !late.settled(1), "its result is in, but the owner's line is not taken yet");
+        assert!(
+            late.settled(0) && !late.settled(1),
+            "its result is in, but the owner's line is not taken yet"
+        );
         late.line(replay);
         assert!(!late.settled(1), "taken after the result: a run of its own answers it");
         late.line(result);
@@ -1507,10 +2011,16 @@ mod tests {
         // Codex 0.166.0: turn/start answers with the turn's id, which turn/steer names; a refused steer (the turn
         // had ended) is not the turn failing
         let (mut p, notes) = run(Style::Codex, CODEX);
-        assert!(notes.contains(&Note::Turn { thread: "01a1".into(), turn: "u1".into() }));
+        assert!(notes.contains(&Note::Turn {
+            thread: "01a1".into(),
+            turn: "u1".into()
+        }));
         assert!(p.settled(0) && !p.settled(2));
         assert_eq!(p.line(r#"{"id":100,"result":{"turnId":"u1"}}"#), []);
-        assert_eq!(p.line(r#"{"id":101,"error":{"code":-32600,"message":"no active turn to steer"}}"#), [Note::Refused(1)]);
+        assert_eq!(
+            p.line(r#"{"id":101,"error":{"code":-32600,"message":"no active turn to steer"}}"#),
+            [Note::Refused(1)]
+        );
         assert!(p.settled(2) && p.finish().is_ok());
     }
 
@@ -1527,33 +2037,76 @@ mod tests {
         assert_eq!(p.finish(), Ok(()));
         assert_eq!(p.reply(), "Done: fixed it.");
         // the turn goes in once the thread is known
-        assert_eq!(writes, [r#"{"id":3,"method":"turn/start","params":{"input":[{"type":"text","text":"fix it"}],"threadId":"01a1"}}"#]);
+        assert_eq!(
+            writes,
+            [
+                r#"{"id":3,"method":"turn/start","params":{"input":[{"type":"text","text":"fix it"}],"threadId":"01a1"}}"#
+            ]
+        );
         assert!(notes.contains(&Note::Session("01a1".into())));
-        assert!(notes.contains(&Note::Activity { node: None, text: "editing solution.py".into() }));
+        assert!(notes.contains(&Note::Activity {
+            node: None,
+            text: "editing solution.py".into()
+        }));
         assert!(notes.contains(&Note::Touched("/w/solution.py".into())));
-        assert!(notes.contains(&Note::Step("Edit solution.py".into())), "a change without a diff names its file");
-        assert!(notes.contains(&Note::Tokens(Tokens { input: 3396, cache_read: 35456, cache_write: 0, output: 671 })));
+        assert!(
+            notes.contains(&Note::Step("Edit solution.py".into())),
+            "a change without a diff names its file"
+        );
+        assert!(notes.contains(&Note::Tokens(Tokens {
+            input: 3396,
+            cache_read: 35456,
+            cache_write: 0,
+            output: 671
+        })));
         // the reply streams, the subagent's words stay out of it, and the whole reply replaces the pieces
-        let said: Vec<&Note> = notes.iter().filter(|n| matches!(n, Note::Partial(_) | Note::Reply(_))).collect();
-        assert_eq!(said, [&Note::Partial("Done: ".into()), &Note::Partial("fixed it.".into()), &Note::Reply("Done: fixed it.".into())]);
-        assert!(notes.contains(&Note::Log("warning: Ignored unsupported project-local config keys".into())));
+        let said: Vec<&Note> = notes
+            .iter()
+            .filter(|n| matches!(n, Note::Partial(_) | Note::Reply(_)))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                &Note::Partial("Done: ".into()),
+                &Note::Partial("fixed it.".into()),
+                &Note::Reply("Done: fixed it.".into())
+            ]
+        );
+        assert!(notes.contains(&Note::Log(
+            "warning: Ignored unsupported project-local config keys".into()
+        )));
         // a command is one line once it ran; its exit code only when it failed
-        assert!(notes.contains(&Note::Step("$ ls".into())), "without the shell Codex runs it in");
+        assert!(
+            notes.contains(&Note::Step("$ ls".into())),
+            "without the shell Codex runs it in"
+        );
         let failed = r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","command":"make test","exitCode":2,"status":"failed"}}}"#;
-        assert_eq!(run(Style::Codex, &[failed]).1, [Note::Step("✗ $ make test · exit 2".into()), Note::Ran],
-                   "a command may have written files it does not name");
+        assert_eq!(
+            run(Style::Codex, &[failed]).1,
+            [Note::Step("✗ $ make test · exit 2".into()), Note::Ran],
+            "a command may have written files it does not name"
+        );
         // a request of the server's own is refused at once, so the turn never waits on it
         let mut p = Parser::new(Style::Codex);
         p.line(r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"01a1"}}"#);
-        assert_eq!(p.take_writes(), [r#"{"id":7,"error":{"code":-32601,"message":"Ringo does not serve this request"}}"#]);
+        assert_eq!(
+            p.take_writes(),
+            [r#"{"id":7,"error":{"code":-32601,"message":"Ringo does not serve this request"}}"#]
+        );
     }
 
     #[test]
     fn claude_tool_calls_show_once_with_what_came_of_them() {
-        let call = |id: &str, name: &str, input: &str| format!(
-            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"{name}","input":{input}}}]}},"parent_tool_use_id":null}}"#);
-        let result = |id: &str, content: &str, error: bool| format!(
-            r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","content":{content},"is_error":{error}}}]}},"parent_tool_use_id":null}}"#);
+        let call = |id: &str, name: &str, input: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"{name}","input":{input}}}]}},"parent_tool_use_id":null}}"#
+            )
+        };
+        let result = |id: &str, content: &str, error: bool| {
+            format!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","content":{content},"is_error":{error}}}]}},"parent_tool_use_id":null}}"#
+            )
+        };
         let lines = [
             call("g", "Grep", r#"{"pattern":"fn parse","path":"/w/src/"}"#),
             call("r", "Read", r#"{"file_path":"/w/src/a.rs"}"#),
@@ -1561,59 +2114,117 @@ mod tests {
             call("e", "Edit", r#"{"file_path":"/w/src/a.rs"}"#),
             result("r", r#""1\tuse x;\n2\tfn a() {}""#, false),
             result("g", r#"[{"type":"text","text":"Found 3 files\nsrc/a.rs"}]"#, false),
-            result("b", r#""<tool_use_error>Permission to use Bash has been denied.</tool_use_error>""#, true),
+            result(
+                "b",
+                r#""<tool_use_error>Permission to use Bash has been denied.</tool_use_error>""#,
+                true,
+            ),
             CLAUDE[6].to_string(),
         ];
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let shown: Vec<Note> = run(Style::Claude, &lines).1.into_iter()
-            .filter(|n| matches!(n, Note::Step(_) | Note::Looked { .. })).collect();
-        assert_eq!(shown, [
-            // a read and a search that went through are counted, each with its log line
-            Note::Looked { kind: "read", text: "Read a.rs · 2 lines".into() },
-            Note::Looked { kind: "search", text: "Grep fn parse in src · Found 3 files".into() },
-            Note::Step("✗ $ cargo test · Permission to use Bash has been denied.".into()),
-            Note::Step("◌ Edit a.rs".into()), // no result before the turn ended
-        ]);
+        let shown: Vec<Note> = run(Style::Claude, &lines)
+            .1
+            .into_iter()
+            .filter(|n| matches!(n, Note::Step(_) | Note::Looked { .. }))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                // a read and a search that went through are counted, each with its log line
+                Note::Looked {
+                    kind: "read",
+                    text: "Read a.rs · 2 lines".into()
+                },
+                Note::Looked {
+                    kind: "search",
+                    text: "Grep fn parse in src · Found 3 files".into()
+                },
+                Note::Step("✗ $ cargo test · Permission to use Bash has been denied.".into()),
+                Note::Step("◌ Edit a.rs".into()), // no result before the turn ended
+            ]
+        );
         // a connector call marks the turn, so its follow-up keeps the connectors; nothing else does
-        let connector = |name: &str| run(Style::Claude, &[&call("m", name, "{}")]).1.contains(&Note::Connector);
+        let connector = |name: &str| {
+            run(Style::Claude, &[&call("m", name, "{}")])
+                .1
+                .contains(&Note::Connector)
+        };
         assert!(connector("mcp__claude_ai_ClickUp__clickup_filter_tasks") && !connector("Read"));
         let codex_mcp = r#"{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":"m1","server":"codex_apps","tool":"gmail_search"}}}"#;
         assert!(run(Style::Codex, &[codex_mcp]).1.contains(&Note::Connector));
-        let limited = [call("l", "Grep", r#"{"pattern":"x"}"#),
-                       result("l", r#""Found 50 files limit: 50, offset: 0\na.rs""#, false)];
+        let limited = [
+            call("l", "Grep", r#"{"pattern":"x"}"#),
+            result("l", r#""Found 50 files limit: 50, offset: 0\na.rs""#, false),
+        ];
         let limited: Vec<&str> = limited.iter().map(String::as_str).collect();
-        let shown: Vec<Note> = run(Style::Claude, &limited).1.into_iter().filter(|n| matches!(n, Note::Looked { .. })).collect();
-        assert_eq!(shown, [Note::Looked { kind: "search", text: "Grep x · Found 50 files (limit 50)".into() }]);
+        let shown: Vec<Note> = run(Style::Claude, &limited)
+            .1
+            .into_iter()
+            .filter(|n| matches!(n, Note::Looked { .. }))
+            .collect();
+        assert_eq!(
+            shown,
+            [Note::Looked {
+                kind: "search",
+                text: "Grep x · Found 50 files (limit 50)".into()
+            }]
+        );
     }
 
     #[test]
     fn steps_read_as_what_they_did_and_edits_show_their_lines() {
-        let call = |id: &str, name: &str, input: serde_json::Value| serde_json::json!({"type": "assistant",
+        let call = |id: &str, name: &str, input: serde_json::Value| {
+            serde_json::json!({"type": "assistant",
             "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]},
-            "parent_tool_use_id": null}).to_string();
-        let done = |id: &str, content: serde_json::Value| serde_json::json!({"type": "user", "message": {"content": [
-            {"type": "tool_result", "tool_use_id": id, "content": content, "is_error": false}]}, "parent_tool_use_id": null}).to_string();
+            "parent_tool_use_id": null})
+            .to_string()
+        };
+        let done = |id: &str, content: serde_json::Value| {
+            serde_json::json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": id, "content": content, "is_error": false}]}, "parent_tool_use_id": null}).to_string()
+        };
         let lines = [
-            call("b", "Bash", serde_json::json!({"command": "cd /w && npm test -- --run 2>&1 | tail -5", "description": "Run the tests"})),
+            call(
+                "b",
+                "Bash",
+                serde_json::json!({"command": "cd /w && npm test -- --run 2>&1 | tail -5", "description": "Run the tests"}),
+            ),
             done("b", "ok".into()),
-            call("e", "Edit", serde_json::json!({"file_path": "/w/a.rs", "old_string": "fn a() {\n    let x = 1;\n    x\n}",
-                                                 "new_string": "fn a() {\n    let x = 2;\n    x\n}"})),
+            call(
+                "e",
+                "Edit",
+                serde_json::json!({"file_path": "/w/a.rs", "old_string": "fn a() {\n    let x = 1;\n    x\n}",
+                                                 "new_string": "fn a() {\n    let x = 2;\n    x\n}"}),
+            ),
             done("e", "ok".into()),
-            call("w", "Write", serde_json::json!({"file_path": "/w/b.rs", "content": "1\n2\n3\n4\n5\n6"})),
+            call(
+                "w",
+                "Write",
+                serde_json::json!({"file_path": "/w/b.rs", "content": "1\n2\n3\n4\n5\n6"}),
+            ),
             done("w", "ok".into()),
             call("i", "Read", serde_json::json!({"file_path": "/w/shot.png"})),
             done("i", serde_json::json!([{"type": "image", "source": {}}])),
             CLAUDE[6].to_string(),
         ];
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let shown: Vec<Note> = run(Style::Claude, &lines).1.into_iter()
-            .filter(|n| matches!(n, Note::Step(_) | Note::Looked { .. })).collect();
-        assert_eq!(shown, [
-            Note::Step("Run the tests".into()), // Claude's own words for the command, not the shell line
-            Note::Step("Edit a.rs · +1 −1\n- let x = 1;\n+ let x = 2;".into()), // the lines it changed, without their shared indent
-            Note::Step("Write b.rs · 6 lines\n+ 1\n+ 2\n+ 3\n+ 4\n… 2 more lines".into()),
-            Note::Looked { kind: "read", text: "Read shot.png · image".into() },
-        ]);
+        let shown: Vec<Note> = run(Style::Claude, &lines)
+            .1
+            .into_iter()
+            .filter(|n| matches!(n, Note::Step(_) | Note::Looked { .. }))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                Note::Step("Run the tests".into()), // Claude's own words for the command, not the shell line
+                Note::Step("Edit a.rs · +1 −1\n- let x = 1;\n+ let x = 2;".into()), // the lines it changed, without their shared indent
+                Note::Step("Write b.rs · 6 lines\n+ 1\n+ 2\n+ 3\n+ 4\n… 2 more lines".into()),
+                Note::Looked {
+                    kind: "read",
+                    text: "Read shot.png · image".into()
+                },
+            ]
+        );
         // Codex: a command that only looked is counted; another reads without its shell; a change shows its diff
         let codex = [
             r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","command":"/bin/zsh -lc 'sed -n 1,40p a.rs'","exitCode":0,"status":"completed","commandActions":[{"type":"read","command":"sed -n 1,40p a.rs","name":"a.rs","path":"/w/a.rs"}]}}}"#,
@@ -1621,63 +2232,120 @@ mod tests {
             r#"{"method":"item/completed","params":{"item":{"type":"fileChange","id":"f","status":"completed","changes":[{"path":"/w/a.rs","kind":{"type":"update","move_path":null},"diff":"--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,3 @@\n fn a() {\n-    1\n+    2\n }\n"},{"path":"/w/n.rs","kind":{"type":"add"},"diff":"one\ntwo\n"}]}}}"#,
         ];
         let notes: Vec<Note> = codex.iter().flat_map(|l| Parser::new(Style::Codex).line(l)).collect();
-        assert_eq!(notes, [
-            Note::Looked { kind: "read", text: "read a.rs".into() }, // only looked: no Ran
-            Note::Read("/w/a.rs".into()), // and the file it read is the working set
-            Note::Step("$ cargo test".into()),
-            Note::Ran,
-            Note::Step("Edit a.rs · +1 −1\n- 1\n+ 2".into()),
-            Note::Step("Write n.rs · 2 lines\n+ one\n+ two".into()),
-        ]);
+        assert_eq!(
+            notes,
+            [
+                Note::Looked {
+                    kind: "read",
+                    text: "read a.rs".into()
+                }, // only looked: no Ran
+                Note::Read("/w/a.rs".into()), // and the file it read is the working set
+                Note::Step("$ cargo test".into()),
+                Note::Ran,
+                Note::Step("Edit a.rs · +1 −1\n- 1\n+ 2".into()),
+                Note::Step("Write n.rs · 2 lines\n+ one\n+ two".into()),
+            ]
+        );
         // a changed line whose text starts with -- or ++ counts; a new file with an @@ line is still content; a
         // failed change is marked failed even when it names no file
-        let change = |kind: &str, diff: &str, status: &str| serde_json::json!({"method": "item/completed", "params": {"item": {
+        let change = |kind: &str, diff: &str, status: &str| {
+            serde_json::json!({"method": "item/completed", "params": {"item": {
             "type": "fileChange", "status": status, "changes": if diff.is_empty() { serde_json::json!([]) } else {
-                serde_json::json!([{"path": "/w/q.sql", "kind": {"type": kind}, "diff": diff}]) }}}}).to_string();
+                serde_json::json!([{"path": "/w/q.sql", "kind": {"type": kind}, "diff": diff}]) }}}})
+            .to_string()
+        };
         let step = |line: String| Parser::new(Style::Codex).line(&line);
-        assert_eq!(step(change("update", "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n--- old note\n+++i;\n select 1;\n", "completed")),
-                   [Note::Step("Edit q.sql · +1 −1\n- -- old note\n+ ++i;".into())]);
-        assert_eq!(step(change("add", "notes\n@@ -1 +1 @@\n-x\n", "completed")),
-                   [Note::Step("Write q.sql · 3 lines\n+ notes\n+ @@ -1 +1 @@\n+ -x".into())]);
+        assert_eq!(
+            step(change(
+                "update",
+                "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n--- old note\n+++i;\n select 1;\n",
+                "completed"
+            )),
+            [Note::Step("Edit q.sql · +1 −1\n- -- old note\n+ ++i;".into())]
+        );
+        assert_eq!(
+            step(change("add", "notes\n@@ -1 +1 @@\n-x\n", "completed")),
+            [Note::Step("Write q.sql · 3 lines\n+ notes\n+ @@ -1 +1 @@\n+ -x".into())]
+        );
         assert_eq!(step(change("update", "", "failed")), [Note::Step("✗ edit".into())]);
     }
 
     #[test]
     fn the_files_a_turn_read_are_noted() {
         // Codex: a read action that went through names its file; a failed command's does not; a command without a path
-        let read = |code: i64, path: &str| format!(
-            r#"{{"method":"item/completed","params":{{"item":{{"type":"commandExecution","command":"sed -n 1,9p a.rs","exitCode":{code},"status":"completed","commandActions":[{{"type":"read","command":"sed -n 1,9p a.rs","name":"a.rs","path":"{path}"}}]}}}}}}"#);
+        let read = |code: i64, path: &str| {
+            format!(
+                r#"{{"method":"item/completed","params":{{"item":{{"type":"commandExecution","command":"sed -n 1,9p a.rs","exitCode":{code},"status":"completed","commandActions":[{{"type":"read","command":"sed -n 1,9p a.rs","name":"a.rs","path":"{path}"}}]}}}}}}"#
+            )
+        };
         let notes = |line: String| Parser::new(Style::Codex).line(&line);
         assert!(notes(read(0, "/w/a.rs")).contains(&Note::Read("/w/a.rs".into())));
-        assert!(!notes(read(1, "/w/a.rs")).iter().any(|n| matches!(n, Note::Read(_))), "a failed command read nothing we know");
-        assert!(!notes(read(0, "")).iter().any(|n| matches!(n, Note::Read(_))), "no path, no file");
+        assert!(
+            !notes(read(1, "/w/a.rs")).iter().any(|n| matches!(n, Note::Read(_))),
+            "a failed command read nothing we know"
+        );
+        assert!(
+            !notes(read(0, "")).iter().any(|n| matches!(n, Note::Read(_))),
+            "no path, no file"
+        );
         // Claude: Read and NotebookRead name their file; an edit is Touched, not Read
-        let call = |name: &str, input: &str| format!(
-            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t","name":"{name}","input":{input}}}]}},"parent_tool_use_id":null}}"#);
-        let (r, n, e) = (call("Read", r#"{"file_path":"/w/src/a.rs"}"#), call("NotebookRead", r#"{"notebook_path":"/w/n.ipynb"}"#),
-                         call("Edit", r#"{"file_path":"/w/src/b.rs"}"#));
+        let call = |name: &str, input: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t","name":"{name}","input":{input}}}]}},"parent_tool_use_id":null}}"#
+            )
+        };
+        let (r, n, e) = (
+            call("Read", r#"{"file_path":"/w/src/a.rs"}"#),
+            call("NotebookRead", r#"{"notebook_path":"/w/n.ipynb"}"#),
+            call("Edit", r#"{"file_path":"/w/src/b.rs"}"#),
+        );
         let claude = run(Style::Claude, &[r.as_str(), n.as_str(), e.as_str()]).1;
         let read_notes: Vec<&Note> = claude.iter().filter(|n| matches!(n, Note::Read(_))).collect();
-        assert_eq!(read_notes, [&Note::Read("/w/src/a.rs".into()), &Note::Read("/w/n.ipynb".into())]);
+        assert_eq!(
+            read_notes,
+            [&Note::Read("/w/src/a.rs".into()), &Note::Read("/w/n.ipynb".into())]
+        );
         assert!(claude.contains(&Note::Touched("/w/src/b.rs".into())));
     }
 
     #[test]
     fn a_claude_turn_counts_its_tokens_as_it_goes() {
         // One API message arrives as one event per content block, each carrying the message's usage: it counts once.
-        let event = |id: &str, out: u64| format!(
-            r#"{{"type":"assistant","message":{{"id":"{id}","content":[],"usage":{{"input_tokens":2,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":{out}}}}},"parent_tool_use_id":null}}"#);
+        let event = |id: &str, out: u64| {
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"{id}","content":[],"usage":{{"input_tokens":2,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":{out}}}}},"parent_tool_use_id":null}}"#
+            )
+        };
         let lines = [event("m1", 5), event("m1", 5), event("m2", 3), event("m2", 9)];
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let live: Vec<u64> = run(Style::Claude, &lines).1.into_iter()
-            .filter_map(|n| if let Note::Live(t) = n { Some(t.total()) } else { None }).collect();
+        let live: Vec<u64> = run(Style::Claude, &lines)
+            .1
+            .into_iter()
+            .filter_map(|n| if let Note::Live(t) = n { Some(t.total()) } else { None })
+            .collect();
         assert_eq!(live, [1107, 1107, 2212, 2218]);
-        let context: Vec<u64> = run(Style::Claude, &lines).1.into_iter()
-            .filter_map(|n| if let Note::Context(n) = n { Some(n) } else { None }).collect();
-        assert_eq!(context.last(), Some(&1111), "the latest call's window, not the turn's sum");
+        let context: Vec<u64> = run(Style::Claude, &lines)
+            .1
+            .into_iter()
+            .filter_map(|n| if let Note::Context(n) = n { Some(n) } else { None })
+            .collect();
+        assert_eq!(
+            context.last(),
+            Some(&1111),
+            "the latest call's window, not the turn's sum"
+        );
         let sub = event("m3", 1).replace(r#""parent_tool_use_id":null"#, r#""parent_tool_use_id":"toolu_1""#);
-        assert!(!run(Style::Claude, &[sub.as_str()]).1.iter().any(|n| matches!(n, Note::Context(_))), "nor a subagent's");
-        assert!(run(Style::Codex, &[CODEX[12]]).1.contains(&Note::Context(38852 + 671)), "codex: its last call");
+        assert!(
+            !run(Style::Claude, &[sub.as_str()])
+                .1
+                .iter()
+                .any(|n| matches!(n, Note::Context(_))),
+            "nor a subagent's"
+        );
+        assert!(
+            run(Style::Codex, &[CODEX[12]]).1.contains(&Note::Context(38852 + 671)),
+            "codex: its last call"
+        );
     }
 
     #[test]
@@ -1687,16 +2355,34 @@ mod tests {
         let (p, notes) = run(Style::Codex, &[CODEX[2], "not json", CODEX[11], CODEX[13]]);
         assert!(p.finish().is_err() && notes.iter().any(|n| matches!(n, Note::Fail(_))));
         let failed = r#"{"method":"turn/completed","params":{"threadId":"01a1","turn":{"id":"u1","items":[],"status":"failed","error":{"message":"usage limit"}}}}"#;
-        assert!(run(Style::Codex, &[CODEX[2], failed]).0.finish().unwrap_err().contains("usage limit"));
+        assert!(
+            run(Style::Codex, &[CODEX[2], failed])
+                .0
+                .finish()
+                .unwrap_err()
+                .contains("usage limit")
+        );
         let refused = r#"{"id":2,"error":{"code":-32603,"message":"thread/resume failed: no rollout"}}"#;
-        assert!(run(Style::Codex, &[refused]).0.finish().unwrap_err().contains("no rollout"));
+        assert!(
+            run(Style::Codex, &[refused])
+                .0
+                .finish()
+                .unwrap_err()
+                .contains("no rollout")
+        );
         // a retried stream error is only logged; one that is not retried ends the turn
         let retry = r#"{"method":"error","params":{"threadId":"01a1","willRetry":true,"error":{"message":"stream disconnected"}}}"#;
         let (p, notes) = run(Style::Codex, &[CODEX[2], retry, CODEX[11], CODEX[13]]);
         assert_eq!(p.finish(), Ok(()));
         assert!(notes.contains(&Note::Log("retrying: stream disconnected".into())));
         let fatal = retry.replace("true", "false");
-        assert!(run(Style::Codex, &[CODEX[2], &fatal]).0.finish().unwrap_err().contains("stream disconnected"));
+        assert!(
+            run(Style::Codex, &[CODEX[2], &fatal])
+                .0
+                .finish()
+                .unwrap_err()
+                .contains("stream disconnected")
+        );
     }
 
     #[test]
@@ -1705,28 +2391,64 @@ mod tests {
         let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","usage":{"input_tokens":24,"cache_creation_input_tokens":1,"cache_read_input_tokens":2,"output_tokens":10630},"modelUsage":{"claude-opus-5-5":{"inputTokens":26,"outputTokens":13070,"cacheReadInputTokens":3,"cacheCreationInputTokens":1}},"model_usage_since_last_result":{"claude-opus-5-5":{"inputTokens":24,"outputTokens":10630,"cacheReadInputTokens":2,"cacheCreationInputTokens":1}}}"#;
         let limits = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.21,"resetsAt":1793332800}}}}"#;
         let (_, notes) = run(Style::Claude, &[CLAUDE[0], limits, result]);
-        assert!(notes.contains(&Note::Tokens(Tokens { input: 24, cache_write: 1, cache_read: 2, output: 10630 })), "{notes:?}");
-        assert!(notes.iter().any(|n| matches!(n, Note::Limits(i) if i["unifiedWindows"]["five_hour"]["utilization"] == 0.21)));
+        assert!(
+            notes.contains(&Note::Tokens(Tokens {
+                input: 24,
+                cache_write: 1,
+                cache_read: 2,
+                output: 10630
+            })),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| matches!(n, Note::Limits(i) if i["unifiedWindows"]["five_hour"]["utilization"] == 0.21))
+        );
         // a resumed run that made no model call: an empty per-run count is zero, not the whole session's again
         let none = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","modelUsage":{"m":{"inputTokens":26,"outputTokens":13070}},"model_usage_since_last_result":{}}"#;
-        assert!(run(Style::Claude, &[CLAUDE[0], none]).1.contains(&Note::Tokens(Tokens::default())));
+        assert!(
+            run(Style::Claude, &[CLAUDE[0], none])
+                .1
+                .contains(&Note::Tokens(Tokens::default()))
+        );
         // older Claude Code without the per-run field: modelUsage, said to be the running total it is
         let old = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","modelUsage":{"m":{"inputTokens":5,"outputTokens":6}}}"#;
-        assert!(run(Style::Claude, &[CLAUDE[0], old]).1.contains(&Note::TokensSoFar(Tokens { input: 5, output: 6, ..Tokens::default() })));
+        assert!(
+            run(Style::Claude, &[CLAUDE[0], old])
+                .1
+                .contains(&Note::TokensSoFar(Tokens {
+                    input: 5,
+                    output: 6,
+                    ..Tokens::default()
+                }))
+        );
     }
 
     #[test]
     fn a_codex_turn_that_fails_or_stops_still_counts_what_it_used() {
         let usage = CODEX[12]; // thread/tokenUsage/updated
         let failed = r#"{"method":"turn/completed","params":{"threadId":"01a1","turn":{"id":"u1","items":[],"status":"failed","error":{"message":"usage limit"}}}}"#;
-        for lines in [&[CODEX[2], usage, failed][..], &[CODEX[2], usage][..]] { // failed; stopped before turn/completed
+        for lines in [&[CODEX[2], usage, failed][..], &[CODEX[2], usage][..]] {
+            // failed; stopped before turn/completed
             let (mut p, notes) = run(Style::Codex, lines);
             assert!(!notes.iter().any(|n| matches!(n, Note::Tokens(_))));
-            assert_eq!(p.leftover(), [Note::Tokens(Tokens { input: 3396, cache_read: 35456, cache_write: 0, output: 671 })]);
+            assert_eq!(
+                p.leftover(),
+                [Note::Tokens(Tokens {
+                    input: 3396,
+                    cache_read: 35456,
+                    cache_write: 0,
+                    output: 671
+                })]
+            );
             assert!(p.leftover().is_empty(), "counted once");
         }
         let (mut p, _) = run(Style::Codex, CODEX);
-        assert!(p.leftover().is_empty(), "a completed turn was counted at turn/completed");
+        assert!(
+            p.leftover().is_empty(),
+            "a completed turn was counted at turn/completed"
+        );
     }
 
     #[test]
@@ -1734,17 +2456,38 @@ mod tests {
         let codex = r#"{"id":1,"result":{"userAgent":"codex_cli_rs/0.170.0 (Ubuntu 22.04.5; x86_64) WSL (ringo; 1)"}}"#;
         assert_eq!(run(Style::Codex, &[codex]).1, vec![Note::CliVersion("0.170.0".into())]);
         // the existing fixture's answer carries one too; an answer with none says nothing
-        assert_eq!(run(Style::Codex, &[CODEX[0]]).1, vec![Note::CliVersion("0.165.0".into())]);
+        assert_eq!(
+            run(Style::Codex, &[CODEX[0]]).1,
+            vec![Note::CliVersion("0.165.0".into())]
+        );
         assert!(run(Style::Codex, &[r#"{"id":1,"result":{}}"#]).1.is_empty());
-        assert!(run(Style::Codex, &[r#"{"id":1,"result":{"userAgent":"weird"}}"#]).1.is_empty());
+        assert!(
+            run(Style::Codex, &[r#"{"id":1,"result":{"userAgent":"weird"}}"#])
+                .1
+                .is_empty()
+        );
         let claude = r#"{"type":"system","subtype":"init","session_id":"s","apiKeySource":"none","claude_code_version":"2.1.330","model":"m"}"#;
         let notes = run(Style::Claude, &[claude]).1;
         assert!(notes.contains(&Note::CliVersion("2.1.330".into())), "{notes:?}");
         // a Claude init without the field (older builds), and agy (its stream names no version): nothing
-        assert!(!run(Style::Claude, &[r#"{"type":"system","subtype":"init","session_id":"s","apiKeySource":"none"}"#]).1
-            .iter().any(|n| matches!(n, Note::CliVersion(_))));
-        assert!(!run(Style::Agy, &[r#"{"event":"init","conversation_id":"c","init":{"cwd":"/w"}}"#]).1
-            .iter().any(|n| matches!(n, Note::CliVersion(_))));
+        assert!(
+            !run(
+                Style::Claude,
+                &[r#"{"type":"system","subtype":"init","session_id":"s","apiKeySource":"none"}"#]
+            )
+            .1
+            .iter()
+            .any(|n| matches!(n, Note::CliVersion(_)))
+        );
+        assert!(
+            !run(
+                Style::Agy,
+                &[r#"{"event":"init","conversation_id":"c","init":{"cwd":"/w"}}"#]
+            )
+            .1
+            .iter()
+            .any(|n| matches!(n, Note::CliVersion(_)))
+        );
     }
 
     #[test]
@@ -1753,8 +2496,14 @@ mod tests {
         let end = r#"{"method":"item/completed","params":{"item":{"type":"collabAgentToolCall","tool":"wait","receiverThreadIds":["t2"],"agentsStates":{"t2":{"status":"completed"}}}}}"#;
         let (_, notes) = run(Style::Codex, &[spawn, end]);
         assert_eq!(notes.iter().filter(|n| matches!(n, Note::Subagent { .. })).count(), 1);
-        assert!(notes.contains(&Note::Subagent { id: "t2".into(), label: "audit parser".into() }));
-        assert!(notes.contains(&Note::SubagentEnd { id: "t2".into(), ok: true }));
+        assert!(notes.contains(&Note::Subagent {
+            id: "t2".into(),
+            label: "audit parser".into()
+        }));
+        assert!(notes.contains(&Note::SubagentEnd {
+            id: "t2".into(),
+            ok: true
+        }));
     }
 
     // Shapes taken from real Claude Code 2.1.312 stream-json output; the subagent lines follow its
@@ -1774,23 +2523,57 @@ mod tests {
         let (p, notes) = run(Style::Claude, CLAUDE);
         assert_eq!(p.finish(), Ok(()));
         assert_eq!(p.reply(), "OK");
-        assert!(notes.contains(&Note::Subagent { id: "tu1".into(), label: "Explore: find callers".into() }));
-        assert!(notes.contains(&Note::Activity { node: Some("tu1".into()), text: "Grep fn parse".into() }));
-        assert!(notes.contains(&Note::SubagentEnd { id: "tu1".into(), ok: true }));
-        assert!(notes.contains(&Note::TokensSoFar(Tokens { input: 2, cache_write: 5181, cache_read: 11382, output: 4 })));
+        assert!(notes.contains(&Note::Subagent {
+            id: "tu1".into(),
+            label: "Explore: find callers".into()
+        }));
+        assert!(notes.contains(&Note::Activity {
+            node: Some("tu1".into()),
+            text: "Grep fn parse".into()
+        }));
+        assert!(notes.contains(&Note::SubagentEnd {
+            id: "tu1".into(),
+            ok: true
+        }));
+        assert!(notes.contains(&Note::TokensSoFar(Tokens {
+            input: 2,
+            cache_write: 5181,
+            cache_read: 11382,
+            output: 4
+        })));
     }
 
     #[test]
     fn replies_stream_as_they_are_written() {
         // Shapes from the Agent SDK's streaming docs: text deltas of the main conversation, then the whole block.
-        let delta = |text: &str, parent: &str| format!(r#"{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"{text}"}}}},"parent_tool_use_id":{parent}}}"#);
+        let delta = |text: &str, parent: &str| {
+            format!(
+                r#"{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"{text}"}}}},"parent_tool_use_id":{parent}}}"#
+            )
+        };
         let input = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{"}}}"#;
         let whole = r#"{"type":"assistant","message":{"id":"m","content":[{"type":"text","text":"Hello"}]},"parent_tool_use_id":null}"#;
-        let lines = [delta("Hel", "null"), delta("lo", "null"), input.to_string(), delta("x", "\"tu1\""), whole.to_string()];
+        let lines = [
+            delta("Hel", "null"),
+            delta("lo", "null"),
+            input.to_string(),
+            delta("x", "\"tu1\""),
+            whole.to_string(),
+        ];
         let notes = run(Style::Claude, &lines.iter().map(String::as_str).collect::<Vec<_>>()).1;
-        let shown: Vec<&Note> = notes.iter().filter(|n| matches!(n, Note::Partial(_) | Note::Reply(_))).collect();
-        assert_eq!(shown, [&Note::Partial("Hel".into()), &Note::Partial("lo".into()), &Note::Reply("Hello".into())],
-                   "tool input and a subagent's text are not the reply");
+        let shown: Vec<&Note> = notes
+            .iter()
+            .filter(|n| matches!(n, Note::Partial(_) | Note::Reply(_)))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                &Note::Partial("Hel".into()),
+                &Note::Partial("lo".into()),
+                &Note::Reply("Hello".into())
+            ],
+            "tool input and a subagent's text are not the reply"
+        );
         let agy = r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"agent_response","text_delta":"Fix"}}"#;
         assert!(run(Style::Agy, &[agy]).1.contains(&Note::Partial("Fix".into())));
     }
@@ -1799,32 +2582,81 @@ mod tests {
     fn the_row_says_what_claude_does_before_a_block_is_whole() {
         // Shapes from Claude Code 2.1.316 (a real turn: a request, 12 s of thinking, then a tool call written in 136
         // pieces): each shows as the turn's activity while it happens, not once the block ends.
-        let se = |event: &str, parent: &str| format!(r#"{{"type":"stream_event","event":{event},"parent_tool_use_id":{parent}}}"#);
-        let piece = |json: &str| se(&format!(r#"{{"type":"content_block_delta","index":1,"delta":{{"type":"input_json_delta","partial_json":"{json}"}}}}"#), "null");
+        let se = |event: &str, parent: &str| {
+            format!(r#"{{"type":"stream_event","event":{event},"parent_tool_use_id":{parent}}}"#)
+        };
+        let piece = |json: &str| {
+            se(
+                &format!(
+                    r#"{{"type":"content_block_delta","index":1,"delta":{{"type":"input_json_delta","partial_json":"{json}"}}}}"#
+                ),
+                "null",
+            )
+        };
         let big = "x".repeat(600);
         let lines = [
             r#"{"type":"system","subtype":"status","status":"requesting"}"#.to_string(),
-            se(r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#, "null"),
-            r#"{"type":"system","subtype":"thinking_tokens","estimated_tokens":1300,"estimated_tokens_delta":150}"#.to_string(),
-            se(r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t","name":"Write","input":{}}}"#, "null"),
-            piece(&big), piece(&big), piece(&big),
+            se(
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+                "null",
+            ),
+            r#"{"type":"system","subtype":"thinking_tokens","estimated_tokens":1300,"estimated_tokens_delta":150}"#
+                .to_string(),
+            se(
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t","name":"Write","input":{}}}"#,
+                "null",
+            ),
+            piece(&big),
+            piece(&big),
+            piece(&big),
             se(r#"{"type":"content_block_stop","index":1}"#, "null"),
             piece(&big), // a piece of no open call: nothing
-            se(r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#, "\"tu1\""),
+            se(
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+                "\"tu1\"",
+            ),
         ];
         let notes = run(Style::Claude, &lines.iter().map(String::as_str).collect::<Vec<_>>()).1;
-        let rows: Vec<&str> = notes.iter().filter_map(|n| match n { Note::Activity { node: None, text } => Some(text.as_str()), _ => None }).collect();
-        assert_eq!(rows, ["thinking", "thinking", "thinking (~1.3k tokens)", "Write", "Write (1.2k characters so far)"],
-                   "the input's size shows once per 1k characters; a subagent's blocks are not the turn's");
+        let rows: Vec<&str> = notes
+            .iter()
+            .filter_map(|n| match n {
+                Note::Activity { node: None, text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "thinking",
+                "thinking",
+                "thinking (~1.3k tokens)",
+                "Write",
+                "Write (1.2k characters so far)"
+            ],
+            "the input's size shows once per 1k characters; a subagent's blocks are not the turn's"
+        );
     }
 
     #[test]
     fn a_refused_read_is_said_to_the_owner_once() {
-        let call = |id: &str| format!(r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"Bash","input":{{"command":"ls ~/Library"}}}}]}},"parent_tool_use_id":null}}"#);
-        let result = |id: &str| format!(r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","content":"ls: Chrome: Operation not permitted\ntotal 0","is_error":false}}]}},"parent_tool_use_id":null}}"#);
+        let call = |id: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"Bash","input":{{"command":"ls ~/Library"}}}}]}},"parent_tool_use_id":null}}"#
+            )
+        };
+        let result = |id: &str| {
+            format!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","content":"ls: Chrome: Operation not permitted\ntotal 0","is_error":false}}]}},"parent_tool_use_id":null}}"#
+            )
+        };
         let lines = [call("a"), result("a"), call("b"), result("b")];
         let notes = run(Style::Claude, &lines.iter().map(String::as_str).collect::<Vec<_>>()).1;
-        let said = |notes: &[Note]| notes.iter().filter(|n| matches!(n, Note::Log(l) if l.contains("may still be there"))).count();
+        let said = |notes: &[Note]| {
+            notes
+                .iter()
+                .filter(|n| matches!(n, Note::Log(l) if l.contains("may still be there")))
+                .count()
+        };
         assert_eq!(said(&notes), 1, "once a turn: {notes:?}");
         let codex = r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","command":"ls ~/Library/x","exitCode":1,"status":"failed","aggregatedOutput":"ls: x: Operation not permitted"}}}"#;
         assert_eq!(said(&run(Style::Codex, &[codex]).1), 1);
@@ -1837,12 +2669,24 @@ mod tests {
         // The shape the Agent SDK documents for `/compact` on a resumed session.
         let boundary = r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":41230}}"#;
         // the size it held no longer holds: unknown (0) until the next turn's calls report it, or the size it says
-        assert_eq!(run(Style::Claude, &[boundary]).1,
-                   [Note::Log("compacted the conversation (it held 41230 tokens)".into()), Note::Context(0), Note::Compacted]);
+        assert_eq!(
+            run(Style::Claude, &[boundary]).1,
+            [
+                Note::Log("compacted the conversation (it held 41230 tokens)".into()),
+                Note::Context(0),
+                Note::Compacted
+            ]
+        );
         // a subagent's own compaction is logged but is not the root conversation's: no Compacted, no size change
-        let sub = boundary.replace(r#""subtype":"compact_boundary","#, r#""subtype":"compact_boundary","parent_tool_use_id":"toolu_1","#);
+        let sub = boundary.replace(
+            r#""subtype":"compact_boundary","#,
+            r#""subtype":"compact_boundary","parent_tool_use_id":"toolu_1","#,
+        );
         let notes = run(Style::Claude, &[sub.as_str()]).1;
-        assert!(!notes.contains(&Note::Compacted) && !notes.iter().any(|n| matches!(n, Note::Context(_))), "{notes:?}");
+        assert!(
+            !notes.contains(&Note::Compacted) && !notes.iter().any(|n| matches!(n, Note::Context(_))),
+            "{notes:?}"
+        );
         // Codex: the completed item on this turn's thread is the event; one on a subagent's thread is ignored
         let own = r#"{"method":"item/completed","params":{"threadId":"t-1","item":{"type":"contextCompaction"}}}"#;
         let other = r#"{"method":"item/completed","params":{"threadId":"t-sub","item":{"type":"contextCompaction"}}}"#;
@@ -1858,7 +2702,10 @@ mod tests {
         let (p, _) = run(Style::Claude, &[done]);
         assert!(p.finish().is_err(), "any other turn without a reply fails closed");
         // while it runs, the row says so (Claude Code 2.1.317's status; Codex's item)
-        let compacting = Note::Activity { node: None, text: "compacting the conversation".into() };
+        let compacting = Note::Activity {
+            node: None,
+            text: "compacting the conversation".into(),
+        };
         let claude = r#"{"type":"system","subtype":"status","status":"compacting","compact_output_chars":0}"#;
         assert_eq!(run(Style::Claude, &[claude]).1, std::slice::from_ref(&compacting));
         let codex = r#"{"method":"item/started","params":{"item":{"type":"contextCompaction","id":"c1"}}}"#;
@@ -1893,44 +2740,125 @@ mod tests {
         assert_eq!(p.finish(), Ok(()));
         assert_eq!(p.reply(), "Fixed calc.py.");
         assert!(notes.contains(&Note::Session("bb23".into())));
-        assert!(notes.contains(&Note::Activity { node: None, text: "edit_file calc.py".into() }));
-        assert_eq!(notes.iter().filter(|n| matches!(n, Note::Touched(_))).collect::<Vec<_>>(), [&Note::Touched("/w/calc.py".into())]);
-        assert!(notes.iter().any(|n| matches!(n, Note::Step(l) if l.contains("run_command refused"))));
-        assert!(notes.contains(&Note::Reply("Fixed calc.py.".into())), "the reply is in the conversation");
-        assert!(notes.contains(&Note::Tokens(Tokens { input: 37365, cache_read: 0, cache_write: 0, output: 827 })));
+        assert!(notes.contains(&Note::Activity {
+            node: None,
+            text: "edit_file calc.py".into()
+        }));
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|n| matches!(n, Note::Touched(_)))
+                .collect::<Vec<_>>(),
+            [&Note::Touched("/w/calc.py".into())]
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| matches!(n, Note::Step(l) if l.contains("run_command refused")))
+        );
+        assert!(
+            notes.contains(&Note::Reply("Fixed calc.py.".into())),
+            "the reply is in the conversation"
+        );
+        assert!(notes.contains(&Note::Tokens(Tokens {
+            input: 37365,
+            cache_read: 0,
+            cache_write: 0,
+            output: 827
+        })));
     }
 
     #[test]
     fn codex_and_claude_count_one_call_per_model_request() {
         // the adaptive context policy expects a turn's calls from these: before, only agy and pipelines counted any
-        let upd = |i: u64| format!(r#"{{"method":"thread/tokenUsage/updated","params":{{"tokenUsage":{{"total":{{"inputTokens":{i},"outputTokens":1}},"last":{{"inputTokens":{i},"outputTokens":1}}}}}}}}"#);
+        let upd = |i: u64| {
+            format!(
+                r#"{{"method":"thread/tokenUsage/updated","params":{{"tokenUsage":{{"total":{{"inputTokens":{i},"outputTokens":1}},"last":{{"inputTokens":{i},"outputTokens":1}}}}}}}}"#
+            )
+        };
         let replay = r#"{"method":"thread/tokenUsage/updated","params":{"turnId":"OLD","tokenUsage":{"total":{"inputTokens":50,"outputTokens":1},"last":{"inputTokens":50,"outputTokens":1}}}}"#;
         let thread = r#"{"id":2,"result":{"thread":{"id":"T"}}}"#;
         let answer = r#"{"id":3,"result":{"turn":{"id":"U"}}}"#;
         let (_, notes) = run(Style::Codex, &[thread, replay, answer, &upd(100), &upd(100), &upd(250)]);
-        assert_eq!(notes.iter().filter(|n| matches!(n, Note::Call)).count(), 2,
-                   "a resumed thread's replay before the turn is none; a repeated total is the same call");
-        let msg = |id: &str, parent: &str, text: &str| format!(r#"{{"type":"assistant","parent_tool_use_id":{parent},"message":{{"id":"{id}","usage":{{"input_tokens":5,"output_tokens":1}},"content":[{{"type":"text","text":"{text}"}}]}}}}"#);
-        let (_, notes) = run(Style::Claude, &[&msg("m1", "null", "a"), &msg("m1", "null", "b"), &msg("m2", "null", "c"),
-                                             &msg("s1", r#""toolu_1""#, "sub")]);
-        assert_eq!(notes.iter().filter(|n| matches!(n, Note::Call)).count(), 2,
-                   "one per message, whatever its blocks; a subagent's calls are its own");
+        assert_eq!(
+            notes.iter().filter(|n| matches!(n, Note::Call)).count(),
+            2,
+            "a resumed thread's replay before the turn is none; a repeated total is the same call"
+        );
+        let msg = |id: &str, parent: &str, text: &str| {
+            format!(
+                r#"{{"type":"assistant","parent_tool_use_id":{parent},"message":{{"id":"{id}","usage":{{"input_tokens":5,"output_tokens":1}},"content":[{{"type":"text","text":"{text}"}}]}}}}"#
+            )
+        };
+        let (_, notes) = run(
+            Style::Claude,
+            &[
+                &msg("m1", "null", "a"),
+                &msg("m1", "null", "b"),
+                &msg("m2", "null", "c"),
+                &msg("s1", r#""toolu_1""#, "sub"),
+            ],
+        );
+        assert_eq!(
+            notes.iter().filter(|n| matches!(n, Note::Call)).count(),
+            2,
+            "one per message, whatever its blocks; a subagent's calls are its own"
+        );
     }
 
     #[test]
     fn each_call_reports_its_input_side_once() {
-        let upd = |i: u64, last: u64| format!(r#"{{"method":"thread/tokenUsage/updated","params":{{"tokenUsage":{{"total":{{"inputTokens":{i},"outputTokens":1}},"last":{{"inputTokens":{last},"outputTokens":1}}}}}}}}"#);
+        let upd = |i: u64, last: u64| {
+            format!(
+                r#"{{"method":"thread/tokenUsage/updated","params":{{"tokenUsage":{{"total":{{"inputTokens":{i},"outputTokens":1}},"last":{{"inputTokens":{last},"outputTokens":1}}}}}}}}"#
+            )
+        };
         let replay = r#"{"method":"thread/tokenUsage/updated","params":{"turnId":"OLD","tokenUsage":{"total":{"inputTokens":50,"outputTokens":1},"last":{"inputTokens":50,"outputTokens":1}}}}"#;
         let thread = r#"{"id":2,"result":{"thread":{"id":"T"}}}"#;
         let answer = r#"{"id":3,"result":{"turn":{"id":"U"}}}"#;
-        let inputs = |notes: &[Note]| notes.iter().filter_map(|n| if let Note::CallInput(x) = n { Some(*x) } else { None }).collect::<Vec<u64>>();
+        let inputs = |notes: &[Note]| {
+            notes
+                .iter()
+                .filter_map(|n| if let Note::CallInput(x) = n { Some(*x) } else { None })
+                .collect::<Vec<u64>>()
+        };
         let calls = |notes: &[Note]| notes.iter().filter(|n| matches!(n, Note::Call)).count();
-        let (_, notes) = run(Style::Codex, &[thread, &upd(40, 40), replay, answer, &upd(100, 100), &upd(100, 100), &upd(250, 150)]);
-        assert_eq!(inputs(&notes), [100, 150], "two distinct totals; a repeat, a replay and an update before the turn answer give none");
+        let (_, notes) = run(
+            Style::Codex,
+            &[
+                thread,
+                &upd(40, 40),
+                replay,
+                answer,
+                &upd(100, 100),
+                &upd(100, 100),
+                &upd(250, 150),
+            ],
+        );
+        assert_eq!(
+            inputs(&notes),
+            [100, 150],
+            "two distinct totals; a repeat, a replay and an update before the turn answer give none"
+        );
         assert_eq!(inputs(&notes).len(), calls(&notes));
-        let msg = |id: &str, parent: &str, cr: u64| format!(r#"{{"type":"assistant","parent_tool_use_id":{parent},"message":{{"id":"{id}","usage":{{"input_tokens":5,"cache_read_input_tokens":{cr},"cache_creation_input_tokens":20,"output_tokens":1}},"content":[{{"type":"text","text":"x"}}]}}}}"#);
-        let (_, notes) = run(Style::Claude, &[&msg("m1", "null", 100), &msg("m1", "null", 100), &msg("s1", r#""toolu_1""#, 7)]);
-        assert_eq!(inputs(&notes), [125], "5 + 100 + 20 once for the message; a subagent's call is its own");
+        let msg = |id: &str, parent: &str, cr: u64| {
+            format!(
+                r#"{{"type":"assistant","parent_tool_use_id":{parent},"message":{{"id":"{id}","usage":{{"input_tokens":5,"cache_read_input_tokens":{cr},"cache_creation_input_tokens":20,"output_tokens":1}},"content":[{{"type":"text","text":"x"}}]}}}}"#
+            )
+        };
+        let (_, notes) = run(
+            Style::Claude,
+            &[
+                &msg("m1", "null", 100),
+                &msg("m1", "null", 100),
+                &msg("s1", r#""toolu_1""#, 7),
+            ],
+        );
+        assert_eq!(
+            inputs(&notes),
+            [125],
+            "5 + 100 + 20 once for the message; a subagent's call is its own"
+        );
         assert_eq!(inputs(&notes).len(), calls(&notes));
     }
 
@@ -1948,31 +2876,75 @@ mod tests {
         ];
         let (p, notes) = run(Style::Codex, &events);
         assert_eq!(p.finish(), Ok(()));
-        let live: Vec<Tokens> = notes.iter().filter_map(|n| match n { Note::Live(t) => Some(*t), _ => None }).collect();
-        assert_eq!(live, [Tokens { input: 50_000, cache_read: 100_000, cache_write: 0, output: 500 },
-                          Tokens { input: 80_000, cache_read: 200_000, cache_write: 0, output: 1_000 }],
-                   "the thread's total as each update lands (the shell takes a resumed thread's earlier turns off)");
+        let live: Vec<Tokens> = notes
+            .iter()
+            .filter_map(|n| match n {
+                Note::Live(t) => Some(*t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            live,
+            [
+                Tokens {
+                    input: 50_000,
+                    cache_read: 100_000,
+                    cache_write: 0,
+                    output: 500
+                },
+                Tokens {
+                    input: 80_000,
+                    cache_read: 200_000,
+                    cache_write: 0,
+                    output: 1_000
+                }
+            ],
+            "the thread's total as each update lands (the shell takes a resumed thread's earlier turns off)"
+        );
     }
 
     #[test]
     fn codex_compactions_reset_context_without_resetting_consumption() {
-        let usage = |input, cached, output, last| json!({"method": "thread/tokenUsage/updated", "params": {
-            "tokenUsage": {"total": {"inputTokens": input, "cachedInputTokens": cached, "outputTokens": output},
-                           "last": {"inputTokens": last, "outputTokens": 10}}
-        }}).to_string();
-        let compact = json!({"method": "item/completed", "params": {"item": {"type": "contextCompaction"}}}).to_string();
-        let events = [usage(65_000, 60_000, 10, 65_000), compact.clone(),
-                      usage(73_000, 62_000, 20, 8_000), usage(140_000, 124_000, 30, 67_000), compact,
-                      usage(148_000, 126_000, 40, 8_000),
-                      json!({"method": "item/completed", "params": {"item": {
-                          "type": "agentMessage", "text": "done"}}}).to_string(),
-                      json!({"method": "turn/completed", "params": {"turn": {"status": "completed"}}}).to_string()];
+        let usage = |input, cached, output, last| {
+            json!({"method": "thread/tokenUsage/updated", "params": {
+                "tokenUsage": {"total": {"inputTokens": input, "cachedInputTokens": cached, "outputTokens": output},
+                               "last": {"inputTokens": last, "outputTokens": 10}}
+            }})
+            .to_string()
+        };
+        let compact =
+            json!({"method": "item/completed", "params": {"item": {"type": "contextCompaction"}}}).to_string();
+        let events = [
+            usage(65_000, 60_000, 10, 65_000),
+            compact.clone(),
+            usage(73_000, 62_000, 20, 8_000),
+            usage(140_000, 124_000, 30, 67_000),
+            compact,
+            usage(148_000, 126_000, 40, 8_000),
+            json!({"method": "item/completed", "params": {"item": {
+                          "type": "agentMessage", "text": "done"}}})
+            .to_string(),
+            json!({"method": "turn/completed", "params": {"turn": {"status": "completed"}}}).to_string(),
+        ];
         let (p, notes) = run(Style::Codex, &events.iter().map(String::as_str).collect::<Vec<_>>());
         assert_eq!(p.finish(), Ok(()));
-        let context: Vec<u64> = notes.iter().filter_map(|n| match n { Note::Context(n) => Some(*n), _ => None }).collect();
+        let context: Vec<u64> = notes
+            .iter()
+            .filter_map(|n| match n {
+                Note::Context(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
         assert_eq!(context, [65_010, 0, 8_010, 67_010, 0, 8_010]);
-        assert!(notes.contains(&Note::Tokens(Tokens { input: 22_000, cache_read: 126_000, cache_write: 0, output: 40 })),
-                "compaction reduces future context; already-consumed cached input is still counted");
+        assert!(
+            notes.contains(&Note::Tokens(Tokens {
+                input: 22_000,
+                cache_read: 126_000,
+                cache_write: 0,
+                output: 40
+            })),
+            "compaction reduces future context; already-consumed cached input is still counted"
+        );
     }
 
     #[test]
@@ -1988,25 +2960,67 @@ mod tests {
         ];
         let (p, notes) = run(Style::Agy, &events);
         assert_eq!(p.finish(), Ok(()));
-        let live: Vec<Tokens> = notes.iter().filter_map(|n| match n { Note::Live(t) => Some(*t), _ => None }).collect();
-        assert_eq!(live, [Tokens { input: 150_000, cache_read: 0, cache_write: 0, output: 10 },
-                          Tokens { input: 153_665, cache_read: 125_311, cache_write: 0, output: 20 }],
-                   "each model call's count, summed as the turn goes, its cache reads on top of its input");
-        assert!(notes.contains(&Note::Tokens(Tokens { input: 153_665, cache_read: 125_311, cache_write: 0, output: 20 })),
-                "the result counts the cache reads too, not only as much of them as the input");
-        assert_eq!(notes.iter().filter(|n| matches!(n, Note::Call)).count(), 2, "a call a step");
+        let live: Vec<Tokens> = notes
+            .iter()
+            .filter_map(|n| match n {
+                Note::Live(t) => Some(*t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            live,
+            [
+                Tokens {
+                    input: 150_000,
+                    cache_read: 0,
+                    cache_write: 0,
+                    output: 10
+                },
+                Tokens {
+                    input: 153_665,
+                    cache_read: 125_311,
+                    cache_write: 0,
+                    output: 20
+                }
+            ],
+            "each model call's count, summed as the turn goes, its cache reads on top of its input"
+        );
+        assert!(
+            notes.contains(&Note::Tokens(Tokens {
+                input: 153_665,
+                cache_read: 125_311,
+                cache_write: 0,
+                output: 20
+            })),
+            "the result counts the cache reads too, not only as much of them as the input"
+        );
+        assert_eq!(
+            notes.iter().filter(|n| matches!(n, Note::Call)).count(),
+            2,
+            "a call a step"
+        );
     }
 
     #[test]
     fn codex_and_agy_missing_counts_are_unknown_but_explicit_zero_is_known() {
-        for usage in [json!(null), json!({}), json!({"inputTokens": 1}), json!({"outputTokens": "2"})] {
+        for usage in [
+            json!(null),
+            json!({}),
+            json!({"inputTokens": 1}),
+            json!({"outputTokens": "2"}),
+        ] {
             let event = json!({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"total": usage}}});
             let completed = r#"{"method":"turn/completed","params":{"turn":{"status":"completed"}}}"#;
             let (_, notes) = run(Style::Codex, &[&event.to_string(), completed]);
             assert!(notes.contains(&Note::Uncounted), "{notes:?}");
             assert!(!notes.iter().any(|n| matches!(n, Note::Tokens(_))));
         }
-        for usage in [json!(null), json!({}), json!({"input_tokens": 1}), json!({"output_tokens": "2"})] {
+        for usage in [
+            json!(null),
+            json!({}),
+            json!({"input_tokens": 1}),
+            json!({"output_tokens": "2"}),
+        ] {
             let event = json!({"event": "result", "result": {"status": "SUCCESS", "response": "ok", "usage": usage}});
             let (_, notes) = run(Style::Agy, &[&event.to_string()]);
             assert!(notes.contains(&Note::Uncounted), "{notes:?}");
@@ -2014,7 +3028,11 @@ mod tests {
         }
         let event = r#"{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":0,"outputTokens":0}}}}"#;
         let completed = r#"{"method":"turn/completed","params":{"turn":{"status":"completed"}}}"#;
-        assert!(run(Style::Codex, &[event, completed]).1.contains(&Note::Tokens(Tokens::default())));
+        assert!(
+            run(Style::Codex, &[event, completed])
+                .1
+                .contains(&Note::Tokens(Tokens::default()))
+        );
         let event = r#"{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":0,"output_tokens":0}}}"#;
         assert!(run(Style::Agy, &[event]).1.contains(&Note::Tokens(Tokens::default())));
         for usage in [json!(null), json!({}), json!({"input_tokens": 1})] {
@@ -2026,7 +3044,13 @@ mod tests {
     fn agy_fails_closed() {
         assert!(run(Style::Agy, &AGY[..5]).0.finish().is_err()); // no result
         let denied = r#"{"event":"result","result":{"status":"SUCCESS","response":"","usage":{},"denied_actions":[{"action":"command","display_name":"RunCommand"}]}}"#;
-        assert!(run(Style::Agy, &[AGY[0], denied]).0.finish().unwrap_err().contains("permission for command"));
+        assert!(
+            run(Style::Agy, &[AGY[0], denied])
+                .0
+                .finish()
+                .unwrap_err()
+                .contains("permission for command")
+        );
         let failed = r#"{"event":"result","result":{"status":"ERROR","response":"quota","usage":{}}}"#;
         assert!(run(Style::Agy, &[AGY[0], failed]).0.finish().is_err());
         assert!(run(Style::Agy, &[AGY[0], "not json"]).0.finish().is_err());
@@ -2035,11 +3059,17 @@ mod tests {
     #[test]
     fn trace_records() {
         let started = r#"{"step":"review","backend":"codex-chatgpt","status":"started"}"#;
-        let ok = r#"{"step":"review","status":"ok","usage":{"input":2444,"cache_write":0,"cache_read":0,"output":1324}}"#;
+        let ok =
+            r#"{"step":"review","status":"ok","usage":{"input":2444,"cache_write":0,"cache_read":0,"output":1324}}"#;
         let (p, notes) = run(Style::Trace, &[started, ok, "{\"step\": \"half"]);
         assert_eq!(p.finish(), Ok(()));
         assert!(notes.contains(&Note::Call));
-        assert!(notes.contains(&Note::Tokens(Tokens { input: 2444, cache_write: 0, cache_read: 0, output: 1324 })));
+        assert!(notes.contains(&Note::Tokens(Tokens {
+            input: 2444,
+            cache_write: 0,
+            cache_read: 0,
+            output: 1324
+        })));
     }
 
     fn codex_open() -> Parser {
@@ -2070,12 +3100,20 @@ mod tests {
         let mut p = codex_sent();
         p.line(r#"{"method":"item/completed","params":{"threadId":"T","item":{"type":"agentMessage","text":"ok"}}}"#);
         p.line(r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"U","status":"completed"}}}"#);
-        assert!(!p.line(r#"{"id":3,"result":{"turn":{"id":"U"}}}"#).iter().any(|n| matches!(n, Note::Fail(_))));
+        assert!(
+            !p.line(r#"{"id":3,"result":{"turn":{"id":"U"}}}"#)
+                .iter()
+                .any(|n| matches!(n, Note::Fail(_)))
+        );
         assert_eq!(p.finish(), Ok(()));
         // ... but an answer naming another turn than that completion fails closed
         let mut p = codex_sent();
         p.line(r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"OLD","status":"completed"}}}"#);
-        assert!(p.line(r#"{"id":3,"result":{"turn":{"id":"U"}}}"#).iter().any(|n| matches!(n, Note::Fail(_))));
+        assert!(
+            p.line(r#"{"id":3,"result":{"turn":{"id":"U"}}}"#)
+                .iter()
+                .any(|n| matches!(n, Note::Fail(_)))
+        );
         assert!(p.finish().is_err());
     }
 
@@ -2089,7 +3127,9 @@ mod tests {
             assert!(!p.completed(), "not this turn's");
             p.line(r#"{"id":2,"result":{"thread":{"id":"T"}}}"#);
             p.line(r#"{"id":3,"result":{"turn":{"id":"U"}}}"#);
-            p.line(r#"{"method":"item/completed","params":{"threadId":"T","item":{"type":"agentMessage","text":"ok"}}}"#);
+            p.line(
+                r#"{"method":"item/completed","params":{"threadId":"T","item":{"type":"agentMessage","text":"ok"}}}"#,
+            );
             p.line(r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"U","status":"completed"}}}"#);
             assert_eq!(p.finish(), Ok(()));
         }
@@ -2098,14 +3138,21 @@ mod tests {
     #[test]
     fn codex_a_turn_answer_naming_no_turn_fails() {
         let mut p = codex_sent();
-        assert!(p.line(r#"{"id":3,"result":{}}"#).iter().any(|n| matches!(n, Note::Fail(_))));
+        assert!(
+            p.line(r#"{"id":3,"result":{}}"#)
+                .iter()
+                .any(|n| matches!(n, Note::Fail(_)))
+        );
         assert!(p.finish().is_err());
     }
 
     #[test]
     fn codex_replayed_or_unrequested_answers_fail_closed() {
-        for line in [r#"{"id":2,"result":{"thread":{"id":"OTHER"}}}"#, r#"{"id":3,"result":{"turn":{"id":"V"}}}"#,
-                     r#"{"id":9,"result":{}}"#] {
+        for line in [
+            r#"{"id":2,"result":{"thread":{"id":"OTHER"}}}"#,
+            r#"{"id":3,"result":{"turn":{"id":"V"}}}"#,
+            r#"{"id":9,"result":{}}"#,
+        ] {
             let mut p = codex_open();
             assert!(p.line(line).iter().any(|n| matches!(n, Note::Fail(_))), "{line}");
             assert!(p.finish().is_err());
@@ -2138,15 +3185,28 @@ mod tests {
     #[test]
     fn codex_counters_that_are_malformed_or_go_down_are_ignored_and_known_usage_survives() {
         let mut p = codex_open();
-        let upd = |i: &str, o: &str| format!(r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"T","tokenUsage":{{"total":{{"inputTokens":{i},"outputTokens":{o}}}}}}}}}"#);
+        let upd = |i: &str, o: &str| {
+            format!(
+                r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"T","tokenUsage":{{"total":{{"inputTokens":{i},"outputTokens":{o}}}}}}}}}"#
+            )
+        };
         assert!(p.line(&upd("100", "10")).iter().any(|n| matches!(n, Note::Live(_))));
         for bad in [upd("-5", "10"), upd("50", "10"), upd("100", "\"x\""), upd("100", "9")] {
             let notes = p.line(&bad);
-            assert!(!notes.iter().any(|n| matches!(n, Note::Live(_) | Note::Fail(_))), "{bad}");
+            assert!(
+                !notes.iter().any(|n| matches!(n, Note::Live(_) | Note::Fail(_))),
+                "{bad}"
+            );
         }
         p.line(r#"{"method":"item/completed","params":{"threadId":"T","item":{"type":"agentMessage","text":"ok"}}}"#);
-        let notes = p.line(r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"U","status":"completed"}}}"#);
-        assert!(notes.contains(&Note::Tokens(Tokens { input: 100, cache_read: 0, cache_write: 0, output: 10 })));
+        let notes =
+            p.line(r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"U","status":"completed"}}}"#);
+        assert!(notes.contains(&Note::Tokens(Tokens {
+            input: 100,
+            cache_read: 0,
+            cache_write: 0,
+            output: 10
+        })));
     }
 
     #[test]
@@ -2157,16 +3217,29 @@ mod tests {
         p.line(r#"{"method":"item/completed","params":{"threadId":"T","item":{"type":"agentMessage","text":"text but no completion"}}}"#);
         assert!(p.finish().is_err(), "text without a completion is not success");
         let mut q = codex_open();
-        assert!(q.line(r#"{"id":4,"error":{"message":"boom"}}"#).iter().any(|n| matches!(n, Note::Fail(_))));
+        assert!(
+            q.line(r#"{"id":4,"error":{"message":"boom"}}"#)
+                .iter()
+                .any(|n| matches!(n, Note::Fail(_)))
+        );
     }
 
     #[test]
     fn a_framing_violation_fails_the_turn_and_keeps_known_usage() {
         let mut p = codex_open();
         p.line(r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"T","tokenUsage":{"total":{"inputTokens":7,"outputTokens":3}}}}"#);
-        assert!(p.violation("too long".into()).iter().any(|n| matches!(n, Note::Fail(_))));
+        assert!(
+            p.violation("too long".into())
+                .iter()
+                .any(|n| matches!(n, Note::Fail(_)))
+        );
         assert!(p.finish().is_err());
-        assert!(p.leftover().contains(&Note::Tokens(Tokens { input: 7, cache_read: 0, cache_write: 0, output: 3 })));
+        assert!(p.leftover().contains(&Note::Tokens(Tokens {
+            input: 7,
+            cache_read: 0,
+            cache_write: 0,
+            output: 3
+        })));
     }
 
     #[test]
@@ -2177,7 +3250,9 @@ mod tests {
         let done = r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"U","status":"completed"}}}"#;
         assert!(p.line(done).iter().any(|n| matches!(n, Note::Tokens(_))));
         let again = p.line(done);
-        assert!(again.iter().any(|n| matches!(n, Note::Fail(_))) && !again.iter().any(|n| matches!(n, Note::Tokens(_))));
+        assert!(
+            again.iter().any(|n| matches!(n, Note::Fail(_))) && !again.iter().any(|n| matches!(n, Note::Tokens(_)))
+        );
         // after the acknowledgement, a completion naming another turn is not this turn's; one naming none counts
         let mut p = codex_sent();
         p.line(r#"{"id":3,"result":{"turn":{"id":"U"}}}"#);
@@ -2186,11 +3261,25 @@ mod tests {
         p.line(r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"status":"completed"}}}"#);
         assert!(p.completed());
         // an empty thread, a second initialize, a turn answered before it was asked for
-        assert!(Parser::new(Style::Codex).line(r#"{"id":2,"result":{"thread":{}}}"#).iter().any(|n| matches!(n, Note::Fail(_))));
+        assert!(
+            Parser::new(Style::Codex)
+                .line(r#"{"id":2,"result":{"thread":{}}}"#)
+                .iter()
+                .any(|n| matches!(n, Note::Fail(_)))
+        );
         let mut p = Parser::new(Style::Codex);
         p.line(r#"{"id":1,"result":{}}"#);
-        assert!(p.line(r#"{"id":1,"result":{}}"#).iter().any(|n| matches!(n, Note::Fail(_))));
-        assert!(Parser::new(Style::Codex).line(r#"{"id":3,"result":{"turn":{"id":"U"}}}"#).iter().any(|n| matches!(n, Note::Fail(_))));
+        assert!(
+            p.line(r#"{"id":1,"result":{}}"#)
+                .iter()
+                .any(|n| matches!(n, Note::Fail(_)))
+        );
+        assert!(
+            Parser::new(Style::Codex)
+                .line(r#"{"id":3,"result":{"turn":{"id":"U"}}}"#)
+                .iter()
+                .any(|n| matches!(n, Note::Fail(_)))
+        );
     }
 
     #[test]
@@ -2205,7 +3294,10 @@ mod tests {
     fn at(secs: u64) -> Clock {
         static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         let base = *BASE.get_or_init(std::time::Instant::now);
-        Clock { mono: base + std::time::Duration::from_secs(secs), unix: 1_795_435_200 + secs }
+        Clock {
+            mono: base + std::time::Duration::from_secs(secs),
+            unix: 1_795_435_200 + secs,
+        }
     }
 
     fn run_at(style: Style, lines: &[(u64, &str)]) -> (Parser, Vec<Note>) {
@@ -2215,7 +3307,10 @@ mod tests {
     }
 
     fn limit_of(notes: &[Note]) -> Option<Limit> {
-        notes.iter().find_map(|n| match n { Note::Limit(l) => Some(l.clone()), _ => None })
+        notes.iter().find_map(|n| match n {
+            Note::Limit(l) => Some(l.clone()),
+            _ => None,
+        })
     }
 
     fn failure_of(p: &Parser) -> String {
@@ -2224,7 +3319,11 @@ mod tests {
 
     #[test]
     fn codex_usage_limits_are_named_with_when_they_end() {
-        let open = [r#"{"id":1,"result":{}}"#, r#"{"id":2,"result":{"thread":{"id":"T"}}}"#, r#"{"id":3,"result":{"turn":{"id":"U"}}}"#];
+        let open = [
+            r#"{"id":1,"result":{}}"#,
+            r#"{"id":2,"result":{"thread":{"id":"T"}}}"#,
+            r#"{"id":3,"result":{"turn":{"id":"U"}}}"#,
+        ];
         let lines = |extra: &[&'static str]| -> Vec<(u64, &'static str)> {
             open.iter().chain(extra.iter()).map(|l| (0, *l)).collect()
         };
@@ -2234,28 +3333,53 @@ mod tests {
         let error = r#"{"method":"error","params":{"threadId":"T","turnId":"U","willRetry":false,"error":{"message":"You've hit your usage limit. Try again later.","codexErrorInfo":"usageLimitExceeded"}}}"#;
         let (p, notes) = run_at(Style::Codex, &lines(&[snapshot, model_bucket, error]));
         let limit = limit_of(&notes).expect("a usage limit");
-        assert_eq!((limit.agent, limit.kind, limit.resets_at), ("codex", LimitKind::Usage, Some(1_795_438_800)));
-        assert!(failure_of(&p).starts_with("codex: usage limit reached — resets at "), "{}", failure_of(&p));
+        assert_eq!(
+            (limit.agent, limit.kind, limit.resets_at),
+            ("codex", LimitKind::Usage, Some(1_795_438_800))
+        );
+        assert!(
+            failure_of(&p).starts_with("codex: usage limit reached — resets at "),
+            "{}",
+            failure_of(&p)
+        );
         assert!(notes.contains(&Note::Fail(failure_of(&p))));
         // the model's own bucket did not change the plan's snapshot: one CodexLimits note, the plan's
-        let told: Vec<&Value> = notes.iter().filter_map(|n| match n { Note::CodexLimits(v) => Some(v), _ => None }).collect();
+        let told: Vec<&Value> = notes
+            .iter()
+            .filter_map(|n| match n {
+                Note::CodexLimits(v) => Some(v),
+                _ => None,
+            })
+            .collect();
         assert_eq!(told.len(), 1);
         assert_eq!(told[0]["primary"]["usedPercent"], 100);
         // no snapshot: the reset is read from Codex's own words
         let wait = r#"{"method":"error","params":{"threadId":"T","turnId":"U","willRetry":false,"error":{"message":"Rate limit hit, try again in 20 minutes.","codexErrorInfo":"rateLimitExceeded"}}}"#;
         let limit = limit_of(&run_at(Style::Codex, &lines(&[wait])).1).unwrap();
-        assert_eq!((limit.kind, limit.resets_at), (LimitKind::Rate, Some(1_795_435_200 + 1200)));
+        assert_eq!(
+            (limit.kind, limit.resets_at),
+            (LimitKind::Rate, Some(1_795_435_200 + 1200))
+        );
         // retries that ran out on a 429 (the last attempt's status), in a failed turn/completed
         let exhausted = r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"U","status":"failed","error":{"message":"exceeded retry limit, last status: 429 Too Many Requests","codexErrorInfo":{"responseTooManyFailedAttempts":{"httpStatusCode":429}}}}}}"#;
         let (p, notes) = run_at(Style::Codex, &lines(&[exhausted]));
-        assert_eq!(limit_of(&notes).map(|l| (l.kind, l.resets_at)), Some((LimitKind::Rate, None)));
+        assert_eq!(
+            limit_of(&notes).map(|l| (l.kind, l.resets_at)),
+            Some((LimitKind::Rate, None))
+        );
         assert_eq!(failure_of(&p), "codex: rate limited — try again in a few minutes");
         // a proxy that strips the error's name leaves the words
         let words = r#"{"method":"error","params":{"threadId":"T","turnId":"U","willRetry":false,"error":{"message":"You've hit your usage limit.","codexErrorInfo":null}}}"#;
-        assert_eq!(limit_of(&run_at(Style::Codex, &lines(&[words])).1).map(|l| l.kind), Some(LimitKind::Usage));
+        assert_eq!(
+            limit_of(&run_at(Style::Codex, &lines(&[words])).1).map(|l| l.kind),
+            Some(LimitKind::Usage)
+        );
         // an overloaded server; and a 500 or any other error is no limit, and reads as it always did
         let busy = r#"{"method":"error","params":{"threadId":"T","turnId":"U","willRetry":false,"error":{"message":"busy","codexErrorInfo":"serverOverloaded"}}}"#;
-        assert_eq!(limit_of(&run_at(Style::Codex, &lines(&[busy])).1).map(|l| l.kind), Some(LimitKind::Overloaded));
+        assert_eq!(
+            limit_of(&run_at(Style::Codex, &lines(&[busy])).1).map(|l| l.kind),
+            Some(LimitKind::Overloaded)
+        );
         let boom = r#"{"method":"error","params":{"threadId":"T","turnId":"U","willRetry":false,"error":{"message":"boom","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":500}}}}}"#;
         let (p, notes) = run_at(Style::Codex, &lines(&[boom]));
         assert!(limit_of(&notes).is_none());
@@ -2265,8 +3389,13 @@ mod tests {
     #[test]
     fn codex_retries_with_no_progress_stop_the_turn_after_ten_minutes() {
         let err = r#"{"method":"error","params":{"threadId":"T","turnId":"U","willRetry":true,"error":{"message":"stream disconnected"}}}"#;
-        let progress = r#"{"method":"item/started","params":{"threadId":"T","turnId":"U","item":{"type":"reasoning","id":"r"}}}"#;
-        let open = [(0, r#"{"id":1,"result":{}}"#), (0, r#"{"id":2,"result":{"thread":{"id":"T"}}}"#), (0, r#"{"id":3,"result":{"turn":{"id":"U"}}}"#)];
+        let progress =
+            r#"{"method":"item/started","params":{"threadId":"T","turnId":"U","item":{"type":"reasoning","id":"r"}}}"#;
+        let open = [
+            (0, r#"{"id":1,"result":{}}"#),
+            (0, r#"{"id":2,"result":{"thread":{"id":"T"}}}"#),
+            (0, r#"{"id":3,"result":{"turn":{"id":"U"}}}"#),
+        ];
         let with = |more: &[(u64, &'static str)]| open.iter().chain(more.iter()).copied().collect::<Vec<_>>();
         // retries for just under ten minutes: still waiting
         let (p, notes) = run_at(Style::Codex, &with(&[(10, err), (300, err), (609, err)]));
@@ -2274,9 +3403,14 @@ mod tests {
         // the retry that arrives ten minutes after the first stops it, with the last error
         let (p, notes) = run_at(Style::Codex, &with(&[(10, err), (300, err), (610, err)]));
         assert_eq!(failure_of(&p), "Codex kept retrying for 10 min: stream disconnected");
-        assert!(notes.contains(&Note::Fail("Codex kept retrying for 10 min: stream disconnected".into())));
+        assert!(notes.contains(&Note::Fail(
+            "Codex kept retrying for 10 min: stream disconnected".into()
+        )));
         // any progress in between starts the count again: 9 minutes of retries, a step, 9 more
-        let (p, _) = run_at(Style::Codex, &with(&[(10, err), (550, err), (560, progress), (570, err), (1100, err)]));
+        let (p, _) = run_at(
+            Style::Codex,
+            &with(&[(10, err), (550, err), (560, progress), (570, err), (1100, err)]),
+        );
         assert!(p.failure.is_none(), "{:?}", p.failure);
         // a warning is not progress
         let warn = r#"{"method":"warning","params":{"message":"still trying"}}"#;
@@ -2293,12 +3427,32 @@ mod tests {
         let notice = r#"{"type":"assistant","message":{"id":"n1","model":"<synthetic>","content":[{"type":"text","text":"You've hit your limit"}],"usage":{"input_tokens":0,"output_tokens":0}},"error":"rate_limit","parent_tool_use_id":null}"#;
         let result = r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":"You've hit your limit","terminal_reason":"blocking_limit"}"#;
         let (p, notes) = run_at(Style::Claude, &[(0, init), (1, rejected), (2, notice), (3, result)]);
-        let told: Vec<&Limit> = notes.iter().filter_map(|n| match n { Note::Limit(l) => Some(l), _ => None }).collect();
-        assert_eq!((told[0].kind, told[0].resets_at), (LimitKind::Usage, Some(1_795_438_800)));
-        assert!(told.iter().all(|l| l.resets_at == Some(1_795_438_800)), "the reset time stays: {told:?}");
-        assert!(failure_of(&p).starts_with("claude: usage limit reached — resets at "), "{}", failure_of(&p));
-        assert!(!notes.iter().any(|n| matches!(n, Note::Call | Note::CallInput(_) | Note::Context(_) | Note::Live(_))),
-                "a synthetic notice is not a model call: {notes:?}");
+        let told: Vec<&Limit> = notes
+            .iter()
+            .filter_map(|n| match n {
+                Note::Limit(l) => Some(l),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            (told[0].kind, told[0].resets_at),
+            (LimitKind::Usage, Some(1_795_438_800))
+        );
+        assert!(
+            told.iter().all(|l| l.resets_at == Some(1_795_438_800)),
+            "the reset time stays: {told:?}"
+        );
+        assert!(
+            failure_of(&p).starts_with("claude: usage limit reached — resets at "),
+            "{}",
+            failure_of(&p)
+        );
+        assert!(
+            !notes
+                .iter()
+                .any(|n| matches!(n, Note::Call | Note::CallInput(_) | Note::Context(_) | Note::Live(_))),
+            "a synthetic notice is not a model call: {notes:?}"
+        );
         // a real message of the same turn still is one
         let real = r#"{"type":"assistant","message":{"id":"m1","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":3,"output_tokens":2}},"parent_tool_use_id":null}"#;
         assert!(run(Style::Claude, &[real]).1.contains(&Note::Call));
@@ -2306,13 +3460,26 @@ mod tests {
         let overage = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1795438800,"overageStatus":"allowed","isUsingOverage":true}}"#;
         assert!(limit_of(&run(Style::Claude, &[overage]).1).is_none());
         // the API's own status alone: 429 is the plan's limit, 529 a busy provider
-        let status = |code: u64| format!(r#"{{"type":"result","subtype":"success","is_error":true,"api_error_status":{code},"result":"API Error"}}"#);
+        let status = |code: u64| {
+            format!(
+                r#"{{"type":"result","subtype":"success","is_error":true,"api_error_status":{code},"result":"API Error"}}"#
+            )
+        };
         let (p, notes) = run(Style::Claude, &[&status(429)]);
-        assert_eq!(limit_of(&notes).map(|l| (l.kind, l.resets_at)), Some((LimitKind::Usage, None)));
-        assert_eq!(failure_of(&p), "claude: usage limit reached — the reset time was not reported");
+        assert_eq!(
+            limit_of(&notes).map(|l| (l.kind, l.resets_at)),
+            Some((LimitKind::Usage, None))
+        );
+        assert_eq!(
+            failure_of(&p),
+            "claude: usage limit reached — the reset time was not reported"
+        );
         let (p, notes) = run(Style::Claude, &[&status(529)]);
         assert_eq!(limit_of(&notes).map(|l| l.kind), Some(LimitKind::Overloaded));
-        assert_eq!(failure_of(&p), "claude: overloaded — the provider is busy; try again shortly");
+        assert_eq!(
+            failure_of(&p),
+            "claude: overloaded — the provider is busy; try again shortly"
+        );
         // any other failure reads as it did
         let (p, notes) = run(Style::Claude, &[&status(500)]);
         assert!(limit_of(&notes).is_none() && failure_of(&p).starts_with("claude ended with success: API Error"));
@@ -2321,14 +3488,26 @@ mod tests {
     #[test]
     fn agy_limits_come_from_its_own_error_text() {
         let quota = "Error 429, Message: Quota exhausted for test model., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo metadata:map[quotaResetDelay:3600s quotaResetTimeStamp:2026-11-24T01:05:00Z] reason:QUOTA_EXHAUSTED]]";
-        let result = json!({"event": "result", "result": {"status": "ERROR", "error": quota, "response": "", "usage": {}}}).to_string();
+        let result =
+            json!({"event": "result", "result": {"status": "ERROR", "error": quota, "response": "", "usage": {}}})
+                .to_string();
         let (p, notes) = run_at(Style::Agy, &[(0, AGY[0]), (1, &result)]);
         let limit = limit_of(&notes).expect("a quota");
-        assert_eq!((limit.agent, limit.kind, limit.resets_at), ("agy", LimitKind::Usage, crate::iso_secs("2026-11-24T01:05:00Z")));
-        assert!(failure_of(&p).starts_with("agy: usage limit reached — resets at "), "{}", failure_of(&p));
+        assert_eq!(
+            (limit.agent, limit.kind, limit.resets_at),
+            ("agy", LimitKind::Usage, crate::iso_secs("2026-11-24T01:05:00Z"))
+        );
+        assert!(
+            failure_of(&p).starts_with("agy: usage limit reached — resets at "),
+            "{}",
+            failure_of(&p)
+        );
         // a stream error event says it the same way; one that is no limit reads as it did
         let event = json!({"event": "error", "message": quota}).to_string();
-        assert_eq!(limit_of(&run(Style::Agy, &[&event]).1).map(|l| l.kind), Some(LimitKind::Usage));
+        assert_eq!(
+            limit_of(&run(Style::Agy, &[&event]).1).map(|l| l.kind),
+            Some(LimitKind::Usage)
+        );
         let plain = r#"{"event":"result","result":{"status":"ERROR","response":"quota","usage":{}}}"#;
         let (p, notes) = run(Style::Agy, &[plain]);
         assert!(limit_of(&notes).is_none() && failure_of(&p).starts_with("agy ended with ERROR"));
@@ -2352,7 +3531,10 @@ mod tests {
         // ... but it is remembered: if the process then fails, the runner treats it as the stderr case
         assert!(resumed(&[quoted]).0.lost_session_seen() && !run(Style::Claude, &[quoted]).0.lost_session_seen());
         assert!(!run(Style::Claude, &[CLAUDE[6]]).1.contains(&Note::ResumeLost));
-        assert!(mentions_lost_session("Error: No conversation found with session ID: abc") && !mentions_lost_session("fine"));
+        assert!(
+            mentions_lost_session("Error: No conversation found with session ID: abc")
+                && !mentions_lost_session("fine")
+        );
     }
 
     #[test]
@@ -2361,23 +3543,35 @@ mod tests {
         let se = |ev: &str| format!(r#"{{"type":"stream_event","parent_tool_use_id":null,"event":{ev}}}"#);
         let lines = [
             se(r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#),
-            se(r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"**Inspecting git status**\nChecking recent commits in cli/src"}}"#),
+            se(
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"**Inspecting git status**\nChecking recent commits in cli/src"}}"#,
+            ),
         ];
         let mut p = Parser::new(Style::Claude);
-        let acts: Vec<String> = lines.iter().flat_map(|l| p.line(l)).filter_map(|n| match n {
-            Note::Activity { text, .. } => Some(text),
-            _ => None,
-        }).collect();
+        let acts: Vec<String> = lines
+            .iter()
+            .flat_map(|l| p.line(l))
+            .filter_map(|n| match n {
+                Note::Activity { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
         assert_eq!(acts, ["thinking", "thinking · Checking recent commits in cli/src"]);
 
         // Codex item/reasoning/summaryTextDelta
         let mut cp = Parser::new(Style::Codex);
         let c1 = cp.line(r#"{"method":"item/started","params":{"item":{"type":"reasoning","id":"r1"}}}"#);
-        let c2 = cp.line(r#"{"method":"item/reasoning/summaryTextDelta","params":{"delta":"**Auditing compaction thresholds**"}}"#);
-        let c_acts: Vec<String> = c1.into_iter().chain(c2).filter_map(|n| match n {
-            Note::Activity { text, .. } => Some(text),
-            _ => None,
-        }).collect();
+        let c2 = cp.line(
+            r#"{"method":"item/reasoning/summaryTextDelta","params":{"delta":"**Auditing compaction thresholds**"}}"#,
+        );
+        let c_acts: Vec<String> = c1
+            .into_iter()
+            .chain(c2)
+            .filter_map(|n| match n {
+                Note::Activity { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
         assert_eq!(c_acts, ["thinking", "thinking · Auditing compaction thresholds"]);
     }
 }

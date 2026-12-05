@@ -44,6 +44,7 @@ fn private_options() -> OpenOptions {
 }
 
 fn parent(path: &Path) -> io::Result<&Path> {
-    path.parent().filter(|dir| !dir.as_os_str().is_empty())
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "state path needs a directory"))
 }

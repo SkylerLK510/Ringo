@@ -76,8 +76,12 @@ pub const RAW_PEEK: usize = 1_000_000;
 pub const CODEX_INSTRUCTIONS: &str = "Follow the instructions in the user message exactly.\n";
 /// `CATALOG_TOOL_FIELDS`: catalog fields that attach the code-mode `exec` tool, the multi-agent tools and their
 /// instructions to every request; no config flag removes them in codex-cli 0.164.
-pub const CATALOG_TOOL_FIELDS: [&str; 4] = ["tool_mode", "multi_agent_version", "multi_agent_reasoning_effort", "apply_patch_tool_type"];
-
+pub const CATALOG_TOOL_FIELDS: [&str; 4] = [
+    "tool_mode",
+    "multi_agent_version",
+    "multi_agent_reasoning_effort",
+    "apply_patch_tool_type",
+];
 
 // ---------- exceptions ----------
 
@@ -102,8 +106,11 @@ pub fn stopped(cmd: &[String], timeout: f64) -> Error {
 
 fn timed_out(exc: Exc, cmd: &[String], timeout: f64) -> Error {
     let list = cmd.iter().map(|a| py::repr(a)).collect::<Vec<_>>().join(", ");
-    Error::new(exc, format!("Command '[{list}]' timed out after {} seconds", pyjson::float(timeout)))
-        .with_data(serde_json::json!({"cmd": cmd, "timeout": pyjson::float_value(timeout)}))
+    Error::new(
+        exc,
+        format!("Command '[{list}]' timed out after {} seconds", pyjson::float(timeout)),
+    )
+    .with_data(serde_json::json!({"cmd": cmd, "timeout": pyjson::float_value(timeout)}))
 }
 
 fn with_fields(mut e: Error, fields: Value) -> Error {
@@ -117,7 +124,6 @@ fn with_fields(mut e: Error, fields: Value) -> Error {
     e.data = Some(Value::Object(data));
     e
 }
-
 
 // ---------- file_lock ----------
 
@@ -203,7 +209,11 @@ pub fn spawn(argv: &[String], kw: Popen) -> Result<Child> {
         }
         let program = argv.first().ok_or_else(|| Error::value("list index out of range"))?;
         let nul = argv.iter().any(|a| a.contains('\0'))
-            || kw.env.iter().flatten().any(|(k, v)| k.as_bytes().contains(&0) || v.as_bytes().contains(&0))
+            || kw
+                .env
+                .iter()
+                .flatten()
+                .any(|(k, v)| k.as_bytes().contains(&0) || v.as_bytes().contains(&0))
             || kw.cwd.as_ref().is_some_and(|c| c.as_os_str().as_bytes().contains(&0));
         if nul {
             return Err(Error::value("embedded null byte"));
@@ -223,7 +233,9 @@ pub fn spawn(argv: &[String], kw: Popen) -> Result<Child> {
             }
         }
         let shown = kw.cwd.as_ref().map(|c| c.to_string_lossy().into_owned());
-        let cwd = kw.cwd.map(|c| CString::new(c.into_os_string().into_vec()).expect("checked for NUL above"));
+        let cwd = kw
+            .cwd
+            .map(|c| CString::new(c.into_os_string().into_vec()).expect("checked for NUL above"));
         // Python's child changes into cwd, then calls setsid, then execs (searching the child's PATH).
         // SAFETY: the closure runs between fork and exec and calls only chdir and setsid, both async-signal-safe.
         unsafe {
@@ -304,7 +316,10 @@ pub fn object(pairs: Vec<(String, Value)>) -> Object {
     for (k, v) in pairs {
         map.insert(k, v);
     }
-    Object { repeats_a_key: map.len() < n, map }
+    Object {
+        repeats_a_key: map.len() < n,
+        map,
+    }
 }
 
 /// `OBJECT_START`: where an object can start under json's own grammar: '{', its whitespace, then a key or '}'.
@@ -359,7 +374,12 @@ pub fn top_level_objects(text: &str) -> Result<Vec<Object>> {
         repeats.set(obj.repeats_a_key);
         Ok(Value::Object(obj.map))
     };
-    let decoder = Decoder { parse_constant: &constant, parse_float: &number, object_pairs_hook: &pairs, ..Decoder::default() };
+    let decoder = Decoder {
+        parse_constant: &constant,
+        parse_float: &number,
+        object_pairs_hook: &pairs,
+        ..Decoder::default()
+    };
     let (mut parse, mut starts, mut start) = (FAILED_PARSE * (s.len() as i64 + 1), FAILED_STARTS, 0);
     let mut found = Vec::new();
     while let Some(at) = object_start(&s, start) {
@@ -372,7 +392,10 @@ pub fn top_level_objects(text: &str) -> Result<Vec<Object>> {
                 if !refused.get() {
                     start = end; // skip the object's inside: a nested object is never the answer
                     if let Value::Object(map) = obj {
-                        found.push(Object { map, repeats_a_key: repeats.get() });
+                        found.push(Object {
+                            map,
+                            repeats_a_key: repeats.get(),
+                        });
                     }
                     continue;
                 }
@@ -396,7 +419,11 @@ impl Decoder<'static> {
     /// `json.loads(text, parse_constant=_no_constant, parse_float=_finite_float)`: plain dicts, no NaN or
     /// infinities.
     pub fn strict() -> Decoder<'static> {
-        Decoder { parse_constant: &strict_constant, parse_float: &strict_float, ..Decoder::default() }
+        Decoder {
+            parse_constant: &strict_constant,
+            parse_float: &strict_float,
+            ..Decoder::default()
+        }
     }
 }
 
@@ -436,7 +463,11 @@ fn home() -> Result<Vec<u8>> {
         }
     };
     let trimmed = raw.iter().rposition(|&c| c != b'/').map_or(&raw[..0], |i| &raw[..=i]);
-    Ok(if trimmed.is_empty() { b"/".to_vec() } else { py::pure_path(trimmed) })
+    Ok(if trimmed.is_empty() {
+        b"/".to_vec()
+    } else {
+        py::pure_path(trimmed)
+    })
 }
 
 /// `_owner_auth()`: the login file a Codex child would otherwise share: $CODEX_HOME/auth.json, else
@@ -509,16 +540,34 @@ pub fn lean_codex(argv: &[String], private: &Path, env: &Env, timeout_s: f64) ->
     {
         let instructions = private.join("ringo-instructions.md");
         std::fs::write(&instructions, CODEX_INSTRUCTIONS).map_err(|e| py::path_error(&e, &instructions))?;
-        let mut extra = vec!["-c".to_string(), format!("model_instructions_file={}", pyjson::quote(&instructions.to_string_lossy()))];
+        let mut extra = vec![
+            "-c".to_string(),
+            format!(
+                "model_instructions_file={}",
+                pyjson::quote(&instructions.to_string_lossy())
+            ),
+        ];
         let program = argv.first().ok_or_else(|| Error::value("list index out of range"))?;
-        let listed = run_checked(&[program.clone(), "debug".into(), "models".into()], env, private, timeout_s);
+        let listed = run_checked(
+            &[program.clone(), "debug".into(), "models".into()],
+            env,
+            private,
+            timeout_s,
+        );
         if let Some(catalog) = listed.map(|l| catalog_without_tools(&l)).transpose()?.flatten() {
             let path = private.join("ringo-catalog.json");
             if std::fs::write(&path, catalog).is_ok() {
-                extra.extend(["-c".to_string(), format!("model_catalog_json={}", pyjson::quote(&path.to_string_lossy()))]);
+                extra.extend([
+                    "-c".to_string(),
+                    format!("model_catalog_json={}", pyjson::quote(&path.to_string_lossy())),
+                ]);
             }
         }
-        let at = if argv.last().is_some_and(|a| a == "-") { argv.len() - 1 } else { argv.len() };
+        let at = if argv.last().is_some_and(|a| a == "-") {
+            argv.len() - 1
+        } else {
+            argv.len()
+        };
         Ok([&argv[..at], &extra[..], &argv[at..]].concat())
     }
     #[cfg(not(unix))]
@@ -539,7 +588,11 @@ fn catalog_without_tools(listed: &[u8]) -> Result<Option<String>> {
         }
     };
     let float = |text: &str| py::float(text).map(pyjson::float_value);
-    let decoder = Decoder { parse_constant: &constant, parse_float: &float, ..Decoder::default() };
+    let decoder = Decoder {
+        parse_constant: &constant,
+        parse_float: &float,
+        ..Decoder::default()
+    };
     let mut catalog = match decoder.loads_bytes(listed) {
         Ok(Value::Object(m)) => m,
         Ok(_) => return Ok(None), // a list, str or number has no ['models']: TypeError
@@ -595,7 +648,11 @@ fn run_checked(argv: &[String], env: &Env, cwd: &Path, timeout_s: f64) -> Option
         }
         // at most 250 ms per wait, so Ctrl-C is noticed as quickly as during the call itself
         let ms = remaining.map_or(250, |r| r.as_micros().div_ceil(1000).min(250) as i32);
-        let fd = |i: usize, raw: i32| libc::pollfd { fd: if open[i] { raw } else { -1 }, events: libc::POLLIN, revents: 0 };
+        let fd = |i: usize, raw: i32| libc::pollfd {
+            fd: if open[i] { raw } else { -1 },
+            events: libc::POLLIN,
+            revents: 0,
+        };
         let mut fds = [fd(0, out.as_raw_fd()), fd(1, err.as_raw_fd())];
         // SAFETY: fds is a valid array of two pollfd for the call's duration.
         if unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) } < 0 {
@@ -630,7 +687,9 @@ fn run_checked(argv: &[String], env: &Env, cwd: &Path, timeout_s: f64) -> Option
                 Ok(None) => {}
                 Err(_) => break,
             }
-            let remaining = deadline.map_or(f64::INFINITY, |d| d.saturating_duration_since(Instant::now()).as_secs_f64());
+            let remaining = deadline.map_or(f64::INFINITY, |d| {
+                d.saturating_duration_since(Instant::now()).as_secs_f64()
+            });
             if remaining <= 0.0 || interrupted() {
                 break;
             }
@@ -703,7 +762,12 @@ fn sync_codex_auth(login: &Login) -> Result<()> {
     }
     let accept = |_: &str| Ok(Value::Null);
     let float = |text: &str| py::float(text).map(pyjson::float_value);
-    let validator = Decoder { parse_constant: &accept, parse_float: &float, max_depth: PY_MAX_DEPTH, ..Decoder::default() };
+    let validator = Decoder {
+        parse_constant: &accept,
+        parse_float: &float,
+        max_depth: PY_MAX_DEPTH,
+        ..Decoder::default()
+    };
     match validator.loads_bytes(&new) {
         Ok(v) => pyjson::dispose(v),
         Err(f @ JsonFail::Recursion { .. }) => return Err(f.into_error("")),
@@ -885,7 +949,8 @@ pub fn wait(
             loop {
                 // SAFETY: siginfo_t is plain data; waitid writes it and does not reap (WNOWAIT).
                 let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) };
+                let r =
+                    unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) };
                 if r == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                     break;
                 }
@@ -911,7 +976,11 @@ pub fn wait(
                     threads.push(std::thread::Builder::new().spawn(move || w.soft(elapsed, snapshot))?);
                 }
             }
-            let slice = if watch.is_none() && !polled { limit - elapsed } else { f64::min(0.25, limit - elapsed) };
+            let slice = if watch.is_none() && !polled {
+                limit - elapsed
+            } else {
+                f64::min(0.25, limit - elapsed)
+            };
             match exited.recv_timeout(seconds(slice)) {
                 Err(RecvTimeoutError::Timeout) => {}
                 _ => return Ok(None),
@@ -1032,9 +1101,16 @@ pub fn run_isolated(argv: &[String], prompt: &str, timeout_s: f64, kw: Isolated)
         cleanup?;
         if let Some(ended) = call.ended {
             let timeout = py::round(call.started.elapsed().as_secs_f64(), 1);
-            let exc = if ended == Ended::Stop { stopped(&call.argv, timeout) } else { timeout_expired(&call.argv, timeout) };
+            let exc = if ended == Ended::Stop {
+                stopped(&call.argv, timeout)
+            } else {
+                timeout_expired(&call.argv, timeout)
+            };
             // the events before the kill: what the call cost, and why it hung
-            return Err(with_fields(exc, serde_json::json!({"limit": ended == Ended::Limit, "stdout": call.stdout})));
+            return Err(with_fields(
+                exc,
+                serde_json::json!({"limit": ended == Ended::Limit, "stdout": call.stdout}),
+            ));
         }
         let code = call.returncode.unwrap_or(0); // a launch happened: without one, ended is Limit
         if code != 0 {
@@ -1046,7 +1122,10 @@ pub fn run_isolated(argv: &[String], prompt: &str, timeout_s: f64, kw: Isolated)
                 message.push_str(tail);
             }
             // a CLI can report on stdout what the failed call cost
-            return Err(with_fields(judge_error(message, false), serde_json::json!({"stdout": call.stdout})));
+            return Err(with_fields(
+                judge_error(message, false),
+                serde_json::json!({"stdout": call.stdout}),
+            ));
         }
         Ok(call.stdout)
     }
@@ -1060,7 +1139,14 @@ pub fn run_isolated(argv: &[String], prompt: &str, timeout_s: f64, kw: Isolated)
 /// The inside of run_isolated's `with` block: spools, the call, the finally (done, joins, login write-back), and the
 /// output read back.
 #[cfg(unix)]
-fn isolated_call(tmp: &Path, argv: &[String], prompt: &str, timeout_s: f64, kw: &Isolated, mut env: Env) -> Result<Call> {
+fn isolated_call(
+    tmp: &Path,
+    argv: &[String],
+    prompt: &str,
+    timeout_s: f64,
+    kw: &Isolated,
+    mut env: Env,
+) -> Result<Call> {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::unix::process::ExitStatusExt;
     // Output goes to files, not pipes, so the wait ends when the command exits, even if something it started still
@@ -1075,7 +1161,11 @@ fn isolated_call(tmp: &Path, argv: &[String], prompt: &str, timeout_s: f64, kw: 
     let started = Instant::now(); // the limit counts setup too
     let (mut ended, mut returncode, mut threads) = (None, None, Vec::new());
     let limit = kw.watch.as_ref().map_or(timeout_s, |w| w.limit_s());
-    let login = if kw.codex_home { Some(codex_home(tmp, &mut env)?) } else { None };
+    let login = if kw.codex_home {
+        Some(codex_home(tmp, &mut env)?)
+    } else {
+        None
+    };
     let snapshot: Snapshot = {
         let (out, err) = (Arc::clone(&out), Arc::clone(&err));
         Arc::new(move || Ok((lossy(&peek(&out)?), lossy(&peek(&err)?))))
@@ -1133,6 +1223,12 @@ fn isolated_call(tmp: &Path, argv: &[String], prompt: &str, timeout_s: f64, kw: 
         Ok(lossy(&data))
     };
     let (stdout, stderr) = (read(&out)?, read(&err)?);
-    Ok(Call { argv, started, ended, returncode, stdout, stderr })
+    Ok(Call {
+        argv,
+        started,
+        ended,
+        returncode,
+        stdout,
+        stderr,
+    })
 }
-

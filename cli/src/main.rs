@@ -51,7 +51,21 @@ Prompts and plans come from RINGO_HOME (default: the checkout ringo was built fr
 
 /// Known top-level subcommands, used for fuzzy "did you mean" suggestions on typos.
 const KNOWN_COMMANDS: &[&str] = &[
-    "setup", "connect", "env", "workspace", "doctor", "status", "update", "review", "design", "work", "research", "wait", "release", "tools", "version",
+    "setup",
+    "connect",
+    "env",
+    "workspace",
+    "doctor",
+    "status",
+    "update",
+    "review",
+    "design",
+    "work",
+    "research",
+    "wait",
+    "release",
+    "tools",
+    "version",
 ];
 
 /// Levenshtein edit distance between two ASCII/UTF-8 strings (case-insensitive).
@@ -90,8 +104,11 @@ fn main() -> ExitCode {
     // Shell agents can request bounded reviews/designs; pipeline models cannot launch more pipelines.
     let command = args.first().and_then(|a| a.to_str());
     let info = args.len() == 1 && matches!(command, Some("-h" | "--help" | "help" | "-V" | "--version" | "version"));
-    let allowed = info || command == Some("ask-server") || command == Some("tools") ||
-        (std::env::var_os("RINGO_PIPELINE_CHILD").is_none() && matches!(command, Some("review" | "design" | "wait")));
+    let allowed = info
+        || command == Some("ask-server")
+        || command == Some("tools")
+        || (std::env::var_os("RINGO_PIPELINE_CHILD").is_none()
+            && matches!(command, Some("review" | "design" | "wait")));
     if std::env::var_os("RINGO_CHILD").is_some() && !allowed {
         eprintln!("ringo: refusing recursive execution (RINGO_CHILD); shell agents may use review, design or wait");
         return ExitCode::from(2);
@@ -106,8 +123,9 @@ fn main() -> ExitCode {
         None if terminal() => tui::run(tui::Start::New),
         Some("--resume" | "-r") if args.len() == 1 && terminal() => tui::run(tui::Start::Pick),
         // Keep accepting the handoff from shells built before --restart-from existed.
-        Some("--restart-from" | "--resume" | "-r") if args.len() == 2 && terminal() =>
-            tui::run(tui::Start::Restarted(args[1].clone().into())),
+        Some("--restart-from" | "--resume" | "-r") if args.len() == 2 && terminal() => {
+            tui::run(tui::Start::Restarted(args[1].clone().into()))
+        }
         None => {
             eprint!("{USAGE}");
             ExitCode::from(2)
@@ -117,7 +135,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("--resume" | "-r") if args.len() <= 2 => {
-            eprintln!("ringo: {} opens the shell, which needs a terminal: run it in one", args[0].to_string_lossy());
+            eprintln!(
+                "ringo: {} opens the shell, which needs a terminal: run it in one",
+                args[0].to_string_lossy()
+            );
             ExitCode::from(2)
         }
         Some("--restart-from") => {
@@ -151,7 +172,12 @@ fn main() -> ExitCode {
                 eprintln!("usage: ringo ask-server DIR PEER...");
                 return ExitCode::from(2);
             };
-            match ringo_cli::serve_asks(std::path::Path::new(dir), peers, std::io::stdin().lock(), std::io::stdout().lock()) {
+            match ringo_cli::serve_asks(
+                std::path::Path::new(dir),
+                peers,
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+            ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::FAILURE,
             }
@@ -164,7 +190,9 @@ fn main() -> ExitCode {
         Some(other) => {
             let what = if other.starts_with('-') { "option" } else { "command" };
             match closest_match(other.trim_start_matches('-'), KNOWN_COMMANDS, 2) {
-                Some(hint) => eprintln!("ringo: unknown {what} '{other}'. Did you mean '{hint}'?\nRun `ringo --help` for usage."),
+                Some(hint) => {
+                    eprintln!("ringo: unknown {what} '{other}'. Did you mean '{hint}'?\nRun `ringo --help` for usage.")
+                }
                 None => eprintln!("ringo: unknown {what} '{other}'.\nRun `ringo --help` for usage."),
             }
             ExitCode::from(2)
@@ -225,7 +253,11 @@ fn tools(args: &[OsString]) -> ExitCode {
     };
     let mut bytes = Vec::new();
     // Bound the read itself: an oversized request is refused by the gateway, never buffered without limit.
-    if let Err(e) = std::io::stdin().lock().take(MAX_REQUEST_BYTES as u64 + 1).read_to_end(&mut bytes) {
+    if let Err(e) = std::io::stdin()
+        .lock()
+        .take(MAX_REQUEST_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+    {
         eprintln!("ringo tools: the request could not be read: {e}");
         return ExitCode::from(2);
     }
@@ -250,10 +282,17 @@ fn tools_usage(why: &str) -> ExitCode {
 /// The repository a shell session in `cwd` would bind tasks to: the enclosing git project, unless that project holds
 /// the owner's home folder (a dotfiles checkout), else the folder itself.
 fn task_binding(cwd: &Path) -> (PathBuf, bool) {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
     let home = std::fs::canonicalize(&home).unwrap_or(home);
-    let top = Command::new("git").arg("-C").arg(cwd).args(["rev-parse", "--show-toplevel"]).output().ok()
+    let top = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()
         .filter(|out| out.status.success())
         .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
         .filter(|top| home.as_os_str().is_empty() || !home.starts_with(top))
@@ -292,10 +331,16 @@ fn harness(args: Vec<OsString>) -> ExitCode {
     let script = ringo_cli::ringo_home().join("ringo.py");
     if !script.is_file() {
         if std::env::var_os("RINGO_HOME").is_none() && ringo_cli::is_release_build() {
-            eprintln!("ringo: this Ringo's runtime files are missing ({} not found): run install.sh again, or set \
-                       RINGO_HOME to a Ringo checkout", script.display());
+            eprintln!(
+                "ringo: this Ringo's runtime files are missing ({} not found): run install.sh again, or set \
+                       RINGO_HOME to a Ringo checkout",
+                script.display()
+            );
         } else {
-            eprintln!("ringo: {} not found; set RINGO_HOME to your Ringo checkout", script.display());
+            eprintln!(
+                "ringo: {} not found; set RINGO_HOME to your Ringo checkout",
+                script.display()
+            );
         }
         return ExitCode::from(2);
     }
@@ -335,7 +380,10 @@ fn run_env_cli(args: &[OsString]) -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
-    if strs.first().is_some_and(|arg| matches!(arg.to_ascii_lowercase().as_str(), "use" | "open" | "connect" | "local")) {
+    if strs
+        .first()
+        .is_some_and(|arg| matches!(arg.to_ascii_lowercase().as_str(), "use" | "open" | "connect" | "local"))
+    {
         eprintln!("ringo env: select prompt context inside the shell with /env use NAME or /env local");
         return ExitCode::from(2);
     }
@@ -380,5 +428,4 @@ mod tests {
         assert_eq!(closest_match("doctr", &cmds, 2), Some("doctor"));
         assert_eq!(closest_match("frobnicate", &cmds, 2), None);
     }
-
 }

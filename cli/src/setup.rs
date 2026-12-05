@@ -32,8 +32,12 @@ fn connect(agent: Agent, t: &Theme) -> bool {
     let ok = t.paint(t.ok, "✓");
     let program = &PathBuf::from(&agent.spec().program);
     if !ringo_cli::installed(program) {
-        println!("  {name} ({}) is {}. Install it with:\n    {}\n  then type {name} again.",
-                 agent.spec().company, t.paint(t.warn, "not installed"), agent.spec().install);
+        println!(
+            "  {name} ({}) is {}. Install it with:\n    {}\n  then type {name} again.",
+            agent.spec().company,
+            t.paint(t.warn, "not installed"),
+            agent.spec().install
+        );
         return false;
     }
     for attempt in 0..2 {
@@ -44,18 +48,29 @@ fn connect(agent: Agent, t: &Theme) -> bool {
             }
             SignIn::Unknown => {
                 println!("  {name}: installed {ok}  Ringo cannot read its sign-in status.");
-                if yes(&format!("  Open {name} now to sign in (sign in in the browser, then exit {name} to come back)? [y/n] ")) {
+                if yes(&format!(
+                    "  Open {name} now to sign in (sign in in the browser, then exit {name} to come back)? [y/n] "
+                )) {
                     let _ = Command::new(program).args(&agent.spec().login).status(); // its own sign-in, if it has one
                 }
                 return true;
             }
             SignIn::No(why) if attempt == 0 => {
-                println!("  {name}: installed {ok}  {} ({why}).", t.paint(t.warn, "not signed in"));
-                println!("  Starting `{name} {}`: finish signing in, then you come back here.", agent.spec().login.join(" "));
+                println!(
+                    "  {name}: installed {ok}  {} ({why}).",
+                    t.paint(t.warn, "not signed in")
+                );
+                println!(
+                    "  Starting `{name} {}`: finish signing in, then you come back here.",
+                    agent.spec().login.join(" ")
+                );
                 let _ = Command::new(program).args(&agent.spec().login).status();
             }
             SignIn::No(why) => {
-                println!("  {name} is {} ({why}); type {name} to try again.", t.paint(t.fail, "still not signed in"));
+                println!(
+                    "  {name} is {} ({why}); type {name} to try again.",
+                    t.paint(t.fail, "still not signed in")
+                );
             }
         }
     }
@@ -123,9 +138,14 @@ fn unknown(typed: &str, answer: &str) -> Option<Agent> {
     let entry = serde_json::json!({"name": typed, "adapter": "plain", "args": args});
     match ringo_cli::add_custom_agent(&ringo_cli::state_root(), entry) {
         Ok(agent) => {
-            println!("  Added {typed}: @{typed}! runs it in its own worktree (no read-only turns: Ringo cannot \
-                      verify one).");
-            println!("  Change it in {}.", ringo_cli::state_root().join("agents.json").display());
+            println!(
+                "  Added {typed}: @{typed}! runs it in its own worktree (no read-only turns: Ringo cannot \
+                      verify one)."
+            );
+            println!(
+                "  Change it in {}.",
+                ringo_cli::state_root().join("agents.json").display()
+            );
             Some(agent)
         }
         Err(e) => {
@@ -141,24 +161,43 @@ fn found(t: &Theme) -> Result<Option<Vec<Agent>>, String> {
     println!("{}", t.paint(t.title.patch(t.running), "Welcome to Ringo."));
     println!("Ringo works with the AI coding agents already on this computer, on your own subscription logins.\n");
     let known: Vec<Agent> = Agent::all().into_iter().filter(|a| !a.spec().custom).collect();
-    let here: Vec<Agent> = known.iter().copied().filter(|a| ringo_cli::installed(&PathBuf::from(&a.spec().program))).collect();
+    let here: Vec<Agent> = known
+        .iter()
+        .copied()
+        .filter(|a| ringo_cli::installed(&PathBuf::from(&a.spec().program)))
+        .collect();
     for agent in &known {
         let spec = agent.spec();
-        let mode = if agent.name() == "grok" { " (auto mode only)" } else { "" };
+        let mode = if agent.name() == "grok" {
+            " (auto mode only)"
+        } else {
+            ""
+        };
         if here.contains(agent) {
             println!("  {} {:<7} {}{mode}", t.paint(t.ok, "✓"), agent.name(), spec.company);
         } else {
-            println!("  · {:<7} {}{mode} is not installed; to add it: {}", agent.name(), spec.company, spec.install);
+            println!(
+                "  · {:<7} {}{mode} is not installed; to add it: {}",
+                agent.name(),
+                spec.company,
+                spec.install
+            );
         }
     }
     if here.is_empty() {
-        println!("\nNone is installed yet. Install one with the command after its name (Claude Code is the one Ringo \
-                  uses for code), then type ringo again.");
+        println!(
+            "\nNone is installed yet. Install one with the command after its name (Claude Code is the one Ringo \
+                  uses for code), then type ringo again."
+        );
         return Ok(None);
     }
     let names: Vec<&str> = here.iter().map(|a| a.name()).collect();
-    let Some(answer) = ask(&format!("\nPress Enter to use {} (Ringo signs you in where needed), or type n to choose: ",
-                                  names.join(" and "))) else { return Ok(None) };
+    let Some(answer) = ask(&format!(
+        "\nPress Enter to use {} (Ringo signs you in where needed), or type n to choose: ",
+        names.join(" and ")
+    )) else {
+        return Ok(None);
+    };
     if !answer.is_empty() {
         return Ok(Some(Vec::new()));
     }
@@ -216,7 +255,10 @@ pub fn run() -> Result<Option<Vec<Agent>>, String> {
         agents = found;
         if !agents.is_empty() {
             let names: Vec<&str> = agents.iter().map(|a| a.name()).collect();
-            println!("Ready: {}. Next time just type ringo; /setup adds another agent.", names.join(", "));
+            println!(
+                "Ready: {}. Next time just type ringo; /setup adds another agent.",
+                names.join(", ")
+            );
             return Ok(Some(agents));
         }
     } else {
@@ -225,7 +267,9 @@ pub fn run() -> Result<Option<Vec<Agent>>, String> {
         for &agent in &agents {
             let program = PathBuf::from(&agent.spec().program);
             let installed = ringo_cli::installed(&program);
-            let ver = crate::updates::agent_version(agent).map(|v| format!(" {v}")).unwrap_or_default();
+            let ver = crate::updates::agent_version(agent)
+                .map(|v| format!(" {v}"))
+                .unwrap_or_default();
             let status = if !installed {
                 t.paint(t.fail, "not installed")
             } else {
@@ -235,11 +279,17 @@ pub fn run() -> Result<Option<Vec<Agent>>, String> {
                     SignIn::Unknown => t.paint(t.dim, "· installed (status unknown)"),
                 }
             };
-            let mode = if agent.name() == "grok" { " (auto mode only)" } else { "" };
+            let mode = if agent.name() == "grok" {
+                " (auto mode only)"
+            } else {
+                ""
+            };
             println!("  {:<8}{ver}  {status}{mode}", agent.name());
         }
         println!("\nAgents set up: {}.", names.join(", "));
-        println!("Commands: type an agent name to add or re-sign in, `login NAME` to re-authenticate, `remove NAME` to disconnect, or Enter to finish.");
+        println!(
+            "Commands: type an agent name to add or re-sign in, `login NAME` to re-authenticate, `remove NAME` to disconnect, or Enter to finish."
+        );
     }
     let known: Vec<&str> = Agent::all().into_iter().map(|a| a.name()).collect();
     println!("Known agents: {}.", known.join(", "));
@@ -252,7 +302,9 @@ pub fn run() -> Result<Option<Vec<Agent>>, String> {
         let mut parts = lower.split_whitespace();
         match (parts.next(), parts.next()) {
             (Some("remove" | "rm"), Some(target)) => {
-                if let Some(agent) = Agent::from_name(target) && agents.contains(&agent) {
+                if let Some(agent) = Agent::from_name(target)
+                    && agents.contains(&agent)
+                {
                     if agents.len() == 1 {
                         println!("  Cannot remove {target}: keep at least one agent configured, or add another first.");
                     } else {
@@ -269,7 +321,10 @@ pub fn run() -> Result<Option<Vec<Agent>>, String> {
                 if let Some(agent) = Agent::from_name(target) {
                     let program = PathBuf::from(&agent.spec().program);
                     if !ringo_cli::installed(&program) {
-                        println!("  {target} is not installed; install it with:\n    {}", agent.spec().install);
+                        println!(
+                            "  {target} is not installed; install it with:\n    {}",
+                            agent.spec().install
+                        );
                     } else {
                         println!("  Starting `{target} {}`...", agent.spec().login.join(" "));
                         let _ = Command::new(&program).args(&agent.spec().login).status();
@@ -284,7 +339,9 @@ pub fn run() -> Result<Option<Vec<Agent>>, String> {
         }
         let typed = lower;
         if let Some(agent) = Agent::from_name(&typed).or_else(|| unknown(&typed, &answer))
-            && connect(agent, &t) && !agents.contains(&agent) {
+            && connect(agent, &t)
+            && !agents.contains(&agent)
+        {
             agents.push(agent);
             save(&agents)?;
         }
@@ -310,7 +367,10 @@ mod tests {
     fn splits_a_command_like_a_shell() {
         let w = |l: &str| super::words(l).unwrap();
         assert_eq!(w("mytool --prompt \"{prompt}\""), ["mytool", "--prompt", "{prompt}"]);
-        assert_eq!(w("mytool --model 'My Model' -p {prompt}"), ["mytool", "--model", "My Model", "-p", "{prompt}"]);
+        assert_eq!(
+            w("mytool --model 'My Model' -p {prompt}"),
+            ["mytool", "--model", "My Model", "-p", "{prompt}"]
+        );
         assert_eq!(w(r#"a "it's" b\ c ''"#), ["a", "it's", "b c", ""]);
         assert!(super::words("a 'open").is_err());
     }

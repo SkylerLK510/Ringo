@@ -16,7 +16,10 @@ pub const CODEX_RETRY_STALL: Duration = Duration::from_secs(600);
 
 /// What the owner is told when Codex's retries ran out the stall cap: the cap, and the last error it reported.
 pub fn retry_stall_message(last: &str) -> String {
-    format!("Codex kept retrying for {} min: {last}", CODEX_RETRY_STALL.as_secs() / 60)
+    format!(
+        "Codex kept retrying for {} min: {last}",
+        CODEX_RETRY_STALL.as_secs() / 60
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,17 +64,26 @@ pub struct Clock {
 
 impl Clock {
     pub fn now() -> Clock {
-        Clock { mono: Instant::now(), unix: unix_now() }
+        Clock {
+            mono: Instant::now(),
+            unix: unix_now(),
+        }
     }
 
     /// The moment `after` later than this one.
     pub fn plus(self, after: Duration) -> Clock {
-        Clock { mono: self.mono + after, unix: self.unix + after.as_secs() }
+        Clock {
+            mono: self.mono + after,
+            unix: self.unix + after.as_secs(),
+        }
     }
 }
 
 pub fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl Limit {
@@ -84,10 +96,16 @@ impl Limit {
     /// `describe` at a given time and zone (seconds east of UTC; None when the zone is unknown, then UTC is said).
     pub fn describe_at(&self, now: u64, offset: Option<i64>) -> String {
         match (self.kind, self.resets_at) {
-            (LimitKind::Usage, Some(at)) if at > now => format!("usage limit reached — resets at {}", fmt_reset(at, now, offset)),
-            (LimitKind::Usage, Some(_)) => "usage limit reached — its reset time has already passed, so try again".into(),
+            (LimitKind::Usage, Some(at)) if at > now => {
+                format!("usage limit reached — resets at {}", fmt_reset(at, now, offset))
+            }
+            (LimitKind::Usage, Some(_)) => {
+                "usage limit reached — its reset time has already passed, so try again".into()
+            }
             (LimitKind::Usage, None) => "usage limit reached — the reset time was not reported".into(),
-            (LimitKind::Rate, Some(at)) if at > now => format!("rate limited — try again at {}", fmt_reset(at, now, offset)),
+            (LimitKind::Rate, Some(at)) if at > now => {
+                format!("rate limited — try again at {}", fmt_reset(at, now, offset))
+            }
             (LimitKind::Rate, _) => "rate limited — try again in a few minutes".into(),
             (LimitKind::Overloaded, _) => "overloaded — the provider is busy; try again shortly".into(),
         }
@@ -95,7 +113,10 @@ impl Limit {
 
     /// The same limit when more is known of it: what `self` knew stays where `later` says nothing.
     pub fn refined_by(&self, later: Limit) -> Limit {
-        Limit { resets_at: later.resets_at.or(self.resets_at), ..later }
+        Limit {
+            resets_at: later.resets_at.or(self.resets_at),
+            ..later
+        }
     }
 }
 
@@ -137,7 +158,9 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 /// A reset time as the owner reads it: `15:38 (local)` today, `Nov 25 15:38 (local)` on another day. With no zone
 /// known it says UTC.
@@ -166,10 +189,14 @@ pub fn codex_reset_from_text(message: &str, now: u64, offset: Option<i64>) -> Op
     static AT: OnceLock<Regex> = OnceLock::new();
     static IN: OnceLock<Regex> = OnceLock::new();
     static PART: OnceLock<Regex> = OnceLock::new();
-    let at = regex(&AT, r"(?i-u)try again at (?:(?P<mon>[a-z]{3})[a-z]* (?P<day>\d{1,2})(?:st|nd|rd|th)?,? (?P<year>\d{4}),? )?(?P<h>\d{1,2}):(?P<m>\d{2}) ?(?P<ap>[ap])\.?m");
+    let at = regex(
+        &AT,
+        r"(?i-u)try again at (?:(?P<mon>[a-z]{3})[a-z]* (?P<day>\d{1,2})(?:st|nd|rd|th)?,? (?P<year>\d{4}),? )?(?P<h>\d{1,2}):(?P<m>\d{2}) ?(?P<ap>[ap])\.?m",
+    );
     if let Some(c) = at.captures(message) {
         let offset = offset?;
-        let hour = c["h"].parse::<i64>().ok().filter(|h| (1..=12).contains(h))? % 12 + if c["ap"].eq_ignore_ascii_case("p") { 12 } else { 0 };
+        let hour = c["h"].parse::<i64>().ok().filter(|h| (1..=12).contains(h))? % 12
+            + if c["ap"].eq_ignore_ascii_case("p") { 12 } else { 0 };
         let minute = c["m"].parse::<i64>().ok().filter(|m| *m < 60)?;
         let day = match c.name("mon") {
             Some(mon) => {
@@ -182,20 +209,35 @@ pub fn codex_reset_from_text(message: &str, now: u64, offset: Option<i64>) -> Op
         return u64::try_from(reset).ok().filter(|r| *r > now);
     }
     let after = regex(&IN, r"(?i-u)try again in ((?:\d+\s*[a-z]+[\s,]*(?:and\s+)?)+)").captures(message)?;
-    let part = regex(&PART, r"(?i-u)(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b");
-    let secs: u64 = part.captures_iter(&after[1]).map(|p| {
-        let n: u64 = p[1].parse().unwrap_or(0);
-        n * match p[2].to_ascii_lowercase().chars().next() { Some('d') => 86_400, Some('h') => 3600, Some('m') => 60, _ => 1 }
-    }).sum();
+    let part = regex(
+        &PART,
+        r"(?i-u)(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b",
+    );
+    let secs: u64 = part
+        .captures_iter(&after[1])
+        .map(|p| {
+            let n: u64 = p[1].parse().unwrap_or(0);
+            n * match p[2].to_ascii_lowercase().chars().next() {
+                Some('d') => 86_400,
+                Some('h') => 3600,
+                Some('m') => 60,
+                _ => 1,
+            }
+        })
+        .sum();
     (secs > 0).then_some(now + secs)
 }
 
 /// When a Codex rate-limit snapshot says the turn can go on: the latest reset among its windows that are used up
 /// (both when both are), and one that is still in the future. None when no window is full.
 pub fn codex_reset_from_snapshot(snapshot: &Value, now: u64) -> Option<u64> {
-    ["primary", "secondary"].iter().filter_map(|key| snapshot.get(*key))
+    ["primary", "secondary"]
+        .iter()
+        .filter_map(|key| snapshot.get(*key))
         .filter(|w| w["usedPercent"].as_f64().is_some_and(|p| p >= 100.0))
-        .filter_map(|w| w["resetsAt"].as_u64()).filter(|r| *r > now).max()
+        .filter_map(|w| w["resetsAt"].as_u64())
+        .filter(|r| *r > now)
+        .max()
 }
 
 /// A `rateLimits` snapshot's update merged into the one before it. An update is sparse: what it leaves out or sends
@@ -204,7 +246,11 @@ pub fn codex_reset_from_snapshot(snapshot: &Value, now: u64) -> Option<u64> {
 /// (`limitId` other than "codex": a model-specific bucket) is not the plan's and changes nothing. True when it did.
 pub fn merge_codex_snapshot(into: &mut Value, update: &Value) -> bool {
     let Some(new) = update.as_object() else { return false };
-    if new.get("limitId").and_then(Value::as_str).is_some_and(|id| id != "codex") {
+    if new
+        .get("limitId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id != "codex")
+    {
         return false;
     }
     if !into.is_object() {
@@ -223,10 +269,20 @@ pub fn merge_codex_snapshot(into: &mut Value, update: &Value) -> bool {
 fn go_duration_secs(text: &str) -> Option<f64> {
     static PART: OnceLock<Regex> = OnceLock::new();
     let part = regex(&PART, r"(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|h|m|s)");
-    let total: f64 = part.captures_iter(text).map(|c| {
-        let n: f64 = c[1].parse().unwrap_or(0.0);
-        n * match &c[2] { "ns" => 1e-9, "us" | "µs" | "μs" => 1e-6, "ms" => 1e-3, "h" => 3600.0, "m" => 60.0, _ => 1.0 }
-    }).sum();
+    let total: f64 = part
+        .captures_iter(text)
+        .map(|c| {
+            let n: f64 = c[1].parse().unwrap_or(0.0);
+            n * match &c[2] {
+                "ns" => 1e-9,
+                "us" | "µs" | "μs" => 1e-6,
+                "ms" => 1e-3,
+                "h" => 3600.0,
+                "m" => 60.0,
+                _ => 1.0,
+            }
+        })
+        .sum();
     (total > 0.0).then_some(total)
 }
 
@@ -246,15 +302,31 @@ pub fn agy_limit(text: &str, now: u64) -> Option<Limit> {
     if !(quota || rate || refused) {
         return None;
     }
-    let stamp = regex(&STAMP, r"quotaResetTimeStamp:([^\s\]]+)").captures(text).and_then(|c| crate::iso_secs(&c[1]));
+    let stamp = regex(&STAMP, r"quotaResetTimeStamp:([^\s\]]+)")
+        .captures(text)
+        .and_then(|c| crate::iso_secs(&c[1]));
     let delay = |pattern: &'static OnceLock<Regex>, key: &str| {
-        regex(pattern, &format!(r"\b{key}:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)")).captures(text).and_then(|c| go_duration_secs(&c[1]))
+        regex(
+            pattern,
+            &format!(r"\b{key}:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)"),
+        )
+        .captures(text)
+        .and_then(|c| go_duration_secs(&c[1]))
     };
     let after = delay(&DELAY, "quotaResetDelay").or_else(|| delay(&RETRY, "retryDelay"));
     let resets_at = stamp.or(after.map(|s| now + s.ceil() as u64));
     // a refusal or a quota is the plan's; a rate limit that carries no quota is the short kind
-    let kind = if quota || refused || stamp.is_some() { LimitKind::Usage } else { LimitKind::Rate };
-    Some(Limit { agent: "agy", kind, resets_at, message: crate::parse::short(text, 200) })
+    let kind = if quota || refused || stamp.is_some() {
+        LimitKind::Usage
+    } else {
+        LimitKind::Rate
+    };
+    Some(Limit {
+        agent: "agy",
+        kind,
+        resets_at,
+        message: crate::parse::short(text, 200),
+    })
 }
 
 /// The reasoning effort a Codex thread would run with when the tier names none, so it can be sent on every
@@ -267,13 +339,19 @@ pub fn agy_limit(text: &str, now: u64) -> Option<Limit> {
 /// `model` is the one the thread answered with, or the one chosen.
 pub fn codex_default_effort(codex_home: &std::path::Path, model: Option<&str>) -> Option<String> {
     if let Ok(text) = std::fs::read(codex_home.join("config.toml"))
-        && let Some(effort) = toml_top_level_string(&String::from_utf8_lossy(&text), "model_reasoning_effort") {
-            return Some(effort);
-        }
+        && let Some(effort) = toml_top_level_string(&String::from_utf8_lossy(&text), "model_reasoning_effort")
+    {
+        return Some(effort);
+    }
     let cache: Value = serde_json::from_slice(&std::fs::read(codex_home.join("models_cache.json")).ok()?).ok()?;
     let model = model?;
-    cache["models"].as_array()?.iter().find(|m| m["slug"].as_str() == Some(model))
-        .and_then(|m| m["default_reasoning_level"].as_str()).filter(|l| !l.is_empty()).map(str::to_string)
+    cache["models"]
+        .as_array()?
+        .iter()
+        .find(|m| m["slug"].as_str() == Some(model))
+        .and_then(|m| m["default_reasoning_level"].as_str())
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
 }
 
 /// A string value set at the top of a TOML file (before the first `[table]`), as `key = "value"`; the settings the
@@ -289,9 +367,14 @@ fn toml_top_level_string(text: &str, key: &str) -> Option<String> {
             Some(q @ ('"' | '\'')) => line[1..].strip_prefix(key).and_then(|r| r.strip_prefix(q)),
             _ => line.strip_prefix(key),
         };
-        let Some(rest) = after_key.map(str::trim_start).and_then(|r| r.strip_prefix('=')) else { continue };
+        let Some(rest) = after_key.map(str::trim_start).and_then(|r| r.strip_prefix('=')) else {
+            continue;
+        };
         let value = rest.trim().split('#').next().unwrap_or("").trim();
-        let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))?;
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))?;
         return (!value.is_empty()).then(|| value.to_string());
     }
     None
@@ -311,19 +394,38 @@ mod tests {
         assert_eq!(civil_from_days(days_from_civil(2026, 11, 23)), (2026, 11, 23));
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         // today's form reads in the zone of the machine: 18:37 local is 12:37 UTC, and the minute after it counts
-        assert_eq!(codex_reset_from_text("You've hit your usage limit. Try again at 6:37 PM.", NOW, DHAKA), Some(NOW + 37 * 60 + 60));
+        assert_eq!(
+            codex_reset_from_text("You've hit your usage limit. Try again at 6:37 PM.", NOW, DHAKA),
+            Some(NOW + 37 * 60 + 60)
+        );
         // a dated form, and 12 AM/12 PM
         let dated = codex_reset_from_text("Upgrade, or try again at Dec 1st, 2026 12:05 AM.", NOW, DHAKA).unwrap();
         assert_eq!(fmt_reset(dated, NOW, DHAKA), "Dec 1 00:06 (local)");
-        assert_eq!(codex_reset_from_text("Try again at 12:30 PM.", NOW, DHAKA), None, "12:30 local is before the 18:00 it is now");
+        assert_eq!(
+            codex_reset_from_text("Try again at 12:30 PM.", NOW, DHAKA),
+            None,
+            "12:30 local is before the 18:00 it is now"
+        );
         // a time already past today, no time in the text, a zone the machine cannot name
         assert_eq!(codex_reset_from_text("Try again at 8:15 AM.", NOW, DHAKA), None);
-        assert_eq!(codex_reset_from_text("You've hit your usage limit. Try again later.", NOW, DHAKA), None);
+        assert_eq!(
+            codex_reset_from_text("You've hit your usage limit. Try again later.", NOW, DHAKA),
+            None
+        );
         assert_eq!(codex_reset_from_text("Try again at 6:37 PM.", NOW, None), None);
         // a wait
-        assert_eq!(codex_reset_from_text("rate limited, try again in 20 minutes.", NOW, None), Some(NOW + 1200));
-        assert_eq!(codex_reset_from_text("Try again in 1 hour 5 minutes", NOW, None), Some(NOW + 3900));
-        assert_eq!(codex_reset_from_text("try again in 2 days", NOW, None), Some(NOW + 172_800));
+        assert_eq!(
+            codex_reset_from_text("rate limited, try again in 20 minutes.", NOW, None),
+            Some(NOW + 1200)
+        );
+        assert_eq!(
+            codex_reset_from_text("Try again in 1 hour 5 minutes", NOW, None),
+            Some(NOW + 3900)
+        );
+        assert_eq!(
+            codex_reset_from_text("try again in 2 days", NOW, None),
+            Some(NOW + 172_800)
+        );
         // how it reads
         assert_eq!(fmt_reset(NOW + 3600, NOW, DHAKA), "19:00 (local)");
         assert_eq!(fmt_reset(NOW + 3600, NOW, None), "13:00 (UTC)");
@@ -332,14 +434,34 @@ mod tests {
 
     #[test]
     fn a_limit_is_described_plainly() {
-        let limit = |kind, resets_at| Limit { agent: "codex", kind, resets_at, message: String::new() };
+        let limit = |kind, resets_at| Limit {
+            agent: "codex",
+            kind,
+            resets_at,
+            message: String::new(),
+        };
         let said = |l: Limit| l.describe_at(NOW, DHAKA);
-        assert_eq!(said(limit(LimitKind::Usage, Some(NOW + 3600))), "usage limit reached — resets at 19:00 (local)");
-        assert_eq!(said(limit(LimitKind::Usage, None)), "usage limit reached — the reset time was not reported");
+        assert_eq!(
+            said(limit(LimitKind::Usage, Some(NOW + 3600))),
+            "usage limit reached — resets at 19:00 (local)"
+        );
+        assert_eq!(
+            said(limit(LimitKind::Usage, None)),
+            "usage limit reached — the reset time was not reported"
+        );
         assert!(said(limit(LimitKind::Usage, Some(NOW - 5))).contains("already passed"));
-        assert_eq!(said(limit(LimitKind::Rate, Some(NOW + 60))), "rate limited — try again at 18:01 (local)");
-        assert_eq!(said(limit(LimitKind::Rate, None)), "rate limited — try again in a few minutes");
-        assert_eq!(said(limit(LimitKind::Overloaded, None)), "overloaded — the provider is busy; try again shortly");
+        assert_eq!(
+            said(limit(LimitKind::Rate, Some(NOW + 60))),
+            "rate limited — try again at 18:01 (local)"
+        );
+        assert_eq!(
+            said(limit(LimitKind::Rate, None)),
+            "rate limited — try again in a few minutes"
+        );
+        assert_eq!(
+            said(limit(LimitKind::Overloaded, None)),
+            "overloaded — the provider is busy; try again shortly"
+        );
     }
 
     #[test]
@@ -349,18 +471,42 @@ mod tests {
                            "secondary": {"usedPercent": 40, "resetsAt": NOW + 90_000}});
         assert!(merge_codex_snapshot(&mut snapshot, &first));
         // a sparse update: the plan is not told again and the secondary is null, so both stay
-        assert!(merge_codex_snapshot(&mut snapshot, &json!({"limitId": "codex", "planType": null, "secondary": null,
-                                                            "primary": {"usedPercent": 100, "resetsAt": NOW + 1200}})));
-        assert_eq!((snapshot["planType"].as_str(), snapshot["secondary"]["usedPercent"].as_u64()), (Some("plus"), Some(40)));
+        assert!(merge_codex_snapshot(
+            &mut snapshot,
+            &json!({"limitId": "codex", "planType": null, "secondary": null,
+                                                            "primary": {"usedPercent": 100, "resetsAt": NOW + 1200}})
+        ));
+        assert_eq!(
+            (
+                snapshot["planType"].as_str(),
+                snapshot["secondary"]["usedPercent"].as_u64()
+            ),
+            (Some("plus"), Some(40))
+        );
         assert_eq!(codex_reset_from_snapshot(&snapshot, NOW), Some(NOW + 1200));
         // another bucket (a model's own) is not the plan
-        assert!(!merge_codex_snapshot(&mut snapshot, &json!({"limitId": "codex_other", "primary": {"usedPercent": 1}})));
+        assert!(!merge_codex_snapshot(
+            &mut snapshot,
+            &json!({"limitId": "codex_other", "primary": {"usedPercent": 1}})
+        ));
         assert_eq!(snapshot["primary"]["usedPercent"], 100);
         // both windows full: the later reset; none full: none; one already over: none
-        assert_eq!(codex_reset_from_snapshot(&json!({"primary": {"usedPercent": 100, "resetsAt": NOW + 10},
-                                                     "secondary": {"usedPercent": 100, "resetsAt": NOW + 99}}), NOW), Some(NOW + 99));
-        assert_eq!(codex_reset_from_snapshot(&json!({"primary": {"usedPercent": 99, "resetsAt": NOW + 10}}), NOW), None);
-        assert_eq!(codex_reset_from_snapshot(&json!({"primary": {"usedPercent": 100, "resetsAt": NOW - 10}}), NOW), None);
+        assert_eq!(
+            codex_reset_from_snapshot(
+                &json!({"primary": {"usedPercent": 100, "resetsAt": NOW + 10},
+                                                     "secondary": {"usedPercent": 100, "resetsAt": NOW + 99}}),
+                NOW
+            ),
+            Some(NOW + 99)
+        );
+        assert_eq!(
+            codex_reset_from_snapshot(&json!({"primary": {"usedPercent": 99, "resetsAt": NOW + 10}}), NOW),
+            None
+        );
+        assert_eq!(
+            codex_reset_from_snapshot(&json!({"primary": {"usedPercent": 100, "resetsAt": NOW - 10}}), NOW),
+            None
+        );
     }
 
     #[test]
@@ -368,7 +514,10 @@ mod tests {
         // the shapes of T3 Code's AntigravityTurnOutcome tests: Google's API error as agy's harness prints it
         let quota = "Error 429, Message: Quota exhausted for test model., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.RetryInfo retryDelay:42s] map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com metadata:map[quotaResetDelay:3600s quotaResetTimeStamp:2026-11-24T01:05:00Z] reason:QUOTA_EXHAUSTED]]";
         let l = agy_limit(quota, NOW).unwrap();
-        assert_eq!((l.agent, l.kind, l.resets_at), ("agy", LimitKind::Usage, crate::iso_secs("2026-11-24T01:05:00Z")));
+        assert_eq!(
+            (l.agent, l.kind, l.resets_at),
+            ("agy", LimitKind::Usage, crate::iso_secs("2026-11-24T01:05:00Z"))
+        );
         // a timestamp that is not a time falls back to the delay
         let soon = quota.replace("2026-11-24T01:05:00Z", "soon");
         assert_eq!(agy_limit(&soon, NOW).unwrap().resets_at, Some(NOW + 3600));
@@ -377,7 +526,10 @@ mod tests {
         let l = agy_limit(rate, NOW).unwrap();
         assert_eq!((l.kind, l.resets_at), (LimitKind::Rate, Some(NOW + 91)));
         // a refusal is the SDK's way of stopping on a quota; other errors are not limits
-        assert_eq!(agy_limit("the model refused: refusal", NOW).unwrap().kind, LimitKind::Usage);
+        assert_eq!(
+            agy_limit("the model refused: refusal", NOW).unwrap().kind,
+            LimitKind::Usage
+        );
         assert_eq!(agy_limit("Error 500, Message: boom, Status: INTERNAL", NOW), None);
         assert_eq!(go_duration_secs("1h2m3.5s"), Some(3723.5));
         assert_eq!(go_duration_secs("soon"), None);
@@ -397,18 +549,40 @@ mod tests {
         assert_eq!(codex_default_effort(&dir, Some("unknown")), None);
         assert_eq!(codex_default_effort(&dir, None), None);
         // the owner's own setting wins, with or without a model; one under a table or a profile is not the default
-        std::fs::write(dir.join("config.toml"), "# mine\nmodel_reasoning_effort = \"low\"  # quiet\n[profiles.deep]\nmodel_reasoning_effort = \"xhigh\"\n").unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "# mine\nmodel_reasoning_effort = \"low\"  # quiet\n[profiles.deep]\nmodel_reasoning_effort = \"xhigh\"\n",
+        )
+        .unwrap();
         assert_eq!(codex_default_effort(&dir, None).as_deref(), Some("low"));
         assert_eq!(codex_default_effort(&dir, Some("gpt-6-sol")).as_deref(), Some("low"));
         // a quoted key is the same key, in either quote style
-        for quoted in ["\"model_reasoning_effort\" = \"minimal\"\n", "'model_reasoning_effort' = 'minimal'\n"] {
+        for quoted in [
+            "\"model_reasoning_effort\" = \"minimal\"\n",
+            "'model_reasoning_effort' = 'minimal'\n",
+        ] {
             std::fs::write(dir.join("config.toml"), quoted).unwrap();
-            assert_eq!(codex_default_effort(&dir, Some("gpt-6-sol")).as_deref(), Some("minimal"), "{quoted}");
+            assert_eq!(
+                codex_default_effort(&dir, Some("gpt-6-sol")).as_deref(),
+                Some("minimal"),
+                "{quoted}"
+            );
         }
         std::fs::write(dir.join("config.toml"), "\"model_reasoning_effort_x\" = \"nope\"\n").unwrap();
-        assert_eq!(codex_default_effort(&dir, Some("gpt-6-sol")).as_deref(), Some("high"), "another key is not it");
-        std::fs::write(dir.join("config.toml"), "model = \"x\"\n[profiles.deep]\nmodel_reasoning_effort = \"xhigh\"\n").unwrap();
-        assert_eq!(codex_default_effort(&dir, Some("gpt-6-luna")).as_deref(), Some("medium"));
+        assert_eq!(
+            codex_default_effort(&dir, Some("gpt-6-sol")).as_deref(),
+            Some("high"),
+            "another key is not it"
+        );
+        std::fs::write(
+            dir.join("config.toml"),
+            "model = \"x\"\n[profiles.deep]\nmodel_reasoning_effort = \"xhigh\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            codex_default_effort(&dir, Some("gpt-6-luna")).as_deref(),
+            Some("medium")
+        );
         // a broken cache is none, not a failure
         std::fs::write(dir.join("models_cache.json"), "{").unwrap();
         assert_eq!(codex_default_effort(&dir, Some("gpt-6-luna")), None);

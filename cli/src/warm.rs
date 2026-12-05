@@ -25,14 +25,14 @@ use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::framing;
 use crate::parse::{Note, Parser, Style};
-use crate::{stop_group, Agent, Event, EventLog, Gate, RetryWatch, Status};
+use crate::{Agent, Event, EventLog, Gate, RetryWatch, Status, stop_group};
 
 /// Wall-clock jump beyond monotonic time that signals the host slept (e.g. lid closed).
 pub const WARM_SLEEP_LIMIT: Duration = Duration::from_secs(30);
@@ -106,7 +106,11 @@ pub fn assess_health(alive: bool, wall_dt: Duration, mono_dt: Duration) -> WarmH
 
 pub fn sleep_warning(agent: Agent, slept_secs: u64) -> String {
     let mins = (slept_secs + 30) / 60;
-    let span = if mins >= 1 { format!("~{mins}m") } else { format!("{slept_secs}s") };
+    let span = if mins >= 1 {
+        format!("~{mins}m")
+    } else {
+        format!("{slept_secs}s")
+    };
     format!(
         "⚠ host slept ({span}) — restarted warm {} process so stale connections do not hang",
         agent.name()
@@ -284,7 +288,8 @@ impl WarmPool {
         let wall_dt = SystemTime::now()
             .duration_since(*slot.last_wall.lock().unwrap_or_else(|e| e.into_inner()))
             .unwrap_or_default();
-        let mono_dt = Instant::now().saturating_duration_since(*slot.last_mono.lock().unwrap_or_else(|e| e.into_inner()));
+        let mono_dt =
+            Instant::now().saturating_duration_since(*slot.last_mono.lock().unwrap_or_else(|e| e.into_inner()));
         match assess_health(true, wall_dt, mono_dt) {
             WarmHealth::Healthy => {}
             WarmHealth::Dead => return Err((self.drop_slot(agent, None), turn)),
@@ -315,8 +320,8 @@ impl WarmPool {
         first_turn: WarmTurn,
     ) -> Result<(u32, Sender<Option<String>>), String> {
         let stderr_path = first_turn.dir.join("stderr.txt");
-        let stderr = std::fs::File::create(&stderr_path)
-            .map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
+        let stderr =
+            std::fs::File::create(&stderr_path).map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr);
         #[cfg(unix)]
         {
@@ -368,7 +373,17 @@ impl WarmPool {
         let agent = key.agent;
         if let Some(old) = self.slots.insert(
             agent,
-            WarmSlot { pid, child, key, stdin_tx: stdin_tx.clone(), turn_tx, alive, session, last_wall, last_mono },
+            WarmSlot {
+                pid,
+                child,
+                key,
+                stdin_tx: stdin_tx.clone(),
+                turn_tx,
+                alive,
+                session,
+                last_wall,
+                last_mono,
+            },
         ) {
             old.shutdown();
         }
@@ -527,7 +542,12 @@ impl Reader {
             let _ = std::fs::write(turn.dir.join("reply.md"), turn.parser.reply());
         }
 
-        let reusable = !fatal && !eof && !cancelled && stalled.is_none() && finish_res.is_ok() && sent == 0
+        let reusable = !fatal
+            && !eof
+            && !cancelled
+            && stalled.is_none()
+            && finish_res.is_ok()
+            && sent == 0
             && self.alive.load(Ordering::SeqCst);
         if reusable {
             // Brief yield so a process that exits right after emitting its final result (or fails with non-zero exit)
@@ -550,7 +570,8 @@ impl Reader {
         turn.watch.lock().unwrap_or_else(|e| e.into_inner()).done = true;
         // seen before Ringo closes its input, a failed turn's exit is the program's own (`exits_by_itself`)
         let own = (eof && finish_res.is_err() && !cancelled && stalled.is_none())
-            .then(|| exits_by_itself(&self.child, OWN_EXIT)).flatten();
+            .then(|| exits_by_itself(&self.child, OWN_EXIT))
+            .flatten();
         let exit = retire(&self.child, pid, stdin_tx);
         let stderr = turn_stderr(&self.stderr, from, &turn.dir);
         let status = if cancelled {
@@ -558,7 +579,12 @@ impl Reader {
         } else if let Some(reason) = stalled {
             Status::Failed(reason)
         } else if let Err(reason) = finish_res {
-            Status::Failed(crate::stopped_short(reason, turn.parser.failed_explicitly(), own.as_ref(), || stderr.clone()))
+            Status::Failed(crate::stopped_short(
+                reason,
+                turn.parser.failed_explicitly(),
+                own.as_ref(),
+                || stderr.clone(),
+            ))
         } else {
             match exit {
                 Some(code) if code.success() => Status::Done,
@@ -584,8 +610,14 @@ mod tests {
 
     #[test]
     fn assess_health_detects_sleep_idle_and_dead_processes() {
-        assert_eq!(assess_health(false, Duration::from_secs(1), Duration::from_secs(1)), WarmHealth::Dead);
-        assert_eq!(assess_health(true, Duration::from_secs(10), Duration::from_secs(10)), WarmHealth::Healthy);
+        assert_eq!(
+            assess_health(false, Duration::from_secs(1), Duration::from_secs(1)),
+            WarmHealth::Dead
+        );
+        assert_eq!(
+            assess_health(true, Duration::from_secs(10), Duration::from_secs(10)),
+            WarmHealth::Healthy
+        );
         // Host slept ~120s (wall clock jumped 125s while monotonic only advanced 5s)
         assert_eq!(
             assess_health(true, Duration::from_secs(125), Duration::from_secs(5)),
@@ -621,19 +653,41 @@ mod tests {
             if let Some(id) = resume {
                 cmd.args(["--resume", id, "--system-prompt-snapshot", "off"]);
             }
-            cmd.arg("--append-system-prompt-file").arg(file).current_dir(&dir).env("RINGO_CHILD", "1");
+            cmd.arg("--append-system-prompt-file")
+                .arg(file)
+                .current_dir(&dir)
+                .env("RINGO_CHILD", "1");
             launch_fingerprint(&cmd)
         };
         let first = launch(None, &one, &[]);
-        assert_eq!(first, launch(Some("s1"), &one, &[]), "a resumed turn of the same launch matches");
-        assert_eq!(first, launch(Some("s1"), &two, &[]), "the same instructions in another job's copy match");
-        assert_ne!(first, launch(None, &one, &["--allowedTools", "Bash(ls)"]), "a new allowed rule does not");
-        assert_ne!(first, launch(None, &one, &["--tools", "Read"]), "nor a specialist's tools");
+        assert_eq!(
+            first,
+            launch(Some("s1"), &one, &[]),
+            "a resumed turn of the same launch matches"
+        );
+        assert_eq!(
+            first,
+            launch(Some("s1"), &two, &[]),
+            "the same instructions in another job's copy match"
+        );
+        assert_ne!(
+            first,
+            launch(None, &one, &["--allowedTools", "Bash(ls)"]),
+            "a new allowed rule does not"
+        );
+        assert_ne!(
+            first,
+            launch(None, &one, &["--tools", "Read"]),
+            "nor a specialist's tools"
+        );
         std::fs::write(&two, "be thorough").unwrap();
         assert_ne!(first, launch(Some("s1"), &two, &[]), "nor edited instructions");
         let mut env = Command::new("claude");
-        env.args(["-p", "--permission-mode", "acceptEdits", "--append-system-prompt-file"]).arg(&one)
-            .current_dir(&dir).env("RINGO_CHILD", "1").env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1");
+        env.args(["-p", "--permission-mode", "acceptEdits", "--append-system-prompt-file"])
+            .arg(&one)
+            .current_dir(&dir)
+            .env("RINGO_CHILD", "1")
+            .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1");
         assert_ne!(first, launch_fingerprint(&env), "nor another environment");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -671,9 +725,13 @@ done"#;
         cmd.args(["-c", script]);
         let (pid, _) = pool.spawn(key.clone(), cmd, "{}\n".into(), turn(1)).unwrap();
         assert_eq!(ended(&rx, 1), Status::Done);
-        let Ok((again, _)) = pool.try_reuse(&key, Some("s1"), "{}\n".into(), turn(2)) else { panic!("not reused") };
+        let Ok((again, _)) = pool.try_reuse(&key, Some("s1"), "{}\n".into(), turn(2)) else {
+            panic!("not reused")
+        };
         assert_eq!((again, ended(&rx, 2)), (pid, Status::Done));
-        let other = pool.try_reuse(&key, Some("s2"), "{}\n".into(), turn(3)).expect_err("another conversation");
+        let other = pool
+            .try_reuse(&key, Some("s2"), "{}\n".into(), turn(3))
+            .expect_err("another conversation");
         assert!(other.0.unwrap().contains("another conversation"));
         assert!(pool.slots.is_empty(), "and the process is retired");
         let mut cmd = Command::new("sh");
@@ -681,7 +739,9 @@ done"#;
         pool.spawn(key.clone(), cmd, "{}\n".into(), turn(4)).unwrap();
         assert_eq!(ended(&rx, 4), Status::Done);
         let changed = WarmKey { agent, launch: 2 };
-        let err = pool.try_reuse(&changed, Some("s1"), "{}\n".into(), turn(5)).expect_err("settings changed");
+        let err = pool
+            .try_reuse(&changed, Some("s1"), "{}\n".into(), turn(5))
+            .expect_err("settings changed");
         assert!(err.0.unwrap().contains("settings changed"));
         let _ = std::fs::remove_dir_all(&dir);
     }

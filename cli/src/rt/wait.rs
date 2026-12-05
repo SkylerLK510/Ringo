@@ -89,7 +89,9 @@ pub fn main(argv: &[String]) -> i32 {
     };
     let path = pure(&folder).join("state.json");
     // `--timeout inf` (or a value past what an Instant can hold) waits without a limit, as in Python
-    let deadline = Duration::try_from_secs_f64(timeout.max(0.0)).ok().and_then(|d| Instant::now().checked_add(d));
+    let deadline = Duration::try_from_secs_f64(timeout.max(0.0))
+        .ok()
+        .and_then(|d| Instant::now().checked_add(d));
     let mut state;
     loop {
         state = read(&path);
@@ -108,7 +110,10 @@ pub fn main(argv: &[String]) -> i32 {
     }
     let Some(Value::Object(mut state)) = state else {
         let parent = path.parent().unwrap().to_string_lossy().into_owned();
-        println!("{}", pyjson::dumps(&serde_json::json!({"status": "not_started", "folder": parent})));
+        println!(
+            "{}",
+            pyjson::dumps(&serde_json::json!({"status": "not_started", "folder": parent}))
+        );
         return 3;
     };
     state.shift_remove("version");

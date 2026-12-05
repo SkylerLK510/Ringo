@@ -41,33 +41,152 @@ fn is_keyword(lang: Lang, word: &str) -> bool {
     match lang {
         Lang::Rust => matches!(
             word,
-            "fn" | "let" | "mut" | "pub" | "struct" | "enum" | "impl" | "trait" | "for" | "in" | "if" | "else"
-                | "match" | "return" | "use" | "mod" | "const" | "static" | "async" | "await" | "where" | "type"
-                | "self" | "Self" | "true" | "false" | "Some" | "None" | "Ok" | "Err" | "while" | "loop" | "break"
+            "fn" | "let"
+                | "mut"
+                | "pub"
+                | "struct"
+                | "enum"
+                | "impl"
+                | "trait"
+                | "for"
+                | "in"
+                | "if"
+                | "else"
+                | "match"
+                | "return"
+                | "use"
+                | "mod"
+                | "const"
+                | "static"
+                | "async"
+                | "await"
+                | "where"
+                | "type"
+                | "self"
+                | "Self"
+                | "true"
+                | "false"
+                | "Some"
+                | "None"
+                | "Ok"
+                | "Err"
+                | "while"
+                | "loop"
+                | "break"
         ),
         Lang::Python => matches!(
             word,
-            "def" | "class" | "import" | "from" | "as" | "if" | "elif" | "else" | "for" | "in" | "while" | "return"
-                | "yield" | "with" | "try" | "except" | "finally" | "raise" | "pass" | "break" | "continue" | "and"
-                | "or" | "not" | "is" | "None" | "True" | "False" | "async" | "await" | "lambda"
+            "def"
+                | "class"
+                | "import"
+                | "from"
+                | "as"
+                | "if"
+                | "elif"
+                | "else"
+                | "for"
+                | "in"
+                | "while"
+                | "return"
+                | "yield"
+                | "with"
+                | "try"
+                | "except"
+                | "finally"
+                | "raise"
+                | "pass"
+                | "break"
+                | "continue"
+                | "and"
+                | "or"
+                | "not"
+                | "is"
+                | "None"
+                | "True"
+                | "False"
+                | "async"
+                | "await"
+                | "lambda"
         ),
         Lang::JsTs => matches!(
             word,
-            "function" | "const" | "let" | "var" | "return" | "if" | "else" | "for" | "of" | "in" | "while"
-                | "switch" | "case" | "break" | "import" | "export" | "from" | "default" | "class" | "extends"
-                | "interface" | "type" | "async" | "await" | "try" | "catch" | "throw" | "new" | "true" | "false"
-                | "null" | "undefined"
+            "function"
+                | "const"
+                | "let"
+                | "var"
+                | "return"
+                | "if"
+                | "else"
+                | "for"
+                | "of"
+                | "in"
+                | "while"
+                | "switch"
+                | "case"
+                | "break"
+                | "import"
+                | "export"
+                | "from"
+                | "default"
+                | "class"
+                | "extends"
+                | "interface"
+                | "type"
+                | "async"
+                | "await"
+                | "try"
+                | "catch"
+                | "throw"
+                | "new"
+                | "true"
+                | "false"
+                | "null"
+                | "undefined"
         ),
         Lang::Go => matches!(
             word,
-            "func" | "package" | "import" | "type" | "struct" | "interface" | "var" | "const" | "if" | "else"
-                | "for" | "range" | "switch" | "case" | "return" | "defer" | "go" | "chan" | "select" | "map"
-                | "true" | "false" | "nil"
+            "func"
+                | "package"
+                | "import"
+                | "type"
+                | "struct"
+                | "interface"
+                | "var"
+                | "const"
+                | "if"
+                | "else"
+                | "for"
+                | "range"
+                | "switch"
+                | "case"
+                | "return"
+                | "defer"
+                | "go"
+                | "chan"
+                | "select"
+                | "map"
+                | "true"
+                | "false"
+                | "nil"
         ),
         Lang::Shell => matches!(
             word,
-            "if" | "then" | "else" | "elif" | "fi" | "for" | "do" | "done" | "while" | "case" | "esac" | "in"
-                | "export" | "local" | "return" | "exit" | "set"
+            "if" | "then"
+                | "else"
+                | "elif"
+                | "fi"
+                | "for"
+                | "do"
+                | "done"
+                | "while"
+                | "case"
+                | "esac"
+                | "in"
+                | "export"
+                | "local"
+                | "return"
+                | "exit"
+                | "set"
         ),
         Lang::Data => matches!(word, "true" | "false" | "null"),
         Lang::Diff | Lang::Plain => false,
@@ -194,9 +313,7 @@ fn highlight_uncached(kind: Lang, line: &str, theme: &Theme) -> Vec<Span<'static
         if b.is_ascii_digit() && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) {
             let start = i;
             i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
-            {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
                 i += 1;
             }
             flush_plain(&mut out, plain_start, start);
@@ -239,7 +356,11 @@ mod tests {
         let spans = highlight_line(Some("rust"), src, &t);
         let rejoined: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(rejoined, src);
-        assert!(spans.iter().any(|s| s.content == "let" && s.style == t.focus.add_modifier(Modifier::BOLD)));
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == "let" && s.style == t.focus.add_modifier(Modifier::BOLD))
+        );
         assert!(spans.iter().any(|s| s.content == "42" && s.style == t.title));
         assert!(spans.iter().any(|s| s.content.starts_with("//") && s.style == t.dim));
     }

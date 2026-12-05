@@ -2,7 +2,6 @@
 use super::*;
 use serde_json::Value;
 
-
 pub(super) struct CommandRequest<'a> {
     pub agent: Agent,
     pub id: usize,
@@ -31,8 +30,23 @@ pub(super) struct PreparedCommand {
 
 impl Session {
     pub(super) fn prepare_agent_command(&mut self, request: CommandRequest<'_>) -> Result<PreparedCommand, String> {
-        let CommandRequest { agent, id, write, edits, connectors, prompt, cwd, dir, resume,
-                             chosen_model, sent, content, own, own_model, own_tools } = request;
+        let CommandRequest {
+            agent,
+            id,
+            write,
+            edits,
+            connectors,
+            prompt,
+            cwd,
+            dir,
+            resume,
+            chosen_model,
+            sent,
+            content,
+            own,
+            own_model,
+            own_tools,
+        } = request;
         let spec = agent.spec();
         let mut cmd = Command::new(self.program(agent));
         let sandbox = if edits { "workspace-write" } else { "read-only" };
@@ -41,7 +55,8 @@ impl Session {
             #[cfg(feature = "turnrun")]
             Adapter::Codex if self.trial_broker.is_some() => {
                 cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-                cmd.arg("--codex-broker-client").arg(self.trial_broker.as_ref().unwrap());
+                cmd.arg("--codex-broker-client")
+                    .arg(self.trial_broker.as_ref().unwrap());
                 input = Some(format!("{}\n", serde_json::json!({"prompt": sent, "resume": resume})));
                 Style::Codex
             }
@@ -52,8 +67,13 @@ impl Session {
                 // request to the trusted controller, which owns all execution authority.
                 cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
                 cmd.arg("--broker-client").arg(self.trial_broker.as_ref().unwrap());
-                if let Some(session) = resume { cmd.args(["--resume", session]); }
-                input = Some(format!("{}\n", serde_json::json!({"type": "user", "message": {"role": "user", "content": content}})));
+                if let Some(session) = resume {
+                    cmd.args(["--resume", session]);
+                }
+                input = Some(format!(
+                    "{}\n",
+                    serde_json::json!({"type": "user", "message": {"role": "user", "content": content}})
+                ));
                 Style::Claude
             }
             Adapter::Codex => {
@@ -67,12 +87,22 @@ impl Session {
                 // JSON string or list of strings reads as the same TOML.
                 // Only mount `ask-server` on Codex turns that actually name another peer agent (matching Claude),
                 // avoiding MCP tool-schema tokens and subprocess startup on solo Codex turns.
-                let others = if write || prompt.trim() == "/compact" { Vec::new() } else { self.askable(agent) };
-                let others: Vec<Agent> = others.into_iter().filter(|_| names_agent(prompt, &self.askable(agent))).collect();
+                let others = if write || prompt.trim() == "/compact" {
+                    Vec::new()
+                } else {
+                    self.askable(agent)
+                };
+                let others: Vec<Agent> = others
+                    .into_iter()
+                    .filter(|_| names_agent(prompt, &self.askable(agent)))
+                    .collect();
                 if !others.is_empty() {
                     let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
                     args.extend(others.iter().map(|a| a.name().to_string()));
-                    cmd.args(["-c", &format!("mcp_servers.ringo.command={}", serde_json::json!(self.asker))]);
+                    cmd.args([
+                        "-c",
+                        &format!("mcp_servers.ringo.command={}", serde_json::json!(self.asker)),
+                    ]);
                     cmd.args(["-c", &format!("mcp_servers.ringo.args={}", serde_json::json!(args))]);
                     // Its one tool is approved ahead: a turn that may not ask for approvals (read and ask mode) was
                     // otherwise refused it ("ask_agent required approval, but this session's policy disallows
@@ -90,14 +120,25 @@ impl Session {
                 if !self.web_access {
                     cmd.args(["-c", "web_search=\"disabled\""]);
                 }
-                cmd.args(["-c", "forced_login_method=\"chatgpt\"", "-c", "model_provider=\"openai\""]);
+                cmd.args([
+                    "-c",
+                    "forced_login_method=\"chatgpt\"",
+                    "-c",
+                    "model_provider=\"openai\"",
+                ]);
                 // Codex cannot stop to ask here, so the ask tool and its mode instructions go, and analytics (its
                 // upload delays the exit by about 0.33 s). Plugins and apps (documents, browser and computer-use
                 // skills, a computer-use tool that acts outside the sandbox) load only for a task that names a
                 // connector, as Claude's do. A trivial read turn: 17,133 tokens a call before, 14,350 after
                 // (codex-cli 0.165.0).
-                cmd.args(["-c", "features.default_mode_request_user_input=false", "-c",
-                          "include_collaboration_mode_instructions=false", "-c", "analytics.enabled=false"]);
+                cmd.args([
+                    "-c",
+                    "features.default_mode_request_user_input=false",
+                    "-c",
+                    "include_collaboration_mode_instructions=false",
+                    "-c",
+                    "analytics.enabled=false",
+                ]);
                 if !connectors {
                     cmd.args(["-c", "features.plugins=false", "-c", "features.apps=false"]);
                 }
@@ -122,8 +163,7 @@ impl Session {
                 // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy: raise Codex's
                 // native auto-compact ceiling so Codex does not compact natively on top of Ringo's handoff (unless
                 // the owner set model_auto_compact_token_limit in config.toml or disabled Ringo compaction).
-                if self.context_mode != context_policy::Mode::Off
-                    && !self.codex_sets("model_auto_compact_token_limit")
+                if self.context_mode != context_policy::Mode::Off && !self.codex_sets("model_auto_compact_token_limit")
                 {
                     cmd.args(["-c", "model_auto_compact_token_limit=1000000"]);
                 }
@@ -142,8 +182,12 @@ impl Session {
                 // developer instructions in the owner's Codex settings, which the thread's replace.
                 let told = self.codex_told_to_use_ringo().then_some(CODEX_IN_RINGO);
                 match (&own, told) {
-                    (Some(own), told) => thread["developerInstructions"] =
-                        [&*String::from_utf8_lossy(own), told.unwrap_or("")].join("\n\n").trim_end().into(),
+                    (Some(own), told) => {
+                        thread["developerInstructions"] = [&*String::from_utf8_lossy(own), told.unwrap_or("")]
+                            .join("\n\n")
+                            .trim_end()
+                            .into()
+                    }
                     (None, Some(told)) => thread["developerInstructions"] = told.into(),
                     (None, None) => {}
                 }
@@ -158,7 +202,10 @@ impl Session {
                 let thread_req = serde_json::json!({"id": 2, "method": method, "params": thread});
                 let hello = serde_json::json!({"id": 1, "method": "initialize",
                                                "params": {"clientInfo": {"name": "ringo", "version": env!("CARGO_PKG_VERSION")}}});
-                input = Some(format!("{hello}\n{}\n{thread_req}\n", serde_json::json!({"method": "initialized"})));
+                input = Some(format!(
+                    "{hello}\n{}\n{thread_req}\n",
+                    serde_json::json!({"method": "initialized"})
+                ));
                 warm_payload = Some(format!("{thread_req}\n"));
                 // The effort goes with every turn, as well as in `-c` above. turn/start takes `effort` ("Override the
                 // reasoning effort for this turn and subsequent turns", codex-cli 0.170.0's schema), and it sticks:
@@ -181,13 +228,28 @@ impl Session {
                 // line the owner sends while it works goes in as another message (`steer`), echoed back when Claude
                 // takes it in (--replay-user-messages), so stdin closes only after it is answered.
                 // The reply streams as it is written (--include-partial-messages); neither changes any tokens.
-                cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-                          "--include-partial-messages", "--replay-user-messages"]);
+                cmd.args([
+                    "-p",
+                    "--input-format",
+                    "stream-json",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--include-partial-messages",
+                    "--replay-user-messages",
+                ]);
                 // whom this turn may ask in the middle of its work (see below); a turn in its own copy hears no one
                 // Only when the owner's message names one of them: the tool takes the turn out of safe mode (below),
                 // and every other turn of Claude's stays as it was, to the argument.
-                let others = if write || prompt.trim() == "/compact" { Vec::new() } else { self.askable(agent) };
-                let others: Vec<Agent> = others.into_iter().filter(|_| names_agent(prompt, &self.askable(agent))).collect();
+                let others = if write || prompt.trim() == "/compact" {
+                    Vec::new()
+                } else {
+                    self.askable(agent)
+                };
+                let others: Vec<Agent> = others
+                    .into_iter()
+                    .filter(|_| names_agent(prompt, &self.askable(agent)))
+                    .collect();
                 let can_ask = !others.is_empty();
                 // a turn that would have run in safe mode, and has the tool instead (see below)
                 let lean_asks = can_ask && !(self.mode != Mode::Read && (spec.skills || connectors));
@@ -199,7 +261,8 @@ impl Session {
                     // owner chose their cost for this agent's turns alone. Not in read mode, where no turn loads the
                     // owner's customizations: a connector's tool their own settings allow could write, and read
                     // mode's promise is that nothing can.
-                    cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1").env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+                    cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
+                        .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
                     cmd.args(["--agent", "claude"]);
                     if !spec.skills {
                         cmd.arg("--disable-slash-commands");
@@ -224,7 +287,9 @@ impl Session {
                         // to keep. Skipping those files (--setting-sources "") was 361 tokens leaner and dropped the
                         // owner's own deny rules, so it was not taken. What is left over safe mode: the owner's
                         // plugins and agent files load (one trivial turn: 10,655 tokens against 10,069).
-                        true => cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1").env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+                        true => cmd
+                            .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
+                            .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
                             .args(["--agent", "claude", "--strict-mcp-config"]),
                     };
                 }
@@ -275,12 +340,17 @@ impl Session {
                 // The means to ask another agent here in the middle of the turn (`serve_asks`): one tool, served by
                 // this program from the turn's own folder, allowed without asking in every mode, because the turn
                 // it starts looks and does not touch. Not for a turn in its own copy, which hears no one.
-                let mut allowed: Vec<String> = if self.mode != Mode::Read { self.allowed.iter().cloned().collect() } else { Vec::new() };
+                let mut allowed: Vec<String> = if self.mode != Mode::Read {
+                    self.allowed.iter().cloned().collect()
+                } else {
+                    Vec::new()
+                };
                 if can_ask {
                     let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
                     args.extend(others.iter().map(|a| a.name().to_string()));
-                    cmd.arg("--mcp-config")
-                        .arg(serde_json::json!({"mcpServers": {"ringo": {"command": self.asker, "args": args}}}).to_string());
+                    cmd.arg("--mcp-config").arg(
+                        serde_json::json!({"mcpServers": {"ringo": {"command": self.asker, "args": args}}}).to_string(),
+                    );
                     allowed.push("mcp__ringo__ask_agent".into());
                     self.jobs[id - 1].can_ask = true;
                     // A resumed session can send its first request before the MCP server has connected, and the ask
@@ -331,7 +401,10 @@ impl Session {
                 // The owner's own rules (`rules_path`), which safe mode would otherwise drop with their CLAUDE.md, go
                 // first; with the repository's file as well, the two go in one file of the job's, as bytes, so neither
                 // needs to be UTF-8. Nothing here stops the turn: a file that cannot be read or written is said in its log.
-                let doc = ["CLAUDE.md", "AGENTS.md"].iter().map(|d| cwd.join(d)).find(|p| p.is_file());
+                let doc = ["CLAUDE.md", "AGENTS.md"]
+                    .iter()
+                    .map(|d| cwd.join(d))
+                    .find(|p| p.is_file());
                 // Claude's own loading of that file is off, so its `@path` imports are expanded here (see `imports`): a
                 // CLAUDE.md that is only `@AGENTS.md` otherwise reaches Claude as that literal line (Claude Code
                 // 2.1.330: asked for a codeword in AGENTS.md, Claude answered NONE).
@@ -347,20 +420,38 @@ impl Session {
                         match fs::write(&copy, &done.text) {
                             Ok(()) => {
                                 if !done.imported.is_empty() {
-                                    let names: Vec<String> = done.imported.iter().map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
-                                    self.jobs[id - 1].push_log(format!("{}'s @imports are expanded for this turn: {}", file.file_name().unwrap_or_default().to_string_lossy(), names.join(", ")));
+                                    let names: Vec<String> = done
+                                        .imported
+                                        .iter()
+                                        .map(|f| {
+                                            f.file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_default()
+                                        })
+                                        .collect();
+                                    self.jobs[id - 1].push_log(format!(
+                                        "{}'s @imports are expanded for this turn: {}",
+                                        file.file_name().unwrap_or_default().to_string_lossy(),
+                                        names.join(", ")
+                                    ));
                                 }
                                 Some(copy)
                             }
                             Err(e) => {
-                                self.jobs[id - 1].push_log(format!("the project's {} is left out of this turn: its copy could not be written: {e}", file.file_name().unwrap_or_default().to_string_lossy()));
+                                self.jobs[id - 1].push_log(format!(
+                                    "the project's {} is left out of this turn: its copy could not be written: {e}",
+                                    file.file_name().unwrap_or_default().to_string_lossy()
+                                ));
                                 None
                             }
                         }
                     }
                     // never the raw path: a document that resolves outside the repository (or cannot be read) adds nothing
                     Err(e) => {
-                        self.jobs[id - 1].push_log(format!("the project's {} is left out of this turn: {e}", file.file_name().unwrap_or_default().to_string_lossy()));
+                        self.jobs[id - 1].push_log(format!(
+                            "the project's {} is left out of this turn: {e}",
+                            file.file_name().unwrap_or_default().to_string_lossy()
+                        ));
                         None
                     }
                 });
@@ -381,14 +472,23 @@ impl Session {
                     (rules, own, doc) => {
                         let both = dir.join("instructions.md");
                         let joined = doc.as_ref().map(fs::read).transpose().map(|text| {
-                            [rules.as_deref().map(<[u8]>::trim_ascii_end), own.as_deref(), text.as_deref()]
-                                .into_iter().flatten().collect::<Vec<_>>().join(&b"\n\n"[..])
+                            [
+                                rules.as_deref().map(<[u8]>::trim_ascii_end),
+                                own.as_deref(),
+                                text.as_deref(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(&b"\n\n"[..])
                         });
                         match joined.and_then(|bytes| fs::write(&both, bytes)) {
                             Ok(()) => Some(both),
                             // a specialist's turn still carries what makes it one
                             Err(e) if own.is_some() => {
-                                self.jobs[id - 1].push_log(format!("your rules.md and the project's instructions are left out of this turn: {e}"));
+                                self.jobs[id - 1].push_log(format!(
+                                    "your rules.md and the project's instructions are left out of this turn: {e}"
+                                ));
                                 Some(dir.join("agent.md"))
                             }
                             Err(e) => {
@@ -401,7 +501,10 @@ impl Session {
                 if let Some(file) = append {
                     cmd.arg("--append-system-prompt-file").arg(file);
                 }
-                input = Some(format!("{}\n", serde_json::json!({"type": "user", "message": {"role": "user", "content": content}})));
+                input = Some(format!(
+                    "{}\n",
+                    serde_json::json!({"type": "user", "message": {"role": "user", "content": content}})
+                ));
                 Style::Claude
             }
             Adapter::Agy => {
@@ -420,20 +523,44 @@ impl Session {
                 // The prompt goes in on stdin as one stream-json message (verified with agy 1.4.12, which drops a
                 // flag's prompt in this mode): no argument-length limit, and the process table never shows it.
                 let (allow, deny): (&[&str], &[&str]) = if !edits {
-                    (&[], &["write_file(*)", "command(*)", "unsandboxed(*)", "mcp(*)", "execute_url(*)"])
+                    (
+                        &[],
+                        &[
+                            "write_file(*)",
+                            "command(*)",
+                            "unsandboxed(*)",
+                            "mcp(*)",
+                            "execute_url(*)",
+                        ],
+                    )
                 } else if self.mode == Mode::Auto {
-                    (&["write_file(*)", "command(*)", "mcp(*)"], &["unsandboxed(*)", "execute_url(*)"])
+                    (
+                        &["write_file(*)", "command(*)", "mcp(*)"],
+                        &["unsandboxed(*)", "execute_url(*)"],
+                    )
                 } else {
-                    (&["write_file(*)", "command(*)"], &["unsandboxed(*)", "execute_url(*)", "mcp(*)"])
+                    (
+                        &["write_file(*)", "command(*)"],
+                        &["unsandboxed(*)", "execute_url(*)", "mcp(*)"],
+                    )
                 };
                 let permissions = if allow.is_empty() {
                     format!(r#"{{"permissions":{{"deny":{}}}}}"#, serde_json::json!(deny))
                 } else {
-                    format!(r#"{{"permissions":{{"allow":{},"deny":{}}}}}"#,
-                            serde_json::json!(allow), serde_json::json!(deny))
+                    format!(
+                        r#"{{"permissions":{{"allow":{},"deny":{}}}}}"#,
+                        serde_json::json!(allow),
+                        serde_json::json!(deny)
+                    )
                 };
-                cmd.args(["--input-format", "stream-json", "--output-format", "stream-json", "--settings"])
-                    .arg(permissions);
+                cmd.args([
+                    "--input-format",
+                    "stream-json",
+                    "--output-format",
+                    "stream-json",
+                    "--settings",
+                ])
+                .arg(permissions);
                 // A read turn's workspace gains this job's folder (--add-dir, measured 1.5.8), so the pointer to the
                 // whole record is one it can follow. An edits turn gains none: it does not need it (its allow rules
                 // are not path-scoped — measured), and the record it is handed carries its context.
@@ -448,14 +575,18 @@ impl Session {
                 if let Some(conversation) = resume {
                     cmd.args(["--conversation", conversation]);
                 }
-                input = Some(format!("{}\n", serde_json::json!({"event": "user", "message": {"content": sent}})));
+                input = Some(format!(
+                    "{}\n",
+                    serde_json::json!({"event": "user", "message": {"content": sent}})
+                ));
                 Style::Agy
             }
             Adapter::Plain => {
                 // The entry's own command line, e.g. grok's documented headless flags (docs.x.ai/build/cli/
                 // headless-scripting; unverified here). Grok's --always-approve runs every tool call unsandboxed
                 // inside its worktree.
-                for arg in &spec.args { // the prompt goes in last, so its own text is never filled in
+                for arg in &spec.args {
+                    // the prompt goes in last, so its own text is never filled in
                     cmd.arg(arg.replace("{cwd}", &cwd.to_string_lossy()).replace("{prompt}", &sent));
                 }
                 if spec.args.iter().any(|a| a.contains("{prompt}")) {
@@ -466,6 +597,12 @@ impl Session {
         };
         cmd.current_dir(cwd);
         agent_env(&mut cmd);
-        Ok(PreparedCommand { cmd, style, input, turn, warm_payload })
+        Ok(PreparedCommand {
+            cmd,
+            style,
+            input,
+            turn,
+            warm_payload,
+        })
     }
 }

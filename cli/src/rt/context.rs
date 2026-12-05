@@ -11,7 +11,7 @@
 
 #![cfg_attr(not(unix), allow(unused_imports, dead_code))]
 
-use crate::rt::{py, Error, Exc, Result};
+use crate::rt::{Error, Exc, Result, py};
 use fancy_regex::Regex as Fancy;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -42,8 +42,18 @@ pub const MODES: [&str; 4] = ["auto", "full", "windowed", "structured"];
 pub const UNIT_LINES: i64 = 400;
 /// Lock files and generated files (windowed mode): no file block, no diff section, only a stat line.
 const LOCK_NAMES: [&str; 12] = [
-    "Cargo.lock", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock",
-    "Pipfile.lock", "composer.lock", "Gemfile.lock", "go.sum", "flake.lock",
+    "Cargo.lock",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "uv.lock",
+    "Pipfile.lock",
+    "composer.lock",
+    "Gemfile.lock",
+    "go.sum",
+    "flake.lock",
 ];
 const GENERATED_SUFFIXES: [&str; 3] = [".min.js", ".min.css", ".map"];
 /// In a file's first five lines.
@@ -52,8 +62,12 @@ pub const READMES: [&str; 4] = ["README.md", "README.rst", "README.txt", "README
 /// Changed prose names no symbols ('the function above...').
 pub const PROSE: [&str; 5] = [".md", ".markdown", ".rst", ".txt", ".adoc"];
 /// GIT_LITERAL_PATHSPECS: a changed path such as 'pages/[id].tsx' or ':x' names that file, never a glob or magic.
-pub const ENV: [(&str, &str); 4] =
-    [("GIT_NO_LAZY_FETCH", "1"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_LITERAL_PATHSPECS", "1")];
+pub const ENV: [(&str, &str); 4] = [
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_LITERAL_PATHSPECS", "1"),
+];
 
 pub const IDENT: &str = "[A-Za-z_][A-Za-z0-9_]*";
 pub const KEYWORDS: &[&str] = &[
@@ -62,15 +76,63 @@ pub const KEYWORDS: &[&str] = &[
 ];
 /// KEYWORDS plus these.
 const MORE_COMMON: &[&str] = &[
-    "self", "cls", "this", "super", "main", "init", "test", "setup", "run", "get", "set", "None", "True", "False",
-    "null", "nil", "true", "false", "object", "string", "value", "data", "name", "type", "args", "kwargs", "result",
-    "error", "list", "dict", "str", "int", "bool", "void", "const", "static", "public", "private", "protected", "def",
-    "class", "function", "struct", "impl", "pub", "async", "var", "let", "val", "export", "default", "import", "from",
+    "self",
+    "cls",
+    "this",
+    "super",
+    "main",
+    "init",
+    "test",
+    "setup",
+    "run",
+    "get",
+    "set",
+    "None",
+    "True",
+    "False",
+    "null",
+    "nil",
+    "true",
+    "false",
+    "object",
+    "string",
+    "value",
+    "data",
+    "name",
+    "type",
+    "args",
+    "kwargs",
+    "result",
+    "error",
+    "list",
+    "dict",
+    "str",
+    "int",
+    "bool",
+    "void",
+    "const",
+    "static",
+    "public",
+    "private",
+    "protected",
+    "def",
+    "class",
+    "function",
+    "struct",
+    "impl",
+    "pub",
+    "async",
+    "var",
+    "let",
+    "val",
+    "export",
+    "default",
+    "import",
+    "from",
 ];
 pub static COMMON: LazyLock<BTreeSet<&'static str>> =
     LazyLock::new(|| KEYWORDS.iter().chain(MORE_COMMON).copied().collect());
 pub const KIND_ORDER: [&str; 4] = ["definition", "subclass", "reference", "test"];
-
 
 /// A Python `re` pattern (str, no flags) in Rust syntax: `\w`, `\s` and `\b` are Python's (`\w` is str.isalnum()
 /// or '_', `\s` is str.isspace(), which also counts U+001C..U+001F); everything else is passed through.
@@ -110,7 +172,10 @@ fn py_re(pattern: &str) -> String {
 
 fn fancy(pattern: &str) -> Fancy {
     // Python's re has no backtracking limit; neither does this.
-    fancy_regex::RegexBuilder::new(&py_re(pattern)).backtrack_limit(usize::MAX).build().expect("a valid pattern")
+    fancy_regex::RegexBuilder::new(&py_re(pattern))
+        .backtrack_limit(usize::MAX)
+        .build()
+        .expect("a valid pattern")
 }
 
 fn plain(pattern: &str) -> Regex {
@@ -123,7 +188,8 @@ pub static DEFINES: LazyLock<Fancy> = LazyLock::new(|| {
         r"\b(?:def|class|function|fn|func|struct|enum|trait|interface|type|module|record|object|protocol|const|static)\s+(?:\([^)]*\)\s*)?({IDENT})"
     ))
 });
-pub static CONSTANT: LazyLock<Fancy> = LazyLock::new(|| fancy(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]{2,})\s*(?::[^=]*)?=(?!=)"));
+pub static CONSTANT: LazyLock<Fancy> =
+    LazyLock::new(|| fancy(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]{2,})\s*(?::[^=]*)?=(?!=)"));
 /// A C-family signature line: type tokens, then NAME(, ending in '{' (a definition, not a call statement).
 /// Python's `$` (no MULTILINE) also matches before a final '\n', which `\s*` consumes here.
 pub static SIGNATURE: LazyLock<Regex> =
@@ -137,7 +203,11 @@ static TEST_NAME: LazyLock<Regex> = LazyLock::new(|| plain(r"(_test|_spec|\.test
 
 fn found_all(re: &Fancy, text: &str) -> Vec<String> {
     re.captures_iter(text)
-        .map(|c| c.expect("no backtracking limit").get(1).map_or(String::new(), |m| m.as_str().to_string()))
+        .map(|c| {
+            c.expect("no backtracking limit")
+                .get(1)
+                .map_or(String::new(), |m| m.as_str().to_string())
+        })
         .collect()
 }
 
@@ -152,7 +222,10 @@ fn ctx(msg: impl Into<String>) -> Error {
 /// Python's `int()` of a `\d+` match: Unicode decimal digits count too. Line numbers past u64 saturate; no file
 /// has that many lines, so no output changes.
 fn digits(s: &str) -> u64 {
-    s.chars().fold(0u64, |acc, c| acc.saturating_mul(10).saturating_add(py::decimal_digit(c).unwrap_or(0) as u64))
+    s.chars().fold(0u64, |acc, c| {
+        acc.saturating_mul(10)
+            .saturating_add(py::decimal_digit(c).unwrap_or(0) as u64)
+    })
 }
 
 fn decode(data: Vec<u8>) -> String {
@@ -185,7 +258,11 @@ pub fn git_input_ok(repo: &Path, args: &[&str], ok: &[i32], input: Option<&[u8]>
             .arg(repo)
             .args(args)
             .envs(ENV)
-            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::inherit() })
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -207,7 +284,11 @@ pub fn git_input_ok(repo: &Path, args: &[&str], ok: &[i32], input: Option<&[u8]>
         // bytes.strip(): ASCII whitespace including \x0b, which trim_ascii keeps
         if !ok.contains(&code) || (code != 0 && p.stderr.iter().any(|c| !b" \t\n\r\x0b\x0c".contains(c))) {
             let text = decode(p.stderr);
-            return Err(ctx(format!("git {} failed: {}", args[0], py::head(py::strip(&text), 500))));
+            return Err(ctx(format!(
+                "git {} failed: {}",
+                args[0],
+                py::head(py::strip(&text), 500)
+            )));
         }
         Ok(p.stdout)
     }
@@ -233,11 +314,22 @@ pub fn commit(repo: &Path, rev: &str, what: &str) -> Result<String> {
     if rev.is_empty() || rev.starts_with('-') {
         return Err(ctx(format!("{what} must be a commit, not {}", py::repr(rev))));
     }
-    match git(repo, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{rev}^{{commit}}")]) {
+    match git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ],
+    ) {
         Ok(out) => Ok(py::strip(&out).to_string()),
-        Err(e) if e.is(Exc::Context) => {
-            Err(ctx(format!("{what} {} is not a commit in {}", py::repr(rev), repo.to_string_lossy())))
-        }
+        Err(e) if e.is(Exc::Context) => Err(ctx(format!(
+            "{what} {} is not a commit in {}",
+            py::repr(rev),
+            repo.to_string_lossy()
+        ))),
         Err(e) => Err(e),
     }
 }
@@ -248,7 +340,10 @@ pub fn complete(repo: &Path, revs: &[&str]) -> Result<()> {
     let mut args = vec!["rev-list", "--objects", "--missing=print", "--no-walk"];
     args.extend(revs);
     let out = git(repo, &args)?;
-    let missing: Vec<&str> = py::splitlines(&out, false).into_iter().filter_map(|l| l.strip_prefix('?')).collect();
+    let missing: Vec<&str> = py::splitlines(&out, false)
+        .into_iter()
+        .filter_map(|l| l.strip_prefix('?'))
+        .collect();
     if let Some(first) = missing.first() {
         return Err(ctx(format!(
             "the repository is an incomplete partial clone: {} object(s) of the base or head tree are missing \
@@ -268,7 +363,14 @@ pub fn tree_entry(repo: &Path, rev: &str, path: &str) -> Result<Option<Vec<Strin
     if first.is_empty() {
         return Ok(None);
     }
-    Ok(Some(first.split_once('\t').map_or(first, |(a, _)| a).split(' ').map(str::to_string).collect()))
+    Ok(Some(
+        first
+            .split_once('\t')
+            .map_or(first, |(a, _)| a)
+            .split(' ')
+            .map(str::to_string)
+            .collect(),
+    ))
 }
 
 /// (type, bytes) of an object.
@@ -290,7 +392,12 @@ pub struct Objects {
 
 impl Drop for Objects {
     fn drop(&mut self) {
-        if let Some(Batch { mut child, stdin, stdout }) = self.proc.take() {
+        if let Some(Batch {
+            mut child,
+            stdin,
+            stdout,
+        }) = self.proc.take()
+        {
             drop(stdin);
             drop(stdout);
             let _ = child.wait();
@@ -300,7 +407,11 @@ impl Drop for Objects {
 
 impl Objects {
     pub fn new(repo: &Path) -> Objects {
-        Objects { repo: repo.to_path_buf(), cache: HashMap::new(), proc: None }
+        Objects {
+            repo: repo.to_path_buf(),
+            cache: HashMap::new(),
+            proc: None,
+        }
     }
 
     /// (type, bytes) of rev:path, or None when it does not resolve to an object in this repository.
@@ -309,7 +420,11 @@ impl Objects {
         if let Some(found) = self.cache.get(&key) {
             return Ok(found.clone());
         }
-        let found = if path.contains('\n') { self.single(rev, path)? } else { self.batch(rev, path)? };
+        let found = if path.contains('\n') {
+            self.single(rev, path)?
+        } else {
+            self.batch(rev, path)?
+        };
         self.cache.insert(key, found.clone());
         Ok(found)
     }
@@ -324,7 +439,9 @@ impl Objects {
     }
 
     fn not_a_blob(&self, rev: &str, path: &str) -> Result<Option<Object>> {
-        Ok(tree_entry(&self.repo, rev, path)?.filter(|e| e[1] != "blob").map(|e| (e[1].clone(), Vec::new())))
+        Ok(tree_entry(&self.repo, rev, path)?
+            .filter(|e| e[1] != "blob")
+            .map(|e| (e[1].clone(), Vec::new())))
     }
 
     fn batch(&mut self, rev: &str, path: &str) -> Result<Option<Object>> {
@@ -369,7 +486,10 @@ impl Objects {
             };
             let kind = String::from_utf8_lossy(kind).into_owned();
             let Some(size) = std::str::from_utf8(size).ok().and_then(|s| s.parse::<usize>().ok()) else {
-                return Err(Error::value(format!("invalid literal for int() with base 10: b'{}'", size.escape_ascii())));
+                return Err(Error::value(format!(
+                    "invalid literal for int() with base 10: b'{}'",
+                    size.escape_ascii()
+                )));
             };
             let mut data = Vec::with_capacity(size);
             (&mut b.stdout).take(size as u64).read_to_end(&mut data)?;
@@ -377,7 +497,9 @@ impl Objects {
             let got = b.stdout.read(&mut end)?;
             if data.len() != size || got != 1 || end[0] != b'\n' {
                 // never accept a cut-off object
-                return Err(ctx(format!("git cat-file --batch returned a truncated object for {rev}:{path}")));
+                return Err(ctx(format!(
+                    "git cat-file --batch returned a truncated object for {rev}:{path}"
+                )));
             }
             Ok(Some((kind, data)))
         }
@@ -405,7 +527,19 @@ pub type Pair = (Option<String>, Option<String>);
 
 /// [(old_path or None, new_path or None)] for the three-dot change, in git's order, renames paired.
 pub fn changes(repo: &Path, mb: &str, head: &str) -> Result<Vec<Pair>> {
-    let out = git(repo, &["diff", "--no-ext-diff", "--no-textconv", "-M", "--name-status", "-z", mb, head])?;
+    let out = git(
+        repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            "--name-status",
+            "-z",
+            mb,
+            head,
+        ],
+    )?;
     let fields: Vec<&str> = out.split('\0').collect();
     let at = |i: usize| fields.get(i).copied().unwrap_or("").to_string();
     let mut pairs = Vec::new();
@@ -413,7 +547,10 @@ pub fn changes(repo: &Path, mb: &str, head: &str) -> Result<Vec<Pair>> {
     while i < fields.len() && !fields[i].is_empty() {
         let status = fields[i].chars().next();
         if matches!(status, Some('R' | 'C')) {
-            pairs.push((if status == Some('R') { Some(at(i + 1)) } else { None }, Some(at(i + 2))));
+            pairs.push((
+                if status == Some('R') { Some(at(i + 1)) } else { None },
+                Some(at(i + 2)),
+            ));
             i += 3;
         } else {
             let path = at(i + 1);
@@ -431,7 +568,14 @@ pub fn changes(repo: &Path, mb: &str, head: &str) -> Result<Vec<Pair>> {
 pub type Hunk = (BTreeSet<u64>, BTreeSet<u64>, Vec<String>, Vec<String>, Vec<String>);
 
 /// hunks() of one pair. text: this pair's section of the whole -U0 diff, when it was read once for every pair.
-pub fn hunks(repo: &Path, mb: &str, head: &str, old: Option<&str>, new: Option<&str>, text: Option<&str>) -> Result<Hunk> {
+pub fn hunks(
+    repo: &Path,
+    mb: &str,
+    head: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+    text: Option<&str>,
+) -> Result<Hunk> {
     let read;
     let text = match text {
         Some(t) => t,
@@ -440,7 +584,8 @@ pub fn hunks(repo: &Path, mb: &str, head: &str, old: Option<&str>, new: Option<&
             &read
         }
     };
-    let (mut olds, mut news, mut headers, mut minus, mut plus) = (BTreeSet::new(), BTreeSet::new(), vec![], vec![], vec![]);
+    let (mut olds, mut news, mut headers, mut minus, mut plus) =
+        (BTreeSet::new(), BTreeSet::new(), vec![], vec![], vec![]);
     let mut started = false;
     for line in py::splitlines(text, false) {
         if let Some(m) = HUNK.captures(line) {
@@ -461,7 +606,17 @@ pub fn hunks(repo: &Path, mb: &str, head: &str, old: Option<&str>, new: Option<&
 
 /// The -U0 diff of one changed pair, read on its own.
 pub fn pair_diff(repo: &Path, mb: &str, head: &str, old: Option<&str>, new: Option<&str>) -> Result<String> {
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "-U0", mb, head, "--"];
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-M",
+        "-U0",
+        mb,
+        head,
+        "--",
+    ];
     for p in [old, new].into_iter().flatten() {
         if !p.is_empty() && !args[9..].contains(&p) {
             args.push(p);
@@ -477,11 +632,18 @@ pub fn aligned_sections<'a>(text: &'a str, pairs: &[Pair]) -> Option<Vec<&'a str
     let starts: Vec<usize> = (0..text.len())
         .filter(|&i| (i == 0 || text.as_bytes()[i - 1] == b'\n') && text.as_bytes()[i..].starts_with(b"diff --git "))
         .collect();
-    let sections: Vec<&str> =
-        starts.iter().enumerate().map(|(k, &a)| &text[a..starts.get(k + 1).copied().unwrap_or(text.len())]).collect();
+    let sections: Vec<&str> = starts
+        .iter()
+        .enumerate()
+        .map(|(k, &a)| &text[a..starts.get(k + 1).copied().unwrap_or(text.len())])
+        .collect();
     let lined_up = sections.len() == pairs.len()
         && pairs.iter().zip(&sections).all(|((old, new), section)| {
-            let path = new.as_deref().filter(|p| !p.is_empty()).or(old.as_deref()).unwrap_or("");
+            let path = new
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .or(old.as_deref())
+                .unwrap_or("");
             !PLAIN.is_match(path) || section.split('\n').next().unwrap_or("").contains(&format!(" b/{path}"))
         });
     lined_up.then_some(sections)
@@ -490,17 +652,36 @@ pub fn aligned_sections<'a>(text: &'a str, pairs: &[Pair]) -> Option<Vec<&'a str
 /// The -U0 diff text of every pair from one git process instead of one per changed file; if the sections do not line
 /// up with the pairs, every pair is read on its own.
 pub fn diff_texts(repo: &Path, mb: &str, head: &str, pairs: &[Pair]) -> Result<Vec<String>> {
-    let text = git(repo, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "-U0", mb, head])?;
+    let text = git(
+        repo,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            "-U0",
+            mb,
+            head,
+        ],
+    )?;
     if let Some(sections) = aligned_sections(&text, pairs) {
         return Ok(sections.into_iter().map(str::to_string).collect());
     }
-    pairs.iter().map(|(old, new)| pair_diff(repo, mb, head, old.as_deref(), new.as_deref())).collect()
+    pairs
+        .iter()
+        .map(|(old, new)| pair_diff(repo, mb, head, old.as_deref(), new.as_deref()))
+        .collect()
 }
 
 /// hunks() of every pair (see diff_texts).
 pub fn all_hunks(repo: &Path, mb: &str, head: &str, pairs: &[Pair]) -> Result<Vec<Hunk>> {
     let texts = diff_texts(repo, mb, head, pairs)?;
-    pairs.iter().zip(&texts).map(|((old, new), text)| hunks(repo, mb, head, old.as_deref(), new.as_deref(), Some(text))).collect()
+    pairs
+        .iter()
+        .zip(&texts)
+        .map(|((old, new), text)| hunks(repo, mb, head, old.as_deref(), new.as_deref(), Some(text)))
+        .collect()
 }
 
 /// (added, removed) line counts of a -U0 diff text. Unlike hunks(), a 'diff --git' line ends the hunk, so the
@@ -627,7 +808,10 @@ pub fn python_symbols_many(requests: &[(&str, &BTreeSet<u64>)]) -> Result<Vec<Sy
     #[cfg(unix)]
     {
         let input = serde_json::Value::Array(
-            requests.iter().map(|(source, lines)| serde_json::json!([source, lines.iter().collect::<Vec<_>>()])).collect(),
+            requests
+                .iter()
+                .map(|(source, lines)| serde_json::json!([source, lines.iter().collect::<Vec<_>>()]))
+                .collect(),
         );
         let program = crate::python();
         let name = program.to_string_lossy().into_owned();
@@ -646,7 +830,11 @@ pub fn python_symbols_many(requests: &[(&str, &BTreeSet<u64>)]) -> Result<Vec<Sy
         let status = child.wait()?;
         written?;
         read?;
-        let parsed = match std::str::from_utf8(&out).ok().filter(|_| status.success()).map(crate::rt::pyjson::loads) {
+        let parsed = match std::str::from_utf8(&out)
+            .ok()
+            .filter(|_| status.success())
+            .map(crate::rt::pyjson::loads)
+        {
             Some(Ok(serde_json::Value::Array(items))) => Some(items),
             _ => None,
         };
@@ -654,7 +842,11 @@ pub fn python_symbols_many(requests: &[(&str, &BTreeSet<u64>)]) -> Result<Vec<Sy
             return Err(Error::os(format!("{name} could not run python_symbols ({status})")));
         };
         let set = |v: &serde_json::Value| -> BTreeSet<String> {
-            v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string)).collect()
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect()
         };
         let mut results = Vec::new();
         for item in parsed {
@@ -663,7 +855,11 @@ pub fn python_symbols_many(requests: &[(&str, &BTreeSet<u64>)]) -> Result<Vec<Sy
                 let msg = raised[1].as_str().unwrap_or("").to_string();
                 return Err(Error::new(Exc::from_name(name), msg));
             }
-            results.push(if item.is_null() { None } else { Some((set(&item[0]), set(&item[1]))) });
+            results.push(if item.is_null() {
+                None
+            } else {
+                Some((set(&item[0]), set(&item[1])))
+            });
         }
         Ok(results)
     }
@@ -795,13 +991,19 @@ pub fn python_units(source: &str, points: &BTreeSet<u64>) -> Result<Units> {
         let status = child.wait()?;
         written?;
         read?;
-        let parsed = std::str::from_utf8(&out).ok().filter(|_| status.success()).map(crate::rt::pyjson::loads);
+        let parsed = std::str::from_utf8(&out)
+            .ok()
+            .filter(|_| status.success())
+            .map(crate::rt::pyjson::loads);
         let Some(Ok(value)) = parsed else {
             return Err(Error::os(format!("{name} could not run python_units ({status})")));
         };
         if let Some(raised) = value.get("raised") {
             let exc = raised[0].as_str().unwrap_or("Exception");
-            return Err(Error::new(Exc::from_name(exc), raised[1].as_str().unwrap_or("").to_string()));
+            return Err(Error::new(
+                Exc::from_name(exc),
+                raised[1].as_str().unwrap_or("").to_string(),
+            ));
         }
         if value.is_null() {
             return Ok(None);
@@ -846,7 +1048,13 @@ fn suffix(path: &str) -> &str {
 
 /// (changed symbol names, classes searched for subclasses only), each sorted, with common words and names under
 /// three characters left out.
-pub fn symbols(repo: &Path, mb: &str, head: &str, pairs: &[Pair], mut objects: Option<&mut Objects>) -> Result<(Vec<String>, Vec<String>)> {
+pub fn symbols(
+    repo: &Path,
+    mb: &str,
+    head: &str,
+    pairs: &[Pair],
+    mut objects: Option<&mut Objects>,
+) -> Result<(Vec<String>, Vec<String>)> {
     let all = all_hunks(repo, mb, head, pairs)?;
     let mut found = BTreeSet::new();
     let mut owners = BTreeSet::new();
@@ -858,7 +1066,9 @@ pub fn symbols(repo: &Path, mb: &str, head: &str, pairs: &[Pair], mut objects: O
     let mut failed = None;
     'pairs: for ((old, new), (olds, news, headers, minus, plus)) in pairs.iter().zip(&all) {
         for (path, rev, lines, changed) in [(old, mb, olds, minus), (new, head, news, plus)] {
-            let Some(path) = path.as_deref().filter(|p| !p.is_empty()) else { continue };
+            let Some(path) = path.as_deref().filter(|p| !p.is_empty()) else {
+                continue;
+            };
             if lines.is_empty() || PROSE.contains(&suffix(path).to_lowercase().as_str()) {
                 continue;
             }
@@ -894,14 +1104,33 @@ pub fn symbols(repo: &Path, mb: &str, head: &str, pairs: &[Pair], mut objects: O
     Ok((syms, owners))
 }
 
-const NOISE_DIRS: [&str; 7] = ["node_modules", "dist", "build", "vendor", "__snapshots__", ".venv", "venv"];
-const NOISE_FILES: [&str; 8] = ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "poetry.lock", "composer.lock", "Gemfile.lock", "Pipfile.lock"];
+const NOISE_DIRS: [&str; 7] = [
+    "node_modules",
+    "dist",
+    "build",
+    "vendor",
+    "__snapshots__",
+    ".venv",
+    "venv",
+];
+const NOISE_FILES: [&str; 8] = [
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "Cargo.lock",
+    "poetry.lock",
+    "composer.lock",
+    "Gemfile.lock",
+    "Pipfile.lock",
+];
 const NOISE_SUFFIXES: [&str; 4] = [".min.js", ".min.css", ".map", ".snap"];
 
 pub fn is_noise(path: &str) -> bool {
     let parts = parts(path);
     let name = parts.last().copied().unwrap_or("");
-    parts[..parts.len().saturating_sub(1)].iter().any(|p| NOISE_DIRS.contains(p))
+    parts[..parts.len().saturating_sub(1)]
+        .iter()
+        .any(|p| NOISE_DIRS.contains(p))
         || NOISE_FILES.contains(&name)
         || NOISE_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
@@ -924,12 +1153,28 @@ struct KindRes {
 }
 
 /// Literals every definition pattern needs (one of them).
-const DEFINING: [&str; 13] =
-    ["def", "class", "function", "fn", "func", "struct", "enum", "trait", "interface", "type", "const", "static", "protocol"];
+const DEFINING: [&str; 13] = [
+    "def",
+    "class",
+    "function",
+    "fn",
+    "func",
+    "struct",
+    "enum",
+    "trait",
+    "interface",
+    "type",
+    "const",
+    "static",
+    "protocol",
+];
 
 impl KindRes {
     fn new(sym: &str) -> KindRes {
-        KindRes { sym: sym.to_string(), res: Default::default() }
+        KindRes {
+            sym: sym.to_string(),
+            res: Default::default(),
+        }
     }
 
     fn pattern(&self, i: usize) -> String {
@@ -951,7 +1196,12 @@ impl KindRes {
         let has = |w: &str| line.contains(w);
         let possible = match i {
             0 => DEFINING.iter().any(|k| has(k)),
-            1 => has("=") && { let rest = py::lstrip(line); rest.starts_with("export") || rest.starts_with(self.sym.as_str()) },
+            1 => {
+                has("=") && {
+                    let rest = py::lstrip(line);
+                    rest.starts_with("export") || rest.starts_with(self.sym.as_str())
+                }
+            }
             2 => has("class") && has("("),
             3 => has("extends") || has("implements"),
             4 => (has("class") || has("struct") || has("object")) && has(":"),
@@ -982,7 +1232,10 @@ pub fn kind(line: &str, sym: &str) -> &'static str {
         if cache.len() >= 512 && !cache.contains_key(sym) {
             cache.clear(); // compiled patterns are cached as Python's re caches them, within a bound
         }
-        cache.entry(sym.to_string()).or_insert_with(|| std::rc::Rc::new(KindRes::new(sym))).clone()
+        cache
+            .entry(sym.to_string())
+            .or_insert_with(|| std::rc::Rc::new(KindRes::new(sym)))
+            .clone()
     });
     res.kind(line)
 }
@@ -991,7 +1244,10 @@ pub fn kind(line: &str, sym: &str) -> &'static str {
 /// name outside [A-Za-z0-9_], one -F -w pattern per name, whose word rule is the same.
 pub fn grep(repo: &Path, head: &str, names: &[String]) -> Result<String> {
     let common = ["grep", "-n", "-I", "-z", "--no-color", "--no-column"];
-    if names.iter().all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')) {
+    if names
+        .iter()
+        .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    {
         // git's PCRE refuses one alternation past about 31 KB: several patterns, one per stdin line (no argument-length
         // limit), print the same lines once each
         let mut patterns: Vec<String> = Vec::new();
@@ -1045,7 +1301,13 @@ pub struct Entry {
 
 /// {path: Entry} for word matches of syms at head outside exclude; an owner class counts only where a line
 /// subclasses it.
-pub fn matches(repo: &Path, head: &str, syms: &[String], owners: &[String], exclude: &BTreeSet<String>) -> Result<BTreeMap<String, Entry>> {
+pub fn matches(
+    repo: &Path,
+    head: &str,
+    syms: &[String],
+    owners: &[String],
+    exclude: &BTreeSet<String>,
+) -> Result<BTreeMap<String, Entry>> {
     let mut found: BTreeMap<String, Entry> = BTreeMap::new();
     if syms.is_empty() && owners.is_empty() {
         return Ok(found);
@@ -1055,11 +1317,16 @@ pub fn matches(repo: &Path, head: &str, syms: &[String], owners: &[String], excl
     let alternation: Vec<String> = names.iter().map(|n| fancy_regex::escape(n).into_owned()).collect();
     // Names of ASCII word characters only (the PCRE case): an ASCII word boundary is the same test as the
     // lookarounds, and the regex crate finds the same leftmost-first matches without a backtracking VM.
-    let ascii = names.iter().all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
+    let ascii = names
+        .iter()
+        .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
     let word = if ascii {
         Word::Plain(Regex::new(&format!(r"(?-u:\b)({})(?-u:\b)", alternation.join("|"))).expect("a valid pattern"))
     } else {
-        Word::Fancy(fancy(&format!("(?<![A-Za-z0-9_])({})(?![A-Za-z0-9_])", alternation.join("|"))))
+        Word::Fancy(fancy(&format!(
+            "(?<![A-Za-z0-9_])({})(?![A-Za-z0-9_])",
+            alternation.join("|")
+        )))
     };
     let only_subclass: BTreeSet<&str> = owners.iter().map(String::as_str).collect();
     let prefix = format!("{head}:");
@@ -1069,9 +1336,9 @@ pub fn matches(repo: &Path, head: &str, syms: &[String], owners: &[String], excl
             continue;
         }
         let path = &bits[0][prefix.len()..];
-        let lineno: u64 = py::strip(bits[1]).parse().map_err(|_| {
-            Error::value(format!("invalid literal for int() with base 10: {}", py::repr(bits[1])))
-        })?;
+        let lineno: u64 = py::strip(bits[1])
+            .parse()
+            .map_err(|_| Error::value(format!("invalid literal for int() with base 10: {}", py::repr(bits[1]))))?;
         let text = bits[2..].join("\0");
         if exclude.contains(path) || is_noise(path) {
             continue;
@@ -1142,7 +1409,10 @@ impl Big {
 
 impl Ord for Big {
     fn cmp(&self, o: &Big) -> std::cmp::Ordering {
-        self.0.len().cmp(&o.0.len()).then_with(|| self.0.iter().rev().cmp(o.0.iter().rev()))
+        self.0
+            .len()
+            .cmp(&o.0.len())
+            .then_with(|| self.0.iter().rev().cmp(o.0.iter().rev()))
     }
 }
 
@@ -1176,7 +1446,12 @@ pub fn rank(found: BTreeMap<String, Entry>) -> Vec<(String, Entry)> {
     let mut keyed: Vec<(usize, Big, String, Entry)> = found
         .into_iter()
         .map(|(path, entry)| {
-            let best = entry.why.iter().map(|(k, _)| KIND_ORDER.iter().position(|o| o == k).unwrap_or(0)).min().unwrap_or(0);
+            let best = entry
+                .why
+                .iter()
+                .map(|(k, _)| KIND_ORDER.iter().position(|o| o == k).unwrap_or(0))
+                .min()
+                .unwrap_or(0);
             let mut score = Big(Vec::new());
             for sym in syms(&entry) {
                 score.add(&share[&spread[&sym]]);
@@ -1255,7 +1530,9 @@ pub fn cut_long_lines(text: &str) -> String {
 
 /// The text says in its first five lines that it is generated.
 pub fn has_mark(text: &str) -> bool {
-    text.split('\n').take(5).any(|line| GENERATED_MARKS.iter().any(|m| line.contains(m)))
+    text.split('\n')
+        .take(5)
+        .any(|line| GENERATED_MARKS.iter().any(|m| line.contains(m)))
 }
 
 /// How a changed text file counts as generated, or None: 'lock' for a lock file or a minified or source-map file (by
@@ -1264,7 +1541,13 @@ pub fn has_mark(text: &str) -> bool {
 /// add). text: the file at head, or at the merge base for a deletion; existed: the file existed at the merge base;
 /// base_text: its text there, None if it was not readable text (binary, not UTF-8). A marker the change adds to an
 /// existing file does not classify it, and neither does one on a file whose old version cannot be read.
-pub fn generated_kind(path: &str, text: Option<&str>, base_text: Option<&str>, deleted: bool, existed: bool) -> Option<&'static str> {
+pub fn generated_kind(
+    path: &str,
+    text: Option<&str>,
+    base_text: Option<&str>,
+    deleted: bool,
+    existed: bool,
+) -> Option<&'static str> {
     let text = text?;
     let name = parts(path).last().copied().unwrap_or("");
     if LOCK_NAMES.contains(&name) || GENERATED_SUFFIXES.iter().any(|s| name.ends_with(s)) {
@@ -1275,7 +1558,14 @@ pub fn generated_kind(path: &str, text: Option<&str>, base_text: Option<&str>, d
 
 /// generated_kind of one change: a deletion by its merge-base text, anything else by its text at head and, if the
 /// file existed, at the merge base.
-fn generated_kind_of(repo: &Path, mb: &str, head: &str, old: Option<&str>, new: Option<&str>, objects: &mut Objects) -> Result<Option<&'static str>> {
+fn generated_kind_of(
+    repo: &Path,
+    mb: &str,
+    head: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+    objects: &mut Objects,
+) -> Result<Option<&'static str>> {
     let old = old.filter(|p| !p.is_empty());
     let new = new.filter(|p| !p.is_empty());
     let mut existed = old.is_some();
@@ -1294,7 +1584,13 @@ fn generated_kind_of(repo: &Path, mb: &str, head: &str, old: Option<&str>, new: 
         Some(n) => blob(repo, head, n, Some(objects))?,
         None => base_text.clone(),
     };
-    Ok(generated_kind(new.or(old).unwrap_or(""), text.as_deref(), base_text.as_deref(), new.is_none(), existed))
+    Ok(generated_kind(
+        new.or(old).unwrap_or(""),
+        text.as_deref(),
+        base_text.as_deref(),
+        new.is_none(),
+        existed,
+    ))
 }
 
 /// The definition-like lines outside the spans, numbered, as the text after '--- outline ---'; text_symbols' own
@@ -1311,11 +1607,17 @@ pub fn outline(rows: &[String], spans: &[(i64, i64)], python: bool) -> String {
     let found: Vec<usize> = (1..=rows.len())
         .filter(|&i| {
             let row = &rows[i - 1];
-            !inside[i] && (!text_symbols(&[], std::slice::from_ref(row)).is_empty() || (python && found_any(&PY_DEF, row)))
+            !inside[i]
+                && (!text_symbols(&[], std::slice::from_ref(row)).is_empty() || (python && found_any(&PY_DEF, row)))
         })
         .collect();
     let mut lines = vec!["--- outline ---".to_string()];
-    lines.extend(found.iter().take(OUTLINE_LISTED).map(|&i| format!("{i}: {}", rows[i - 1])));
+    lines.extend(
+        found
+            .iter()
+            .take(OUTLINE_LISTED)
+            .map(|&i| format!("{i}: {}", rows[i - 1])),
+    );
     if found.len() > OUTLINE_LISTED {
         lines.push(format!("... and {} more", found.len() - OUTLINE_LISTED));
     }
@@ -1375,7 +1677,9 @@ pub fn structured_windows(
             spans.push((a, b));
             let over = cut.range(a..=b.max(a)).filter(|&&n| n <= b).count();
             if over > 0 {
-                clipped.push(format!("{name} lines {a}-{b}: {over} line(s) over {LONG_LINE} characters cut"));
+                clipped.push(format!(
+                    "{name} lines {a}-{b}: {over} line(s) over {LONG_LINE} characters cut"
+                ));
             }
         }
     }
@@ -1387,7 +1691,12 @@ pub fn structured_windows(
         text.push_str(&span_text(rows, a, b));
     }
     text.push_str(&outline(rows, &spans, true));
-    (text, spans.iter().map(|(a, b)| format!("{a}-{b}")).collect(), long_units, clipped)
+    (
+        text,
+        spans.iter().map(|(a, b)| format!("{a}-{b}")).collect(),
+        long_units,
+        clipped,
+    )
 }
 
 pub fn describe(why: &BTreeSet<(&'static str, String)>) -> String {
@@ -1400,7 +1709,11 @@ pub fn describe(why: &BTreeSet<(&'static str, String)>) -> String {
     };
     let mut items: Vec<&(&str, String)> = why.iter().collect();
     items.sort_by(|a, b| order(a.0).cmp(&order(b.0)).then_with(|| a.1.cmp(&b.1)));
-    items.iter().map(|(k, s)| format!("{} {s}", word(k))).collect::<Vec<_>>().join("; ")
+    items
+        .iter()
+        .map(|(k, s)| format!("{} {s}", word(k)))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 pub fn listing(items: &[String]) -> Vec<String> {
@@ -1425,13 +1738,24 @@ pub fn build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget:
 /// changed file over WHOLE_FILE as windows of +-changed_window lines around its changes plus an outline, and lock and
 /// generated files as a stat line; 'auto' builds 'full' and, only if the change alone is over the budget, 'windowed'
 /// instead, then spends what the budget has left re-widening the windows.
-pub fn build_mode(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i64, mode: &str, changed_window: i64) -> Result<String> {
+pub fn build_mode(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    pr_text: Option<&str>,
+    budget: i64,
+    mode: &str,
+    changed_window: i64,
+) -> Result<String> {
     let repo = py::path(repo);
     if budget <= 0 {
         return Err(ctx("the context budget must be a positive number of bytes"));
     }
     if !MODES.contains(&mode) {
-        return Err(ctx(format!("the context mode must be auto, full, windowed or structured, not {}", py::repr(mode))));
+        return Err(ctx(format!(
+            "the context mode must be auto, full, windowed or structured, not {}",
+            py::repr(mode)
+        )));
     }
     if changed_window < 0 {
         return Err(ctx("the changed window must be a non-negative number of lines"));
@@ -1440,7 +1764,12 @@ pub fn build_mode(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, bu
         return Err(ctx(format!("{} is not a folder", repo.to_string_lossy())));
     }
     let mut objects = Objects::new(&repo);
-    let how = |windowed, auto_need| How { windowed, structured: false, window: changed_window, auto_need };
+    let how = |windowed, auto_need| How {
+        windowed,
+        structured: false,
+        window: changed_window,
+        auto_need,
+    };
     if mode == "auto" {
         let (material, need) = _build(&repo, base, head, pr_text, budget, &mut objects, how(false, None))?;
         if need <= budget {
@@ -1456,7 +1785,10 @@ pub fn build_mode(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, bu
         return Ok(if plain.len() < material.len() { plain } else { material });
     }
     let structured = mode == "structured";
-    let how = How { structured, ..how(mode == "windowed" || structured, None) };
+    let how = How {
+        structured,
+        ..how(mode == "windowed" || structured, None)
+    };
     Ok(_build(&repo, base, head, pr_text, budget, &mut objects, how)?.0)
 }
 
@@ -1530,28 +1862,51 @@ fn wide(entry: &mut Wide, width: i64) {
 /// header, 'diff --git a/OLD b/NEW' with plain names, and may have several (a type change prints a deletion and an
 /// addition): all of a change's sections become one header line and one stat line. A header that two changes share, or
 /// an unusual name, cannot be matched, so those sections stay in the diff.
-pub fn replace_generated(diff: &str, pairs: &[Pair], stats: &BTreeMap<usize, (usize, usize)>) -> (String, BTreeSet<usize>) {
+pub fn replace_generated(
+    diff: &str,
+    pairs: &[Pair],
+    stats: &BTreeMap<usize, (usize, usize)>,
+) -> (String, BTreeSet<usize>) {
     // re.split(r'^(?=diff --git )', diff, flags=re.M)
     let starts: Vec<usize> = (0..diff.len())
         .filter(|&i| (i == 0 || diff.as_bytes()[i - 1] == b'\n') && diff.as_bytes()[i..].starts_with(b"diff --git "))
         .collect();
     let first = &diff[..starts.first().copied().unwrap_or(diff.len())];
-    let sections: Vec<&str> =
-        starts.iter().enumerate().map(|(k, &a)| &diff[a..starts.get(k + 1).copied().unwrap_or(diff.len())]).collect();
+    let sections: Vec<&str> = starts
+        .iter()
+        .enumerate()
+        .map(|(k, &a)| &diff[a..starts.get(k + 1).copied().unwrap_or(diff.len())])
+        .collect();
     let mut expected: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, (old, new)) in pairs.iter().enumerate() {
-        let (a, b) = (old.as_deref().filter(|p| !p.is_empty()).or(new.as_deref()).unwrap_or(""), new.as_deref().filter(|p| !p.is_empty()).or(old.as_deref()).unwrap_or(""));
+        let (a, b) = (
+            old.as_deref()
+                .filter(|p| !p.is_empty())
+                .or(new.as_deref())
+                .unwrap_or(""),
+            new.as_deref()
+                .filter(|p| !p.is_empty())
+                .or(old.as_deref())
+                .unwrap_or(""),
+        );
         if PLAIN.is_match(a) && PLAIN.is_match(b) {
             expected.entry(format!("diff --git a/{a} b/{b}")).or_default().push(i);
         }
     }
     let mut hits: HashMap<usize, Vec<usize>> = HashMap::new();
     for (k, section) in sections.iter().enumerate() {
-        if let Some(owners) = expected.get(section.split('\n').next().unwrap_or("")).filter(|o| o.len() == 1) {
+        if let Some(owners) = expected
+            .get(section.split('\n').next().unwrap_or(""))
+            .filter(|o| o.len() == 1)
+        {
             hits.entry(owners[0]).or_default().push(k);
         }
     }
-    let matched: BTreeSet<usize> = stats.keys().copied().filter(|i| hits.get(i).is_some_and(|h| !h.is_empty())).collect();
+    let matched: BTreeSet<usize> = stats
+        .keys()
+        .copied()
+        .filter(|i| hits.get(i).is_some_and(|h| !h.is_empty()))
+        .collect();
     let cut: HashMap<usize, (usize, usize)> = matched.iter().map(|i| (hits[i][0], stats[i])).collect();
     let dropped: BTreeSet<usize> = matched.iter().flat_map(|i| hits[i][1..].iter().copied()).collect();
     let mut out = first.to_string();
@@ -1569,8 +1924,21 @@ pub fn replace_generated(diff: &str, pairs: &[Pair], stats: &BTreeMap<usize, (us
 }
 
 /// (material, bytes of the change alone: PR text, diff, changed files, README).
-fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i64, objects: &mut Objects, how: How) -> Result<(String, i64)> {
-    let How { windowed, structured, window, auto_need } = how;
+fn _build(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    pr_text: Option<&str>,
+    budget: i64,
+    objects: &mut Objects,
+    how: How,
+) -> Result<(String, i64)> {
+    let How {
+        windowed,
+        structured,
+        window,
+        auto_need,
+    } = how;
     let base_id = commit(repo, base, "base")?;
     let head_id = commit(repo, head, "head")?;
     let mb = py::strip(&git(repo, &["merge-base", &base_id, &head_id])?).to_string();
@@ -1583,10 +1951,22 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
     complete(repo, &revs)?;
     let diff = git(
         repo,
-        &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--src-prefix=a/", "--dst-prefix=b/", &format!("{base_id}...{head_id}")],
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            &format!("{base_id}...{head_id}"),
+        ],
     )?;
     let pairs = changes(repo, &mb, &head_id)?;
-    let changed: Vec<String> = pairs.iter().filter_map(|(_, new)| new.clone().filter(|n| !n.is_empty())).collect();
+    let changed: Vec<String> = pairs
+        .iter()
+        .filter_map(|(_, new)| new.clone().filter(|n| !n.is_empty()))
+        .collect();
     // windowed, by change index: (added, removed) line counts, new-side changed lines, and how it counts as generated
     let mut stats: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
     let mut points: HashMap<usize, BTreeSet<u64>> = HashMap::new();
@@ -1604,8 +1984,11 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
             }
         }
     }
-    let pair_of: HashMap<&str, usize> =
-        pairs.iter().enumerate().filter_map(|(i, (_, new))| new.as_deref().filter(|n| !n.is_empty()).map(|n| (n, i))).collect();
+    let pair_of: HashMap<&str, usize> = pairs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, new))| new.as_deref().filter(|n| !n.is_empty()).map(|n| (n, i)))
+        .collect();
     let mut parts: Vec<String> = Vec::new();
     if let Some(pr) = pr_text {
         parts.push(format!("=== PR description ===\n{pr}"));
@@ -1619,13 +2002,19 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
         let text = match blob(repo, &head_id, path, Some(objects))? {
             Some(_) if windowed && kinds.contains_key(&pair_of[path.as_str()]) => {
                 let (added, deleted) = stats[&pair_of[path.as_str()]];
-                parts.push(format!("=== {path} (generated or lock file; not shown) ===\n+{added} -{deleted} lines\n"));
+                parts.push(format!(
+                    "=== {path} (generated or lock file; not shown) ===\n+{added} -{deleted} lines\n"
+                ));
                 continue;
             }
             Some(text) if windowed && text.len() > WHOLE_FILE as usize => {
                 let raw = line_rows(&text);
-                let cut: BTreeSet<i64> =
-                    raw.iter().enumerate().filter(|(_, r)| r.chars().count() > LONG_LINE).map(|(n, _)| n as i64 + 1).collect();
+                let cut: BTreeSet<i64> = raw
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.chars().count() > LONG_LINE)
+                    .map(|(n, _)| n as i64 + 1)
+                    .collect();
                 let at = pair_of[path.as_str()];
                 let mut units = None;
                 if structured && path.ends_with(".py") {
@@ -1638,7 +2027,11 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
                     }
                     units = python_units(&text, &asked)?;
                     if units.is_none() {
-                        let reason = if text.replace("\r\n", "").contains('\r') { "lone CR makes AST and git line coordinates differ" } else { "does not parse as Python" };
+                        let reason = if text.replace("\r\n", "").contains('\r') {
+                            "lone CR makes AST and git line coordinates differ"
+                        } else {
+                            "does not parse as Python"
+                        };
                         fallbacks.push(format!("{path}: {reason}; windowed"));
                     }
                 } else if structured {
@@ -1668,14 +2061,21 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
             None => match tree_entry(repo, &head_id, path)? {
                 Some(e) if e[1] == "commit" => {
                     submodules.push(format!("{path} at {}", e[2]));
-                    format!("(submodule at commit {}; its contents are not in this repository and are not shown)\n", e[2])
+                    format!(
+                        "(submodule at commit {}; its contents are not in this repository and are not shown)\n",
+                        e[2]
+                    )
                 }
                 _ => "(binary or not UTF-8 text; not shown)\n".to_string(),
             },
         };
         parts.push(format!("=== {path} (after the change) ===\n{text}"));
     }
-    let locks: BTreeMap<usize, (usize, usize)> = kinds.iter().filter(|(_, k)| **k == "lock").map(|(i, _)| (*i, stats[i])).collect();
+    let locks: BTreeMap<usize, (usize, usize)> = kinds
+        .iter()
+        .filter(|(_, k)| **k == "lock")
+        .map(|(i, _)| (*i, stats[i]))
+        .collect();
     let mut matched = BTreeSet::new();
     if !locks.is_empty() {
         let (cut, m) = replace_generated(&diff, &pairs, &locks);
@@ -1711,19 +2111,32 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
         }
         s
     };
-    let always = [pr_text.map(|_| "the PR description".to_string()), Some("the three-dot diff".to_string()),
-                  Some(format!("{} changed file(s) at head", changed.len())), readme.map(str::to_string)];
+    let always = [
+        pr_text.map(|_| "the PR description".to_string()),
+        Some("the three-dot diff".to_string()),
+        Some(format!("{} changed file(s) at head", changed.len())),
+        readme.map(str::to_string),
+    ];
     let always = always.into_iter().flatten().collect::<Vec<_>>().join(", ");
     let (mut cut_notes, mut kept_notes): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     for (&i, &kind) in &kinds {
-        let name = pairs[i].1.as_deref().filter(|n| !n.is_empty()).or(pairs[i].0.as_deref()).unwrap_or("");
+        let name = pairs[i]
+            .1
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .or(pairs[i].0.as_deref())
+            .unwrap_or("");
         let (a, d) = stats[&i];
         if kind == "lock" && matched.contains(&i) {
             cut_notes.push(format!("{name}: +{a} -{d} lines"));
         } else if kind == "lock" {
-            kept_notes.push(format!("{name}: generated or lock file; diff kept (could not be matched)"));
+            kept_notes.push(format!(
+                "{name}: generated or lock file; diff kept (could not be matched)"
+            ));
         } else {
-            kept_notes.push(format!("{name}: +{a} -{d} lines; file block shown as a stat line (marked generated); diff kept"));
+            kept_notes.push(format!(
+                "{name}: +{a} -{d} lines; file block shown as a stat line (marked generated); diff kept"
+            ));
         }
     }
     let manifest = |added: &[Added], skipped: &[String], unreadable: &[String], wfiles: &[Wide]| -> String {
@@ -1741,7 +2154,9 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
             ),
         ];
         if let Some(need) = auto_need {
-            lines.push(format!("(auto mode: windowed because the change alone is {need} bytes, over the {budget}-byte budget)"));
+            lines.push(format!(
+                "(auto mode: windowed because the change alone is {need} bytes, over the {budget}-byte budget)"
+            ));
         }
         lines.push(format!("Always included: {always}."));
         if windowed {
@@ -1765,9 +2180,15 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
         }
         if structured {
             let each = |pick: fn(&Wide) -> &Vec<String>| -> Vec<String> {
-                wfiles.iter().filter(|w| !w.whole).flat_map(|w| pick(w).iter().map(move |u| format!("{}: {u}", w.path))).collect()
+                wfiles
+                    .iter()
+                    .filter(|w| !w.whole)
+                    .flat_map(|w| pick(w).iter().map(move |u| format!("{}: {u}", w.path)))
+                    .collect()
             };
-            lines.push(format!("Enclosing units over {UNIT_LINES} lines, windowed instead of whole:"));
+            lines.push(format!(
+                "Enclosing units over {UNIT_LINES} lines, windowed instead of whole:"
+            ));
             lines.extend(listing(&each(|w| &w.long)));
             lines.push("Enclosing units shown line by line with long lines cut (not their exact text):".to_string());
             lines.extend(listing(&each(|w| &w.clipped)));
@@ -1775,8 +2196,16 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
             lines.extend(listing(&fallbacks));
         }
         lines.extend([
-            format!("Changed symbols searched with word matches at head ({}): {}.", syms.len(), names(&syms)),
-            format!("Classes of changed methods, searched for subclasses only ({}): {}.", owners.len(), names(&owners)),
+            format!(
+                "Changed symbols searched with word matches at head ({}): {}.",
+                syms.len(),
+                names(&syms)
+            ),
+            format!(
+                "Classes of changed methods, searched for subclasses only ({}): {}.",
+                owners.len(),
+                names(&owners)
+            ),
             "Added as unchanged context, in order:".to_string(),
         ]);
         lines.extend(listing(&added.iter().map(|a| a.note.clone()).collect::<Vec<_>>()));
@@ -1788,7 +2217,10 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
             lines.push("Changed submodules, shown only as their commit:".to_string());
             lines.extend(listing(&submodules));
         }
-        lines.push("Everything else in the repository was not included; a claim that rests on it is still a question.".to_string());
+        lines.push(
+            "Everything else in the repository was not included; a claim that rests on it is still a question."
+                .to_string(),
+        );
         lines.join("\n") + "\n"
     };
     // bytes a manifest line adds; lines past LISTED are summarized, so they cost nothing
@@ -1803,7 +2235,11 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
     for (path, entry) in rank(found) {
         let why = describe(&entry.why);
         let label = format!("=== {path} (unchanged, at head) ===\n");
-        let room = budget - used - 1 - label.len() as i64 - format!("- {path}: lines ; {why}\n").len() as i64
+        let room = budget
+            - used
+            - 1
+            - label.len() as i64
+            - format!("- {path}: lines ; {why}\n").len() as i64
             - " (partial: 000 of 000 windows)".len() as i64;
         if room <= 0 {
             used += note(&mut skipped, format!("{path}: {why}"));
@@ -1829,20 +2265,37 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
                 used += note(&mut skipped, format!("{path}: {why}"));
                 continue;
             }
-            let partial = if spans.len() == count { String::new() } else { format!(" (partial: {} of {count} windows)", spans.len()) };
-            (label + &shown, format!("{path}: lines {}{partial}; {why}", spans.join(", ")))
+            let partial = if spans.len() == count {
+                String::new()
+            } else {
+                format!(" (partial: {} of {count} windows)", spans.len())
+            };
+            (
+                label + &shown,
+                format!("{path}: lines {}{partial}; {why}", spans.join(", ")),
+            )
         };
         let cost = 1 + block.len() as i64;
-        added.push(Added { block, note: line.clone(), skip: format!("{path}: {why}") });
-        used += cost + if added.len() <= LISTED { format!("- {line}\n").len() as i64 } else { 0 };
+        added.push(Added {
+            block,
+            note: line.clone(),
+            skip: format!("{path}: {why}"),
+        });
+        used += cost
+            + if added.len() <= LISTED {
+                format!("- {line}\n").len() as i64
+            } else {
+                0
+            };
     }
-    let material = |required: &str, added: &[Added], skipped: &[String], unreadable: &[String], wfiles: &[Wide]| -> String {
-        let mut all = vec![required];
-        all.extend(added.iter().map(|a| a.block.as_str()));
-        let m = manifest(added, skipped, unreadable, wfiles);
-        all.push(&m);
-        all.join("\n")
-    };
+    let material =
+        |required: &str, added: &[Added], skipped: &[String], unreadable: &[String], wfiles: &[Wide]| -> String {
+            let mut all = vec![required];
+            all.extend(added.iter().map(|a| a.block.as_str()));
+            let m = manifest(added, skipped, unreadable, wfiles);
+            all.push(&m);
+            all.join("\n")
+        };
     while !added.is_empty() && material(&required, &added, &skipped, &unreadable, &wfiles).len() as i64 > budget {
         // only if the estimate above was short
         let last = added.pop().expect("not empty");
@@ -1859,13 +2312,23 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
         // Auto mode: the windows were the price of fitting; the context blocks are placed, so spend what is left on
         // wider windows. Steps in order: every file at 60 lines, then at 150, then whole; a file takes a step only if
         // the whole material still fits the budget.
-        let steps: Vec<Option<i64>> = REFILL_STEPS.iter().filter(|&&s| s > window).map(|&s| Some(s)).chain([None]).collect();
+        let steps: Vec<Option<i64>> = REFILL_STEPS
+            .iter()
+            .filter(|&&s| s > window)
+            .map(|&s| Some(s))
+            .chain([None])
+            .collect();
         for step in steps {
             for k in 0..wfiles.len() {
                 if wfiles[k].whole {
                     continue;
                 }
-                let before = (wfiles[k].block.clone(), wfiles[k].spans.clone(), wfiles[k].width, wfiles[k].whole);
+                let before = (
+                    wfiles[k].block.clone(),
+                    wfiles[k].spans.clone(),
+                    wfiles[k].width,
+                    wfiles[k].whole,
+                );
                 match step {
                     None => {
                         wfiles[k].block = whole_block(&wfiles[k]);
@@ -1891,7 +2354,8 @@ fn _build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget: i6
         // first; the manifest says by how much instead of sending oversized material silently. Mirrors context.py.
         let overflow = format!(
             "Over the budget by {excess} bytes before this notice: required material and its manifest do not fit. Additional context \
-             may have been omitted. A claim that rests on what is not shown is still a question.");
+             may have been omitted. A claim that rests on what is not shown is still a question."
+        );
         let mut out = String::new();
         out.push_str(&required);
         for a in &added {

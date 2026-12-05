@@ -45,8 +45,7 @@ fn file(more: &str) -> String {
 fn lines() -> String {
     format!(r"`?(?:(?::L?|#L|:[{S}]*lines?[{S}]+)~?(\d+)(?:[{S}]*[-–][{S}]*L?~?(\d+))?)?")
 }
-static LOC: LazyLock<Fancy> =
-    LazyLock::new(|| Fancy::new(&format!("{}{}", *FILE, lines())).expect("a valid pattern"));
+static LOC: LazyLock<Fancy> = LazyLock::new(|| Fancy::new(&format!("{}{}", *FILE, lines())).expect("a valid pattern"));
 /// Where a finding states its location (the `- Location:` line, the heading's trailing parentheses), a capitalised
 /// bare name with a line number is a file too: README:12, LICENSE:1, CODEOWNERS:4. Not in prose, where Note:2 is no
 /// file.
@@ -58,12 +57,24 @@ static FIELD_START: LazyLock<Regex> =
     LazyLock::new(|| re(&format!(r"\A([{S}]*)[-*][{S}]*\**[A-Z][{W} -]{{0,30}}\**[{S}]*:")));
 static TRAILING: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"\(([^()]*(?:\([^()]*\)[^()]*)*)\)[{S}*.]*\z")));
 static TICKS: LazyLock<Regex> = LazyLock::new(|| re(r"`([^`\n]+)`"));
-static PROBLEM: LazyLock<Regex> =
-    LazyLock::new(|| re(&format!(r"\A([{S}]*)[-*][{S}]*\**{}\**[{S}]*:[{S}]*\**[{S}]*(.*)\z", ignorecase("Problem"))));
+static PROBLEM: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r"\A([{S}]*)[-*][{S}]*\**{}\**[{S}]*:[{S}]*\**[{S}]*(.*)\z",
+        ignorecase("Problem")
+    ))
+});
 static FIELDS: LazyLock<HashMap<&'static str, Regex>> = LazyLock::new(|| {
     ["Location", "severity", "category"]
         .into_iter()
-        .map(|name| (name, re(&format!(r"(?m)^[{S}]*[-*][{S}]*\**{}\**[{S}]*:[{S}]*\**[{S}]*(.*?)[{S}]*\**[{S}]*$", ignorecase(name)))))
+        .map(|name| {
+            (
+                name,
+                re(&format!(
+                    r"(?m)^[{S}]*[-*][{S}]*\**{}\**[{S}]*:[{S}]*\**[{S}]*(.*?)[{S}]*\**[{S}]*$",
+                    ignorecase(name)
+                )),
+            )
+        })
         .collect()
 });
 
@@ -98,7 +109,10 @@ fn int_digits(text: &str) -> Result<String> {
              sys.set_int_max_str_digits() to increase the limit"
         )));
     }
-    let ascii: String = text.chars().map(|c| char::from(b'0' + py::decimal_digit(c).unwrap_or(0) as u8)).collect();
+    let ascii: String = text
+        .chars()
+        .map(|c| char::from(b'0' + py::decimal_digit(c).unwrap_or(0) as u8))
+        .collect();
     let trimmed = ascii.trim_start_matches('0');
     Ok(if trimmed.is_empty() { "0".into() } else { trimmed.into() })
 }
@@ -125,7 +139,8 @@ impl Line {
     }
     pub fn from_value(v: &Value) -> Option<Line> {
         let s = v.as_number()?.as_str();
-        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| Line(s.trim_start_matches('0').to_string()).nonempty())
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| Line(s.trim_start_matches('0').to_string()).nonempty())
     }
     fn nonempty(self) -> Line {
         if self.0.is_empty() { Line("0".into()) } else { self }
@@ -184,14 +199,21 @@ pub fn heading_anchors(title: &str) -> Result<Vec<Anchor>> {
     if !found.is_empty() {
         return Ok(found);
     }
-    let spans: Vec<&str> = TICKS.captures_iter(title).filter_map(|c| c.get(1).map(|g| g.as_str())).collect();
+    let spans: Vec<&str> = TICKS
+        .captures_iter(title)
+        .filter_map(|c| c.get(1).map(|g| g.as_str()))
+        .collect();
     locations(&spans.join(" "), true, false)
 }
 
 /// The value of the `- <name>:` bullet in body (re.M | re.I), or None when there is none or it is empty.
 pub fn field<'a>(body: &'a str, name: &str) -> Option<&'a str> {
     let pattern = FIELDS.get(name).expect("a known field");
-    pattern.captures(body).and_then(|c| c.get(1)).map(|g| g.as_str()).filter(|s| !s.is_empty())
+    pattern
+        .captures(body)
+        .and_then(|c| c.get(1))
+        .map(|g| g.as_str())
+        .filter(|s| !s.is_empty())
 }
 
 fn indent_of(line: &str) -> usize {
@@ -250,7 +272,11 @@ pub fn parse(review_text: &str) -> Result<Entries> {
         }
         let detail = problem(&lines).unwrap_or_else(|| py::split(rest).join(" "));
         let lead = title.trim_end_matches([' ', '.']);
-        let full = if detail.is_empty() { lead.to_string() } else { format!("{lead}. {detail}") };
+        let full = if detail.is_empty() {
+            lead.to_string()
+        } else {
+            format!("{lead}. {detail}")
+        };
         let message = py::head(&full, MESSAGE).to_string();
         let mut extra = Map::new();
         for key in ["severity", "category"] {
@@ -290,7 +316,11 @@ pub fn resolve(path: &str, files: &HashSet<String>, changed: &HashSet<String>) -
 }
 
 fn names(listing: &str) -> HashSet<String> {
-    listing.split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect()
+    listing
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn line_of(item: &Map<String, Value>, key: &str) -> Result<Line> {
@@ -302,24 +332,26 @@ fn line_of(item: &Map<String, Value>, key: &str) -> Result<Line> {
 /// file (a binary file, submodule or empty file has line 1 only), and the entries dropped for a missing file. With
 /// base, a bare name shared by several files resolves to the one changed in base...head. Read-only git object
 /// reads; ContextError (a ValueError) if head or base is not a commit.
-pub fn anchor(
-    found: &[Map<String, Value>],
-    repo: &Path,
-    head: &str,
-    base: Option<&str>,
-) -> Result<(Entries, Entries)> {
+pub fn anchor(found: &[Map<String, Value>], repo: &Path, head: &str, base: Option<&str>) -> Result<(Entries, Entries)> {
     let head = context::commit(repo, head, "head")?;
     let files = names(&context::git(repo, &["ls-tree", "-r", "-z", "--name-only", &head])?);
     let changed = match base.filter(|b| !b.is_empty()) {
         Some(b) => {
             let range = format!("{}...{head}", context::commit(repo, b, "base")?);
-            names(&context::git(repo, &["diff", "--no-ext-diff", "--name-only", "-z", &range])?)
+            names(&context::git(
+                repo,
+                &["diff", "--no-ext-diff", "--name-only", "-z", &range],
+            )?)
         }
         None => HashSet::new(),
     };
-    let (mut lengths, mut kept, mut dropped): (HashMap<String, Line>, Vec<_>, Vec<_>) = (HashMap::new(), vec![], vec![]);
+    let (mut lengths, mut kept, mut dropped): (HashMap<String, Line>, Vec<_>, Vec<_>) =
+        (HashMap::new(), vec![], vec![]);
     for item in found {
-        let file = item.get("file").and_then(Value::as_str).ok_or_else(|| Error::new(Exc::Key, "'file'"))?;
+        let file = item
+            .get("file")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::new(Exc::Key, "'file'"))?;
         let Some(path) = resolve(&clean(file), &files, &changed) else {
             dropped.push(item.clone());
             continue;
@@ -351,10 +383,26 @@ pub fn anchor(
 /// `str.isdigit()`: a decimal digit, or one of the 128 digits that are not decimal (superscripts, circled ...).
 fn isdigit(c: char) -> bool {
     const DIGITS: [(u32, u32); 20] = [
-        (0xb2, 0xb3), (0xb9, 0xb9), (0x1369, 0x1371), (0x19da, 0x19da), (0x2070, 0x2070), (0x2074, 0x2079),
-        (0x2080, 0x2089), (0x2460, 0x2468), (0x2474, 0x247c), (0x2488, 0x2490), (0x24ea, 0x24ea), (0x24f5, 0x24fd),
-        (0x24ff, 0x24ff), (0x2776, 0x277e), (0x2780, 0x2788), (0x278a, 0x2792), (0x10a40, 0x10a43),
-        (0x10e60, 0x10e68), (0x11052, 0x1105a), (0x1f100, 0x1f10a),
+        (0xb2, 0xb3),
+        (0xb9, 0xb9),
+        (0x1369, 0x1371),
+        (0x19da, 0x19da),
+        (0x2070, 0x2070),
+        (0x2074, 0x2079),
+        (0x2080, 0x2089),
+        (0x2460, 0x2468),
+        (0x2474, 0x247c),
+        (0x2488, 0x2490),
+        (0x24ea, 0x24ea),
+        (0x24f5, 0x24fd),
+        (0x24ff, 0x24ff),
+        (0x2776, 0x277e),
+        (0x2780, 0x2788),
+        (0x278a, 0x2792),
+        (0x10a40, 0x10a43),
+        (0x10e60, 0x10e68),
+        (0x11052, 0x1105a),
+        (0x1f100, 0x1f10a),
     ];
     py::decimal_digit(c).is_some() || DIGITS.iter().any(|&(a, b)| (a..=b).contains(&(c as u32)))
 }
@@ -369,7 +417,10 @@ pub fn reviewbench(found: &[Map<String, Value>], pr: &Map<String, Value>, agent:
         && s.chars().all(isdigit)
     {
         if !s.chars().all(|c| py::decimal_digit(c).is_some()) {
-            return Err(Error::value(format!("invalid literal for int() with base 10: {}", py::repr(s))));
+            return Err(Error::value(format!(
+                "invalid literal for int() with base 10: {}",
+                py::repr(s)
+            )));
         }
         number = Line(int_digits(s)?).to_value();
     }
@@ -384,7 +435,10 @@ pub fn reviewbench(found: &[Map<String, Value>], pr: &Map<String, Value>, agent:
         .map(|f| {
             let mut e = Map::new();
             for k in ["file", "start_line", "end_line", "message"] {
-                e.insert(k.into(), f.get(k).cloned().ok_or_else(|| Error::new(Exc::Key, py::repr(k)))?);
+                e.insert(
+                    k.into(),
+                    f.get(k).cloned().ok_or_else(|| Error::new(Exc::Key, py::repr(k)))?,
+                );
             }
             e.insert("producer".into(), Value::String(agent.into()));
             Ok(Value::Object(e))

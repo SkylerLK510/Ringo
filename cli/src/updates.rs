@@ -9,8 +9,8 @@
 use ringo_cli::Agent;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs;
 use std::ffi::OsStr;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,7 +29,10 @@ pub struct Update {
 
 /// The first x.y.z in a line such as `codex-cli 0.165.0` or `2.1.314 (Claude Code)`.
 fn version(text: &str) -> Option<String> {
-    regex::Regex::new(r"\d+\.\d+\.\d+").ok()?.find(text).map(|m| m.as_str().to_string())
+    regex::Regex::new(r"\d+\.\d+\.\d+")
+        .ok()?
+        .find(text)
+        .map(|m| m.as_str().to_string())
 }
 
 fn newer(latest: &str, installed: &str) -> bool {
@@ -41,7 +44,8 @@ fn runnable(p: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
     p.is_file()
@@ -62,14 +66,24 @@ fn source(agent: Agent, path: &Path) -> Option<(String, Update)> {
     let package = spec.npm.as_deref()?; // no npm package: no public release feed to ask
     let real = path.to_string_lossy().replace('\\', "/");
     // A Homebrew name comes from the path, so it goes into a shell command only if it looks like one.
-    let brew = |dir: &str| real.split(dir).nth(1).and_then(|rest| rest.split('/').next())
-        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@+".contains(c)))
-        .map(str::to_string);
+    let brew = |dir: &str| {
+        real.split(dir)
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@+".contains(c)))
+            .map(str::to_string)
+    };
     let npm_feed = format!("https://registry.npmjs.org/{package}/latest");
     let (feed, command) = if let Some(cask) = brew("/Caskroom/") {
-        (format!("https://formulae.brew.sh/api/cask/{cask}.json"), format!("brew upgrade --cask {cask}"))
+        (
+            format!("https://formulae.brew.sh/api/cask/{cask}.json"),
+            format!("brew upgrade --cask {cask}"),
+        )
     } else if let Some(formula) = brew("/Cellar/") {
-        (format!("https://formulae.brew.sh/api/formula/{formula}.json"), format!("brew upgrade {formula}"))
+        (
+            format!("https://formulae.brew.sh/api/formula/{formula}.json"),
+            format!("brew upgrade {formula}"),
+        )
     } else if real.contains("/node_modules/") || real.ends_with(".cmd") {
         (npm_feed, format!("npm install -g {package}@latest")) // a .cmd is npm's Windows shim
     } else if let Some(own) = &spec.self_update {
@@ -77,7 +91,15 @@ fn source(agent: Agent, path: &Path) -> Option<(String, Update)> {
     } else {
         (npm_feed, spec.installer.clone()?)
     };
-    Some((feed, Update { agent, command, unattended_command: None, have: String::new() }))
+    Some((
+        feed,
+        Update {
+            agent,
+            command,
+            unattended_command: None,
+            have: String::new(),
+        },
+    ))
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -100,7 +122,10 @@ pub fn compatibility(agent: Agent, installed: Option<&str>) -> Compatibility {
         Some(_) => "untested",
         None => "version unknown",
     };
-    Compatibility { status, tested_versions }
+    Compatibility {
+        status,
+        tested_versions,
+    }
 }
 
 fn pinned_update(update: &Update, version: &str) -> Option<String> {
@@ -118,7 +143,12 @@ fn bounded(mut cmd: Command, log: &Path, limit: Duration) -> Option<bool> {
     // A fresh file, never one already there: create_new does not follow a planted symlink.
     let _ = fs::remove_file(log);
     let out = fs::OpenOptions::new().write(true).create_new(true).open(log).ok()?;
-    let mut child = cmd.stdin(Stdio::null()).stdout(out.try_clone().ok()?).stderr(out).spawn().ok()?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(out.try_clone().ok()?)
+        .stderr(out)
+        .spawn()
+        .ok()?;
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait().ok()? {
@@ -134,17 +164,28 @@ fn bounded(mut cmd: Command, log: &Path, limit: Duration) -> Option<bool> {
 }
 
 fn fetch_version(url: &str) -> Option<String> {
-    let out = Command::new("curl").args(["-fsSL", "-m", "5", url]).stdin(Stdio::null()).stderr(Stdio::null())
-        .output().ok().filter(|o| o.status.success())?;
+    let out = Command::new("curl")
+        .args(["-fsSL", "-m", "5", url])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    v.get("version").or_else(|| v.get("versions")?.get("stable"))?.as_str().and_then(version)
+    v.get("version")
+        .or_else(|| v.get("versions")?.get("stable"))?
+        .as_str()
+        .and_then(version)
 }
 
 /// `PROGRAM --version`, given 10 seconds: an agent that hangs is stopped and skipped, not waited on.
 fn installed_version(path: &Path, state_dir: &Path) -> Option<String> {
     fs::create_dir_all(state_dir).ok()?;
-    let log = state_dir.join(format!("version-probe-{}-{:?}.txt", std::process::id(),
-                                                    std::thread::current().id()));
+    let log = state_dir.join(format!(
+        "version-probe-{}-{:?}.txt",
+        std::process::id(),
+        std::thread::current().id()
+    ));
     let mut cmd = Command::new(path);
     cmd.arg("--version");
     let ok = bounded(cmd, &log, Duration::from_secs(10)) == Some(true);
@@ -154,12 +195,18 @@ fn installed_version(path: &Path, state_dir: &Path) -> Option<String> {
 }
 
 fn now_s() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn load(state: &Path) -> serde_json::Value {
-    let mut memo: serde_json::Value = fs::read(state).ok().and_then(|b| serde_json::from_slice(&b).ok())
-        .filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+    let mut memo: serde_json::Value = fs::read(state)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
     for key in ["installed", "latest", "stamp"] {
         if !memo[key].is_object() {
             memo[key] = serde_json::json!({}); // a damaged file starts over instead of failing
@@ -171,7 +218,10 @@ fn load(state: &Path) -> serde_json::Value {
 /// Written whole and renamed into place, so two shells opening at once cannot leave half a file.
 fn save(state: &Path, memo: &serde_json::Value) {
     let tmp = state.with_extension(format!("tmp{}", std::process::id()));
-    if serde_json::to_vec_pretty(memo).ok().is_some_and(|text| fs::write(&tmp, text).is_ok()) {
+    if serde_json::to_vec_pretty(memo)
+        .ok()
+        .is_some_and(|text| fs::write(&tmp, text).is_ok())
+    {
         let _ = fs::rename(&tmp, state);
     }
 }
@@ -180,10 +230,17 @@ fn save(state: &Path, memo: &serde_json::Value) {
 /// (Homebrew and Claude keep each version in a folder of its own) or a new modification time (an install over it).
 /// Otherwise the last answer in `memo` stands, and no process starts.
 fn version_of(memo: &mut serde_json::Value, name: &str, path: &Path, state_dir: &Path) -> Option<String> {
-    let stamp = fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+    let stamp = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|t| format!("{}\t{}", path.display(), t.as_nanos()));
-    let known = memo["installed"][name].as_str().filter(|_| stamp.is_some() && memo["stamp"][name].as_str() == stamp.as_deref());
-    let have = known.map(str::to_string).or_else(|| installed_version(path, state_dir))?;
+    let known = memo["installed"][name]
+        .as_str()
+        .filter(|_| stamp.is_some() && memo["stamp"][name].as_str() == stamp.as_deref());
+    let have = known
+        .map(str::to_string)
+        .or_else(|| installed_version(path, state_dir))?;
     memo["stamp"][name] = stamp.into();
     memo["installed"][name] = have.clone().into();
     Some(have)
@@ -240,27 +297,51 @@ pub fn check_fresh(agents: &[Agent], state: &Path, force: bool) -> (Vec<String>,
     let (mut lines, mut pending) = (Vec::new(), Vec::new());
     for &agent in agents {
         let name = agent.name();
-        let Some(path) = locate(&agent.spec().program) else { continue };
+        let Some(path) = locate(&agent.spec().program) else {
+            continue;
+        };
         let before = memo["installed"][name].as_str().map(str::to_string);
-        let Some(have) = version_of(&mut memo, name, &path, &ringo_cli::state_root()) else { continue };
+        let Some(have) = version_of(&mut memo, name, &path, &ringo_cli::state_root()) else {
+            continue;
+        };
         if let Some(before) = before.filter(|b| *b != have) {
-            lines.push(format!("  {name} changed {before} -> {have} since the last session; answers and token use \
-                                can change with it"));
+            lines.push(format!(
+                "  {name} changed {before} -> {have} since the last session; answers and token use \
+                                can change with it"
+            ));
         }
-        let Some((feed, update)) = source(agent, &path).filter(|_| releases) else { continue };
-        if force || memo["latest"][&feed]["checked"].as_u64().is_none_or(|t| now.saturating_sub(t) >= DAY_S) {
+        let Some((feed, update)) = source(agent, &path).filter(|_| releases) else {
+            continue;
+        };
+        if force
+            || memo["latest"][&feed]["checked"]
+                .as_u64()
+                .is_none_or(|t| now.saturating_sub(t) >= DAY_S)
+        {
             match fetch_version(&feed) {
                 Some(out) => memo["latest"][&feed] = serde_json::json!({"version": out, "checked": now}),
                 None => continue, // offline or the feed moved: say nothing, ask this feed again next time
             }
         }
-        if let Some(out) = memo["latest"][&feed]["version"].as_str().filter(|out| newer(out, &have)) {
+        if let Some(out) = memo["latest"][&feed]["version"]
+            .as_str()
+            .filter(|out| newer(out, &have))
+        {
             let unattended_command = pinned_update(&update, out);
-            let hold = if unattended_command.is_some() { "" } else {
+            let hold = if unattended_command.is_some() {
+                ""
+            } else {
                 "; automatic update held (requires a tested version and a version-pinned installer)"
             };
-            lines.push(format!("  {name} {out} is out (you have {have}); /update installs it ({}{hold})", update.command));
-            pending.push(Update { have: have.clone(), unattended_command, ..update });
+            lines.push(format!(
+                "  {name} {out} is out (you have {have}); /update installs it ({}{hold})",
+                update.command
+            ));
+            pending.push(Update {
+                have: have.clone(),
+                unattended_command,
+                ..update
+            });
         }
     }
     save(state, &memo);
@@ -277,8 +358,14 @@ pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentU
         let name = agent.name().to_string();
         let Some(path) = locate(&agent.spec().program) else {
             out.push(AgentUpdateStatus {
-                name, installed: false, path: None, current: None, latest: None,
-                update_available: false, method: "not installed".into(), command: None,
+                name,
+                installed: false,
+                path: None,
+                current: None,
+                latest: None,
+                update_available: false,
+                method: "not installed".into(),
+                command: None,
             });
             continue;
         };
@@ -287,10 +374,15 @@ pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentU
         let (mut latest, mut command) = (None, None);
         if let Some((feed, update)) = source(agent, &path) {
             command = Some(update.command);
-            if releases && (force || memo["latest"][&feed]["checked"].as_u64().is_none_or(|t| now.saturating_sub(t) >= DAY_S))
-                && let Some(v) = fetch_version(&feed) {
-                    memo["latest"][&feed] = serde_json::json!({"version": v, "checked": now});
-                }
+            if releases
+                && (force
+                    || memo["latest"][&feed]["checked"]
+                        .as_u64()
+                        .is_none_or(|t| now.saturating_sub(t) >= DAY_S))
+                && let Some(v) = fetch_version(&feed)
+            {
+                memo["latest"][&feed] = serde_json::json!({"version": v, "checked": now});
+            }
             latest = memo["latest"][&feed]["version"].as_str().map(str::to_string);
         }
         let update_available = match (&latest, &current) {
@@ -298,8 +390,14 @@ pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentU
             _ => false,
         };
         out.push(AgentUpdateStatus {
-            name, installed: true, path: Some(path.display().to_string()), current, latest,
-            update_available, method, command,
+            name,
+            installed: true,
+            path: Some(path.display().to_string()),
+            current,
+            latest,
+            update_available,
+            method,
+            command,
         });
     }
     save(state, &memo);
@@ -316,15 +414,23 @@ fn shell(command: &str) -> Command {
 fn after(update: &Update, ran: Option<bool>, log: Option<&Path>) -> (String, bool) {
     let name = update.agent.name();
     let now = locate(&update.agent.spec().program).and_then(|p| installed_version(&p, &ringo_cli::state_root()));
-    let output = log.map_or("its output is above the shell".into(), |l| format!("its output is in {}", l.display()));
+    let output = log.map_or("its output is above the shell".into(), |l| {
+        format!("its output is in {}", l.display())
+    });
     let line = match (ran, &now) {
         (Some(true), Some(v)) if newer(v, &update.have) => format!("  {name} updated: {} -> {v}", update.have),
-        (Some(true), Some(v)) => format!("  {name}: `{}` ran, but {name} is still {v} (the release may not have \
-                                          reached that installer yet)", update.command),
+        (Some(true), Some(v)) => format!(
+            "  {name}: `{}` ran, but {name} is still {v} (the release may not have \
+                                          reached that installer yet)",
+            update.command
+        ),
         (Some(false), _) => format!("  {name}: `{}` failed; {output}", update.command),
         (None, _) => format!("  {name}: `{}` was stopped after 10 minutes; {output}", update.command),
         (Some(true), None) => {
-            format!("  {name}: `{}` finished, but `{name} --version` no longer answers", update.command)
+            format!(
+                "  {name}: `{}` finished, but `{name} --version` no longer answers",
+                update.command
+            )
         }
     };
     (line, now.is_some_and(|v| newer(&v, &update.have)))
@@ -342,7 +448,14 @@ pub fn apply_unattended(pending: Vec<Update>, state: &Path) -> (Vec<String>, Vec
         };
         let log = state.with_file_name(format!("engine-update-{}.log", update.agent.name()));
         let ran = bounded(shell(command), &log, Duration::from_secs(600));
-        let (line, done) = after(&Update { command: command.clone(), ..update.clone() }, ran, Some(&log));
+        let (line, done) = after(
+            &Update {
+                command: command.clone(),
+                ..update.clone()
+            },
+            ran,
+            Some(&log),
+        );
         lines.push(line);
         if !done {
             left.push(update);
@@ -372,7 +485,10 @@ pub fn apply_here(pending: Vec<Update>) -> (Vec<String>, Vec<Update>) {
 /// terminal itself, over the shell's screen).
 fn git_cmd(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+    cmd.arg("-C")
+        .arg(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
@@ -381,7 +497,12 @@ fn git_cmd(dir: &Path) -> Command {
 
 /// A local git question's answer, or None when git says no.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = git_cmd(dir).args(args).stderr(Stdio::null()).output().ok().filter(|o| o.status.success())?;
+    let out = git_cmd(dir)
+        .args(args)
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -443,13 +564,18 @@ fn release_repo() -> String {
 /// else the GitHub repository's `latest` release. Any other scheme is refused rather than read in the clear.
 fn release_base_url() -> Result<String, String> {
     let Some(url) = std::env::var("RINGO_RELEASE_URL").ok().filter(|s| !s.trim().is_empty()) else {
-        return Ok(format!("https://github.com/{}/releases/download/latest", release_repo()));
+        return Ok(format!(
+            "https://github.com/{}/releases/download/latest",
+            release_repo()
+        ));
     };
     let url = url.trim().trim_end_matches('/').to_string();
     if url.starts_with("https://") || url.starts_with("file://") {
         Ok(url)
     } else {
-        Err(format!("RINGO_RELEASE_URL must start with https:// or file:// (it is {url})"))
+        Err(format!(
+            "RINGO_RELEASE_URL must start with https:// or file:// (it is {url})"
+        ))
     }
 }
 
@@ -457,20 +583,32 @@ fn release_base_url() -> Result<String, String> {
 /// RINGO_RELEASE_URL names. curl does not carry a header given this way on to a redirect's other host (GitHub
 /// serves the release files from one), so the token stays with GitHub.
 fn token_for(url: &str) -> Option<String> {
-    let authority = url.strip_prefix("https://")?.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    let authority = url
+        .strip_prefix("https://")?
+        .split(['/', '?', '#'])
+        .next()?
+        .to_ascii_lowercase();
     if !matches!(authority.as_str(), "github.com" | "api.github.com") {
         return None;
     }
-    std::env::var("GITHUB_TOKEN").ok().or_else(|| std::env::var("GH_TOKEN").ok()).filter(|t| !t.trim().is_empty())
+    std::env::var("GITHUB_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("GH_TOKEN").ok())
+        .filter(|t| !t.trim().is_empty())
 }
 
 /// curl's configuration for a token, given on its standard input so the token is in no program's arguments
 /// (which other users of the computer can list).
 fn curl_token_config(token: &str) -> String {
-    let quoted: String = token.trim().chars().filter(|c| !c.is_control()).flat_map(|c| match c {
-        '"' | '\\' => vec!['\\', c],
-        c => vec![c],
-    }).collect();
+    let quoted: String = token
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .flat_map(|c| match c {
+            '"' | '\\' => vec!['\\', c],
+            c => vec![c],
+        })
+        .collect();
     format!("header = \"Authorization: Bearer {quoted}\"\n")
 }
 
@@ -484,13 +622,26 @@ fn fetch_url_bytes(url: &str, timeout_secs: u64) -> Option<Vec<u8>> {
         return None;
     }
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-m", &timeout_secs.to_string()]);
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "-m",
+        &timeout_secs.to_string(),
+    ]);
     let token = token_for(url);
     if token.is_some() {
         cmd.args(["--config", "-"]);
     }
-    let mut child = cmd.arg(url).stdin(if token.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut child = cmd
+        .arg(url)
+        .stdin(if token.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
     if let (Some(token), Some(mut stdin)) = (token, child.stdin.take()) {
         use std::io::Write;
         let _ = stdin.write_all(curl_token_config(&token).as_bytes()); // dropped here: curl reads to its end
@@ -501,7 +652,9 @@ fn fetch_url_bytes(url: &str, timeout_secs: u64) -> Option<Vec<u8>> {
 
 /// A manifest Ringo will act on: a full commit, and asset names that are plain file names.
 fn valid_manifest(m: ReleaseManifest) -> Result<ReleaseManifest, String> {
-    let plain = |n: &str| !n.is_empty() && !n.starts_with('.') && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    let plain = |n: &str| {
+        !n.is_empty() && !n.starts_with('.') && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
     if m.commit.len() != 40 || !m.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("its manifest.json names no commit".into());
     }
@@ -512,14 +665,27 @@ fn valid_manifest(m: ReleaseManifest) -> Result<ReleaseManifest, String> {
 }
 
 fn fetch_release_manifest(base_url: &str) -> Result<ReleaseManifest, String> {
-    let parse = |bytes: &[u8]| serde_json::from_slice::<ReleaseManifest>(bytes)
-        .map_err(|e| format!("its manifest.json could not be read ({e})")).and_then(valid_manifest);
+    let parse = |bytes: &[u8]| {
+        serde_json::from_slice::<ReleaseManifest>(bytes)
+            .map_err(|e| format!("its manifest.json could not be read ({e})"))
+            .and_then(valid_manifest)
+    };
     if let Some(bytes) = fetch_url_bytes(&format!("{base_url}/manifest.json"), 10) {
         return parse(&bytes);
     }
     if base_url.starts_with("https://github.com/") {
         let out = Command::new("gh")
-            .args(["release", "download", "latest", "-R", &release_repo(), "-p", "manifest.json", "-O", "-"])
+            .args([
+                "release",
+                "download",
+                "latest",
+                "-R",
+                &release_repo(),
+                "-p",
+                "manifest.json",
+                "-O",
+                "-",
+            ])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output();
@@ -536,26 +702,36 @@ fn fetch_release_asset(base_url: &str, asset_name: &str, dest: &Path) -> Result<
         return Ok(bytes);
     }
     if base_url.starts_with("https://github.com/")
-        && let Some(parent) = dest.parent() {
-            let ok = Command::new("gh")
-                .args(["release", "download", "latest", "-R", &release_repo(), "-p", asset_name, "-D"])
-                .arg(parent)
-                .arg("--clobber")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if ok {
-                let downloaded = parent.join(asset_name);
-                if downloaded != dest {
-                    let _ = fs::rename(&downloaded, dest);
-                }
-                if let Ok(bytes) = fs::read(dest) {
-                    return Ok(bytes);
-                }
+        && let Some(parent) = dest.parent()
+    {
+        let ok = Command::new("gh")
+            .args([
+                "release",
+                "download",
+                "latest",
+                "-R",
+                &release_repo(),
+                "-p",
+                asset_name,
+                "-D",
+            ])
+            .arg(parent)
+            .arg("--clobber")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            let downloaded = parent.join(asset_name);
+            if downloaded != dest {
+                let _ = fs::rename(&downloaded, dest);
+            }
+            if let Ok(bytes) = fs::read(dest) {
+                return Ok(bytes);
             }
         }
+    }
     Err(format!("could not download {asset_name} from {base_url}"))
 }
 
@@ -637,33 +813,52 @@ fn bin_name() -> &'static str {
 /// Whether `dir` holds this release's prebuilt version whole: the same archive, and a binary whose bytes are still
 /// the ones unpacked from it.
 fn cached_prebuilt(dir: &Path, asset: &ReleaseAsset) -> bool {
-    let Some(meta) = fs::read(dir.join(PREBUILT)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
+    let Some(meta) = fs::read(dir.join(PREBUILT))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    else {
         return false;
     };
     meta["archive_sha256"].as_str() == Some(asset.sha256.as_str())
         && dir.join("ringo.py").is_file()
         && dir.join("prompts").is_dir()
         && dir.join("plans").is_dir()
-        && fs::read(dir.join(bin_name())).ok().is_some_and(|b| verify_sha256(&b, meta["binary_sha256"].as_str().unwrap_or("")))
+        && fs::read(dir.join(bin_name()))
+            .ok()
+            .is_some_and(|b| verify_sha256(&b, meta["binary_sha256"].as_str().unwrap_or("")))
 }
 
 /// The names in an archive, refused when one would land outside the folder it is unpacked into.
 fn safe_members(archive: &Path) -> Result<(), String> {
-    let out = Command::new("tar").arg("-tf").arg(archive).stdin(Stdio::null()).stderr(Stdio::null()).output()
+    let out = Command::new("tar")
+        .arg("-tf")
+        .arg(archive)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
         .map_err(|e| format!("tar could not run: {e}"))?;
     if !out.status.success() {
         return Err("it is not an archive tar can read".into());
     }
-    let types = Command::new("tar").arg("-tvf").arg(archive).stdin(Stdio::null()).stderr(Stdio::null()).output()
+    let types = Command::new("tar")
+        .arg("-tvf")
+        .arg(archive)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
         .map_err(|e| format!("tar could not run: {e}"))?;
-    if !types.status.success() || String::from_utf8_lossy(&types.stdout).lines()
-        .any(|line| !line.starts_with(['-', 'd']))
+    if !types.status.success()
+        || String::from_utf8_lossy(&types.stdout)
+            .lines()
+            .any(|line| !line.starts_with(['-', 'd']))
     {
         return Err("it contains links or special files".into());
     }
     let names = String::from_utf8_lossy(&out.stdout);
-    match names.lines().find(|n| n.starts_with('/') || n.contains('\\') || n.contains(':')
-                                  || n.split('/').any(|part| part == "..")) {
+    match names
+        .lines()
+        .find(|n| n.starts_with('/') || n.contains('\\') || n.contains(':') || n.split('/').any(|part| part == ".."))
+    {
         Some(bad) => Err(format!("it holds a file outside its folder ({bad})")),
         None => Ok(()),
     }
@@ -671,11 +866,22 @@ fn safe_members(archive: &Path) -> Result<(), String> {
 
 /// Downloads, verifies and unpacks a release's prebuilt archive (the binary and its runtime files) into
 /// `install/COMMIT`, whole or not at all: it is unpacked beside, checked, then renamed into place.
-fn stage_prebuilt(manifest: &ReleaseManifest, asset: &ReleaseAsset, base_url: &str, install: &Path, lacks: &str) -> Outcome {
+fn stage_prebuilt(
+    manifest: &ReleaseManifest,
+    asset: &ReleaseAsset,
+    base_url: &str,
+    install: &Path,
+    lacks: &str,
+) -> Outcome {
     let short = &manifest.commit[..7];
     let dir = install.join(&manifest.commit);
     let bin = dir.join(bin_name());
-    let staged = || Outcome::Staged(format!("  Ringo updated to {short}{lacks} (prebuilt, SHA-256 verified) · /restart to apply"), bin.clone());
+    let staged = || {
+        Outcome::Staged(
+            format!("  Ringo updated to {short}{lacks} (prebuilt, SHA-256 verified) · /restart to apply"),
+            bin.clone(),
+        )
+    };
     if cached_prebuilt(&dir, asset) {
         return staged();
     }
@@ -684,7 +890,10 @@ fn stage_prebuilt(manifest: &ReleaseManifest, asset: &ReleaseAsset, base_url: &s
         return failed(format!("{} could not be made", install.display()));
     }
     let pid = std::process::id();
-    let (archive, unpack) = (install.join(format!("{}.{pid}.part", asset.name)), install.join(format!("unpack-{short}-{pid}")));
+    let (archive, unpack) = (
+        install.join(format!("{}.{pid}.part", asset.name)),
+        install.join(format!("unpack-{short}-{pid}")),
+    );
     let cleanup = || {
         let _ = fs::remove_file(&archive);
         let _ = fs::remove_dir_all(&unpack);
@@ -698,7 +907,10 @@ fn stage_prebuilt(manifest: &ReleaseManifest, asset: &ReleaseAsset, base_url: &s
     };
     if !verify_sha256(&bytes, &asset.sha256) {
         cleanup();
-        return Outcome::Failed(format!("  Ringo {short} update rejected: SHA-256 checksum mismatch for {}", asset.name));
+        return Outcome::Failed(format!(
+            "  Ringo {short} update rejected: SHA-256 checksum mismatch for {}",
+            asset.name
+        ));
     }
     if let Err(why) = safe_members(&archive) {
         cleanup();
@@ -706,8 +918,16 @@ fn stage_prebuilt(manifest: &ReleaseManifest, asset: &ReleaseAsset, base_url: &s
     }
     let _ = fs::remove_dir_all(&unpack);
     let extracted = fs::create_dir_all(&unpack).is_ok()
-        && Command::new("tar").arg("-xf").arg(&archive).arg("-C").arg(&unpack)
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        && Command::new("tar")
+            .arg("-xf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&unpack)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
     let _ = fs::remove_file(&archive);
     let unpacked_bin = unpack.join(bin_name());
     if !extracted || !unpacked_bin.is_file() {
@@ -715,8 +935,11 @@ fn stage_prebuilt(manifest: &ReleaseManifest, asset: &ReleaseAsset, base_url: &s
         return failed(format!("archive {} could not be extracted", asset.name));
     }
     // a binary without its runtime files cannot run a pipeline: such an archive is not staged
-    let required = [("ringo.py", unpack.join("ringo.py").is_file()),
-                    ("prompts", unpack.join("prompts").is_dir()), ("plans", unpack.join("plans").is_dir())];
+    let required = [
+        ("ringo.py", unpack.join("ringo.py").is_file()),
+        ("prompts", unpack.join("prompts").is_dir()),
+        ("plans", unpack.join("plans").is_dir()),
+    ];
     if let Some((missing, _)) = required.into_iter().find(|(_, present)| !present) {
         cleanup();
         return failed(format!("archive {} has no {missing}, so it was not staged", asset.name));
@@ -740,7 +963,11 @@ fn stage_prebuilt(manifest: &ReleaseManifest, asset: &ReleaseAsset, base_url: &s
     if fs::rename(&unpack, &dir).is_err() {
         cleanup();
         // another shell put it there first
-        return if cached_prebuilt(&dir, asset) { staged() } else { failed(format!("it could not be staged in {}", dir.display())) };
+        return if cached_prebuilt(&dir, asset) {
+            staged()
+        } else {
+            failed(format!("it could not be staged in {}", dir.display()))
+        };
     }
     staged()
 }
@@ -776,8 +1003,16 @@ fn update_ringo_mode(exe: &Path, explicit: bool) -> Outcome {
     }
     let yours = std::env::var_os("RINGO_HOME").map(|_| "RINGO_HOME is set");
     match release_base_url() {
-        Ok(base_url) => update_to_release(ringo_cli::COMMIT, &home, &install, &base_url, current_target(),
-                                          OsStr::new("cargo"), explicit, yours),
+        Ok(base_url) => update_to_release(
+            ringo_cli::COMMIT,
+            &home,
+            &install,
+            &base_url,
+            current_target(),
+            OsStr::new("cargo"),
+            explicit,
+            yours,
+        ),
         Err(why) => Outcome::Failed(format!("  Ringo was not updated: {why}")),
     }
 }
@@ -786,15 +1021,27 @@ fn update_ringo_mode(exe: &Path, explicit: bool) -> Outcome {
 /// stay its version after an update is installed; else the installed one.
 pub fn own_binary(exe: &Path) -> PathBuf {
     let own = ringo_cli::ringo_home().join(exe.file_name().unwrap_or_default());
-    if ringo_cli::ringo_home().starts_with(ringo_cli::state_root().join("install")) && own.is_file() { own } else { exe.to_path_buf() }
+    if ringo_cli::ringo_home().starts_with(ringo_cli::state_root().join("install")) && own.is_file() {
+        own
+    } else {
+        exe.to_path_buf()
+    }
 }
 
 /// `commit`: this binary's (empty for a build with changes of its own). `yours`: why this build is the owner's to
 /// update whatever its commit (RINGO_HOME is set). `explicit`: `/update` or `ringo update`, which take the release
 /// even for such a build, never touching `home`.
 #[allow(clippy::too_many_arguments)]
-fn update_to_release(commit: &str, home: &Path, install: &Path, base_url: &str, target: Option<&str>, cargo: &OsStr,
-                     explicit: bool, yours: Option<&str>) -> Outcome {
+fn update_to_release(
+    commit: &str,
+    home: &Path,
+    install: &Path,
+    base_url: &str,
+    target: Option<&str>,
+    cargo: &OsStr,
+    explicit: bool,
+    yours: Option<&str>,
+) -> Outcome {
     let manifest = match fetch_release_manifest(base_url) {
         Ok(m) => m,
         Err(why) => return Outcome::Failed(format!("  Ringo's update was not checked: {why}")),
@@ -812,19 +1059,30 @@ fn update_to_release(commit: &str, home: &Path, install: &Path, base_url: &str, 
         _ => None,
     });
     // what the release is compared with: the commit this binary is, or where its checkout is when it has none
-    let commit = if commit.is_empty() { head.as_deref().unwrap_or("") } else { commit };
+    let commit = if commit.is_empty() {
+        head.as_deref().unwrap_or("")
+    } else {
+        commit
+    };
     if commit == new {
         return Outcome::Current;
     }
     let short = &new[..7];
     let repo = history(home, install, new);
-    let rel = if commit.is_empty() { Relation::Unknown } else { relation(commit, new, home, repo.as_deref()) };
+    let rel = if commit.is_empty() {
+        Relation::Unknown
+    } else {
+        relation(commit, new, home, repo.as_deref())
+    };
     if rel == Relation::Ahead {
         return Outcome::Current; // it holds the release already: taking it would go back
     }
     // how many of the release's changes it lacks; not known for a commit the release's history does not have
-    let changes = repo.as_deref().filter(|_| rel == Relation::Behind)
-        .and_then(|r| git(r, &["rev-list", "--count", &format!("{commit}..{new}")])).unwrap_or_default();
+    let changes = repo
+        .as_deref()
+        .filter(|_| rel == Relation::Behind)
+        .and_then(|r| git(r, &["rev-list", "--count", &format!("{commit}..{new}")]))
+        .unwrap_or_default();
     let lacks = match changes.as_str() {
         "" | "0" => String::new(),
         "1" => " (1 new change)".into(),
@@ -837,12 +1095,17 @@ fn update_to_release(commit: &str, home: &Path, install: &Path, base_url: &str, 
     };
     if !explicit && let Some(why) = yours.or(not_forward) {
         let pull = if head.is_some() {
-            format!(", or git pull in {}, then cargo install --path cli there", home.display())
+            format!(
+                ", or git pull in {}, then cargo install --path cli there",
+                home.display()
+            )
         } else {
             String::new()
         };
-        return Outcome::Available(format!("  Ringo {short} is out{lacks}. This build does not update itself ({why}): \
-                                          run /update to switch to it{pull}"));
+        return Outcome::Available(format!(
+            "  Ringo {short} is out{lacks}. This build does not update itself ({why}): \
+                                          run /update to switch to it{pull}"
+        ));
     }
     let outcome = match target.and_then(|t| manifest.assets.get(t)) {
         Some(asset) => stage_prebuilt(&manifest, asset, base_url, install, &lacks),
@@ -850,8 +1113,10 @@ fn update_to_release(commit: &str, home: &Path, install: &Path, base_url: &str, 
             let platform = target.map_or_else(|| "this platform".to_string(), str::to_string);
             match repo.as_deref() {
                 Some(repo) => build_release(repo, new, install, cargo, &lacks, &platform),
-                None => Outcome::Failed(format!("  Ringo {short} is out, with no prebuilt for {platform}, and its source \
-                                                 could not be fetched to build it")),
+                None => Outcome::Failed(format!(
+                    "  Ringo {short} is out, with no prebuilt for {platform}, and its source \
+                                                 could not be fetched to build it"
+                )),
             }
         }
     };
@@ -871,7 +1136,10 @@ fn build_release(repo: &Path, new: &str, install: &Path, cargo: &OsStr, lacks: &
         // it be (a lock older than the build's limit is from a shell that ended mid-build).
         let lock = install.join("build.lock");
         if fs::create_dir(&lock).is_err() {
-            let age = fs::metadata(&lock).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            let age = fs::metadata(&lock)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok());
             if age.is_none_or(|a| a < BUILD_LIMIT) {
                 return Outcome::Failed(format!("  Ringo {short} is being built by another Ringo shell"));
             }
@@ -886,7 +1154,12 @@ fn build_release(repo: &Path, new: &str, install: &Path, cargo: &OsStr, lacks: &
             return Outcome::Failed(format!("  Ringo {short} is out, but it did not build: {why}"));
         }
     }
-    Outcome::Staged(format!("  Ringo updated to {short}{lacks} (built from source: no prebuilt for {platform}) · /restart to apply"), bin)
+    Outcome::Staged(
+        format!(
+            "  Ringo updated to {short}{lacks} (built from source: no prebuilt for {platform}) · /restart to apply"
+        ),
+        bin,
+    )
 }
 
 const BUILD_LIMIT: Duration = Duration::from_secs(1800);
@@ -897,15 +1170,33 @@ fn build(repo: &Path, new: &str, dir: &Path, bin: &Path, install: &Path, cargo: 
     let _ = git(repo, &["worktree", "remove", "--force", &dir.to_string_lossy()]); // a failed try's
     let _ = fs::remove_dir_all(dir);
     let _ = git(repo, &["worktree", "prune"]);
-    git(repo, &["worktree", "add", "--detach", "--force", "--quiet", &dir.to_string_lossy(), new])
-        .ok_or("git could not check it out")?;
-    let mut cmd = if cfg!(unix) { Command::new("nice") } else { Command::new(cargo) };
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "--force",
+            "--quiet",
+            &dir.to_string_lossy(),
+            new,
+        ],
+    )
+    .ok_or("git could not check it out")?;
+    let mut cmd = if cfg!(unix) {
+        Command::new("nice")
+    } else {
+        Command::new(cargo)
+    };
     if cfg!(unix) {
         cmd.args(["-n", "10"]).arg(cargo);
     }
     let target = install.join("target");
-    cmd.args(["build", "--release", "--locked", "--quiet", "--manifest-path"]).arg(dir.join("cli").join("Cargo.toml"))
-        .env("RINGO_COMMIT", new).env("RINGO_BUILD_HOME", dir).env("CARGO_TARGET_DIR", &target);
+    cmd.args(["build", "--release", "--locked", "--quiet", "--manifest-path"])
+        .arg(dir.join("cli").join("Cargo.toml"))
+        .env("RINGO_COMMIT", new)
+        .env("RINGO_BUILD_HOME", dir)
+        .env("CARGO_TARGET_DIR", &target);
     let log = install.join("build.log");
     match bounded(cmd, &log, BUILD_LIMIT) {
         Some(true) => {}
@@ -932,7 +1223,13 @@ pub fn install(exe: &Path, new: &Path) -> Result<(), String> {
     if fs::read(exe).ok() == fs::read(new).ok() {
         return Ok(());
     }
-    let say = |e: std::io::Error| format!("{} could not be replaced ({e}); {} is the new one", exe.display(), new.display());
+    let say = |e: std::io::Error| {
+        format!(
+            "{} could not be replaced ({e}); {} is the new one",
+            exe.display(),
+            new.display()
+        )
+    };
     let tmp = exe.with_extension(format!("new{}", std::process::id()));
     fs::copy(new, &tmp).map_err(say)?; // the permissions come with it
     // Asked onto disk before it takes the old one's place: a rename can outlive a power cut that the copied bytes do
@@ -956,10 +1253,19 @@ pub fn install(exe: &Path, new: &Path) -> Result<(), String> {
 /// Removes versions past the three newest that no open shell has used for three days: each open shell marks its own
 /// (`.used`) when it opens and at every hourly check.
 fn prune(repo: &Path, install: &Path) {
-    let age = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-    let mut versions: Vec<(SystemTime, PathBuf)> = fs::read_dir(install).into_iter().flatten().flatten()
+    let age = |p: &Path| {
+        fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+    };
+    let mut versions: Vec<(SystemTime, PathBuf)> = fs::read_dir(install)
+        .into_iter()
+        .flatten()
+        .flatten()
         .filter(|e| e.file_name().len() >= 40 && e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_hexdigit()))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
     versions.sort_by_key(|v| std::cmp::Reverse(v.0));
     for (_, dir) in versions.into_iter().skip(3) {
         if age(&dir.join(".used")).is_none_or(|a| a > Duration::from_secs(3 * DAY_S)) {
@@ -994,11 +1300,21 @@ pub fn releases_on() -> bool {
 
 /// `ringo.py release ARGS` from this Ringo's checkout: its JSON answer, or what it said went wrong.
 fn release(args: &[&str]) -> Result<serde_json::Value, String> {
-    let out = Command::new(ringo_cli::python()).arg(ringo_cli::ringo_home().join("ringo.py")).arg("release").args(args)
-        .stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    let out = Command::new(ringo_cli::python())
+        .arg(ringo_cli::ringo_home().join("ringo.py"))
+        .arg("release")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr);
-        return Err(said.lines().last().unwrap_or("it gave no reason").trim_start_matches("release: ").to_string());
+        return Err(said
+            .lines()
+            .last()
+            .unwrap_or("it gave no reason")
+            .trim_start_matches("release: ")
+            .to_string());
     }
     serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
 }
@@ -1025,15 +1341,36 @@ fn checked(answer: &serde_json::Value, full: bool) -> (String, Option<Release>) 
     match (answer["behind"].as_bool().unwrap_or(false), full) {
         (false, false) => (String::new(), None),
         (false, true) => ("  the pipelines run this Ringo's release already".into(), None),
-        (true, false) => ("  Ringo's pipelines (/review, /design, /research, /work) run an older release than this \
-                           Ringo · /update checks the new one, then asks you".into(), None),
-        (true, true) if answer["slower"].as_u64() != Some(0) => (format!(
-            "  the pipelines stay on {}: release {} was slower ({}), so it cannot go in", short("active"),
-            short("release"), text("reason")), None),
+        (true, false) => (
+            "  Ringo's pipelines (/review, /design, /research, /work) run an older release than this \
+                           Ringo · /update checks the new one, then asks you"
+                .into(),
+            None,
+        ),
+        (true, true) if answer["slower"].as_u64() != Some(0) => (
+            format!(
+                "  the pipelines stay on {}: release {} was slower ({}), so it cannot go in",
+                short("active"),
+                short("release"),
+                text("reason")
+            ),
+            None,
+        ),
         (true, true) => {
-            let ready = Release { id: text("release"), active: text("active"), suite: text("suite"), reason: text("reason") };
-            (format!("  the pipelines' new release {} is ready: {} · /update approve switches to it", short("release"),
-                     ready.reason), Some(ready))
+            let ready = Release {
+                id: text("release"),
+                active: text("active"),
+                suite: text("suite"),
+                reason: text("reason"),
+            };
+            (
+                format!(
+                    "  the pipelines' new release {} is ready: {} · /update approve switches to it",
+                    short("release"),
+                    ready.reason
+                ),
+                Some(ready),
+            )
         }
     }
 }
@@ -1041,13 +1378,35 @@ fn checked(answer: &serde_json::Value, full: bool) -> (String, Option<Release>) 
 /// `/update approve`: the checked release activated. The owner approves it, and the reason recorded for accepting
 /// an uncertain check is what the shell showed them before they did.
 pub fn approve(r: &Release) -> String {
-    let who = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "the owner".into());
-    let (by, why) = (format!("{who} with /update approve in the Ringo shell"),
-                     format!("Approved with /update approve in the Ringo shell after it showed: {}", r.reason));
-    match release(&["activate", "--release", &r.id, "--latency-report", &r.suite, "--approved-by", &by,
-                    "--expected-current", &r.active, "--accept-uncertain", &why]) {
-        Ok(_) => format!("  the pipelines run release {} from their next run; to go back: ringo release rollback \
-                          --expected-current {}", &r.id[..r.id.len().min(8)], r.id),
+    let who = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "the owner".into());
+    let (by, why) = (
+        format!("{who} with /update approve in the Ringo shell"),
+        format!(
+            "Approved with /update approve in the Ringo shell after it showed: {}",
+            r.reason
+        ),
+    );
+    match release(&[
+        "activate",
+        "--release",
+        &r.id,
+        "--latency-report",
+        &r.suite,
+        "--approved-by",
+        &by,
+        "--expected-current",
+        &r.active,
+        "--accept-uncertain",
+        &why,
+    ]) {
+        Ok(_) => format!(
+            "  the pipelines run release {} from their next run; to go back: ringo release rollback \
+                          --expected-current {}",
+            &r.id[..r.id.len().min(8)],
+            r.id
+        ),
         Err(e) => format!("  the pipelines were not switched: {e}"),
     }
 }
@@ -1056,7 +1415,10 @@ pub fn approve(r: &Release) -> String {
 fn build_error_tail(log: &Path) -> Option<String> {
     let text = fs::read_to_string(log).ok()?;
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let picked = lines.iter().rev().find(|l| l.starts_with("error[") || l.starts_with("error:"))
+    let picked = lines
+        .iter()
+        .rev()
+        .find(|l| l.starts_with("error[") || l.starts_with("error:"))
         .or_else(|| lines.last())?;
     Some(ringo_cli::parse::short(picked, 120))
 }
@@ -1069,7 +1431,13 @@ pub fn recent_changes(repo: &Path, from: &str, to: &str, max: usize) -> Vec<Stri
     let limit = max.to_string();
     let range = format!("{from}..{to}");
     git(repo, &["log", "--oneline", "--no-decorate", "-n", &limit, &range])
-        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -1081,7 +1449,11 @@ pub fn ringo_status(fetch_remote: bool) -> serde_json::Value {
     let commit = ringo_cli::COMMIT;
     let short_commit = &commit[..commit.len().min(7)];
     let head = git(&home, &["rev-parse", "HEAD"]);
-    let compare_from = if commit.is_empty() { head.as_deref().unwrap_or("") } else { commit };
+    let compare_from = if commit.is_empty() {
+        head.as_deref().unwrap_or("")
+    } else {
+        commit
+    };
     let dirty = git(&home, &["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
     let (mut release, mut behind_count, mut changes, mut error) = (None, 0u64, Vec::new(), None);
     let mut state = "unchecked";
@@ -1093,7 +1465,11 @@ pub fn ringo_status(fetch_remote: bool) -> serde_json::Value {
             }
             Ok(m) => {
                 let repo = history(&home, &install, &m.commit);
-                let rel = if compare_from.is_empty() { Relation::Unknown } else { relation(compare_from, &m.commit, &home, repo.as_deref()) };
+                let rel = if compare_from.is_empty() {
+                    Relation::Unknown
+                } else {
+                    relation(compare_from, &m.commit, &home, repo.as_deref())
+                };
                 state = match (rel, &repo) {
                     (Relation::Behind, _) => "behind",
                     (Relation::Ahead, _) => "ahead",
@@ -1102,7 +1478,8 @@ pub fn ringo_status(fetch_remote: bool) -> serde_json::Value {
                 };
                 if let (Relation::Behind, Some(repo)) = (rel, &repo) {
                     behind_count = git(repo, &["rev-list", "--count", &format!("{compare_from}..{}", m.commit)])
-                        .and_then(|c| c.parse().ok()).unwrap_or(0);
+                        .and_then(|c| c.parse().ok())
+                        .unwrap_or(0);
                     changes = recent_changes(repo, compare_from, &m.commit, 5);
                 }
                 release = Some(m.commit);
@@ -1130,13 +1507,20 @@ pub fn format_status(agents: &[Agent], state: &Path, force: bool, auto_update: b
     let mut out = Vec::new();
     let ver = r["version"].as_str().unwrap_or("0.1.0");
     let commit = r["commit"].as_str().unwrap_or("");
-    let commit_tag = if commit.is_empty() { String::new() } else { format!(" ({commit})") };
+    let commit_tag = if commit.is_empty() {
+        String::new()
+    } else {
+        format!(" ({commit})")
+    };
     let behind = r["behind_commits"].as_u64().unwrap_or(0);
     let release = r["release_commit"].as_str().unwrap_or("the release");
     let ringo_state = match (r["relation"].as_str().unwrap_or(""), r["error"].as_str()) {
         (_, Some(why)) => format!("update not checked: {why}"),
         ("behind", _) if behind > 0 => {
-            format!("update available -> {release} ({behind} new commit{})", if behind == 1 { "" } else { "s" })
+            format!(
+                "update available -> {release} ({behind} new commit{})",
+                if behind == 1 { "" } else { "s" }
+            )
         }
         ("behind", _) => format!("update available -> {release}"),
         ("diverged", _) => format!("release {release} is not on this build's branch (/update switches to it)"),
@@ -1144,8 +1528,10 @@ pub fn format_status(agents: &[Agent], state: &Path, force: bool, auto_update: b
         ("current" | "ahead", _) => "up to date".into(),
         _ => "not checked (/update checks)".into(),
     };
-    out.push(format!("  Ringo {ver}{commit_tag} · {ringo_state} · auto agent updates: {}",
-                     if auto_update { "on" } else { "off" }));
+    out.push(format!(
+        "  Ringo {ver}{commit_tag} · {ringo_state} · auto agent updates: {}",
+        if auto_update { "on" } else { "off" }
+    ));
     if let Some(items) = r["recent_changes"].as_array() {
         for item in items.iter().filter_map(|v| v.as_str()) {
             out.push(format!("    · {item}"));
@@ -1198,28 +1584,42 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
     while let Some(arg) = iter.next() {
         match arg.to_str() {
             Some("--check") => check_only = true,
-            Some("--json") => { check_only = true; json_out = true; }
+            Some("--json") => {
+                check_only = true;
+                json_out = true;
+            }
             Some("--agents-only") => agents_only = true,
             Some("--ringo-only") => ringo_only = true,
             Some("--auto") => match iter.next().and_then(|v| v.to_str()) {
-                Some("on") => {
-                    match crate::theme::set_setting("auto_update", serde_json::json!(true)) {
-                        Ok(()) => { println!("ringo: automatic agent updates enabled on shell startup"); return std::process::ExitCode::SUCCESS; }
-                        Err(e) => { eprintln!("ringo update: could not save setting: {e}"); return std::process::ExitCode::from(2); }
+                Some("on") => match crate::theme::set_setting("auto_update", serde_json::json!(true)) {
+                    Ok(()) => {
+                        println!("ringo: automatic agent updates enabled on shell startup");
+                        return std::process::ExitCode::SUCCESS;
                     }
-                }
-                Some("off") => {
-                    match crate::theme::set_setting("auto_update", serde_json::json!(false)) {
-                        Ok(()) => { println!("ringo: automatic agent updates disabled on shell startup"); return std::process::ExitCode::SUCCESS; }
-                        Err(e) => { eprintln!("ringo update: could not save setting: {e}"); return std::process::ExitCode::from(2); }
+                    Err(e) => {
+                        eprintln!("ringo update: could not save setting: {e}");
+                        return std::process::ExitCode::from(2);
                     }
-                }
+                },
+                Some("off") => match crate::theme::set_setting("auto_update", serde_json::json!(false)) {
+                    Ok(()) => {
+                        println!("ringo: automatic agent updates disabled on shell startup");
+                        return std::process::ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("ringo update: could not save setting: {e}");
+                        return std::process::ExitCode::from(2);
+                    }
+                },
                 _ => {
                     eprintln!("ringo update: --auto expects `on` or `off`");
                     return std::process::ExitCode::from(2);
                 }
+            },
+            Some("-h" | "--help") => {
+                print!("{UPDATE_USAGE}");
+                return std::process::ExitCode::SUCCESS;
             }
-            Some("-h" | "--help") => { print!("{UPDATE_USAGE}"); return std::process::ExitCode::SUCCESS; }
             other => {
                 eprintln!("ringo update: unknown argument {other:?}\n\n{UPDATE_USAGE}");
                 return std::process::ExitCode::from(2);
@@ -1230,24 +1630,42 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
         eprintln!("ringo update: --agents-only and --ringo-only cannot be combined");
         return std::process::ExitCode::from(2);
     }
-    let agents = ringo_cli::configured_agents().filter(|a| !a.is_empty()).unwrap_or_else(Agent::all);
+    let agents = ringo_cli::configured_agents()
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(Agent::all);
     let state = ringo_cli::state_root().join("engine-versions.json");
-    let auto = crate::theme::settings_all().get("auto_update").and_then(|v| v.as_bool()).unwrap_or(false);
+    let auto = crate::theme::settings_all()
+        .get("auto_update")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     if check_only {
         // a release that could not be read is a check that did not finish, not "up to date"
         let unchecked;
         if json_out {
-            let r = if agents_only { serde_json::Value::Null } else { ringo_status(true) };
+            let r = if agents_only {
+                serde_json::Value::Null
+            } else {
+                ringo_status(true)
+            };
             unchecked = r["error"].is_string();
-            let a = if ringo_only { Vec::new() } else { agent_statuses(&agents, &state, true) };
-            let payload = serde_json::json!({"ringo": r, "auto_update": auto, "agents": a, "releases_active": releases_on()});
+            let a = if ringo_only {
+                Vec::new()
+            } else {
+                agent_statuses(&agents, &state, true)
+            };
+            let payload =
+                serde_json::json!({"ringo": r, "auto_update": auto, "agents": a, "releases_active": releases_on()});
             println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
         } else {
             let text = format_status(&agents, &state, true, auto);
             unchecked = !agents_only && text.contains("update not checked:");
             println!("{text}");
         }
-        return if unchecked { std::process::ExitCode::FAILURE } else { std::process::ExitCode::SUCCESS };
+        return if unchecked {
+            std::process::ExitCode::FAILURE
+        } else {
+            std::process::ExitCode::SUCCESS
+        };
     }
     let mut any_failed = false;
     if !ringo_only {
@@ -1268,7 +1686,9 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
         }
     }
     if !agents_only {
-        let exe = std::env::current_exe().map(|e| fs::canonicalize(&e).unwrap_or(e)).unwrap_or_default();
+        let exe = std::env::current_exe()
+            .map(|e| fs::canonicalize(&e).unwrap_or(e))
+            .unwrap_or_default();
         match update_ringo_explicit(&exe) {
             Outcome::Staged(line, bin) => {
                 println!("{line}");
@@ -1294,7 +1714,11 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
             }
         }
     }
-    if any_failed { std::process::ExitCode::FAILURE } else { std::process::ExitCode::SUCCESS }
+    if any_failed {
+        std::process::ExitCode::FAILURE
+    } else {
+        std::process::ExitCode::SUCCESS
+    }
 }
 
 #[cfg(test)]
@@ -1306,20 +1730,45 @@ mod tests {
         use serde_json::json;
         let (a, b) = ("a".repeat(64), "b".repeat(64));
         // the opening check speaks only when the release is behind; /update always answers
-        assert_eq!(checked(&json!({"active": a, "behind": false}), false), (String::new(), None));
-        assert!(checked(&json!({"active": a, "behind": false}), true).0.contains("already"));
-        assert!(checked(&json!({"active": a, "behind": true}), false).0.contains("/update checks the new one"));
+        assert_eq!(
+            checked(&json!({"active": a, "behind": false}), false),
+            (String::new(), None)
+        );
+        assert!(
+            checked(&json!({"active": a, "behind": false}), true)
+                .0
+                .contains("already")
+        );
+        assert!(
+            checked(&json!({"active": a, "behind": true}), false)
+                .0
+                .contains("/update checks the new one")
+        );
         let measured = json!({"active": a, "behind": true, "release": b, "suite": "/s/suite.json", "slower": 0,
                               "negligible": 3, "uncertain": 6, "reason": "0 slower, 3 negligible, 6 uncertain"});
         let (line, ready) = checked(&measured, true);
-        assert!(line.contains("bbbbbbbb is ready: 0 slower, 3 negligible, 6 uncertain · /update approve"), "{line}");
-        assert_eq!(ready, Some(Release { id: b.clone(), active: a.clone(), suite: "/s/suite.json".into(),
-                                         reason: "0 slower, 3 negligible, 6 uncertain".into() }));
+        assert!(
+            line.contains("bbbbbbbb is ready: 0 slower, 3 negligible, 6 uncertain · /update approve"),
+            "{line}"
+        );
+        assert_eq!(
+            ready,
+            Some(Release {
+                id: b.clone(),
+                active: a.clone(),
+                suite: "/s/suite.json".into(),
+                reason: "0 slower, 3 negligible, 6 uncertain".into()
+            })
+        );
         let slower = json!({"active": a, "behind": true, "release": b, "slower": 1, "reason": "1 slower"});
         let (line, ready) = checked(&slower, true);
         assert!(line.contains("stay on aaaaaaaa") && ready.is_none(), "{line}");
         // an answer that does not say how many were slower is not offered
-        assert!(checked(&json!({"active": a, "behind": true, "release": b}), true).1.is_none());
+        assert!(
+            checked(&json!({"active": a, "behind": true, "release": b}), true)
+                .1
+                .is_none()
+        );
     }
 
     #[cfg(unix)]
@@ -1328,10 +1777,23 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("ringo-self-update-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let (origin, home, install, exe) = (dir.join("origin"), dir.join("home"), dir.join("install"), dir.join("bin/ringo"));
+        let (origin, home, install, exe) = (
+            dir.join("origin"),
+            dir.join("home"),
+            dir.join("install"),
+            dir.join("bin/ringo"),
+        );
         let run = |at: &Path, args: &[&str]| {
-            let ok = Command::new("git").arg("-C").arg(at).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args)
-                .stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success();
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(at)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
             assert!(ok, "git {args:?}");
         };
         let commit = |at: &Path, text: &str| {
@@ -1349,35 +1811,79 @@ mod tests {
         fs::write(&exe, "old").unwrap();
         // a cargo that "builds" a binary naming the commit and home it was given, and counts its builds
         let cargo = dir.join("cargo");
-        fs::write(&cargo, format!("#!/bin/sh\necho x >> '{}/builds'\nmkdir -p \"$CARGO_TARGET_DIR/release\"\n\
-            printf 'new %s %s' \"$RINGO_COMMIT\" \"$RINGO_BUILD_HOME\" > \"$CARGO_TARGET_DIR/release/ringo\"\n", dir.display())).unwrap();
+        fs::write(
+            &cargo,
+            format!(
+                "#!/bin/sh\necho x >> '{}/builds'\nmkdir -p \"$CARGO_TARGET_DIR/release\"\n\
+            printf 'new %s %s' \"$RINGO_COMMIT\" \"$RINGO_BUILD_HOME\" > \"$CARGO_TARGET_DIR/release/ringo\"\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
         fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
         let release_dir = dir.join("release");
         fs::create_dir_all(&release_dir).unwrap();
-        let publish = |sha: &str| fs::write(release_dir.join("manifest.json"),
-            serde_json::json!({"tag":"latest", "commit":sha, "assets":{}}).to_string()).unwrap();
+        let publish = |sha: &str| {
+            fs::write(
+                release_dir.join("manifest.json"),
+                serde_json::json!({"tag":"latest", "commit":sha, "assets":{}}).to_string(),
+            )
+            .unwrap()
+        };
         publish(&b);
         let base_url = format!("file://{}", release_dir.display());
-        let update = |commit: &str| update_to_release(commit, &home, &install, &base_url, None, cargo.as_os_str(), false, None);
-        let builds = || fs::read_to_string(dir.join("builds")).map(|t| t.lines().count()).unwrap_or(0);
+        let update =
+            |commit: &str| update_to_release(commit, &home, &install, &base_url, None, cargo.as_os_str(), false, None);
+        let builds = || {
+            fs::read_to_string(dir.join("builds"))
+                .map(|t| t.lines().count())
+                .unwrap_or(0)
+        };
 
-        let said = format!("  Ringo updated to {} (1 new change) (built from source: no prebuilt for this platform) · /restart to apply", &b[..7]);
-        let Outcome::Staged(line, bin) = update(&a) else { panic!("not staged") };
+        let said = format!(
+            "  Ringo updated to {} (1 new change) (built from source: no prebuilt for this platform) · /restart to apply",
+            &b[..7]
+        );
+        let Outcome::Staged(line, bin) = update(&a) else {
+            panic!("not staged")
+        };
         assert_eq!(line, said);
-        assert_eq!(fs::read_to_string(&bin).unwrap(), format!("new {b} {}", install.join(&b).display()),
-                   "the version's own binary, whose prompts are its own version's");
+        assert_eq!(
+            fs::read_to_string(&bin).unwrap(),
+            format!("new {b} {}", install.join(&b).display()),
+            "the version's own binary, whose prompts are its own version's"
+        );
         assert_eq!(fs::read_to_string(install.join(&b).join("a.txt")).unwrap(), "two");
-        assert_eq!(fs::read_to_string(&exe).unwrap(), "old", "an open shell keeps its version until it ends");
-        assert_eq!(update(&a), Outcome::Staged(said, bin.clone()), "said again (the shell shows a line once)");
+        assert_eq!(
+            fs::read_to_string(&exe).unwrap(),
+            "old",
+            "an open shell keeps its version until it ends"
+        );
+        assert_eq!(
+            update(&a),
+            Outcome::Staged(said, bin.clone()),
+            "said again (the shell shows a line once)"
+        );
         assert_eq!(builds(), 1, "a version is built once");
         super::install(&exe, &bin).unwrap();
-        assert_eq!(fs::read(&exe).unwrap(), fs::read(&bin).unwrap(), "in place when the shell ends");
+        assert_eq!(
+            fs::read(&exe).unwrap(),
+            fs::read(&bin).unwrap(),
+            "in place when the shell ends"
+        );
         assert_eq!(update(&b), Outcome::Current, "up to date");
-        assert_eq!(fs::read_to_string(home.join("a.txt")).unwrap(), "one", "the owner's checkout is never written");
+        assert_eq!(
+            fs::read_to_string(home.join("a.txt")).unwrap(),
+            "one",
+            "the owner's checkout is never written"
+        );
 
         fs::create_dir(install.join("build.lock")).unwrap();
         let c = commit(&origin, "three");
-        assert!(matches!(update(&a), Outcome::Staged(_, _)), "unpublished main is ignored");
+        assert!(
+            matches!(update(&a), Outcome::Staged(_, _)),
+            "unpublished main is ignored"
+        );
         publish(&c);
         assert!(matches!(update(&a), Outcome::Failed(s) if s.contains("another Ringo shell")));
         fs::remove_dir(install.join("build.lock")).unwrap();
@@ -1385,30 +1891,72 @@ mod tests {
 
         // Background check does not silently overwrite a dev/branch build, and tells how to update
         let (built, out) = (builds(), format!("  Ringo {} is out", &c[..7]));
-        let how = format!("run /update to switch to it, or git pull in {}, then cargo install --path cli there", home.display());
+        let how = format!(
+            "run /update to switch to it, or git pull in {}, then cargo install --path cli there",
+            home.display()
+        );
         let told = |commit: &str, yours: Option<&str>| {
-            let Outcome::Available(line) = update_to_release(commit, &home, &install, &base_url, None, cargo.as_os_str(), false, yours) else { panic!("not available") };
+            let Outcome::Available(line) = update_to_release(
+                commit,
+                &home,
+                &install,
+                &base_url,
+                None,
+                cargo.as_os_str(),
+                false,
+                yours,
+            ) else {
+                panic!("not available")
+            };
             assert!(line.ends_with(&how), "{line}");
             line
         };
         fs::write(home.join("a.txt"), "mine").unwrap();
-        assert_eq!(told(&a, None), format!("{out} (2 new changes). This build does not update itself (its checkout has changes of its own): {how}"));
+        assert_eq!(
+            told(&a, None),
+            format!(
+                "{out} (2 new changes). This build does not update itself (its checkout has changes of its own): {how}"
+            )
+        );
         assert!(told(&a, Some("RINGO_HOME is set")).contains("(RINGO_HOME is set)"));
         let d = commit(&home, "mine");
-        assert_eq!(told(&d, None), format!("{out}. This build does not update itself (it is from a commit that is not on main): {how}"));
-        assert!(told(&a, None).contains("(2 new changes). This build does not update itself (its checkout has moved on since it was built)"));
-        assert!(told("", None).contains("(it was built with changes of its own)"), "a build with no commit is compared from its checkout");
+        assert_eq!(
+            told(&d, None),
+            format!("{out}. This build does not update itself (it is from a commit that is not on main): {how}")
+        );
+        assert!(told(&a, None).contains(
+            "(2 new changes). This build does not update itself (its checkout has moved on since it was built)"
+        ));
+        assert!(
+            told("", None).contains("(it was built with changes of its own)"),
+            "a build with no commit is compared from its checkout"
+        );
         assert_eq!(builds(), built, "none of them is built on background check");
         // Explicit /update (force=true) switches even a branch build to latest main without touching home
-        let Outcome::Staged(forced_line, forced_bin) = update_to_release(&d, &home, &install, &base_url, None, cargo.as_os_str(), true, None) else { panic!("not staged") };
+        let Outcome::Staged(forced_line, forced_bin) =
+            update_to_release(&d, &home, &install, &base_url, None, cargo.as_os_str(), true, None)
+        else {
+            panic!("not staged")
+        };
         assert!(forced_line.contains(&c[..7]) && forced_bin.is_file(), "{forced_line}");
         // a branch that already holds main's newest lacks nothing, and neither does a build at main's newest
         run(&home, &["fetch", "-q", "origin"]);
         run(&home, &["reset", "-q", "--hard", "origin/main"]);
-        assert_eq!(update(""), Outcome::Current, "at main's newest, with no commit of its own");
+        assert_eq!(
+            update(""),
+            Outcome::Current,
+            "at main's newest, with no commit of its own"
+        );
         let e = commit(&home, "ahead");
-        assert_eq!((update(&e), update("")), (Outcome::Current, Outcome::Current), "ahead of main with all of main in it");
-        assert_eq!(update_to_release(&e, &home, &install, &base_url, None, cargo.as_os_str(), true, None), Outcome::Current);
+        assert_eq!(
+            (update(&e), update("")),
+            (Outcome::Current, Outcome::Current),
+            "ahead of main with all of main in it"
+        );
+        assert_eq!(
+            update_to_release(&e, &home, &install, &base_url, None, cargo.as_os_str(), true, None),
+            Outcome::Current
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1434,15 +1982,28 @@ mod tests {
         let (feed, update) = at(claude, "/opt/homebrew/Caskroom/claude-code/2.1.314/claude");
         assert_eq!(feed, "https://formulae.brew.sh/api/cask/claude-code.json");
         assert_eq!(update.command, "brew upgrade --cask claude-code");
-        assert_eq!(at(codex, "/opt/homebrew/Cellar/codex/0.165.0/bin/codex").1.command, "brew upgrade codex");
-        assert_eq!(at(codex, "/usr/local/lib/node_modules/@openai/codex/bin/codex.js").1.command,
-                   "npm install -g @openai/codex@latest");
+        assert_eq!(
+            at(codex, "/opt/homebrew/Cellar/codex/0.165.0/bin/codex").1.command,
+            "brew upgrade codex"
+        );
+        assert_eq!(
+            at(codex, "/usr/local/lib/node_modules/@openai/codex/bin/codex.js")
+                .1
+                .command,
+            "npm install -g @openai/codex@latest"
+        );
         let shim = at(codex, r"C:\Users\u\AppData\Roaming\npm\codex.cmd");
         assert_eq!(shim.1.command, "npm install -g @openai/codex@latest");
-        assert_eq!(pinned_update(&shim.1, "0.169.0").as_deref(), Some("npm install -g @openai/codex@0.169.0"));
+        assert_eq!(
+            pinned_update(&shim.1, "0.169.0").as_deref(),
+            Some("npm install -g @openai/codex@0.169.0")
+        );
         assert_eq!(pinned_update(&shim.1, "0.168.0"), None);
         assert_eq!(pinned_update(&shim.1, "0.999.0"), None);
-        assert_eq!(at(claude, "/Users/u/.local/share/claude/versions/2.1.314").1.command, "claude update");
+        assert_eq!(
+            at(claude, "/Users/u/.local/share/claude/versions/2.1.314").1.command,
+            "claude update"
+        );
         let native = at(codex, "/Users/u/.local/bin/codex").1;
         assert!(native.command.contains("chatgpt.com/codex/install") && pinned_update(&native, "0.169.0").is_none());
         assert!(source(Agent::from_name("grok").unwrap(), Path::new("/usr/local/bin/grok")).is_none());
@@ -1474,7 +2035,14 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let (bin, calls) = (dir.join("codex"), dir.join("calls"));
         let write = |version: &str| {
-            fs::write(&bin, format!("#!/bin/sh\necho x >> '{}'\necho 'codex-cli {version}'\n", calls.display())).unwrap();
+            fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\necho x >> '{}'\necho 'codex-cli {version}'\n",
+                    calls.display()
+                ),
+            )
+            .unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         };
         let probes = || fs::read_to_string(&calls).map(|t| t.lines().count()).unwrap_or(0);
@@ -1510,8 +2078,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ringo-err-tail-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let log = dir.join("build.log");
-        fs::write(&log, "Compiling ringo-cli\nerror[E0425]: cannot find value `x`\nhelp: try `y`\n").unwrap();
-        assert_eq!(build_error_tail(&log).as_deref(), Some("error[E0425]: cannot find value `x`"));
+        fs::write(
+            &log,
+            "Compiling ringo-cli\nerror[E0425]: cannot find value `x`\nhelp: try `y`\n",
+        )
+        .unwrap();
+        assert_eq!(
+            build_error_tail(&log).as_deref(),
+            Some("error[E0425]: cannot find value `x`")
+        );
         fs::write(&log, "line one\nlast useful line\n").unwrap();
         assert_eq!(build_error_tail(&log).as_deref(), Some("last useful line"));
         let _ = fs::remove_dir_all(dir);
@@ -1521,16 +2096,32 @@ mod tests {
     fn a_token_goes_only_to_github_over_https_and_never_in_arguments() {
         // SAFETY: tests in this module that read these variables run in this one test
         unsafe { std::env::set_var("GITHUB_TOKEN", "ghp_secret\"x") };
-        assert_eq!(token_for("https://github.com/o/r/releases/download/latest/manifest.json").as_deref(), Some("ghp_secret\"x"));
+        assert_eq!(
+            token_for("https://github.com/o/r/releases/download/latest/manifest.json").as_deref(),
+            Some("ghp_secret\"x")
+        );
         assert!(token_for("https://api.github.com/repos/o/r").is_some());
-        for url in ["http://github.com/o/r", "https://evil.example/github.com/", "https://github.com@evil.example/x",
-                    "https://github.com.evil.example/x", "https://github.com:8443/x", "file:///tmp/x"] {
+        for url in [
+            "http://github.com/o/r",
+            "https://evil.example/github.com/",
+            "https://github.com@evil.example/x",
+            "https://github.com.evil.example/x",
+            "https://github.com:8443/x",
+            "file:///tmp/x",
+        ] {
             assert_eq!(token_for(url), None, "{url}");
         }
-        assert_eq!(curl_token_config("ghp_secret\"x\n"), "header = \"Authorization: Bearer ghp_secret\\\"x\"\n");
+        assert_eq!(
+            curl_token_config("ghp_secret\"x\n"),
+            "header = \"Authorization: Bearer ghp_secret\\\"x\"\n"
+        );
         unsafe { std::env::remove_var("GITHUB_TOKEN") };
         assert_eq!(token_for("https://github.com/o/r"), None, "no token set");
-        assert_eq!(fetch_url_bytes("http://127.0.0.1:9/manifest.json", 1), None, "plain http is never fetched");
+        assert_eq!(
+            fetch_url_bytes("http://127.0.0.1:9/manifest.json", 1),
+            None,
+            "plain http is never fetched"
+        );
     }
 
     #[test]
@@ -1549,59 +2140,173 @@ mod tests {
     fn prebuilt_release_updater_verifies_sha256_extracts_and_installs_atomically() {
         let dir = std::env::temp_dir().join(format!("ringo-prebuilt-update-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let (release_dir, payload_dir, install, exe) = (dir.join("rel"), dir.join("payload"), dir.join("install"), dir.join("bin/ringo"));
+        let (release_dir, payload_dir, install, exe) = (
+            dir.join("rel"),
+            dir.join("payload"),
+            dir.join("install"),
+            dir.join("bin/ringo"),
+        );
         fs::create_dir_all(&release_dir).unwrap();
         fs::create_dir_all(&payload_dir).unwrap();
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::write(&exe, b"old-binary").unwrap();
         fs::write(payload_dir.join("ringo"), b"#!/bin/sh\necho new-prebuilt-ringo\n").unwrap();
 
-        assert!(Command::new("git").args(["init", "-q"]).arg(&dir).status().unwrap().success());
-        assert!(Command::new("git").arg("-C").arg(&dir).args(["remote", "add", "origin"]).arg(dir.join("missing-origin")).status().unwrap().success());
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["remote", "add", "origin"])
+                .arg(dir.join("missing-origin"))
+                .status()
+                .unwrap()
+                .success()
+        );
         fs::write(payload_dir.join("ringo.py"), "# runtime").unwrap();
         fs::create_dir(payload_dir.join("prompts")).unwrap();
         fs::create_dir(payload_dir.join("plans")).unwrap();
         let target = "aarch64-apple-darwin";
         let asset_name = format!("ringo-{target}.tar.gz");
         let archive = release_dir.join(&asset_name);
-        let ok = Command::new("tar").args(["-czf"]).arg(&archive).arg("-C").arg(&payload_dir).arg(".")
-            .status().unwrap().success();
+        let ok = Command::new("tar")
+            .args(["-czf"])
+            .arg(&archive)
+            .arg("-C")
+            .arg(&payload_dir)
+            .arg(".")
+            .status()
+            .unwrap()
+            .success();
         assert!(ok, "tar archive creation");
         let good_sha = sha256_hex(&fs::read(&archive).unwrap());
         let new_commit = "1c9c856786962e50417e9037cdc112c29b0d0f49";
         let write_manifest = |sha: &str| {
             let mut assets = HashMap::new();
-            assets.insert(target.to_string(), ReleaseAsset { name: asset_name.clone(), sha256: sha.to_string() });
-            let manifest = ReleaseManifest { tag: "latest".into(), commit: new_commit.into(), assets };
-            fs::write(release_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            assets.insert(
+                target.to_string(),
+                ReleaseAsset {
+                    name: asset_name.clone(),
+                    sha256: sha.to_string(),
+                },
+            );
+            let manifest = ReleaseManifest {
+                tag: "latest".into(),
+                commit: new_commit.into(),
+                assets,
+            };
+            fs::write(
+                release_dir.join("manifest.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
         };
         let base_url = format!("file://{}", release_dir.display());
 
         // 1. Tampered / mismatched SHA-256 must be rejected before extraction.
         write_manifest(&"0".repeat(64));
-        let Outcome::Failed(bad_line) = update_to_release("aaaaaaa", &dir, &install, &base_url, Some(target), OsStr::new("cargo"), true, None) else { panic!("checksum not rejected") };
+        let Outcome::Failed(bad_line) = update_to_release(
+            "aaaaaaa",
+            &dir,
+            &install,
+            &base_url,
+            Some(target),
+            OsStr::new("cargo"),
+            true,
+            None,
+        ) else {
+            panic!("checksum not rejected")
+        };
         assert!(bad_line.contains("SHA-256 checksum mismatch"), "{bad_line}");
         assert!(!install.join(new_commit).join("ringo").exists());
 
         // 2. Background check on a dev build (RINGO_HOME set) notifies without overwriting.
         write_manifest(&good_sha);
-        let Outcome::Available(dev_line) = update_to_release("aaaaaaa", &dir, &install, &base_url, Some(target), OsStr::new("cargo"), false, Some("RINGO_HOME is set")) else { panic!("not available") };
+        let Outcome::Available(dev_line) = update_to_release(
+            "aaaaaaa",
+            &dir,
+            &install,
+            &base_url,
+            Some(target),
+            OsStr::new("cargo"),
+            false,
+            Some("RINGO_HOME is set"),
+        ) else {
+            panic!("not available")
+        };
         assert!(dev_line.contains("run /update to switch to it"), "{dev_line}");
 
         // 3. Explicit /update downloads, verifies SHA-256, extracts, and stages the binary.
-        let Outcome::Staged(ok_line, staged) = update_to_release("aaaaaaa", &dir, &install, &base_url, Some(target), OsStr::new("cargo"), true, Some("RINGO_HOME is set")) else { panic!("not staged") };
-        assert!(ok_line.contains("1c9c856") && ok_line.contains("SHA-256 verified"), "{ok_line}");
+        let Outcome::Staged(ok_line, staged) = update_to_release(
+            "aaaaaaa",
+            &dir,
+            &install,
+            &base_url,
+            Some(target),
+            OsStr::new("cargo"),
+            true,
+            Some("RINGO_HOME is set"),
+        ) else {
+            panic!("not staged")
+        };
+        assert!(
+            ok_line.contains("1c9c856") && ok_line.contains("SHA-256 verified"),
+            "{ok_line}"
+        );
         assert_eq!(fs::read(&staged).unwrap(), b"#!/bin/sh\necho new-prebuilt-ringo\n");
 
         // 4. Atomic install swaps the binary in place; subsequent check at same commit returns None.
         super::install(&exe, &staged).unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"#!/bin/sh\necho new-prebuilt-ringo\n");
-        assert_eq!(update_to_release(new_commit, &dir, &install, &base_url, Some(target), OsStr::new("cargo"), true, None), Outcome::Current);
+        assert_eq!(
+            update_to_release(
+                new_commit,
+                &dir,
+                &install,
+                &base_url,
+                Some(target),
+                OsStr::new("cargo"),
+                true,
+                None
+            ),
+            Outcome::Current
+        );
         fs::write(&staged, "tampered").unwrap();
-        assert!(matches!(update_to_release("aaaaaaa", &dir, &install, &base_url, Some(target), OsStr::new("cargo"), true, None), Outcome::Staged(..)));
+        assert!(matches!(
+            update_to_release(
+                "aaaaaaa",
+                &dir,
+                &install,
+                &base_url,
+                Some(target),
+                OsStr::new("cargo"),
+                true,
+                None
+            ),
+            Outcome::Staged(..)
+        ));
         assert_eq!(fs::read(&staged).unwrap(), fs::read(&exe).unwrap());
         fs::remove_file(release_dir.join("manifest.json")).unwrap();
-        assert!(matches!(update_to_release(new_commit, &dir, &install, &base_url, Some(target), OsStr::new("cargo"), true, None), Outcome::Failed(_)));
+        assert!(matches!(
+            update_to_release(
+                new_commit,
+                &dir,
+                &install,
+                &base_url,
+                Some(target),
+                OsStr::new("cargo"),
+                true,
+                None
+            ),
+            Outcome::Failed(_)
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 }
