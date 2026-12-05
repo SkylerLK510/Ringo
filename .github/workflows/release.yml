@@ -14,6 +14,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+    permissions:
+      contents: read
+
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -82,7 +87,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [tests, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
