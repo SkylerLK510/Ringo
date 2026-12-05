@@ -26,7 +26,7 @@ Interactive shell:
 Subscriptions, access & updates:
   ringo setup               connect, re-sign in, or remove coding agents (claude, codex, agy, grok)
   ringo connect             manage connected services (GitHub, Git, ClickUp...) and web access (yes/no)
-  ringo env                 manage local, SSH, Docker/Podman, and cloud workspace targets (--json, add, probe)
+  ringo env                 manage workspace targets for prompt context (--json, add, probe)
   ringo doctor | status     check connected subscriptions, billing hygiene, Python/git & limits (--json, --limits)
   ringo update              check and apply updates for Ringo, connected agents & pipelines (--check, --json, --auto on|off)
 
@@ -323,7 +323,7 @@ fn run_env_cli(args: &[OsString]) -> ExitCode {
     let strs: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     if strs.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "ringo env — manage local, SSH, Docker/Podman, and cloud workspace targets\n\n\
+            "ringo env — manage workspace targets for prompt context\n\n\
              Usage:\n  \
              ringo env                              list active, saved, and auto-discovered workspaces\n  \
              ringo env --json                       print machine-readable JSON for ADE/IDE target pickers\n  \
@@ -334,6 +334,10 @@ fn run_env_cli(args: &[OsString]) -> ExitCode {
              ringo env probe [NAME]                 check workspace availability"
         );
         return ExitCode::SUCCESS;
+    }
+    if strs.first().is_some_and(|arg| matches!(arg.to_ascii_lowercase().as_str(), "use" | "open" | "connect" | "local")) {
+        eprintln!("ringo env: select prompt context inside the shell with /env use NAME or /env local");
+        return ExitCode::from(2);
     }
     let repo = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let state = ringo_cli::state_root();

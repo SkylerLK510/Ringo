@@ -83,3 +83,11 @@ fn child_can_request_exact_help_or_version() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("refusing recursive execution"));
     }
 }
+
+#[test]
+fn standalone_environment_selection_directs_users_to_the_shell() {
+    let out = Command::new(env!("CARGO_BIN_EXE_ringo")).args(["env", "use", "remote"])
+        .env_remove("RINGO_CHILD").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("/env use NAME"));
+}

@@ -115,7 +115,7 @@ impl WorkspaceTarget {
             return String::new();
         }
         let mut lines = vec![format!(
-            "[Active Workspace Target: {} ({})]",
+            "[Workspace context: {} ({})]",
             self.name,
             self.summary()
         )];
@@ -435,7 +435,7 @@ pub fn parse_add_args(words: &[&str]) -> Result<WorkspaceTarget, String> {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ProbeResult {
-    pub reachable: bool,
+    pub reachable: Option<bool>,
     pub detail: String,
 }
 
@@ -446,7 +446,7 @@ pub fn probe_target(target: &WorkspaceTarget) -> ProbeResult {
         TargetKind::Local { path } => {
             let ok = Path::new(path).is_dir();
             ProbeResult {
-                reachable: ok,
+                reachable: Some(ok),
                 detail: if ok { format!("local directory ready: {path}") } else { format!("path not found: {path}") },
             }
         }
@@ -460,25 +460,25 @@ pub fn probe_target(target: &WorkspaceTarget) -> ProbeResult {
                 Ok(o) if o.status.success() => {
                     let state = String::from_utf8_lossy(&o.stdout).trim().to_string();
                     ProbeResult {
-                        reachable: state == "running",
+                        reachable: Some(state == "running"),
                         detail: format!("{runtime} container `{container}` state: {state}"),
                     }
                 }
-                Ok(o) => ProbeResult { reachable: false, detail: String::from_utf8_lossy(&o.stderr).trim().to_string() },
-                Err(e) => ProbeResult { reachable: false, detail: format!("{runtime} not runnable: {e}") },
+                Ok(o) => ProbeResult { reachable: Some(false), detail: String::from_utf8_lossy(&o.stderr).trim().to_string() },
+                Err(e) => ProbeResult { reachable: Some(false), detail: format!("{runtime} not runnable: {e}") },
             }
         }
         TargetKind::Ssh { host, user, port, path, .. } => {
             let who = user.as_deref().map(|u| format!("{u}@")).unwrap_or_default();
             let p = port.map(|n| format!(":{n}")).unwrap_or_default();
             ProbeResult {
-                reachable: true,
-                detail: format!("SSH target configured: {who}{host}{p} (dir: {path})"),
+                reachable: None,
+                detail: format!("SSH target configured: {who}{host}{p} (dir: {path}); reachability unknown"),
             }
         }
         TargetKind::Cloud { provider, endpoint, .. } => ProbeResult {
-            reachable: true,
-            detail: format!("cloud target configured: {provider} ({endpoint})"),
+            reachable: None,
+            detail: format!("cloud target configured: {provider} ({endpoint}); reachability unknown"),
         },
     }
 }
@@ -525,8 +525,8 @@ pub fn format_dashboard(
 ) -> String {
     let mut lines = Vec::new();
     match active {
-        Some(t) => lines.push(format!("  Active workspace: {} ({})", t.name, t.summary())),
-        None => lines.push(format!("  Active workspace: local ({})", repo.display())),
+        Some(t) => lines.push(format!("  Workspace prompt context: {} ({})", t.name, t.summary())),
+        None => lines.push(format!("  Workspace prompt context: local ({})", repo.display())),
     }
     if let Some(ssh) = &discovered.inside_ssh {
         lines.push(format!("  Current shell:    running inside SSH ({ssh})"));
@@ -564,7 +564,7 @@ pub fn format_dashboard(
             lines.push(format!("    · {:<16} {user}{host}", s.alias));
         }
     }
-    lines.push(String::new());
+    lines.push("\n  Agents run in their local folder or worktree.".into());
     lines.push("  Commands: /env use NAME · /env local · /env add ... · /env remove NAME · /env probe [NAME]".into());
     lines.join("\n")
 }
@@ -585,18 +585,18 @@ pub fn handle_command(
     match words[0].to_ascii_lowercase().as_str() {
         "local" => {
             *active = None;
-            Ok(format!("  Switched active workspace to local ({})", repo.display()))
+            Ok(format!("  Using local workspace prompt context ({})", repo.display()))
         }
         "use" | "open" | "connect" => {
             let name = words.get(1).copied().ok_or("usage: /env use <name> (or `/env local`)")?;
             if name.eq_ignore_ascii_case("local") {
                 *active = None;
-                return Ok(format!("  Switched active workspace to local ({})", repo.display()));
+                return Ok(format!("  Using local workspace prompt context ({})", repo.display()));
             }
             let discovered = discover();
             let target = resolve_target(name, &store, &discovered)
                 .ok_or_else(|| format!("workspace `{name}` not found in saved targets or running containers; run `/env` to list"))?;
-            let msg = format!("  Active workspace: {} ({})", target.name, target.summary());
+            let msg = format!("  Workspace prompt context: {} ({})", target.name, target.summary());
             *active = Some(target);
             Ok(msg)
         }
@@ -633,7 +633,11 @@ pub fn handle_command(
                 WorkspaceTarget { name: "local".into(), kind: TargetKind::Local { path: repo.display().to_string() }, local_url: None, notes: None }
             };
             let res = probe_target(&target);
-            let icon = if res.reachable { "✓" } else { "✗" };
+            let icon = match res.reachable {
+                Some(true) => "✓",
+                Some(false) => "✗",
+                None => "?",
+            };
             Ok(format!("  {icon} {} ({}) — {}", target.name, target.summary(), res.detail))
         }
         other => Err(format!("unknown /env subcommand `{other}`; try `/env`, `/env use NAME`, `/env local`, `/env add ...`, or `/env probe`")),
