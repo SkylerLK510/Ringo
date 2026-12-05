@@ -48,7 +48,7 @@ jobs:
         shell: bash
         env:
           RINGO_COMMIT: ${{ github.sha }}
-          RINGO_BUILD_HOME: ''
+          RINGO_BUILD_HOME: '@release'
         run: cargo build --release --locked --manifest-path cli/Cargo.toml
       - name: Package archive and SHA-256
         shell: bash
@@ -58,7 +58,7 @@ jobs:
           BIN: ${{ matrix.bin }}
         run: |
           python - <<'PY'
-          import hashlib, json, os, pathlib, tarfile, zipfile
+          import hashlib, json, os, pathlib, subprocess, tarfile, tempfile, zipfile
 
           target = os.environ["TARGET"]
           ext = os.environ["EXT"]
@@ -68,12 +68,37 @@ jobs:
           dist.mkdir(parents=True, exist_ok=True)
           asset = dist / f"ringo-{target}.{ext}"
 
+          tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "*.py",
+                                             "prompts/", "plans/", "local_worker/"])
+          runtime = [pathlib.Path(os.fsdecode(name)) for name in tracked.split(b"\0") if name]
+          runtime = [p for p in runtime if len(p.parts) == 1 or
+                     p.parts[0] in {"prompts", "plans", "local_worker"}]
+          members = [(src, bin_name), *((p, p.as_posix()) for p in runtime)]
           if ext == "tar.gz":
               with tarfile.open(asset, "w:gz") as tf:
-                  tf.add(src, arcname=bin_name)
+                  for path, name in members:
+                      tf.add(path, arcname=name)
           else:
               with zipfile.ZipFile(asset, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                  zf.write(src, arcname=bin_name)
+                  for path, name in members:
+                      zf.write(path, arcname=name)
+
+          with tempfile.TemporaryDirectory(prefix="ringo-bundle-") as tmp:
+              root = pathlib.Path(tmp)
+              bundle = root / "bundle"
+              if ext == "tar.gz":
+                  with tarfile.open(asset) as tf:
+                      tf.extractall(bundle)
+              else:
+                  with zipfile.ZipFile(asset) as zf:
+                      zf.extractall(bundle)
+              env = dict(os.environ, HOME=tmp, RINGO_RELEASE_HOME=str(root / "state"))
+              env.pop("RINGO_HOME", None)
+              exe = bundle / bin_name
+              version = subprocess.check_output([exe, "--version"], cwd=root, env=env, text=True)
+              assert os.environ["GITHUB_SHA"][:7] in version, version
+              subprocess.run([exe, "review", "--help"], cwd=root, env=env, check=True)
+              subprocess.run([exe, "release", "--help"], cwd=root, env=env, check=True)
 
           digest = hashlib.sha256(asset.read_bytes()).hexdigest()
           meta = {"target": target, "name": asset.name, "sha256": digest}
