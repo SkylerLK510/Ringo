@@ -153,6 +153,7 @@ pub const STEER_ID: u64 = 100;
 
 pub struct Parser {
     style: Style,
+    line_number: usize,
     reply: String,
     failure: Option<String>,
     completed: u32,
@@ -428,7 +429,7 @@ impl Parser {
     }
 
     pub fn new(style: Style) -> Parser {
-        Parser { style, reply: String::new(), failure: None, completed: 0, subagents: Vec::new(), calls: Vec::new(),
+        Parser { style, line_number: 0, reply: String::new(), failure: None, completed: 0, subagents: Vec::new(), calls: Vec::new(),
                  seen: Vec::new(), compacted: false, refused: false, turn: None, thread: String::new(), usage: Value::Null,
                  writes: Vec::new(), counted: false, steered: 0, answered: false, heard: false, writing: None,
                  total: Tokens::default(), turn_id: String::new(), init: false, sends_turn: false, turn_sent: false,
@@ -509,6 +510,7 @@ impl Parser {
     /// against now, so a test says what time it is.
     pub fn line_at(&mut self, line: &str, clock: Clock) -> Vec<Note> {
         self.clock = clock;
+        self.line_number += 1;
         if line.trim().is_empty() {
             return Vec::new();
         }
@@ -520,7 +522,19 @@ impl Parser {
         let event: Value = match serde_json::from_str(line) {
             Ok(v @ Value::Object(_)) => v,
             _ if self.style == Style::Trace => return Vec::new(), // a record still being written: read it later
-            _ => return self.fail("a line that is not a JSON event".into()),
+            _ => {
+                const PREVIEW_CHARS: usize = 96;
+                let mut chars = line.chars();
+                let preview: String = chars.by_ref().take(PREVIEW_CHARS).flat_map(char::escape_default).collect();
+                let suffix = if chars.next().is_some() { "…" } else { "" };
+                let adapter = match self.style {
+                    Style::Claude => "claude",
+                    Style::Codex => "codex",
+                    Style::Agy => "agy",
+                    _ => unreachable!("plain and trace streams are handled above"),
+                };
+                return self.fail(format!("{adapter} line {} is not a JSON event: \"{preview}{suffix}\"", self.line_number));
+            }
         };
         match self.style {
             Style::Codex => self.codex(&event),
@@ -1391,6 +1405,19 @@ fn claude_tokens(e: &Value) -> Option<Note> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn malformed_stream_lines_are_bounded_escaped_and_fatal() {
+        use super::{Parser, Style};
+        for (style, adapter) in [(Style::Claude, "claude"), (Style::Codex, "codex"), (Style::Agy, "agy")] {
+            let mut parser = Parser::new(style);
+            parser.line("");
+            parser.line(&format!("\x1b[31m{}", "x".repeat(1000)));
+            let reason = parser.finish().unwrap_err();
+            assert!(reason.starts_with(&format!("{adapter} line 2 is not a JSON event")));
+            assert!(reason.contains(r"\u{1b}") && reason.contains('…') && reason.len() < 200, "{reason}");
+        }
+    }
+
     use super::*;
     use serde_json::json;
 
