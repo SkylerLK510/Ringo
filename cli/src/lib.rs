@@ -3730,6 +3730,18 @@ impl Session {
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0); // its own group: /kill stops every descendant, and Ctrl-C in the shell does not
+            // /kill ends a job with SIGINT (a pipeline, so Python's cleanup ends its model calls) or SIGTERM. An
+            // ignored signal stays ignored across exec, so a shell started with them ignored (by `nohup`, or in
+            // the background of a script) would hand that on and /kill would leave the calls running. Ctrl-C at
+            // the terminal cannot reach this group, so Ringo is the only sender and the defaults are safe.
+            // SAFETY: the closure runs between fork and exec and calls only signal, which is async-signal-safe.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
         }
         #[cfg(windows)]
         {
