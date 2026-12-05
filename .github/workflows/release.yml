@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}
   cancel-in-progress: false
 
 jobs:
@@ -101,7 +101,10 @@ jobs:
               subprocess.run([exe, "release", "--help"], cwd=root, env=env, check=True)
 
           digest = hashlib.sha256(asset.read_bytes()).hexdigest()
-          meta = {"target": target, "name": asset.name, "sha256": digest}
+          # Include the archive digest so retries leave any archive referenced by the live feed intact.
+          named = dist / f"ringo-{target}-{os.environ['GITHUB_SHA'][:7]}-{digest[:12]}.{ext}"
+          asset.rename(named)
+          meta = {"target": target, "name": named.name, "sha256": digest}
           (dist / f"{target}.json").write_text(json.dumps(meta) + "\n")
           print(json.dumps(meta))
           PY
@@ -173,9 +176,42 @@ jobs:
             TITLE="Ringo latest (${GITHUB_SHA:0:7})"
           fi
           NOTES="Prebuilt Ringo binaries for commit \`${GITHUB_SHA}\`. Verified with \`SHA256SUMS.txt\` and \`manifest.json\`."
+          old=$(mktemp -d)
+          trap 'rm -rf "$old"' EXIT
           if gh release view "${TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
+            gh release view "${TAG}" --repo "${GH_REPO}" --json assets --jq '.assets[].name' > "$old/assets"
+            if grep -Fxq manifest.json "$old/assets"; then
+              gh release download "${TAG}" --repo "${GH_REPO}" -p manifest.json -D "$old"
+            fi
             gh release edit "${TAG}" --repo "${GH_REPO}" --title "${TITLE}" --notes "${NOTES}" --target "${GITHUB_SHA}"
-            gh release upload "${TAG}" dist/* --repo "${GH_REPO}" --clobber
           else
-            gh release create "${TAG}" dist/* --repo "${GH_REPO}" --title "${TITLE}" --notes "${NOTES}" --target "${GITHUB_SHA}"
+            gh release create "${TAG}" --repo "${GH_REPO}" --title "${TITLE}" --notes "${NOTES}" --target "${GITHUB_SHA}"
           fi
+
+          gh release view "${TAG}" --repo "${GH_REPO}" --json assets --jq '.assets[].name' > "$old/assets"
+          for archive in dist/ringo-*; do
+            if ! grep -Fxq "${archive##*/}" "$old/assets"; then
+              gh release upload "${TAG}" "$archive" --repo "${GH_REPO}"
+            fi
+          done
+          gh release upload "${TAG}" dist/SHA256SUMS.txt --repo "${GH_REPO}" --clobber
+          gh release upload "${TAG}" dist/manifest.json --repo "${GH_REPO}" --clobber
+
+          # A byte-identical rerun must not evict the last distinct generation.
+          python - "$old" <<'PY' > "$old/prune"
+          import json, pathlib, re, sys
+          old = pathlib.Path(sys.argv[1])
+          def names(path):
+              return {entry["name"] for entry in json.loads(path.read_text())["assets"].values()}
+
+          previous = names(old / "manifest.json") if (old / "manifest.json").exists() else set()
+          current = names(pathlib.Path("dist/manifest.json"))
+          if previous != current:
+              for asset in (old / "assets").read_text().splitlines():
+                  if (re.fullmatch(r"ringo-[a-z0-9_-]+(?:\.tar\.gz|\.zip)", asset)
+                          and asset not in previous | current):
+                      print(asset)
+          PY
+          while IFS= read -r asset; do
+            gh release delete-asset "${TAG}" "$asset" --repo "${GH_REPO}" --yes
+          done < "$old/prune"
