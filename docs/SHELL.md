@@ -979,9 +979,12 @@ would lower it; a setting of max is lowered to xhigh while `deep` or `ultra` is 
 has no xhigh, and given it every turn failed at once (agy 1.4.12, gemini-3.8-flash; still true on 1.5.8).
 
 `ultra` builds on the one extra spend Ringo measured to raise quality. On COMPLEX-01, checks alone passed 3 of 11
-seeded candidates, and one review plus one revision passed 11 of 11. Higher effort alone measured no gain on the
-tasks tried (high at 54,275 tokens against low at 21,754, both 26 of 26), and neither did more reviewers or more
-rounds (see README). So after a turn in the folder that changed files, the shell runs `/review #N` (the review
+seeded candidates, and one review plus one revision passed 11 of 11. On the
+[26-test code task](EXPERIMENTS.md#2-where-the-tokens-go-one-code-task-with-26-hidden-tests-one-run-per-arm-all-2626),
+high effort used 54,275 tokens and low effort used 21,754. Both passed all 26 tests, as did the Council variants.
+The [held-out v2 study](EXPERIMENTS.md#5-v2-on-the-held-out-tasks-phase-2) also found the first drafts already passed
+all hidden tests in the 36 runs examined. After a turn in the folder that changed files, the shell runs
+`/review #N` (the review
 pipeline, one call, about 70k tokens of material at the median). Outside a git project the turn's before and after
 are commits in Ringo's undo store, and the review reads them there: it reads only git objects (`ls-tree`, `cat-file`,
 `diff`), and both runtimes build the same material from a bare store as from a project. The call goes to the
