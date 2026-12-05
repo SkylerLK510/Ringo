@@ -73,7 +73,9 @@ jobs:
           runtime = [pathlib.Path(os.fsdecode(name)) for name in tracked.split(b"\0") if name]
           runtime = [p for p in runtime if len(p.parts) == 1 or
                      p.parts[0] in {"prompts", "plans", "local_worker"}]
-          members = [(src, bin_name), *((p, p.as_posix()) for p in runtime)]
+          marker = dist / ".ringo-commit"
+          marker.write_text(os.environ["GITHUB_SHA"] + "\n")
+          members = [(src, bin_name), (marker, marker.name), *((p, p.as_posix()) for p in runtime)]
           if ext == "tar.gz":
               with tarfile.open(asset, "w:gz") as tf:
                   for path, name in members:
@@ -100,6 +102,7 @@ jobs:
               subprocess.run([exe, "review", "--help"], cwd=root, env=env, check=True)
               subprocess.run([exe, "release", "--help"], cwd=root, env=env, check=True)
 
+          marker.unlink()
           digest = hashlib.sha256(asset.read_bytes()).hexdigest()
           # Include the archive digest so retries leave any archive referenced by the live feed intact.
           named = dist / f"ringo-{target}-{os.environ['GITHUB_SHA'][:7]}-{digest[:12]}.{ext}"

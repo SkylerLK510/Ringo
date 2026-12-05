@@ -239,6 +239,18 @@ pub fn failure_hint(agent: Agent, reason: &str, configured: &[Agent]) -> Option<
     None
 }
 
+fn runtime_commit(home: &Path) -> Option<String> {
+    let commit = if home.join(".git").exists() {
+        let out = Command::new("git").arg("-C").arg(home).args(["rev-parse", "HEAD"])
+            .stderr(Stdio::null()).output().ok().filter(|out| out.status.success())?;
+        String::from_utf8(out.stdout).ok()?
+    } else {
+        std::fs::read_to_string(home.join(".ringo-commit")).ok()?
+    };
+    let commit = commit.trim();
+    (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then(|| commit.to_string())
+}
+
 fn compatibility_line(check: &SubscriptionCheck) -> String {
     let tested = check.compatibility.tested_versions;
     let list = if tested.is_empty() { "none recorded".into() } else { tested.join(", ") };
@@ -248,6 +260,7 @@ fn compatibility_line(check: &SubscriptionCheck) -> String {
 /// Concise multi-line report for `/doctor` and `/status` inside the TUI shell (zero model calls).
 pub fn shell_report(configured: &[Agent], repo: &Path, git: bool) -> String {
     let checks = probe_subscriptions(configured, false);
+    let (home, source) = ringo_cli::runtime_home();
     let env_keys: Vec<String> = std::env::vars_os()
         .map(|(k, _)| k.to_string_lossy().into_owned())
         .collect();
@@ -259,6 +272,7 @@ pub fn shell_report(configured: &[Agent], repo: &Path, git: bool) -> String {
 
     let mut out = Vec::new();
     out.push(format!("  Ringo {ver}{commit_tag} · repo {} ({})", repo.display(), if git { "git + /undo" } else { "no git" }));
+    out.push(format!("  Runtime  {} ({source}, commit {})", home.display(), runtime_commit(&home).as_deref().unwrap_or("unknown")));
     match py_ver {
         Some((maj, min, pat)) if (maj, min) >= (3, 11) => {
             out.push(format!("  Python    ✓ {py_bin} ({maj}.{min}.{pat})"));
@@ -329,6 +343,8 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
     }
     let configured = ringo_cli::configured_agents().unwrap_or_default();
     let checks = probe_subscriptions(&configured, include_limits);
+    let (home, home_source) = ringo_cli::runtime_home();
+    let home_commit = runtime_commit(&home);
     let env_keys: Vec<String> = std::env::vars_os()
         .map(|(k, _)| k.to_string_lossy().into_owned())
         .collect();
@@ -348,7 +364,9 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
             "ringo": {
                 "version": env!("CARGO_PKG_VERSION"),
                 "commit": commit,
-                "home": ringo_cli::ringo_home().display().to_string(),
+                "home": home.display().to_string(),
+                "home_source": home_source,
+                "home_commit": home_commit,
                 "auto_update": auto_update,
                 "releases_active": crate::updates::releases_on(),
             },
@@ -377,7 +395,7 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
             &format!("Ringo {} {commit_tag} — Subscription & CLI Health", env!("CARGO_PKG_VERSION"))
         )
     );
-    println!("  Home:       {}", ringo_cli::ringo_home().display());
+    println!("  Runtime:    {} ({home_source}, commit {})", home.display(), home_commit.as_deref().unwrap_or("unknown"));
     println!("  Auto-update: {}", if auto_update { "on (tested, version-pinned agent updates)" } else { "off (`ringo update --auto on` to enable)" });
     match py_ver {
         Some((maj, min, pat)) if py_ok => {
@@ -464,6 +482,17 @@ mod tests {
                 "OPENAI_API_KEY",
             ]
         );
+    }
+
+    #[test]
+    fn runtime_commit_reads_the_bundle_identity() {
+        let dir = std::env::temp_dir().join(ringo_cli::task::request_id());
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(runtime_commit(&dir), None);
+        let id = "0123456789abcdef".repeat(2) + "01234567";
+        std::fs::write(dir.join(".ringo-commit"), format!("{id}\n")).unwrap();
+        assert_eq!(runtime_commit(&dir), Some(id));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1313,25 +1313,36 @@ pub fn state_root() -> PathBuf {
 /// time where it will live. Its runtime files (ringo.py, prompts, plans) come in the same release archive.
 pub const RELEASE_HOME: &str = "@release";
 
-/// The Ringo checkout whose ringo.py runs the pipelines: RINGO_HOME, else the one this binary was built from (the
-/// updater's copy of that version, or the checkout `cargo install` ran in); for a prebuilt binary, its release
-/// archive's files (see `release_home`).
+/// The directory whose ringo.py, prompts and plans this binary uses.
 pub fn ringo_home() -> PathBuf {
-    std::env::var_os("RINGO_HOME").map(PathBuf::from).unwrap_or_else(|| match env!("RINGO_BUILD_HOME") {
-        "" => Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf(),
-        RELEASE_HOME => {
-            let exe = std::env::current_exe().ok().map(|e| std::fs::canonicalize(&e).unwrap_or(e));
-            release_home(exe.as_deref(), &state_root(), COMMIT)
-        }
-        home => PathBuf::from(home),
-    })
+    runtime_home().0
 }
 
-/// Where a prebuilt binary's runtime files are: beside the binary when its archive was unpacked in place, else the
-/// folder the updater and install.sh unpack each version's archive into (`install/COMMIT` in Ringo's state).
+/// The runtime directory and the setting or installation that selected it.
+pub fn runtime_home() -> (PathBuf, &'static str) {
+    if let Some(home) = std::env::var_os("RINGO_HOME") {
+        return (PathBuf::from(home), "RINGO_HOME");
+    }
+    match env!("RINGO_BUILD_HOME") {
+        "" => (Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf(), "build checkout"),
+        RELEASE_HOME => {
+            let exe = std::env::current_exe().ok().map(|e| std::fs::canonicalize(&e).unwrap_or(e));
+            release_runtime_home(exe.as_deref(), &state_root(), COMMIT)
+        }
+        home => (PathBuf::from(home), "RINGO_BUILD_HOME"),
+    }
+}
+
+/// Where a prebuilt binary's runtime files are: beside the binary when unpacked in place, else in the state root.
 pub fn release_home(exe: Option<&Path>, state: &Path, commit: &str) -> PathBuf {
-    exe.and_then(Path::parent).filter(|dir| dir.join("ringo.py").is_file()).map(Path::to_path_buf)
-        .unwrap_or_else(|| state.join("install").join(commit))
+    release_runtime_home(exe, state, commit).0
+}
+
+fn release_runtime_home(exe: Option<&Path>, state: &Path, commit: &str) -> (PathBuf, &'static str) {
+    if let Some(dir) = exe.and_then(Path::parent).filter(|dir| dir.join("ringo.py").is_file()) {
+        return (dir.to_path_buf(), "beside executable");
+    }
+    (state.join("install").join(commit), "installed runtime bundle")
 }
 
 /// Whether this binary is a prebuilt release's (its runtime files are its archive's, not a checkout's).
