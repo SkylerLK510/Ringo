@@ -208,7 +208,7 @@ pub fn failure_hint(agent: Agent, reason: &str, configured: &[Agent]) -> Option<
             "run `/usage` to check when your limit resets".into()
         } else {
             format!(
-                "switch to {} to keep going in this same conversation, or run `/usage` to see reset times",
+                "run `/handoff {}` to continue with full context (0 tokens), or `/usage` to see reset times",
                 others.join(" or ")
             )
         };

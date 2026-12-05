@@ -782,6 +782,46 @@ impl Job {
         }
         self.fresh.push(said);
     }
+
+    /// Non-blocking mid-turn efficiency watchdog: flags repetitive read/status polling loops at high context
+    /// or context exceeding the handoff ceiling mid-turn, so the user can pause and `/compact` without silent burn.
+    pub fn bloat_warning(&self, ctx: u64, threshold: u64) -> Option<String> {
+        let key = self.steps.last().and_then(|s| step_poll_key(s));
+        if let Some(ref poll_key) = key && ctx >= 60_000 {
+            let streak = self.steps.iter().rev()
+                .take_while(|s| step_poll_key(s).as_deref() == Some(poll_key.as_str()))
+                .count();
+            if streak >= 4 {
+                return Some(format!("⚠ {} ctx · {streak} repeated `{poll_key}` polls — Esc to pause & /compact", fmt_k(ctx)));
+            }
+        }
+        if threshold > 0 && ctx > threshold {
+            return Some(format!("⚠ {}/{} ctx — Esc to pause & /compact", fmt_k(ctx), fmt_k(threshold)));
+        }
+        None
+    }
+}
+
+/// Normalizes a shell step line into a short polling key (e.g. `gh api`, `gh run`, `curl`) when it looks like a
+/// status/polling command; returns `None` for edits, tests, or non-shell steps so real work resets the streak.
+fn step_poll_key(step: &str) -> Option<String> {
+    let body = step
+        .strip_prefix(parse::FAILED)
+        .or_else(|| step.strip_prefix(parse::UNFINISHED))
+        .or_else(|| step.strip_prefix(parse::STARTED))
+        .unwrap_or(step)
+        .trim();
+    let cmd = body.strip_prefix("$ ")?.trim_start_matches(['"', '\'']);
+    let mut parts = cmd.split_whitespace();
+    let first = parts.next()?.trim_matches(['"', '\'', ';']);
+    let second = parts.next().map(|s| s.trim_matches(['"', '\'', ';'])).unwrap_or("");
+    match (first, second) {
+        ("gh", sub @ ("api" | "run" | "pr" | "checks")) => Some(format!("gh {sub}")),
+        ("curl" | "sleep" | "ps" | "watch", _) => Some(first.to_string()),
+        ("kubectl" | "docker" | "podman", sub @ ("get" | "ps" | "logs" | "describe")) => Some(format!("{first} {sub}")),
+        ("git", sub @ ("status" | "log" | "fetch")) => Some(format!("git {sub}")),
+        _ => None,
+    }
 }
 
 /// What a finished job's usage record says, found by its durable private folder. No record is unknown, never zero: a
@@ -890,6 +930,10 @@ pub struct Session {
     pub handoff_pinned: bool,
     /// `RINGO_CONTEXT`, read once when the session opens (tests set the field).
     pub context_mode: context_policy::Mode,
+    /// Number of zero-token Ringo handoff compactions performed in this session.
+    pub compactions: u32,
+    /// Cumulative context tokens shed across Ringo handoff compactions in this session.
+    pub context_saved: u64,
     /// A line for the first read turn's log: the variable's value was not a mode.
     context_note: Option<String>,
     /// The context mode came from the turn policy (an evaluation arm), not from RINGO_CONTEXT.
@@ -1593,7 +1637,7 @@ impl Session {
                      selected_task: None, selected_task_error: None, max_jobs: 3,
                      backend: "codex-chatgpt".into(), models: HashMap::new(), thread_models: HashMap::new(),
                      ringo_home: ringo_home(), pipeline: None, programs, hold: None, threads: HashMap::new(), told: HashMap::new(), before: HashMap::new(), source: None, about: String::new(), reached_before: HashSet::new(),
-                     context: HashMap::new(), heard: HashMap::new(), handoff_at: HANDOFF_AT, handoff_pinned: false, context_mode, context_note, context_from_policy: false,
+                     context: HashMap::new(), heard: HashMap::new(), handoff_at: HANDOFF_AT, handoff_pinned: false, context_mode, compactions: 0, context_saved: 0, context_note, context_from_policy: false,
                      bases: HashMap::new(), turn_policy: Default::default(), separate: false,
                      #[cfg(feature = "turnrun")]
                      trial_broker: None,
@@ -1910,9 +1954,12 @@ impl Session {
     /// Ringo's structured ground-truth handoff record without paying for an LLM summary call.
     pub fn compact_fresh(&mut self, agent: Agent) -> Result<String, String> {
         let before_fill = self.context.get(&agent).copied().unwrap_or(0);
+        let base = self.base_median(agent).unwrap_or(0);
         if !self.start_over(agent) {
             return Err(format!("{} has no conversation here to compact yet", agent.name()));
         }
+        self.compactions += 1;
+        self.context_saved = self.context_saved.saturating_add(before_fill.saturating_sub(base));
         let fill_note = if before_fill > 0 { format!(" (was {} context)", fmt_k(before_fill)) } else { String::new() };
         Ok(format!(
             "  compacted {}{fill_note} with zero model calls — next turn starts a fresh thread from Ringo's ground-truth handoff",
@@ -1920,9 +1967,73 @@ impl Session {
         ))
     }
 
+    /// Zero-token cross-provider handoff: switches active work from `from` to `to` by resetting `to`'s native
+    /// thread so its next turn starts fresh carrying Ringo's ground-truth record of the conversation so far.
+    pub fn handoff_to(&mut self, from: Agent, to: Agent) -> Result<String, String> {
+        if from == to {
+            return Err(format!("already talking to {} — use /compact to start a fresh thread on {}", to.name(), to.name()));
+        }
+        if !to.spec().read {
+            return Err(format!("{} works only in its own copy and cannot take over the shared conversation", to.name()));
+        }
+        if self.separate {
+            return Err("agents are in /separate mode — run /together first so the new agent receives shared history".into());
+        }
+        let prior_fill = self.context.get(&to).copied().unwrap_or(0);
+        let base = self.base_median(to).unwrap_or(0);
+        if self.start_over(to) {
+            self.compactions += 1;
+            self.context_saved = self.context_saved.saturating_add(prior_fill.saturating_sub(base));
+        }
+        Ok(format!(
+            "  handed off from {} to {} (0 tokens): next message goes to {} with Ringo's ground-truth record (changed files, files read, recent turns)",
+            from.name(), to.name(), to.name()
+        ))
+    }
+
     /// Current context fill and handoff threshold for `agent` (used by the side panel gauge).
     pub fn context_fill(&self, agent: Agent) -> (u64, u64) {
         (self.context.get(&agent).copied().unwrap_or(0), self.static_threshold(agent))
+    }
+
+    /// Pure preview of what Ringo's adaptive compaction policy will do on `agent`'s next turn (zero I/O, zero model calls).
+    pub fn adaptive_preview(&self, agent: Agent) -> Option<context_policy::Verdict> {
+        if self.context_mode != context_policy::Mode::Adaptive || !self.has_conversation(agent) {
+            return None;
+        }
+        if !matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude) {
+            return None;
+        }
+        let fills = self.context.get(&agent).copied().unwrap_or(0);
+        let threshold = self.static_threshold(agent);
+        let base = self.base_median(agent);
+        let lane = self.lane(agent, self.jobs.len() + 1);
+        let mine: Vec<&&Job> = lane.iter().filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent)).collect();
+        let last = mine.last();
+        let mut calls: Vec<u64> = mine.iter().rev().filter(|j| j.calls > 0).take(5).map(|j| j.calls as u64).collect();
+        calls.sort_unstable();
+        let calls = calls.get(calls.len() / 2).copied();
+        let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
+        let ttl_s = if agent.spec().adapter == Adapter::Claude { context_policy::CLAUDE_TTL_S } else { context_policy::CODEX_TTL_S };
+        let cold = idle_s.is_some_and(|i| i > ttl_s);
+        // Estimate lean handoff record size without running git diff; bounded conservatively at 1.5k tokens if unknown.
+        let record_est = if fills > threshold || context_policy::could_start_fresh(fills, base, calls, cold) {
+            Some(self.last_assembly.get(&agent).and_then(|a| a["anchor_record"].as_u64()).map(|b| (b / 4).max(500)).unwrap_or(1_500))
+        } else {
+            (base.is_none()).then_some(0)
+        };
+        let signals = context_policy::Signals {
+            fills,
+            base,
+            record: record_est,
+            calls,
+            idle_s,
+            ttl_s,
+            previous_ended_badly: last.is_some_and(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled)),
+            continuation: false,
+            fresh_last_turn: last.is_some_and(|j| j.started_fresh),
+        };
+        Some(context_policy::decide(&signals, threshold))
     }
 
     /// Live context & compaction inspector for `/context`: shows active policy mode, per-agent context fill,
@@ -1954,7 +2065,15 @@ impl Session {
             let status = if !active {
                 "fresh next turn".to_string()
             } else {
-                format!("{} / {} ({pct}%) · base {base_str} · cache {warmth}", fmt_k(fills), fmt_k(threshold))
+                let next_note = match self.adaptive_preview(agent) {
+                    Some(v) if v.action == context_policy::Action::Fresh => {
+                        let save = v.saving.filter(|s| *s > 0).map(|s| format!(" · est. ~{}/call saved", fmt_k(s as u64))).unwrap_or_default();
+                        format!(" · next turn: compact{save}")
+                    }
+                    Some(_) => " · next turn: resume".into(),
+                    None => String::new(),
+                };
+                format!("{} / {} ceiling ({pct}%) · base {base_str} · cache {warmth}{next_note}", fmt_k(fills), fmt_k(threshold))
             };
             lines.push(format!("    {:<8} {status}", agent.name()));
             if let Some(a) = self.last_assembly.get(&agent) {
@@ -1972,6 +2091,11 @@ impl Session {
                 lines.push("             compacted in place by the provider: the next turn re-sends the full task assignment".into());
             }
         }
+        if self.compactions > 0 {
+            let s = if self.compactions == 1 { "" } else { "s" };
+            lines.push(format!("  Ringo handoffs this session: {} compaction{s}, ~{} context tokens shed (0 model calls)",
+                               self.compactions, fmt_k(self.context_saved)));
+        }
         if let Some(ceiling) = self.prompt_ceiling {
             lines.push(format!("  Host prompt ceiling: {ceiling} bytes (RINGO_PROMPT_MAX_BYTES; a turn over it is refused, never cut)"));
         }
@@ -1979,7 +2103,7 @@ impl Session {
             lines.push(format!("  Active task anchor: {} ({} constraints, {} decisions)",
                 task.id, task.constraints.len(), task.decisions.len()));
         }
-        lines.push("  Commands: /compact (zero-token handoff for any agent) · /compact llm (Claude summary) · /clear".into());
+        lines.push("  Commands: /compact (zero-token handoff) · /handoff @agent (switch provider) · /compact llm (Claude) · /clear".into());
         lines.join("\n")
     }
 
@@ -2478,6 +2602,8 @@ impl Session {
             self.usage_synced.remove(&(agent, old.clone()));
             let context = self.context.remove(&agent);
             self.threads.remove(&agent);
+            self.compactions += 1;
+            self.context_saved = self.context_saved.saturating_add(fills.saturating_sub(base.unwrap_or(0).saturating_add(about)));
             // Stashed on the job so a failure before dispatch can put the conversation back.
             self.jobs[id - 1].fresh_rollback = Some((old, usage, context));
         }
@@ -6962,6 +7088,63 @@ mod tests {
         let stat = s.apply_with_override(id, true).unwrap();
         assert!(stat.contains("eval/metrics.py"), "{stat}");
         assert_eq!(fs::read_to_string(repo.join("eval/metrics.py")).unwrap(), "THRESHOLD = 0.50\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bloat_watchdog_flags_repeated_polls_and_ceiling_overflow() {
+        let dir = std::env::temp_dir().join(format!("ringo-bloat-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::with_state(&dir, &state).unwrap();
+        let codex = Agent::from_name("codex").unwrap();
+        let id = s.new_job(Kind::Agent { agent: codex, write: false }, "watch ci").unwrap();
+        let job = &mut s.jobs[id - 1];
+        for _ in 0..3 {
+            job.push(Said::Step("$ gh api repos/o/r/commits/abc/check-runs".into()));
+        }
+        assert!(job.bloat_warning(80_000, 160_000).is_none(), "3 polls is below threshold");
+        job.push(Said::Step("$ gh api repos/o/r/commits/abc/check-runs".into()));
+        let warn = job.bloat_warning(80_000, 160_000).expect("4 polls at >=60k triggers warning");
+        assert!(warn.contains("4 repeated `gh api` polls"), "{warn}");
+        assert!(job.bloat_warning(40_000, 160_000).is_none(), "low context does not warn");
+        // Non-polling step resets the streak; exceeding threshold still warns.
+        job.push(Said::Step("Edit src/main.rs".into()));
+        assert!(job.bloat_warning(80_000, 160_000).is_none());
+        let over = job.bloat_warning(175_000, 160_000).expect("exceeding threshold warns");
+        assert!(over.contains("175.0k/160.0k ctx"), "{over}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adaptive_preview_and_zero_token_handoff_work_cleanly() {
+        let dir = std::env::temp_dir().join(format!("ringo-handoff-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::with_state(&dir, &state).unwrap();
+        let claude = Agent::from_name("claude").unwrap();
+        let codex = Agent::from_name("codex").unwrap();
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.threads.insert(codex, "t-codex".into());
+        s.context.insert(codex, 180_000);
+        let v = s.adaptive_preview(codex).expect("adaptive preview active");
+        assert_eq!(v.action, context_policy::Action::Fresh);
+        let report = s.context_report(&[claude, codex]);
+        assert!(report.contains("next turn: compact"), "{report}");
+
+        // Cross-provider handoff resets target thread and records savings if target had prior fill.
+        s.threads.insert(claude, "t-claude".into());
+        s.context.insert(claude, 45_000);
+        let msg = s.handoff_to(codex, claude).expect("handoff succeeds");
+        assert!(msg.contains("handed off from codex to claude (0 tokens)"), "{msg}");
+        assert!(!s.has_conversation(claude));
+        assert_eq!(s.compactions, 1);
+        assert_eq!(s.context_saved, 45_000);
+        assert!(s.handoff_to(claude, claude).is_err(), "cannot handoff to same agent");
+        s.separate = true;
+        assert!(s.handoff_to(codex, claude).is_err(), "refuses handoff in separate mode");
         let _ = fs::remove_dir_all(&dir);
     }
 }
