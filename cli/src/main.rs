@@ -274,7 +274,7 @@ fn pipeline(args: Vec<OsString>) -> ExitCode {
                 // ringo.py work runs workflow.main(argv[1:])
                 ringo_cli::rt::workflow::main(&argv[1..], &identity)
             } else {
-                ringo_cli::rt::harness::main(&argv, identity)
+                ringo_cli::rt::harness::main(&argv, identity, "ringo")
             };
             ExitCode::from(code.clamp(0, 255) as u8)
         }

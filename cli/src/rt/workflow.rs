@@ -3686,7 +3686,7 @@ fn format_usage(t: &Theme, width: i64) -> String {
         usage = lines.join("\n");
     }
     let rest = usage.strip_prefix(PROG).unwrap_or(&usage);
-    format!("{}{prefix}{}{}{PROG}{}{rest}\n\n", t.usage, t.reset, t.prog, t.reset)
+    format!("{}{prefix}{}{}ringo work{}{rest}\n\n", t.usage, t.reset, t.prog, t.reset)
 }
 
 /// HelpFormatter._fill_text: whitespace collapsed, then textwrap.fill.
@@ -4013,7 +4013,7 @@ pub fn main_with(argv: &[String], console: Console, call_fn: Option<&CallFn>, im
         Err(message) => {
             let usage = format_usage(theme, width);
             let _ = console.err.write_all(format!("{}\n", usage.trim_matches('\n')).as_bytes());
-            let _ = console.err.write_all(format!("{PROG}: error: {message}\n").as_bytes());
+            let _ = console.err.write_all(format!("ringo work: error: {message}\n").as_bytes());
             return 2;
         }
     };

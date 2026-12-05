@@ -1821,7 +1821,9 @@ fn main_arguments_and_help_match_python() {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = wf::main_with(&argv, wf::Console { out: &mut out, err: &mut err, stdout_tty: false, terminal_columns: None, env: &env }, None, &identity);
         let got = enc(Ok(json!([code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap()])));
-        if &got != want {
+        // The formatter's program name is the sole presentation difference.
+        let want_native = want.replacen("ringo.py work", "ringo work", 2);
+        if got != want_native {
             bad.push(format!("{}\n  python: {}\n  rust:   {}", pyjson::dumps(c), short(want), short(&got)));
         }
     }

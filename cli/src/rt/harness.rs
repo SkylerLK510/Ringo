@@ -3100,22 +3100,31 @@ fn parse_args(argv: &[String], prog: &str) -> std::result::Result<Args, Exit> {
 
 /// `harness.main(argv, prog='ringo.py')`: parse the command line and run the task; identity is what Python's
 /// releases.identity() would return (see `crate::rt::select`). Returns the exit code.
-pub fn main(argv: &[String], identity: Value) -> i32 {
+pub fn main(argv: &[String], identity: Value, display_name: &str) -> i32 {
+    // Preserve the reference parser's wrapping while substituting the executable name.
     let prog = "ringo.py";
+    let display = |text: &str| text.split_inclusive('\n').map(|line| {
+        for prefix in ["usage: ", ""] {
+            if let Some(tail) = line.strip_prefix(prefix).and_then(|line| line.strip_prefix(prog)) {
+                return format!("{prefix}{display_name}{tail}");
+            }
+        }
+        line.to_string()
+    }).collect::<String>();
     let mut args = match parse_args(argv, prog) {
         Ok(a) => a,
         Err(Exit::Help(text)) => {
-            let _ = std::io::stdout().lock().write_all(text.as_bytes());
+            let _ = std::io::stdout().lock().write_all(display(&text).as_bytes());
             return 0;
         }
         Err(Exit::Error(text)) => {
-            let _ = std::io::stderr().lock().write_all(text.as_bytes());
+            let _ = std::io::stderr().lock().write_all(display(&text).as_bytes());
             return 2;
         }
     };
     let fail = |message: &str| {
         if let Exit::Error(text) = parser_error(top_usage(prog), prog, message) {
-            let _ = std::io::stderr().lock().write_all(text.as_bytes());
+            let _ = std::io::stderr().lock().write_all(display(&text).as_bytes());
         }
         2
     };

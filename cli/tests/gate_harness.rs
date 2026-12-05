@@ -2514,8 +2514,22 @@ fn cli_help_errors_and_refusals_match_ringo_py() {
         cmd.args(argv).current_dir(&work).stdin(Stdio::null());
         cli_env(&mut cmd, &base, columns);
         let out = cmd.output().unwrap();
-        pyjson::dumps(&json!({"exit": out.status.code(), "stdout": String::from_utf8_lossy(&out.stdout),
-                              "stderr": normalise_cli(&String::from_utf8_lossy(&out.stderr))}))
+        // Only usage and parser diagnostic prefixes name a different executable.
+        let program_name = |text: &str| -> String {
+            text.split_inclusive('\n').map(|line| {
+                if python {
+                    if let Some(tail) = line.strip_prefix("usage: ringo.py") {
+                        return format!("usage: ringo{tail}");
+                    }
+                    if let Some(tail) = line.strip_prefix("ringo.py") {
+                        return format!("ringo{tail}");
+                    }
+                }
+                line.to_string()
+            }).collect()
+        };
+        pyjson::dumps(&json!({"exit": out.status.code(), "stdout": program_name(&String::from_utf8_lossy(&out.stdout)),
+                              "stderr": program_name(&normalise_cli(&String::from_utf8_lossy(&out.stderr)))}))
     };
     let mut bad = vec![];
     for (argv, columns) in &cases {
