@@ -44,6 +44,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/attach PATH", "attach an image; /attach clipboard or Ctrl-V pastes a screenshot on macOS"),
     ("/clear", "start a new conversation"),
     ("/compact", "shrink a long conversation so later turns cost less (zero model calls; /compact llm for Claude)"),
+    ("/handoff @AGENT", "hand this conversation over to another agent with full context (0 tokens)"),
     ("/context", "show live context fill, cache warmth, and compaction policy"),
     ("/separate", "a conversation of its own for each agent, so none is told what the others do"),
     ("/together", "the agents back in one conversation, still working side by side"),
@@ -285,6 +286,8 @@ pub enum Cmd {
     Clear,
     /// `/compact` (false: zero-token ground-truth handoff for any agent) or `/compact llm` (true: Claude native summary).
     Compact(bool),
+    /// `/handoff @AGENT`: zero-token cross-provider handoff to another agent in the shared conversation.
+    Handoff(Agent),
     Context,
     /// `/separate` (true): each agent a conversation of its own, at the same time; `/together` (false): one again.
     Separate(bool),
@@ -518,6 +521,14 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
                 (None, _) => Ok(Cmd::Compact(false)),
                 (Some("llm"), None) => Ok(Cmd::Compact(true)),
                 _ => Err("/compact takes nothing after it (except `llm` for Claude's native summary): send the rest on a line of its own".into()),
+            },
+            "handoff" => match (words.next(), words.next()) {
+                (Some(target), None) => {
+                    let name = target.trim_start_matches('@');
+                    Agent::from_name(name).map(Cmd::Handoff)
+                        .ok_or_else(|| format!("no agent {name}: use /handoff @claude or /handoff @codex"))
+                }
+                _ => Err("/handoff @AGENT switches to another agent with full context (0 tokens)".into()),
             },
             "separate" => Ok(Cmd::Separate(true)),
             "together" => Ok(Cmd::Separate(false)),
@@ -2743,6 +2754,14 @@ impl App {
                 Span::styled(format!(" · {}", parts.join(" · ")), t.dim),
             ]), 4));
         }
+        if self.s.compactions > 0 {
+            let s = if self.s.compactions == 1 { "" } else { "s" };
+            self.out.push(Out::Line(Line::from(vec![
+                Span::styled("  ringo savings", t.ok.add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" · ~{} context tokens shed across {} handoff{s} (0 model calls)",
+                                     fmt_tokens(self.s.context_saved), self.s.compactions), t.dim),
+            ]), 4));
+        }
         // a limit a turn ran into in the last day, from Ringo's record: which, how long ago, and when it starts over
         for (name, kind, at, resets) in self.s.limits_hit_since(86_400) {
             let style = Agent::from_name(&name).map(|a| self.agent_style(a)).unwrap_or(t.ringo);
@@ -3665,6 +3684,14 @@ impl App {
                 }
                 return self.talk(agent, "/compact".into(), line.to_string());
             }
+            Cmd::Handoff(target) => {
+                if !self.agents.contains(&target) {
+                    return Err(format!("{} is not set up here; /setup adds it", target.name()));
+                }
+                let msg = self.s.handoff_to(self.main, target)?;
+                self.main = target;
+                Some(msg)
+            }
             Cmd::Separate(on) if on == self.s.separate => Some(match on {
                 true => "  the agents already work separately; /together puts them back in one conversation".into(),
                 false => "  the agents already share one conversation; /separate gives each a task of its own".into(),
@@ -4551,6 +4578,15 @@ impl App {
                 Span::styled(head, t.running), Span::styled(id, t.dim), Span::styled(who, who_style),
                 Span::styled(stats, t.dim), Span::styled(warning, t.warn), Span::raw(detail),
             ]));
+            if let Kind::Agent { agent, .. } = job.kind {
+                let (ctx, limit) = self.s.context_fill(agent);
+                if let Some(warn) = job.bloat_warning(ctx, limit) {
+                    lines.push(Line::from(vec![
+                        Span::styled("     └ ", t.dim),
+                        Span::styled(short(&warn, width.saturating_sub(7)), t.warn),
+                    ]));
+                }
+            }
             for sub in job.subs.iter().filter(|s| s.ended.is_none()) {
                 let text = if sub.activity.is_empty() { sub.label.clone() } else { format!("{}: {}", sub.label, sub.activity) };
                 lines.push(Line::from(vec![
@@ -4707,6 +4743,11 @@ impl App {
                                      Span::styled(label, t.dim)]));
             if let Some(breakdown) = breakdown {
                 out.push(Line::styled(fit(&breakdown), t.dim));
+            }
+            if let Kind::Agent { agent, .. } = job.kind
+                && self.s.adaptive_preview(agent).is_some_and(|v| v.action == ringo_cli::context_policy::Action::Fresh)
+            {
+                out.push(Line::styled(fit("next turn: compact (adaptive)"), t.ok));
             }
             if job.running() {
                 out.push(Line::styled(fit(&job.activity), t.dim));
