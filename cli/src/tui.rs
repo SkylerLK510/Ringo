@@ -3703,9 +3703,12 @@ impl App {
         // One-shot automatic recovery when a resumed read turn fails with zero work because the saved
         // provider session could not continue (`start_over` already cleared it, so the retry starts fresh
         // from Ringo's record and can never loop).
+        // A turn another agent asked for is not retried: its question would go in as the owner's, and the asker has
+        // already been told it failed.
         if job.retry_fresh
             && let Kind::Agent { agent, write: false } = job.kind
             && job.title_full.trim() != "/compact"
+            && job.asked_by.is_none()
             && self.auto_retry.is_none()
         {
             let task = job.title_full.clone();

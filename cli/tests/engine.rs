@@ -6569,7 +6569,10 @@ fn an_unresumable_tool_use_or_prompt_too_long_error_resets_resumed_session() {
             !s.has_conversation(agent("claude")),
             "{name}: unresumable session must be cleared"
         );
-        assert!(s.job(id).unwrap().retry_fresh, "{name}: zero-work turn should retry fresh");
+        assert!(
+            s.job(id).unwrap().retry_fresh,
+            "{name}: zero-work turn should retry fresh"
+        );
 
         said(&mut s, "claude", "next");
         let (_, resumed) = claude_heard(&claude);
