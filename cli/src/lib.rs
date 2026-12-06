@@ -869,6 +869,8 @@ pub struct Job {
     record_bytes: Option<(u64, Option<u64>)>,
     /// How many times the provider compacted this turn's root conversation in place (`Note::Compacted`).
     pub compactions: u32,
+    /// Whether the provider may compact this turn under the policy it started with.
+    native_compaction_expected: bool,
     /// Exact byte accounting of assembled text (`Assembly::report`), including a failed admission: the usage row's `assembly`.
     pub assembly: Option<serde_json::Value>,
     /// The observation of this turn's Resume or Fresh decision, when it had one (`decision_ledger`).
@@ -2072,15 +2074,13 @@ impl Session {
             .unwrap_or_else(|| PathBuf::from(&agent.spec().program))
     }
 
-    /// How context is managed between turns, as `/compaction` names it. RINGO_CONTEXT=static counts as the 200k window
-    /// (its 160k size test), though only a window `/compaction` chose is told to the agents.
-    pub fn compaction(&self) -> context_policy::Compaction {
+    /// How context is managed between turns, as `/compaction` names it. Legacy static mode has no native window.
+    pub fn compaction(&self) -> Option<context_policy::Compaction> {
         use context_policy::{Compaction, Mode};
-        match (self.context_mode, self.compaction_window) {
-            (Mode::Adaptive, _) => Compaction::Adaptive,
-            (Mode::Off, _) => Compaction::Off,
-            (Mode::Static, Some(window)) => Compaction::Window(window),
-            (Mode::Static, None) => Compaction::Window(Compaction::MIN),
+        match self.context_mode {
+            Mode::Adaptive => Some(Compaction::Adaptive),
+            Mode::Off => Some(Compaction::Off),
+            Mode::Static => self.compaction_window.map(Compaction::Window),
         }
     }
 
@@ -2090,9 +2090,9 @@ impl Session {
         match (self.context_mode, self.compaction_window) {
             (Mode::Adaptive, _) => "adaptive: Ringo's cost model decides when a conversation starts fresh".into(),
             (Mode::Static, Some(w)) => format!(
-                "{} window: a conversation past {}k starts fresh from Ringo's record, and the agents compact within it",
+                "{} window: a conversation past {} tokens starts fresh from Ringo's record, and the agents compact within it",
                 context_policy::fmt_window(w),
-                self.handoff_at / 1000
+                context_policy::fmt_window(self.handoff_at)
             ),
             // RINGO_CONTEXT=static, or an evaluation's policy: the size test alone, the agents' own compaction held off
             (Mode::Static, None) => format!(
@@ -3028,6 +3028,9 @@ impl Session {
             resume_lost: false,
             retry: Arc::default(),
             compactions: 0,
+            native_compaction_expected: self.context_mode == context_policy::Mode::Off
+                || self.compaction_window.is_some()
+                || title.trim() == "/compact",
             assembly: None,
             decision: None,
         });
@@ -4368,12 +4371,8 @@ impl Session {
         let Kind::Agent { agent, .. } = self.jobs[id - 1].kind else {
             return;
         };
-        // expected with RINGO compaction off, after /compact llm, and within a window /compaction told the agent
-        let unexpected = self.context_mode != context_policy::Mode::Off
-            && self.compaction_window.is_none()
-            && self.jobs[id - 1].title_full.trim() != "/compact";
         let job = &mut self.jobs[id - 1];
-        if unexpected {
+        if !job.native_compaction_expected {
             job.push_log(format!(
                 "warning: {} ran native compaction despite Ringo compaction being active; next turn will re-sync full owner state",
                 agent.name()
@@ -7165,6 +7164,23 @@ mod tests {
         // past handoff_at it starts fresh, as it always did
         let (mut s, agent) = ctx_session("codex", HANDOFF_AT + 1);
         assert!(ctx_next(&mut s, agent, "fix the failing tests").0);
+    }
+
+    #[test]
+    fn native_compaction_warnings_use_the_running_turns_policy() {
+        use context_policy::Compaction;
+        let mut s = record_session();
+        let agent = Agent::from_name("claude").unwrap();
+        let kind = Kind::Agent { agent, write: false };
+        s.set_compaction(Compaction::Adaptive);
+        let adaptive = s.new_job(kind.clone(), "adaptive turn").unwrap();
+        s.set_compaction(Compaction::Window(400_000));
+        let windowed = s.new_job(kind, "windowed turn").unwrap();
+        s.native_compacted(adaptive);
+        assert!(s.jobs[adaptive - 1].log.iter().any(|line| line.contains("warning:")));
+        s.set_compaction(Compaction::Adaptive);
+        s.native_compacted(windowed);
+        assert!(!s.jobs[windowed - 1].log.iter().any(|line| line.contains("warning:")));
     }
 
     #[test]

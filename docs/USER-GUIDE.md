@@ -396,7 +396,7 @@ Long conversations start fresh from Ringo's record between turns, and `/compacti
 
 The choice applies from the next turn and is kept for the next shell; `/context` shows it beside each agent's fill.
 `RINGO_CONTEXT=adaptive|static|off`, set before starting Ringo, overrides the saved choice for that shell. See
-[One conversation](SHELL.md#one-conversation-and-a-fresh-start-past-64k).
+[One conversation](SHELL.md#one-conversation-and-a-fresh-start).
 
 When a newer Ringo is there, the top line says so until you have it: `↑ update ready · /restart` when Ringo has
 built it for you, or `↑ update available · /update` when your copy is one you update yourself, and `/update` then

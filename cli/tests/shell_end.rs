@@ -72,9 +72,7 @@ fn work(dir: &Path) -> String {
     fs::read_to_string(dir.join("bin/claude.work")).unwrap_or_default()
 }
 
-/// `ringo` on a pty in a project of its own with a turn of the stand-in claude under way: the shell, the terminal's
-/// side of the pty, and the folder that holds its state, home and project.
-fn shell_at_work(name: &str, claude: &str) -> (Child, fs::File, PathBuf) {
+fn setup_shell(name: &str, claude: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ringo-end-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let (bin, state, project) = (dir.join("bin"), dir.join("state"), dir.join("project"));
@@ -93,6 +91,11 @@ fn shell_at_work(name: &str, claude: &str) -> (Child, fs::File, PathBuf) {
     fs::write(state.join("agents.json"), r#"{"agents":["claude"]}"#).unwrap();
     fs::write(bin.join("claude"), claude).unwrap();
     fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+/// Open the shell with a controlling terminal and the test's own state, home and project.
+fn open_shell(dir: &Path) -> (Child, fs::File) {
     let (mut terminal, mut shell_side) = (0, 0);
     let mut size = libc::winsize {
         ws_row: 40,
@@ -118,17 +121,24 @@ fn shell_at_work(name: &str, claude: &str) -> (Child, fs::File, PathBuf) {
         libc::fcntl(shell_side, libc::F_SETFD, libc::FD_CLOEXEC);
         (fs::File::from_raw_fd(terminal), OwnedFd::from_raw_fd(shell_side))
     };
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let path = format!(
+        "{}:{}",
+        dir.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ringo"));
-    cmd.current_dir(&project)
+    cmd.current_dir(dir.join("project"))
         .env("PATH", path)
         .env("HOME", dir.join("home"))
-        .env("RINGO_RELEASE_HOME", &state)
+        .env("RINGO_RELEASE_HOME", dir.join("state"))
         .env("TERM", "xterm-256color")
         .env("RINGO_NO_UPDATE_CHECK", "1")
         .env_remove("RINGO_CHILD")
         .env_remove("RINGO_HOME")
         .env_remove("CODEX_HOME")
+        .env_remove("RINGO_CONTEXT")
+        .env_remove("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+        .env_remove("DISABLE_AUTO_COMPACT")
         .stdin(Stdio::from(shell_side.try_clone().unwrap()))
         .stdout(Stdio::from(shell_side.try_clone().unwrap()))
         .stderr(Stdio::from(shell_side));
@@ -158,12 +168,26 @@ fn shell_at_work(name: &str, claude: &str) -> (Child, fs::File, PathBuf) {
         std::thread::sleep(Duration::from_millis(20));
     }
     pass(&mut terminal, &mut all, 300);
-    for key in "@claude build it".bytes() {
+    (shell, terminal)
+}
+
+fn send_line(terminal: &mut fs::File, all: &mut Vec<u8>, line: &str) {
+    // Keep the new line's keys out of the paste window of the previous Enter.
+    pass(terminal, all, 300);
+    for key in line.bytes() {
         terminal.write_all(&[key]).unwrap();
-        pass(&mut terminal, &mut all, 10);
+        pass(terminal, all, 10);
     }
-    pass(&mut terminal, &mut all, 300);
+    pass(terminal, all, 300);
     terminal.write_all(b"\r").unwrap();
+}
+
+/// Start a turn of the stand-in agent and wait for it to begin working.
+fn shell_at_work(name: &str, claude: &str) -> (Child, fs::File, PathBuf) {
+    let dir = setup_shell(name, claude);
+    let (shell, mut terminal) = open_shell(&dir);
+    let (mut all, deadline) = (Vec::new(), Instant::now() + Duration::from_secs(30));
+    send_line(&mut terminal, &mut all, "@claude build it");
     while work(&dir).lines().count() < 2 {
         assert!(
             Instant::now() < deadline,
@@ -287,5 +311,75 @@ fn a_reply_shows_its_last_word_at_a_pause_and_a_table_once_it_is_whole() {
         }
         pass(&mut terminal, &mut all, 20);
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compaction_persists_an_exact_window_and_switches_back_to_adaptive() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = setup_shell(
+        "compaction",
+        r#"#!/bin/sh
+case "$*" in *no-session-persistence*) exit 0 ;; *--input-format*) ;; *) echo '2.1.318 (Claude Code)'; exit 0 ;; esac
+case " $* " in *' --resume '*) start=resume ;; *) start=fresh ;; esac
+IFS= read -r request
+printf '%s|%s|%s\n' "$DISABLE_AUTO_COMPACT" "$CLAUDE_CODE_AUTO_COMPACT_WINDOW" "$start" >> "$0.work"
+case "$request" in *past-window*) fills=320006 ;; *) fills=320005 ;; esac
+echo '{"type":"system","subtype":"init","session_id":"s-window","apiKeySource":"none"}'
+printf '{"type":"assistant","message":{"id":"m1","content":[],"usage":{"input_tokens":%s,"output_tokens":0}},"parent_tool_use_id":null}\n' "$fills"
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
+"#,
+    );
+    let quit = |mut shell: Child, mut terminal: fs::File, mut all: Vec<u8>| {
+        send_line(&mut terminal, &mut all, "/quit");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = shell.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = shell.kill();
+                panic!("the shell did not quit: {}", String::from_utf8_lossy(&all));
+            }
+            pass(&mut terminal, &mut all, 20);
+        }
+    };
+
+    let (shell, mut terminal) = open_shell(&dir);
+    let mut all = Vec::new();
+    send_line(&mut terminal, &mut all, "/compaction 400007");
+    quit(shell, terminal, all);
+
+    let settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("state/shell-settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["compaction"], "400007");
+
+    let (shell, mut terminal) = open_shell(&dir);
+    let mut all = Vec::new();
+    let turn = |terminal: &mut fs::File, all: &mut Vec<u8>, line: &str, count: usize, expected: &str| {
+        send_line(terminal, all, line);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs::read_to_string(dir.join("state/usage.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+            < count
+        {
+            assert!(
+                Instant::now() < deadline,
+                "turn {count} did not finish: {}",
+                String::from_utf8_lossy(all)
+            );
+            pass(terminal, all, 20);
+        }
+        assert_eq!(work(&dir).lines().nth(count - 1), Some(expected));
+    };
+    turn(&mut terminal, &mut all, "@claude inspect threshold", 1, "|400007|fresh");
+    turn(&mut terminal, &mut all, "@claude past-window", 2, "|400007|resume");
+    turn(&mut terminal, &mut all, "@claude inspect handoff", 3, "|400007|fresh");
+    send_line(&mut terminal, &mut all, "/compaction adaptive");
+    turn(&mut terminal, &mut all, "@claude inspect adaptive", 4, "1||resume");
+    quit(shell, terminal, all);
     let _ = fs::remove_dir_all(&dir);
 }

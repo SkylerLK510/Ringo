@@ -143,7 +143,7 @@ How the instructions reach the model, each turn:
 
 A specialist is a separate agent: its own conversation, its own row in the side panel and in `/usage`, its own
 `/model`. In the conversation the agents share it hears what the others did and they hear it (see
-[One conversation](#one-conversation-and-a-fresh-start-past-64k)). It runs on the plan of the agent it is made from,
+[One conversation](#one-conversation-and-a-fresh-start)). It runs on the plan of the agent it is made from,
 so the plan's gauge shows once, under that agent's name.
 
 Checked live with a team's 49.6k-character agent file, one trivial read-mode turn each
@@ -173,7 +173,7 @@ too; `@codex` alone switches without a turn. A plain line also goes to whichever
 folder, unless you named an agent after them: you answer what you read last. A line you have started typing keeps its
 agent, and the input box always names it (` claude ❯ `). Waiting lines show whose they are (`↳ next for claude: …`).
 It is one conversation: an agent is told what the others did since its last turn (see
-[One conversation, and a fresh start past 64k](#one-conversation-and-a-fresh-start-past-64k)). Codex owns the abstract work: Ringo's pipelines (`/research`,
+[One conversation and a fresh start](#one-conversation-and-a-fresh-start)). Codex owns the abstract work: Ringo's pipelines (`/research`,
 `/design`, `/review`) and `/ask` run on it.
 
 ### The agents' talk
@@ -207,7 +207,7 @@ How it works:
 - **Order:** one speaks at a time. The agent you talk to opens a topic. With no topic (`/discuss` alone) they talk
   over the last turn, so the others answer the agent that took it.
 - **What each hears:** Ringo's record of the turns it was away for, as for any turn in the shared conversation
-  (see [One conversation](#one-conversation-and-a-fresh-start-past-64k)), so nothing is sent twice and no call
+  (see [One conversation](#one-conversation-and-a-fresh-start)), so nothing is sent twice and no call
   summarises anything. A talk's replies are heard whole (up to 6,000 characters), not by their first paragraph.
   The topic is said once, to the first speaker; the others read it in the record.
 - **Read mode:** a talk's turns look and do not touch, whatever the session's mode. Acting on the outcome is your
@@ -649,7 +649,7 @@ pipelines it starts, stay on its own version. `/restart` (once no job runs) star
 terminal, and what the screen showed comes back as plain text. Each agent's conversation goes on as it would have
 without the restart: Ringo hands on how full each conversation is and its own record of it. On its first turn, each
 agent is told the turns it had not heard yet, or, if its conversation is past its handoff size (64k by default), starts fresh from the record (see
-[One conversation, and a fresh start past 64k](#one-conversation-and-a-fresh-start-past-64k)); a later fresh start
+[One conversation and a fresh start](#one-conversation-and-a-fresh-start)); a later fresh start
 still begins with the turns before the restart. Until 11/07 the size was not handed on, so a long conversation went
 on after every restart: two turns on 11/04 re-read 98k and 155k tokens at every call. Ringo keeps the three newest versions and any version an open
 shell used in the last three days, and removes the rest. Build output is in `install/build.log`.
@@ -772,21 +772,13 @@ from cache (3,324 tokens read, 25 written); edited without the flag, Claude answ
 text, writing 1,726 tokens again. Not measured: a long conversation, a date change, and a Claude Code update in the
 middle of one, which would rebuild the prompt and miss the cache once.
 
-A follow-up re-sends the conversation so far, so it costs a first turn plus that history, and within a turn every
-call re-reads everything before it. On a subscription login Claude runs Opus with a 1M window, where Claude Code
-compacts a conversation only near 967k tokens: one long turn started in a home folder read 3.9M tokens in all, its
-last calls 140k each. So the shell runs Claude with `CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000`, its minimum supported
-window. Claude subtracts output reserve and compaction headroom and compacts by itself, mid-turn as on resuming.
-Codex compacts near its own 475k window (one long turn here read 2.9M tokens, its calls still growing past 137k), so
-it runs with `-c model_auto_compact_token_limit=64000`, unless your `config.toml` sets the key. Previously both
-defaults were 200,000. These are context thresholds, including cached history, rather than limits on accumulated
-token usage; large tool results can overshoot them until the next native compaction boundary. A compaction
-takes a minute or more (82 s for 171k tokens, measured), and the turn's row says "compacting the conversation" meanwhile.
-Compaction keeps the system prompt (with the files appended above) and re-reads the five files last changed; the
-rest of the history becomes Claude's summary. Set the variable yourself to choose another window (100000 to
-1000000). `/compact` still compacts at once. A short exchange adds little, but start a write job (`@codex!`) for an
-unrelated task, or `/separate`. (`--bare` would cut more, but it signs in with an API key only, so the shell does not
-use it.)
+A follow-up re-sends conversation history, and each call within a turn re-reads what came before it. Large
+tool results can push usage past a context threshold before the next compaction boundary. The shell uses the
+active `/compaction` policy for Claude and Codex, and explicit provider settings take precedence. A provider
+compaction can take a minute or more (82 seconds for 171k tokens in one run), and its job row says
+"compacting the conversation" while it runs. The provider keeps the system prompt and summarizes the history.
+`/compact` starts a fresh thread from Ringo's record immediately, and `/compact llm` asks Claude for a native
+summary. Use a separate write job (`@codex!`) or `/separate` for an unrelated task.
 
 agy's floor is its own: it declares 60 tools, about 20 of them for the browser, whatever the deny rules, mode or
 sandbox. Its startup event lists them, and no setting Ringo can pass removes them. Nor does Ringo set where agy
@@ -814,7 +806,9 @@ memory with no measurable CPU. A native pipeline peaks at 8.1 MB, against 24.5 M
 (macOS, Apple silicon). It redraws only on an event, a key,
 or for the spinner while a job runs.
 
-### One conversation, and a fresh start past 64k
+<a id="one-conversation-and-a-fresh-start-past-64k"></a>
+
+### One conversation and a fresh start
 
 Every turn in the folder belongs to one conversation, whichever agent takes it. An agent continuing its own is sent,
 ahead of the owner's message, Ringo's record of the other agents' turns it has not been told; an agent starting one
@@ -822,24 +816,17 @@ ahead of the owner's message, Ringo's record of the other agents' turns it has n
 turn can end after a later one began: Ringo keeps which turns each agent has been told, never a place in the list, so
 each turn is told once and none is missed. A turn that starts while another agent's runs here is also told, in one
 line each, what that turn was asked and which files it has edited so far, so it leaves that work alone; it hears how
-the turn ended at its next turn. When an agent's window passes
-64,000 tokens (its latest call's input and output, as Claude's message usage and Codex's `tokenUsage.last` report
-it), its next turn does not resume: it starts fresh from the record of the whole conversation, if the record is at
-most half that size. The turn's log says which of these happened and how big the record is.
+the turn ended at its next turn. For Claude and Codex, Ringo uses the active compaction policy to decide
+when to resume the provider thread or start with the conversation record. The turn log records the decision and
+the size of the record. agy reports no context, so its growth cannot trigger an automatic fresh start.
 
-For Codex, 64,000 is also its in-turn compaction limit (`CODEX_COMPACT_AT`): a conversation that reaches it is
-compacted there and reports less afterwards, so in the default mode a resumed Codex thread is rarely started fresh
-between turns (only when a large tool result overshoots the limit before Codex compacts) (one measured thread ran 31 turns with no fresh start). That is deliberate. An earlier build lowered
-Codex's threshold to 48,000 (three quarters of the limit); an offline replay of the owner's own traces (53 turns, about
-1,040 calls; an estimate, not a measurement) found that it cut raw input by about 3% while raising credit-weighted cost
-by 0.3% to 1.9%, because a fresh start replaces carry that Codex re-reads from cache (2.5 credits per million on
-GPT-6.1 Sol) with an uncached record (50 per million). So the default keeps the thread until a matched evaluation shows
-a rule that saves credits too; `RINGO_CONTEXT=adaptive` and a turn policy's `handoff_at` remain for that evaluation.
-When a turn policy (or
-`turnrun --handoff-at`) sets `handoff_at`, that number is used exactly, for every agent, whatever `RINGO_CONTEXT` says
-(only a policy that itself names `"context": "adaptive"` hands the decision to the cost model, its number then being the
-fallback until a base is measured).
-Claude's threshold is 64,000 too. agy reports no context, so it never hands off.
+An offline replay of an earlier Codex policy examined 53 turns and about 1,040 calls. It estimated that
+moving the cutoff from 64k to 48k reduced raw input by about 3% and increased credit-weighted cost by 0.3% to
+1.9%. A fresh start replaces cached history with an uncached record, so the adaptive policy accounts for
+cache warmth and record size as well as context fill.
+
+A turn policy or `turnrun --handoff-at` can set its own cutoff. A policy that explicitly chooses adaptive uses
+that cutoff until it has measured the agent's base context.
 
 `/compaction` chooses the mode in the shell and saves it (`shell-settings.json`, key `compaction`); a new shell
 starts with the saved choice unless `RINGO_CONTEXT` is set. `adaptive` and `off` are the modes below. A window `W`
@@ -1037,7 +1024,7 @@ is kept in `shell-settings.json` (`"models": {"claude": "opus"}`) and applies fr
 turn keeping its own. A conversation under way moves to a newly named model as it is. Going back
 (`/model AGENT default`) names none, and a conversation resumed with no model named keeps the one it was last
 given, so the agent's next turn starts its conversation again from Ringo's record of it (see
-[One conversation](#one-conversation-and-a-fresh-start-past-64k)). Ringo does not check a name against the plan: the agent does, when the turn starts. A turn
+[One conversation](#one-conversation-and-a-fresh-start)). Ringo does not check a name against the plan: the agent does, when the turn starts. A turn
 that fails on a chosen model ends with `it ran on NAME, your choice for claude: /model claude default goes back to
 its own`. Each turn's first line names the model its agent reports (` claude  #3 · claude-opus-5-5`), chosen or
 not, so which model did a piece of work is on screen and in `usage.jsonl`.

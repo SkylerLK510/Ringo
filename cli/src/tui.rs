@@ -3741,7 +3741,7 @@ impl App {
             .into_iter()
             .chain(Compaction::WINDOWS.map(Compaction::Window))
             .chain([Compaction::Off])
-            .filter(|c| *c != current)
+            .filter(|c| Some(*c) != current)
             .map(Compaction::name)
             .collect();
         format!(
@@ -7391,12 +7391,11 @@ pub fn run(start: Start) -> ExitCode {
     if let Some(mode) = saved.get("mode").and_then(|v| v.as_str().and_then(Mode::from_name)) {
         app.s.mode = mode;
     }
-    // the compaction rule the owner chose (/compaction), unless RINGO_CONTEXT names one for this shell
+    // The compaction rule chosen with /compaction, unless RINGO_CONTEXT names one for this shell.
     if std::env::var("RINGO_CONTEXT").ok().is_none_or(|v| v.trim().is_empty())
-        && let Some(choice) = saved
-            .get("compaction")
-            .and_then(|v| v.as_str())
-            .and_then(|t| ringo_cli::context_policy::Compaction::parse(t).ok())
+        && let Some(choice) = saved["compaction"]
+            .as_str()
+            .and_then(|text| ringo_cli::context_policy::Compaction::parse(text).ok())
     {
         app.s.set_compaction(choice);
     }
@@ -9387,7 +9386,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             .unwrap()
             .unwrap();
         assert!(
-            said.contains("400k window: a conversation past 320k starts fresh"),
+            said.contains("400k window: a conversation past 320k tokens starts fresh"),
             "{said}"
         );
         assert_eq!(

@@ -167,7 +167,7 @@ impl Session {
                 // between-turn start at four fifths, so Codex compacts only a turn that outgrows the window mid-way.
                 if self.context_mode != context_policy::Mode::Off && !self.codex_sets("model_auto_compact_token_limit")
                 {
-                    let limit = self.compaction_window.map_or(1_000_000, |w| w / 10 * 9);
+                    let limit = self.compaction_window.map_or(1_000_000, |w| w - w.div_ceil(10));
                     cmd.args(["-c", &format!("model_auto_compact_token_limit={limit}")]);
                 }
                 let mut thread = serde_json::json!({"cwd": cwd, "sandbox": sandbox,

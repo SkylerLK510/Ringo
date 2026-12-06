@@ -69,7 +69,8 @@ impl Compaction {
         };
         let n: u64 = digits.trim().parse().map_err(|_| usage())?;
         // a bare small number is thousands, as Claude Code reads one (`400` is 400k)
-        let tokens = if unit == 1 && n < 10_000 { n * 1_000 } else { n * unit };
+        let unit = if unit == 1 && n < 10_000 { 1_000 } else { unit };
+        let tokens = n.checked_mul(unit).ok_or_else(usage)?;
         if (Self::MIN..=Self::MAX).contains(&tokens) {
             Ok(Compaction::Window(tokens))
         } else {
@@ -88,16 +89,18 @@ impl Compaction {
     /// Where a window's conversation starts fresh between turns: four fifths of it, so that a turn has the last fifth
     /// to grow in before the agent's own compaction near the end. 200k gives 160k, Ringo's static default.
     pub fn handoff_at(window: u64) -> u64 {
-        window / 5 * 4
+        window - window.div_ceil(5)
     }
 }
 
-/// `200k`, `1m`: a window as it is typed.
+/// A token count in a form the command can read back without rounding.
 pub fn fmt_window(tokens: u64) -> String {
     if tokens.is_multiple_of(1_000_000) {
         format!("{}m", tokens / 1_000_000)
-    } else {
+    } else if tokens.is_multiple_of(1_000) {
         format!("{}k", tokens / 1_000)
+    } else {
+        tokens.to_string()
     }
 }
 
@@ -609,12 +612,24 @@ mod tests {
             ("1M", Compaction::Window(1_000_000)),
             ("1000k", Compaction::Window(1_000_000)),
             ("350k", Compaction::Window(350_000)),
+            ("350007", Compaction::Window(350_007)),
             ("600000", Compaction::Window(600_000)),
             ("500", Compaction::Window(500_000)),
         ] {
             assert_eq!(Compaction::parse(text), Ok(want), "{text}");
         }
-        for bad in ["150k", "2m", "1.5m", "0", "", "big", "1100k", "199999"] {
+        for bad in [
+            "150k",
+            "2m",
+            "1.5m",
+            "0",
+            "",
+            "big",
+            "1100k",
+            "199999",
+            "18446744073709551615k",
+            "18446744073709551615m",
+        ] {
             let err = Compaction::parse(bad).unwrap_err();
             assert!(err.contains("200k, 400k, 600k, 800k, 1m"), "{bad}: {err}");
         }
@@ -623,8 +638,11 @@ mod tests {
             ["200k", "400k", "600k", "800k", "1m"]
         );
         assert_eq!(Compaction::Window(350_000).name(), "350k");
+        let exact = Compaction::Window(350_007);
+        assert_eq!(Compaction::parse(&exact.name()), Ok(exact));
         // the standard window gives the static default exactly
         assert_eq!(Compaction::handoff_at(200_000), crate::HANDOFF_AT);
+        assert_eq!(Compaction::handoff_at(350_007), 280_005);
         assert_eq!(Compaction::handoff_at(1_000_000), 800_000);
     }
 
