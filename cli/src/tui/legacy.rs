@@ -9,8 +9,11 @@ const EXPORT_WIDTH: usize = 100;
 
 fn raw(entry: &Out) -> Option<String> {
     match entry {
-        Out::Line(line, _) if line.style == Style::default()
-            && line.spans.iter().all(|s| s.style == Style::default()) => Some(line.to_string()),
+        Out::Line(line, _)
+            if line.style == Style::default() && line.spans.iter().all(|s| s.style == Style::default()) =>
+        {
+            Some(line.to_string())
+        }
         _ => None,
     }
 }
@@ -30,12 +33,21 @@ fn heading(line: &str, t: &Theme) -> Option<Line<'static>> {
         _ if ringo_cli::valid_name(name) => t.grok,
         _ => return None,
     };
-    Some(Line::from(vec![Span::styled(format!(" {who} "), style.add_modifier(Modifier::BOLD | Modifier::REVERSED)),
-                         Span::styled(format!(" #{tail}"), t.dim)]))
+    Some(Line::from(vec![
+        Span::styled(
+            format!(" {who} "),
+            style.add_modifier(Modifier::BOLD | Modifier::REVERSED),
+        ),
+        Span::styled(format!(" #{tail}"), t.dim),
+    ]))
 }
 
 fn rendered(entry: &Out, t: &Theme) -> Vec<String> {
-    entry.rows(EXPORT_WIDTH, t).iter().map(|l| l.to_string().trim_end().to_string()).collect()
+    entry
+        .rows(EXPORT_WIDTH, t)
+        .iter()
+        .map(|l| l.to_string().trim_end().to_string())
+        .collect()
 }
 
 /// Only undo a wrap when fitting the combined line reproduces every original row at the export width. This
@@ -44,11 +56,22 @@ fn unwrap(lines: &[String], indent: usize, t: &Theme) -> (String, usize) {
     let mut joined = lines[0].clone();
     let mut count = 1;
     let prefix = " ".repeat(indent);
-    while let Some(next) = lines.get(count).filter(|s| s.starts_with(&prefix) && !s.trim().is_empty()) {
+    while let Some(next) = lines
+        .get(count)
+        .filter(|s| s.starts_with(&prefix) && !s.trim().is_empty())
+    {
         let rest = &next[indent..];
-        if rest.starts_with(' ') || (indent == 2 && ["✓ ", "✗ ", "◌ ", "· ", "⚠ ", "↳ "]
-            .iter().any(|mark| rest.starts_with(mark))) { break; }
-        let combined = [" ", ""].into_iter().map(|sep| format!("{joined}{sep}{rest}"))
+        if rest.starts_with(' ')
+            || (indent == 2
+                && ["✓ ", "✗ ", "◌ ", "· ", "⚠ ", "↳ "]
+                    .iter()
+                    .any(|mark| rest.starts_with(mark)))
+        {
+            break;
+        }
+        let combined = [" ", ""]
+            .into_iter()
+            .map(|sep| format!("{joined}{sep}{rest}"))
             .find(|s| rendered(&Out::Line(Line::raw(s.clone()), indent), t) == lines[..=count]);
         let Some(combined) = combined else { break };
         joined = combined;
@@ -66,18 +89,30 @@ impl Replies {
     fn load(path: &Path, repo: &Path, t: &Theme) -> Self {
         let mut replies = Self::default();
         let Some(session) = path.parent() else { return replies };
-        let sessions = session.parent().into_iter().flat_map(std::fs::read_dir).flatten().flatten();
+        let sessions = session
+            .parent()
+            .into_iter()
+            .flat_map(std::fs::read_dir)
+            .flatten()
+            .flatten();
         for dir in sessions.filter_map(|e| e.file_type().ok().filter(|k| k.is_dir()).map(|_| e.path())) {
             let same_folder = ["resume.json", "resumed.json"].into_iter().any(|name| {
-                std::fs::read(dir.join(name)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                    .and_then(|v| v["folder"].as_str().map(|p| Path::new(p) == repo)).unwrap_or(false)
+                std::fs::read(dir.join(name))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                    .and_then(|v| v["folder"].as_str().map(|p| Path::new(p) == repo))
+                    .unwrap_or(false)
             });
-            if dir != session && !same_folder { continue; }
+            if dir != session && !same_folder {
+                continue;
+            }
             for job in std::fs::read_dir(dir.join("jobs")).into_iter().flatten().flatten() {
                 if let Ok(text) = std::fs::read_to_string(job.path().join("reply.md")) {
                     let text = clean(&text);
                     let mut rows = rendered(&Out::Reply(text.clone()), t);
-                    while rows.last().is_some_and(String::is_empty) { rows.pop(); }
+                    while rows.last().is_some_and(String::is_empty) {
+                        rows.pop();
+                    }
                     if let Some(first) = rows.first().filter(|s| !s.is_empty()) {
                         replies.0.entry(first.clone()).or_default().push((rows, text));
                     }
@@ -92,8 +127,10 @@ impl Replies {
     }
 
     fn matching(&self, lines: &[String]) -> Option<(Out, usize)> {
-        self.0.get(&lines[0])?.iter().find(|(rows, _)| lines.starts_with(rows)
-            && lines.get(rows.len()).is_none_or(String::is_empty))
+        self.0
+            .get(&lines[0])?
+            .iter()
+            .find(|(rows, _)| lines.starts_with(rows) && lines.get(rows.len()).is_none_or(String::is_empty))
             .map(|(rows, text)| (Out::Reply(text.clone()), rows.len()))
     }
 }
@@ -114,18 +151,31 @@ fn parse(lines: &[String], t: &Theme, replies: &Replies) -> Vec<Out> {
             loop {
                 let (joined, count) = unwrap(&lines[at..], 6, t);
                 let mut spans = if first {
-                    vec![Span::styled(" you ", t.focus.add_modifier(Modifier::BOLD | Modifier::REVERSED)), Span::raw(" ")]
-                } else { vec![Span::raw("      ")] };
+                    vec![
+                        Span::styled(" you ", t.focus.add_modifier(Modifier::BOLD | Modifier::REVERSED)),
+                        Span::raw(" "),
+                    ]
+                } else {
+                    vec![Span::raw("      ")]
+                };
                 spans.push(Span::styled(joined[6..].to_string(), t.selected));
                 out.push(Out::Line(Line::from(spans), 6));
                 at += count;
                 first = false;
-                if !lines.get(at).is_some_and(|s| s.starts_with("      ")) { break; }
+                if !lines.get(at).is_some_and(|s| s.starts_with("      ")) {
+                    break;
+                }
             }
             continue;
-        } else if let Some((mark, body)) = ["✓", "✗", "◌", "·"].into_iter()
-            .find_map(|mark| line.strip_prefix(&format!("  {mark} ")).map(|body| (mark, body))) {
-            let marker = if mark == "✓" { String::new() } else { format!("{mark} ") };
+        } else if let Some((mark, body)) = ["✓", "✗", "◌", "·"]
+            .into_iter()
+            .find_map(|mark| line.strip_prefix(&format!("  {mark} ")).map(|body| (mark, body)))
+        {
+            let marker = if mark == "✓" {
+                String::new()
+            } else {
+                format!("{mark} ")
+            };
             let mut step = format!("{marker}{body}");
             // A result (exit status or edit counts) was right-aligned instead of keeping its ` · ` separator.
             // Recover that separator only when step_row reproduces the complete original export exactly.
@@ -137,8 +187,11 @@ fn parse(lines: &[String], t: &Theme, replies: &Replies) -> Vec<Out> {
                 }
             }
             at += 1;
-            while let Some(diff) = lines.get(at).and_then(|l| l.strip_prefix("      "))
-                .filter(|d| d.starts_with(['+', '-'])) {
+            while let Some(diff) = lines
+                .get(at)
+                .and_then(|l| l.strip_prefix("      "))
+                .filter(|d| d.starts_with(['+', '-']))
+            {
                 step.push('\n');
                 step.push_str(diff);
                 at += 1;
@@ -150,15 +203,35 @@ fn parse(lines: &[String], t: &Theme, replies: &Replies) -> Vec<Out> {
             let tail = &joined["── ".len()..];
             let (head, tail) = tail.split_once(" · ").unwrap_or((tail, ""));
             let style = match head {
-                "✓ done" => t.ok, "✗ failed" => t.fail, "■ stopped" => t.cancelled, _ => t.dim,
+                "✓ done" => t.ok,
+                "✗ failed" => t.fail,
+                "■ stopped" => t.cancelled,
+                _ => t.dim,
             };
-            out.push(Out::Line(Line::from(vec![Span::styled("── ", t.border), Span::styled(head.to_string(), style),
-                Span::styled(if tail.is_empty() { String::new() } else { format!(" · {tail}") }, t.dim)]), 2));
+            out.push(Out::Line(
+                Line::from(vec![
+                    Span::styled("── ", t.border),
+                    Span::styled(head.to_string(), style),
+                    Span::styled(
+                        if tail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {tail}")
+                        },
+                        t.dim,
+                    ),
+                ]),
+                2,
+            ));
             at += count;
             continue;
         } else if line.starts_with("  ") && !line.starts_with("   ") {
             let (joined, count) = unwrap(&lines[at..], 2, t);
-            let style = if joined.starts_with("  ⚠ ") { t.warn } else { Style::default() };
+            let style = if joined.starts_with("  ⚠ ") {
+                t.warn
+            } else {
+                Style::default()
+            };
             out.push(Out::Line(Line::styled(joined, style), 2));
             at += count;
             continue;
@@ -175,14 +248,20 @@ pub(super) fn recover(entries: Vec<Out>, path: &Path, repo: &Path, t: &Theme) ->
     // actual speaker header; normal system messages and new structured replies never enter the legacy parser.
     let (mut out, mut entries, mut replies) = (Vec::new(), entries.into_iter().peekable(), None);
     while let Some(entry) = entries.next() {
-        let Some(first) = raw(&entry) else { out.push(entry); continue };
+        let Some(first) = raw(&entry) else {
+            out.push(entry);
+            continue;
+        };
         let mut plain = vec![entry];
         let mut lines = vec![first];
         while let Some(line) = entries.peek().and_then(raw) {
             lines.push(line);
             plain.push(entries.next().unwrap());
         }
-        if lines.iter().any(|line| heading(line, t).is_some() || line.starts_with(" you  ")) {
+        if lines
+            .iter()
+            .any(|line| heading(line, t).is_some() || line.starts_with(" you  "))
+        {
             let replies = replies.get_or_insert_with(|| Replies::load(path, repo, t));
             out.extend(parse(&lines, t, replies));
         } else {
@@ -201,8 +280,13 @@ mod tests {
         let (repo, state) = (root.join("folder"), root.join("state"));
         std::fs::create_dir_all(&repo).unwrap();
         let session = Session::with_state_home(&repo, &state, &root).unwrap();
-        App::new(session, vec![Agent::from_name("codex").unwrap()], "folder".into(),
-                 Theme::named("midnight", crate::theme::Depth::TrueColor).unwrap(), Vec::new())
+        App::new(
+            session,
+            vec![Agent::from_name("codex").unwrap()],
+            "folder".into(),
+            Theme::named("midnight", crate::theme::Depth::TrueColor).unwrap(),
+            Vec::new(),
+        )
     }
 
     fn rows(app: &App, width: usize) -> Vec<Line<'static>> {
@@ -224,10 +308,12 @@ mod tests {
     fn sample(app: &mut App) -> String {
         app.echo("Please keep the speaker badges and wrapping of this conversation, even when I upgrade and restart from the previous executable. 漢字🙂\nAnother deliberate line.\n  indented text");
         app.gap();
-        app.out.push(Out::Line(heading(" codex  #3 · gpt-6.1-sol", &app.theme).unwrap(), 0));
+        app.out
+            .push(Out::Line(heading(" codex  #3 · gpt-6.1-sol", &app.theme).unwrap(), 0));
         app.out.push(Out::Step("run cargo test".into()));
         app.out.push(Out::Step("✗ run command · exit 8".into()));
-        app.out.push(Out::Step("Edit main.rs · +1 −1\n- old code\n+ new code".into()));
+        app.out
+            .push(Out::Step("Edit main.rs · +1 −1\n- old code\n+ new code".into()));
         app.out.push(Out::Looked([2, 3, 0]));
         app.gap();
         app.say("  A long commentary paragraph should flow across the available terminal width after restart instead of keeping the hard line breaks from its old one-hundred-column text export.");
@@ -251,8 +337,11 @@ mod tests {
         assert!(app.out.iter().any(|o| matches!(o, Out::Reply(s) if s == &reply)));
         for width in [30, 80, 100, 180] {
             let expected: Vec<_> = before.iter().flat_map(|o| o.rows(width, &app.theme)).collect();
-            assert_eq!(cells(&rows(&app, width), width), cells(&expected, width),
-                       "old executable → new executable at {width} columns");
+            assert_eq!(
+                cells(&rows(&app, width), width),
+                cells(&expected, width),
+                "old executable → new executable at {width} columns"
+            );
         }
         // Once migrated, the normal structured sidecar carries the display without needing reply artifacts again.
         let path = app.save().unwrap();
@@ -261,7 +350,8 @@ mod tests {
         assert!(app.out.iter().any(|o| matches!(o, Out::Reply(s) if s == &reply)));
         app.theme = Theme::mono();
         app.restore_conversation(&path);
-        assert!(rows(&app, 80).iter().all(|l| l.style.fg.is_none() && l.style.bg.is_none()
+        assert!(rows(&app, 80).iter().all(|l| l.style.fg.is_none()
+            && l.style.bg.is_none()
             && l.spans.iter().all(|s| s.style.fg.is_none() && s.style.bg.is_none())));
     }
 
@@ -277,10 +367,20 @@ mod tests {
         let native = app.out.last().unwrap().clone();
         let path = app.save().unwrap();
         app.restore_conversation(&path);
-        assert!(app.out.iter().any(|o| matches!(o, Out::Reply(s) if s.starts_with("**The update"))));
-        assert_eq!(serde_json::to_value(app.out.last().unwrap()).unwrap(), serde_json::to_value(native).unwrap());
-        assert!(rows(&app, 180).iter().any(|l| l.spans.iter().any(|s|
-            s.content == " codex " && s.style.add_modifier.contains(Modifier::REVERSED))));
+        assert!(
+            app.out
+                .iter()
+                .any(|o| matches!(o, Out::Reply(s) if s.starts_with("**The update")))
+        );
+        assert_eq!(
+            serde_json::to_value(app.out.last().unwrap()).unwrap(),
+            serde_json::to_value(native).unwrap()
+        );
+        assert!(rows(&app, 180).iter().any(|l| {
+            l.spans
+                .iter()
+                .any(|s| s.content == " codex " && s.style.add_modifier.contains(Modifier::REVERSED))
+        }));
     }
 
     #[test]
@@ -294,7 +394,10 @@ mod tests {
         std::fs::write(job.join("reply.md"), "**Ready.**").unwrap();
         app.restore_conversation(&path);
         assert!(!app.out.iter().any(|o| matches!(o, Out::Reply(_))));
-        let restored: Vec<_> = rows(&app, 100).iter().map(|l| l.to_string().trim_end().to_string()).collect();
+        let restored: Vec<_> = rows(&app, 100)
+            .iter()
+            .map(|l| l.to_string().trim_end().to_string())
+            .collect();
         assert_eq!(restored, text.lines().collect::<Vec<_>>());
         let deliberate = rows(&app, 180);
         assert!(deliberate.iter().any(|l| l.to_string() == "  A short deliberate line."));
@@ -312,7 +415,11 @@ mod tests {
         std::fs::create_dir_all(sibling.join("jobs/1")).unwrap();
         std::fs::write(sibling.join("jobs/1/reply.md"), reply).unwrap();
         let metadata = sibling.join("resumed.json");
-        std::fs::write(&metadata, serde_json::json!({"folder": "some-other-folder"}).to_string()).unwrap();
+        std::fs::write(
+            &metadata,
+            serde_json::json!({"folder": "some-other-folder"}).to_string(),
+        )
+        .unwrap();
         app.restore_conversation(&path);
         assert!(!app.out.iter().any(|o| matches!(o, Out::Reply(_))));
         std::fs::write(&metadata, serde_json::json!({"folder": app.s.repo}).to_string()).unwrap();
@@ -339,14 +446,27 @@ mod tests {
                 app.out = recover(std::mem::take(&mut app.out), &path, &app.s.repo, &app.theme);
             }
             for width in [100, 180] {
-                let cells: Vec<_> = rows(&app, width).iter().map(|line| {
-                    let mut buffer = ratatui::buffer::Buffer::empty(Rect::new(0, 0, width as u16, 1));
-                    ratatui::widgets::Widget::render(Paragraph::new(line.clone()), buffer.area, &mut buffer);
-                    buffer.content.iter().map(|c| serde_json::json!({"text": c.symbol(), "fg": format!("{:?}", c.fg),
+                let cells: Vec<_> = rows(&app, width)
+                    .iter()
+                    .map(|line| {
+                        let mut buffer = ratatui::buffer::Buffer::empty(Rect::new(0, 0, width as u16, 1));
+                        ratatui::widgets::Widget::render(Paragraph::new(line.clone()), buffer.area, &mut buffer);
+                        buffer
+                            .content
+                            .iter()
+                            .map(|c| {
+                                serde_json::json!({"text": c.symbol(), "fg": format!("{:?}", c.fg),
                         "bg": format!("{:?}", c.bg), "bold": c.modifier.contains(Modifier::BOLD),
-                        "reverse": c.modifier.contains(Modifier::REVERSED), "dim": c.modifier.contains(Modifier::DIM)})).collect::<Vec<_>>()
-                }).collect();
-                std::fs::write(dir.join(format!("{name}-{width}.json")), serde_json::to_vec(&cells).unwrap()).unwrap();
+                        "reverse": c.modifier.contains(Modifier::REVERSED), "dim": c.modifier.contains(Modifier::DIM)})
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                std::fs::write(
+                    dir.join(format!("{name}-{width}.json")),
+                    serde_json::to_vec(&cells).unwrap(),
+                )
+                .unwrap();
             }
         }
     }

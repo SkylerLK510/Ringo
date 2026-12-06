@@ -33,11 +33,22 @@ impl fmt::Display for TaskError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound(id) => write!(f, "no task {id} in this repository"),
-            Self::WrongRepository { expected, actual } => write!(f, "task belongs to {}, not {}; select it there (Phase 1 has no rebind)", expected.display(), actual.display()),
-            Self::Conflict { expected, actual } => write!(f, "task changed from revision {expected} to {actual}; inspect it and apply the update again"),
+            Self::WrongRepository { expected, actual } => write!(
+                f,
+                "task belongs to {}, not {}; select it there (Phase 1 has no rebind)",
+                expected.display(),
+                actual.display()
+            ),
+            Self::Conflict { expected, actual } => write!(
+                f,
+                "task changed from revision {expected} to {actual}; inspect it and apply the update again"
+            ),
             Self::RequestConflict(id) => write!(f, "request {id} was already used for a different task update"),
             Self::Corrupt(why) => write!(f, "task state is corrupt and was left untouched: {why}"),
-            Self::UnsupportedVersion(version) => write!(f, "task schema {version} is newer than supported schema {SCHEMA_VERSION}; the file was left untouched"),
+            Self::UnsupportedVersion(version) => write!(
+                f,
+                "task schema {version} is newer than supported schema {SCHEMA_VERSION}; the file was left untouched"
+            ),
             Self::Invalid(why) | Self::Io(why) => f.write_str(why),
         }
     }
@@ -64,7 +75,10 @@ pub struct OwnerText {
 
 impl OwnerText {
     fn owner(text: String) -> Self {
-        Self { text, provenance: "owner".into() }
+        Self {
+            text,
+            provenance: "owner".into(),
+        }
     }
 }
 
@@ -80,7 +94,11 @@ pub enum DecisionStatus {
 
 impl DecisionStatus {
     pub fn word(self) -> &'static str {
-        match self { Self::Proposed => "proposed", Self::Accepted => "accepted", Self::Rejected => "rejected" }
+        match self {
+            Self::Proposed => "proposed",
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+        }
     }
 }
 
@@ -141,7 +159,10 @@ pub struct JobRef {
 impl JobRef {
     pub fn from_job(job: &Job) -> Result<Self> {
         let Kind::Agent { agent, write } = &job.kind else {
-            return Err(TaskError::Invalid(format!("#{} is a Ringo pipeline, not an agent job", job.id)));
+            return Err(TaskError::Invalid(format!(
+                "#{} is a Ringo pipeline, not an agent job",
+                job.id
+            )));
         };
         let status = match &job.status {
             Status::Running => "running".to_string(),
@@ -149,13 +170,24 @@ impl JobRef {
             Status::Failed(why) => format!("failed: {why}"),
             Status::Cancelled => "cancelled".to_string(),
         };
-        let evidence = ["reply.md", "events.jsonl"].into_iter().map(|name| ArtifactRef {
-            reference: job.dir.join(name).to_string_lossy().into_owned(), identity: None,
-        }).collect();
+        let evidence = ["reply.md", "events.jsonl"]
+            .into_iter()
+            .map(|name| ArtifactRef {
+                reference: job.dir.join(name).to_string_lossy().into_owned(),
+                identity: None,
+            })
+            .collect();
         Ok(Self {
-            id: hex(&Sha256::digest(job.dir.as_os_str().as_encoded_bytes())), shell_id: job.id,
-            agent: agent.name().into(), write: *write, directory: job.dir.clone(), status_at_attach: status,
-            base: job.base.clone(), before: job.before.clone(), after: job.after.clone(), evidence,
+            id: hex(&Sha256::digest(job.dir.as_os_str().as_encoded_bytes())),
+            shell_id: job.id,
+            agent: agent.name().into(),
+            write: *write,
+            directory: job.dir.clone(),
+            status_at_attach: status,
+            base: job.base.clone(),
+            before: job.before.clone(),
+            after: job.after.clone(),
+            evidence,
         })
     }
 }
@@ -192,40 +224,82 @@ pub struct Task {
 
 impl Task {
     pub fn concise_view(&self) -> String {
-        let mut out = vec![format!("task {} · revision {} · repository {}", self.id, self.revision, self.repository.path.display()),
-                           format!("Objective: {}", self.objective.text)];
+        let mut out = vec![
+            format!(
+                "task {} · revision {} · repository {}",
+                self.id,
+                self.revision,
+                self.repository.path.display()
+            ),
+            format!("Objective: {}", self.objective.text),
+        ];
         if !self.constraints.is_empty() {
             out.push("Constraints:".into());
-            out.extend(self.constraints.iter().enumerate().map(|(i, item)| format!("  {}. {}", i + 1, item.text)));
+            out.extend(
+                self.constraints
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| format!("  {}. {}", i + 1, item.text)),
+            );
         }
         if !self.decisions.is_empty() {
             out.push("Decisions:".into());
             out.extend(self.decisions.iter().enumerate().map(|(i, item)| {
                 let was = item.was.map_or(String::new(), |was| format!(", was {}", was.word()));
-                let reason = item.reason.as_ref().map_or(String::new(), |why| format!(" — reason: {why}"));
-                format!("  {}. [{}{was}] {} (by {}){reason}", i + 1, item.status.word(), item.text, item.author)
+                let reason = item
+                    .reason
+                    .as_ref()
+                    .map_or(String::new(), |why| format!(" — reason: {why}"));
+                format!(
+                    "  {}. [{}{was}] {} (by {}){reason}",
+                    i + 1,
+                    item.status.word(),
+                    item.text,
+                    item.author
+                )
             }));
         }
         out.push("Assignments:".into());
         for role in Role::ALL {
             out.push(format!("  {role}: {}", self.assignment_line(role)));
         }
-        out.push(format!("Next action: {}", self.next_action.as_ref().map_or("not set", |next| next.text.as_str())));
+        out.push(format!(
+            "Next action: {}",
+            self.next_action.as_ref().map_or("not set", |next| next.text.as_str())
+        ));
         if !self.artifacts.is_empty() {
             out.push("Artifacts:".into());
             out.extend(self.artifacts.iter().enumerate().map(|(i, item)| {
-                format!("  {}. {}{}", i + 1, item.reference, item.identity.as_ref().map_or(String::new(), |id| format!(" @ {id}")))
+                format!(
+                    "  {}. {}{}",
+                    i + 1,
+                    item.reference,
+                    item.identity.as_ref().map_or(String::new(), |id| format!(" @ {id}"))
+                )
             }));
         }
         if !self.unresolved_issues.is_empty() {
             out.push("Unresolved issues:".into());
-            out.extend(self.unresolved_issues.iter().enumerate().map(|(i, item)| format!("  {}. {}", i + 1, item.text)));
+            out.extend(
+                self.unresolved_issues
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| format!("  {}. {}", i + 1, item.text)),
+            );
         }
         if !self.jobs.is_empty() {
-            out.push("Attached agent jobs (status is from attachment time; completion does not accept the task):".into());
+            out.push(
+                "Attached agent jobs (status is from attachment time; completion does not accept the task):".into(),
+            );
             for job in &self.jobs {
-                out.push(format!("  #{} {} ({}) · {} · {}", job.shell_id, job.agent, job.status_at_attach,
-                                 job.directory.display(), job.id));
+                out.push(format!(
+                    "  #{} {} ({}) · {} · {}",
+                    job.shell_id,
+                    job.agent,
+                    job.status_at_attach,
+                    job.directory.display(),
+                    job.id
+                ));
                 for evidence in &job.evidence {
                     out.push(format!("    evidence: {}", evidence.reference));
                 }
@@ -239,10 +313,13 @@ impl Task {
     }
 
     pub fn assignment_line(&self, role: Role) -> String {
-        self.assignment(role).map_or_else(|| "unassigned".into(), |item| match &item.model {
-            Some(model) => format!("{}/{model} (owner)", item.agent),
-            None => format!("{} (owner; its own default or the shell's /model)", item.agent),
-        })
+        self.assignment(role).map_or_else(
+            || "unassigned".into(),
+            |item| match &item.model {
+                Some(model) => format!("{}/{model} (owner)", item.agent),
+                None => format!("{} (owner; its own default or the shell's /model)", item.agent),
+            },
+        )
     }
 
     fn validate(&self) -> Result<()> {
@@ -251,7 +328,9 @@ impl Task {
         }
         valid_task_id(&self.id)?;
         if self.revision == 0 || !self.repository.path.is_absolute() {
-            return Err(TaskError::Corrupt("task has an invalid revision or repository identity".into()));
+            return Err(TaskError::Corrupt(
+                "task has an invalid revision or repository identity".into(),
+            ));
         }
         owner_text(&self.objective, "objective")?;
         for item in &self.constraints {
@@ -274,7 +353,9 @@ impl Task {
                 Some(was) => item.status == DecisionStatus::Rejected && was != DecisionStatus::Rejected,
             };
             if !was_ok {
-                return Err(TaskError::Corrupt("a decision's earlier status is recorded only on a rejected decision".into()));
+                return Err(TaskError::Corrupt(
+                    "a decision's earlier status is recorded only on a rejected decision".into(),
+                ));
             }
         }
         let mut roles = std::collections::BTreeSet::new();
@@ -293,7 +374,9 @@ impl Task {
             bounded(&job.agent, "agent")?;
             bounded(&job.status_at_attach, "job status")?;
             if !job.directory.is_absolute() || !jobs.insert(&job.id) {
-                return Err(TaskError::Corrupt("task has an invalid or duplicate job reference".into()));
+                return Err(TaskError::Corrupt(
+                    "task has an invalid or duplicate job reference".into(),
+                ));
             }
             for item in &job.evidence {
                 validate_artifact(item)?;
@@ -302,9 +385,15 @@ impl Task {
         let mut requests = std::collections::BTreeSet::new();
         for receipt in &self.requests {
             valid_request_id(&receipt.request_id).map_err(|e| TaskError::Corrupt(e.to_string()))?;
-            if receipt.revision == 0 || receipt.revision > self.revision || receipt.fingerprint.len() != 64
-                || !receipt.fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) || !requests.insert(&receipt.request_id) {
-                return Err(TaskError::Corrupt("task has an invalid or duplicate request receipt".into()));
+            if receipt.revision == 0
+                || receipt.revision > self.revision
+                || receipt.fingerprint.len() != 64
+                || !receipt.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+                || !requests.insert(&receipt.request_id)
+            {
+                return Err(TaskError::Corrupt(
+                    "task has an invalid or duplicate request receipt".into(),
+                ));
             }
         }
         if self.created_unix > self.updated_unix {
@@ -347,13 +436,26 @@ pub enum TaskUpdate {
     RemoveConstraint(usize),
     /// The owner corrects constraint N in place: one revision, same position, never a remove-then-add pair that a
     /// concurrent update could split. Only the owner's explicit command makes it; nothing is extracted automatically.
-    ReplaceConstraint { index: usize, text: String },
-    AddDecision { text: String, status: DecisionStatus },
+    ReplaceConstraint {
+        index: usize,
+        text: String,
+    },
+    AddDecision {
+        text: String,
+        status: DecisionStatus,
+    },
     RemoveDecision(usize),
     /// The owner retracts decision N (proposed or accepted): it stays in the task as rejected, with what it was and
     /// the owner's optional reason, so a later agent sees it as an approach not to take, not as a lost decision.
-    RetractDecision { index: usize, reason: Option<String> },
-    Assign { role: Role, agent: String, model: Option<String> },
+    RetractDecision {
+        index: usize,
+        reason: Option<String>,
+    },
+    Assign {
+        role: Role,
+        agent: String,
+        model: Option<String>,
+    },
     Unassign(Role),
     AddArtifact(ArtifactRef),
     RemoveArtifact(usize),
@@ -370,17 +472,28 @@ pub struct TaskStore {
 impl TaskStore {
     pub fn new(root: &Path, repository: PathBuf, git: bool) -> Result<Self> {
         if !repository.is_absolute() {
-            return Err(TaskError::Invalid("a task's repository must be an absolute, resolved path".into()));
+            return Err(TaskError::Invalid(
+                "a task's repository must be an absolute, resolved path".into(),
+            ));
         }
         if fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(TaskError::Invalid(format!("the state folder {} cannot be a symlink", root.display())));
+            return Err(TaskError::Invalid(format!(
+                "the state folder {} cannot be a symlink",
+                root.display()
+            )));
         }
         let tasks = resolved(&root.join("tasks"));
         if tasks.starts_with(&repository) {
-            return Err(TaskError::Invalid(format!("the task store {} is inside the repository", tasks.display())));
+            return Err(TaskError::Invalid(format!(
+                "the task store {} is inside the repository",
+                tasks.display()
+            )));
         }
         let key = hex(&Sha256::digest(repository.as_os_str().as_encoded_bytes()));
-        Ok(Self { repository: RepositoryBinding { path: repository, git }, dir: tasks.join(key) })
+        Ok(Self {
+            repository: RepositoryBinding { path: repository, git },
+            dir: tasks.join(key),
+        })
     }
 
     pub fn create(&self, request_id: &str, objective: &str) -> Result<Task> {
@@ -394,21 +507,40 @@ impl TaskStore {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(TaskError::Io(format!("{}: {e}", dir.display()))),
         }
-        self.mutate(&id, None, request_id, create_fingerprint(objective), |_task| {
-            Err(TaskError::RequestConflict(request_id.into()))
-        }, || {
-            let now = now();
-            let task = Task {
-                schema_version: SCHEMA_VERSION, id: id.clone(), revision: 1, repository: self.repository.clone(),
-                objective: OwnerText::owner(objective.into()), constraints: Vec::new(), decisions: Vec::new(),
-                next_action: None, assignments: Vec::new(), artifacts: Vec::new(), unresolved_issues: Vec::new(), jobs: Vec::new(),
-                requests: vec![RequestReceipt { request_id: request_id.into(), fingerprint: create_fingerprint(objective), revision: 1 }],
-                created_unix: now, updated_unix: now,
-            };
-            task.validate()?;
-            write_task(&dir, &task)?;
-            Ok(task)
-        })
+        self.mutate(
+            &id,
+            None,
+            request_id,
+            create_fingerprint(objective),
+            |_task| Err(TaskError::RequestConflict(request_id.into())),
+            || {
+                let now = now();
+                let task = Task {
+                    schema_version: SCHEMA_VERSION,
+                    id: id.clone(),
+                    revision: 1,
+                    repository: self.repository.clone(),
+                    objective: OwnerText::owner(objective.into()),
+                    constraints: Vec::new(),
+                    decisions: Vec::new(),
+                    next_action: None,
+                    assignments: Vec::new(),
+                    artifacts: Vec::new(),
+                    unresolved_issues: Vec::new(),
+                    jobs: Vec::new(),
+                    requests: vec![RequestReceipt {
+                        request_id: request_id.into(),
+                        fingerprint: create_fingerprint(objective),
+                        revision: 1,
+                    }],
+                    created_unix: now,
+                    updated_unix: now,
+                };
+                task.validate()?;
+                write_task(&dir, &task)?;
+                Ok(task)
+            },
+        )
     }
 
     /// The repository this store's tasks are bound to.
@@ -420,7 +552,10 @@ impl TaskStore {
         valid_task_id(id)?;
         let task = read_task(&self.dir.join(id), id)?;
         if task.repository != self.repository {
-            return Err(TaskError::WrongRepository { expected: task.repository.path, actual: self.repository.path.clone() });
+            return Err(TaskError::WrongRepository {
+                expected: task.repository.path,
+                actual: self.repository.path.clone(),
+            });
         }
         Ok(task)
     }
@@ -447,29 +582,50 @@ impl TaskStore {
     pub fn update(&self, id: &str, expected_revision: u64, request_id: &str, update: TaskUpdate) -> Result<Task> {
         valid_task_id(id)?;
         valid_request_id(request_id)?;
-        self.mutate(id, Some(expected_revision), request_id, fingerprint(&update), |mut task| {
-            apply(&mut task, update)?;
-            Ok(task)
-        }, || Err(TaskError::NotFound(id.into())))
+        self.mutate(
+            id,
+            Some(expected_revision),
+            request_id,
+            fingerprint(&update),
+            |mut task| {
+                apply(&mut task, update)?;
+                Ok(task)
+            },
+            || Err(TaskError::NotFound(id.into())),
+        )
     }
 
     pub fn attach(&self, id: &str, expected_revision: u64, request_id: &str, job: JobRef) -> Result<Task> {
         valid_task_id(id)?;
         valid_request_id(request_id)?;
-        let fingerprint = hex(&Sha256::digest(serde_json::to_vec(&job).expect("job references serialize")));
-        self.mutate(id, Some(expected_revision), request_id, fingerprint, |mut task| {
-            if !task.jobs.iter().any(|old| old.id == job.id) {
-                task.jobs.push(job);
-            }
-            Ok(task)
-        }, || Err(TaskError::NotFound(id.into())))
+        let fingerprint = hex(&Sha256::digest(
+            serde_json::to_vec(&job).expect("job references serialize"),
+        ));
+        self.mutate(
+            id,
+            Some(expected_revision),
+            request_id,
+            fingerprint,
+            |mut task| {
+                if !task.jobs.iter().any(|old| old.id == job.id) {
+                    task.jobs.push(job);
+                }
+                Ok(task)
+            },
+            || Err(TaskError::NotFound(id.into())),
+        )
     }
 
     /// `create` (new_task) already exists or is absent; updates run inside the same locked reload/write critical
     /// section. Receipt lookup precedes the revision check so redelivery after later updates remains idempotent.
     fn mutate(
-        &self, id: &str, expected: Option<u64>, request_id: &str, fingerprint: String,
-        change: impl FnOnce(Task) -> Result<Task>, new_task: impl FnOnce() -> Result<Task>,
+        &self,
+        id: &str,
+        expected: Option<u64>,
+        request_id: &str,
+        fingerprint: String,
+        change: impl FnOnce(Task) -> Result<Task>,
+        new_task: impl FnOnce() -> Result<Task>,
     ) -> Result<Task> {
         let dir = self.dir.join(id);
         let _lock = lock(&dir)?;
@@ -479,7 +635,10 @@ impl TaskStore {
         }
         let mut task = read_task(&dir, id)?;
         if task.repository != self.repository {
-            return Err(TaskError::WrongRepository { expected: task.repository.path, actual: self.repository.path.clone() });
+            return Err(TaskError::WrongRepository {
+                expected: task.repository.path,
+                actual: self.repository.path.clone(),
+            });
         }
         if let Some(receipt) = task.requests.iter().find(|r| r.request_id == request_id) {
             if receipt.fingerprint == fingerprint {
@@ -487,15 +646,27 @@ impl TaskStore {
             }
             return Err(TaskError::RequestConflict(request_id.into()));
         }
-        if let Some(expected) = expected && task.revision != expected {
-            return Err(TaskError::Conflict { expected, actual: task.revision });
+        if let Some(expected) = expected
+            && task.revision != expected
+        {
+            return Err(TaskError::Conflict {
+                expected,
+                actual: task.revision,
+            });
         }
         let before = task.revision;
         task = change(task)?;
         // Even a no-op must persist its receipt so retries cannot become new mutations.
-        task.revision = task.revision.checked_add(1).ok_or_else(|| TaskError::Invalid("task revision overflow".into()))?;
+        task.revision = task
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| TaskError::Invalid("task revision overflow".into()))?;
         task.updated_unix = now().max(task.updated_unix);
-        task.requests.push(RequestReceipt { request_id: request_id.into(), fingerprint, revision: task.revision });
+        task.requests.push(RequestReceipt {
+            request_id: request_id.into(),
+            fingerprint,
+            revision: task.revision,
+        });
         task.validate()?;
         if task.revision <= before {
             return Err(TaskError::Invalid("task revision did not increase".into()));
@@ -508,26 +679,45 @@ impl TaskStore {
 fn apply(task: &mut Task, update: TaskUpdate) -> Result<()> {
     fn remove<T>(items: &mut Vec<T>, index: usize, what: &str) -> Result<()> {
         if index == 0 || index > items.len() {
-            return Err(TaskError::Invalid(format!("no {what} {index}; inspect the task for its numbers")));
+            return Err(TaskError::Invalid(format!(
+                "no {what} {index}; inspect the task for its numbers"
+            )));
         }
         items.remove(index - 1);
         Ok(())
     }
     match update {
-        TaskUpdate::Objective(text) => { bounded(&text, "objective")?; task.objective = OwnerText::owner(text); }
-        TaskUpdate::NextAction(text) => { bounded(&text, "next action")?; task.next_action = Some(OwnerText::owner(text)); }
-        TaskUpdate::AddConstraint(text) => { bounded(&text, "constraint")?; task.constraints.push(OwnerText::owner(text)); }
+        TaskUpdate::Objective(text) => {
+            bounded(&text, "objective")?;
+            task.objective = OwnerText::owner(text);
+        }
+        TaskUpdate::NextAction(text) => {
+            bounded(&text, "next action")?;
+            task.next_action = Some(OwnerText::owner(text));
+        }
+        TaskUpdate::AddConstraint(text) => {
+            bounded(&text, "constraint")?;
+            task.constraints.push(OwnerText::owner(text));
+        }
         TaskUpdate::RemoveConstraint(index) => remove(&mut task.constraints, index, "constraint")?,
         TaskUpdate::ReplaceConstraint { index, text } => {
             bounded(&text, "constraint")?;
             let Some(item) = index.checked_sub(1).and_then(|i| task.constraints.get_mut(i)) else {
-                return Err(TaskError::Invalid(format!("no constraint {index}; inspect the task for its numbers")));
+                return Err(TaskError::Invalid(format!(
+                    "no constraint {index}; inspect the task for its numbers"
+                )));
             };
             *item = OwnerText::owner(text);
         }
         TaskUpdate::AddDecision { text, status } => {
             bounded(&text, "decision")?;
-            task.decisions.push(Decision { text, status, author: "owner".into(), was: None, reason: None });
+            task.decisions.push(Decision {
+                text,
+                status,
+                author: "owner".into(),
+                was: None,
+                reason: None,
+            });
         }
         TaskUpdate::RemoveDecision(index) => remove(&mut task.decisions, index, "decision")?,
         TaskUpdate::RetractDecision { index, reason } => {
@@ -535,7 +725,9 @@ fn apply(task: &mut Task, update: TaskUpdate) -> Result<()> {
                 bounded(reason, "decision reason")?;
             }
             let Some(decision) = index.checked_sub(1).and_then(|i| task.decisions.get_mut(i)) else {
-                return Err(TaskError::Invalid(format!("no decision {index}; inspect the task for its numbers")));
+                return Err(TaskError::Invalid(format!(
+                    "no decision {index}; inspect the task for its numbers"
+                )));
             };
             if decision.status == DecisionStatus::Rejected {
                 return Err(TaskError::Invalid(format!("decision {index} is already rejected")));
@@ -545,16 +737,28 @@ fn apply(task: &mut Task, update: TaskUpdate) -> Result<()> {
             decision.reason = reason;
         }
         TaskUpdate::Assign { role, agent, model } => {
-            let item = Assignment { role, agent, model, provenance: "owner".into(), assigned_unix: now() };
+            let item = Assignment {
+                role,
+                agent,
+                model,
+                provenance: "owner".into(),
+                assigned_unix: now(),
+            };
             validate_assignment(&item)?;
             task.assignments.retain(|old| old.role != role);
             task.assignments.push(item);
             task.assignments.sort_by_key(|item| item.role);
         }
         TaskUpdate::Unassign(role) => task.assignments.retain(|item| item.role != role),
-        TaskUpdate::AddArtifact(item) => { validate_artifact(&item)?; task.artifacts.push(item); }
+        TaskUpdate::AddArtifact(item) => {
+            validate_artifact(&item)?;
+            task.artifacts.push(item);
+        }
         TaskUpdate::RemoveArtifact(index) => remove(&mut task.artifacts, index, "artifact")?,
-        TaskUpdate::AddIssue(text) => { bounded(&text, "unresolved issue")?; task.unresolved_issues.push(OwnerText::owner(text)); }
+        TaskUpdate::AddIssue(text) => {
+            bounded(&text, "unresolved issue")?;
+            task.unresolved_issues.push(OwnerText::owner(text));
+        }
         TaskUpdate::RemoveIssue(index) => remove(&mut task.unresolved_issues, index, "unresolved issue")?,
     }
     Ok(())
@@ -589,31 +793,52 @@ fn fingerprint(update: &TaskUpdate) -> String {
         TaskUpdate::AddIssue(text) => serde_json::json!(["add_issue", text]),
         TaskUpdate::RemoveIssue(index) => serde_json::json!(["remove_issue", index]),
     };
-    hex(&Sha256::digest(serde_json::to_vec(&wire).expect("task updates serialize")))
+    hex(&Sha256::digest(
+        serde_json::to_vec(&wire).expect("task updates serialize"),
+    ))
 }
 
 fn apply_v0(old: TaskV0) -> Task {
     Task {
-        schema_version: SCHEMA_VERSION, id: old.id, revision: old.revision, repository: old.repository,
+        schema_version: SCHEMA_VERSION,
+        id: old.id,
+        revision: old.revision,
+        repository: old.repository,
         objective: OwnerText::owner(old.objective),
-        constraints: old.constraints.into_iter().map(OwnerText::owner).collect(), decisions: Vec::new(),
-        assignments: Vec::new(), next_action: old.next_action.map(OwnerText::owner), artifacts: old.artifacts,
+        constraints: old.constraints.into_iter().map(OwnerText::owner).collect(),
+        decisions: Vec::new(),
+        assignments: Vec::new(),
+        next_action: old.next_action.map(OwnerText::owner),
+        artifacts: old.artifacts,
         unresolved_issues: old.unresolved_issues.into_iter().map(OwnerText::owner).collect(),
-        jobs: old.jobs, requests: Vec::new(), created_unix: old.created_unix, updated_unix: old.updated_unix,
+        jobs: old.jobs,
+        requests: Vec::new(),
+        created_unix: old.created_unix,
+        updated_unix: old.updated_unix,
     }
 }
 
 fn decode(bytes: &[u8]) -> Result<Task> {
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| TaskError::Corrupt(e.to_string()))?;
-    let version = value.get("schema_version").and_then(serde_json::Value::as_u64)
+    let version = value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| TaskError::Corrupt("missing integer schema_version".into()))?;
     match version {
-        version if version == SCHEMA_VERSION as u64 => serde_json::from_slice(bytes).map_err(|e| TaskError::Corrupt(e.to_string())),
+        version if version == SCHEMA_VERSION as u64 => {
+            serde_json::from_slice(bytes).map_err(|e| TaskError::Corrupt(e.to_string()))
+        }
         // Version 1 has no assignments; the missing list defaults to empty and the record becomes version 2 in
         // memory, persisted only by a later update.
-        1 => serde_json::from_slice::<Task>(bytes).map(|mut task| { task.schema_version = SCHEMA_VERSION; task })
+        1 => serde_json::from_slice::<Task>(bytes)
+            .map(|mut task| {
+                task.schema_version = SCHEMA_VERSION;
+                task
+            })
             .map_err(|e| TaskError::Corrupt(e.to_string())),
-        0 => serde_json::from_slice::<TaskV0>(bytes).map(apply_v0).map_err(|e| TaskError::Corrupt(e.to_string())),
+        0 => serde_json::from_slice::<TaskV0>(bytes)
+            .map(apply_v0)
+            .map_err(|e| TaskError::Corrupt(e.to_string())),
         newer if newer > SCHEMA_VERSION as u64 => Err(TaskError::UnsupportedVersion(newer.min(u32::MAX as u64) as u32)),
         _ => Err(TaskError::Corrupt(format!("unknown schema version {version}"))),
     }
@@ -633,7 +858,11 @@ fn read_task(dir: &Path, id: &str) -> Result<Task> {
     })?;
     let task = decode(&bytes)?;
     if task.id != id {
-        return Err(TaskError::Corrupt(format!("{} holds task {}, not {id}", path.display(), task.id)));
+        return Err(TaskError::Corrupt(format!(
+            "{} holds task {}, not {id}",
+            path.display(),
+            task.id
+        )));
     }
     task.validate()?;
     Ok(task)
@@ -655,7 +884,10 @@ fn write_task(dir: &Path, task: &Task) -> Result<()> {
         }
         let file = match options.open(&tmp) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => { last = Some(e); continue; }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last = Some(e);
+                continue;
+            }
             Err(e) => return Err(TaskError::Io(format!("{}: {e}", tmp.display()))),
         };
         let written = (|| -> std::io::Result<()> {
@@ -673,12 +905,17 @@ fn write_task(dir: &Path, task: &Task) -> Result<()> {
         }
         return Ok(());
     }
-    Err(TaskError::Io(format!("cannot create a temporary task file beside {}: {last:?}", path.display())))
+    Err(TaskError::Io(format!(
+        "cannot create a temporary task file beside {}: {last:?}",
+        path.display()
+    )))
 }
 
 fn lock(dir: &Path) -> Result<fs::File> {
     if !dir.is_dir() {
-        return Err(TaskError::NotFound(dir.file_name().unwrap_or_default().to_string_lossy().into_owned()));
+        return Err(TaskError::NotFound(
+            dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        ));
     }
     if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(TaskError::Corrupt(format!("{} is a symlink", dir.display())));
@@ -691,8 +928,11 @@ fn lock(dir: &Path) -> Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let lock = options.open(&path).map_err(|e| TaskError::Io(format!("{}: {e}", path.display())))?;
-    lock.lock().map_err(|e| TaskError::Io(format!("{}: {e}", path.display())))?;
+    let lock = options
+        .open(&path)
+        .map_err(|e| TaskError::Io(format!("{}: {e}", path.display())))?;
+    lock.lock()
+        .map_err(|e| TaskError::Io(format!("{}: {e}", path.display())))?;
     Ok(lock)
 }
 
@@ -718,8 +958,13 @@ fn valid_task_id(id: &str) -> Result<()> {
 }
 
 fn valid_request_id(id: &str) -> Result<()> {
-    if id.is_empty() || id.len() > MAX_REQUEST_ID || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-        return Err(TaskError::Invalid("a request id is 1-128 letters, digits, '-' or '_'".into()));
+    if id.is_empty()
+        || id.len() > MAX_REQUEST_ID
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(TaskError::Invalid(
+            "a request id is 1-128 letters, digits, '-' or '_'".into(),
+        ));
     }
     Ok(())
 }
@@ -727,14 +972,19 @@ fn valid_request_id(id: &str) -> Result<()> {
 fn owner_text(item: &OwnerText, what: &str) -> Result<()> {
     bounded(&item.text, what)?;
     if item.provenance != "owner" {
-        return Err(TaskError::Corrupt(format!("{what} has unsupported provenance {:?}", item.provenance)));
+        return Err(TaskError::Corrupt(format!(
+            "{what} has unsupported provenance {:?}",
+            item.provenance
+        )));
     }
     Ok(())
 }
 
 fn bounded(text: &str, what: &str) -> Result<()> {
     if text.trim().is_empty() || text.len() > MAX_TEXT {
-        return Err(TaskError::Invalid(format!("{what} must be nonempty and at most {MAX_TEXT} UTF-8 bytes")));
+        return Err(TaskError::Invalid(format!(
+            "{what} must be nonempty and at most {MAX_TEXT} UTF-8 bytes"
+        )));
     }
     Ok(())
 }
@@ -744,11 +994,16 @@ fn validate_assignment(item: &Assignment) -> Result<()> {
     if let Some(model) = &item.model {
         bounded(model, "assignment model")?;
         if model.contains(char::is_whitespace) {
-            return Err(TaskError::Invalid("an assignment model is one word, as its agent takes it".into()));
+            return Err(TaskError::Invalid(
+                "an assignment model is one word, as its agent takes it".into(),
+            ));
         }
     }
     if item.provenance != "owner" {
-        return Err(TaskError::Corrupt(format!("assignment has unsupported provenance {:?}", item.provenance)));
+        return Err(TaskError::Corrupt(format!(
+            "assignment has unsupported provenance {:?}",
+            item.provenance
+        )));
     }
     if item.assigned_unix == 0 {
         return Err(TaskError::Corrupt("assignment has no assignment time".into()));
@@ -774,7 +1029,9 @@ fn hex(bytes: &[u8]) -> String {
 
 /// An absolute path with symlinks resolved, including the existing ancestors of a tail not created yet.
 fn resolved(path: &Path) -> PathBuf {
-    let path = std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf());
+    let path = std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .unwrap_or_else(|_| path.to_path_buf());
     let mut tail = Vec::new();
     let mut head = path.as_path();
     loop {
@@ -782,7 +1039,10 @@ fn resolved(path: &Path) -> PathBuf {
             return tail.iter().rev().fold(real, |p, part| p.join(part));
         }
         match (head.parent(), head.file_name()) {
-            (Some(parent), Some(name)) => { tail.push(name.to_os_string()); head = parent; }
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                head = parent;
+            }
             _ => return path,
         }
     }
@@ -804,11 +1064,15 @@ mod tests {
         }
     }
     impl Drop for Temp {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     fn task(temp: &Temp) -> Task {
-        temp.store().create("create-request", "  Preserve the original objective.  ").unwrap()
+        temp.store()
+            .create("create-request", "  Preserve the original objective.  ")
+            .unwrap()
     }
 
     #[test]
@@ -816,24 +1080,67 @@ mod tests {
         let temp = Temp::new("round-trip");
         let store = temp.store();
         let made = task(&temp);
-        assert_eq!((made.schema_version, made.revision, made.objective.text.as_str()),
-                   (2, 1, "  Preserve the original objective.  "));
-        let revised = store.update(&made.id, 1, "constraint-1", TaskUpdate::AddConstraint("Do not change auth.".into())).unwrap();
-        let revised = store.update(&made.id, revised.revision, "decision-1", TaskUpdate::AddDecision {
-            text: "Use the existing context builder.".into(), status: DecisionStatus::Accepted,
-        }).unwrap();
-        let revised = store.update(&made.id, revised.revision, "next-1", TaskUpdate::NextAction("Add narrow tests.".into())).unwrap();
-        let revised = store.update(&made.id, revised.revision, "artifact-1", TaskUpdate::AddArtifact(ArtifactRef {
-            reference: "src/main.rs".into(), identity: Some("tree:abc123".into()),
-        })).unwrap();
-        let revised = store.update(&made.id, revised.revision, "issue-1", TaskUpdate::AddIssue("Need an owner decision on scope.".into())).unwrap();
+        assert_eq!(
+            (made.schema_version, made.revision, made.objective.text.as_str()),
+            (2, 1, "  Preserve the original objective.  ")
+        );
+        let revised = store
+            .update(
+                &made.id,
+                1,
+                "constraint-1",
+                TaskUpdate::AddConstraint("Do not change auth.".into()),
+            )
+            .unwrap();
+        let revised = store
+            .update(
+                &made.id,
+                revised.revision,
+                "decision-1",
+                TaskUpdate::AddDecision {
+                    text: "Use the existing context builder.".into(),
+                    status: DecisionStatus::Accepted,
+                },
+            )
+            .unwrap();
+        let revised = store
+            .update(
+                &made.id,
+                revised.revision,
+                "next-1",
+                TaskUpdate::NextAction("Add narrow tests.".into()),
+            )
+            .unwrap();
+        let revised = store
+            .update(
+                &made.id,
+                revised.revision,
+                "artifact-1",
+                TaskUpdate::AddArtifact(ArtifactRef {
+                    reference: "src/main.rs".into(),
+                    identity: Some("tree:abc123".into()),
+                }),
+            )
+            .unwrap();
+        let revised = store
+            .update(
+                &made.id,
+                revised.revision,
+                "issue-1",
+                TaskUpdate::AddIssue("Need an owner decision on scope.".into()),
+            )
+            .unwrap();
         drop(store);
         let loaded = temp.store().load(&made.id).unwrap();
         assert_eq!(loaded, revised);
         let view = loaded.concise_view();
-        assert!(view.contains(&made.id) && view.contains("Do not change auth.")
+        assert!(
+            view.contains(&made.id)
+                && view.contains("Do not change auth.")
                 && view.contains("[accepted] Use the existing context builder.")
-                && view.contains("src/main.rs @ tree:abc123") && view.contains("Need an owner decision on scope."));
+                && view.contains("src/main.rs @ tree:abc123")
+                && view.contains("Need an owner decision on scope.")
+        );
     }
 
     #[test]
@@ -841,25 +1148,72 @@ mod tests {
         let temp = Temp::new("rejected");
         let store = temp.store();
         let made = task(&temp);
-        let t = store.update(&made.id, 1, "accept-1", TaskUpdate::AddDecision {
-            text: "Cache by path.".into(), status: DecisionStatus::Accepted }).unwrap();
-        let t = store.update(&made.id, t.revision, "reject-1", TaskUpdate::AddDecision {
-            text: "Rewrite the parser from scratch.".into(), status: DecisionStatus::Rejected }).unwrap();
-        let t = store.update(&made.id, t.revision, "retract-1", TaskUpdate::RetractDecision {
-            index: 1, reason: Some("paths are not stable 🌍".into()) }).unwrap();
+        let t = store
+            .update(
+                &made.id,
+                1,
+                "accept-1",
+                TaskUpdate::AddDecision {
+                    text: "Cache by path.".into(),
+                    status: DecisionStatus::Accepted,
+                },
+            )
+            .unwrap();
+        let t = store
+            .update(
+                &made.id,
+                t.revision,
+                "reject-1",
+                TaskUpdate::AddDecision {
+                    text: "Rewrite the parser from scratch.".into(),
+                    status: DecisionStatus::Rejected,
+                },
+            )
+            .unwrap();
+        let t = store
+            .update(
+                &made.id,
+                t.revision,
+                "retract-1",
+                TaskUpdate::RetractDecision {
+                    index: 1,
+                    reason: Some("paths are not stable 🌍".into()),
+                },
+            )
+            .unwrap();
         assert_eq!(t.decisions[0].status, DecisionStatus::Rejected);
         assert_eq!(t.decisions[0].was, Some(DecisionStatus::Accepted));
         assert_eq!(t.decisions[0].reason.as_deref(), Some("paths are not stable 🌍"));
-        assert_eq!((t.decisions[1].status, t.decisions[1].was), (DecisionStatus::Rejected, None));
+        assert_eq!(
+            (t.decisions[1].status, t.decisions[1].was),
+            (DecisionStatus::Rejected, None)
+        );
         // a rejected decision cannot be retracted again, and an unknown number is refused
-        assert!(matches!(store.update(&made.id, t.revision, "retract-2", TaskUpdate::RetractDecision { index: 1, reason: None }),
-                         Err(TaskError::Invalid(_))));
-        assert!(matches!(store.update(&made.id, t.revision, "retract-3", TaskUpdate::RetractDecision { index: 9, reason: None }),
-                         Err(TaskError::Invalid(_))));
+        assert!(matches!(
+            store.update(
+                &made.id,
+                t.revision,
+                "retract-2",
+                TaskUpdate::RetractDecision { index: 1, reason: None }
+            ),
+            Err(TaskError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.update(
+                &made.id,
+                t.revision,
+                "retract-3",
+                TaskUpdate::RetractDecision { index: 9, reason: None }
+            ),
+            Err(TaskError::Invalid(_))
+        ));
         let loaded = temp.store().load(&made.id).unwrap();
         assert_eq!(loaded, t);
         let view = loaded.concise_view();
-        assert!(view.contains("[rejected, was accepted] Cache by path. (by owner) — reason: paths are not stable 🌍"), "{view}");
+        assert!(
+            view.contains("[rejected, was accepted] Cache by path. (by owner) — reason: paths are not stable 🌍"),
+            "{view}"
+        );
         assert!(view.contains("[rejected] Rewrite the parser from scratch."), "{view}");
     }
 
@@ -867,8 +1221,18 @@ mod tests {
     fn decisions_written_before_rejection_existed_read_with_safe_defaults_and_round_trip_unchanged() {
         let temp = Temp::new("old-decisions");
         let made = task(&temp);
-        let t = temp.store().update(&made.id, 1, "accept-old", TaskUpdate::AddDecision {
-            text: "keep".into(), status: DecisionStatus::Accepted }).unwrap();
+        let t = temp
+            .store()
+            .update(
+                &made.id,
+                1,
+                "accept-old",
+                TaskUpdate::AddDecision {
+                    text: "keep".into(),
+                    status: DecisionStatus::Accepted,
+                },
+            )
+            .unwrap();
         let path = task_json(&temp.store().dir.join(&made.id));
         let bytes = fs::read_to_string(&path).unwrap();
         // the new optional fields are not written when absent, so the file has the old shape exactly
@@ -880,7 +1244,10 @@ mod tests {
         fs::write(&path, serde_json::to_vec_pretty(&v1).unwrap()).unwrap();
         let loaded = temp.store().load(&made.id).unwrap();
         assert_eq!(loaded.decisions, t.decisions);
-        assert_eq!((loaded.decisions[0].was.clone(), loaded.decisions[0].reason.clone()), (None, None));
+        assert_eq!(
+            (loaded.decisions[0].was, loaded.decisions[0].reason.clone()),
+            (None, None)
+        );
         // an earlier status on a decision that is not rejected is refused as corrupt, never reinterpreted
         let mut bad: serde_json::Value = serde_json::from_str(&bytes).unwrap();
         bad["decisions"][0]["was"] = "proposed".into();
@@ -893,14 +1260,33 @@ mod tests {
         let temp = Temp::new("requests");
         let store = temp.store();
         let made = task(&temp);
-        assert_eq!(store.create("create-request", "  Preserve the original objective.  ").unwrap(), made);
-        assert!(matches!(store.create("create-request", "Another objective"), Err(TaskError::RequestConflict(_))));
-        let one = store.update(&made.id, 1, "same-request", TaskUpdate::AddConstraint("one".into())).unwrap();
-        let again = store.update(&made.id, 1, "same-request", TaskUpdate::AddConstraint("one".into())).unwrap();
+        assert_eq!(
+            store
+                .create("create-request", "  Preserve the original objective.  ")
+                .unwrap(),
+            made
+        );
+        assert!(matches!(
+            store.create("create-request", "Another objective"),
+            Err(TaskError::RequestConflict(_))
+        ));
+        let one = store
+            .update(&made.id, 1, "same-request", TaskUpdate::AddConstraint("one".into()))
+            .unwrap();
+        let again = store
+            .update(&made.id, 1, "same-request", TaskUpdate::AddConstraint("one".into()))
+            .unwrap();
         assert_eq!(one, again);
         assert_eq!(again.revision, 2);
-        assert!(matches!(store.update(&made.id, again.revision, "same-request", TaskUpdate::AddConstraint("two".into())),
-                         Err(TaskError::RequestConflict(_))));
+        assert!(matches!(
+            store.update(
+                &made.id,
+                again.revision,
+                "same-request",
+                TaskUpdate::AddConstraint("two".into())
+            ),
+            Err(TaskError::RequestConflict(_))
+        ));
         assert_eq!(store.load(&made.id).unwrap().constraints.len(), 1);
     }
 
@@ -912,10 +1298,19 @@ mod tests {
         let update = TaskUpdate::Objective(made.objective.text.clone());
         let accepted = store.update(&made.id, 1, "no-op", update.clone()).unwrap();
         assert_eq!(accepted.revision, 2);
-        let later = store.update(&made.id, 2, "later", TaskUpdate::Objective("New objective".into())).unwrap();
+        let later = store
+            .update(&made.id, 2, "later", TaskUpdate::Objective("New objective".into()))
+            .unwrap();
         assert_eq!(store.update(&made.id, 1, "no-op", update).unwrap(), later);
-        assert!(matches!(store.update(&made.id, later.revision, "no-op", TaskUpdate::AddIssue("different".into())),
-                         Err(TaskError::RequestConflict(_))));
+        assert!(matches!(
+            store.update(
+                &made.id,
+                later.revision,
+                "no-op",
+                TaskUpdate::AddIssue("different".into())
+            ),
+            Err(TaskError::RequestConflict(_))
+        ));
     }
 
     #[test]
@@ -926,7 +1321,13 @@ mod tests {
         let mut threads = Vec::new();
         for (request, update) in [
             ("constraint-race", TaskUpdate::AddConstraint("keep permissions".into())),
-            ("decision-race", TaskUpdate::AddDecision { text: "retain undo".into(), status: DecisionStatus::Accepted }),
+            (
+                "decision-race",
+                TaskUpdate::AddDecision {
+                    text: "retain undo".into(),
+                    status: DecisionStatus::Accepted,
+                },
+            ),
         ] {
             let store = temp.store();
             let start = start.clone();
@@ -938,16 +1339,27 @@ mod tests {
         }
         let results: Vec<_> = threads.into_iter().map(|thread| thread.join().unwrap()).collect();
         assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-        assert_eq!(results.iter().filter(|result| matches!(result, Err(TaskError::Conflict { .. }))).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(TaskError::Conflict { .. })))
+                .count(),
+            1
+        );
         let current = temp.store().load(&made.id).unwrap();
         assert_eq!(current.revision, 2);
         let loser = if current.constraints.is_empty() {
             TaskUpdate::AddConstraint("keep permissions".into())
         } else {
             assert!(current.decisions.is_empty());
-            TaskUpdate::AddDecision { text: "retain undo".into(), status: DecisionStatus::Accepted }
+            TaskUpdate::AddDecision {
+                text: "retain undo".into(),
+                status: DecisionStatus::Accepted,
+            }
         };
-        temp.store().update(&made.id, current.revision, "retry-loser", loser).unwrap();
+        temp.store()
+            .update(&made.id, current.revision, "retry-loser", loser)
+            .unwrap();
         let current = temp.store().load(&made.id).unwrap();
         assert_eq!(current.constraints.len(), 1);
         assert_eq!(current.decisions.len(), 1);
@@ -958,14 +1370,25 @@ mod tests {
         let temp = Temp::new("damaged");
         let made = task(&temp);
         let path = temp.store().dir.join(&made.id).join("task.json");
-        for (contents, future) in [(b"{\"schema_version\":".as_slice(), false),
-                                   (br#"{"schema_version":3,"id":"future"}"#.as_slice(), true)] {
+        for (contents, future) in [
+            (b"{\"schema_version\":".as_slice(), false),
+            (br#"{"schema_version":3,"id":"future"}"#.as_slice(), true),
+        ] {
             fs::write(&path, contents).unwrap();
             let error = temp.store().load(&made.id).unwrap_err();
             assert_eq!(matches!(error, TaskError::UnsupportedVersion(3)), future, "{error}");
-            let update = temp.store().update(&made.id, made.revision, "must-not-write", TaskUpdate::AddConstraint("lost".into()));
+            let update = temp.store().update(
+                &made.id,
+                made.revision,
+                "must-not-write",
+                TaskUpdate::AddConstraint("lost".into()),
+            );
             assert!(update.is_err());
-            assert_eq!(fs::read(&path).unwrap(), contents, "inspection and mutation leave the original bytes alone");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                contents,
+                "inspection and mutation leave the original bytes alone"
+            );
         }
     }
 
@@ -975,7 +1398,9 @@ mod tests {
         let made = task(&temp);
         let path = temp.store().dir.join(&made.id).join("task.json");
         let original = fs::read(&path).unwrap();
-        let unknown = String::from_utf8(original.clone()).unwrap().replace("\"revision\": 1", "\"revision\": 1,\n  \"unknown\": \"must survive\"");
+        let unknown = String::from_utf8(original.clone())
+            .unwrap()
+            .replace("\"revision\": 1", "\"revision\": 1,\n  \"unknown\": \"must survive\"");
         fs::write(&path, unknown).unwrap();
         assert!(matches!(temp.store().load(&made.id), Err(TaskError::Corrupt(_))));
         fs::write(&path, &original).unwrap();
@@ -993,9 +1418,20 @@ mod tests {
         assert_eq!(migrated.objective.provenance, "owner");
         assert_eq!(migrated.constraints[0].text, "keep undo");
         assert_eq!(migrated.unresolved_issues[0].text, "question");
-        assert!(fs::read(&path).unwrap().starts_with(b"{\"schema_version\":0,") || fs::read(&path).unwrap().starts_with(b"{\n  \"schema_version\": 0"),
-                "inspection does not persist migration");
-        let updated = temp.store().update(&made.id, 1, "after-migration", TaskUpdate::AddConstraint("also keep mode".into())).unwrap();
+        assert!(
+            fs::read(&path).unwrap().starts_with(b"{\"schema_version\":0,")
+                || fs::read(&path).unwrap().starts_with(b"{\n  \"schema_version\": 0"),
+            "inspection does not persist migration"
+        );
+        let updated = temp
+            .store()
+            .update(
+                &made.id,
+                1,
+                "after-migration",
+                TaskUpdate::AddConstraint("also keep mode".into()),
+            )
+            .unwrap();
         assert_eq!(updated.revision, 2);
         assert_eq!(temp.store().load(&made.id).unwrap().constraints.len(), 2);
     }
@@ -1005,23 +1441,61 @@ mod tests {
         let temp = Temp::new("assignments");
         let store = temp.store();
         let made = task(&temp);
-        let assigned = store.update(&made.id, 1, "assign-worker", TaskUpdate::Assign {
-            role: Role::Worker, agent: "claude".into(), model: Some("opus".into()),
-        }).unwrap();
+        let assigned = store
+            .update(
+                &made.id,
+                1,
+                "assign-worker",
+                TaskUpdate::Assign {
+                    role: Role::Worker,
+                    agent: "claude".into(),
+                    model: Some("opus".into()),
+                },
+            )
+            .unwrap();
         assert_eq!(assigned.revision, 2);
         assert_eq!(assigned.assignment_line(Role::Worker), "claude/opus (owner)");
         assert!(assigned.assignment(Role::Reviewer).is_none());
-        let replaced = store.update(&made.id, assigned.revision, "assign-worker-again", TaskUpdate::Assign {
-            role: Role::Worker, agent: "codex".into(), model: None,
-        }).unwrap();
+        let replaced = store
+            .update(
+                &made.id,
+                assigned.revision,
+                "assign-worker-again",
+                TaskUpdate::Assign {
+                    role: Role::Worker,
+                    agent: "codex".into(),
+                    model: None,
+                },
+            )
+            .unwrap();
         assert_eq!(replaced.assignments.len(), 1, "one agent per role, never two");
-        assert_eq!(replaced.assignment_line(Role::Worker), "codex (owner; its own default or the shell's /model)");
+        assert_eq!(
+            replaced.assignment_line(Role::Worker),
+            "codex (owner; its own default or the shell's /model)"
+        );
         // A model that is not one token is refused before anything is written.
-        assert!(matches!(store.update(&made.id, replaced.revision, "bad-model", TaskUpdate::Assign {
-            role: Role::Reviewer, agent: "claude".into(), model: Some("two words".into()),
-        }), Err(TaskError::Invalid(_))));
+        assert!(matches!(
+            store.update(
+                &made.id,
+                replaced.revision,
+                "bad-model",
+                TaskUpdate::Assign {
+                    role: Role::Reviewer,
+                    agent: "claude".into(),
+                    model: Some("two words".into()),
+                }
+            ),
+            Err(TaskError::Invalid(_))
+        ));
         assert_eq!(store.load(&made.id).unwrap(), replaced);
-        let unassigned = store.update(&made.id, replaced.revision, "unassign", TaskUpdate::Unassign(Role::Worker)).unwrap();
+        let unassigned = store
+            .update(
+                &made.id,
+                replaced.revision,
+                "unassign",
+                TaskUpdate::Unassign(Role::Worker),
+            )
+            .unwrap();
         assert!(unassigned.assignments.is_empty());
         drop(store);
         let loaded = temp.store().load(&made.id).unwrap();
@@ -1044,12 +1518,30 @@ mod tests {
         assert_eq!(migrated.schema_version, SCHEMA_VERSION);
         assert!(migrated.assignments.is_empty());
         assert_eq!(fs::read(&path).unwrap(), v1, "loading does not rewrite the record");
-        let updated = temp.store().update(&made.id, 1, "after-v1", TaskUpdate::Assign {
-            role: Role::Design, agent: "claude".into(), model: None,
-        }).unwrap();
+        let updated = temp
+            .store()
+            .update(
+                &made.id,
+                1,
+                "after-v1",
+                TaskUpdate::Assign {
+                    role: Role::Design,
+                    agent: "claude".into(),
+                    model: None,
+                },
+            )
+            .unwrap();
         assert_eq!(updated.revision, 2);
         assert_eq!(updated.schema_version, SCHEMA_VERSION);
-        assert_eq!(temp.store().load(&made.id).unwrap().assignment(Role::Design).unwrap().agent, "claude");
+        assert_eq!(
+            temp.store()
+                .load(&made.id)
+                .unwrap()
+                .assignment(Role::Design)
+                .unwrap()
+                .agent,
+            "claude"
+        );
     }
 
     #[test]
@@ -1057,12 +1549,30 @@ mod tests {
         let temp = Temp::new("repository");
         let made = task(&temp);
         fs::create_dir_all(temp.0.join("other")).unwrap();
-        let other = TaskStore::new(&temp.0.join("state"), temp.0.join("other").canonicalize().unwrap(), true).unwrap();
+        let other = TaskStore::new(
+            &temp.0.join("state"),
+            temp.0.join("other").canonicalize().unwrap(),
+            true,
+        )
+        .unwrap();
         assert!(matches!(other.load(&made.id), Err(TaskError::NotFound(_))));
-        assert!(TaskStore::new(&temp.0.join("repo/state"), temp.0.join("repo").canonicalize().unwrap(), true).is_err());
+        assert!(
+            TaskStore::new(
+                &temp.0.join("repo/state"),
+                temp.0.join("repo").canonicalize().unwrap(),
+                true
+            )
+            .is_err()
+        );
         let copied = temp.0.join("moved");
         fs::create_dir_all(&copied).unwrap();
-        let wrong = TaskStore { repository: RepositoryBinding { path: copied, git: true }, dir: temp.store().dir };
+        let wrong = TaskStore {
+            repository: RepositoryBinding {
+                path: copied,
+                git: true,
+            },
+            dir: temp.store().dir,
+        };
         assert!(matches!(wrong.load(&made.id), Err(TaskError::WrongRepository { .. })));
     }
 
@@ -1072,10 +1582,22 @@ mod tests {
         let store = temp.store();
         let made = task(&temp);
         assert!(store.load("../other").is_err());
-        assert!(store.update(&made.id, 1, "bad request", TaskUpdate::NextAction("x".into())).is_err());
-        assert!(store.update(&made.id, 1, "empty", TaskUpdate::Objective("  ".into())).is_err());
+        assert!(
+            store
+                .update(&made.id, 1, "bad request", TaskUpdate::NextAction("x".into()))
+                .is_err()
+        );
+        assert!(
+            store
+                .update(&made.id, 1, "empty", TaskUpdate::Objective("  ".into()))
+                .is_err()
+        );
         assert_eq!(store.load(&made.id).unwrap().revision, 1);
-        assert!(store.update(&made.id, 1, "remove-missing", TaskUpdate::RemoveIssue(1)).is_err());
+        assert!(
+            store
+                .update(&made.id, 1, "remove-missing", TaskUpdate::RemoveIssue(1))
+                .is_err()
+        );
         let unchanged = store.load(&made.id).unwrap();
         assert_eq!(unchanged, made);
     }
@@ -1085,25 +1607,91 @@ mod tests {
         let temp = Temp::new("replace-constraint");
         let store = temp.store();
         let made = task(&temp);
-        let one = store.update(&made.id, 1, "replace-c1", TaskUpdate::AddConstraint("Use port 8080.".into())).unwrap();
-        let two = store.update(&made.id, one.revision, "replace-c2", TaskUpdate::AddConstraint("Keep the API.".into())).unwrap();
+        let one = store
+            .update(
+                &made.id,
+                1,
+                "replace-c1",
+                TaskUpdate::AddConstraint("Use port 8080.".into()),
+            )
+            .unwrap();
+        let two = store
+            .update(
+                &made.id,
+                one.revision,
+                "replace-c2",
+                TaskUpdate::AddConstraint("Keep the API.".into()),
+            )
+            .unwrap();
         // the correction: same position, one revision, the owner's exact words
-        let fixed = store.update(&made.id, two.revision, "replace-1",
-                                 TaskUpdate::ReplaceConstraint { index: 1, text: "Use port 9090, not 8080 🌍".into() }).unwrap();
+        let fixed = store
+            .update(
+                &made.id,
+                two.revision,
+                "replace-1",
+                TaskUpdate::ReplaceConstraint {
+                    index: 1,
+                    text: "Use port 9090, not 8080 🌍".into(),
+                },
+            )
+            .unwrap();
         assert_eq!(fixed.revision, two.revision + 1);
         let texts: Vec<&str> = fixed.constraints.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, ["Use port 9090, not 8080 🌍", "Keep the API."]);
-        assert!(fixed.constraints.iter().all(|c| c.provenance == "owner"), "{:?}", fixed.constraints);
+        assert!(
+            fixed.constraints.iter().all(|c| c.provenance == "owner"),
+            "{:?}",
+            fixed.constraints
+        );
         // replayed with the same request id: the same result, no second revision
-        assert_eq!(store.update(&made.id, two.revision, "replace-1",
-                                TaskUpdate::ReplaceConstraint { index: 1, text: "Use port 9090, not 8080 🌍".into() }).unwrap(), fixed);
+        assert_eq!(
+            store
+                .update(
+                    &made.id,
+                    two.revision,
+                    "replace-1",
+                    TaskUpdate::ReplaceConstraint {
+                        index: 1,
+                        text: "Use port 9090, not 8080 🌍".into()
+                    }
+                )
+                .unwrap(),
+            fixed
+        );
         // an invalid index, empty text, or a stale revision changes nothing
         for (request, revision, update) in [
-            ("replace-0", fixed.revision, TaskUpdate::ReplaceConstraint { index: 0, text: "x".into() }),
-            ("replace-3", fixed.revision, TaskUpdate::ReplaceConstraint { index: 3, text: "x".into() }),
-            ("replace-empty", fixed.revision, TaskUpdate::ReplaceConstraint { index: 2, text: "  ".into() }),
+            (
+                "replace-0",
+                fixed.revision,
+                TaskUpdate::ReplaceConstraint {
+                    index: 0,
+                    text: "x".into(),
+                },
+            ),
+            (
+                "replace-3",
+                fixed.revision,
+                TaskUpdate::ReplaceConstraint {
+                    index: 3,
+                    text: "x".into(),
+                },
+            ),
+            (
+                "replace-empty",
+                fixed.revision,
+                TaskUpdate::ReplaceConstraint {
+                    index: 2,
+                    text: "  ".into(),
+                },
+            ),
         ] {
-            assert!(matches!(store.update(&made.id, revision, request, update), Err(TaskError::Invalid(_))), "{request}");
+            assert!(
+                matches!(
+                    store.update(&made.id, revision, request, update),
+                    Err(TaskError::Invalid(_))
+                ),
+                "{request}"
+            );
         }
         assert!(matches!(store.update(&made.id, two.revision, "replace-stale",
                                       TaskUpdate::ReplaceConstraint { index: 2, text: "Break the API.".into() }),

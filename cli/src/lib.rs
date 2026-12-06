@@ -2,9 +2,11 @@
 //! agent edits in private git worktrees until the owner applies them. The terminal shell (`ringo`) and, later,
 //! the IDE drive a `Session` and render its jobs.
 
+mod agent_command;
 pub mod awake;
 pub mod base_prompt;
 pub mod context_policy;
+mod conversation_record;
 pub mod decision_ledger;
 pub mod evidence;
 pub mod framing;
@@ -15,6 +17,7 @@ pub mod limits;
 pub mod parse;
 pub mod routing;
 pub mod rt;
+pub mod state_file;
 pub mod task;
 pub mod task_assignment;
 pub mod task_check;
@@ -60,7 +63,7 @@ impl<W: Write> EventLog<W> {
     pub(crate) fn write(&mut self, line: &str) {
         let Some(out) = self.out.as_mut() else { return };
         let need = line.len() as u64 + 1;
-        if self.logged + need + EVENTS_LOG_MARKER.len() as u64 + 1 <= self.cap {
+        if self.logged + need + (EVENTS_LOG_MARKER.len() as u64) < self.cap {
             self.logged += need;
             let _ = writeln!(out, "{line}");
         } else {
@@ -146,8 +149,12 @@ pub struct Spec {
 
 /// A path as its owner typed it: `~/` is their home folder.
 pub fn home_path(path: &str) -> PathBuf {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
-    path.strip_prefix("~/").map_or_else(|| PathBuf::from(path), |rest| home.join(rest))
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    path.strip_prefix("~/")
+        .map_or_else(|| PathBuf::from(path), |rest| home.join(rest))
 }
 
 /// The most a specialist's instructions may hold: they are read on every call of its turns (about 100k tokens here).
@@ -175,9 +182,17 @@ pub fn instructions(spec: &Spec) -> Result<Option<Vec<u8>>, String> {
 
 /// `instructions`, with what the file's opening block says of its model and tools.
 pub fn own_file(spec: &Spec) -> Result<Option<OwnFile>, String> {
-    let Some(path) = &spec.instructions else { return Ok(None) };
+    let Some(path) = &spec.instructions else {
+        return Ok(None);
+    };
     let file = home_path(path);
-    let bytes = fs::read(&file).map_err(|e| format!("{}'s instructions could not be read ({}: {e})", spec.name, file.display()))?;
+    let bytes = fs::read(&file).map_err(|e| {
+        format!(
+            "{}'s instructions could not be read ({}: {e})",
+            spec.name,
+            file.display()
+        )
+    })?;
     let (mut body, mut head) = (&bytes[..], &bytes[..0]);
     if let Some(rest) = bytes.strip_prefix(b"---\n").or_else(|| bytes.strip_prefix(b"---\r\n")) {
         let mut at = 0;
@@ -191,9 +206,21 @@ pub fn own_file(spec: &Spec) -> Result<Option<OwnFile>, String> {
     }
     let body = body.trim_ascii();
     match body.len() {
-        0 => return Err(format!("{}'s instructions file has no text in it ({})", spec.name, file.display())),
-        n if n > INSTRUCTIONS_MAX => return Err(format!("{}'s instructions are {n} bytes, and they are read on every call: \
-                                                         keep them under {INSTRUCTIONS_MAX} ({})", spec.name, file.display())),
+        0 => {
+            return Err(format!(
+                "{}'s instructions file has no text in it ({})",
+                spec.name,
+                file.display()
+            ));
+        }
+        n if n > INSTRUCTIONS_MAX => {
+            return Err(format!(
+                "{}'s instructions are {n} bytes, and they are read on every call: \
+                                                         keep them under {INSTRUCTIONS_MAX} ({})",
+                spec.name,
+                file.display()
+            ));
+        }
         _ => {}
     }
     // The block's `model:` and `tools:` lines, the two that change how a turn runs. A value is one line, or for the
@@ -215,16 +242,25 @@ pub fn own_file(spec: &Spec) -> Result<Option<OwnFile>, String> {
     }
     // `default` is Claude Code's word for its whole set: no restriction. Otherwise the names Ringo can pass on are
     // kept, and a line that leaves none offers none: it was written to narrow, and must not widen by being unreadable.
-    let tools = tools.filter(|all| !all.iter().any(|t| t.eq_ignore_ascii_case("default"))).map(|mut all| {
-        all.retain(|t| !t.is_empty() && !t.starts_with("mcp__") && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-        all
-    });
-    Ok(Some(OwnFile { text: body.to_vec(), model, tools }))
+    let tools = tools
+        .filter(|all| !all.iter().any(|t| t.eq_ignore_ascii_case("default")))
+        .map(|mut all| {
+            all.retain(|t| {
+                !t.is_empty() && !t.starts_with("mcp__") && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+            all
+        });
+    Ok(Some(OwnFile {
+        text: body.to_vec(),
+        model,
+        tools,
+    }))
 }
 
 /// A name that can be a program on PATH and go into a command line: letters, digits, `-`, `_`, `.`.
 pub fn valid_name(name: &str) -> bool {
-    name.len() <= 40 && name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+    name.len() <= 40
+        && name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
@@ -234,12 +270,22 @@ impl Spec {
         let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
         let list = |k: &str| -> Result<Vec<String>, String> {
             let Some(items) = v.get(k) else { return Ok(Vec::new()) };
-            items.as_array().ok_or(format!("\"{k}\" must be a list of strings"))?.iter()
-                .map(|x| x.as_str().map(str::to_string).ok_or(format!("\"{k}\" must be a list of strings"))).collect()
+            items
+                .as_array()
+                .ok_or(format!("\"{k}\" must be a list of strings"))?
+                .iter()
+                .map(|x| {
+                    x.as_str()
+                        .map(str::to_string)
+                        .ok_or(format!("\"{k}\" must be a list of strings"))
+                })
+                .collect()
         };
         let name = text("name").ok_or("an entry without a \"name\"")?;
         if !valid_name(&name) {
-            return Err(format!("`{name}` cannot be an agent name: use letters, digits, - _ or ."));
+            return Err(format!(
+                "`{name}` cannot be an agent name: use letters, digits, - _ or ."
+            ));
         }
         let adapter = match text("adapter").as_deref().unwrap_or("plain") {
             "codex" => Adapter::Codex,
@@ -250,24 +296,46 @@ impl Spec {
         };
         let read = v.get("read").and_then(|b| b.as_bool()).unwrap_or(false);
         if read && adapter == Adapter::Plain {
-            return Err(format!("{name}: Ringo cannot verify a read-only mode for a plain agent, so \"read\" must be \
-                                false"));
+            return Err(format!(
+                "{name}: Ringo cannot verify a read-only mode for a plain agent, so \"read\" must be \
+                                false"
+            ));
         }
         let instructions = text("instructions").filter(|p| !p.trim().is_empty());
         if instructions.is_some() && !matches!(adapter, Adapter::Claude | Adapter::Codex) {
-            return Err(format!("{name}: \"instructions\" go to a claude or codex agent; Ringo has no place to give them \
-                                to another"));
+            return Err(format!(
+                "{name}: \"instructions\" go to a claude or codex agent; Ringo has no place to give them \
+                                to another"
+            ));
         }
         let skills = v.get("skills").and_then(|b| b.as_bool()).unwrap_or(false);
         if skills && adapter != Adapter::Claude {
-            return Err(format!("{name}: \"skills\" are Claude Code's, so its adapter must be claude"));
+            return Err(format!(
+                "{name}: \"skills\" are Claude Code's, so its adapter must be claude"
+            ));
         }
         let os = if cfg!(windows) { "windows" } else { "unix" };
-        let installer = v.get("installer").and_then(|i| i.get(os)).and_then(|s| s.as_str()).map(str::to_string);
-        Ok(Spec { program: text("program").unwrap_or_else(|| name.clone()),
-                  company: text("company").unwrap_or_else(|| format!("{name} (added by you)")),
-                  install: text("install").unwrap_or_default(), login: list("login")?, read, args: list("args")?,
-                  npm: text("npm"), self_update: text("self_update"), installer, adapter, name, custom, instructions, skills })
+        let installer = v
+            .get("installer")
+            .and_then(|i| i.get(os))
+            .and_then(|s| s.as_str())
+            .map(str::to_string);
+        Ok(Spec {
+            program: text("program").unwrap_or_else(|| name.clone()),
+            company: text("company").unwrap_or_else(|| format!("{name} (added by you)")),
+            install: text("install").unwrap_or_default(),
+            login: list("login")?,
+            read,
+            args: list("args")?,
+            npm: text("npm"),
+            self_update: text("self_update"),
+            installer,
+            adapter,
+            name,
+            custom,
+            instructions,
+            skills,
+        })
     }
 }
 
@@ -279,7 +347,10 @@ fn registry() -> std::sync::RwLockReadGuard<'static, Vec<&'static Spec>> {
     BUILT_IN.call_once(|| {
         let list: Vec<serde_json::Value> = serde_json::from_str(include_str!("agents.json")).expect("agents.json");
         let mut r = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
-        r.extend(list.iter().map(|v| &*Box::leak(Box::new(Spec::from_json(v, false).expect("built-in agent")))));
+        r.extend(
+            list.iter()
+                .map(|v| &*Box::leak(Box::new(Spec::from_json(v, false).expect("built-in agent")))),
+        );
     });
     REGISTRY.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -411,9 +482,21 @@ pub enum Decision {
 /// out); these name what must reach a person. The owner's own list, `permissions.json` {"ask": [...]} in Ringo's
 /// state folder, is added to it.
 pub const ALWAYS_ASK: [&str; 16] = [
-    "Bash(sudo:*)", "Bash(dd:*)", "Bash(mkfs:*)", "Bash(diskutil:*)", "Bash(git push --force:*)", "Bash(git push -f:*)",
-    "Bash(gh release:*)", "Bash(gh repo create:*)", "Bash(gh repo delete:*)", "Bash(gh gist create:*)",
-    "Edit(~/.claude/**)", "Write(~/.claude/**)", "Edit(~/.codex/**)", "Write(~/.codex/**)", "Edit(~/.gemini/**)",
+    "Bash(sudo:*)",
+    "Bash(dd:*)",
+    "Bash(mkfs:*)",
+    "Bash(diskutil:*)",
+    "Bash(git push --force:*)",
+    "Bash(git push -f:*)",
+    "Bash(gh release:*)",
+    "Bash(gh repo create:*)",
+    "Bash(gh repo delete:*)",
+    "Bash(gh gist create:*)",
+    "Edit(~/.claude/**)",
+    "Write(~/.claude/**)",
+    "Edit(~/.codex/**)",
+    "Write(~/.codex/**)",
+    "Edit(~/.gemini/**)",
     "Write(~/.gemini/**)",
 ];
 
@@ -422,7 +505,8 @@ pub const ALWAYS_ASK: [&str; 16] = [
 /// every turn while tiny test wrapper scripts are always probed fresh.
 fn rebuilds_prompt(program: &std::ffi::OsStr) -> bool {
     use std::sync::OnceLock;
-    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, Option<SystemTime>, u64), bool>>> = OnceLock::new();
+    type PathStamp = (PathBuf, Option<SystemTime>, u64);
+    static CACHE: OnceLock<Mutex<HashMap<PathStamp, bool>>> = OnceLock::new();
     let meta = fs::metadata(program).ok();
     let cache_key = meta.as_ref().filter(|m| m.len() > 4096).map(|m| {
         let path = fs::canonicalize(program).unwrap_or_else(|_| PathBuf::from(program));
@@ -435,7 +519,10 @@ fn rebuilds_prompt(program: &std::ffi::OsStr) -> bool {
         return hit;
     }
     let mut ask = Command::new(program);
-    ask.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    ask.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     let Ok(mut child) = ask.spawn() else { return false };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
@@ -446,7 +533,13 @@ fn rebuilds_prompt(program: &std::ffi::OsStr) -> bool {
         return false;
     }
     let mut buf = [0; 128];
-    let Some(Ok(n)) = child.stdout.take().map(|mut out| std::io::Read::read(&mut out, &mut buf)) else { return false };
+    let Some(Ok(n)) = child
+        .stdout
+        .take()
+        .map(|mut out| std::io::Read::read(&mut out, &mut buf))
+    else {
+        return false;
+    };
     let text = String::from_utf8_lossy(&buf[..n]);
     let mut parts = text.split(['.', ' ', '-', '\n']).map(|p| p.parse::<u32>().ok());
     let ok = matches!((parts.next(), parts.next(), parts.next()), (Some(Some(a)), Some(Some(b)), Some(Some(c))) if (a, b, c) >= (2, 1, 257));
@@ -479,8 +572,12 @@ pub(crate) fn exit_reason(code: &std::process::ExitStatus, stderr: &str) -> Stri
 /// stderr say why (a crash, a refused connection, a missing login), so they are shown instead. `exit` is None when
 /// Ringo ended the process itself, since that exit says nothing about the turn.
 /// stderr is read only then, and only its tail.
-pub(crate) fn stopped_short(reason: String, stated: bool, exit: Option<&std::process::ExitStatus>,
-                            stderr: impl FnOnce() -> String) -> String {
+pub(crate) fn stopped_short(
+    reason: String,
+    stated: bool,
+    exit: Option<&std::process::ExitStatus>,
+    stderr: impl FnOnce() -> String,
+) -> String {
     match exit {
         Some(code) if !stated && !code.success() => exit_reason(code, &stderr()),
         _ => reason,
@@ -492,7 +589,9 @@ pub(crate) fn stopped_short(reason: String, stated: bool, exit: Option<&std::pro
 pub(crate) fn stderr_tail(path: &Path) -> String {
     use std::io::{Read, Seek, SeekFrom};
     const TAIL: u64 = 64 * 1024;
-    let Ok(mut file) = fs::File::open(path) else { return String::new() };
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
     let size = file.metadata().map_or(0, |m| m.len());
     let cut = size > TAIL;
     // one byte before the window too, to tell whether the window starts a line
@@ -513,9 +612,23 @@ pub(crate) fn stderr_tail(path: &Path) -> String {
 }
 
 /// Claude Code tools that act outside the agent's turn, denied in every Claude turn Ringo starts.
-pub const OUT_OF_TURN_TOOLS: [&str; 15] = ["CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "RemoteTrigger",
-    "PushNotification", "SendToProject", "SendToProjectContext", "EnterWorktree", "ExitWorktree", "DesignSync",
-    "ReportFindings", "Workflow", "ListAgents", "SendMessage"];
+pub const OUT_OF_TURN_TOOLS: [&str; 15] = [
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "ScheduleWakeup",
+    "RemoteTrigger",
+    "PushNotification",
+    "SendToProject",
+    "SendToProjectContext",
+    "EnterWorktree",
+    "ExitWorktree",
+    "DesignSync",
+    "ReportFindings",
+    "Workflow",
+    "ListAgents",
+    "SendMessage",
+];
 
 /// Sent to a Codex turn whose owner's own Codex instructions send it to Ringo: without it, one small task (add a
 /// function and check it) read Ringo's 25 KB guide, started a Ringo review inside the turn and used 283,594 tokens;
@@ -526,18 +639,21 @@ pub const OUT_OF_TURN_TOOLS: [&str; 15] = ["CronCreate", "CronDelete", "CronList
 const CODEX_IN_RINGO: &str = "Ringo launched this conversation, so do not read Ringo's guides or run Ringo inside it, \
     even where other instructions say to; do the task directly and check it as you normally would.";
 
-
 /// Whether a Claude permission rule (`Tool`, `Tool(exact)`, `Bash(prefix:*)`, `Edit(~/dir/**)`) covers an action.
 /// A `Bash(prefix:*)` rule matches the prefix as a command anywhere in the line (after `;`, `&&`, `|`, `$(`, a
 /// newline, or a space: `xargs sudo`), so a chained command cannot slip past it; a match too many only means the
 /// action is asked about once more.
 pub fn rule_covers(rule: &str, p: &Permission) -> bool {
-    let Some((tool, content)) = rule.strip_suffix(')').and_then(|r| r.split_once('(')) else { return rule == p.tool };
+    let Some((tool, content)) = rule.strip_suffix(')').and_then(|r| r.split_once('(')) else {
+        return rule == p.tool;
+    };
     if tool != p.tool {
         return false;
     }
-    let field = ["command", "file_path", "notebook_path", "path"].iter()
-        .find_map(|k| p.input.get(k).and_then(|v| v.as_str()).filter(|v| !v.is_empty())).unwrap_or("");
+    let field = ["command", "file_path", "notebook_path", "path"]
+        .iter()
+        .find_map(|k| p.input.get(k).and_then(|v| v.as_str()).filter(|v| !v.is_empty()))
+        .unwrap_or("");
     if let Some(prefix) = content.strip_suffix(":*") {
         let boundary = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || ";&|()`$".contains(c));
         return field.match_indices(prefix).any(|(i, _)| {
@@ -546,7 +662,9 @@ pub fn rule_covers(rule: &str, p: &Permission) -> bool {
     }
     if let Some(dir) = content.strip_suffix("/**") {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        let dir = dir.strip_prefix("~/").map_or_else(|| PathBuf::from(dir), |rest| home.join(rest));
+        let dir = dir
+            .strip_prefix("~/")
+            .map_or_else(|| PathBuf::from(dir), |rest| home.join(rest));
         return resolved(Path::new(field)).starts_with(resolved(&dir));
     }
     field == content
@@ -717,6 +835,8 @@ pub struct Job {
     record_bytes: Option<(u64, Option<u64>)>,
     /// How many times the provider compacted this turn's root conversation in place (`Note::Compacted`).
     pub compactions: u32,
+    /// Whether the provider may compact this turn under the policy it started with.
+    native_compaction_expected: bool,
     /// Exact byte accounting of assembled text (`Assembly::report`), including a failed admission: the usage row's `assembly`.
     pub assembly: Option<serde_json::Value>,
     /// The observation of this turn's Resume or Fresh decision, when it had one (`decision_ledger`).
@@ -729,7 +849,11 @@ pub struct Job {
 pub fn attribute(contexts: &[u64], b: u64) -> Option<(u64, u64, u64)> {
     let first = *contexts.first()?;
     Some(contexts.iter().fold((0, 0, 0), |(fixed, carry, growth), &c| {
-        (fixed + c.min(b), carry + c.min(first).saturating_sub(b), growth + c.saturating_sub(first))
+        (
+            fixed + c.min(b),
+            carry + c.min(first).saturating_sub(b),
+            growth + c.saturating_sub(first),
+        )
     }))
 }
 
@@ -775,16 +899,28 @@ impl Job {
     /// or context exceeding the handoff ceiling mid-turn, so the user can pause and `/compact` without silent burn.
     pub fn bloat_warning(&self, ctx: u64, threshold: u64) -> Option<String> {
         let key = self.steps.last().and_then(|s| step_poll_key(s));
-        if let Some(ref poll_key) = key && ctx >= 60_000 {
-            let streak = self.steps.iter().rev()
+        if let Some(ref poll_key) = key
+            && ctx >= 60_000
+        {
+            let streak = self
+                .steps
+                .iter()
+                .rev()
                 .take_while(|s| step_poll_key(s).as_deref() == Some(poll_key.as_str()))
                 .count();
             if streak >= 4 {
-                return Some(format!("⚠ {} ctx · {streak} repeated `{poll_key}` polls — Esc to pause & /compact", fmt_k(ctx)));
+                return Some(format!(
+                    "⚠ {} ctx · {streak} repeated `{poll_key}` polls — Esc to pause & /compact",
+                    fmt_k(ctx)
+                ));
             }
         }
         if threshold > 0 && ctx > threshold {
-            return Some(format!("⚠ {}/{} ctx — Esc to pause & /compact", fmt_k(ctx), fmt_k(threshold)));
+            return Some(format!(
+                "⚠ {}/{} ctx — Esc to pause & /compact",
+                fmt_k(ctx),
+                fmt_k(threshold)
+            ));
         }
         None
     }
@@ -916,8 +1052,10 @@ pub struct Session {
     pub handoff_at: u64,
     /// Whether the turn policy (or turnrun) set `handoff_at`: the owner's number is then used exactly, for every agent.
     pub handoff_pinned: bool,
-    /// `RINGO_CONTEXT`, read once when the session opens (tests set the field).
+    /// `RINGO_CONTEXT`, read once when the session opens (tests set the field), or what `/compaction` chose.
     pub context_mode: context_policy::Mode,
+    /// The window `/compaction` chose (the mode is then static): the agents are told it too. None: no window chosen.
+    pub compaction_window: Option<u64>,
     /// Number of zero-token Ringo handoff compactions performed in this session.
     pub compactions: u32,
     /// Cumulative context tokens shed across Ringo handoff compactions in this session.
@@ -1019,8 +1157,10 @@ pub fn prompt_ceiling_from(value: Option<&str>) -> Result<Option<usize>, String>
         None | Some("") => Ok(None),
         Some(text) => match text.parse::<usize>() {
             Ok(n) if n > 0 => Ok(Some(n)),
-            _ => Err(format!("RINGO_PROMPT_MAX_BYTES={text:?} is not a positive whole number of bytes: no agent turn is \
-                              sent until it is fixed or unset (nothing was sent and no model call was made)")),
+            _ => Err(format!(
+                "RINGO_PROMPT_MAX_BYTES={text:?} is not a positive whole number of bytes: no agent turn is \
+                              sent until it is fixed or unset (nothing was sent and no model call was made)"
+            )),
         },
     }
 }
@@ -1045,7 +1185,8 @@ impl Assembly {
     }
 
     pub fn envelope(&self) -> usize {
-        self.total.saturating_sub(self.assignment_bytes() + self.record + self.message)
+        self.total
+            .saturating_sub(self.assignment_bytes() + self.record + self.message)
     }
 
     /// The usage row's and `/context`'s record. Byte counts are measurements; `estimate_tokens` is labelled an
@@ -1081,10 +1222,21 @@ impl Assembly {
             Some((_, task_assignment::AssignmentKind::Delta)) => " (delta)",
             None => "",
         };
-        format!("prompt assembly: {} bytes = assignment {}{kind} + record {} + envelope {} + your message {}; about {} \
+        format!(
+            "prompt assembly: {} bytes = assignment {}{kind} + record {} + envelope {} + your message {}; about {} \
                  (estimate, bytes/4); the provider's system prompt, tools{} are not counted here",
-                self.total, self.assignment_bytes(), self.record, self.envelope(), self.message, fmt_k(self.total as u64 / 4),
-                if self.resumed { " and the resumed conversation" } else { "" })
+            self.total,
+            self.assignment_bytes(),
+            self.record,
+            self.envelope(),
+            self.message,
+            fmt_k(self.total as u64 / 4),
+            if self.resumed {
+                " and the resumed conversation"
+            } else {
+                ""
+            }
+        )
     }
 
     /// Why the turn must not be sent, if the owner's ceiling refuses it: each component named, nothing clipped.
@@ -1142,7 +1294,10 @@ fn elide_code_blocks(reply: &str) -> String {
         let body = &lines[i + 1..close];
         if body.len() > 40 || body.iter().map(|line| line.len()).sum::<usize>() > 1600 {
             let end = &lines[close][lines[close].trim_end_matches(['\r', '\n']).len()..]; // its own line end
-            out.push_str(&format!("[a {}-line code block is left out here; the whole reply is in the record]{end}", body.len()));
+            out.push_str(&format!(
+                "[a {}-line code block is left out here; the whole reply is in the record]{end}",
+                body.len()
+            ));
         } else {
             lines[i..=close].iter().for_each(|line| out.push_str(line));
         }
@@ -1161,14 +1316,21 @@ pub struct Kept {
 
 /// The conversations kept for `folder` (a session's `repo`) under the state `root`, newest first.
 pub fn kept(root: &Path, folder: &Path) -> Vec<Kept> {
-    let Ok(shells) = fs::read_dir(resolved(&root.join("shell"))) else { return Vec::new() }; // as `Session::new` names it
-    let mut all: Vec<Kept> = shells.flatten().filter_map(|shell| {
-        let path = shell.path().join(KEPT);
-        let kept: serde_json::Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
-        (Path::new(kept["folder"].as_str()?) == folder).then(|| Kept {
-            saved: kept["saved"].as_u64().unwrap_or(0), about: kept["about"].as_str().unwrap_or_default().to_string(), path,
+    let Ok(shells) = fs::read_dir(resolved(&root.join("shell"))) else {
+        return Vec::new();
+    }; // as `Session::new` names it
+    let mut all: Vec<Kept> = shells
+        .flatten()
+        .filter_map(|shell| {
+            let path = shell.path().join(KEPT);
+            let kept: serde_json::Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            (Path::new(kept["folder"].as_str()?) == folder).then(|| Kept {
+                saved: kept["saved"].as_u64().unwrap_or(0),
+                about: kept["about"].as_str().unwrap_or_default().to_string(),
+                path,
+            })
         })
-    }).collect();
+        .collect();
     all.sort_by_key(|k| std::cmp::Reverse(k.saved));
     all
 }
@@ -1188,7 +1350,8 @@ fn newest(record: &str, room: usize) -> String {
         return String::new();
     }
     let at = (record.len() - (room - marker.len())..record.len())
-        .find(|&i| record.is_char_boundary(i)).unwrap_or(record.len());
+        .find(|&i| record.is_char_boundary(i))
+        .unwrap_or(record.len());
     let kept = record[at..].split_once('\n').map_or("", |(_, rest)| rest);
     format!("{marker}{kept}")
 }
@@ -1198,7 +1361,13 @@ fn newest(record: &str, room: usize) -> String {
 /// with how many more are in the whole record when some are cut. Empty when nothing fits.
 fn read_line(files: &[&str], max: usize) -> (String, usize) {
     let prefix = READ_LINE_PREFIX;
-    let tail = |more: usize| if more == 0 { String::new() } else { format!(" and {more} more (in the whole record)") };
+    let tail = |more: usize| {
+        if more == 0 {
+            String::new()
+        } else {
+            format!(" and {more} more (in the whole record)")
+        }
+    };
     let mut shown = String::new();
     let mut count = 0;
     for f in files.iter().take(READ_LINE_PATHS) {
@@ -1239,7 +1408,9 @@ fn append_row(path: &Path, record: &serde_json::Value) -> bool {
     // Read and append together: on Windows LockFileEx needs read or write access, which an append-only handle may
     // not give `File::lock`. If the lock still cannot be had, the row is written unlocked rather than dropped: a
     // row that might interleave with another is better kept than lost (readers count and skip an unreadable one).
-    let Ok(mut f) = fs::OpenOptions::new().create(true).read(true).append(true).open(path) else { return false };
+    let Ok(mut f) = fs::OpenOptions::new().create(true).read(true).append(true).open(path) else {
+        return false;
+    };
     let locked = f.lock().is_ok();
     let written = f.write_all(line.as_bytes()).is_ok();
     if locked {
@@ -1278,7 +1449,9 @@ fn record_head(text: &str, room: usize) -> String {
         return String::new();
     }
     let mut at = room - marker.len();
-    while !text.is_char_boundary(at) { at -= 1; }
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
     format!("{}{marker}", &text[..at])
 }
 
@@ -1296,17 +1469,56 @@ pub fn state_root() -> PathBuf {
     if let Some(root) = std::env::var_os("RINGO_RELEASE_HOME") {
         return PathBuf::from(root);
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .unwrap_or_default();
     PathBuf::from(home).join(".local/share/ringo")
 }
 
-/// The Ringo checkout whose ringo.py runs the pipelines: RINGO_HOME, else the one this binary was built from (the
-/// updater's copy of that version, or the checkout `cargo install` ran in).
+/// What `.github/workflows/release.yml` builds with as RINGO_BUILD_HOME: a prebuilt binary, which cannot know at build
+/// time where it will live. Its runtime files (ringo.py, prompts, plans) come in the same release archive.
+pub const RELEASE_HOME: &str = "@release";
+
+/// The directory whose ringo.py, prompts and plans this binary uses.
 pub fn ringo_home() -> PathBuf {
-    std::env::var_os("RINGO_HOME").map(PathBuf::from).unwrap_or_else(|| match env!("RINGO_BUILD_HOME") {
-        "" => Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf(),
-        home => PathBuf::from(home),
-    })
+    runtime_home().0
+}
+
+/// The runtime directory and the setting or installation that selected it.
+pub fn runtime_home() -> (PathBuf, &'static str) {
+    if let Some(home) = std::env::var_os("RINGO_HOME") {
+        return (PathBuf::from(home), "RINGO_HOME");
+    }
+    match env!("RINGO_BUILD_HOME") {
+        "" => (
+            Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf(),
+            "build checkout",
+        ),
+        RELEASE_HOME => {
+            let exe = std::env::current_exe()
+                .ok()
+                .map(|e| std::fs::canonicalize(&e).unwrap_or(e));
+            release_runtime_home(exe.as_deref(), &state_root(), COMMIT)
+        }
+        home => (PathBuf::from(home), "RINGO_BUILD_HOME"),
+    }
+}
+
+/// Where a prebuilt binary's runtime files are: beside the binary when unpacked in place, else in the state root.
+pub fn release_home(exe: Option<&Path>, state: &Path, commit: &str) -> PathBuf {
+    release_runtime_home(exe, state, commit).0
+}
+
+fn release_runtime_home(exe: Option<&Path>, state: &Path, commit: &str) -> (PathBuf, &'static str) {
+    if let Some(dir) = exe.and_then(Path::parent).filter(|dir| dir.join("ringo.py").is_file()) {
+        return (dir.to_path_buf(), "beside executable");
+    }
+    (state.join("install").join(commit), "installed runtime bundle")
+}
+
+/// Whether this binary is a prebuilt release's (its runtime files are its archive's, not a checkout's).
+pub fn is_release_build() -> bool {
+    matches!(env!("RINGO_BUILD_HOME"), RELEASE_HOME)
 }
 
 /// The commit this binary was built from; empty for a build outside git.
@@ -1319,8 +1531,11 @@ pub fn python() -> OsString {
 /// Whether the shell runs under WSL (the Windows Subsystem for Linux): Windows' own tools like `clip.exe` are then
 /// reachable on PATH, and the shell uses them where Linux's own clipboard tools are missing.
 pub fn is_wsl() -> bool {
-    wsl_from(std::env::var_os("WSL_DISTRO_NAME").as_deref(), std::env::var_os("WSLENV").is_some(),
-            std::fs::read_to_string("/proc/version").ok().as_deref())
+    wsl_from(
+        std::env::var_os("WSL_DISTRO_NAME").as_deref(),
+        std::env::var_os("WSLENV").is_some(),
+        std::fs::read_to_string("/proc/version").ok().as_deref(),
+    )
 }
 
 /// The testable core of `is_wsl`: WSL sets `WSL_DISTRO_NAME` for every process; its `/proc/version` carries
@@ -1334,9 +1549,10 @@ pub fn installed(program: &Path) -> bool {
     if program.components().count() > 1 {
         return program.is_file();
     }
-    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|d| {
-        d.join(program).is_file() || (cfg!(windows) && d.join(program).with_extension("exe").is_file())
-    }))
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths)
+            .any(|d| d.join(program).is_file() || (cfg!(windows) && d.join(program).with_extension("exe").is_file()))
+    })
 }
 
 fn private_dir(path: &Path) -> Result<(), String> {
@@ -1367,8 +1583,9 @@ fn git_path_text(path: &str) -> std::borrow::Cow<'_, str> {
 /// The git command's stdout exactly as written (a patch must stay byte-for-byte intact).
 fn run_git(mut cmd: Command, args: &[&str]) -> Result<Vec<u8>, String> {
     for (index, arg) in args.iter().enumerate() {
-        let path_argument = (index == 3 && (args.starts_with(&["worktree", "add", "--detach"])
-            || args.starts_with(&["worktree", "remove", "--force"])))
+        let path_argument = (index == 3
+            && (args.starts_with(&["worktree", "add", "--detach"])
+                || args.starts_with(&["worktree", "remove", "--force"])))
             || (args.first() == Some(&"apply") && index > 0 && index + 1 == args.len());
         if cfg!(windows) && path_argument {
             cmd.arg(&*git_path_text(arg));
@@ -1378,7 +1595,11 @@ fn run_git(mut cmd: Command, args: &[&str]) -> Result<Vec<u8>, String> {
     }
     let out = cmd.output().map_err(|e| format!("git: {e}"))?;
     if !out.status.success() {
-        return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     Ok(out.stdout)
 }
@@ -1410,7 +1631,15 @@ fn git_index(dir: &Path, index: &Path, args: &[&str]) -> Result<String, String> 
 }
 
 /// What Ringo's undo store ignores, past the folder's own .gitignore files: tools' caches and installed packages.
-const STORE_IGNORES: &[&str] = &["node_modules", ".venv", "venv", "__pycache__", "*.pyc", ".DS_Store", ".gradle"];
+const STORE_IGNORES: &[&str] = &[
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "*.pyc",
+    ".DS_Store",
+    ".gradle",
+];
 /// The most a folder outside git may hold for Ringo's undo store, past what it ignores: each turn's start and end
 /// hash every new or changed file in it.
 const STORE_FILES: u64 = 5_000;
@@ -1420,17 +1649,23 @@ const STORE_BYTES: u64 = 200 << 20;
 /// and no git project inside it (git would keep only a link to its commit, not the files a turn edits there). Stops
 /// at the first limit it passes; symlinks are not followed.
 fn fits_store(dir: &Path, files: u64, bytes: u64) -> Result<(), String> {
-    let ignored = |name: &str| STORE_IGNORES.iter().any(|i| match i.strip_prefix('*') {
-        Some(ext) => name.ends_with(ext),
-        None => name == *i,
-    });
+    let ignored = |name: &str| {
+        STORE_IGNORES.iter().any(|i| match i.strip_prefix('*') {
+            Some(ext) => name.ends_with(ext),
+            None => name == *i,
+        })
+    };
     let (mut seen, mut size, mut todo) = (0, 0, vec![dir.to_path_buf()]);
     while let Some(d) = todo.pop() {
         for entry in fs::read_dir(&d).into_iter().flatten().flatten() {
-            let (Ok(kind), name) = (entry.file_type(), entry.file_name()) else { continue };
+            let (Ok(kind), name) = (entry.file_type(), entry.file_name()) else {
+                continue;
+            };
             if name == ".git" {
                 let inner = d.strip_prefix(dir).unwrap_or(&d).display().to_string();
-                return Err(format!("{inner} is a git project of its own; start ringo in it, where /undo works"));
+                return Err(format!(
+                    "{inner} is a git project of its own; start ringo in it, where /undo works"
+                ));
             }
             if ignored(&name.to_string_lossy()) {
                 continue;
@@ -1441,8 +1676,11 @@ fn fits_store(dir: &Path, files: u64, bytes: u64) -> Result<(), String> {
                 seen += 1;
                 size += entry.metadata().map(|m| m.len()).unwrap_or(0);
                 if seen > files || size > bytes {
-                    return Err(format!("this folder holds more than {files} files or {} MB; run `git init` here once \
-                                        to turn /undo on", bytes >> 20));
+                    return Err(format!(
+                        "this folder holds more than {files} files or {} MB; run `git init` here once \
+                                        to turn /undo on",
+                        bytes >> 20
+                    ));
                 }
             }
         }
@@ -1463,8 +1701,13 @@ fn undo_store(root: &Path, folder: &Path, home: &Path) -> Result<PathBuf, String
         return Err("Ringo's own state is inside this folder".into());
     }
     fits_store(folder, STORE_FILES, STORE_BYTES)?;
-    let hash = folder.as_os_str().as_encoded_bytes().iter()
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)); // FNV-1a
+    let hash = folder
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        }); // FNV-1a
     let store = root.join("undo").join(format!("{hash:016x}"));
     if !store.join("HEAD").is_file() {
         // Made beside it and renamed into place, so two sessions opening the folder at once never meet halfway.
@@ -1486,7 +1729,9 @@ fn undo_store(root: &Path, folder: &Path, home: &Path) -> Result<PathBuf, String
 
 /// An absolute path with symlinks resolved, for a path whose tail may not exist yet.
 fn resolved(path: &Path) -> PathBuf {
-    let path = std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf());
+    let path = std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .unwrap_or_else(|_| path.to_path_buf());
     let mut tail = Vec::new();
     let mut head = path.as_path();
     loop {
@@ -1508,9 +1753,18 @@ fn resolved(path: &Path) -> PathBuf {
 fn agent_env(cmd: &mut Command) {
     for (key, _) in std::env::vars_os() {
         let k = key.to_string_lossy();
-        if k.ends_with("API_KEY") || k.ends_with("AUTH_TOKEN") || ["OPENAI_BASE_URL", "OPENAI_API_BASE",
-            "OPENAI_ACCESS_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_IDENTITY_TOKEN_FILE",
-            "OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID"].contains(&k.as_ref()) {
+        if k.ends_with("API_KEY")
+            || k.ends_with("AUTH_TOKEN")
+            || [
+                "OPENAI_BASE_URL",
+                "OPENAI_API_BASE",
+                "OPENAI_ACCESS_TOKEN",
+                "ANTHROPIC_BASE_URL",
+                "OPENAI_IDENTITY_TOKEN_FILE",
+                "OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID",
+            ]
+            .contains(&k.as_ref())
+        {
             cmd.env_remove(&key);
         }
     }
@@ -1564,7 +1818,10 @@ impl Session {
 
     /// A session whose private state lives under `root` (a relative root is taken from the current folder).
     pub fn with_state(cwd: &Path, root: &Path) -> Result<Session, String> {
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_default();
         Session::with_state_home(cwd, root, &home)
     }
 
@@ -1574,43 +1831,81 @@ impl Session {
     pub fn with_state_home(cwd: &Path, root: &Path, home: &Path) -> Result<Session, String> {
         let home = resolved(home);
         // One git call: the project's top, its index file and its HEAD file (paths relative to `cwd`)
-        let found = git(cwd, &["rev-parse", "--show-toplevel", "--git-path", "index", "--git-path", "HEAD"]).unwrap_or_default();
+        let found = git(
+            cwd,
+            &[
+                "rev-parse",
+                "--show-toplevel",
+                "--git-path",
+                "index",
+                "--git-path",
+                "HEAD",
+            ],
+        )
+        .unwrap_or_default();
         let mut found = found.lines();
         let (top, index, head) = (found.next().map(|t| resolved(Path::new(t))), found.next(), found.next());
         let project = top.filter(|t| home.as_os_str().is_empty() || !home.starts_with(t));
         let repo = project.clone().unwrap_or_else(|| resolved(cwd));
         let index = project.as_ref().and(index).map(|i| cwd.join(i));
         // `ref: refs/heads/NAME` on a branch; a commit id when detached, shown as HEAD as git does
-        let branch = project.as_ref().and(head).map(|h| match fs::read_to_string(cwd.join(h)) {
-            Ok(text) => text.trim().strip_prefix("ref: refs/heads/").unwrap_or("HEAD").to_string(),
-            Err(_) => "HEAD".into(),
-        });
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let branch = project
+            .as_ref()
+            .and(head)
+            .map(|h| match fs::read_to_string(cwd.join(h)) {
+                Ok(text) => text
+                    .trim()
+                    .strip_prefix("ref: refs/heads/")
+                    .unwrap_or("HEAD")
+                    .to_string(),
+                Err(_) => "HEAD".into(),
+            });
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         if root.is_symlink() {
             return Err(format!("the state folder {} cannot be a symlink", root.display()));
         }
         let parent = resolved(&root.join("shell")); // a symlinked shell folder resolves too
         if project.as_ref().is_some_and(|p| parent.starts_with(p)) {
-            return Err(format!("the state folder {} is inside the repository", parent.display()));
+            return Err(format!(
+                "the state folder {} is inside the repository",
+                parent.display()
+            ));
         }
         private_dir(&parent)?;
         // An enclosing repository (a dotfiles repository holding the home folder) must never pick up the private
         // state, even with `git add -A`.
         let ignore = resolved(root).join(".gitignore");
         if !ignore.exists() {
-            fs::write(&ignore, "# Ringo's private state: never commit it\n*\n").map_err(|e| format!("{}: {e}", ignore.display()))?;
+            fs::write(&ignore, "# Ringo's private state: never commit it\n*\n")
+                .map_err(|e| format!("{}: {e}", ignore.display()))?;
         }
         // create_dir claims a name atomically, so two sessions never share a folder
-        let dir = (0..100).map(|n| parent.join(format!("{stamp}-{}-{n}", std::process::id())))
-            .find(|d| fs::create_dir(d).is_ok()).ok_or(format!("cannot create a session folder in {}", parent.display()))?;
+        let dir = (0..100)
+            .map(|n| parent.join(format!("{stamp}-{}-{n}", std::process::id())))
+            .find(|d| fs::create_dir(d).is_ok())
+            .ok_or(format!("cannot create a session folder in {}", parent.display()))?;
         private_dir(&dir)?;
         let (tx, rx) = channel();
-        let programs = Agent::all().into_iter().map(|a| (a, PathBuf::from(&a.spec().program))).collect();
+        let programs = Agent::all()
+            .into_iter()
+            .map(|a| (a, PathBuf::from(&a.spec().program)))
+            .collect();
         let mut always_ask: Vec<String> = ALWAYS_ASK.iter().map(|r| r.to_string()).collect();
-        let own = fs::read_to_string(root.join("permissions.json")).ok()
+        let own = fs::read_to_string(root.join("permissions.json"))
+            .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-        always_ask.extend(own.iter().filter_map(|v| v.get("ask")?.as_array()).flatten()
-            .filter_map(|r| r.as_str()).map(str::to_string).filter(|r| !always_ask.contains(r)).collect::<Vec<_>>());
+        always_ask.extend(
+            own.iter()
+                .filter_map(|v| v.get("ask")?.as_array())
+                .flatten()
+                .filter_map(|r| r.as_str())
+                .map(str::to_string)
+                .filter(|r| !always_ask.contains(r))
+                .collect::<Vec<_>>(),
+        );
         let (store, no_undo) = match project {
             Some(_) => (None, None),
             None => match undo_store(root, &repo, &home) {
@@ -1620,27 +1915,91 @@ impl Session {
         };
         let at_home = !home.as_os_str().is_empty() && home.starts_with(&repo);
         let (context_mode, context_note) = context_policy::Mode::parse(std::env::var("RINGO_CONTEXT").ok().as_deref());
-        let (prompt_ceiling, prompt_ceiling_error) = match prompt_ceiling_from(std::env::var("RINGO_PROMPT_MAX_BYTES").ok().as_deref()) {
-            Ok(ceiling) => (ceiling, None),
-            Err(why) => (None, Some(why)),
-        };
-        let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex"));
+        let (prompt_ceiling, prompt_ceiling_error) =
+            match prompt_ceiling_from(std::env::var("RINGO_PROMPT_MAX_BYTES").ok().as_deref()) {
+                Ok(ceiling) => (ceiling, None),
+                Err(why) => (None, Some(why)),
+            };
+        let codex_home = std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".codex"));
         let configured_mcps = base_prompt::discover_configured_mcps(&home, &codex_home, &repo);
-        Ok(Session { repo, git: project.is_some(), index, branch, store, no_undo, at_home, codex_home, home: home.clone(), peers: Vec::new(), asker: std::env::current_exe().unwrap_or_default(), dir, jobs: Vec::new(),
-                     selected_task: None, selected_task_error: None, max_jobs: 3,
-                     backend: "codex-chatgpt".into(), models: HashMap::new(), thread_models: HashMap::new(),
-                     ringo_home: ringo_home(), pipeline: None, programs, hold: None, threads: HashMap::new(), told: HashMap::new(), before: HashMap::new(), source: None, about: String::new(), reached_before: HashSet::new(),
-                     context: HashMap::new(), heard: HashMap::new(), handoff_at: HANDOFF_AT, handoff_pinned: false, context_mode, compactions: 0, context_saved: 0, context_note, context_from_policy: false,
-                     bases: HashMap::new(), turn_policy: Default::default(), separate: false,
-                     #[cfg(feature = "turnrun")]
-                     trial_broker: None,
-                     returned: Vec::new(), start: 1,
-                     usage_so_far: HashMap::new(), usage_synced: HashSet::new(), mode: Mode::Ask, tier: Tier::Standard, web_access: true, paused_connectors: Vec::new(), workspace: None, dev_mode: false, root: resolved(root), claude_limits: None, codex_limits: None, awake_note: None, always_ask, allowed: BTreeSet::new(),
-                     routed: VecDeque::new(), tx, rx,
-                     awake: (!cfg!(test) && !awake::disabled(std::env::var("RINGO_KEEP_AWAKE").ok().as_deref()))
-                         .then(|| awake::KeepAwake::new(awake::System::new(is_wsl()))),
-                     warm: warm::WarmPool::new(), warm_notes: HashMap::new(), compacted_threads: HashSet::new(),
-                     prompt_ceiling, prompt_ceiling_error, last_assembly: HashMap::new(), last_base_parts: HashMap::new(), configured_mcps, observe_decisions: true })
+        Ok(Session {
+            repo,
+            git: project.is_some(),
+            index,
+            branch,
+            store,
+            no_undo,
+            at_home,
+            codex_home,
+            home: home.clone(),
+            peers: Vec::new(),
+            asker: std::env::current_exe().unwrap_or_default(),
+            dir,
+            jobs: Vec::new(),
+            selected_task: None,
+            selected_task_error: None,
+            max_jobs: 3,
+            backend: "codex-chatgpt".into(),
+            models: HashMap::new(),
+            thread_models: HashMap::new(),
+            ringo_home: ringo_home(),
+            pipeline: None,
+            programs,
+            hold: None,
+            threads: HashMap::new(),
+            told: HashMap::new(),
+            before: HashMap::new(),
+            source: None,
+            about: String::new(),
+            reached_before: HashSet::new(),
+            context: HashMap::new(),
+            heard: HashMap::new(),
+            handoff_at: HANDOFF_AT,
+            handoff_pinned: false,
+            context_mode,
+            compaction_window: None,
+            compactions: 0,
+            context_saved: 0,
+            context_note,
+            context_from_policy: false,
+            bases: HashMap::new(),
+            turn_policy: Default::default(),
+            separate: false,
+            #[cfg(feature = "turnrun")]
+            trial_broker: None,
+            returned: Vec::new(),
+            start: 1,
+            usage_so_far: HashMap::new(),
+            usage_synced: HashSet::new(),
+            mode: Mode::Ask,
+            tier: Tier::Standard,
+            web_access: true,
+            paused_connectors: Vec::new(),
+            workspace: None,
+            dev_mode: false,
+            root: resolved(root),
+            claude_limits: None,
+            codex_limits: None,
+            awake_note: None,
+            always_ask,
+            allowed: BTreeSet::new(),
+            routed: VecDeque::new(),
+            tx,
+            rx,
+            awake: (!cfg!(test) && !awake::disabled(std::env::var("RINGO_KEEP_AWAKE").ok().as_deref()))
+                .then(|| awake::KeepAwake::new(awake::System::new(is_wsl()))),
+            warm: warm::WarmPool::new(),
+            warm_notes: HashMap::new(),
+            compacted_threads: HashSet::new(),
+            prompt_ceiling,
+            prompt_ceiling_error,
+            last_assembly: HashMap::new(),
+            last_base_parts: HashMap::new(),
+            configured_mcps,
+            observe_decisions: true,
+        })
     }
 
     pub fn running(&self) -> usize {
@@ -1669,7 +2028,10 @@ impl Session {
     }
 
     pub fn selected_task(&self) -> Result<Option<task::Task>, String> {
-        self.selected_task.as_deref().map(|id| self.select_task_read(id)).transpose()
+        self.selected_task
+            .as_deref()
+            .map(|id| self.select_task_read(id))
+            .transpose()
     }
 
     fn select_task_read(&self, id: &str) -> Result<task::Task, String> {
@@ -1679,7 +2041,51 @@ impl Session {
     /// The program an agent runs: as set (tests point it at a fake), else its entry's (an agent added after the
     /// session opened).
     pub fn program(&self, agent: Agent) -> PathBuf {
-        self.programs.get(&agent).cloned().unwrap_or_else(|| PathBuf::from(&agent.spec().program))
+        self.programs
+            .get(&agent)
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from(&agent.spec().program))
+    }
+
+    /// How context is managed between turns, as `/compaction` names it. Legacy static mode has no native window.
+    pub fn compaction(&self) -> Option<context_policy::Compaction> {
+        use context_policy::{Compaction, Mode};
+        match self.context_mode {
+            Mode::Adaptive => Some(Compaction::Adaptive),
+            Mode::Off => Some(Compaction::Off),
+            Mode::Static => self.compaction_window.map(Compaction::Window),
+        }
+    }
+
+    /// The compaction rule in a few words, for `/compaction` and `/context`.
+    pub fn compaction_line(&self) -> String {
+        use context_policy::Mode;
+        match (self.context_mode, self.compaction_window) {
+            (Mode::Adaptive, _) => "adaptive: Ringo's cost model decides when a conversation starts fresh".into(),
+            (Mode::Static, Some(w)) => format!(
+                "{} window: a conversation past {} tokens starts fresh from Ringo's record, and the agents compact within it",
+                context_policy::fmt_window(w),
+                context_policy::fmt_window(self.handoff_at)
+            ),
+            // RINGO_CONTEXT=static, or an evaluation's policy: the size test alone, the agents' own compaction held off
+            (Mode::Static, None) => format!(
+                "static: a conversation past {}k starts fresh from Ringo's record",
+                self.handoff_at / 1000
+            ),
+            (Mode::Off, _) => "off: each agent compacts its conversation on its own".into(),
+        }
+    }
+
+    /// `/compaction`: the rule the turns started from now on use (a running turn keeps its own).
+    pub fn set_compaction(&mut self, compaction: context_policy::Compaction) {
+        use context_policy::{Compaction, Mode};
+        (self.context_mode, self.compaction_window, self.handoff_at) = match compaction {
+            Compaction::Adaptive => (Mode::Adaptive, None, HANDOFF_AT),
+            Compaction::Off => (Mode::Off, None, HANDOFF_AT),
+            Compaction::Window(w) => (Mode::Static, Some(w), Compaction::handoff_at(w)),
+        };
+        // the owner's choice replaces a bad RINGO_CONTEXT, whose note would now be wrong
+        self.context_note = None;
     }
 
     /// Select an experimental policy explicitly. Normal sessions retain the exact default behavior.
@@ -1690,6 +2096,7 @@ impl Session {
             // a policy names its context mode so a matched evaluation records and pins it (RINGO_CONTEXT does not)
             self.context_mode = mode;
             self.context_from_policy = true;
+            self.compaction_window = None; // the arm's mode alone: no window is told to the agents
         }
         self.turn_policy = policy;
     }
@@ -1707,7 +2114,11 @@ impl Session {
     /// The agent turn running in the owner's folder, if one is: one at a time, since it may edit the folder and
     /// continues its agent's conversation.
     pub fn busy(&self) -> Option<usize> {
-        self.jobs.iter().rev().find(|j| j.running() && matches!(j.kind, Kind::Agent { write: false, .. })).map(|j| j.id)
+        self.jobs
+            .iter()
+            .rev()
+            .find(|j| j.running() && matches!(j.kind, Kind::Agent { write: false, .. }))
+            .map(|j| j.id)
     }
 
     /// Sends the owner's `text` into job `id`, a turn of Claude's or Codex's still running, as Claude Code and Codex
@@ -1716,14 +2127,20 @@ impl Session {
     /// Whether job `id` can take a line as it works (`steer`), whatever the line says: a Claude or Codex turn at work
     /// that is not a `/compact` and has not closed its input.
     pub fn steerable(&self, id: usize) -> bool {
-        let Some(job) = self.jobs.get(id.wrapping_sub(1)) else { return false };
-        let Kind::Agent { agent, .. } = job.kind else { return false };
+        let Some(job) = self.jobs.get(id.wrapping_sub(1)) else {
+            return false;
+        };
+        let Kind::Agent { agent, .. } = job.kind else {
+            return false;
+        };
         let open = match agent.spec().adapter {
             Adapter::Claude => true,
             Adapter::Codex => job.codex_turn.is_some(),
             _ => false,
         };
-        open && job.running() && job.title_full.trim() != "/compact" && job.input.is_some()
+        open && job.running()
+            && job.title_full.trim() != "/compact"
+            && job.input.is_some()
             && !job.gate.lock().unwrap_or_else(|e| e.into_inner()).closed
     }
 
@@ -1732,12 +2149,16 @@ impl Session {
             return false;
         }
         let job = &mut self.jobs[id - 1];
-        let Kind::Agent { agent, .. } = job.kind else { return false };
+        let Kind::Agent { agent, .. } = job.kind else {
+            return false;
+        };
         // a line that names a connector needs a turn started with them
         if names_connector(text) && !job.connectors {
             return false;
         }
-        let Ok(content) = images::content(agent.spec().adapter, text, text) else { return false };
+        let Ok(content) = images::content(agent.spec().adapter, text, text) else {
+            return false;
+        };
         let line = match agent.spec().adapter {
             Adapter::Claude => serde_json::json!({"type": "user", "message": {"role": "user", "content": content}}),
             Adapter::Codex => match &job.codex_turn {
@@ -1763,32 +2184,43 @@ impl Session {
 
     /// Whether job `id` was stopped (Esc, /kill).
     pub fn stopped(&self, id: usize) -> bool {
-        self.jobs.get(id.wrapping_sub(1)).is_some_and(|j| j.cancel.load(Ordering::SeqCst))
+        self.jobs
+            .get(id.wrapping_sub(1))
+            .is_some_and(|j| j.cancel.load(Ordering::SeqCst))
     }
 
     /// Each agent's conversation, by name: what /restart hands the next shell so the conversations go on.
     pub fn threads(&self) -> Vec<(String, String)> {
-        self.threads.iter().map(|(a, id)| (a.name().to_string(), id.clone())).collect()
+        self.threads
+            .iter()
+            .map(|(a, id)| (a.name().to_string(), id.clone()))
+            .collect()
     }
 
     /// What /restart hands the next shell for each agent: Ringo's record of the turns its next turn would have been
     /// told here (the other agents' since its own last one; all of them for one with no conversation yet), so
     /// restarting drops nothing from the shared conversation and adds nothing to it.
     pub fn carry(&self) -> Vec<(String, String)> {
-        Agent::all().into_iter().filter_map(|agent| {
-            let lane = self.lane(agent, self.jobs.len() + 1);
-            let turns = match self.threads.contains_key(&agent) { true => self.unheard(agent, &lane), false => lane };
-            let record = self.record(&turns).0;
-            // Bounded together: each restart added a record to what the one before carried, without limit, for an
-            // agent that never took a turn in between. The newest stay, as in a fresh start's record.
-            // ceiling: the turns cut here are in no file the next shell is pointed to.
-            let told = self.told.get(&agent).map_or(String::new(), |before| {
-                let room = RECORD_BYTES.saturating_sub(record.len() + 1);
-                let older = newest(before.trim_end(), room);
-                if older.is_empty() { older } else { format!("{older}\n") }
-            });
-            (!turns.is_empty() || !told.is_empty()).then(|| (agent.name().to_string(), told + &record))
-        }).collect()
+        Agent::all()
+            .into_iter()
+            .filter_map(|agent| {
+                let lane = self.lane(agent, self.jobs.len() + 1);
+                let turns = match self.threads.contains_key(&agent) {
+                    true => self.unheard(agent, &lane),
+                    false => lane,
+                };
+                let record = self.record(&turns).0;
+                // Bounded together: each restart added a record to what the one before carried, without limit, for an
+                // agent that never took a turn in between. The newest stay, as in a fresh start's record.
+                // ceiling: the turns cut here are in no file the next shell is pointed to.
+                let told = self.told.get(&agent).map_or(String::new(), |before| {
+                    let room = RECORD_BYTES.saturating_sub(record.len() + 1);
+                    let older = newest(before.trim_end(), room);
+                    if older.is_empty() { older } else { format!("{older}\n") }
+                });
+                (!turns.is_empty() || !told.is_empty()).then(|| (agent.name().to_string(), told + &record))
+            })
+            .collect()
     }
 
     /// What else /restart hands the next shell, so each agent's next turn there starts fresh or goes on as it would
@@ -1796,26 +2228,37 @@ impl Session {
     /// past `handoff_at` went on after every restart (two turns re-read 98k and 155k at every call). The record uncut
     /// is written to this shell's folder, and the record handed on ends with where.
     pub fn carry_record(&self) -> Vec<(String, u64, String)> {
-        Agent::all().into_iter().filter_map(|agent| {
-            let fills = self.context.get(&agent).copied().unwrap_or(0);
-            // lean: the next shell gives the turns before the restart only the room its own record leaves, and the
-            // owner's earlier words are worth more there than later paragraphs (the uncut file is linked below)
-            let (record, whole) = self.fresh_record(agent, &self.lane(agent, self.jobs.len() + 1), 0);
-            let file = self.dir.join(format!("record-{}.md", agent.name()));
-            let record = match record.is_empty() || fs::write(&file, whole).is_err() {
-                true => record,
-                false => {
-                    let pointer = format!("\n(these turns uncut: {})", file.display());
-                    format!("{}{pointer}", newest(&record, RECORD_BYTES.saturating_sub(pointer.len())))
-                }
-            };
-            (fills > 0 || !record.is_empty()).then(|| (agent.name().to_string(), fills, record))
-        }).collect()
+        Agent::all()
+            .into_iter()
+            .filter_map(|agent| {
+                let fills = self.context.get(&agent).copied().unwrap_or(0);
+                // lean: the next shell gives the turns before the restart only the room its own record leaves, and the
+                // owner's earlier words are worth more there than later paragraphs (the uncut file is linked below)
+                let (record, whole) = self.fresh_record(agent, &self.lane(agent, self.jobs.len() + 1), 0);
+                let file = self.dir.join(format!("record-{}.md", agent.name()));
+                let record = match record.is_empty() || fs::write(&file, whole).is_err() {
+                    true => record,
+                    false => {
+                        let pointer = format!("\n(these turns uncut: {})", file.display());
+                        format!(
+                            "{}{pointer}",
+                            newest(&record, RECORD_BYTES.saturating_sub(pointer.len()))
+                        )
+                    }
+                };
+                (fills > 0 || !record.is_empty()).then(|| (agent.name().to_string(), fills, record))
+            })
+            .collect()
     }
 
     /// Goes on with what the shell before a /restart handed on: each agent's conversation, what it had yet to be told,
     /// and how full that conversation is with Ringo's record of it (agents no longer set up are left out).
-    pub fn resume(&mut self, threads: &[(String, String)], told: &[(String, String)], records: &[(String, u64, String)]) {
+    pub fn resume(
+        &mut self,
+        threads: &[(String, String)],
+        told: &[(String, String)],
+        records: &[(String, u64, String)],
+    ) {
         // Restored conversations carry no observation of this process: a watermark handed on from a kept file is
         // untrusted until a provider note reaches here (see `usage_synced`).
         self.usage_synced.clear();
@@ -1854,7 +2297,15 @@ impl Session {
         let totals: Vec<(String, String, [u64; 4])> = serde_json::from_value(kept["usage"].clone()).unwrap_or_default();
         for (name, thread, [input, cache_write, cache_read, output]) in totals {
             if let Some(agent) = Agent::from_name(&name).filter(|a| self.threads.get(a) == Some(&thread)) {
-                self.usage_so_far.insert((agent, thread), Tokens { input, cache_write, cache_read, output });
+                self.usage_so_far.insert(
+                    (agent, thread),
+                    Tokens {
+                        input,
+                        cache_write,
+                        cache_read,
+                        output,
+                    },
+                );
             }
         }
         // A conversation the provider compacted before the shell ended still owes the complete owner task state: the
@@ -1862,7 +2313,9 @@ impl Session {
         // it is removed again, so a cursor that survived (a failed removal, or one written back) is never resumed at
         // an unchanged task revision. A shell before this was kept has none.
         for (name, thread) in list("refresh") {
-            let Some(agent) = Agent::from_name(&name).filter(|a| self.threads.get(a) == Some(&thread)) else { continue };
+            let Some(agent) = Agent::from_name(&name).filter(|a| self.threads.get(a) == Some(&thread)) else {
+                continue;
+            };
             if let Ok(store) = self.task_store() {
                 let _ = task_assignment::AssignmentStore::new(&self.root, store.repository())
                     .and_then(|assignments| assignments.invalidate_thread(agent.name(), &thread));
@@ -1875,10 +2328,10 @@ impl Session {
         self.reached_before = list_names(&kept["reached"]).filter_map(Agent::from_name).collect();
         self.selected_task = None;
         self.selected_task_error = None;
-        if let Some(id) = kept["task"].as_str() {
-            if let Err(why) = self.select_task(id) {
-                self.selected_task_error = Some(why);
-            }
+        if let Some(id) = kept["task"].as_str()
+            && let Err(why) = self.select_task(id)
+        {
+            self.selected_task_error = Some(why);
         }
         Some(kept)
     }
@@ -1888,18 +2341,42 @@ impl Session {
     /// most the turn it cut short. The conversation it went on from is this one from then on, so that one's file goes.
     /// ceiling: a turn cut short by a crash may have started a new conversation; the kept one is the last turn's
     pub fn keep(&self, conversation: Option<&Path>) -> Result<PathBuf, String> {
-        let about = self.jobs.iter().rev().find(|j| matches!(j.kind, Kind::Agent { .. })).map_or(self.about.clone(), |j| j.title.clone());
-        let saved = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let reached: Vec<&str> = Agent::all().into_iter().filter(|&a| self.reached(a, self.jobs.len() + 1)).map(|a| a.name()).collect();
+        let about = self
+            .jobs
+            .iter()
+            .rev()
+            .find(|j| matches!(j.kind, Kind::Agent { .. }))
+            .map_or(self.about.clone(), |j| j.title.clone());
+        let saved = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let reached: Vec<&str> = Agent::all()
+            .into_iter()
+            .filter(|&a| self.reached(a, self.jobs.len() + 1))
+            .map(|a| a.name())
+            .collect();
         // each conversation's running total (see `go_on`), for the conversations handed on only
-        let mut usage: Vec<(&str, &str, [u64; 4])> = self.usage_so_far.iter()
+        let mut usage: Vec<(&str, &str, [u64; 4])> = self
+            .usage_so_far
+            .iter()
             .filter(|((agent, thread), _)| self.threads.get(agent) == Some(thread))
-            .map(|((agent, thread), t)| (agent.name(), thread.as_str(), [t.input, t.cache_write, t.cache_read, t.output])).collect();
+            .map(|((agent, thread), t)| {
+                (
+                    agent.name(),
+                    thread.as_str(),
+                    [t.input, t.cache_write, t.cache_read, t.output],
+                )
+            })
+            .collect();
         usage.sort();
         // conversations the provider compacted whose complete owner task state is still to be re-sent (see `go_on`)
-        let mut refresh: Vec<(&str, &str)> = self.compacted_threads.iter()
+        let mut refresh: Vec<(&str, &str)> = self
+            .compacted_threads
+            .iter()
             .filter(|(agent, thread)| self.threads.get(agent) == Some(thread))
-            .map(|(agent, thread)| (agent.name(), thread.as_str())).collect();
+            .map(|(agent, thread)| (agent.name(), thread.as_str()))
+            .collect();
         refresh.sort();
         let kept = serde_json::json!({"threads": self.threads(), "told": self.carry(), "records": self.carry_record(),
                                       "separate": self.separate, "reached": reached, "usage": usage, "refresh": refresh,
@@ -1907,7 +2384,9 @@ impl Session {
                                       "task": self.selected_task});
         let (path, part) = (self.dir.join(KEPT), self.dir.join(format!("{KEPT}.part")));
         // written whole, then renamed: a crash mid-write leaves the last one
-        fs::write(&part, kept.to_string()).and_then(|_| fs::rename(&part, &path)).map_err(|e| format!("{}: {e}", path.display()))?;
+        fs::write(&part, kept.to_string())
+            .and_then(|_| fs::rename(&part, &path))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         if let Some(from) = self.source.as_deref().and_then(Path::parent).filter(|d| *d != self.dir) {
             let _ = fs::rename(from.join(KEPT), from.join("resumed.json"));
         }
@@ -1917,7 +2396,11 @@ impl Session {
     /// `agent`'s own turn running here, which its next one waits for. The agents work side by side, together or
     /// separate: together, each is told what the others did as it starts, and what they are still doing.
     pub fn busy_for(&self, agent: Agent) -> Option<usize> {
-        self.jobs.iter().rev().find(|j| j.running() && j.kind == Kind::Agent { agent, write: false }).map(|j| j.id)
+        self.jobs
+            .iter()
+            .rev()
+            .find(|j| j.running() && j.kind == Kind::Agent { agent, write: false })
+            .map(|j| j.id)
     }
 
     /// Whether the agent has a conversation to continue (a turn of it in the folder has started one).
@@ -1936,7 +2419,9 @@ impl Session {
         {
             self.warm_notes.insert(agent, note);
         }
-        let Some(old) = self.threads.remove(&agent) else { return false };
+        let Some(old) = self.threads.remove(&agent) else {
+            return false;
+        };
         self.usage_so_far.remove(&(agent, old.clone()));
         self.usage_synced.remove(&(agent, old));
         self.context.remove(&agent);
@@ -1953,7 +2438,11 @@ impl Session {
         }
         self.compactions += 1;
         self.context_saved = self.context_saved.saturating_add(before_fill.saturating_sub(base));
-        let fill_note = if before_fill > 0 { format!(" (was {} context)", fmt_k(before_fill)) } else { String::new() };
+        let fill_note = if before_fill > 0 {
+            format!(" (was {} context)", fmt_k(before_fill))
+        } else {
+            String::new()
+        };
         Ok(format!(
             "  compacted {}{fill_note} with zero model calls — next turn starts a fresh thread from Ringo's ground-truth handoff",
             agent.name()
@@ -1964,13 +2453,22 @@ impl Session {
     /// thread so its next turn starts fresh carrying Ringo's ground-truth record of the conversation so far.
     pub fn handoff_to(&mut self, from: Agent, to: Agent) -> Result<String, String> {
         if from == to {
-            return Err(format!("already talking to {} — use /compact to start a fresh thread on {}", to.name(), to.name()));
+            return Err(format!(
+                "already talking to {} — use /compact to start a fresh thread on {}",
+                to.name(),
+                to.name()
+            ));
         }
         if !to.spec().read {
-            return Err(format!("{} works only in its own copy and cannot take over the shared conversation", to.name()));
+            return Err(format!(
+                "{} works only in its own copy and cannot take over the shared conversation",
+                to.name()
+            ));
         }
         if self.separate {
-            return Err("agents are in /separate mode — run /together first so the new agent receives shared history".into());
+            return Err(
+                "agents are in /separate mode — run /together first so the new agent receives shared history".into(),
+            );
         }
         let prior_fill = self.context.get(&to).copied().unwrap_or(0);
         let base = self.base_median(to).unwrap_or(0);
@@ -1980,13 +2478,18 @@ impl Session {
         }
         Ok(format!(
             "  handed off from {} to {} (0 tokens): next message goes to {} with Ringo's ground-truth record (changed files, files read, recent turns)",
-            from.name(), to.name(), to.name()
+            from.name(),
+            to.name(),
+            to.name()
         ))
     }
 
     /// Current context fill and handoff threshold for `agent` (used by the side panel gauge).
     pub fn context_fill(&self, agent: Agent) -> (u64, u64) {
-        (self.context.get(&agent).copied().unwrap_or(0), self.static_threshold(agent))
+        (
+            self.context.get(&agent).copied().unwrap_or(0),
+            self.static_threshold(agent),
+        )
     }
 
     /// Pure preview of what Ringo's adaptive compaction policy will do on `agent`'s next turn (zero I/O, zero model calls).
@@ -2001,17 +2504,36 @@ impl Session {
         let threshold = self.static_threshold(agent);
         let base = self.base_median(agent);
         let lane = self.lane(agent, self.jobs.len() + 1);
-        let mine: Vec<&&Job> = lane.iter().filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent)).collect();
+        let mine: Vec<&&Job> = lane
+            .iter()
+            .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
+            .collect();
         let last = mine.last();
-        let mut calls: Vec<u64> = mine.iter().rev().filter(|j| j.calls > 0).take(5).map(|j| j.calls as u64).collect();
+        let mut calls: Vec<u64> = mine
+            .iter()
+            .rev()
+            .filter(|j| j.calls > 0)
+            .take(5)
+            .map(|j| j.calls as u64)
+            .collect();
         calls.sort_unstable();
         let calls = calls.get(calls.len() / 2).copied();
         let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-        let ttl_s = if agent.spec().adapter == Adapter::Claude { context_policy::CLAUDE_TTL_S } else { context_policy::CODEX_TTL_S };
+        let ttl_s = if agent.spec().adapter == Adapter::Claude {
+            context_policy::CLAUDE_TTL_S
+        } else {
+            context_policy::CODEX_TTL_S
+        };
         let cold = idle_s.is_some_and(|i| i > ttl_s);
         // Estimate lean handoff record size without running git diff; bounded conservatively at 1.5k tokens if unknown.
         let record_est = if fills > threshold || context_policy::could_start_fresh(fills, base, calls, cold) {
-            Some(self.last_assembly.get(&agent).and_then(|a| a["anchor_record"].as_u64()).map(|b| (b / 4).max(500)).unwrap_or(1_500))
+            Some(
+                self.last_assembly
+                    .get(&agent)
+                    .and_then(|a| a["anchor_record"].as_u64())
+                    .map(|b| (b / 4).max(500))
+                    .unwrap_or(1_500),
+            )
         } else {
             (base.is_none()).then_some(0)
         };
@@ -2032,43 +2554,62 @@ impl Session {
     /// Live context & compaction inspector for `/context`: shows active policy mode, per-agent context fill,
     /// measured fixed base, cache warmth, and next-turn handoff verdict.
     pub fn context_report(&self, agents: &[Agent]) -> String {
-        let mode_str = match self.context_mode {
-            context_policy::Mode::Static => "static",
-            context_policy::Mode::Adaptive => "adaptive",
-            context_policy::Mode::Off => "off",
-        };
-        let mut lines = vec![format!("  Context & compaction policy: {mode_str} (RINGO_CONTEXT=static|adaptive|off)")];
+        let mut lines = vec![format!(
+            "  Context & compaction policy: {} · /compaction changes it",
+            self.compaction_line()
+        )];
         for &agent in agents {
             let fills = self.context.get(&agent).copied().unwrap_or(0);
             let threshold = self.static_threshold(agent);
             let base = self.base_median(agent);
             let active = self.has_conversation(agent);
             let lane = self.lane(agent, self.jobs.len() + 1);
-            let mine: Vec<&&Job> = lane.iter().filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent)).collect();
+            let mine: Vec<&&Job> = lane
+                .iter()
+                .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
+                .collect();
             let last = mine.last();
             let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-            let ttl_s = if agent.spec().adapter == Adapter::Claude { context_policy::CLAUDE_TTL_S } else { context_policy::CODEX_TTL_S };
+            let ttl_s = if agent.spec().adapter == Adapter::Claude {
+                context_policy::CLAUDE_TTL_S
+            } else {
+                context_policy::CODEX_TTL_S
+            };
             let warmth = match idle_s {
                 Some(i) if i > ttl_s => format!("cold ({}m idle)", i / 60),
                 Some(i) => format!("warm ({}m idle)", i / 60),
                 None => "—".into(),
             };
             let base_parts = self.last_base_parts.get(&agent);
-            let base_detail = base_parts.and_then(|b| b.format_detail(base)).map(|d| format!(" {d}")).unwrap_or_default();
-            let base_str = format!("{}{base_detail}", base.map(fmt_k).unwrap_or_else(|| "unmeasured".into()));
-            let pct = if threshold > 0 { (fills * 100) / threshold } else { 0 };
+            let base_detail = base_parts
+                .and_then(|b| b.format_detail(base))
+                .map(|d| format!(" {d}"))
+                .unwrap_or_default();
+            let base_str = format!(
+                "{}{base_detail}",
+                base.map(fmt_k).unwrap_or_else(|| "unmeasured".into())
+            );
+            let pct = (fills * 100).checked_div(threshold).unwrap_or(0);
             let status = if !active {
                 "fresh next turn".to_string()
             } else {
                 let next_note = match self.adaptive_preview(agent) {
                     Some(v) if v.action == context_policy::Action::Fresh => {
-                        let save = v.saving.filter(|s| *s > 0).map(|s| format!(" · est. ~{}/call saved", fmt_k(s as u64))).unwrap_or_default();
+                        let save = v
+                            .saving
+                            .filter(|s| *s > 0)
+                            .map(|s| format!(" · est. ~{}/call saved", fmt_k(s as u64)))
+                            .unwrap_or_default();
                         format!(" · next turn: compact{save}")
                     }
                     Some(_) => " · next turn: resume".into(),
                     None => String::new(),
                 };
-                format!("{} / {} ceiling ({pct}%) · base {base_str} · cache {warmth}{next_note}", fmt_k(fills), fmt_k(threshold))
+                format!(
+                    "{} / {} ceiling ({pct}%) · base {base_str} · cache {warmth}{next_note}",
+                    fmt_k(fills),
+                    fmt_k(threshold)
+                )
             };
             lines.push(format!("    {:<8} {status}", agent.name()));
             if let Some(hint) = base_parts.and_then(|b| b.heavy_doc_hint()) {
@@ -2076,30 +2617,50 @@ impl Session {
             }
             if let Some(a) = self.last_assembly.get(&agent) {
                 let n = |key: &str| a[key].as_u64().unwrap_or(0);
-                let kind = a["assignment_kind"].as_str().map_or(String::new(), |k| format!(" ({k})"));
-                lines.push(format!("             last turn sent {} bytes: assignment {}{kind} · record {} · envelope {} · \
+                let kind = a["assignment_kind"]
+                    .as_str()
+                    .map_or(String::new(), |k| format!(" ({k})"));
+                lines.push(format!(
+                    "             last turn sent {} bytes: assignment {}{kind} · record {} · envelope {} · \
                                     message {} · ~{} tokens (estimate); provider system/tools/history unknown",
-                                   n("total"), n("assignment"), n("anchor_record"), n("envelope"), n("current_message"),
-                                   fmt_k(n("total") / 4)));
+                    n("total"),
+                    n("assignment"),
+                    n("anchor_record"),
+                    n("envelope"),
+                    n("current_message"),
+                    fmt_k(n("total") / 4)
+                ));
             }
             if self.has_conversation(agent)
                 && let Some(thread) = self.threads.get(&agent)
                 && self.compacted_threads.contains(&(agent, thread.clone()))
             {
-                lines.push("             compacted in place by the provider: the next turn re-sends the full task assignment".into());
+                lines.push(
+                    "             compacted in place by the provider: the next turn re-sends the full task assignment"
+                        .into(),
+                );
             }
         }
         if self.compactions > 0 {
             let s = if self.compactions == 1 { "" } else { "s" };
-            lines.push(format!("  Ringo handoffs this session: {} compaction{s}, ~{} context tokens shed (0 model calls)",
-                               self.compactions, fmt_k(self.context_saved)));
+            lines.push(format!(
+                "  Ringo handoffs this session: {} compaction{s}, ~{} context tokens shed (0 model calls)",
+                self.compactions,
+                fmt_k(self.context_saved)
+            ));
         }
         if let Some(ceiling) = self.prompt_ceiling {
-            lines.push(format!("  Host prompt ceiling: {ceiling} bytes (RINGO_PROMPT_MAX_BYTES; a turn over it is refused, never cut)"));
+            lines.push(format!(
+                "  Host prompt ceiling: {ceiling} bytes (RINGO_PROMPT_MAX_BYTES; a turn over it is refused, never cut)"
+            ));
         }
         if let Ok(Some(task)) = self.selected_task() {
-            lines.push(format!("  Active task anchor: {} ({} constraints, {} decisions)",
-                task.id, task.constraints.len(), task.decisions.len()));
+            lines.push(format!(
+                "  Active task anchor: {} ({} constraints, {} decisions)",
+                task.id,
+                task.constraints.len(),
+                task.decisions.len()
+            ));
         }
         lines.push("  Commands: /compact (zero-token handoff) · /handoff @agent (switch provider) · /compact llm (Claude) · /clear".into());
         lines.join("\n")
@@ -2107,7 +2668,11 @@ impl Session {
 
     /// The agents `agent`'s turn may ask (`peers`): the others set up that work in this folder and are installed.
     fn askable(&self, agent: Agent) -> Vec<Agent> {
-        self.peers.iter().copied().filter(|a| *a != agent && a.spec().read && self.installed(*a)).collect()
+        self.peers
+            .iter()
+            .copied()
+            .filter(|a| *a != agent && a.spec().read && self.installed(*a))
+            .collect()
     }
 
     /// Starts what the running turns have asked of other agents since the last look (`serve_asks` wrote each ask
@@ -2115,31 +2680,54 @@ impl Session {
     /// without the means to ask in its turn; its reply is the answer (`end_with`). An ask that cannot be served is
     /// answered at once with the reason, which the asking agent reads and works around. True when one came.
     fn take_asks(&mut self) -> bool {
-        let asking: Vec<usize> = self.jobs.iter().filter(|j| j.running() && j.can_ask).map(|j| j.id).collect();
+        let asking: Vec<usize> = self
+            .jobs
+            .iter()
+            .filter(|j| j.running() && j.can_ask)
+            .map(|j| j.id)
+            .collect();
         let mut any = false;
         for id in asking {
             let n = self.jobs[id - 1].asked + 1;
             let asks = self.jobs[id - 1].dir.join("asks");
-            let Ok(bytes) = fs::read(asks.join(format!("{n}.json"))) else { continue };
+            let Ok(bytes) = fs::read(asks.join(format!("{n}.json"))) else {
+                continue;
+            };
             any = true;
             self.jobs[id - 1].asked = n;
             // the server writes each ask whole; one that does not read is answered, not waited on
             let ask = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
-            let Kind::Agent { agent: asker, .. } = self.jobs[id - 1].kind else { continue };
-            let (name, question) = (ask["agent"].as_str().unwrap_or(""), ask["question"].as_str().unwrap_or(""));
+            let Kind::Agent { agent: asker, .. } = self.jobs[id - 1].kind else {
+                continue;
+            };
+            let (name, question) = (
+                ask["agent"].as_str().unwrap_or(""),
+                ask["question"].as_str().unwrap_or(""),
+            );
             let (answer, others) = (asks.join(format!("{n}.answer")), self.askable(asker));
             let target = match Agent::from_name(name).filter(|a| others.contains(a)) {
-                _ if n > MAX_ASKS => Err(format!("this turn has asked {MAX_ASKS} times already: go on with what you have")),
-                None => Err(format!("there is no agent {name} to ask here: {}",
-                                    others.iter().map(|a| a.name()).collect::<Vec<_>>().join(", "))),
-                Some(target) if self.busy_for(target).is_some() =>
-                    Err(format!("{name} is at work on something else: go on without it")),
+                _ if n > MAX_ASKS => Err(format!(
+                    "this turn has asked {MAX_ASKS} times already: go on with what you have"
+                )),
+                None => Err(format!(
+                    "there is no agent {name} to ask here: {}",
+                    others.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ")
+                )),
+                Some(target) if self.busy_for(target).is_some() => {
+                    Err(format!("{name} is at work on something else: go on without it"))
+                }
                 Some(target) => Ok(target),
             };
             let started = target.and_then(|target| {
-                let prompt = format!("{0} is in the middle of a turn for me and asks you:\n\n{question}\n\nAnswer {0} directly \
-                                      and briefly. Look at the files if it helps; change nothing.", asker.name());
-                let (mode, peers) = (std::mem::replace(&mut self.mode, Mode::Read), std::mem::take(&mut self.peers));
+                let prompt = format!(
+                    "{0} is in the middle of a turn for me and asks you:\n\n{question}\n\nAnswer {0} directly \
+                                      and briefly. Look at the files if it helps; change nothing.",
+                    asker.name()
+                );
+                let (mode, peers) = (
+                    std::mem::replace(&mut self.mode, Mode::Read),
+                    std::mem::take(&mut self.peers),
+                );
                 let started = self.launch_agent(target, false, &prompt);
                 (self.mode, self.peers) = (mode, peers);
                 started.map_err(|e| format!("{name} could not be asked: {e}"))
@@ -2183,8 +2771,12 @@ impl Session {
         }
         let own = self.index.clone().ok_or("not a git project")?;
         match own.is_file() {
-            true => fs::copy(&own, index).map(|_| ()).map_err(|e| format!("{}: {e}", own.display()))?,
-            false => { let _ = fs::remove_file(index); } // a repository with nothing staged yet has no index
+            true => fs::copy(&own, index)
+                .map(|_| ())
+                .map_err(|e| format!("{}: {e}", own.display()))?,
+            false => {
+                let _ = fs::remove_file(index);
+            } // a repository with nothing staged yet has no index
         }
         git_index(&self.repo, index, &["add", "-A"])?;
         git_index(&self.repo, index, &["write-tree"])
@@ -2196,7 +2788,11 @@ impl Session {
         match &self.store {
             Some(store) => {
                 let mut cmd = Command::new("git");
-                cmd.arg("--git-dir").arg(store).arg("--work-tree").arg(&self.repo).current_dir(&self.repo);
+                cmd.arg("--git-dir")
+                    .arg(store)
+                    .arg("--work-tree")
+                    .arg(&self.repo)
+                    .current_dir(&self.repo);
                 cmd
             }
             None => git_in(&self.repo),
@@ -2214,8 +2810,13 @@ impl Session {
     /// Whether the owner's own Codex config.toml sets `key` (theirs wins over a setting of Ringo's).
     /// ceiling: a key under a profile counts as set too.
     fn codex_sets(&self, key: &str) -> bool {
-        fs::read(self.codex_home.join("config.toml")).is_ok_and(|b| String::from_utf8_lossy(&b).lines()
-            .any(|l| l.trim_start().strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with('='))))
+        fs::read(self.codex_home.join("config.toml")).is_ok_and(|b| {
+            String::from_utf8_lossy(&b).lines().any(|l| {
+                l.trim_start()
+                    .strip_prefix(key)
+                    .is_some_and(|rest| rest.trim_start().starts_with('='))
+            })
+        })
     }
 
     /// The between-turn size past which `agent`'s next turn starts fresh from the record: `handoff_at`, for every
@@ -2229,10 +2830,15 @@ impl Session {
     }
 
     fn codex_told_to_use_ringo(&self) -> bool {
-        let read = |name: &str| fs::read(self.codex_home.join(name)).map(|b| String::from_utf8_lossy(&b).to_lowercase());
-        let own = read("config.toml").is_ok_and(|t| t.lines().any(|l| l.trim_start().starts_with("developer_instructions")));
-        !own && ["AGENTS.override.md", "AGENTS.md"].into_iter().filter_map(|f| read(f).ok())
-            .find(|text| !text.trim().is_empty()).is_some_and(|text| text.contains("ringo"))
+        let read =
+            |name: &str| fs::read(self.codex_home.join(name)).map(|b| String::from_utf8_lossy(&b).to_lowercase());
+        let own =
+            read("config.toml").is_ok_and(|t| t.lines().any(|l| l.trim_start().starts_with("developer_instructions")));
+        !own && ["AGENTS.override.md", "AGENTS.md"]
+            .into_iter()
+            .filter_map(|f| read(f).ok())
+            .find(|text| !text.trim().is_empty())
+            .is_some_and(|text| text.contains("ringo"))
     }
 
     /// Ringo's state folder for this session: agents.json and rules.md are there.
@@ -2254,8 +2860,17 @@ impl Session {
     /// A commit holding `tree`, on `parent` when there is one; no branch points at it. It goes where the folder's
     /// trees are: the project's repository, or outside one Ringo's undo store.
     fn commit(&self, tree: &str, parent: Option<&str>, message: &str) -> Result<String, String> {
-        let mut args = vec!["-c", "user.name=ringo", "-c", "user.email=ringo@localhost", "commit-tree", "--no-gpg-sign",
-                            tree, "-m", message];
+        let mut args = vec![
+            "-c",
+            "user.name=ringo",
+            "-c",
+            "user.email=ringo@localhost",
+            "commit-tree",
+            "--no-gpg-sign",
+            tree,
+            "-m",
+            message,
+        ];
         if let Some(parent) = parent {
             args.extend(["-p", parent]);
         }
@@ -2265,7 +2880,9 @@ impl Session {
     /// Refuses a change to the owner's folder while an agent turn works in it: the turn's own after would take it in.
     fn idle(&self, what: &str) -> Result<(), String> {
         match self.busy() {
-            Some(id) => Err(format!("#{id} is working in this folder: {what} when it ends (Esc stops it)")),
+            Some(id) => Err(format!(
+                "#{id} is working in this folder: {what} when it ends (Esc stops it)"
+            )),
             None => Ok(()),
         }
     }
@@ -2278,10 +2895,17 @@ impl Session {
             return Err(format!("/undo is off here: {why}"));
         }
         self.idle("/undo")?;
-        let job = self.jobs.iter().rev()
+        let job = self
+            .jobs
+            .iter()
+            .rev()
             .find(|j| !j.running() && !j.undone && j.after.is_some() && !j.changed.is_empty())
             .ok_or("nothing to undo: no agent turn has changed files here yet")?;
-        let (id, before, after) = (job.id, job.before.clone().unwrap_or_default(), job.after.clone().unwrap_or_default());
+        let (id, before, after) = (
+            job.id,
+            job.before.clone().unwrap_or_default(),
+            job.after.clone().unwrap_or_default(),
+        );
         let (file, index, changed) = (job.dir.join("undo.patch"), job.dir.join("index"), job.changed.clone());
         // git apply alone would also take back a turn's lines in a file edited elsewhere since: compare first
         let now = self.snapshot(&index)?;
@@ -2289,7 +2913,10 @@ impl Session {
         args.extend(changed.iter().map(String::as_str));
         let edited = self.folder_git(&args)?;
         if !edited.is_empty() {
-            return Err(format!("{} changed after #{id}, so nothing was undone", edited.lines().collect::<Vec<_>>().join(", ")));
+            return Err(format!(
+                "{} changed after #{id}, so nothing was undone",
+                edited.lines().collect::<Vec<_>>().join(", ")
+            ));
         }
         let mut args = vec!["diff", "--binary", after.as_str(), before.as_str(), "--"];
         args.extend(changed.iter().map(String::as_str)); // its own files only (see `end_with`)
@@ -2303,692 +2930,94 @@ impl Session {
         Ok(format!("undid #{id}: {} back as before", job.changed.join(", ")))
     }
 
-    /// The finished turns here that `agent`'s conversation holds, before job `upto`, oldest first: since /clear, every
-    /// agent's turns in the shared conversation and its own; in /separate its own alone. /compact is no turn of it.
-    fn lane(&self, agent: Agent, upto: usize) -> Vec<&Job> {
-        self.jobs[self.start - 1..upto - 1].iter().filter(|j| match j.kind {
-            Kind::Agent { agent: a, write: false } => !j.running() && j.title_full.trim() != "/compact"
-                && (a == agent || (!self.separate && j.lane.is_none())),
-            _ => false,
-        }).collect()
-    }
-
-    /// Whether the last turn of `agent`'s conversation before job `upto` called a connector, here or, with none here
-    /// yet, before a restart or `ringo --resume`.
-    fn reached(&self, agent: Agent, upto: usize) -> bool {
-        match self.lane(agent, upto).last() {
-            Some(j) => j.reached,
-            None => self.reached_before.contains(&agent),
-        }
-    }
-
-    /// The turns in `lane` that `agent`, going on with its conversation, has not been told: the other agents'. Agents
-    /// work side by side, so a turn can end after a later one began: this is no position in the lane.
-    fn unheard<'a>(&self, agent: Agent, lane: &[&'a Job]) -> Vec<&'a Job> {
-        let heard = self.heard.get(&agent);
-        lane.iter().copied().filter(|j| !matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent)
-            && !heard.is_some_and(|h| h.contains(&j.id))).collect()
-    }
-
-    /// The other agents' turns still at work in this folder as `agent`'s turn `id` starts, in the shared conversation:
-    /// one line each, its task and the files it has edited so far, so the new turn neither redoes nor undoes them.
-    /// It hears how they ended at its next turn, as any turn it was away for.
-    fn in_flight(&self, id: usize, agent: Agent) -> Option<String> {
-        // a turn started in /separate is its agent's own, even after /together
-        let shared = |j: &&Job| !self.separate && j.id != id && j.running() && j.lane.is_none();
-        let busy: Vec<String> = self.jobs.iter().filter(shared).filter_map(|j| {
-            let Kind::Agent { agent: other, write: false } = j.kind else { return None };
-            let task: String = j.title_full.split_whitespace().collect::<Vec<_>>().join(" ");
-            let task = match task.char_indices().nth(300) { Some((at, _)) => format!("{}…", &task[..at]), None => task };
-            let edited = match j.touched.is_empty() {
-                true => String::new(),
-                false => format!("; edited so far: {}", files(&j.touched)),
-            };
-            (other != agent).then(|| format!("#{} {}, asked: \"{task}\"{edited}", j.id, other.name()))
-        }).collect();
-        (!busy.is_empty()).then(|| format!("Still at work in this folder as you start, so leave their work to them; \
-                                            you hear how they end at your next turn:\n{}\n\n", busy.join("\n")))
-    }
-
-    /// What `agent`'s turn `id` is sent instead of the owner's `prompt` alone, and a line for its log. In the shared
-    /// conversation, a conversation it continues hears what the other agents did that it has not been told, and one
-    /// it starts hears all of it; either way it hears which of their turns are still at work here. A conversation
-    /// past `handoff_at` tokens starts fresh from the record (`resume` goes), when the record is at most half its
-    /// size. Ringo's own code writes the record from what it kept of each turn: no model call, and never a summary of
-    /// a summary. The record uncut goes in the job's folder.
-    /// The third value is the bytes of Ringo's record (anchor included) inside the text, for the assembly report.
-    fn handoff(&mut self, id: usize, agent: Agent, resume: &mut Option<String>, prompt: &str) -> Option<(String, String, usize)> {
-        let fills = self.context.get(&agent).copied().unwrap_or(0);
-        let threshold = self.static_threshold(agent);
-        let mut notes: Vec<String> = Vec::new();
-        if let Some(bad) = self.context_note.take() {
-            notes.push(format!("RINGO_CONTEXT={bad} is not static, adaptive or off: the default mode is used"));
-        }
-        let (mode, pinned) = (self.context_mode, self.handoff_pinned);
-        let eligible = matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude);
-        let lane = self.lane(agent, id);
-        let unheard = self.unheard(agent, &lane);
-        // The agent's measured base (what the cost model uses too), and what a conversation being replaced lets its
-        // record add: a brand-new conversation saves nothing, so its record stays lean.
-        let base = self.base_median(agent);
-        let mut cap = if resume.is_some() { record_cap(fills, base) } else { 0 };
-        // The text a start from the record would send (`fresh`), or the turns the agent missed (not), before the
-        // guard that a fresh start must be at most half the conversation it replaces. `rich` is the detail cap its
-        // record may fill (0: the lean record); the fourth field is what the text adds around the record, counting
-        // the pointer to the whole record even when this build needs none (a richer one may).
-        // The seventh field is the bytes of the record itself (anchor included) inside the text, for the assembly report.
-        let build = |fresh: bool, rich: usize| -> Option<(bool, String, u64, usize, String, String, usize, Vec<usize>)> {
-            let turns = if fresh { &lane[..] } else { &unheard[..] };
-            let restarted = fresh && self.carried(agent).is_some();
-            let span = match (turns.first(), turns.last()) {
-                (Some(f), Some(l)) if f.id == l.id => format!("#{}", f.id),
-                (Some(f), Some(l)) => format!("#{} to #{}", f.id, l.id),
-                _ if restarted => String::new(),
-                _ => return None,
-            };
-            let span = match (restarted, span.is_empty()) {
-                (true, true) => "the turns before the restart".to_string(),
-                (true, false) => format!("the turns before the restart and {span}"),
-                _ => span,
-            };
-            let (record, whole, complete) = if fresh { self.fresh_record_full(agent, turns, rich) } else { self.record_full(turns, 0) };
-            let head = match fresh {
-                true => "Ringo's record of this conversation so far, which you start fresh from",
-                false => "While you were away, other agents took turns in this conversation. Ringo's record of them",
-            };
-            // A complete inline record needs no second read. A cut one keeps a recovery path; agy can only open
-            // that path in read mode, where --add-dir grants the job folder (never in an edits turn).
-            let pointer = format!(" The whole record, uncut, is in {}. Read only the parts needed to recover a missing \
-                                   constraint or detail.", self.jobs[id - 1].dir.join("record.md").display());
-            let whole_at = if complete
-                || (agent.spec().adapter == Adapter::Agy && self.mode != Mode::Read) {
-                String::new()
-            } else {
-                pointer.clone()
-            };
-            let mut text = format!("{head} (the owner's words are exact; the replies and steps are the agents' own account \
-                                and can be wrong; the files here are the truth).{whole_at}\n\n{}\n\n", record.trim_end());
-            if !self.turn_policy.handoff_instruction.is_empty() {
-                text = format!("{}\n\n{text}", self.turn_policy.handoff_instruction);
-            }
-            let about = text.len() as u64 / 4; // the owner's message goes either way
-            let wrap = text.len() - record.trim_end().len() + if whole_at.is_empty() { pointer.len() } else { 0 };
-            let ids: Vec<usize> = turns.iter().map(|j| j.id).collect();
-            Some((fresh, text, about, wrap, span, whole, record.trim_end().len(), ids))
-        };
-        let mut fresh_built = None;
-        let mut verdict: Option<context_policy::Verdict> = None;
-        let mut shadow = false;
-        // Kept for the observation of this decision, and read by nothing else.
-        let (mut control, mut signals_seen, mut record_est, mut previous) = ("size_only", None, None, false);
-        let want = if resume.is_none() {
-            true
-        } else if pinned && !(mode == context_policy::Mode::Adaptive && self.context_from_policy) {
-            // the owner's pinned number, exactly, whatever RINGO_CONTEXT says (a policy that also names adaptive
-            // asks for the cost model, with its number as the fallback)
-            control = "pinned";
-            if mode == context_policy::Mode::Adaptive {
-                verdict = Some(context_policy::Verdict {
-                    action: if fills > threshold { context_policy::Action::Fresh } else { context_policy::Action::Resume },
-                    reason: format!("owner handoff_at {}k", self.handoff_at / 1000), saving: None });
-            }
-            fills > threshold
-        } else if mode == context_policy::Mode::Off {
-            control = "off";
-            false
-        } else if !eligible {
-            fills > threshold
-        } else {
-            {
-                {
-                    let mine: Vec<&&Job> = lane.iter().filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent)).collect();
-                    let last = mine.last();
-                    // a turn that made no call (it failed first) says nothing about how long turns run
-                    let mut calls: Vec<u64> = mine.iter().rev().filter(|j| j.calls > 0).take(5).map(|j| j.calls as u64).collect();
-                    calls.sort_unstable();
-                    let calls = calls.get(calls.len() / 2).copied();
-                    let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-                    let ttl_s = if agent.spec().adapter == Adapter::Claude { context_policy::CLAUDE_TTL_S } else { context_policy::CODEX_TTL_S };
-                    // The record is built (every turn of the lane rendered, and a git diff) only when it can matter:
-                    // the size test would start fresh, or the cost model could. Otherwise its size is not needed.
-                    let cold = idle_s.is_some_and(|i| i > ttl_s);
-                    if fills > threshold || context_policy::could_start_fresh(fills, base, calls, cold) {
-                        fresh_built = build(true, 0);
-                    }
-                    // With a task selected, a fresh start also carries the complete task assignment, where resuming
-                    // carries only a delta (or nothing): the difference is part of what a fresh start sends, never a
-                    // free suffix. Measured exactly (rendered, not persisted); an estimate only in its /4 token form.
-                    let extra = fresh_built.as_ref().map_or(0, |_| self.assignment_extra(agent, resume.as_deref()));
-                    if extra > 0 {
-                        notes.push(format!("ctx {}: a fresh start also sends the full task assignment, {extra} bytes more \
-                                            than resuming (counted in the record estimate)", agent.name()));
-                    }
-                    let signals = context_policy::Signals {
-                        fills,
-                        base,
-                        // not built only when even an empty record could not pay (or the size test decides)
-                        record: fresh_built.as_ref().map(|b| b.2 + extra as u64 / 4).or((base.is_none()).then_some(0)),
-                        calls,
-                        idle_s,
-                        ttl_s,
-                        previous_ended_badly: last.is_some_and(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled)),
-                        continuation: context_policy::is_continuation(prompt),
-                        fresh_last_turn: last.is_some_and(|j| j.started_fresh),
-                    };
-                    let v = context_policy::decide(&signals, threshold);
-                    let adaptive = mode == context_policy::Mode::Adaptive;
-                    // a fresh start the cost model chose gets no more detail than keeps it fresh by the same rule
-                    if adaptive && v.saving.is_some() && let Some(base) = base {
-                        cap = cap.min((4 * context_policy::record_room(fills, base, calls, cold) as usize).saturating_sub(extra));
-                    }
-                    shadow = !adaptive;
-                    control = if adaptive { "adaptive" } else { "static" };
-                    record_est = fresh_built.as_ref().map(|b| b.2 + extra as u64 / 4);
-                    previous = last.is_some();
-                    signals_seen = Some(signals);
-                    let action = v.action;
-                    verdict = Some(v);
-                    if adaptive { action == context_policy::Action::Fresh } else { fills > threshold }
-                }
-            }
-        };
-        // the half-size guard below applies to any fresh start, so a verdict is compared after it, like the rule's
-        let fits = fresh_built.as_ref().is_some_and(|b| b.2 * 2 <= fills);
-        let proposal_fits = fresh_built.as_ref().map(|_| fits);
-        let mut refused = None; // why a wanted fresh start was not picked, for the observation alone
-        let picked = [want, false].into_iter().find_map(|fresh| {
-            let built = if fresh { fresh_built.take().or_else(|| build(true, 0)) } else { build(false, 0) };
-            if fresh && built.is_none() {
-                refused = Some("no_record");
-            }
-            let built = built?;
-            let ok = !fresh || resume.is_none() || built.2 * 2 <= fills;
-            if !ok {
-                refused = Some("half_size");
-            }
-            ok.then_some(built)
-        });
-        // Decided on the lean record, a fresh start of a conversation in use then carries the detail its saving pays
-        // for: the record rebuilt with the cap less what the text adds around it, so the whole text sent stays within
-        // `record_cap` (3/8 of fills less base, in tokens) and can neither undo the decision nor trip the half-size
-        // guard, which the verdict and shadow lines above saw on the lean size.
-        let mut picked = picked;
-        if resume.is_some() && let Some((true, _, about, wrap, ..)) = picked.as_ref() && cap > *wrap {
-            let lean = *about;
-            if let Some(rich) = build(true, cap - wrap).filter(|r| r.2 >= lean && r.2 * 4 <= cap as u64 && r.2 * 2 <= fills) {
-                picked = Some(rich);
-            }
-        }
-        // Observed before anything of this turn is sent. A new conversation had nothing to resume, so there was no
-        // decision to observe.
-        if self.observe_decisions && let Some(prior) = resume.clone() {
-            let fresh = picked.as_ref().filter(|p| p.0);
-            let plan = decision_ledger::Plan {
-                repo_scope: rt::sha256_hex(self.repo.as_os_str().as_encoded_bytes()),
-                agent: agent.name(), mode, control, eligible,
-                proposal: (control != "pinned").then(|| verdict.clone().map(|v| (v, shadow))).flatten(),
-                proposal_fits,
-                selected: if fresh.is_some() { context_policy::Action::Fresh } else { context_policy::Action::Resume },
-                refused, threshold,
-                context_fill: self.context.get(&agent).copied(),
-                base, signals: signals_seen, record_estimate: record_est,
-                record_bytes: fresh.map(|p| (p.6 as u64, p.5.len() as u64)),
-                previous,
-            };
-            let seen = decision_ledger::Observation::plan(&self.jobs[id - 1].dir, prior, plan);
-            self.jobs[id - 1].decision = Some(seen);
-        }
-        if resume.is_some() && let Some(v) = verdict {
-            let did_fresh = matches!(picked, Some((true, ..)));
-            let who = agent.name();
-            if shadow {
-                // only when it would have done otherwise than the static rule did
-                let would = v.action == context_policy::Action::Fresh && fits;
-                if would != did_fresh {
-                    let word = if would { "fresh" } else { "resume" };
-                    notes.push(format!("ctx {who} (shadow): adaptive would {word} — {}", v.reason));
-                }
-            } else if v.action == context_policy::Action::Fresh && !did_fresh {
-                notes.push(format!("ctx {who}: resume — the record is over half of {}; {}", fmt_k(fills), v.reason));
-            } else {
-                notes.push(format!("ctx {who}: {} — {}", v.action.word(), v.reason));
-            }
-        }
-        if matches!(picked, Some((true, ..))) {
-            self.jobs[id - 1].started_fresh = true;
-        }
-        for note in notes {
-            self.jobs[id - 1].push_log(note);
-        }
-        let busy = self.in_flight(id, agent);
-        let heard = self.heard.entry(agent).or_default();
-        match &picked {
-            Some((true, .., ids)) => *heard = ids.iter().copied().collect(),
-            Some((.., ids)) => heard.extend(ids),
-            None if resume.is_none() => heard.clear(), // a new conversation, with nothing to tell it
-            None => {}
-        }
-        let Some((fresh, text, about, _, span, whole, body, _)) = picked else {
-            return busy.map(|busy| (format!("{busy}The owner's new message:\n{prompt}"),
-                                    format!("told {} which turns are still at work here", agent.name()), 0));
-        };
-        let file = self.jobs[id - 1].dir.join("record.md");
-        let note = match (fresh, resume.is_some()) {
-            (true, true) => format!("handoff: {} starts fresh from Ringo's record of {span} (about {} tokens) instead \
-                                     of re-reading {} at every call", agent.name(), fmt_k(about), fmt_k(fills)),
-            (true, false) => format!("told {} the conversation so far, {span} (about {} tokens)", agent.name(), fmt_k(about)),
-            _ => format!("told {} what {span} did (about {} tokens)", agent.name(), fmt_k(about)),
-        };
-        let note = if busy.is_some() { note + ", and which turns are still at work here" } else { note };
-        let record_inline = text.len() as u64;
-        let record_whole = whole.len() as u64;
-        let text = format!("{text}{}The owner's new message:\n{prompt}", busy.unwrap_or_default());
-        let write_ok = match fs::write(&file, whole) {
-            Ok(()) => true,
-            Err(e) => {
-                self.jobs[id - 1].push_log(format!("the whole record could not be kept: {e}"));
-                false
-            }
-        };
-        if fresh {
-            self.jobs[id - 1].record_bytes = Some((record_inline, write_ok.then_some(record_whole)));
-            self.told.remove(&agent); // the turns before the restart it had not heard are in the record (`carried`)
-        }
-        if fresh && let Some(old) = resume.take() {
-            let usage = self.usage_so_far.remove(&(agent, old.clone()));
-            // The replacement conversation has not been observed here: its watermark, if restored, is untrusted again.
-            self.usage_synced.remove(&(agent, old.clone()));
-            let context = self.context.remove(&agent);
-            self.threads.remove(&agent);
-            self.compactions += 1;
-            self.context_saved = self.context_saved.saturating_add(fills.saturating_sub(base.unwrap_or(0).saturating_add(about)));
-            // Stashed on the job so a failure before dispatch can put the conversation back.
-            self.jobs[id - 1].fresh_rollback = Some((old, usage, context));
-        }
-        Some((text, note, body))
-    }
-
-    /// The UTF-8 bytes a fresh start's complete task assignment adds over what resuming `thread` would send now
-    /// (a delta, or nothing): 0 with no task selected, or when it cannot be measured (the turn's own preparation
-    /// then reports the problem). Rendered without persisting or acknowledging anything, and without a model call.
-    fn assignment_extra(&self, agent: Agent, thread: Option<&str>) -> usize {
-        let Ok(Some(task)) = self.selected_task() else { return 0 };
-        let Ok(store) = task_assignment::AssignmentStore::new(&self.root, &task.repository) else { return 0 };
-        let policy = task_assignment::ContextPolicy::bounded();
-        let thread = thread.filter(|t| !self.compacted_threads.contains(&(agent, t.to_string())));
-        let full = store.measure(&task, agent.name(), None, policy).unwrap_or(0);
-        let resumed = match thread {
-            Some(thread) => store.measure(&task, agent.name(), Some(thread), policy).unwrap_or(full),
-            None => full,
-        };
-        full.saturating_sub(resumed)
-    }
-
-    /// Undoes this turn's optimistic state after a failure before dispatch: the generic-handoff markers, and a
-    /// fresh handoff's replaced conversation, so a refused launch leaves everything retryable.
-    fn roll_back_turn(&mut self, id: usize, agent: Agent, heard: Option<BTreeSet<usize>>, untold: Option<String>) {
-        match heard {
-            Some(heard) => { self.heard.insert(agent, heard); }
-            None => { self.heard.remove(&agent); }
-        };
-        if let Some(untold) = untold {
-            self.told.insert(agent, untold);
-        }
-        if let Some((old, usage, context)) = self.jobs[id - 1].fresh_rollback.take() {
-            if let Some(usage) = usage {
-                self.usage_so_far.insert((agent, old.clone()), usage);
-            }
-            self.threads.insert(agent, old);
-            if let Some(context) = context {
-                self.context.insert(agent, context);
-            }
-        }
-    }
-
-    /// The median of the agent's last measured bases (what its first call of a new conversation read beyond the
-    /// message), or None before one is measured.
-    fn base_median(&self, agent: Agent) -> Option<u64> {
-        let mut bases: Vec<u64> = self.bases.get(&agent).map(|b| b.iter().copied().collect()).unwrap_or_default();
-        bases.sort_unstable();
-        bases.get(bases.len() / 2).copied()
-    }
-
-    /// The turns before a /restart that `agent`'s fresh start begins with: the record of its conversation there, or,
-    /// from a shell that handed on no records, the turns it had yet to be told (its own were never recorded).
-    fn carried(&self, agent: Agent) -> Option<&String> {
-        self.before.get(&agent).or_else(|| self.told.get(&agent))
-    }
-
-    /// Ringo's record for `agent`'s fresh start: the turns before a /restart that its conversation held, if any, then
-    /// `turns`, as `record` gives them; the older turns are cut first.
-    fn fresh_record(&self, agent: Agent, turns: &[&Job], cap: usize) -> (String, String) {
-        let (record, whole, _) = self.fresh_record_full(agent, turns, cap);
-        (record, whole)
-    }
-
-    /// A short anchor prepended to a fresh start's record (zero model calls). It never repeats the selected task's
-    /// owner state: a fresh start always carries a complete task assignment (a new provider conversation gets the
-    /// full one), so the anchor points at it instead of copying it, and nothing required is ever cut here. It also
-    /// names the latest failed turn, so a fresh agent does not blindly repeat it. At most ANCHOR_BYTES, and the anchor
-    /// and the record share RECORD_BYTES (`fresh_record_full`).
-    fn ground_truth_anchor(&self, turns: &[&Job]) -> String {
-        let mut items: Vec<String> = Vec::new();
-        if let Ok(Some(task)) = self.selected_task() {
-            items.push(format!("- Task {} at revision {}: its complete owner state (objective, constraints, decisions, \
-                                rejected approaches, next action, open issues) is the RINGO TASK ASSIGNMENT block of this \
-                                message; it is not repeated here.", task.id, task.revision));
-        }
-        if let Some((fid, why)) = turns.iter().rev().find_map(|j| match &j.status {
-            Status::Failed(w) if !w.trim().is_empty() => Some((j.id, w.trim())),
-            _ => None,
-        }) {
-            let short = parse::short(why, 220);
-            items.push(format!("- Last failure (#{fid}, do not repeat blindly): {short}"));
-        }
-        if items.is_empty() {
-            return String::new();
-        }
-        // already bounded by construction (an id, a number, 220 characters); the cut is the hard stop behind that
-        record_head(&format!("### Ground truth (pinned across compaction)\n{}\n\n", items.join("\n")), ANCHOR_BYTES)
-    }
-
-    /// `fresh_record`, and whether the inline record holds everything the whole one does (no pointer needed). The
-    /// anchor and the inline record together stay within RECORD_BYTES: the record is built within what the anchor
-    /// leaves (`record_within`), so prepending it never breaks the record's own bound.
-    fn fresh_record_full(&self, agent: Agent, turns: &[&Job], cap: usize) -> (String, String, bool) {
-        let anchor = self.ground_truth_anchor(turns);
-        let limit = RECORD_BYTES - anchor.len();
-        let prepend = |text: String| if anchor.is_empty() { text } else { format!("{anchor}{text}") };
-        let Some(before) = self.carried(agent) else {
-            let (rec, whole, complete) = self.record_within(turns, cap.saturating_sub(anchor.len()), limit);
-            return (prepend(rec), prepend(whole), complete);
-        };
-        let (lean, whole, lean_complete) = self.record_within(turns, 0, limit);
-        let separator = "\n\n(Ringo restarted here; the turns since are numbered from #1 again)\n\n";
-        let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
-            (true, _) => b.to_string(),
-            (_, true) => a.trim_end().to_string(),
-            _ => format!("{}{separator}{b}", a.trim_end()),
-        };
-        // The turns before the restart keep the room the lean record leaves them (the owner's earlier words are
-        // worth more than the later paragraphs of newer replies); the rich tier gets only what is left of the cap.
-        let kept = newest(before, limit.saturating_sub(lean.len() + separator.len()));
-        let reserved = anchor.len() + if kept.trim_end().is_empty() { 0 } else { kept.trim_end().len() + separator.len() };
-        let rich = cap.min(RECORD_BYTES - 128).saturating_sub(reserved);
-        let (record, complete) = if rich > lean.len() {
-            let (record, _, complete) = self.record_within(turns, rich, limit);
-            (record, complete)
-        } else {
-            (lean, lean_complete)
-        };
-        let complete = complete && kept.trim_end() == before.trim_end();
-        (prepend(join(&kept, &record)), prepend(join(before, &whole)), complete)
-    }
-
-    /// Ringo's record of `turns`, oldest first, and the same uncut: each turn's message from the owner, word for
-    /// word; the agent's reply (the newest whole, older ones' first paragraph); its failed steps and its last ones;
-    /// the files it changed and, in the whole record, the files it read; then the files the turns read (one line,
-    /// newest first, without the ones already listed as changed) and the change the turns made, as a diff. Newest
-    /// first into RECORD_BYTES; an older turn past it is left to the whole record.
-    fn record(&self, turns: &[&Job]) -> (String, String) {
-        self.record_with(turns, 0)
-    }
-
-    /// `record` with a rich tier: when the lean record (as `record` gives it) is smaller than `cap` bytes, kept older
-    /// turns are given their whole form (the reply to 6000 characters and the last steps), newest first, each if its
-    /// extra bytes fit in what is left of `min(cap, RECORD_BYTES - 128)`; a turn that does not fit is skipped and an
-    /// older one tried. Turns already whole are never touched, the diff and the files-read line stay, and the record
-    /// never passes RECORD_BYTES. The whole record is the same for any cap; cap 0 is exactly `record`.
-    fn record_with(&self, turns: &[&Job], cap: usize) -> (String, String) {
-        let (record, whole, _) = self.record_full(turns, cap);
-        (record, whole)
-    }
-
-    /// `record_with`, and whether the inline record holds everything the whole one does: no turn left out or shown
-    /// short of its whole form, the files-read line naming every file read, and the diff uncut. Decided from what was
-    /// built, not by comparing the texts (the files read are one line inline and a line per turn in the whole record).
-    fn record_full(&self, turns: &[&Job], cap: usize) -> (String, String, bool) {
-        self.record_within(turns, cap, RECORD_BYTES)
-    }
-
-    /// `record_full` within `limit` inline bytes instead of RECORD_BYTES (a fresh start's anchor takes the rest).
-    /// `limit` is RECORD_BYTES less an anchor of at most ANCHOR_BYTES, so every bound below keeps its slack.
-    fn record_within(&self, turns: &[&Job], cap: usize, limit: usize) -> (String, String, bool) {
-        debug_assert!(limit <= RECORD_BYTES && limit >= RECORD_BYTES - ANCHOR_BYTES);
-        let cut = |text: &str, n: usize| match text.char_indices().nth(n) {
-            Some((at, _)) => format!("{}… (cut; the whole is in the record)", &text[..at]),
-            None => text.to_string(),
-        };
-        // A step as a record keeps it: to STEP_CHARS, marked "…" where cut. A failed step ends in what became of it
-        // (` · exit 2`, or the tool's error), and that end is kept inside the bound: a cut never hides why it failed.
-        let step_head = |step: &str| -> String {
-            let upto = |text: &str, n: usize| match text.char_indices().nth(n) {
-                Some((at, _)) => format!("{}…", &text[..at]),
-                None => text.to_string(),
-            };
-            if step.chars().count() <= STEP_CHARS {
-                return step.to_string();
-            }
-            match step.rsplit_once(" · ").filter(|_| step.starts_with(parse::FAILED)) {
-                Some((body, end)) => {
-                    let end = upto(end, STEP_CHARS / 2);
-                    format!("{} · {end}", upto(body, STEP_CHARS - 3 - end.chars().count()))
-                }
-                None => upto(step, STEP_CHARS),
-            }
-        };
-        let render = |j: &Job, whole: bool, full: bool| {
-            let who = match j.kind { Kind::Agent { agent, .. } => agent.name(), Kind::Ringo { .. } => "ringo" };
-            let said = j.title_full.trim();
-            let mut part = format!("#{} · the owner to {who}: {}\n", j.id, if full { said.to_string() } else { cut(said, 4000) });
-            let reply = j.reply();
-            // an earlier turn that changed files: its big code blocks go, in the inline record only (elide_code_blocks)
-            let reply = match !full && !j.changed.is_empty() && turns.last().is_some_and(|last| last.id != j.id) {
-                true => elide_code_blocks(reply.trim()),
-                false => reply.trim().to_string(),
-            };
-            let reply = reply.as_str();
-            part += &match &j.status {
-                Status::Done if full => format!("{who}: {reply}\n"),
-                Status::Done if whole => format!("{who}: {}\n", cut(reply, 6000)),
-                Status::Done => format!("{who}: {}\n", cut(reply.split("\n\n").next().unwrap_or(""), 600)),
-                Status::Failed(why) => format!("{who}: (failed: {why})\n"),
-                _ => format!("{who}: (stopped before it finished)\n"),
-            };
-            // the failed steps, each told once: five different ones, not one failure run five times
-            let mut failed: Vec<&str> = Vec::new();
-            for s in j.steps.iter().map(String::as_str).filter(|s| s.starts_with(parse::FAILED)) {
-                if !failed.contains(&s) {
-                    failed.push(s);
-                }
-            }
-            let picked: Vec<&str> = failed.iter().copied().take(5)
-                .chain(j.steps.iter().rev().take(if whole { 5 } else { 0 }).rev().map(String::as_str)
-                    .filter(|s| !s.starts_with(parse::FAILED))).collect();
-            // when the pick holds every step, they are told in the order they ran, as the whole record tells them
-            let every = j.steps.iter().all(|s| picked.contains(&s.as_str()));
-            let steps: Vec<&str> = match full || every {
-                true => j.steps.iter().map(String::as_str).collect(),
-                false => picked,
-            };
-            if !steps.is_empty() {
-                // The steps are the agents' own account, and in real records they are most of it (71-75% of the
-                // chars in two real 11-turn sessions, measured 2026-11-14). So each keeps a head (`step_head`) —
-                // what a step did is told by the changed files and the diff below, and its whole text stays in the
-                // job's events file — and a step run more than once is told once, with how many times the turn ran
-                // it: "(3 times)" names the step it means, where a bare "same again" read as the one before it.
-                let mut once: Vec<&str> = Vec::new();
-                for s in steps {
-                    if !once.contains(&s) {
-                        once.push(s);
-                    }
-                }
-                let steps: Vec<String> = once.iter().map(|s| match j.steps.iter().filter(|t| t.as_str() == *s).count() {
-                    1 => step_head(s),
-                    n => format!("{} ({n} times)", step_head(s)),
-                }).collect();
-                part += &format!("steps ({} in all): {}\n", j.steps.len(), steps.join(" | "));
-            }
-            if !j.changed.is_empty() {
-                let names = if full { j.changed.join(", ") } else { files(&j.changed.iter().cloned().collect()) };
-                part += &format!("changed: {names}{}\n", if j.undone { " (taken back with /undo)" } else { "" });
-            } else if !j.touched.is_empty() {
-                // nothing git saw as its own: no snapshot of the folder (no /undo here: the home folder, a large one),
-                // or another turn at work here at the same time ran commands; the files it said it edited
-                part += &format!("edited (as it reported): {}\n", files(&j.touched));
-            }
-            // the files it read: all of them, in the whole record only (the inline record has one line for all turns)
-            if full && !j.read.is_empty() {
-                part += &format!("read: {}\n", j.read.join(", "));
-            }
-            part
-        };
-        let is_whole = |i: usize, j: &Job| i + 1 == turns.len() || j.talk || j.asked_by.is_some();
-        // Fill the inline record newest first within `limit`. With `pinned` the first turn is not a candidate (its
-        // owner words are pinned by the caller), so the omission notice names #2 to #k. Returns the pieces, the turn
-        // each renders (None: a notice), the bytes used, and whether a turn was left out.
-        let fill = |limit: usize, pinned: bool| {
-            let mut kept: Vec<String> = Vec::new();
-            let mut kept_turn: Vec<Option<usize>> = Vec::new();
-            let mut used = 0;
-            let mut left_out = false;
-            for (i, j) in turns.iter().enumerate().rev() {
-                if pinned && i == 0 {
-                    break;
-                }
-                let part = render(j, is_whole(i, j), false);
-                // Reserve space for an omission notice; count the join separators too. Even one turn can overflow
-                // through a huge file list, failure message or multibyte text, so the newest turn must also be bounded.
-                let part = record_head(&part, limit - 128);
-                if used + part.len() + usize::from(!kept.is_empty()) > limit && !kept.is_empty() {
-                    let first = if pinned { turns[1].id } else { turns[0].id };
-                    let count = if pinned { i } else { i + 1 };
-                    let omitted = format!("(#{first} to #{}, {count} earlier turns, are in the whole record)\n", j.id);
-                    used += omitted.len() + 1;
-                    kept.push(omitted);
-                    kept_turn.push(None);
-                    left_out = true;
-                    break;
-                }
-                used += part.len() + usize::from(!kept.is_empty());
-                kept.push(part);
-                kept_turn.push(Some(i));
-            }
-            (kept, kept_turn, used, left_out)
-        };
-        let (mut kept, mut kept_turn, mut used, left_out) = fill(limit - 128, false);
-        if left_out && turns.len() > 1 {
-            // The first turn is the owner's original request and the newest-first fill leaves it out first, so a long
-            // session lost the very words everything after it builds on. Pin those words (to OWNER_PIN_BYTES) at the
-            // top and fill the rest in what is left. A session that fits whole never gets here, so it is unchanged.
-            let who = match turns[0].kind { Kind::Agent { agent, .. } => agent.name(), Kind::Ringo { .. } => "ringo" };
-            let words = record_head(&format!("#{} · the owner to {who}: {}\n", turns[0].id, turns[0].title_full.trim()), OWNER_PIN_BYTES);
-            let pin = format!("{words}(the rest of #{} is in the whole record)\n", turns[0].id);
-            let (mut k, mut kt, u, _) = fill((limit - 128).saturating_sub(pin.len() + 1), true);
-            k.push(pin.clone());
-            kt.push(None);
-            used = u + pin.len() + 1;
-            kept = k;
-            kept_turn = kt;
-        }
-        kept.reverse();
-        kept_turn.reverse();
-        let mut whole: Vec<String> = turns.iter().map(|j| render(j, true, true)).collect();
-        let mut diff_cut = false;
-        // The change the turns made: from before the first to after the one that ended last (agents work side by
-        // side, so that need not be the last in the list), in their files only.
-        // ceiling: a file one of these turns changed that a turn left out of them (its agent's own) changed too
-        // shows that turn's lines as well.
-        let files: BTreeSet<&str> = turns.iter().flat_map(|j| j.changed.iter().map(String::as_str)).collect();
-        let first = turns.iter().find_map(|j| j.before.as_deref());
-        let last = turns.iter().filter(|j| j.after.is_some()).max_by_key(|j| j.started + j.age()).and_then(|j| j.after.as_deref());
-        if let (Some(first), Some(last), false) = (first, last, files.is_empty()) {
-            let mut args = vec!["diff", first, last, "--"];
-            args.extend(&files);
-            if let Ok(diff) = run_git(self.folder(), &args).map(|d| String::from_utf8_lossy(&d).into_owned()) {
-                let label = "The change these turns made, as git shows it:\n";
-                let room = limit.saturating_sub(used + label.len() + 1).min(16_000);
-                let shown = record_head(&diff, room);
-                diff_cut = shown.len() != diff.len();
-                if !shown.is_empty() {
-                    kept.push(format!("{label}{shown}"));
-                }
-                whole.push(format!("{label}{diff}"));
-            }
-        }
-        // The files the turns read, in one line before the diff: only if it fits what the turns and the diff left.
-        let total = |kept: &[String]| kept.iter().map(String::len).sum::<usize>() + kept.len().saturating_sub(1);
-        // only the files a changed or edited line names (`files` names 20): one past them is still told as read
-        let changed: BTreeSet<&str> = turns.iter().flat_map(|j| {
-            let listed: BTreeSet<&str> = match j.changed.is_empty() {
-                true => j.touched.iter().map(String::as_str).collect(),
-                false => j.changed.iter().map(String::as_str).collect(),
-            };
-            listed.into_iter().take(20)
-        }).collect();
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        let read: Vec<&str> = turns.iter().rev().flat_map(|j| j.read.iter().rev().map(String::as_str))
-            .filter(|f| !changed.contains(f) && seen.insert(f)).collect();
-        let (line, named) = read_line(&read, READ_LINE_BYTES.min(limit.saturating_sub(total(&kept) + 1)));
-        let mut complete = named == read.len();
-        if !line.is_empty() {
-            let at = kept.len() - usize::from(kept.last().is_some_and(|k| k.starts_with("The change these turns made")));
-            kept.insert(at, line);
-            kept_turn.insert(at, None);
-        }
-        // The rich tier: the saving pays for the replies and steps the lean record cut.
-        let mut room = cap.min(limit - 128).saturating_sub(total(&kept));
-        for (at, i) in kept_turn.iter().enumerate().rev() {
-            let Some(i) = *i else { continue };
-            if room == 0 {
-                break;
-            }
-            let j = turns[i];
-            if is_whole(i, j) {
-                continue;
-            }
-            let richer = record_head(&render(j, true, false), limit - 128);
-            if let Some(extra) = richer.len().checked_sub(kept[at].len()).filter(|extra| *extra <= room) {
-                room -= extra;
-                kept[at] = richer;
-            }
-        }
-        // complete: every turn kept, each as its whole form shows it (less the files-read line the whole form ends
-        // with, which the inline line covers)
-        complete &= !diff_cut && kept_turn.iter().flatten().count() == turns.len();
-        for (at, i) in kept_turn.iter().enumerate() {
-            let Some(i) = *i else { continue };
-            let full = &whole[i];
-            let reads = format!("read: {}\n", turns[i].read.join(", "));
-            let bare = if turns[i].read.is_empty() { full.as_str() } else { full.strip_suffix(&reads).unwrap_or(full) };
-            complete &= kept[at] == bare;
-        }
-        (kept.join("\n"), whole.join("\n"), complete)
-    }
-
     fn new_job(&mut self, kind: Kind, title: &str) -> Result<usize, String> {
         if let Some(why) = &self.hold {
             return Err(format!("{why}; try again when it finishes"));
         }
         if self.running() >= self.max_jobs {
-            return Err(format!("{} jobs are running (limit {}); wait for one or /kill it", self.running(), self.max_jobs));
+            return Err(format!(
+                "{} jobs are running (limit {}); wait for one or /kill it",
+                self.running(),
+                self.max_jobs
+            ));
         }
         let id = self.jobs.len() + 1;
         let dir = self.dir.join("jobs").join(id.to_string());
         private_dir(&dir)?;
-        self.jobs.push(Job { id, kind, title: parse::short(title, 60), title_full: title.to_string(), status: Status::Running, started: Instant::now(), tier: self.tier,
-                             elapsed: None, first_token: None, activity: "starting".into(), tokens: Tokens::default(), live: Tokens::default(), calls: 0, warned: 0,
-                             subs: Vec::new(), log: VecDeque::new(), fresh: Vec::new(), dir, worktree: None, base: None, applied: false, unchanged: false,
-                             touched: BTreeSet::new(), read: Vec::new(), before: None, after: None, changed: Vec::new(), undone: false,
-                             asks: VecDeque::new(), lane: None, steps: Vec::new(), ran: false, input: None, pid: None,
-                             cancel: Arc::new(AtomicBool::new(false)), steered: Vec::new(), gate: Arc::default(),
-                             codex_turn: None, connectors: false, reached: false, model: None, talk: false, can_ask: false, asked: 0, asked_by: None, counted: false,
-                             uncounted: 0, so_far: Tokens::default(), told_now: (Vec::new(), None),
-                              task_assignment: None, task_thread: None, task_resume: None, fresh_rollback: None,
-                              fresh_thread: false, sent_bytes: 0, measured: false, first_base: None, started_fresh: false,
-                              call_inputs: Vec::new(), record_bytes: None, wall_start: SystemTime::now(), cli_version: None,
-                              limit: None, rate_limits: None, resume_lost: false, retry: Arc::default(),
-                              compactions: 0, assembly: None, decision: None });
+        self.jobs.push(Job {
+            id,
+            kind,
+            title: parse::short(title, 60),
+            title_full: title.to_string(),
+            status: Status::Running,
+            started: Instant::now(),
+            tier: self.tier,
+            elapsed: None,
+            first_token: None,
+            activity: "starting".into(),
+            tokens: Tokens::default(),
+            live: Tokens::default(),
+            calls: 0,
+            warned: 0,
+            subs: Vec::new(),
+            log: VecDeque::new(),
+            fresh: Vec::new(),
+            dir,
+            worktree: None,
+            base: None,
+            applied: false,
+            unchanged: false,
+            touched: BTreeSet::new(),
+            read: Vec::new(),
+            before: None,
+            after: None,
+            changed: Vec::new(),
+            undone: false,
+            asks: VecDeque::new(),
+            lane: None,
+            steps: Vec::new(),
+            ran: false,
+            input: None,
+            pid: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            steered: Vec::new(),
+            gate: Arc::default(),
+            codex_turn: None,
+            connectors: false,
+            reached: false,
+            model: None,
+            talk: false,
+            can_ask: false,
+            asked: 0,
+            asked_by: None,
+            counted: false,
+            uncounted: 0,
+            so_far: Tokens::default(),
+            told_now: (Vec::new(), None),
+            task_assignment: None,
+            task_thread: None,
+            task_resume: None,
+            fresh_rollback: None,
+            fresh_thread: false,
+            sent_bytes: 0,
+            measured: false,
+            first_base: None,
+            started_fresh: false,
+            call_inputs: Vec::new(),
+            record_bytes: None,
+            wall_start: SystemTime::now(),
+            cli_version: None,
+            limit: None,
+            rate_limits: None,
+            resume_lost: false,
+            retry: Arc::default(),
+            compactions: 0,
+            native_compaction_expected: self.context_mode == context_policy::Mode::Off
+                || self.compaction_window.is_some()
+                || title.trim() == "/compact",
+            assembly: None,
+            decision: None,
+        });
         if let Some(note) = self.awake_note.take() {
             self.jobs[id - 1].push_log(note);
         }
@@ -3004,16 +3033,30 @@ impl Session {
     /// One turn with an explicit model from a task assignment. The explicit model wins over the shell's /model choice;
     /// None keeps the ordinary precedence (the owner's /model, then the agent's own default). A model the agent does
     /// not take is refused here, before any job or model call.
-    pub fn launch_agent_with_model(&mut self, agent: Agent, write: bool, prompt: &str,
-                                   model: Option<&str>) -> Result<usize, String> {
-        if let Some(model) = model && let Some(problem) = routing::model_problem(agent, model) {
+    pub fn launch_agent_with_model(
+        &mut self,
+        agent: Agent,
+        write: bool,
+        prompt: &str,
+        model: Option<&str>,
+    ) -> Result<usize, String> {
+        if let Some(model) = model
+            && let Some(problem) = routing::model_problem(agent, model)
+        {
             return Err(problem);
         }
         if write && !self.git {
-            return Err(format!("@{}! edits in a private git worktree, so it needs a git project: start ringo inside one \
-                                (or run git init here). @{} without ! works in any folder", agent.name(), agent.name()));
+            return Err(format!(
+                "@{}! edits in a private git worktree, so it needs a git project: start ringo inside one \
+                                (or run git init here). @{} without ! works in any folder",
+                agent.name(),
+                agent.name()
+            ));
         }
         let (name, spec) = (agent.name(), agent.spec());
+        if name == "grok" && self.mode == Mode::Ask {
+            return Err("Grok cannot request permission for tools in ask mode. Choose an ask-capable agent, or switch to /mode auto to run @grok! with tool approval.".into());
+        }
         // Validate before creating a job or taking a snapshot. A failed attachment starts no model call.
         let mut content = images::content(spec.adapter, prompt, prompt)?;
         // With the trial broker the turn runs through this process (the client holds no provider program or
@@ -3023,16 +3066,23 @@ impl Session {
         #[cfg(not(feature = "turnrun"))]
         let brokered = false;
         if !brokered && !self.installed(agent) {
-            return Err(format!("{name} is not installed (no `{}` on PATH)", self.program(agent).display()));
+            return Err(format!(
+                "{name} is not installed (no `{}` on PATH)",
+                self.program(agent).display()
+            ));
         }
         if !spec.read && !write {
             return Err(format!("{name} works only in its own copy of the folder: use @{name}!"));
         }
         if write && self.mode == Mode::Read {
-            return Err(format!("read mode: agents do not edit. /mode ask (or Shift-Tab) lets @{name}! edit its own copy"));
+            return Err(format!(
+                "read mode: agents do not edit. /mode ask (or Shift-Tab) lets @{name}! edit its own copy"
+            ));
         }
         if !write && let Some(busy) = self.busy_for(agent) {
-            return Err(format!("busy: {name}'s #{busy} is working in this folder; one turn of each agent's at a time"));
+            return Err(format!(
+                "busy: {name}'s #{busy} is working in this folder; one turn of each agent's at a time"
+            ));
         }
         // A turn in the owner's folder edits it, unless in read mode; a write turn edits its own copy.
         let edits = write || self.mode != Mode::Read;
@@ -3045,7 +3095,11 @@ impl Session {
         let chosen_model = model.map(str::to_string).or_else(|| self.models.get(&agent).cloned());
         if !write {
             let effective_model = chosen_model.clone().or(own_model.clone());
-            if self.thread_models.get(&agent).is_some_and(|previous| previous != &effective_model) {
+            if self
+                .thread_models
+                .get(&agent)
+                .is_some_and(|previous| previous != &effective_model)
+            {
                 self.start_over(agent);
             }
             self.thread_models.insert(agent, effective_model);
@@ -3053,7 +3107,9 @@ impl Session {
         let id = self.new_job(Kind::Agent { agent, write }, prompt)?;
         let dir = self.jobs[id - 1].dir.clone();
         let _ = fs::write(dir.join("prompt.txt"), prompt);
-        if let Some(own) = &own && let Err(e) = fs::write(dir.join("agent.md"), own) {
+        if let Some(own) = &own
+            && let Err(e) = fs::write(dir.join("agent.md"), own)
+        {
             let e = format!("{name}'s instructions could not be kept for its turn: {e}");
             self.end(id, Status::Failed(e.clone()));
             return Err(e);
@@ -3063,9 +3119,22 @@ impl Session {
             // back onto it.
             let wt = dir.join("wt");
             let head = git(&self.repo, &["rev-parse", "--verify", "-q", "HEAD"]).ok();
-            let base = self.snapshot(&dir.join("index"))
-                .and_then(|tree| self.commit(&tree, head.as_deref(), &format!("ringo job {id}: the folder as it began")))
-                .and_then(|base| git(&self.repo, &["worktree", "add", "--detach", &wt.to_string_lossy(), &base]).map(|_| base));
+            let base = self
+                .snapshot(&dir.join("index"))
+                .and_then(|tree| {
+                    self.commit(
+                        &tree,
+                        head.as_deref(),
+                        &format!("ringo job {id}: the folder as it began"),
+                    )
+                })
+                .and_then(|base| {
+                    git(
+                        &self.repo,
+                        &["worktree", "add", "--detach", &wt.to_string_lossy(), &base],
+                    )
+                    .map(|_| base)
+                });
             let base = match base {
                 Ok(base) => base,
                 Err(e) => {
@@ -3089,7 +3158,6 @@ impl Session {
             }
             self.repo.clone()
         };
-        let mut cmd = Command::new(self.program(agent));
         let mut resume = if write { None } else { self.threads.get(&agent).cloned() };
         let mut sent = prompt.to_string();
         // put back if the turn never starts: what the handoff took as heard, and the turns before a restart it took as told
@@ -3102,20 +3170,34 @@ impl Session {
         let mut record_bytes = 0usize;
         if !write {
             self.jobs[id - 1].lane = self.separate.then_some(agent);
-            if prompt.trim() != "/compact" && let Some((text, note, body)) = self.handoff(id, agent, &mut resume, prompt) {
+            if prompt.trim() != "/compact"
+                && let Some((text, note, body)) = self.handoff(id, agent, &mut resume, prompt)
+            {
                 sent = text;
                 record_bytes += body;
                 self.jobs[id - 1].push_log(note);
             }
             // the turns before a /restart that this agent had not heard, once, ahead of anything since
-            if prompt.trim() != "/compact" && let Some(before) = self.told.remove(&agent) {
-                let rest = if sent == prompt { format!("The owner's new message:\n{prompt}") } else { sent };
-                sent = format!("Before Ringo restarted, other turns were taken in this conversation. Ringo's record of \
+            if prompt.trim() != "/compact"
+                && let Some(before) = self.told.remove(&agent)
+            {
+                let rest = if sent == prompt {
+                    format!("The owner's new message:\n{prompt}")
+                } else {
+                    sent
+                };
+                sent = format!(
+                    "Before Ringo restarted, other turns were taken in this conversation. Ringo's record of \
                                 them (the owner's words are exact; the replies and steps are the agents' own account and \
-                                can be wrong; the files here are the truth):\n\n{}\n\n{rest}", before.trim_end());
+                                can be wrong; the files here are the truth):\n\n{}\n\n{rest}",
+                    before.trim_end()
+                );
                 record_bytes += before.trim_end().len();
-                self.jobs[id - 1].push_log(format!("told {} the turns before the restart (about {} tokens)", agent.name(),
-                                                   fmt_k(before.len() as u64 / 4)));
+                self.jobs[id - 1].push_log(format!(
+                    "told {} the turns before the restart (about {} tokens)",
+                    agent.name(),
+                    fmt_k(before.len() as u64 / 4)
+                ));
             }
         }
         let selected = if prompt.trim() != "/compact" {
@@ -3129,7 +3211,9 @@ impl Session {
                     return Err(why);
                 }
             }
-        } else { None };
+        } else {
+            None
+        };
         // The resumed conversation is known even for the provider's exact /compact control command.
         self.jobs[id - 1].task_resume = resume.clone();
         let mut staged_assignment = None;
@@ -3139,10 +3223,14 @@ impl Session {
             }
             // A conversation the provider compacted since its last complete assignment gets a complete one again
             // (its cursors were removed on disk too; this holds even if that removal failed).
-            let baseline = resume.as_deref().filter(|thread| !self.compacted_threads.contains(&(agent, thread.to_string())));
-            let prepared = task_assignment::AssignmentStore::new(&self.root, &task.repository)
-                .and_then(|store| store.stage(&task, name, baseline, task_assignment::ContextPolicy::bounded())
-                    .map(|draft| draft.map(|draft| (store, draft))));
+            let baseline = resume
+                .as_deref()
+                .filter(|thread| !self.compacted_threads.contains(&(agent, thread.to_string())));
+            let prepared = task_assignment::AssignmentStore::new(&self.root, &task.repository).and_then(|store| {
+                store
+                    .stage(&task, name, baseline, task_assignment::ContextPolicy::bounded())
+                    .map(|draft| draft.map(|draft| (store, draft)))
+            });
             match prepared {
                 Ok(Some((store, draft))) => {
                     let prepared = draft.prepared().clone();
@@ -3151,8 +3239,10 @@ impl Session {
                         task_assignment::AssignmentKind::Full => "full assignment",
                         task_assignment::AssignmentKind::Delta => "assignment delta",
                     };
-                    self.jobs[id - 1].push_log(format!("prepared {} {} for task {} at revision {}", kind,
-                                                       prepared.manifest.assignment_id, task.id, task.revision));
+                    self.jobs[id - 1].push_log(format!(
+                        "prepared {} {} for task {} at revision {}",
+                        kind, prepared.manifest.assignment_id, task.id, task.revision
+                    ));
                     sent = format!("{}\n\n{sent}", prepared.text);
                     self.jobs[id - 1].task_assignment = Some(prepared);
                     // Only the thread this turn resumed may later stand in for an unobserved thread id.
@@ -3175,14 +3265,14 @@ impl Session {
         // 104k tokens and three minutes, and said the data was a day old. Claude's load outside read mode, Codex's in
         // every mode.
         if connectors {
-            self.jobs[id - 1].connectors = spec.adapter == Adapter::Codex || (spec.adapter == Adapter::Claude && self.mode != Mode::Read);
+            self.jobs[id - 1].connectors =
+                spec.adapter == Adapter::Codex || (spec.adapter == Adapter::Claude && self.mode != Mode::Read);
             sent.push_str(match spec.adapter {
                 Adapter::Claude if self.mode != Mode::Read => CLAUDE_CONNECTOR_NOTE,
                 Adapter::Codex => CODEX_CONNECTOR_NOTE,
                 _ => "",
             });
         }
-        let sandbox = if edits { "workspace-write" } else { "read-only" };
         let ws_ctx = (prompt.trim() != "/compact")
             .then(|| self.workspace.as_ref().map(|ws| ws.prompt_context()))
             .flatten()
@@ -3201,8 +3291,14 @@ impl Session {
         // The text is complete: account for it exactly, and hold it to the owner's opt-in ceiling before any model
         // call. Nothing below changes `sent`.
         let assembly = Assembly {
-            assignment: self.jobs[id - 1].task_assignment.as_ref().map(|p| (p.text.len(), p.manifest.kind)),
-            record: record_bytes, message: prompt.len(), total: sent.len(), resumed: resume.is_some(),
+            assignment: self.jobs[id - 1]
+                .task_assignment
+                .as_ref()
+                .map(|p| (p.text.len(), p.manifest.kind)),
+            record: record_bytes,
+            message: prompt.len(),
+            total: sent.len(),
+            resumed: resume.is_some(),
         };
         let report = assembly.report(self.prompt_ceiling);
         if self.dev_mode {
@@ -3218,14 +3314,14 @@ impl Session {
             self.end(id, Status::Failed(why.clone()));
             return Err(why);
         }
-        if let Some((store, draft)) = staged_assignment {
-            if let Err(why) = store.publish(draft) {
-                let why = why.to_string();
-                self.roll_back_turn(id, agent, heard.clone(), untold.clone());
-                self.jobs[id - 1].task_assignment = None;
-                self.end(id, Status::Failed(why.clone()));
-                return Err(why);
-            }
+        if let Some((store, draft)) = staged_assignment
+            && let Err(why) = store.publish(draft)
+        {
+            let why = why.to_string();
+            self.roll_back_turn(id, agent, heard.clone(), untold.clone());
+            self.jobs[id - 1].task_assignment = None;
+            self.end(id, Status::Failed(why.clone()));
+            return Err(why);
         }
         // Keep the validated image blocks, with the handoff added to the text alone.
         if let Some(blocks) = content.as_array_mut() {
@@ -3240,474 +3336,46 @@ impl Session {
             job.fresh_thread = resume.is_none();
             job.sent_bytes = sent.len() as u64;
         }
-        let (mut input, mut turn, mut warm_payload) = (Some(sent.clone()), None, None::<String>);
-        let style = match spec.adapter {
-            #[cfg(feature = "turnrun")]
-            Adapter::Codex if self.trial_broker.is_some() => {
-                cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-                cmd.arg("--codex-broker-client").arg(self.trial_broker.as_ref().unwrap());
-                input = Some(format!("{}\n", serde_json::json!({"prompt": sent, "resume": resume})));
-                Style::Codex
-            }
-            #[cfg(feature = "turnrun")]
-            Adapter::Claude if self.trial_broker.is_some() => {
-                // Session still owns policy, handoff, continuation and event accounting. The
-                // client has no provider credentials or task filesystem access: it relays one
-                // request to the trusted controller, which owns all execution authority.
-                cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-                cmd.arg("--broker-client").arg(self.trial_broker.as_ref().unwrap());
-                if let Some(session) = &resume { cmd.args(["--resume", session]); }
-                input = Some(format!("{}\n", serde_json::json!({"type": "user", "message": {"role": "user", "content": content}})));
-                Style::Claude
-            }
-            Adapter::Codex => {
-                // One `codex app-server` per turn, so the reply streams as it is written: the same agent and settings
-                // as `codex exec`, and the same model input, compared request for request against a local stand-in
-                // for the API (codex-cli 0.165.0: a new turn in each mode, and a resumed one). The thread's settings
-                // go in thread/start or thread/resume; turn/start follows once the thread's id is known.
-                cmd.arg("app-server");
-                // The means to ask another agent here in the middle of the turn, as Claude's turn is given them
-                // (`serve_asks`): one MCP server in Codex's settings, for this run only. The values are TOML, and a
-                // JSON string or list of strings reads as the same TOML.
-                // Only mount `ask-server` on Codex turns that actually name another peer agent (matching Claude),
-                // avoiding MCP tool-schema tokens and subprocess startup on solo Codex turns.
-                let others = if write || prompt.trim() == "/compact" { Vec::new() } else { self.askable(agent) };
-                let others: Vec<Agent> = others.into_iter().filter(|_| names_agent(prompt, &self.askable(agent))).collect();
-                if !others.is_empty() {
-                    let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
-                    args.extend(others.iter().map(|a| a.name().to_string()));
-                    cmd.args(["-c", &format!("mcp_servers.ringo.command={}", serde_json::json!(self.asker))]);
-                    cmd.args(["-c", &format!("mcp_servers.ringo.args={}", serde_json::json!(args))]);
-                    // Its one tool is approved ahead: a turn that may not ask for approvals (read and ask mode) was
-                    // otherwise refused it ("ask_agent required approval, but this session's policy disallows
-                    // approvals", codex-cli 0.167.0). The turn it starts looks and does not touch.
-                    cmd.args(["-c", "mcp_servers.ringo.default_tools_approval_mode=\"approve\""]);
-                    self.jobs[id - 1].can_ask = true;
-                }
-                let auto = edits && self.mode == Mode::Auto;
-                let net = auto && self.web_access;
-                if edits {
-                    // Auto + web_access: sandbox has network; otherwise strictly off, overriding user Codex config.
-                    cmd.args(["-c", &format!("sandbox_workspace_write.network_access={net}")]);
-                }
-                // Harness-level override: block Codex web_search when `/connect web no` is active.
-                if !self.web_access {
-                    cmd.args(["-c", "web_search=\"disabled\""]);
-                }
-                cmd.args(["-c", "forced_login_method=\"chatgpt\"", "-c", "model_provider=\"openai\""]);
-                // Codex cannot stop to ask here, so the ask tool and its mode instructions go, and analytics (its
-                // upload delays the exit by about 0.33 s). Plugins and apps (documents, browser and computer-use
-                // skills, a computer-use tool that acts outside the sandbox) load only for a task that names a
-                // connector, as Claude's do. A trivial read turn: 17,133 tokens a call before, 14,350 after
-                // (codex-cli 0.165.0).
-                cmd.args(["-c", "features.default_mode_request_user_input=false", "-c",
-                          "include_collaboration_mode_instructions=false", "-c", "analytics.enabled=false"]);
-                if !connectors {
-                    cmd.args(["-c", "features.plugins=false", "-c", "features.apps=false"]);
-                }
-                // Image generation, and goals (an aim Codex pursues by itself over many turns), are tools no turn here
-                // uses: 14,733 tokens a trivial turn with them, 13,564 without (codex-cli 0.166.0).
-                cmd.args(["-c", "features.image_generation=false", "-c", "features.goals=false"]);
-                // Two more instruction blocks no turn here can use (Ringo's own turn runner already turns both off,
-                // `turnrun_codex_bridge.py`). Codex's skills list is in every call, and the question tool cannot
-                // be answered, as `features.default_mode_request_user_input` above already says. A trivial turn
-                // (`codex exec`, "Reply with just: ok", codex-cli 0.170.0, input tokens): 13,793 with the shell's
-                // flags before; 13,318 without the skills list (-475); 13,368 without the question tool (-425);
-                // 12,893 with both (-900). Skills stay for an agent whose spec has them (Claude's specialists only,
-                // today). `tools.update_plan.enabled=false` changed nothing (13,793), so it is not set, and
-                // subagents stay: 4 of 47 Codex shell jobs in the owner's logs made a subagent call, none a plan update.
-                if !spec.skills {
-                    cmd.args(["-c", "skills.include_instructions=false"]);
-                }
-                cmd.args(["-c", "tools.experimental_request_user_input.enabled=false"]);
-                if let Some(effort) = self.tier.effort() {
-                    cmd.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
-                }
-                // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy: raise Codex's
-                // native auto-compact ceiling so Codex does not compact natively on top of Ringo's handoff (unless
-                // the owner set model_auto_compact_token_limit in config.toml or disabled Ringo compaction).
-                if self.context_mode != context_policy::Mode::Off
-                    && !self.codex_sets("model_auto_compact_token_limit")
-                {
-                    cmd.args(["-c", "model_auto_compact_token_limit=1000000"]);
-                }
-                let mut thread = serde_json::json!({"cwd": cwd, "sandbox": sandbox,
-                                                    "approvalPolicy": if auto { "on-request" } else { "never" }});
-                if auto {
-                    thread["approvalsReviewer"] = "auto_review".into();
-                }
-                // the owner's choice of model (/model, or a task assignment's explicit model); given on resuming too,
-                // so a conversation goes on with it
-                if let Some(model) = &chosen_model {
-                    thread["model"] = model.as_str().into();
-                }
-                // Kept by the thread once it is given; given on resuming too, for a thread started without it.
-                // Parity with Claude: Ringo's `rules.md` and active `/env use` workspace context go into Codex's
-                // cached `developerInstructions` unless the user set custom `developer_instructions` in config.toml.
-                let codex_can_set_dev = own.is_some() || !self.codex_sets("developer_instructions");
-                let rules_for_codex = if codex_can_set_dev {
-                    match fs::read(self.rules_path()) {
-                        Ok(bytes) => Some(bytes).filter(|b| !b.trim_ascii().is_empty()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                        Err(e) => {
-                            self.jobs[id - 1].push_log(format!("your rules.md is left out of this turn: {e}"));
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                let ws_for_codex = ws_in_prefix.then_some(ws_ctx.as_deref()).flatten();
-                let told = self.codex_told_to_use_ringo().then_some(CODEX_IN_RINGO);
-                if let Some(dev) = base_prompt::compose_codex_developer_instructions(
-                    rules_for_codex.as_deref(),
-                    own.as_deref(),
-                    ws_for_codex,
-                    told,
-                ) {
-                    thread["developerInstructions"] = dev.into();
-                }
-                self.last_base_parts.insert(agent, base_prompt::BaseBreakdown {
-                    rules_bytes: rules_for_codex.as_ref().map_or(0, Vec::len),
-                    agent_bytes: own.as_ref().map_or(0, Vec::len),
-                    workspace_bytes: ws_for_codex.map_or(0, |s| s.trim().len()),
-                    ..Default::default()
-                });
-                let method = match &resume {
-                    Some(id) => {
-                        thread["threadId"] = id.clone().into();
-                        thread["excludeTurns"] = true.into(); // the answer leaves out the conversation so far
-                        "thread/resume"
-                    }
-                    None => "thread/start",
-                };
-                let thread_req = serde_json::json!({"id": 2, "method": method, "params": thread});
-                let hello = serde_json::json!({"id": 1, "method": "initialize",
-                                               "params": {"clientInfo": {"name": "ringo", "version": env!("CARGO_PKG_VERSION")}}});
-                input = Some(format!("{hello}\n{}\n{thread_req}\n", serde_json::json!({"method": "initialized"})));
-                warm_payload = Some(format!("{thread_req}\n"));
-                // The effort goes with every turn, as well as in `-c` above. turn/start takes `effort` ("Override the
-                // reasoning effort for this turn and subsequent turns", codex-cli 0.170.0's schema), and it sticks:
-                // checked live, after a turn with effort `high` a new app-server process that resumed the thread
-                // reported `reasoningEffort: high`, launched with `-c model_reasoning_effort="low"`. So the launch's
-                // `-c` never applied to a resumed thread, and a turn that sent none left the thread on whatever an
-                // earlier turn (a deeper tier's) had set. The tier's effort goes here when it has one; the standard
-                // tier sends the owner's own (config.toml), else the model's default (models_cache.json), once the
-                // thread's model is known (`Parser::with_effort_default`), else none, and says so in the job's log.
-                let mut params = serde_json::json!({"input": content});
-                if let Some(effort) = self.tier.effort() {
-                    params["effort"] = effort.into();
-                }
-                turn = Some(serde_json::json!({"id": 3, "method": "turn/start", "params": params}));
-                Style::Codex
-            }
-            Adapter::Claude => {
-                // The prompt goes in on stdin as one stream-json message, and stdin stays open until the result: a
-                // permission request comes out as a control_request and Ringo writes the owner's answer back, and a
-                // line the owner sends while it works goes in as another message (`steer`), echoed back when Claude
-                // takes it in (--replay-user-messages), so stdin closes only after it is answered.
-                // The reply streams as it is written (--include-partial-messages); neither changes any tokens.
-                cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-                          "--include-partial-messages", "--replay-user-messages"]);
-                // whom this turn may ask in the middle of its work (see below); a turn in its own copy hears no one
-                // Only when the owner's message names one of them: the tool takes the turn out of safe mode (below),
-                // and every other turn of Claude's stays as it was, to the argument.
-                let others = if write || prompt.trim() == "/compact" { Vec::new() } else { self.askable(agent) };
-                let others: Vec<Agent> = others.into_iter().filter(|_| names_agent(prompt, &self.askable(agent))).collect();
-                let can_ask = !others.is_empty();
-                // a turn that would have run in safe mode, and has the tool instead (see below)
-                let lean_asks = can_ask && !(self.mode != Mode::Read && (spec.skills || connectors));
-                if self.mode != Mode::Read && (spec.skills || connectors) {
-                    // The owner's connectors (MCP servers, plugins) load, but not their CLAUDE.md, memory, skills or
-                    // main agent: 27.5k tokens a trivial turn instead of 57.8k with all of it (Claude Code 2.1.316).
-                    // Without CLAUDE.md the owner's instruction to use Ringo cannot start Ringo again either.
-                    // A specialist the owner set up with skills keeps those too: its instructions name them, and the
-                    // owner chose their cost for this agent's turns alone. Not in read mode, where no turn loads the
-                    // owner's customizations: a connector's tool their own settings allow could write, and read
-                    // mode's promise is that nothing can.
-                    cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1").env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
-                    cmd.args(["--agent", "claude"]);
-                    if !spec.skills {
-                        cmd.arg("--disable-slash-commands");
-                    }
-                } else {
-                    // --safe-mode drops the owner's CLAUDE.md, skills, plugins, hooks and MCP servers: one trivial
-                    // turn measured 16.6k tokens instead of 50.2k, with the subscription login and built-in subagents
-                    // kept. The repository's own instructions are appended instead. Skills go too: safe mode still lists
-                    // 20 of Claude Code's own (scheduling, loops, sending to other projects, plugin authoring...) in
-                    // every call, 12,432 tokens a trivial turn with them and 9,320 without (Claude Code 2.1.316), and
-                    // no turn in Ringo's record had called one. /compact is one of the commands, so its turn keeps them.
-                    if prompt.trim() != "/compact" {
-                        cmd.arg("--disable-slash-commands");
-                    }
-                    match can_ask {
-                        false => cmd.arg("--safe-mode"),
-                        // Safe mode would drop the one tool this turn is given with the rest (checked live, Claude
-                        // Code 2.1.322: the tool was not there). So what it drops is turned off piece by piece: no
-                        // CLAUDE.md or memory, no commands or skills (above), no main agent of the owner's, no hooks
-                        // (in the settings below), and no MCP server but the one given below. The owner's settings
-                        // files still load, as they do in safe mode: their deny rules, model and effort are theirs
-                        // to keep. Skipping those files (--setting-sources "") was 361 tokens leaner and dropped the
-                        // owner's own deny rules, so it was not taken. What is left over safe mode: the owner's
-                        // plugins and agent files load (one trivial turn: 10,655 tokens against 10,069).
-                        true => cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1").env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
-                            .args(["--agent", "claude", "--strict-mcp-config"]),
-                    };
-                }
-                // Ask: Claude's default permission checks, every prompt sent to Ringo (`--permission-prompt-tool
-                // stdio`, the Agent SDK's own channel; `--permission-prompts host` alone denies). Auto: Claude's
-                // auto mode, whose review sends what it blocks repeatedly to Ringo too. Read: nothing may prompt.
-                match self.mode {
-                    Mode::Read => cmd.args(["--permission-prompts", "none", "--permission-mode", "default"]),
-                    Mode::Ask => cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits"]),
-                    Mode::Auto => cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", "auto"]),
-                };
-                // A turn in read mode runs in the owner's own tree with no sandbox, so it never edits and never runs
-                // commands (a command could write files); deny rules win in every mode. Otherwise edits in its folder
-                // go through (/undo puts them back) and a command asks first, as Claude Code's accept-edits mode does.
-                // Tools that act outside the turn go in every mode: scheduling, notifications, remote triggers, other
-                // projects, entering a worktree of the owner's repository, design sync, review reports and
-                // multi-agent workflows. With a permission host Claude Code also offers AskUserQuestion,
-                // EnterPlanMode and ExitPlanMode, which Ringo does not serve. A trivial turn (Claude Code 2.1.316):
-                // read 16,547 tokens before, 11,984 after; write 17,133 before, 12,570 after.
-                let mut deny: Vec<&str> = Vec::new();
-                if !edits {
-                    deny.extend(["Bash", "Edit", "Write", "NotebookEdit"]);
-                }
-                if !self.web_access {
-                    // Harness-level override: blocks Claude web search & fetch regardless of user Claude settings.
-                    deny.extend(["WebSearch", "WebFetch"]);
-                }
-                deny.extend(OUT_OF_TURN_TOOLS);
-                if self.mode != Mode::Read {
-                    deny.extend(["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]);
-                }
-                cmd.arg("--disallowed-tools").args(deny);
-                if self.mode != Mode::Read {
-                    // A commit or a PR is the owner's, as one made by hand is: no co-author trailer and no "Generated
-                    // with" line (an empty string turns each off, Claude Code 2.1.316). Safe mode drops the owner's
-                    // CLAUDE.md, where such a rule would otherwise live. It also drops Claude Code's attribution reminder
-                    // from every turn: 626 bytes less a request (measured against a local capture server).
-                    // Codex 0.165.0 adds none (codex_git_commit is removed and off) and agy has no such line.
-                    let mut settings = serde_json::json!({"permissions": {"ask": self.always_ask},
-                                                          "attribution": {"commit": "", "pr": ""}});
-                    if lean_asks {
-                        settings["disableAllHooks"] = true.into();
-                    }
-                    cmd.arg("--settings").arg(settings.to_string());
-                } else if lean_asks {
-                    cmd.arg("--settings").arg(r#"{"disableAllHooks":true}"#);
-                }
-                // The means to ask another agent here in the middle of the turn (`serve_asks`): one tool, served by
-                // this program from the turn's own folder, allowed without asking in every mode, because the turn
-                // it starts looks and does not touch. Not for a turn in its own copy, which hears no one.
-                let mut allowed: Vec<String> = if self.mode != Mode::Read { self.allowed.iter().cloned().collect() } else { Vec::new() };
-                if can_ask {
-                    let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
-                    args.extend(others.iter().map(|a| a.name().to_string()));
-                    cmd.arg("--mcp-config")
-                        .arg(serde_json::json!({"mcpServers": {"ringo": {"command": self.asker, "args": args}}}).to_string());
-                    allowed.push("mcp__ringo__ask_agent".into());
-                    self.jobs[id - 1].can_ask = true;
-                    // A resumed session can send its first request before the MCP server has connected, and the ask
-                    // tool is then missing from that turn (T3 Code's `ClaudeAdapterV2.ts` waits for it on resume for
-                    // that reason). 0 makes Claude Code wait for the connection first; Ringo's own turn runner already
-                    // sets it for the same tool (`turnrun_native_bridge.py`). A new session connects before its
-                    // first request as it always did, so only a resumed turn is changed.
-                    if resume.is_some() {
-                        cmd.env("MCP_CONNECTION_NONBLOCKING", "0");
-                    }
-                }
-                if !allowed.is_empty() {
-                    cmd.arg("--allowedTools").args(&allowed);
-                }
-                // the owner's choice of model (/model, or a task assignment's explicit model): an alias or a full
-                // name, as Claude Code's --model takes it. With none, a specialist runs on the model its file names,
-                // as it does in Claude Code.
-                if let Some(model) = chosen_model.as_ref().or(own_model.as_ref()) {
-                    cmd.args(["--model", model]);
-                }
-                // A specialist's file may list the tools it uses: Claude Code then offers it those of its own and no
-                // others. It can only narrow: what this mode denies above stays denied.
-                if let Some(tools) = &own_tools {
-                    cmd.arg("--tools").arg(tools.join(",")); // an empty list is Claude Code's "" for no tools
-                }
-                if let Some(effort) = self.tier.effort() {
-                    cmd.args(["--effort", effort]);
-                }
-                // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy rather than
-                // letting Claude Code auto-compact natively on top of Ringo's handoff (unless the owner opted in
-                // via env or disabled Ringo compaction with RINGO_CONTEXT=off).
-                if self.context_mode != context_policy::Mode::Off
-                    && std::env::var_os("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none()
-                    && std::env::var_os("DISABLE_AUTO_COMPACT").is_none()
-                {
-                    cmd.env("DISABLE_AUTO_COMPACT", "1");
-                }
-                if let Some(session) = &resume {
-                    cmd.args(["--resume", session]);
-                    // Claude Code keeps the system prompt it recorded on a conversation's first turn, so a resumed one
-                    // would not see an edit to the instructions appended below (Claude Code 2.1.332: the old text was
-                    // sent; with this flag the new, and with nothing edited the whole prompt was read from cache). An
-                    // older CLI refuses the flag, so the program about to run is asked its version, not a saved one.
-                    if rebuilds_prompt(cmd.get_program()) {
-                        cmd.args(["--system-prompt-snapshot", "off"]);
-                    }
-                }
-                // The owner's own rules (`rules_path`), which safe mode would otherwise drop with their CLAUDE.md, go
-                // first; with the repository's file as well, the two go in one file of the job's, as bytes, so neither
-                // needs to be UTF-8. Nothing here stops the turn: a file that cannot be read or written is said in its log.
-                let mut breakdown = base_prompt::BaseBreakdown {
-                    agent_bytes: own.as_ref().map_or(0, Vec::len),
-                    ..Default::default()
-                };
-                let doc = ["CLAUDE.md", "AGENTS.md"].iter().map(|d| cwd.join(d)).find(|p| p.is_file());
-                // Claude's own loading of that file is off, so its `@path` imports are expanded here (see `imports`): a
-                // CLAUDE.md that is only `@AGENTS.md` otherwise reaches Claude as that literal line (Claude Code
-                // 2.1.330: asked for a codeword in AGENTS.md, Claude answered NONE).
-                let doc = doc.map(|file| match imports::expand(&file, &cwd) {
-                    Ok(done) => {
-                        for note in &done.notes {
-                            self.jobs[id - 1].push_log(note.clone());
-                        }
-                        // Always the checked bytes, in a copy of the job's own: handing Claude the repository's path would
-                        // let it open whatever that path is by then (a link swapped in after the containment check). A copy
-                        // that cannot be written leaves the document out, never the original path.
-                        let copy = dir.join("project.md");
-                        match fs::write(&copy, &done.text) {
-                            Ok(()) => {
-                                breakdown.project_doc_name = file.file_name().map(|n| n.to_string_lossy().into_owned());
-                                breakdown.project_doc_bytes = done.text.len();
-                                breakdown.project_imports = done.imported.len();
-                                if !done.imported.is_empty() {
-                                    let names: Vec<String> = done.imported.iter().map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
-                                    self.jobs[id - 1].push_log(format!("{}'s @imports are expanded for this turn: {}", file.file_name().unwrap_or_default().to_string_lossy(), names.join(", ")));
-                                }
-                                Some(copy)
-                            }
-                            Err(e) => {
-                                self.jobs[id - 1].push_log(format!("the project's {} is left out of this turn: its copy could not be written: {e}", file.file_name().unwrap_or_default().to_string_lossy()));
-                                None
-                            }
-                        }
-                    }
-                    // never the raw path: a document that resolves outside the repository (or cannot be read) adds nothing
-                    Err(e) => {
-                        self.jobs[id - 1].push_log(format!("the project's {} is left out of this turn: {e}", file.file_name().unwrap_or_default().to_string_lossy()));
-                        None
-                    }
-                });
-                let doc = doc.flatten();
-                let rules = match fs::read(self.rules_path()) {
-                    Ok(bytes) => Some(bytes).filter(|b| !b.trim_ascii().is_empty()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => {
-                        self.jobs[id - 1].push_log(format!("your rules.md is left out of this turn: {e}"));
-                        None
-                    }
-                };
-                breakdown.rules_bytes = rules.as_ref().map_or(0, Vec::len);
-                let ws_bytes = ws_in_prefix.then(|| ws_ctx.as_deref().map(|s| s.trim().as_bytes())).flatten();
-                breakdown.workspace_bytes = ws_bytes.map_or(0, |b| b.len());
-                self.last_base_parts.insert(agent, breakdown);
-                let append = match (rules, &own, doc, ws_bytes) {
-                    (None, None, doc, None) => doc,
-                    (Some(_), None, None, None) => Some(self.rules_path()),
-                    (None, Some(_), None, None) => Some(dir.join("agent.md")),
-                    // the owner's rules, then what makes this agent a specialist, then the project's own file, then active /env
-                    (rules, own, doc, ws_bytes) => {
-                        let both = dir.join("instructions.md");
-                        let joined = doc.as_ref().map(fs::read).transpose().map(|text| {
-                            [rules.as_deref().map(<[u8]>::trim_ascii_end), own.as_deref(), text.as_deref(), ws_bytes]
-                                .into_iter().flatten().collect::<Vec<_>>().join(&b"\n\n"[..])
-                        });
-                        match joined.and_then(|bytes| fs::write(&both, bytes)) {
-                            Ok(()) => Some(both),
-                            // a specialist's turn still carries what makes it one
-                            Err(e) if own.is_some() => {
-                                self.jobs[id - 1].push_log(format!("your rules.md and the project's instructions are left out of this turn: {e}"));
-                                Some(dir.join("agent.md"))
-                            }
-                            Err(e) => {
-                                self.jobs[id - 1].push_log(format!("your rules.md is left out of this turn: {e}"));
-                                doc
-                            }
-                        }
-                    }
-                };
-                if let Some(file) = append {
-                    cmd.arg("--append-system-prompt-file").arg(file);
-                }
-                input = Some(format!("{}\n", serde_json::json!({"type": "user", "message": {"role": "user", "content": content}})));
-                Style::Claude
-            }
-            Adapter::Agy => {
-                // Measured with agy 1.5.8 (2026-11-14): headless cannot prompt, and a tool without an allow rule is
-                // auto-denied — write_file included, so the 1.4-era `--mode accept-edits` authorized nothing here and
-                // an edits turn could not edit at all. The rules live in the settings now, and deny wins over allow
-                // (measured): an edits turn allows file edits and sandboxed commands; in auto mode it allows the
-                // owner's MCP servers too (aggressive connector actions are that mode's own promise; ask mode holds
-                // them back, since agy has no prompt channel to bring a connector action to the owner). Measured on
-                // the floor: only the bare `write_file(*)` wildcard matches (every scoped variant — exact path, `/*`,
-                // `**`, `./*`, bare name — denied even a write inside the working folder), and `command(*)` writes
-                // outside the folder too, so agy's sandbox is a network one; the real floor is the deny rules plus
-                // this shell's undo trees. `unsandboxed(*)` and the browser's fetch stay denied everywhere, and a
-                // read turn denies everything it always did. A denied tool returns an error the model sees and works
-                // around.
-                // The prompt goes in on stdin as one stream-json message (verified with agy 1.4.12, which drops a
-                // flag's prompt in this mode): no argument-length limit, and the process table never shows it.
-                let (allow, deny): (&[&str], &[&str]) = if !edits {
-                    (&[], &["write_file(*)", "command(*)", "unsandboxed(*)", "mcp(*)", "execute_url(*)"])
-                } else if self.mode == Mode::Auto {
-                    (&["write_file(*)", "command(*)", "mcp(*)"], &["unsandboxed(*)", "execute_url(*)"])
-                } else {
-                    (&["write_file(*)", "command(*)"], &["unsandboxed(*)", "execute_url(*)", "mcp(*)"])
-                };
-                let permissions = if allow.is_empty() {
-                    format!(r#"{{"permissions":{{"deny":{}}}}}"#, serde_json::json!(deny))
-                } else {
-                    format!(r#"{{"permissions":{{"allow":{},"deny":{}}}}}"#,
-                            serde_json::json!(allow), serde_json::json!(deny))
-                };
-                cmd.args(["--input-format", "stream-json", "--output-format", "stream-json", "--settings"])
-                    .arg(permissions);
-                // A read turn's workspace gains this job's folder (--add-dir, measured 1.5.8), so the pointer to the
-                // whole record is one it can follow. An edits turn gains none: it does not need it (its allow rules
-                // are not path-scoped — measured), and the record it is handed carries its context.
-                if !edits {
-                    cmd.arg("--add-dir").arg(&dir);
-                }
-                // agy's default model has low, medium and high only: given xhigh, every turn failed at once (agy
-                // 1.4.12, gemini-3.8-flash; still true on 1.5.8). ceiling: a model of agy's that has xhigh still gets high.
-                if let Some(effort) = self.tier.effort() {
-                    cmd.args(["--effort", if effort == "xhigh" { "high" } else { effort }]);
-                }
-                if let Some(conversation) = &resume {
-                    cmd.args(["--conversation", conversation]);
-                }
-                input = Some(format!("{}\n", serde_json::json!({"event": "user", "message": {"content": sent}})));
-                Style::Agy
-            }
-            Adapter::Plain => {
-                // The entry's own command line, e.g. grok's documented headless flags (docs.x.ai/build/cli/
-                // headless-scripting; unverified here). Grok's --always-approve runs every tool call unsandboxed
-                // inside its worktree.
-                for arg in &spec.args { // the prompt goes in last, so its own text is never filled in
-                    cmd.arg(arg.replace("{cwd}", &cwd.to_string_lossy()).replace("{prompt}", &sent));
-                }
-                if spec.args.iter().any(|a| a.contains("{prompt}")) {
-                    input = None;
-                }
-                Style::Plain
+        let agent_command::PreparedCommand {
+            cmd,
+            style,
+            input,
+            turn,
+            warm_payload,
+        } = match self.prepare_agent_command(agent_command::CommandRequest {
+            agent,
+            id,
+            write,
+            edits,
+            connectors,
+            prompt,
+            cwd: &cwd,
+            dir: &dir,
+            resume: resume.as_deref(),
+            chosen_model: chosen_model.as_deref(),
+            sent,
+            content,
+            own,
+            own_model,
+            own_tools,
+            ws_ctx: ws_ctx.as_deref(),
+            ws_in_prefix,
+        }) {
+            Ok(prepared) => prepared,
+            Err(why) => {
+                self.roll_back_turn(id, agent, heard, untold);
+                self.end(id, Status::Failed(why.clone()));
+                return Err(why);
             }
         };
-        cmd.current_dir(&cwd);
-        agent_env(&mut cmd);
         // Codex: a turn whose tier names no effort sends the thread's own (see `limits::codex_default_effort`)
-        let effort_default = turn.as_ref().is_some_and(|t| t["params"].get("effort").is_none()).then(|| {
-            let (home, chosen) = (self.codex_home.clone(), chosen_model.clone());
-            move |model: Option<&str>| limits::codex_default_effort(&home, model.or(chosen.as_deref()))
-        });
+        let effort_default = turn
+            .as_ref()
+            .is_some_and(|t| t["params"].get("effort").is_none())
+            .then(|| {
+                let (home, chosen) = (self.codex_home.clone(), chosen_model.clone());
+                move |model: Option<&str>| limits::codex_default_effort(&home, model.or(chosen.as_deref()))
+            });
         let parser = match turn {
             Some(turn) => Parser::new(style).with_turn(turn),
             None => Parser::new(style),
@@ -3715,7 +3383,8 @@ impl Session {
         let parser = match effort_default {
             Some(default) => parser.with_effort_default(default),
             None => parser,
-        }.resuming(resume.is_some());
+        }
+        .resuming(resume.is_some());
         if let Some(note) = self.warm_notes.remove(&agent) {
             self.jobs[id - 1].push_log(note);
         }
@@ -3725,13 +3394,23 @@ impl Session {
         let broker_active = false;
         // A turn that can ask another agent stays cold: its ask server writes into its own job's folder, which a
         // process kept for the next turn would go on using (`take_asks` reads only running jobs' folders).
-        let warm_eligible = !write && !broker_active && !self.jobs[id - 1].can_ask && warm::enabled()
+        let warm_eligible = !write
+            && !broker_active
+            && !self.jobs[id - 1].can_ask
+            && warm::enabled()
             && matches!(spec.adapter, Adapter::Codex | Adapter::Claude);
         if let Some(seen) = self.jobs[id - 1].decision.as_mut() {
-            seen.requested = Some(if resume.is_some() { context_policy::Action::Resume } else { context_policy::Action::Fresh });
+            seen.requested = Some(if resume.is_some() {
+                context_policy::Action::Resume
+            } else {
+                context_policy::Action::Fresh
+            });
         }
         let launched = if warm_eligible && let Some(init_stdin) = input.clone() {
-            let key = warm::WarmKey { agent, launch: warm::launch_fingerprint(&cmd) };
+            let key = warm::WarmKey {
+                agent,
+                launch: warm::launch_fingerprint(&cmd),
+            };
             // what a kept process is sent instead of starting: Codex the thread request (its turn/start follows);
             // Claude the message, only for the conversation it holds
             let reuse = match spec.adapter {
@@ -3755,7 +3434,10 @@ impl Session {
         }
         // A turn that starts can still fail before its agent reads a word (`end_with` gives these back then).
         let before = heard.unwrap_or_default();
-        let added = self.heard.get(&agent).map_or(Vec::new(), |now| now.difference(&before).copied().collect());
+        let added = self
+            .heard
+            .get(&agent)
+            .map_or(Vec::new(), |now| now.difference(&before).copied().collect());
         self.jobs[id - 1].told_now = (added, untold.filter(|_| !self.told.contains_key(&agent)));
         Ok(id)
     }
@@ -3763,13 +3445,30 @@ impl Session {
     /// A Ringo pipeline (`ringo.py ARGS`), its trace followed for calls and tokens. The pipeline's own arguments
     /// and environment are passed unchanged.
     pub fn launch_ringo(&mut self, title: &str, args: Vec<OsString>, trace: PathBuf) -> Result<usize, String> {
-        let command = args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+        let command = args
+            .first()
+            .map(|a| a.to_string_lossy().into_owned())
+            .unwrap_or_default();
         self.launch_ringo_as(&command, title, args, trace)
     }
 
-    fn launch_ringo_as(&mut self, command: &str, title: &str, args: Vec<OsString>, trace: PathBuf) -> Result<usize, String> {
-        let id = self.new_job(Kind::Ringo { command: command.into() }, title)?;
-        let prefix = self.pipeline.clone().unwrap_or_else(|| vec![python(), self.ringo_home.join("ringo.py").into()]);
+    fn launch_ringo_as(
+        &mut self,
+        command: &str,
+        title: &str,
+        args: Vec<OsString>,
+        trace: PathBuf,
+    ) -> Result<usize, String> {
+        let id = self.new_job(
+            Kind::Ringo {
+                command: command.into(),
+            },
+            title,
+        )?;
+        let prefix = self
+            .pipeline
+            .clone()
+            .unwrap_or_else(|| vec![python(), self.ringo_home.join("ringo.py").into()]);
         let mut cmd = Command::new(&prefix[0]);
         cmd.args(&prefix[1..]).args(args).current_dir(&self.repo);
         self.spawn(id, cmd, Parser::new(Style::Trace), None, Some(trace))?;
@@ -3784,7 +3483,12 @@ impl Session {
             return Err(format!("#{of} has not finished"));
         }
         // A copy's change against where it began; a turn in this folder's, from its before and after.
-        let (wt, base, head) = match (job.worktree.clone(), job.base.clone(), job.before.clone(), job.after.clone()) {
+        let (wt, base, head) = match (
+            job.worktree.clone(),
+            job.base.clone(),
+            job.before.clone(),
+            job.after.clone(),
+        ) {
             (Some(wt), Some(base), ..) => {
                 git(&wt, &["add", "-A"])?;
                 let tree = git(&wt, &["write-tree"])?;
@@ -3802,14 +3506,25 @@ impl Session {
         };
         let job = self.job(of)?;
         let prompt = job.title_full.clone(); // the task with every line sent while it worked
-        let author_adapter = match job.kind { Kind::Agent { agent, .. } => Some(agent.spec().adapter), _ => None };
+        let author_adapter = match job.kind {
+            Kind::Agent { agent, .. } => Some(agent.spec().adapter),
+            _ => None,
+        };
         let guard = guardrails::Guardrails::load(&self.repo)?;
         let mut effective_backend = backend.to_string();
         let mut pr_body = format!("The task given to the agent:\n\n{prompt}\n");
         if let Some(g) = &guard {
-            if g.cross_family_review && let Some(adapter) = author_adapter {
+            if g.cross_family_review
+                && let Some(adapter) = author_adapter
+            {
                 let available = |b: &str| {
-                    let agent_name = if b.contains("claude") { "claude" } else if b.contains("codex") { "codex" } else { b };
+                    let agent_name = if b.contains("claude") {
+                        "claude"
+                    } else if b.contains("codex") {
+                        "codex"
+                    } else {
+                        b
+                    };
                     Agent::from_name(agent_name).is_some_and(|a| self.installed(a))
                 };
                 if let Some((alt, reason)) = guardrails::cross_family_backend(adapter, backend, available) {
@@ -3853,13 +3568,26 @@ impl Session {
         self.launch_ringo(&format!("review {base}..{head}"), args, dir.join("trace"))
     }
 
-    fn review_args(&self, repo: &Path, base: &str, head: &str, dir: &Path, pr: Option<&Path>, backend: &str) -> Vec<OsString> {
+    fn review_args(
+        &self,
+        repo: &Path,
+        base: &str,
+        head: &str,
+        dir: &Path,
+        pr: Option<&Path>,
+        backend: &str,
+    ) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec!["review".into(), "--repo".into(), repo.into()];
         args.extend(["--base", base, "--head", head, "--backend", backend, "--timeout", "180"].map(Into::into));
         if let Some(pr) = pr {
             args.extend(["--pr-text".into(), pr.into()]);
         }
-        args.extend(["--trace".into(), dir.join("trace").into(), "--out".into(), dir.join("reply.md").into()]);
+        args.extend([
+            "--trace".into(),
+            dir.join("trace").into(),
+            "--out".into(),
+            dir.join("reply.md").into(),
+        ]);
         args
     }
 
@@ -3869,7 +3597,12 @@ impl Session {
         fs::write(dir.join("brief.md"), brief).map_err(|e| e.to_string())?;
         let mut args: Vec<OsString> = vec!["design".into(), "--input".into(), dir.join("brief.md").into()];
         args.extend(["--backend", &self.backend, "--timeout", "180"].map(Into::into));
-        args.extend(["--trace".into(), dir.join("trace").into(), "--out".into(), dir.join("reply.md").into()]);
+        args.extend([
+            "--trace".into(),
+            dir.join("trace").into(),
+            "--out".into(),
+            dir.join("reply.md").into(),
+        ]);
         self.launch_ringo(brief, args, dir.join("trace"))
     }
 
@@ -3886,9 +3619,12 @@ impl Session {
         const ROOM: usize = 12_000; // characters of them at most, the newest kept first
         let mut earlier: Vec<String> = Vec::new();
         let mut used = 0;
-        let asked = self.jobs[self.start - 1..].iter().rev() // since /clear: an earlier answer is not this conversation's
+        let asked = self.jobs[self.start - 1..]
+            .iter()
+            .rev() // since /clear: an earlier answer is not this conversation's
             .filter(|j| matches!(&j.kind, Kind::Ringo { command } if command == "ask") && j.status == Status::Done)
-            .map(|j| (j, j.reply())).filter(|(_, reply)| !reply.trim_start().starts_with("ROUTE:"));
+            .map(|j| (j, j.reply()))
+            .filter(|(_, reply)| !reply.trim_start().starts_with("ROUTE:"));
         for (job, reply) in asked {
             let text = format!("Question: {}\n\nAnswer:\n{}\n", job.title_full, reply.trim());
             if earlier.len() == KEEP || used + text.len() > ROOM {
@@ -3907,10 +3643,20 @@ impl Session {
         material.push_str(&format!("Question: {question}\n"));
         let dir = self.next_dir()?;
         fs::write(dir.join("ask.md"), &material).map_err(|e| e.to_string())?;
-        let mut args: Vec<OsString> = vec!["design".into(), "--pipeline".into(), self.ringo_home.join("plans/ask.json").into(),
-                                           "--input".into(), dir.join("ask.md").into()];
+        let mut args: Vec<OsString> = vec![
+            "design".into(),
+            "--pipeline".into(),
+            self.ringo_home.join("plans/ask.json").into(),
+            "--input".into(),
+            dir.join("ask.md").into(),
+        ];
         args.extend(["--backend", &self.backend, "--timeout", "180"].map(Into::into));
-        args.extend(["--trace".into(), dir.join("trace").into(), "--out".into(), dir.join("reply.md").into()]);
+        args.extend([
+            "--trace".into(),
+            dir.join("trace").into(),
+            "--out".into(),
+            dir.join("reply.md").into(),
+        ]);
         let id = self.launch_ringo_as("ask", question, args, dir.join("trace"))?;
         Ok(id)
     }
@@ -3922,14 +3668,25 @@ impl Session {
         fs::write(dir.join("brief.md"), topic).map_err(|e| e.to_string())?;
         let mut args: Vec<OsString> = vec!["research".into(), "--input".into(), dir.join("brief.md").into()];
         args.extend(["--backend", &self.backend].map(Into::into));
-        args.extend(["--trace".into(), dir.join("trace").into(), "--out".into(), dir.join("reply.md").into()]);
+        args.extend([
+            "--trace".into(),
+            dir.join("trace").into(),
+            "--out".into(),
+            dir.join("reply.md").into(),
+        ]);
         self.launch_ringo(topic, args, dir.join("trace"))
     }
 
     /// `/work SPEC`: Ringo's checked work loop on a task spec.
     pub fn work(&mut self, spec: &Path) -> Result<usize, String> {
         let dir = self.next_dir()?;
-        let args = vec!["work".into(), "--spec".into(), spec.into(), "--out".into(), dir.join("work").into()];
+        let args = vec![
+            "work".into(),
+            "--spec".into(),
+            spec.into(),
+            "--out".into(),
+            dir.join("work").into(),
+        ];
         self.launch_ringo(&format!("work {}", spec.display()), args, dir.join("work"))
     }
 
@@ -3985,8 +3742,14 @@ impl Session {
         }
     }
 
-    fn spawn(&mut self, id: usize, mut cmd: Command, mut parser: Parser, stdin: Option<String>, trace: Option<PathBuf>)
-             -> Result<(), String> {
+    fn spawn(
+        &mut self,
+        id: usize,
+        mut cmd: Command,
+        mut parser: Parser,
+        stdin: Option<String>,
+        trace: Option<PathBuf>,
+    ) -> Result<(), String> {
         let style = parser.style();
         let dir = self.jobs[id - 1].dir.clone();
         // A setup failure must not leave the job Running: no child exists to end it, so a later turn would be
@@ -3999,12 +3762,25 @@ impl Session {
                 return Err(reason);
             }
         };
-        cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stderr(stderr);
+        cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stderr(stderr);
         cmd.stdout(if trace.is_some() { Stdio::null() } else { Stdio::piped() });
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0); // its own group: /kill stops every descendant, and Ctrl-C in the shell does not
+            // /kill ends a job with SIGINT (a pipeline, so Python's cleanup ends its model calls) or SIGTERM. An
+            // ignored signal stays ignored across exec, so a shell started with them ignored (by `nohup`, or in
+            // the background of a script) would hand that on and /kill would leave the calls running. Ctrl-C at
+            // the terminal cannot reach this group, so Ringo is the only sender and the defaults are safe.
+            // SAFETY: the closure runs between fork and exec and calls only signal, which is async-signal-safe.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
         }
         #[cfg(windows)]
         {
@@ -4052,8 +3828,18 @@ impl Session {
         let stdout = child.stdout.take();
         thread::spawn(move || {
             // An agent's raw stream; a pipeline's would only copy its trace.jsonl.
-            let mut events = EventLog::new((style != Style::Trace).then(|| fs::OpenOptions::new().create(true)
-                .append(true).open(dir.join("events.jsonl")).ok()).flatten(), framing::MAX_EVENTS_LOG);
+            let mut events = EventLog::new(
+                (style != Style::Trace)
+                    .then(|| {
+                        fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(dir.join("events.jsonl"))
+                            .ok()
+                    })
+                    .flatten(),
+                framing::MAX_EVENTS_LOG,
+            );
             let mut handle = |line: &str, parser: &mut Parser| {
                 events.write(line);
                 for note in parser.line(line) {
@@ -4064,7 +3850,9 @@ impl Session {
                 }
                 if style == Style::Codex {
                     let mut w = watch.lock().unwrap_or_else(|e| e.into_inner());
-                    (w.since, w.last) = parser.retry_state().map_or((None, String::new()), |(s, l)| (Some(s), l));
+                    (w.since, w.last) = parser
+                        .retry_state()
+                        .map_or((None, String::new()), |(s, l)| (Some(s), l));
                 }
                 for line in parser.take_writes() {
                     if let Some(pipe) = &closer {
@@ -4075,7 +3863,9 @@ impl Session {
                     // the result is in and every line of the owner's taken: nothing more will be asked, so the agent
                     // may exit
                     let mut gate = gate.lock().unwrap_or_else(|e| e.into_inner());
-                    if parser.settled(gate.sent) && let Some(close) = closer.take() {
+                    if parser.settled(gate.sent)
+                        && let Some(close) = closer.take()
+                    {
                         gate.closed = true;
                         let _ = close.send(None);
                     }
@@ -4096,7 +3886,10 @@ impl Session {
                         framing::Frame::Line { .. } => {}
                         framing::Frame::Oversized { bytes } if !violated => {
                             violated = true;
-                            let reason = format!("an output line over the {}-byte limit ({bytes} bytes seen before it was cut off)", framing::MAX_FRAME);
+                            let reason = format!(
+                                "an output line over the {}-byte limit ({bytes} bytes seen before it was cut off)",
+                                framing::MAX_FRAME
+                            );
                             for note in parser.violation(reason) {
                                 if style != Style::Trace {
                                     stop_group(pid, Duration::from_secs(3), false);
@@ -4160,8 +3953,12 @@ impl Session {
             } else if let Some(reason) = stalled {
                 Status::Failed(reason)
             } else if let Err(reason) = parser.finish() {
-                Status::Failed(stopped_short(reason, parser.failed_explicitly(), exit.as_ref().ok(),
-                                             || stderr_tail(&dir.join("stderr.txt"))))
+                Status::Failed(stopped_short(
+                    reason,
+                    parser.failed_explicitly(),
+                    exit.as_ref().ok(),
+                    || stderr_tail(&dir.join("stderr.txt")),
+                ))
             } else {
                 match exit {
                     Ok(code) if code.success() => Status::Done,
@@ -4174,8 +3971,12 @@ impl Session {
             }
             // Claude may say the session it was asked to resume is gone on its stderr alone, and exit with no result:
             // only a failed turn that resumed one is told so.
-            if style == Style::Claude && parser.was_resumed() && matches!(status, Status::Failed(_))
-                && (parser.lost_session_seen() || fs::read_to_string(dir.join("stderr.txt")).is_ok_and(|e| parse::mentions_lost_session(&e))) {
+            if style == Style::Claude
+                && parser.was_resumed()
+                && matches!(status, Status::Failed(_))
+                && (parser.lost_session_seen()
+                    || fs::read_to_string(dir.join("stderr.txt")).is_ok_and(|e| parse::mentions_lost_session(&e)))
+            {
                 let _ = tx.send(Event::Note(id, Note::ResumeLost));
             }
             let _ = tx.send(Event::Ended(id, status));
@@ -4193,7 +3994,10 @@ impl Session {
         // A turn another agent asked for: what it said is that agent's answer. A turn that ends takes the turns it
         // asked for with it: no one is waiting for them.
         if let Some((_, answer)) = self.jobs[id - 1].asked_by.clone() {
-            let who = match self.jobs[id - 1].kind { Kind::Agent { agent, .. } => agent.name(), _ => "it" };
+            let who = match self.jobs[id - 1].kind {
+                Kind::Agent { agent, .. } => agent.name(),
+                _ => "it",
+            };
             match &status {
                 Status::Done if !reply.trim().is_empty() => answer_ask(&answer, true, reply.trim()),
                 Status::Done => answer_ask(&answer, false, &format!("{who} gave no answer")),
@@ -4201,20 +4005,34 @@ impl Session {
                 _ => answer_ask(&answer, false, &format!("{who} was stopped before it answered")),
             }
         }
-        let left: Vec<usize> = self.jobs.iter().filter(|j| j.running() && j.asked_by.as_ref().is_some_and(|(by, _)| *by == id))
-            .map(|j| j.id).collect();
+        let left: Vec<usize> = self
+            .jobs
+            .iter()
+            .filter(|j| j.running() && j.asked_by.as_ref().is_some_and(|(by, _)| *by == id))
+            .map(|j| j.id)
+            .collect();
         for asked in left {
             let _ = self.kill(asked);
         }
-        let base = match self.jobs[id - 1].kind { Kind::Agent { agent, .. } => self.base_median(agent), _ => None };
+        let base = match self.jobs[id - 1].kind {
+            Kind::Agent { agent, .. } => self.base_median(agent),
+            _ => None,
+        };
         let job = &mut self.jobs[id - 1];
         job.elapsed = Some(job.started.elapsed());
         // The monotonic clock stops while the computer sleeps and the wall clock does not: a turn whose wall time ran
         // more than 60 s past its own elapsed time had the computer asleep under it, and a connection that broke then
         // is the sleep's doing, not the backend's.
-        let slept = job.wall_start.elapsed().ok().and_then(|wall| awake::slept_secs(job.started.elapsed(), wall));
+        let slept = job
+            .wall_start
+            .elapsed()
+            .ok()
+            .and_then(|wall| awake::slept_secs(job.started.elapsed(), wall));
         if let Some(secs) = slept {
-            job.push_log(format!("the computer slept for ~{} min during this turn", (secs + 30) / 60));
+            job.push_log(format!(
+                "the computer slept for ~{} min during this turn",
+                (secs + 30) / 60
+            ));
         }
         job.activity = match &status {
             Status::Done => parse::short(&reply, 80),
@@ -4225,11 +4043,18 @@ impl Session {
             job.push_log(format!("failed: {reason}"));
         }
         // What it used, kept for /usage's last day and week (a stopped turn's messages' own counts included).
-        let used = Tokens { input: job.tokens.input + job.live.input, cache_read: job.tokens.cache_read + job.live.cache_read,
-                            cache_write: job.tokens.cache_write + job.live.cache_write, output: job.tokens.output + job.live.output };
+        let used = Tokens {
+            input: job.tokens.input + job.live.input,
+            cache_read: job.tokens.cache_read + job.live.cache_read,
+            cache_write: job.tokens.cache_write + job.live.cache_write,
+            output: job.tokens.output + job.live.output,
+        };
         // A job that finished without reporting a count used tokens nobody counted: recorded as unknown, not left
         // out. A reported zero delta is retained; a pipeline that made no call leaves no line.
-        let called = match job.kind { Kind::Ringo { .. } => job.calls > 0, Kind::Agent { .. } => job.pid.is_some() };
+        let called = match job.kind {
+            Kind::Ringo { .. } => job.calls > 0,
+            Kind::Agent { .. } => job.pid.is_some(),
+        };
         let unknown = !job.counted && used.total() == 0 && status == Status::Done && called;
         // Message-level counts without a final total cover only part of the call.
         if matches!(job.kind, Kind::Agent { .. }) && job.live.total() > 0 {
@@ -4238,8 +4063,14 @@ impl Session {
         // A turn that ran into a limit is a row too, with nothing used: /usage says which limit was hit and when it ends.
         let mut usage_row = None;
         if job.counted || used.total() > 0 || unknown || job.limit.is_some() {
-            let who = match job.kind { Kind::Agent { agent, .. } => agent.name().to_string(), Kind::Ringo { .. } => "ringo".into() };
-            let at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let who = match job.kind {
+                Kind::Agent { agent, .. } => agent.name().to_string(),
+                Kind::Ringo { .. } => "ringo".into(),
+            };
+            let at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             // What the counts are of: the tier (it sets the effort), the model when the agent names it, a pipeline's
             // command, and the job's folder, where its events (a pipeline's trace: each call's model and effort) are.
             let mut record = serde_json::json!({"at": at, "agent": who, "tier": job.tier.name(), "job": job.dir});
@@ -4266,13 +4097,13 @@ impl Session {
             if job.calls > 0 {
                 record["calls"] = job.calls.into();
             }
-            if let (Kind::Agent { .. }, Some(b)) = (&job.kind, base) {
-                if let Some((fixed, carry, growth)) = attribute(&job.call_inputs, b) {
-                    record["ctx_base"] = b.into();
-                    record["ctx_fixed"] = fixed.into();
-                    record["ctx_carry"] = carry.into();
-                    record["ctx_growth"] = growth.into();
-                }
+            if let (Kind::Agent { .. }, Some(b)) = (&job.kind, base)
+                && let Some((fixed, carry, growth)) = attribute(&job.call_inputs, b)
+            {
+                record["ctx_base"] = b.into();
+                record["ctx_fixed"] = fixed.into();
+                record["ctx_carry"] = carry.into();
+                record["ctx_growth"] = growth.into();
             }
             if let Some((inline, whole)) = job.record_bytes {
                 record["record_inline_bytes"] = inline.into();
@@ -4309,10 +4140,16 @@ impl Session {
             }
             match unknown {
                 true => record["unknown"] = true.into(),
-                false => for (key, n) in [("input", used.input), ("cache_read", used.cache_read),
-                                          ("cache_write", used.cache_write), ("output", used.output)] {
-                    record[key] = n.into();
-                },
+                false => {
+                    for (key, n) in [
+                        ("input", used.input),
+                        ("cache_read", used.cache_read),
+                        ("cache_write", used.cache_write),
+                        ("output", used.output),
+                    ] {
+                        record[key] = n.into();
+                    }
+                }
             }
             if let Some(seen) = &job.decision {
                 record["decision_id"] = seen.id.as_str().into(); // the Resume or Fresh decision this turn began with
@@ -4321,7 +4158,11 @@ impl Session {
         }
         if let Some(seen) = job.decision.as_mut() {
             seen.finish(decision_ledger::End {
-                status: match &status { Status::Done => "done", Status::Failed(_) => "failed", _ => "cancelled" },
+                status: match &status {
+                    Status::Done => "done",
+                    Status::Failed(_) => "failed",
+                    _ => "cancelled",
+                },
                 started: job.pid.is_some(),
                 thread: job.task_thread.as_deref(),
                 usage_row,
@@ -4338,14 +4179,26 @@ impl Session {
         // A turn that failed before its agent counted a token, took a step or said a word never took its message
         // in: what its start marked as told goes back, so the agent's next turn is told it again. Before, only a
         // turn whose program could not start gave it back, and one that died while starting lost it for good.
-        let unread = matches!(status, Status::Failed(_)) && !job.counted && used.total() == 0 && job.steps.is_empty()
+        let unread = matches!(status, Status::Failed(_))
+            && !job.counted
+            && used.total() == 0
+            && job.steps.is_empty()
             && job.reply().trim().is_empty();
-        let (added, untold) = if unread { std::mem::take(&mut job.told_now) } else { Default::default() };
-        if let (Kind::Agent { agent, .. }, true) = (job.kind.clone(), unread && (!added.is_empty() || untold.is_some())) {
-            job.push_log(format!("{} failed before it read its message, so its next turn is told the other turns again",
-                                 agent.name()));
+        let (added, untold) = if unread {
+            std::mem::take(&mut job.told_now)
+        } else {
+            Default::default()
+        };
+        if let (Kind::Agent { agent, .. }, true) = (job.kind.clone(), unread && (!added.is_empty() || untold.is_some()))
+        {
+            job.push_log(format!(
+                "{} failed before it read its message, so its next turn is told the other turns again",
+                agent.name()
+            ));
             if let Some(heard) = self.heard.get_mut(&agent) {
-                added.iter().for_each(|id| { heard.remove(id); });
+                added.iter().for_each(|id| {
+                    heard.remove(id);
+                });
             }
             if let Some(untold) = untold {
                 self.told.entry(agent).or_insert(untold);
@@ -4353,7 +4206,9 @@ impl Session {
         }
         // Claude's saved conversation is gone: forget it, so this agent's next turn starts fresh from Ringo's record
         // of the conversation instead of resuming the dead session again (and failing the same way).
-        if self.jobs[id - 1].resume_lost && let Kind::Agent { agent, write: false } = self.jobs[id - 1].kind {
+        if self.jobs[id - 1].resume_lost
+            && let Kind::Agent { agent, write: false } = self.jobs[id - 1].kind
+        {
             self.start_over(agent);
         }
         let job = &mut self.jobs[id - 1];
@@ -4367,14 +4222,20 @@ impl Session {
         // A write job that changed nothing has nothing to apply (git's exit code says so; no patch is written). Its
         // worktree stays for /drop: removing it here would also remove what the diff cannot see (a file git ignores
         // that the agent wrote).
-        if job.status == Status::Done && let (Some(wt), Some(base)) = (job.worktree.clone(), job.base.clone())
-            && git(&wt, &["add", "-A"]).is_ok() && git(&wt, &["diff", "--cached", "--quiet", &base]).is_ok() {
+        if job.status == Status::Done
+            && let (Some(wt), Some(base)) = (job.worktree.clone(), job.base.clone())
+            && git(&wt, &["add", "-A"]).is_ok()
+            && git(&wt, &["diff", "--cached", "--quiet", &base]).is_ok()
+        {
             self.jobs[id - 1].unchanged = true;
         }
         // A turn in the owner's folder, stopped or not: what it changed there, for its last line and /undo.
         if let Some(before) = self.jobs[id - 1].before.clone()
-            && let Ok(after) = self.snapshot(&self.jobs[id - 1].dir.join("index")) {
-            let changed = self.folder_git(&["diff", "--name-only", &before, &after]).unwrap_or_default();
+            && let Ok(after) = self.snapshot(&self.jobs[id - 1].dir.join("index"))
+        {
+            let changed = self
+                .folder_git(&["diff", "--name-only", &before, &after])
+                .unwrap_or_default();
             let mut changed: Vec<String> = changed.lines().map(str::to_string).collect();
             // Another agent's turn here at the same time (/separate) is in this diff too: the turn keeps only the
             // files it said it edited and the other did not, so /undo never takes back the other's work. A command
@@ -4382,18 +4243,29 @@ impl Session {
             // ceiling: a file only a command wrote, or both edited, stays out of /undo; an edit the other turn made
             // just before this one ended may not have been reported yet.
             let job = &self.jobs[id - 1];
-            let others: Vec<&Job> = self.jobs.iter()
-                .filter(|o| o.id != id && o.before.is_some() && (o.running() || o.started + o.age() > job.started)).collect();
+            let others: Vec<&Job> = self
+                .jobs
+                .iter()
+                .filter(|o| o.id != id && o.before.is_some() && (o.running() || o.started + o.age() > job.started))
+                .collect();
             if !others.is_empty() {
                 let theirs: BTreeSet<&String> = others.iter().flat_map(|o| &o.touched).collect();
                 let commands = others.iter().any(|o| o.ran);
-                let (mine, left): (Vec<String>, Vec<String>) = changed.into_iter()
+                let (mine, left): (Vec<String>, Vec<String>) = changed
+                    .into_iter()
                     .partition(|f| !commands && job.touched.contains(f) && !theirs.contains(f));
                 if !left.is_empty() {
-                    let at = others.iter().map(|o| format!("#{}", o.id)).collect::<Vec<_>>().join(", ");
+                    let at = others
+                        .iter()
+                        .map(|o| format!("#{}", o.id))
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     let how = if commands { "ran commands" } else { "worked" };
-                    self.jobs[id - 1].push_log(format!("{} changed while {at} {how} here too, so /undo leaves {}",
-                                                       left.join(", "), if left.len() == 1 { "it" } else { "them" }));
+                    self.jobs[id - 1].push_log(format!(
+                        "{} changed while {at} {how} here too, so /undo leaves {}",
+                        left.join(", "),
+                        if left.len() == 1 { "it" } else { "them" }
+                    ));
                 }
                 changed = mine;
             }
@@ -4424,11 +4296,18 @@ impl Session {
     /// Acknowledge a prepared task assignment after provider-backed activity. A process spawn, thread initialization or
     /// clean exit alone does not get here. Failed persistence leaves the previous cursor intact for the next turn.
     fn acknowledge_assignment(&mut self, id: usize) {
-        let Some(prepared) = self.jobs[id - 1].task_assignment.take() else { return };
-        let Kind::Agent { agent, .. } = self.jobs[id - 1].kind else { return };
+        let Some(prepared) = self.jobs[id - 1].task_assignment.take() else {
+            return;
+        };
+        let Kind::Agent { agent, .. } = self.jobs[id - 1].kind else {
+            return;
+        };
         // Only the thread this turn resumed may stand in for an unobserved thread id; a fresh turn's activity must
         // never acknowledge an older conversation's cursor.
-        let thread = self.jobs[id - 1].task_thread.clone().or(self.jobs[id - 1].task_resume.clone());
+        let thread = self.jobs[id - 1]
+            .task_thread
+            .clone()
+            .or(self.jobs[id - 1].task_resume.clone());
         let Some(thread) = thread else {
             self.jobs[id - 1].task_assignment = Some(prepared); // a native activity note can supply it later
             return;
@@ -4441,14 +4320,15 @@ impl Session {
         let mut stale = None;
         let result = self.task_store().map_err(|e| e.to_string()).and_then(|store| {
             let task = store.load(&prepared.manifest.task_id).map_err(|e| e.to_string())?;
-            let assignments = task_assignment::AssignmentStore::new(&self.root, &task.repository).map_err(|e| e.to_string())?;
-            if refreshing {
-                if let Err(why) = assignments.invalidate_thread(agent.name(), &thread) {
-                    stale = Some(why.to_string());
-                    return Ok(());
-                }
+            let assignments =
+                task_assignment::AssignmentStore::new(&self.root, &task.repository).map_err(|e| e.to_string())?;
+            if refreshing && let Err(why) = assignments.invalidate_thread(agent.name(), &thread) {
+                stale = Some(why.to_string());
+                return Ok(());
             }
-            assignments.acknowledge(&task, agent.name(), &thread, &prepared.manifest.assignment_id).map_err(|e| e.to_string())
+            assignments
+                .acknowledge(&task, agent.name(), &thread, &prepared.manifest.assignment_id)
+                .map_err(|e| e.to_string())
         });
         match result {
             Ok(()) if stale.is_some() => {
@@ -4466,7 +4346,9 @@ impl Session {
             Err(why) => {
                 // Do not retry every event in this turn: the durable cursor is authoritative and unadvanced. The next
                 // assignment preparation will repeat the still-pending state.
-                self.jobs[id - 1].push_log(format!("task assignment was not acknowledged: {why}; its state will be included again next turn"));
+                self.jobs[id - 1].push_log(format!(
+                    "task assignment was not acknowledged: {why}; its state will be included again next turn"
+                ));
             }
         }
     }
@@ -4479,11 +4361,11 @@ impl Session {
     /// itself goes on (no reset), and its token accounting is untouched. Nothing is re-injected into the provider's
     /// current turn: that is opaque to Ringo, so this is a next-turn refresh, not a real-time restoration.
     fn native_compacted(&mut self, id: usize) {
-        let Kind::Agent { agent, .. } = self.jobs[id - 1].kind else { return };
-        let unexpected = self.context_mode != context_policy::Mode::Off
-            && self.jobs[id - 1].title_full.trim() != "/compact";
+        let Kind::Agent { agent, .. } = self.jobs[id - 1].kind else {
+            return;
+        };
         let job = &mut self.jobs[id - 1];
-        if unexpected {
+        if !job.native_compaction_expected {
             job.push_log(format!(
                 "warning: {} ran native compaction despite Ringo compaction being active; next turn will re-sync full owner state",
                 agent.name()
@@ -4491,10 +4373,15 @@ impl Session {
         }
         let dropped = job.task_assignment.take();
         if let Some(prepared) = &dropped {
-            job.push_log(format!("the provider compacted the conversation before assignment {} was acknowledged: it is \
-                                  not counted as retained", prepared.manifest.assignment_id));
+            job.push_log(format!(
+                "the provider compacted the conversation before assignment {} was acknowledged: it is \
+                                  not counted as retained",
+                prepared.manifest.assignment_id
+            ));
         }
-        let Some(thread) = job.task_thread.clone().or(job.task_resume.clone()) else { return };
+        let Some(thread) = job.task_thread.clone().or(job.task_resume.clone()) else {
+            return;
+        };
         self.compacted_threads.insert((agent, thread.clone()));
         let invalidated = self.task_store().and_then(|store| {
             task_assignment::AssignmentStore::new(&self.root, store.repository())
@@ -4514,7 +4401,10 @@ impl Session {
     /// Folds pending events into the jobs; true when anything changed.
     /// Hold the computer awake while a backend process runs and the owner is not the one being waited on.
     fn keep_awake(&mut self) {
-        let wanted = self.jobs.iter().any(|j| j.running() && j.pid.is_some() && j.asks.is_empty());
+        let wanted = self
+            .jobs
+            .iter()
+            .any(|j| j.running() && j.pid.is_some() && j.asks.is_empty());
         let line = self.awake.as_mut().and_then(|a| a.tick(wanted, Instant::now()));
         self.say_awake(line);
     }
@@ -4540,7 +4430,11 @@ impl Session {
             let stalled = {
                 let mut w = job.retry.lock().unwrap_or_else(|e| e.into_inner());
                 match w.since {
-                    Some(since) if !w.done && w.stalled.is_none() && now.saturating_duration_since(since) >= limits::CODEX_RETRY_STALL => {
+                    Some(since)
+                        if !w.done
+                            && w.stalled.is_none()
+                            && now.saturating_duration_since(since) >= limits::CODEX_RETRY_STALL =>
+                    {
                         let message = limits::retry_stall_message(&w.last);
                         w.stalled = Some(message.clone());
                         // still under the lock: the process cannot have been reaped, so its pid is still its own
@@ -4578,7 +4472,8 @@ impl Session {
                         if !reply.is_empty() {
                             job.push(Said::Reply(reply.clone()));
                         } else if let Ok(text) = fs::read_to_string(&report) {
-                            let state = serde_json::from_str::<serde_json::Value>(&text).ok()
+                            let state = serde_json::from_str::<serde_json::Value>(&text)
+                                .ok()
                                 .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(str::to_string));
                             job.push_log(format!("work {}: {}", state.unwrap_or_default(), report.display()));
                         }
@@ -4645,7 +4540,12 @@ impl Session {
                         Note::Looked { kind, text } => job.push(Said::Looked(kind, text)),
                         Note::Subagent { id: sub, label } => {
                             job.activity = format!("started subagent {label}");
-                            job.subs.push(Sub { id: sub, label, activity: "starting".into(), ended: None });
+                            job.subs.push(Sub {
+                                id: sub,
+                                label,
+                                activity: "starting".into(),
+                                ended: None,
+                            });
                         }
                         Note::SubagentEnd { id: sub, ok } => {
                             if let Some(s) = job.subs.iter_mut().find(|s| s.id == sub) {
@@ -4779,15 +4679,21 @@ impl Session {
                         Note::Touched(path) => {
                             let cwd = job.worktree.clone().unwrap_or_else(|| self.repo.clone());
                             let path = Path::new(&path);
-                            let rel = path.strip_prefix(&cwd).or_else(|_| path.strip_prefix(cwd.canonicalize().unwrap_or_default()))
+                            let rel = path
+                                .strip_prefix(&cwd)
+                                .or_else(|_| path.strip_prefix(cwd.canonicalize().unwrap_or_default()))
                                 .unwrap_or(path);
                             job.touched.insert(rel.to_string_lossy().into_owned());
                         }
                         Note::Read(path) => {
                             let cwd = job.worktree.clone().unwrap_or_else(|| self.repo.clone());
                             let path = Path::new(&path);
-                            let rel = path.strip_prefix(&cwd).or_else(|_| path.strip_prefix(cwd.canonicalize().unwrap_or_default()))
-                                .unwrap_or(path).to_string_lossy().into_owned();
+                            let rel = path
+                                .strip_prefix(&cwd)
+                                .or_else(|_| path.strip_prefix(cwd.canonicalize().unwrap_or_default()))
+                                .unwrap_or(path)
+                                .to_string_lossy()
+                                .into_owned();
                             job.read.retain(|r| *r != rel);
                             job.read.push(rel);
                             if job.read.len() > READ_FILES {
@@ -4798,11 +4704,18 @@ impl Session {
                         Note::Connector => job.reached = true,
                         Note::Turn { thread, turn } => job.codex_turn = Some((thread, turn)),
                         Note::Refused(n) => {
-                            if let (Some(text), Kind::Agent { agent, .. }) = (job.steered.get(n).cloned(), job.kind.clone()) {
+                            if let (Some(text), Kind::Agent { agent, .. }) =
+                                (job.steered.get(n).cloned(), job.kind.clone())
+                            {
                                 // it is the next turn's message, not this one's
-                                job.title_full = job.title_full.replacen(&format!("\n\nthen, while it worked: {text}"), "", 1);
-                                job.push_log(format!("{} ended before taking in your line, so it is not part of this turn: {}",
-                                                     agent.name(), parse::short(&text, 60)));
+                                job.title_full =
+                                    job.title_full
+                                        .replacen(&format!("\n\nthen, while it worked: {text}"), "", 1);
+                                job.push_log(format!(
+                                    "{} ended before taking in your line, so it is not part of this turn: {}",
+                                    agent.name(),
+                                    parse::short(&text, 60)
+                                ));
                                 self.returned.push((id, agent, text));
                             }
                         }
@@ -4818,20 +4731,22 @@ impl Session {
                         }
                         Note::ResumeLost => {
                             if !job.resume_lost {
-                                job.push_log("the saved conversation is gone from the agent's own store: the next turn starts \
-                                              fresh from Ringo's record of this one".into());
+                                job.push_log(
+                                    "the saved conversation is gone from the agent's own store: the next turn starts \
+                                              fresh from Ringo's record of this one"
+                                        .into(),
+                                );
                             }
                             job.resume_lost = true;
                         }
                         Note::Compacted => job.compactions += 1,
                         Note::Permission(_) | Note::Unserved(_) => {} // handled above
                     }
-                    if acted || used || compacted {
-                        if let Kind::Agent { agent, .. } = self.jobs[id - 1].kind {
-                            if let Some(report) = self.jobs[id - 1].assembly.clone() {
-                                self.last_assembly.insert(agent, report);
-                            }
-                        }
+                    if (acted || used || compacted)
+                        && let Kind::Agent { agent, .. } = self.jobs[id - 1].kind
+                        && let Some(report) = self.jobs[id - 1].assembly.clone()
+                    {
+                        self.last_assembly.insert(agent, report);
                     }
                     if compacted {
                         self.native_compacted(id);
@@ -4867,7 +4782,10 @@ impl Session {
     /// The same counts for each of several windows in one read of `usage.jsonl`: /usage asks for a day and a week,
     /// and the record is one short line a job (a year of daily use is a few MB).
     pub fn used_windows(&self, secs: &[u64]) -> (Vec<BTreeMap<String, Tokens>>, Option<u64>) {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let mut by: Vec<BTreeMap<String, Tokens>> = secs.iter().map(|_| BTreeMap::new()).collect();
         let mut first = None;
         for r in read_usage_rows(&self.root.join("usage.jsonl")).0 {
@@ -4877,8 +4795,15 @@ impl Session {
             let n = |k: &str| r[k].as_u64().unwrap_or(0);
             for (window, &limit) in by.iter_mut().zip(secs) {
                 if age <= limit {
-                    let t: &mut Tokens = window.entry(r["agent"].as_str().unwrap_or("?").to_string()).or_default();
-                    t.add(Tokens { input: n("input"), cache_read: n("cache_read"), cache_write: n("cache_write"), output: n("output") });
+                    let t: &mut Tokens = window
+                        .entry(r["agent"].as_str().unwrap_or("?").to_string())
+                        .or_default();
+                    t.add(Tokens {
+                        input: n("input"),
+                        cache_read: n("cache_read"),
+                        cache_write: n("cache_write"),
+                        output: n("output"),
+                    });
                 }
             }
         }
@@ -4892,12 +4817,30 @@ impl Session {
         let now = limits::unix_now();
         let mut last: BTreeMap<String, (String, u64, Option<u64>)> = BTreeMap::new();
         for r in read_usage_rows(&self.root.join("usage.jsonl")).0 {
-            let (Some(kind), at) = (r.pointer("/limit/kind").and_then(|k| k.as_str()), r["at"].as_u64().unwrap_or(0)) else { continue };
-            if now.saturating_sub(at) <= secs && last.get(r["agent"].as_str().unwrap_or("?")).is_none_or(|(_, before, _)| *before <= at) {
-                last.insert(r["agent"].as_str().unwrap_or("?").to_string(), (kind.to_string(), at, r.pointer("/limit/resets_at").and_then(|v| v.as_u64())));
+            let (Some(kind), at) = (
+                r.pointer("/limit/kind").and_then(|k| k.as_str()),
+                r["at"].as_u64().unwrap_or(0),
+            ) else {
+                continue;
+            };
+            if now.saturating_sub(at) <= secs
+                && last
+                    .get(r["agent"].as_str().unwrap_or("?"))
+                    .is_none_or(|(_, before, _)| *before <= at)
+            {
+                last.insert(
+                    r["agent"].as_str().unwrap_or("?").to_string(),
+                    (
+                        kind.to_string(),
+                        at,
+                        r.pointer("/limit/resets_at").and_then(|v| v.as_u64()),
+                    ),
+                );
             }
         }
-        last.into_iter().map(|(agent, (kind, at, resets))| (agent, kind, at, resets)).collect()
+        last.into_iter()
+            .map(|(agent, (kind, at, resets))| (agent, kind, at, resets))
+            .collect()
     }
 
     /// The live job whose durable private folder is `dir`. A job from an earlier shell has no entry: its record and
@@ -4920,11 +4863,16 @@ impl Session {
                 recorded: true,
                 unknown: r["unknown"].as_bool().unwrap_or(false)
                     || ["input", "cache_read", "cache_write", "output"]
-                        .iter().any(|key| r[*key].as_u64().is_none())
+                        .iter()
+                        .any(|key| r[*key].as_u64().is_none())
                     || (r.get("uncounted_calls").is_some() && r["uncounted_calls"].as_u64().is_none()),
                 uncounted_calls: n("uncounted_calls"),
-                tokens: Tokens { input: n("input"), cache_read: n("cache_read"), cache_write: n("cache_write"),
-                                 output: n("output") },
+                tokens: Tokens {
+                    input: n("input"),
+                    cache_read: n("cache_read"),
+                    cache_write: n("cache_write"),
+                    output: n("output"),
+                },
             });
         }
         found.unwrap_or_default()
@@ -4932,23 +4880,30 @@ impl Session {
 
     /// Per-agent Time to First Token (p50_ms, p95_ms, sample_count) from `usage.jsonl` over the last `secs` seconds.
     pub fn ttft_summary(&self, secs: u64) -> BTreeMap<String, (u64, u64, usize)> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let mut by_agent: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for r in read_usage_rows(&self.root.join("usage.jsonl")).0 {
-            let (Some(at), Some(agent), Some(ms)) = (r["at"].as_u64(), r["agent"].as_str(), r["ttft_ms"].as_u64()) else {
+            let (Some(at), Some(agent), Some(ms)) = (r["at"].as_u64(), r["agent"].as_str(), r["ttft_ms"].as_u64())
+            else {
                 continue;
             };
             if now.saturating_sub(at) <= secs {
                 by_agent.entry(agent.to_string()).or_default().push(ms);
             }
         }
-        by_agent.into_iter().map(|(agent, mut samples)| {
-            samples.sort_unstable();
-            let n = samples.len();
-            let p50 = samples[(n - 1) / 2];
-            let p95 = samples[((n * 95).div_ceil(100)).saturating_sub(1).min(n - 1)];
-            (agent, (p50, p95, n))
-        }).collect()
+        by_agent
+            .into_iter()
+            .map(|(agent, mut samples)| {
+                samples.sort_unstable();
+                let n = samples.len();
+                let p50 = samples[(n - 1) / 2];
+                let p95 = samples[((n * 95).div_ceil(100)).saturating_sub(1).min(n - 1)];
+                (agent, (p50, p95, n))
+            })
+            .collect()
     }
 
     /// The oldest action an agent waits on the owner for, across every job: (job, what it asks).
@@ -4964,10 +4919,17 @@ impl Session {
     /// The owner's answer to job `id`'s oldest waiting action. "This session" adds its rule to the session's allowed
     /// rules and answers every other waiting action with the same rule too.
     pub fn decide(&mut self, id: usize, decision: Decision) -> Result<String, String> {
-        let p = self.jobs.get_mut(id.wrapping_sub(1)).and_then(|j| j.asks.pop_front())
+        let p = self
+            .jobs
+            .get_mut(id.wrapping_sub(1))
+            .and_then(|j| j.asks.pop_front())
             .ok_or(format!("#{id} is not waiting for an answer"))?;
         // An always-ask action is allowed one at a time: "this session" counts as once for it.
-        let decision = if decision == Decision::Session && self.always_asks(&p) { Decision::Once } else { decision };
+        let decision = if decision == Decision::Session && self.always_asks(&p) {
+            Decision::Once
+        } else {
+            decision
+        };
         let said = match decision {
             Decision::Once => "you allowed",
             Decision::Session => "you allowed for this session",
@@ -4977,8 +4939,12 @@ impl Session {
         if decision == Decision::Session {
             self.allowed.insert(p.rule.clone());
             for job in 1..=self.jobs.len() {
-                let same: Vec<Permission> = self.jobs[job - 1].asks.iter()
-                    .filter(|q| q.rule == p.rule && !self.always_asks(q)).cloned().collect();
+                let same: Vec<Permission> = self.jobs[job - 1]
+                    .asks
+                    .iter()
+                    .filter(|q| q.rule == p.rule && !self.always_asks(q))
+                    .cloned()
+                    .collect();
                 self.jobs[job - 1].asks.retain(|q| !same.contains(q));
                 for q in same {
                     self.answer(job, &q, true, "allowed (this session)");
@@ -5008,12 +4974,23 @@ impl Session {
         }
         job.push_log(format!("{said}: {}", p.what));
         if job.asks.is_empty() {
-            job.activity = if allow { "working".into() } else { "declined; carrying on".into() };
+            job.activity = if allow {
+                "working".into()
+            } else {
+                "declined; carrying on".into()
+            };
         }
-        let who = match job.kind { Kind::Agent { agent, .. } => agent.name().to_string(), Kind::Ringo { .. } => "ringo".into() };
+        let who = match job.kind {
+            Kind::Agent { agent, .. } => agent.name().to_string(),
+            Kind::Ringo { .. } => "ringo".into(),
+        };
         let record = serde_json::json!({"job": id, "agent": who, "tool": p.tool, "action": p.what, "rule": p.rule,
                                         "answer": said, "mode": self.mode.name()});
-        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(self.dir.join("actions.jsonl")) {
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("actions.jsonl"))
+        {
             let _ = writeln!(f, "{record}");
         }
     }
@@ -5025,16 +5002,22 @@ impl Session {
         if job.worktree.is_none() || job.applied {
             return Vec::new();
         }
-        self.jobs.iter().filter(|o| o.id != id && o.worktree.is_some() && !o.applied && o.status != Status::Cancelled)
+        self.jobs
+            .iter()
+            .filter(|o| o.id != id && o.worktree.is_some() && !o.applied && o.status != Status::Cancelled)
             .filter_map(|o| {
                 let shared: Vec<String> = job.touched.intersection(&o.touched).cloned().collect();
                 (!shared.is_empty()).then_some((o.id, shared))
-            }).collect()
+            })
+            .collect()
     }
 
     pub fn kill(&mut self, id: usize) -> Result<(), String> {
         let job = self.job(id)?;
-        let pid = job.pid.filter(|_| job.running()).ok_or(format!("#{id} is not running"))?;
+        let pid = job
+            .pid
+            .filter(|_| job.running())
+            .ok_or(format!("#{id} is not running"))?;
         job.cancel.store(true, Ordering::SeqCst);
         stop_group(pid, Duration::from_secs(3), matches!(job.kind, Kind::Ringo { .. }));
         Ok(())
@@ -5068,6 +5051,9 @@ impl Session {
         if job.status != Status::Done {
             return Err(format!("#{id} has not finished successfully"));
         }
+        if job.applied {
+            return Err(format!("#{id} was already applied"));
+        }
         self.idle(&format!("/apply {id}"))?;
         let patch = self.diff(id)?;
         if patch.is_empty() {
@@ -5095,8 +5081,10 @@ impl Session {
                 .map_err(|e| format!("{e}\n#{id} is untouched; inspect it with /diff {id}"))?;
             git(&self.repo, &["apply", "--3way", &file])?;
         } else {
-            return Err(format!("your files changed where #{id} edits them, so nothing was applied; /diff {id} shows its \
-                                change (commit or stash yours and /apply {id} again for a three-way merge)"));
+            return Err(format!(
+                "your files changed where #{id} edits them, so nothing was applied; /diff {id} shows its \
+                                change (commit or stash yours and /apply {id} again for a three-way merge)"
+            ));
         }
         self.jobs[id - 1].applied = true;
         git(&self.repo, &["apply", "--stat", &file])
@@ -5130,7 +5118,9 @@ impl Session {
             let n: usize = tail[..digits].parse().map_err(|_| "write {#N} with a job number")?;
             let job = self.job(n)?;
             if job.status != Status::Done {
-                return Err(format!("#{n} has not finished successfully, so it cannot be handed off"));
+                return Err(format!(
+                    "#{n} has not finished successfully, so it cannot be handed off"
+                ));
             }
             out.push_str(&rest[..start]);
             out.push_str(&format!("\n--- reply of job #{n} ---\n{}\n", job.reply().trim_end()));
@@ -5145,7 +5135,10 @@ impl Session {
                 _ => None,
             };
             if let Some(patch) = patch.filter(|p| !p.is_empty()) {
-                out.push_str(&format!("--- change made by job #{n} ---\n{}\n", String::from_utf8_lossy(&patch)));
+                out.push_str(&format!(
+                    "--- change made by job #{n} ---\n{}\n",
+                    String::from_utf8_lossy(&patch)
+                ));
             }
             out.push_str("---\n");
             rest = &tail[digits + 1..];
@@ -5156,7 +5149,9 @@ impl Session {
 
     /// Stops every running job (the shell is closing).
     pub fn shutdown(&mut self) {
-        if let Ok(checks) = self.check_store() { checks.shutdown(); }
+        if let Ok(checks) = self.check_store() {
+            checks.shutdown();
+        }
         // the kept processes between turns: their input closes, and they exit at its end (the stops below are for turns)
         self.warm.shutdown_all();
         for job in self.jobs.iter().filter(|j| j.running()) {
@@ -5173,7 +5168,10 @@ impl Session {
             #[cfg(unix)]
             {
                 // SAFETY: signal 0 only checks whether the group exists. EPERM: only zombies are left.
-                if groups.iter().all(|&g| unsafe { libc::killpg(g as libc::pid_t, 0) } != 0) {
+                if groups
+                    .iter()
+                    .all(|&g| unsafe { libc::killpg(g as libc::pid_t, 0) } != 0)
+                {
                     break;
                 }
             }
@@ -5195,7 +5193,10 @@ impl Session {
 /// creation identify the conversation but are not delivery, and a usage note is not either: a resumed thread's
 /// unchanged cumulative total is history, so the token accounting decides from the turn's own increment.
 fn note_acknowledges_delivery(note: &Note) -> bool {
-    matches!(note, Note::Step(_) | Note::Looked { .. } | Note::Partial(_) | Note::Reply(_))
+    matches!(
+        note,
+        Note::Step(_) | Note::Looked { .. } | Note::Partial(_) | Note::Reply(_)
+    )
 }
 
 fn agents_file(root: &Path) -> PathBuf {
@@ -5204,15 +5205,22 @@ fn agents_file(root: &Path) -> PathBuf {
 
 /// The owner's agents.json: `agents` (the ones set up) and `custom` (entries they added), or an empty one.
 fn read_agents_file(root: &Path) -> serde_json::Value {
-    fs::read(agents_file(root)).ok().and_then(|b| serde_json::from_slice(&b).ok())
-        .filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}))
+    fs::read(agents_file(root))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}))
 }
 
 /// Runs a read-modify-write of agents.json holding an exclusive lock, so two shells saving at once cannot drop each
 /// other's change (std's File::lock: flock on Unix, LockFileEx on Windows).
 fn with_agents_lock<T>(root: &Path, change: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     private_dir(root)?;
-    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join("agents.json.lock"))
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("agents.json.lock"))
         .map_err(|e| format!("agents.json.lock: {e}"))?;
     lock.lock().map_err(|e| format!("agents.json.lock: {e}"))?; // released when `lock` closes
     let result = change();
@@ -5223,8 +5231,12 @@ fn with_agents_lock<T>(root: &Path, change: impl FnOnce() -> Result<T, String>) 
 /// Written whole and renamed into place, so a crash or a second shell cannot leave half a file.
 fn write_agents_file(root: &Path, value: &serde_json::Value) -> Result<(), String> {
     private_dir(root)?;
-    let (path, tmp) = (agents_file(root), root.join(format!("agents.json.tmp{}", std::process::id())));
-    fs::write(&tmp, format!("{value:#}\n")).and_then(|_| fs::rename(&tmp, &path))
+    let (path, tmp) = (
+        agents_file(root),
+        root.join(format!("agents.json.tmp{}", std::process::id())),
+    );
+    fs::write(&tmp, format!("{value:#}\n"))
+        .and_then(|_| fs::rename(&tmp, &path))
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -5272,7 +5284,9 @@ pub fn remove_custom_agent(root: &Path, name: &str) -> Result<bool, String> {
     with_agents_lock(root, || {
         let mut file = read_agents_file(root);
         let named = |v: &serde_json::Value| v.as_str().or(v["name"].as_str()) == Some(name);
-        let Some(custom) = file["custom"].as_array_mut().filter(|c| c.iter().any(named)) else { return Ok(false) };
+        let Some(custom) = file["custom"].as_array_mut().filter(|c| c.iter().any(named)) else {
+            return Ok(false);
+        };
         custom.retain(|v| !named(v));
         if let Some(agents) = file["agents"].as_array_mut() {
             agents.retain(|v| !named(v));
@@ -5286,8 +5300,12 @@ pub fn remove_custom_agent(root: &Path, name: &str) -> Result<bool, String> {
 pub fn configured_agents() -> Option<Vec<Agent>> {
     let file = read_agents_file(&state_root());
     register_custom(&file);
-    let agents: Vec<Agent> = file.get("agents")?.as_array()?.iter()
-        .filter_map(|a| a.as_str().and_then(Agent::from_name)).collect();
+    let agents: Vec<Agent> = file
+        .get("agents")?
+        .as_array()?
+        .iter()
+        .filter_map(|a| a.as_str().and_then(Agent::from_name))
+        .collect();
     Some(agents)
 }
 
@@ -5328,11 +5346,18 @@ pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
     agent_env(&mut cmd);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
-    { use std::os::unix::process::CommandExt; cmd.process_group(0); }
-    let Ok(child) = cmd.spawn() else { return SignIn::No("its status command did not run".into()) };
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let Ok(child) = cmd.spawn() else {
+        return SignIn::No("its status command did not run".into());
+    };
     let pid = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
-    thread::spawn(move || { let _ = tx.send(child.wait_with_output()); });
+    thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
     let out = match rx.recv_timeout(Duration::from_secs(3)) {
         Ok(Ok(out)) => out,
         _ => {
@@ -5340,16 +5365,30 @@ pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
             return SignIn::No("status probe timed out or failed; retry /task capabilities".into());
         }
     };
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     match adapter {
         Adapter::Codex if out.status.success() && text.contains("ChatGPT") => SignIn::Yes("ChatGPT".into()),
         Adapter::Codex if out.status.success() => SignIn::No(format!("{} (Ringo uses the ChatGPT login)", text.trim())),
         Adapter::Claude => {
             let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-            match (v.get("loggedIn").and_then(|b| b.as_bool()), v.get("authMethod").and_then(|m| m.as_str())) {
+            match (
+                v.get("loggedIn").and_then(|b| b.as_bool()),
+                v.get("authMethod").and_then(|m| m.as_str()),
+            ) {
                 (Some(true), Some("claude.ai")) => SignIn::Yes(format!(
-                    "claude.ai{}", v.get("subscriptionType").and_then(|s| s.as_str()).map(|s| format!(", {s}")).unwrap_or_default())),
-                (Some(true), Some(method)) => SignIn::No(format!("signed in with {method}; Ringo uses the claude.ai login")),
+                    "claude.ai{}",
+                    v.get("subscriptionType")
+                        .and_then(|s| s.as_str())
+                        .map(|s| format!(", {s}"))
+                        .unwrap_or_default()
+                )),
+                (Some(true), Some(method)) => {
+                    SignIn::No(format!("signed in with {method}; Ringo uses the claude.ai login"))
+                }
                 _ => SignIn::No("not signed in".into()),
             }
         }
@@ -5379,7 +5418,14 @@ pub struct Plan {
 /// Unix seconds of an ISO 8601 time such as `2026-11-02T04:30:00.368171+00:00` (fractions dropped).
 pub fn iso_secs(text: &str) -> Option<u64> {
     let num = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
-    let (y, mo, d, h, mi, sec) = (num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?);
+    let (y, mo, d, h, mi, sec) = (
+        num(0..4)?,
+        num(5..7)?,
+        num(8..10)?,
+        num(11..13)?,
+        num(14..16)?,
+        num(17..19)?,
+    );
     // days from 1970-01-01 to the date (H. Hinnant's days_from_civil)
     let y = if mo <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -5400,10 +5446,18 @@ pub fn iso_secs(text: &str) -> Option<u64> {
 
 /// Writes `requests` to the program's stdin, one a line, and returns the first stdout line `wanted` accepts; the
 /// program is stopped then, or after `limit`.
-fn ask_once(mut cmd: Command, requests: &[serde_json::Value], wanted: impl Fn(&serde_json::Value) -> bool + Send + 'static,
-            limit: Duration) -> Result<serde_json::Value, String> {
+fn ask_once(
+    mut cmd: Command,
+    requests: &[serde_json::Value],
+    wanted: impl Fn(&serde_json::Value) -> bool + Send + 'static,
+    limit: Duration,
+) -> Result<serde_json::Value, String> {
     agent_env(&mut cmd);
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
     for r in requests {
@@ -5413,7 +5467,9 @@ fn ask_once(mut cmd: Command, requests: &[serde_json::Value], wanted: impl Fn(&s
     let (tx, rx) = channel();
     thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) && wanted(&v) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+                && wanted(&v)
+            {
                 let _ = tx.send(v);
                 return;
             }
@@ -5433,28 +5489,56 @@ pub fn plan(agent: Agent, program: &Path) -> Result<Plan, String> {
     match agent.spec().adapter {
         Adapter::Claude => {
             let mut cmd = Command::new(program);
-            cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--safe-mode",
-                      "--no-session-persistence"]);
+            cmd.args([
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--safe-mode",
+                "--no-session-persistence",
+            ]);
             let ask = serde_json::json!({"type": "control_request", "request_id": "ringo-usage",
                                          "request": {"subtype": "get_usage", "skip_behaviors": true}});
-            let v = ask_once(cmd, &[ask], |v| v["type"] == "control_response", Duration::from_secs(15))?;
+            let v = ask_once(
+                cmd,
+                &[ask],
+                |v| v["type"] == "control_response",
+                Duration::from_secs(15),
+            )?;
             if v.pointer("/response/subtype").and_then(|s| s.as_str()) != Some("success") {
-                return Err(parse::short(&v.pointer("/response/error").map(|e| e.to_string()).unwrap_or_default(), 120));
+                return Err(parse::short(
+                    &v.pointer("/response/error").map(|e| e.to_string()).unwrap_or_default(),
+                    120,
+                ));
             }
             // a success with no limits in it: the plan read failed inside Claude (a busy usage endpoint, a login
             // without the scope), so the shell's fallback is used
-            Some(claude_plan(&v["response"]["response"])).filter(|p| !p.windows.is_empty())
+            Some(claude_plan(&v["response"]["response"]))
+                .filter(|p| !p.windows.is_empty())
                 .ok_or("Claude could not read the plan's limits just now".into())
         }
         Adapter::Codex => {
             let mut cmd = Command::new(program);
-            cmd.args(["app-server", "-c", "forced_login_method=\"chatgpt\"", "-c", "model_provider=\"openai\"",
-                      "-c", "analytics.enabled=false"]);
+            cmd.args([
+                "app-server",
+                "-c",
+                "forced_login_method=\"chatgpt\"",
+                "-c",
+                "model_provider=\"openai\"",
+                "-c",
+                "analytics.enabled=false",
+            ]);
             let hello = serde_json::json!({"id": 1, "method": "initialize",
                                            "params": {"clientInfo": {"name": "ringo", "version": env!("CARGO_PKG_VERSION")}}});
             let ask = serde_json::json!({"id": 2, "method": "account/rateLimits/read", "params": {"excludeResetCreditDetails": true}});
-            let v = ask_once(cmd, &[hello, serde_json::json!({"method": "initialized"}), ask], |v| v["id"] == 2,
-                             Duration::from_secs(15))?;
+            let v = ask_once(
+                cmd,
+                &[hello, serde_json::json!({"method": "initialized"}), ask],
+                |v| v["id"] == 2,
+                Duration::from_secs(15),
+            )?;
             if let Some(e) = v.get("error") {
                 return Err(parse::short(e["message"].as_str().unwrap_or("an error"), 120));
             }
@@ -5487,12 +5571,16 @@ pub fn serve_asks(dir: &Path, peers: &[String], input: impl BufRead, mut output:
     use serde_json::json;
     let mut asked = 0;
     for line in input.lines() {
-        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line?) else { continue };
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line?) else {
+            continue;
+        };
         let Some(id) = msg.get("id").cloned() else { continue }; // a notification: nothing to answer
         let result = match msg["method"].as_str().unwrap_or("") {
-            "initialize" => Ok(json!({"protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2024-11-05"),
+            "initialize" => Ok(
+                json!({"protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2024-11-05"),
                                       "capabilities": {"tools": {}},
-                                      "serverInfo": {"name": "ringo", "version": env!("CARGO_PKG_VERSION")}})),
+                                      "serverInfo": {"name": "ringo", "version": env!("CARGO_PKG_VERSION")}}),
+            ),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({"tools": [{
                 "name": "ask_agent",
@@ -5504,9 +5592,14 @@ pub fn serve_asks(dir: &Path, peers: &[String], input: impl BufRead, mut output:
                                 "properties": {"agent": {"type": "string", "enum": peers}, "question": {"type": "string"}}}}]})),
             "tools/call" => {
                 let args = &msg["params"]["arguments"];
-                let said = match (msg["params"]["name"].as_str(), args["agent"].as_str(), args["question"].as_str()) {
-                    (Some("ask_agent"), Some(agent), Some(question)) if !question.trim().is_empty() =>
-                        ask(&dir.join("asks"), &mut asked, agent, question),
+                let said = match (
+                    msg["params"]["name"].as_str(),
+                    args["agent"].as_str(),
+                    args["question"].as_str(),
+                ) {
+                    (Some("ask_agent"), Some(agent), Some(question)) if !question.trim().is_empty() => {
+                        ask(&dir.join("asks"), &mut asked, agent, question)
+                    }
                     _ => Err("ask_agent takes an agent and a question".to_string()),
                 };
                 let failed = said.is_err();
@@ -5530,12 +5623,19 @@ fn ask(asks: &Path, asked: &mut usize, agent: &str, question: &str) -> Result<St
     private_dir(asks)?;
     let n = *asked + 1;
     let (file, part) = (asks.join(format!("{n}.json")), asks.join(format!("{n}.part")));
-    fs::write(&part, serde_json::json!({"agent": agent, "question": question}).to_string())
-        .and_then(|_| fs::rename(&part, &file)).map_err(|e| format!("the ask could not be written: {e}"))?;
+    fs::write(
+        &part,
+        serde_json::json!({"agent": agent, "question": question}).to_string(),
+    )
+    .and_then(|_| fs::rename(&part, &file))
+    .map_err(|e| format!("the ask could not be written: {e}"))?;
     *asked = n;
     let (answer, until) = (asks.join(format!("{n}.answer")), Instant::now() + ASK_WAIT);
     loop {
-        if let Some(v) = fs::read(&answer).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) {
+        if let Some(v) = fs::read(&answer)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        {
             let text = v["text"].as_str().unwrap_or("").to_string();
             return if v["ok"] == true { Ok(text) } else { Err(text) };
         }
@@ -5549,7 +5649,8 @@ fn ask(asks: &Path, asked: &mut usize, agent: &str, question: &str) -> Result<St
 /// An ask's answer, written whole and renamed into place, so the server never reads half of one.
 fn answer_ask(file: &Path, ok: bool, text: &str) {
     let part = file.with_extension("answer.part");
-    let _ = fs::write(&part, serde_json::json!({"ok": ok, "text": text}).to_string()).and_then(|_| fs::rename(&part, file));
+    let _ =
+        fs::write(&part, serde_json::json!({"ok": ok, "text": text}).to_string()).and_then(|_| fs::rename(&part, file));
 }
 
 /// A model an agent's plan offers: the name its program takes, what its maker says of it, and whether it is the one
@@ -5569,7 +5670,9 @@ pub fn takes_model(agent: Agent) -> bool {
 
 /// A model's name as it can go to an agent's program: one word of letters, digits and `. _ - : / [ ]`.
 pub fn valid_model(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 80 && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-:/[]".contains(c))
+    !name.is_empty()
+        && name.len() <= 80
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-:/[]".contains(c))
         && !name.starts_with('-')
 }
 
@@ -5580,13 +5683,24 @@ pub fn models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
         return Err("has no list of its models to read".into());
     }
     let mut cmd = Command::new(program);
-    cmd.args(["app-server", "-c", "forced_login_method=\"chatgpt\"", "-c", "model_provider=\"openai\"",
-              "-c", "analytics.enabled=false"]);
+    cmd.args([
+        "app-server",
+        "-c",
+        "forced_login_method=\"chatgpt\"",
+        "-c",
+        "model_provider=\"openai\"",
+        "-c",
+        "analytics.enabled=false",
+    ]);
     let hello = serde_json::json!({"id": 1, "method": "initialize",
                                    "params": {"clientInfo": {"name": "ringo", "version": env!("CARGO_PKG_VERSION")}}});
     let ask = serde_json::json!({"id": 2, "method": "model/list", "params": {}});
-    let v = ask_once(cmd, &[hello, serde_json::json!({"method": "initialized"}), ask], |v| v["id"] == 2,
-                     Duration::from_secs(15))?;
+    let v = ask_once(
+        cmd,
+        &[hello, serde_json::json!({"method": "initialized"}), ask],
+        |v| v["id"] == 2,
+        Duration::from_secs(15),
+    )?;
     if let Some(e) = v.get("error") {
         return Err(parse::short(e["message"].as_str().unwrap_or("an error"), 120));
     }
@@ -5595,10 +5709,18 @@ pub fn models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
 
 /// Codex's `model/list` answer (codex-cli 0.167.0): the models it shows, the default first as it sends them.
 pub fn codex_models(r: &serde_json::Value) -> Vec<Model> {
-    r["data"].as_array().into_iter().flatten().filter(|m| m["hidden"] != true)
-        .filter_map(|m| Some(Model { name: m["model"].as_str().or(m["id"].as_str())?.to_string(),
-                                     what: m["description"].as_str().unwrap_or("").to_string(),
-                                     default: m["isDefault"] == true }))
+    r["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["hidden"] != true)
+        .filter_map(|m| {
+            Some(Model {
+                name: m["model"].as_str().or(m["id"].as_str())?.to_string(),
+                what: m["description"].as_str().unwrap_or("").to_string(),
+                default: m["isDefault"] == true,
+            })
+        })
         .collect()
 }
 
@@ -5612,24 +5734,44 @@ fn claude_window(kind: &str) -> String {
 
 /// Claude Code's `get_usage` answer (2.1.316): `rate_limits.limits` as its /usage shows them, else the two windows.
 pub fn claude_plan(r: &serde_json::Value) -> Plan {
-    let mut plan = Plan { name: r["subscription_type"].as_str().unwrap_or("").to_string(), ..Plan::default() };
-    let limits = r.pointer("/rate_limits/limits").and_then(|l| l.as_array()).cloned().unwrap_or_default();
+    let mut plan = Plan {
+        name: r["subscription_type"].as_str().unwrap_or("").to_string(),
+        ..Plan::default()
+    };
+    let limits = r
+        .pointer("/rate_limits/limits")
+        .and_then(|l| l.as_array())
+        .cloned()
+        .unwrap_or_default();
     // A window with no figure for how much is used is left out (here and in the readers below): shown as 0% it would
     // read as a limit with all of its room left.
     for l in &limits {
         if let Some(percent) = l["percent"].as_f64() {
-            plan.windows.push(Window { name: claude_window(l["kind"].as_str().unwrap_or("")), percent,
-                                       resets: l["resets_at"].as_str().and_then(iso_secs) });
+            plan.windows.push(Window {
+                name: claude_window(l["kind"].as_str().unwrap_or("")),
+                percent,
+                resets: l["resets_at"].as_str().and_then(iso_secs),
+            });
         }
     }
     if limits.is_empty() {
         for key in ["five_hour", "seven_day"] {
-            if let Some((w, percent)) = r["rate_limits"].get(key).and_then(|w| Some((w, w["utilization"].as_f64()?))) {
-                plan.windows.push(Window { name: claude_window(key), percent, resets: w["resets_at"].as_str().and_then(iso_secs) });
+            if let Some((w, percent)) = r["rate_limits"]
+                .get(key)
+                .and_then(|w| Some((w, w["utilization"].as_f64()?)))
+            {
+                plan.windows.push(Window {
+                    name: claude_window(key),
+                    percent,
+                    resets: w["resets_at"].as_str().and_then(iso_secs),
+                });
             }
         }
     }
-    if r.pointer("/rate_limits/extra_usage/is_enabled").and_then(|b| b.as_bool()) == Some(true) {
+    if r.pointer("/rate_limits/extra_usage/is_enabled")
+        .and_then(|b| b.as_bool())
+        == Some(true)
+    {
         plan.notes.push("extra usage is on".into());
     }
     plan
@@ -5639,9 +5781,15 @@ pub fn claude_plan(r: &serde_json::Value) -> Plan {
 pub fn claude_plan_from_event(info: &serde_json::Value) -> Plan {
     let mut plan = Plan::default();
     for key in ["five_hour", "seven_day"] {
-        let window = info.pointer(&format!("/unifiedWindows/{key}")).and_then(|w| Some((w, w["utilization"].as_f64()?)));
+        let window = info
+            .pointer(&format!("/unifiedWindows/{key}"))
+            .and_then(|w| Some((w, w["utilization"].as_f64()?)));
         if let Some((w, used)) = window {
-            plan.windows.push(Window { name: claude_window(key), percent: used * 100.0, resets: w["resetsAt"].as_u64() });
+            plan.windows.push(Window {
+                name: claude_window(key),
+                percent: used * 100.0,
+                resets: w["resetsAt"].as_u64(),
+            });
         }
     }
     plan
@@ -5657,10 +5805,15 @@ pub fn codex_plan(r: &serde_json::Value) -> Plan {
         None if r["rateLimits"]["limitId"].as_str().is_some_and(|id| id != "codex") => return Plan::default(),
         None => &r["rateLimits"],
     };
-    let mut plan = Plan { name: limits["planType"].as_str().unwrap_or("").to_string(), ..Plan::default() };
+    let mut plan = Plan {
+        name: limits["planType"].as_str().unwrap_or("").to_string(),
+        ..Plan::default()
+    };
     for key in ["primary", "secondary"] {
         let w = &limits[key];
-        let Some(percent) = w["usedPercent"].as_f64() else { continue };
+        let Some(percent) = w["usedPercent"].as_f64() else {
+            continue;
+        };
         let name = match w["windowDurationMins"].as_u64() {
             Some(300) => "5 hours".to_string(),
             Some(10_080) => "week".to_string(),
@@ -5668,25 +5821,43 @@ pub fn codex_plan(r: &serde_json::Value) -> Plan {
             Some(m) => format!("{} hours", m / 60),
             None => key.to_string(),
         };
-        plan.windows.push(Window { name, percent, resets: w["resetsAt"].as_u64() });
+        plan.windows.push(Window {
+            name,
+            percent,
+            resets: w["resetsAt"].as_u64(),
+        });
     }
-    if let Some(n) = r.pointer("/rateLimitResetCredits/availableCount").and_then(|n| n.as_u64()).filter(|n| *n > 0) {
-        plan.notes.push(format!("{n} full reset{} left", if n == 1 { "" } else { "s" }));
+    if let Some(n) = r
+        .pointer("/rateLimitResetCredits/availableCount")
+        .and_then(|n| n.as_u64())
+        .filter(|n| *n > 0)
+    {
+        plan.notes
+            .push(format!("{n} full reset{} left", if n == 1 { "" } else { "s" }));
     }
     let credits = &limits["credits"];
     if credits["unlimited"] == true {
         plan.notes.push("credits unlimited".into());
-    } else if credits["hasCredits"] == true && let Some(balance) = credits["balance"].as_str() {
+    } else if credits["hasCredits"] == true
+        && let Some(balance) = credits["balance"].as_str()
+    {
         plan.notes.push(format!("credits balance {balance}"));
     }
     // a spend limit the account's owner set: how much of it is used, and when it starts over
     let spend = &limits["individualLimit"];
     if let (Some(used), Some(limit)) = (spend["used"].as_str(), spend["limit"].as_str()) {
         let now = limits::unix_now();
-        let ends = spend["resetsAt"].as_u64().filter(|r| *r > now)
-            .map(|r| format!(", starts over {}", limits::fmt_reset(r, now, limits::local_offset(now)))).unwrap_or_default();
-        let left = spend["remainingPercent"].as_i64().map(|p| format!(", {p}% left")).unwrap_or_default();
-        plan.notes.push(format!("spend limit {used} of {limit} used{left}{ends}"));
+        let ends = spend["resetsAt"]
+            .as_u64()
+            .filter(|r| *r > now)
+            .map(|r| format!(", starts over {}", limits::fmt_reset(r, now, limits::local_offset(now))))
+            .unwrap_or_default();
+        let left = spend["remainingPercent"]
+            .as_i64()
+            .map(|p| format!(", {p}% left"))
+            .unwrap_or_default();
+        plan.notes
+            .push(format!("spend limit {used} of {limit} used{left}{ends}"));
     }
     if limits["spendControlReached"] == true {
         plan.notes.push("spend limit reached".into());
@@ -5704,18 +5875,39 @@ mod tests {
     #[test]
     fn a_failed_exit_names_its_code_or_signal_and_why_and_a_stated_reason_wins() {
         use std::os::unix::process::ExitStatusExt;
-        let (one, killed, ok) = (std::process::ExitStatus::from_raw(1 << 8), std::process::ExitStatus::from_raw(9),
-                                 std::process::ExitStatus::from_raw(0));
+        let (one, killed, ok) = (
+            std::process::ExitStatus::from_raw(1 << 8),
+            std::process::ExitStatus::from_raw(9),
+            std::process::ExitStatus::from_raw(0),
+        );
         let trace = "Error: boom\n    at x (y.js:1:1)\n";
         assert_eq!(super::exit_reason(&one, trace), "exit 1: Error: boom");
         assert_eq!(super::exit_reason(&one, ""), "exit 1");
         assert_eq!(super::exit_reason(&killed, ""), "ended by signal 9");
         let short = |stated, exit| super::stopped_short("no result event".into(), stated, exit, || trace.to_string());
-        assert_eq!(short(false, Some(&one)), "exit 1: Error: boom", "the cause, not the symptom");
-        assert_eq!(short(true, Some(&one)), "no result event", "a reason the stream stated is kept");
-        assert_eq!(short(false, Some(&ok)), "no result event", "a clean exit says nothing more");
-        assert_eq!(short(false, None), "no result event", "an exit Ringo caused says nothing about the turn");
-        let unread = super::stopped_short("no result event".into(), true, Some(&one), || panic!("stderr read for nothing"));
+        assert_eq!(
+            short(false, Some(&one)),
+            "exit 1: Error: boom",
+            "the cause, not the symptom"
+        );
+        assert_eq!(
+            short(true, Some(&one)),
+            "no result event",
+            "a reason the stream stated is kept"
+        );
+        assert_eq!(
+            short(false, Some(&ok)),
+            "no result event",
+            "a clean exit says nothing more"
+        );
+        assert_eq!(
+            short(false, None),
+            "no result event",
+            "an exit Ringo caused says nothing about the turn"
+        );
+        let unread = super::stopped_short("no result event".into(), true, Some(&one), || {
+            panic!("stderr read for nothing")
+        });
         assert_eq!(unread, "no result event");
     }
 
@@ -5724,9 +5916,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ringo-stderr-tail-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("stderr.txt");
-        fs::write(&path, format!("{}\nError: the real reason\n", "noise line\n".repeat(20_000))).unwrap();
+        fs::write(
+            &path,
+            format!("{}\nError: the real reason\n", "noise line\n".repeat(20_000)),
+        )
+        .unwrap();
         let tail = super::stderr_tail(&path);
-        assert!(tail.len() <= 64 * 1024 && tail.starts_with("noise line\n") && tail.ends_with("Error: the real reason\n"));
+        assert!(
+            tail.len() <= 64 * 1024 && tail.starts_with("noise line\n") && tail.ends_with("Error: the real reason\n")
+        );
         // a window that starts exactly at a line keeps that line
         let line = "Error: starts the window\n";
         let rest = "x".repeat(64 * 1024 - line.len());
@@ -5744,8 +5942,13 @@ mod tests {
         #[derive(Clone, Default)]
         struct Shared(Rc<RefCell<Vec<u8>>>);
         impl Write for Shared {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.borrow_mut().extend_from_slice(b); Ok(b.len()) }
-            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
         let buf = Shared::default();
         let cap = 40 + EVENTS_LOG_MARKER.len() as u64 + 1;
@@ -5762,17 +5965,27 @@ mod tests {
     #[test]
     fn delivery_needs_model_activity_not_just_a_created_turn() {
         // A created turn or session identifies the conversation; it does not prove the model received anything.
-        assert!(!note_acknowledges_delivery(&Note::Turn { thread: "t".into(), turn: "u".into() }));
+        assert!(!note_acknowledges_delivery(&Note::Turn {
+            thread: "t".into(),
+            turn: "u".into()
+        }));
         assert!(!note_acknowledges_delivery(&Note::Session("t".into())));
         // A usage report is not delivery by itself: the token accounting acknowledges only what this turn added,
         // because a resumed thread repeats its earlier total.
         assert!(!note_acknowledges_delivery(&Note::Live(Tokens::default())));
         assert!(!note_acknowledges_delivery(&Note::Tokens(Tokens::default())));
-        let used = Tokens { input: 12, output: 3, ..Tokens::default() };
+        let used = Tokens {
+            input: 12,
+            output: 3,
+            ..Tokens::default()
+        };
         assert!(!note_acknowledges_delivery(&Note::Live(used)));
         assert!(!note_acknowledges_delivery(&Note::TokensSoFar(used)));
         assert!(note_acknowledges_delivery(&Note::Step("$ ls".into())));
-        assert!(note_acknowledges_delivery(&Note::Looked { kind: "read", text: "read f".into() }));
+        assert!(note_acknowledges_delivery(&Note::Looked {
+            kind: "read",
+            text: "read f".into()
+        }));
         assert!(note_acknowledges_delivery(&Note::Partial("some".into())));
         assert!(note_acknowledges_delivery(&Note::Reply("done".into())));
     }
@@ -5793,7 +6006,14 @@ mod tests {
         s.handoff_at = 0;
         s.context.insert(agent, 1_000_000);
         s.threads.insert(agent, "thread-1".into());
-        s.usage_so_far.insert((agent, "thread-1".into()), Tokens { input: 11, output: 7, ..Tokens::default() });
+        s.usage_so_far.insert(
+            (agent, "thread-1".into()),
+            Tokens {
+                input: 11,
+                output: 7,
+                ..Tokens::default()
+            },
+        );
         let error = s.launch_agent(agent, false, "the owner's message").unwrap_err();
         assert!(error.contains("context budget"), "{error}");
         // The conversation is back for a retry, and the job did not stay Running.
@@ -5807,11 +6027,15 @@ mod tests {
     fn a_spawn_setup_failure_marks_the_job_failed_instead_of_leaving_it_running() {
         let mut s = record_session();
         let agent = Agent::from_name("codex").unwrap();
-        let id = s.new_job(Kind::Agent { agent, write: false }, "a turn that cannot start").unwrap();
+        let id = s
+            .new_job(Kind::Agent { agent, write: false }, "a turn that cannot start")
+            .unwrap();
         // stderr.txt cannot be created: a directory occupies its path (a full disk fails the same way). No child
         // will exist to end this job, so it must not stay Running: the next turn would be refused as busy.
         fs::create_dir(s.jobs[id - 1].dir.join("stderr.txt")).unwrap();
-        let error = s.spawn(id, Command::new("true"), Parser::new(Style::Plain), None, None).unwrap_err();
+        let error = s
+            .spawn(id, Command::new("true"), Parser::new(Style::Plain), None, None)
+            .unwrap_err();
         assert!(error.contains("true"), "{error}");
         assert!(matches!(s.jobs[id - 1].status, Status::Failed(_)));
         assert!(!s.jobs[id - 1].running());
@@ -5823,7 +6047,9 @@ mod tests {
     fn an_oversized_frame_fails_the_turn_closed() {
         let mut s = record_session();
         let agent = Agent::from_name("claude").unwrap();
-        let id = s.new_job(Kind::Agent { agent, write: false }, "a runaway stream").unwrap();
+        let id = s
+            .new_job(Kind::Agent { agent, write: false }, "a runaway stream")
+            .unwrap();
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "head -c 20000000 /dev/zero | tr '\\0' a; sleep 30"]);
         s.spawn(id, cmd, Parser::new(Style::Claude), None, None).unwrap();
@@ -5843,7 +6069,11 @@ mod tests {
         use std::ffi::OsStr;
         assert!(wsl_from(Some(OsStr::new("Ubuntu-22.04")), false, None));
         assert!(wsl_from(None, true, None));
-        assert!(wsl_from(None, false, Some("Linux version 5.15.167.4-microsoft-standard-WSL2")));
+        assert!(wsl_from(
+            None,
+            false,
+            Some("Linux version 5.15.167.4-microsoft-standard-WSL2")
+        ));
         assert!(wsl_from(None, false, Some("Linux version 4.4.0-19041-Microsoft")));
         assert!(!wsl_from(None, false, Some("Linux version 6.6.0 (gcc)")));
         assert!(!wsl_from(None, false, None)); // plain Linux: no variable, no microsoft in /proc/version
@@ -5880,11 +6110,18 @@ mod tests {
             Start-Sleep -Seconds 60
         "#;
         for pipeline in [false, true] {
-            let mut parent = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", script])
-                .creation_flags(0x0800_0200).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
-                .spawn().expect("spawn the parent");
+            let mut parent = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .creation_flags(0x0800_0200)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn the parent");
             let mut line = String::new();
-            BufReader::new(parent.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            BufReader::new(parent.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
             let pid: u32 = line.trim().parse().expect("parent reports its live descendant's PID");
             // SAFETY: requests only a synchronization handle to the known live descendant, with no inheritance.
             let raw = unsafe { OpenProcess(0x0010_0000, 0, pid) }; // SYNCHRONIZE
@@ -5896,23 +6133,38 @@ mod tests {
             let returned = started.elapsed();
             // SAFETY: both handles remain owned and valid for these bounded waits. WAIT_OBJECT_0 is zero.
             let (parent_ended, descendant_ended) = unsafe {
-                (WaitForSingleObject(parent.as_raw_handle(), 10_000) == 0,
-                 WaitForSingleObject(descendant.as_raw_handle(), 10_000) == 0)
+                (
+                    WaitForSingleObject(parent.as_raw_handle(), 10_000) == 0,
+                    WaitForSingleObject(descendant.as_raw_handle(), 10_000) == 0,
+                )
             };
             // Clean up even if the regression returns: taskkill the parent tree, then the descendant by PID.
             for remaining in [parent.id(), pid] {
-                let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &remaining.to_string()])
-                    .creation_flags(0x0800_0000).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                let _ = Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &remaining.to_string()])
+                    .creation_flags(0x0800_0000)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
             }
             let _ = parent.wait();
-            assert!(returned < Duration::from_secs(1), "stop_group blocked the caller for {returned:?}");
-            assert!(parent_ended && descendant_ended, "both parent and descendant must stop before the 60 s grace");
+            assert!(
+                returned < Duration::from_secs(1),
+                "stop_group blocked the caller for {returned:?}"
+            );
+            assert!(
+                parent_ended && descendant_ended,
+                "both parent and descendant must stop before the 60 s grace"
+            );
         }
     }
 
     #[test]
     fn a_carried_record_keeps_its_newest_whole_lines() {
-        let record = format!("{}\n#1 · the owner to claude: é\nclaude: done\n#2 · the owner to codex: ü\ncodex: done\n", "old ".repeat(50));
+        let record = format!(
+            "{}\n#1 · the owner to claude: é\nclaude: done\n#2 · the owner to codex: ü\ncodex: done\n",
+            "old ".repeat(50)
+        );
         let record = record.as_str();
         assert_eq!(newest(record, record.len()), record, "it fits");
         let marker = "(the earliest turns before the restart are cut)\n";
@@ -5930,7 +6182,11 @@ mod tests {
     /// Construct histories directly: no agents or providers, including when generating hundreds of turns.
     fn record_session() -> Session {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!("ringo-record-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
+        let path = std::env::temp_dir().join(format!(
+            "ringo-record-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
         fs::create_dir_all(&path).unwrap();
         // Exercise record diffs in a normal project repository; the outside-project undo store has a separate
         // Windows extended-path constraint that is unrelated to record sizing.
@@ -5977,20 +6233,41 @@ mod tests {
         let mut s = record_session();
         let agent = Agent::from_name("codex").unwrap();
         for n in 0..60 {
-            let task = if n == 0 { format!("ORIGINAL-REQUEST {}", "x".repeat(5000)) } else { format!("turn-{n}: {}", "界".repeat(700)) };
+            let task = if n == 0 {
+                format!("ORIGINAL-REQUEST {}", "x".repeat(5000))
+            } else {
+                format!("turn-{n}: {}", "界".repeat(700))
+            };
             let id = record_turn(&mut s, &task);
             s.jobs[id - 1].talk = true;
             fs::write(s.jobs[id - 1].dir.join("reply.md"), "r".repeat(3000)).unwrap();
         }
         let (inline, whole) = s.fresh_record(agent, &s.lane(agent, s.jobs.len() + 1), 0);
         assert!(inline.len() <= RECORD_BYTES, "{} bytes", inline.len());
-        assert!(inline.contains("#1 · the owner to codex: ORIGINAL-REQUEST"), "turn #1 is pinned");
-        let pin_end = inline.find("\n(#2 to #").expect("the notice follows the pin, naming #2 to #k");
+        assert!(
+            inline.contains("#1 · the owner to codex: ORIGINAL-REQUEST"),
+            "turn #1 is pinned"
+        );
+        let pin_end = inline
+            .find("\n(#2 to #")
+            .expect("the notice follows the pin, naming #2 to #k");
         assert!(inline[..pin_end].len() <= OWNER_PIN_BYTES + 64, "the pin is bounded");
         assert!(inline[..pin_end].contains("(the rest of #1 is in the whole record)"));
-        let k: usize = inline[pin_end..].split("to #").nth(1).unwrap().split(',').next().unwrap().parse().unwrap();
+        let k: usize = inline[pin_end..]
+            .split("to #")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
         assert!(inline.contains(&format!("#{}", k + 1)) && !inline.contains(&format!("#{k} · the owner")));
-        assert!(inline.contains(&format!(", {} earlier turns", k - 1)), "the count is #2..=#k: {}", &inline[pin_end..pin_end + 80]);
+        assert!(
+            inline.contains(&format!(", {} earlier turns", k - 1)),
+            "the count is #2..=#k: {}",
+            &inline[pin_end..pin_end + 80]
+        );
         assert!(inline.contains("turn-59:"));
         assert!(whole.contains(&"x".repeat(5000)), "the whole record keeps all of it");
     }
@@ -6016,7 +6293,11 @@ mod tests {
         fs::write(s.repo.join("large.txt"), "old\n").unwrap();
         git(&s.repo, &["add", "-A"]).unwrap();
         let before = git(&s.repo, &["write-tree"]).unwrap();
-        fs::write(s.repo.join("large.txt"), format!("{}\nEND-OF-DIFF\n", "🌍".repeat(30_000))).unwrap();
+        fs::write(
+            s.repo.join("large.txt"),
+            format!("{}\nEND-OF-DIFF\n", "🌍".repeat(30_000)),
+        )
+        .unwrap();
         git(&s.repo, &["add", "-A"]).unwrap();
         let after = git(&s.repo, &["write-tree"]).unwrap();
         let id = record_turn(&mut s, "keep this exact constraint");
@@ -6034,9 +6315,13 @@ mod tests {
             let (inline, _) = s.fresh_record(agent, &s.lane(agent, 2), usize::MAX);
             assert!(inline.len() <= RECORD_BYTES, "fresh: {} bytes", inline.len());
             assert!(inline.contains("keep this exact constraint"));
-            for (_, record) in s.carry() { assert!(record.len() <= RECORD_BYTES, "carry: {}", record.len()); }
+            for (_, record) in s.carry() {
+                assert!(record.len() <= RECORD_BYTES, "carry: {}", record.len());
+            }
             let records = s.carry_record();
-            for (_, _, record) in &records { assert!(record.len() <= RECORD_BYTES, "saved: {}", record.len()); }
+            for (_, _, record) in &records {
+                assert!(record.len() <= RECORD_BYTES, "saved: {}", record.len());
+            }
             s.resume(&[], &[], &records);
         }
     }
@@ -6047,10 +6332,18 @@ mod tests {
         let agent = Agent::from_name("codex").unwrap();
         // a selected task whose required state alone is far larger than the record (assignment 32 KiB, separately)
         let store = s.task_store().unwrap();
-        let mut task = store.create("anchor-create", &format!("objective {}", "目標🌍".repeat(3_000))).unwrap();
+        let mut task = store
+            .create("anchor-create", &format!("objective {}", "目標🌍".repeat(3_000)))
+            .unwrap();
         for n in 0..8 {
-            task = store.update(&task.id, task.revision, &format!("anchor-c{n}"),
-                                task::TaskUpdate::AddConstraint(format!("constraint-{n} {}", "制約🌍".repeat(2_000)))).unwrap();
+            task = store
+                .update(
+                    &task.id,
+                    task.revision,
+                    &format!("anchor-c{n}"),
+                    task::TaskUpdate::AddConstraint(format!("constraint-{n} {}", "制約🌍".repeat(2_000))),
+                )
+                .unwrap();
         }
         s.select_task(&task.id).unwrap();
         for n in 0..60 {
@@ -6065,12 +6358,22 @@ mod tests {
         for cap in [0, 20_000, usize::MAX] {
             let anchor = s.ground_truth_anchor(&s.lane(agent, last + 1));
             assert!(anchor.len() <= ANCHOR_BYTES, "anchor {} bytes", anchor.len());
-            assert!(anchor.contains(&format!("Task {} at revision {}", task.id, task.revision)), "{anchor}");
+            assert!(
+                anchor.contains(&format!("Task {} at revision {}", task.id, task.revision)),
+                "{anchor}"
+            );
             assert!(anchor.contains("RINGO TASK ASSIGNMENT"), "a clear pointer: {anchor}");
-            assert!(!anchor.contains("制約") && !anchor.contains("目標"), "the task's text is not copied into the anchor");
+            assert!(
+                !anchor.contains("制約") && !anchor.contains("目標"),
+                "the task's text is not copied into the anchor"
+            );
             assert!(anchor.contains("Last failure"), "{anchor}");
             let (inline, whole, _) = s.fresh_record_full(agent, &s.lane(agent, last + 1), cap);
-            assert!(inline.len() <= RECORD_BYTES, "cap {cap}: anchor + record are {} bytes", inline.len());
+            assert!(
+                inline.len() <= RECORD_BYTES,
+                "cap {cap}: anchor + record are {} bytes",
+                inline.len()
+            );
             assert!(inline.starts_with(&anchor) && whole.starts_with(&anchor));
             assert!(inline.contains("turn-59:"), "the newest turn is kept");
         }
@@ -6090,7 +6393,10 @@ mod tests {
     }
 
     fn two_paragraphs(tag: &str, second: usize) -> String {
-        format!("{tag} first paragraph.\n\n{tag} {} {tag}-LAST-PARAGRAPH", "x".repeat(second))
+        format!(
+            "{tag} first paragraph.\n\n{tag} {} {tag}-LAST-PARAGRAPH",
+            "x".repeat(second)
+        )
     }
 
     #[test]
@@ -6107,11 +6413,21 @@ mod tests {
         let prefix = "files read (newest first; re-open what you need, they may have changed since): ";
         // newest turn first, and within a turn the newest read first; a file read again counts where it was read last;
         // a changed file is listed with its turn, not here
-        assert!(inline.contains(&format!("\n{prefix}new.rs, shared.rs, mid.rs, old.rs\n")), "{inline}");
-        assert!(!inline.contains("read: "), "the inline record has no per-turn line: {inline}");
+        assert!(
+            inline.contains(&format!("\n{prefix}new.rs, shared.rs, mid.rs, old.rs\n")),
+            "{inline}"
+        );
+        assert!(
+            !inline.contains("read: "),
+            "the inline record has no per-turn line: {inline}"
+        );
         // each turn of the whole record says what it read, oldest first, nothing left out
-        assert!(whole.contains("read: old.rs, shared.rs, edited.rs\n") && whole.contains("read: mid.rs\n")
-                && whole.contains("read: shared.rs, new.rs\n"), "{whole}");
+        assert!(
+            whole.contains("read: old.rs, shared.rs, edited.rs\n")
+                && whole.contains("read: mid.rs\n")
+                && whole.contains("read: shared.rs, new.rs\n"),
+            "{whole}"
+        );
         assert!(!whole.contains("files read ("), "{whole}");
         // nothing read, nothing said
         let (mut lean, agent) = (record_session(), agent);
@@ -6129,7 +6445,10 @@ mod tests {
         s.jobs[0].read = (0..100).map(|n| format!("f{n:03}.rs")).collect();
         let (inline, whole) = s.record(&s.lane(agent, 2));
         let line = inline.lines().find(|l| l.starts_with("files read (")).unwrap();
-        assert!(line.contains(": f099.rs, f098.rs, ") && line.contains("f060.rs") && !line.contains("f059.rs"), "{line}");
+        assert!(
+            line.contains(": f099.rs, f098.rs, ") && line.contains("f060.rs") && !line.contains("f059.rs"),
+            "{line}"
+        );
         assert!(line.ends_with(" and 60 more (in the whole record)"), "{line}");
         assert!(whole.contains("f000.rs, f001.rs") && whole.contains("f099.rs\n"));
         // 3_000 bytes at most, stopping before the path that would cross it
@@ -6139,8 +6458,14 @@ mod tests {
         assert!(line.len() <= 3_000, "{} bytes", line.len());
         let shown = line.matches(".rs").count();
         assert!((20..40).contains(&shown), "{shown} paths");
-        assert!(line.ends_with(&format!(" and {} more (in the whole record)", 100 - shown)), "{line}");
-        assert!(line.contains(&format!("-{:03}.rs", 100 - shown)) && !line.contains(&format!("-{:03}.rs", 99 - shown)), "{line}");
+        assert!(
+            line.ends_with(&format!(" and {} more (in the whole record)", 100 - shown)),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!("-{:03}.rs", 100 - shown)) && !line.contains(&format!("-{:03}.rs", 99 - shown)),
+            "{line}"
+        );
         // a record with no room left for it goes without it, and stays inside its budget: ten whole turns sized so
         // the space left runs from a few hundred bytes down to the 128 the turns leave free, less than this line
         let long = format!("src/{}.rs", "d".repeat(200));
@@ -6160,7 +6485,11 @@ mod tests {
             if !inline.contains("#1 · the owner") {
                 break; // past here the oldest turn itself is left to the whole record
             }
-            if inline.contains("files read (") { present += 1 } else { absent += 1 }
+            if inline.contains("files read (") {
+                present += 1
+            } else {
+                absent += 1
+            }
         }
         assert!(absent > 0 && present > 0, "absent {absent}, present {present}");
     }
@@ -6190,14 +6519,24 @@ mod tests {
     fn a_cap_of_zero_is_the_lean_record_exactly() {
         let mut s = record_session();
         let agent = Agent::from_name("codex").unwrap();
-        reply_turns(&mut s, &[two_paragraphs("a", 800), two_paragraphs("b", 800), two_paragraphs("c", 800)]);
+        reply_turns(
+            &mut s,
+            &[
+                two_paragraphs("a", 800),
+                two_paragraphs("b", 800),
+                two_paragraphs("c", 800),
+            ],
+        );
         let turns = s.lane(agent, 4);
         let (lean, whole) = s.record(&turns);
         assert_eq!(s.record_with(&turns, 0), (lean.clone(), whole.clone()));
         // today's lean form, written out: older replies keep their first paragraph, the newest is whole
-        let expected = format!("#1 · the owner to codex: task-1\ncodex: a first paragraph.\n\n\
+        let expected = format!(
+            "#1 · the owner to codex: task-1\ncodex: a first paragraph.\n\n\
                                 #2 · the owner to codex: task-2\ncodex: b first paragraph.\n\n\
-                                #3 · the owner to codex: task-3\ncodex: {}\n", two_paragraphs("c", 800));
+                                #3 · the owner to codex: task-3\ncodex: {}\n",
+            two_paragraphs("c", 800)
+        );
         assert_eq!(lean, expected);
         assert!(!lean.contains("a-LAST-PARAGRAPH") && whole.contains("a-LAST-PARAGRAPH"));
         assert_eq!(s.fresh_record(agent, &turns, 0), (lean, whole));
@@ -6208,11 +6547,21 @@ mod tests {
         let mut s = record_session();
         let agent = Agent::from_name("codex").unwrap();
         // turn 2 has a long second paragraph, turn 1 a short one, turn 3 is the newest (whole already)
-        reply_turns(&mut s, &[two_paragraphs("a", 300), two_paragraphs("b", 2_000), two_paragraphs("c", 10)]);
+        reply_turns(
+            &mut s,
+            &[
+                two_paragraphs("a", 300),
+                two_paragraphs("b", 2_000),
+                two_paragraphs("c", 10),
+            ],
+        );
         let turns = s.lane(agent, 4);
         let (lean, whole) = s.record(&turns);
         let (rich, rich_whole) = s.record_with(&turns, 1_000_000);
-        assert!(rich.contains("a-LAST-PARAGRAPH") && rich.contains("b-LAST-PARAGRAPH") && rich.contains("c-LAST-PARAGRAPH"), "{rich}");
+        assert!(
+            rich.contains("a-LAST-PARAGRAPH") && rich.contains("b-LAST-PARAGRAPH") && rich.contains("c-LAST-PARAGRAPH"),
+            "{rich}"
+        );
         assert_eq!(rich_whole, whole, "the whole record does not depend on the cap");
         // the order of the turns and the newest turn are as they were
         assert!(rich.starts_with("#1 · ") && rich.find("#2 · ") < rich.find("#3 · "));
@@ -6220,12 +6569,18 @@ mod tests {
         // a cap that has room for the short upgrade only: the newest brief turn (#2) does not fit, #1 does
         let cap = lean.len() + 400;
         let small = s.record_with(&turns, cap).0;
-        assert!(small.contains("a-LAST-PARAGRAPH") && !small.contains("b-LAST-PARAGRAPH"), "{small}");
+        assert!(
+            small.contains("a-LAST-PARAGRAPH") && !small.contains("b-LAST-PARAGRAPH"),
+            "{small}"
+        );
         assert!(small.len() <= cap && small.len() > lean.len());
         // room for the long one, not both: the newest that fits is upgraded, the older stays brief
         let cap = lean.len() + 2_100;
         let small = s.record_with(&turns, cap).0;
-        assert!(small.contains("b-LAST-PARAGRAPH") && !small.contains("a-LAST-PARAGRAPH"), "{small}");
+        assert!(
+            small.contains("b-LAST-PARAGRAPH") && !small.contains("a-LAST-PARAGRAPH"),
+            "{small}"
+        );
         assert!(small.len() <= cap);
         // a cap the lean record already fills adds nothing
         assert_eq!(s.record_with(&turns, lean.len()).0, lean);
@@ -6239,7 +6594,11 @@ mod tests {
         fs::write(s.repo.join("big.txt"), "old\n").unwrap();
         git(&s.repo, &["add", "-A"]).unwrap();
         let before = git(&s.repo, &["write-tree"]).unwrap();
-        fs::write(s.repo.join("big.txt"), format!("{}\nEND-OF-DIFF\n", "diff-line\n".repeat(3_000))).unwrap();
+        fs::write(
+            s.repo.join("big.txt"),
+            format!("{}\nEND-OF-DIFF\n", "diff-line\n".repeat(3_000)),
+        )
+        .unwrap();
         git(&s.repo, &["add", "-A"]).unwrap();
         let after = git(&s.repo, &["write-tree"]).unwrap();
         // a few turns that fit lean but not all whole, with replies near their 6000-character form
@@ -6253,11 +6612,30 @@ mod tests {
         let lean = s.record(&turns).0;
         for cap in [0, 1_000, 20_000, 40_000, RECORD_BYTES - 128, RECORD_BYTES, usize::MAX] {
             let rich = s.record_with(&turns, cap).0;
-            assert!(rich.len() <= RECORD_BYTES && rich.len() >= lean.len(), "cap {cap}: {} bytes", rich.len());
-            assert!(rich.len() <= lean.len().max(cap.min(RECORD_BYTES - 128)), "cap {cap}: {} bytes", rich.len());
-            assert!(rich.contains("diff-line") && rich.contains("The change these turns made, as git shows it:"), "cap {cap}");
-            assert!(rich.contains("files read (newest first; re-open what you need, they may have changed since): src/a.rs\n"), "cap {cap}");
-            assert!(rich.find("files read (") < rich.find("The change these turns made"), "the line comes before the diff");
+            assert!(
+                rich.len() <= RECORD_BYTES && rich.len() >= lean.len(),
+                "cap {cap}: {} bytes",
+                rich.len()
+            );
+            assert!(
+                rich.len() <= lean.len().max(cap.min(RECORD_BYTES - 128)),
+                "cap {cap}: {} bytes",
+                rich.len()
+            );
+            assert!(
+                rich.contains("diff-line") && rich.contains("The change these turns made, as git shows it:"),
+                "cap {cap}"
+            );
+            assert!(
+                rich.contains(
+                    "files read (newest first; re-open what you need, they may have changed since): src/a.rs\n"
+                ),
+                "cap {cap}"
+            );
+            assert!(
+                rich.find("files read (") < rich.find("The change these turns made"),
+                "the line comes before the diff"
+            );
             assert!(rich.contains("#30 · "), "cap {cap}: the newest turn stays");
         }
         let rich = s.record_with(&turns, usize::MAX).0;
@@ -6267,7 +6645,11 @@ mod tests {
     #[test]
     fn the_cap_follows_the_cost_models_saving() {
         assert_eq!(record_cap(48_000, Some(13_000)), 4 * 13_125);
-        assert_eq!(record_cap(48_000, None), 4 * 9_000, "an unknown base is half the conversation");
+        assert_eq!(
+            record_cap(48_000, None),
+            4 * 9_000,
+            "an unknown base is half the conversation"
+        );
         assert_eq!(record_cap(10_000, Some(13_000)), 0, "no saving, no detail");
         assert_eq!(record_cap(0, None), 0);
         // half of the 0.75 x (fills - base) tokens a fresh start saves, in bytes
@@ -6277,8 +6659,10 @@ mod tests {
 
     #[test]
     fn a_fresh_start_of_a_thread_in_use_carries_the_older_replies_whole_as_the_cap_allows() {
-        for (mode, fills, base) in [(context_policy::Mode::Static, HANDOFF_AT + 6_000, None),
-                                    (context_policy::Mode::Adaptive, 56_000, Some(13_000))] {
+        for (mode, fills, base) in [
+            (context_policy::Mode::Static, HANDOFF_AT + 6_000, None),
+            (context_policy::Mode::Adaptive, 56_000, Some(13_000)),
+        ] {
             let (mut s, agent) = ctx_session("codex", fills);
             s.context_mode = mode;
             if let Some(base) = base {
@@ -6287,21 +6671,37 @@ mod tests {
             fs::write(s.jobs[0].dir.join("reply.md"), two_paragraphs("old", 2_000)).unwrap();
             ctx_turn(&mut s, agent, Status::Done, 5);
             s.jobs[0].read = vec!["src/old.rs".into()];
-            let id = s.new_job(Kind::Agent { agent, write: false }, "fix the failing tests").unwrap();
+            let id = s
+                .new_job(Kind::Agent { agent, write: false }, "fix the failing tests")
+                .unwrap();
             let mut resume = s.threads.get(&agent).cloned();
             let (text, note, _) = s.handoff(id, agent, &mut resume, "fix the failing tests").unwrap();
-            assert!(resume.is_none() && note.starts_with("handoff: codex starts fresh"), "{mode:?}: {note}");
-            assert!(text.contains("old-LAST-PARAGRAPH"), "{mode:?}: the older reply is whole: {text}");
-            assert!(text.contains("files read (newest first;") && text.contains("src/old.rs"), "{mode:?}: {text}");
+            assert!(
+                resume.is_none() && note.starts_with("handoff: codex starts fresh"),
+                "{mode:?}: {note}"
+            );
+            assert!(
+                text.contains("old-LAST-PARAGRAPH"),
+                "{mode:?}: the older reply is whole: {text}"
+            );
+            assert!(
+                text.contains("files read (newest first;") && text.contains("src/old.rs"),
+                "{mode:?}: {text}"
+            );
             // a cap of 0 (a brand-new conversation) gets the lean record
             let (mut s, agent) = ctx_session("codex", fills);
             fs::write(s.jobs[0].dir.join("reply.md"), two_paragraphs("old", 2_000)).unwrap();
             ctx_turn(&mut s, agent, Status::Done, 5);
             s.threads.remove(&agent);
-            let id = s.new_job(Kind::Agent { agent, write: false }, "fix the failing tests").unwrap();
+            let id = s
+                .new_job(Kind::Agent { agent, write: false }, "fix the failing tests")
+                .unwrap();
             let mut resume = None;
             let text = s.handoff(id, agent, &mut resume, "fix the failing tests").unwrap().0;
-            assert!(text.contains("old first paragraph.") && !text.contains("old-LAST-PARAGRAPH"), "{mode:?}: {text}");
+            assert!(
+                text.contains("old first paragraph.") && !text.contains("old-LAST-PARAGRAPH"),
+                "{mode:?}: {text}"
+            );
         }
         // a restart hands on the lean record and where the uncut one is (Ringo review: a rich one would cost the
         // next shell's oldest carried turns their room)
@@ -6309,9 +6709,14 @@ mod tests {
         fs::write(s.jobs[0].dir.join("reply.md"), two_paragraphs("old", 2_000)).unwrap();
         ctx_turn(&mut s, agent, Status::Done, 5);
         let records = s.carry_record();
-        assert!(records.iter().any(|(name, fills, record)| name == "codex" && *fills == 50_000
-            && record.contains("old first paragraph.") && !record.contains("old-LAST-PARAGRAPH")
-            && record.contains("(these turns uncut: ")), "{records:?}");
+        assert!(
+            records.iter().any(|(name, fills, record)| name == "codex"
+                && *fills == 50_000
+                && record.contains("old first paragraph.")
+                && !record.contains("old-LAST-PARAGRAPH")
+                && record.contains("(these turns uncut: ")),
+            "{records:?}"
+        );
     }
 
     #[test]
@@ -6321,32 +6726,64 @@ mod tests {
         // and the detail is added after it, within the cap less the text around the record.
         // With 2 calls a turn, warm, the margin binds too (Ringo review): 2 x saving must stay >= 32k.
         for calls in [5u32, 2] {
-        let (fills, base) = (48_000u64, 13_000u64);
-        let (mut s, agent) = ctx_session("codex", fills);
-        s.context_mode = context_policy::Mode::Adaptive;
-        s.bases.insert(agent, VecDeque::from([base]));
-        s.jobs[0].calls = calls;
-        for n in 0..30 {
-            let id = ctx_turn(&mut s, agent, Status::Done, calls);
-            fs::write(s.jobs[id - 1].dir.join("reply.md"), two_paragraphs(&format!("t{n}"), 3_000)).unwrap();
-        }
-        let id = s.new_job(Kind::Agent { agent, write: false }, "fix the failing tests").unwrap();
-        let mut resume = s.threads.get(&agent).cloned();
-        let (text, note, _) = s.handoff(id, agent, &mut resume, "fix the failing tests").unwrap();
-        let log: Vec<String> = s.jobs[id - 1].log.iter().cloned().collect();
-        assert!(resume.is_none() && note.starts_with("handoff: codex starts fresh"), "{note} {log:?}");
-        assert!(log.iter().any(|l| l.starts_with("ctx codex: fresh")), "{log:?}");
-        assert!(text.contains("t29-LAST-PARAGRAPH"), "the newest older reply is whole");
-        assert!(!text.contains("t0-LAST-PARAGRAPH"), "the cap stops the detail before the oldest");
-        // everything sent but the owner's message stays within the cap, so the decision holds on the rich size too
-        let sent = text.len() - "The owner's new message:\nfix the failing tests".len();
-        assert!(sent <= record_cap(fills, Some(base)), "{sent} bytes over {}", record_cap(fills, Some(base)));
-        let room = context_policy::record_room(fills, base, Some(calls as u64), false);
-        assert!(sent as u64 / 4 <= room, "calls {calls}: {} tokens over a room of {room}", sent / 4);
-        let rich = context_policy::Signals { fills, base: Some(base), record: Some(sent as u64 / 4), calls: Some(calls as u64),
-            idle_s: Some(0), ttl_s: context_policy::CODEX_TTL_S, previous_ended_badly: false, continuation: false,
-            fresh_last_turn: false };
-        assert_eq!(context_policy::decide(&rich, 48_000).action, context_policy::Action::Fresh, "calls {calls}: the text sent is fresh by the same rule");
+            let (fills, base) = (48_000u64, 13_000u64);
+            let (mut s, agent) = ctx_session("codex", fills);
+            s.context_mode = context_policy::Mode::Adaptive;
+            s.bases.insert(agent, VecDeque::from([base]));
+            s.jobs[0].calls = calls;
+            for n in 0..30 {
+                let id = ctx_turn(&mut s, agent, Status::Done, calls);
+                fs::write(
+                    s.jobs[id - 1].dir.join("reply.md"),
+                    two_paragraphs(&format!("t{n}"), 3_000),
+                )
+                .unwrap();
+            }
+            let id = s
+                .new_job(Kind::Agent { agent, write: false }, "fix the failing tests")
+                .unwrap();
+            let mut resume = s.threads.get(&agent).cloned();
+            let (text, note, _) = s.handoff(id, agent, &mut resume, "fix the failing tests").unwrap();
+            let log: Vec<String> = s.jobs[id - 1].log.iter().cloned().collect();
+            assert!(
+                resume.is_none() && note.starts_with("handoff: codex starts fresh"),
+                "{note} {log:?}"
+            );
+            assert!(log.iter().any(|l| l.starts_with("ctx codex: fresh")), "{log:?}");
+            assert!(text.contains("t29-LAST-PARAGRAPH"), "the newest older reply is whole");
+            assert!(
+                !text.contains("t0-LAST-PARAGRAPH"),
+                "the cap stops the detail before the oldest"
+            );
+            // everything sent but the owner's message stays within the cap, so the decision holds on the rich size too
+            let sent = text.len() - "The owner's new message:\nfix the failing tests".len();
+            assert!(
+                sent <= record_cap(fills, Some(base)),
+                "{sent} bytes over {}",
+                record_cap(fills, Some(base))
+            );
+            let room = context_policy::record_room(fills, base, Some(calls as u64), false);
+            assert!(
+                sent as u64 / 4 <= room,
+                "calls {calls}: {} tokens over a room of {room}",
+                sent / 4
+            );
+            let rich = context_policy::Signals {
+                fills,
+                base: Some(base),
+                record: Some(sent as u64 / 4),
+                calls: Some(calls as u64),
+                idle_s: Some(0),
+                ttl_s: context_policy::CODEX_TTL_S,
+                previous_ended_badly: false,
+                continuation: false,
+                fresh_last_turn: false,
+            };
+            assert_eq!(
+                context_policy::decide(&rich, 48_000).action,
+                context_policy::Action::Fresh,
+                "calls {calls}: the text sent is fresh by the same rule"
+            );
         }
     }
 
@@ -6384,22 +6821,46 @@ mod tests {
         assert!(!s.record_full(&s.lane(agent, 3), 0).2);
         s.jobs[0].read = vec!["a.rs".into()];
         // so is a brief older reply, even one whose cut paragraph begins "read: "
-        fs::write(s.jobs[0].dir.join("reply.md"), "Done.\n\nread: the config first, then the rest").unwrap();
+        fs::write(
+            s.jobs[0].dir.join("reply.md"),
+            "Done.\n\nread: the config first, then the rest",
+        )
+        .unwrap();
         assert!(!s.record_full(&s.lane(agent, 3), 0).2);
         // Ringo review 3: a newest turn whose every step is shown is whole, failed step in the middle or not
         fs::write(s.jobs[0].dir.join("reply.md"), "one").unwrap();
-        s.jobs[1].steps = vec!["$ cargo build".into(), format!("{}$ cargo test · exit 101", parse::FAILED), "$ cargo test".into()];
+        s.jobs[1].steps = vec![
+            "$ cargo build".into(),
+            format!("{}$ cargo test · exit 101", parse::FAILED),
+            "$ cargo test".into(),
+        ];
         let (inline, _, complete) = s.record_full(&s.lane(agent, 3), 0);
-        assert!(complete && inline.contains(&format!("$ cargo build | {}$ cargo test · exit 101 | $ cargo test", parse::FAILED)), "{inline}");
+        assert!(
+            complete
+                && inline.contains(&format!(
+                    "$ cargo build | {}$ cargo test · exit 101 | $ cargo test",
+                    parse::FAILED
+                )),
+            "{inline}"
+        );
         // and a file read past the 20 an edited line names is told as read (and must be, for the record to be whole)
         s.jobs[1].steps.clear();
         (s.jobs[1].before, s.jobs[1].after, s.jobs[1].changed) = (None, None, Vec::new());
         s.jobs[1].touched = (1..=25).map(|n| format!("f{n:02}.rs")).collect();
-        s.jobs[1].read = (21..=25).map(|n| format!("f{n:02}.rs")).chain(["f01.rs".to_string()]).collect();
+        s.jobs[1].read = (21..=25)
+            .map(|n| format!("f{n:02}.rs"))
+            .chain(["f01.rs".to_string()])
+            .collect();
         let (inline, _, complete) = s.record_full(&s.lane(agent, 3), 0);
         let line = inline.lines().find(|l| l.starts_with(READ_LINE_PREFIX)).unwrap();
-        assert!(line.contains("f25.rs") && line.contains("f21.rs") && !line.contains("f01.rs"), "{line}");
-        assert!(complete, "every file read is named, on the edited line or the files-read line");
+        assert!(
+            line.contains("f25.rs") && line.contains("f21.rs") && !line.contains("f01.rs"),
+            "{line}"
+        );
+        assert!(
+            complete,
+            "every file read is named, on the edited line or the files-read line"
+        );
         s.jobs[1].touched.clear();
         s.jobs[1].read = vec!["b.rs".into()];
         // and a files-read line left out for lack of room
@@ -6437,7 +6898,10 @@ mod tests {
         let agent = Agent::from_name("codex").unwrap();
         let replies: Vec<String> = (0..20).map(|n| two_paragraphs(&format!("r{n}"), 3_000)).collect();
         reply_turns(&mut s, &replies);
-        s.before.insert(agent, (0..3_000).map(|n| format!("PRE-RESTART owner line {n}\n")).collect());
+        s.before.insert(
+            agent,
+            (0..3_000).map(|n| format!("PRE-RESTART owner line {n}\n")).collect(),
+        );
         let turns = s.lane(agent, 21);
         let count = |text: &str| text.matches("PRE-RESTART").count();
         let (lean, _) = s.fresh_record(agent, &turns, 0);
@@ -6468,18 +6932,42 @@ mod tests {
             "extra_usage": {"is_enabled": false}}});
         let plan = claude_plan(&claude);
         assert_eq!(plan.name, "max");
-        assert_eq!(plan.windows, [Window { name: "5 hours".into(), percent: 5.0, resets: Some(1_793_593_800) },
-                                  Window { name: "week".into(), percent: 59.0, resets: iso_secs("2026-11-04T13:00:00+00:00") }]);
+        assert_eq!(
+            plan.windows,
+            [
+                Window {
+                    name: "5 hours".into(),
+                    percent: 5.0,
+                    resets: Some(1_793_593_800)
+                },
+                Window {
+                    name: "week".into(),
+                    percent: 59.0,
+                    resets: iso_secs("2026-11-04T13:00:00+00:00")
+                }
+            ]
+        );
         assert!(plan.notes.is_empty());
         // its own read of the plan failed: a success with no limits, which plan() turns into an error
-        assert!(claude_plan(&serde_json::json!({"subscription_type": "max", "rate_limits_available": true, "rate_limits": null}))
-            .windows.is_empty());
+        assert!(
+            claude_plan(
+                &serde_json::json!({"subscription_type": "max", "rate_limits_available": true, "rate_limits": null})
+            )
+            .windows
+            .is_empty()
+        );
         // a Claude turn's rate_limit_event: utilization as a fraction
         let event = serde_json::json!({"status": "allowed", "unifiedWindows": {
             "five_hour": {"utilization": 0.21, "resetsAt": 1_793_332_800u64}, "seven_day": {"utilization": 0.32, "resetsAt": 1_793_797_200u64}}});
         let plan = claude_plan_from_event(&event);
-        assert_eq!((plan.windows[0].name.as_str(), plan.windows[0].percent.round(), plan.windows[1].resets),
-                   ("5 hours", 21.0, Some(1_793_797_200)));
+        assert_eq!(
+            (
+                plan.windows[0].name.as_str(),
+                plan.windows[0].percent.round(),
+                plan.windows[1].resets
+            ),
+            ("5 hours", 21.0, Some(1_793_797_200))
+        );
         // codex-cli 0.166.0's account/rateLimits/read answer (trimmed)
         let codex = serde_json::json!({"rateLimits": {"limitId": "codex", "planType": "plus",
             "primary": {"usedPercent": 41, "windowDurationMins": 300, "resetsAt": 1_793_594_030u64},
@@ -6487,7 +6975,13 @@ mod tests {
             "rateLimitResetCredits": {"availableCount": 2, "credits": null}});
         let plan = codex_plan(&codex);
         assert_eq!(plan.name, "plus");
-        assert_eq!(plan.windows.iter().map(|w| (w.name.as_str(), w.percent)).collect::<Vec<_>>(), [("5 hours", 41.0), ("week", 34.0)]);
+        assert_eq!(
+            plan.windows
+                .iter()
+                .map(|w| (w.name.as_str(), w.percent))
+                .collect::<Vec<_>>(),
+            [("5 hours", 41.0), ("week", 34.0)]
+        );
         assert_eq!(plan.notes, ["2 full resets left"]);
         // codex-cli 0.170.0: the plan's own limit is `rateLimitsByLimitId.codex`, preferred over the older single
         // bucket `rateLimits`, which may be another limit's (a model's own, with its own windows)
@@ -6501,43 +6995,102 @@ mod tests {
                           "rateLimitReachedType": "workspace_member_credits_depleted", "spendControlReached": true}}});
         let plan = codex_plan(&keyed);
         assert_eq!(plan.name, "pro");
-        assert_eq!(plan.windows.iter().map(|w| (w.name.as_str(), w.percent)).collect::<Vec<_>>(), [("5 hours", 77.0), ("week", 12.0)]);
-        assert_eq!(plan.notes, ["credits balance 42.50", "spend limit 58 of 100 used, 42% left", "spend limit reached",
-                                "limit reached: workspace member credits depleted"]);
+        assert_eq!(
+            plan.windows
+                .iter()
+                .map(|w| (w.name.as_str(), w.percent))
+                .collect::<Vec<_>>(),
+            [("5 hours", 77.0), ("week", 12.0)]
+        );
+        assert_eq!(
+            plan.notes,
+            [
+                "credits balance 42.50",
+                "spend limit 58 of 100 used, 42% left",
+                "spend limit reached",
+                "limit reached: workspace member credits depleted"
+            ]
+        );
         // only another limit's bucket: no gauges, not the plan's
         let other = serde_json::json!({"rateLimits": {"limitId": "codex_bengalfox", "primary": {"usedPercent": 3, "windowDurationMins": 300}}});
         assert_eq!(codex_plan(&other), Plan::default());
         // unlimited credits; a bucket with no limitId at all is taken as the plan's, as before
-        let unlimited = codex_plan(&serde_json::json!({"rateLimits": {"credits": {"hasCredits": false, "unlimited": true},
-                                                                    "primary": {"usedPercent": 1, "windowDurationMins": 300}}}));
-        assert_eq!((unlimited.windows.len(), unlimited.notes.as_slice()), (1, &["credits unlimited".to_string()][..]));
+        let unlimited = codex_plan(
+            &serde_json::json!({"rateLimits": {"credits": {"hasCredits": false, "unlimited": true},
+                                                                    "primary": {"usedPercent": 1, "windowDurationMins": 300}}}),
+        );
+        assert_eq!(
+            (unlimited.windows.len(), unlimited.notes.as_slice()),
+            (1, &["credits unlimited".to_string()][..])
+        );
         // a window with no figure for how much is used is left out: unknown is not 0% used
         let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
-        assert_eq!(claude_plan(&json(r#"{"rate_limits": {"limits": [{"kind": "session"}, {"kind": "weekly_all", "percent": 59}]}}"#))
-                       .windows.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["week"]);
-        assert!(claude_plan(&json(r#"{"rate_limits": {"five_hour": {"resets_at": "2026-11-02T04:30:00+00:00"}}}"#)).windows.is_empty());
-        assert!(claude_plan_from_event(&json(r#"{"unifiedWindows": {"five_hour": {"resetsAt": 1793332800}}}"#)).windows.is_empty());
-        assert!(codex_plan(&json(r#"{"rateLimits": {"primary": {"usedPercent": null, "windowDurationMins": 300}}}"#)).windows.is_empty());
+        assert_eq!(
+            claude_plan(&json(
+                r#"{"rate_limits": {"limits": [{"kind": "session"}, {"kind": "weekly_all", "percent": 59}]}}"#
+            ))
+            .windows
+            .iter()
+            .map(|w| w.name.as_str())
+            .collect::<Vec<_>>(),
+            ["week"]
+        );
+        assert!(
+            claude_plan(&json(
+                r#"{"rate_limits": {"five_hour": {"resets_at": "2026-11-02T04:30:00+00:00"}}}"#
+            ))
+            .windows
+            .is_empty()
+        );
+        assert!(
+            claude_plan_from_event(&json(r#"{"unifiedWindows": {"five_hour": {"resetsAt": 1793332800}}}"#))
+                .windows
+                .is_empty()
+        );
+        assert!(
+            codex_plan(&json(
+                r#"{"rateLimits": {"primary": {"usedPercent": null, "windowDurationMins": 300}}}"#
+            ))
+            .windows
+            .is_empty()
+        );
     }
 
     #[test]
     fn the_undo_store_takes_only_a_small_folder() {
         let dir = std::env::temp_dir().join(format!("ringo-small-{}", std::process::id()));
         fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
-        for (name, text) in [("a.txt", "12345"), ("b.txt", "12345"), ("node_modules/pkg/x.js", "ignored"), ("c.pyc", "ignored")] {
+        for (name, text) in [
+            ("a.txt", "12345"),
+            ("b.txt", "12345"),
+            ("node_modules/pkg/x.js", "ignored"),
+            ("c.pyc", "ignored"),
+        ] {
             fs::write(dir.join(name), text).unwrap();
         }
-        assert_eq!(fits_store(&dir, 2, 10), Ok(()), "two files of five bytes; what the store ignores is not counted");
+        assert_eq!(
+            fits_store(&dir, 2, 10),
+            Ok(()),
+            "two files of five bytes; what the store ignores is not counted"
+        );
         assert!(fits_store(&dir, 1, 10).unwrap_err().contains("more than 1 files") && fits_store(&dir, 2, 9).is_err());
         // a git project inside: its files would be one link in the store, so the store is refused
         fs::create_dir_all(dir.join("CSC133/.git")).unwrap();
-        assert!(fits_store(&dir, 9, 99).unwrap_err().contains("CSC133 is a git project of its own"));
+        assert!(
+            fits_store(&dir, 9, 99)
+                .unwrap_err()
+                .contains("CSC133 is a git project of its own")
+        );
         // a relative state root (taken from the current folder) still names the same store from the folder
         let folder = dir.join("class");
         fs::create_dir_all(&folder).unwrap();
         let relative = Path::new("target").join(format!("ringo-relative-state-{}", std::process::id()));
         let store = undo_store(&relative, &resolved(&folder), Path::new("")).unwrap();
-        assert!(store.is_absolute() && store.join("HEAD").is_file(), "{}", store.display());
+        assert!(
+            store.is_absolute() && store.join("HEAD").is_file(),
+            "{}",
+            store.display()
+        );
         let _ = fs::remove_dir_all(&relative);
         let _ = fs::remove_dir_all(dir);
     }
@@ -6558,7 +7111,9 @@ mod tests {
     }
 
     fn ctx_turn(s: &mut Session, agent: Agent, status: Status, calls: u32) -> usize {
-        let id = s.new_job(Kind::Agent { agent, write: false }, "the earlier turn").unwrap();
+        let id = s
+            .new_job(Kind::Agent { agent, write: false }, "the earlier turn")
+            .unwrap();
         fs::write(s.jobs[id - 1].dir.join("reply.md"), "an earlier reply").unwrap();
         let job = &mut s.jobs[id - 1];
         job.status = status;
@@ -6576,7 +7131,10 @@ mod tests {
         assert_eq!(s.jobs.len(), jobs + 1, "the decision starts no job and calls no model");
         let job = &mut s.jobs[id - 1]; // it ends, a turn behind the next
         (job.status, job.calls, job.elapsed) = (Status::Done, 5, Some(Duration::from_secs(1)));
-        (resume.is_none(), s.jobs[id - 1].log.iter().cloned().collect::<Vec<_>>().join("\n"))
+        (
+            resume.is_none(),
+            s.jobs[id - 1].log.iter().cloned().collect::<Vec<_>>().join("\n"),
+        )
     }
 
     #[test]
@@ -6587,12 +7145,33 @@ mod tests {
         assert!(!ctx_next(&mut s, agent, "fix the failing tests").0);
         // the owner's own in-turn limit does not move it either
         let (mut s, agent) = ctx_session("codex", 35_000);
-        fs::write(s.codex_home.join("config.toml"), "model_auto_compact_token_limit = 40_000\n").unwrap();
+        fs::write(
+            s.codex_home.join("config.toml"),
+            "model_auto_compact_token_limit = 40_000\n",
+        )
+        .unwrap();
         assert_eq!(s.static_threshold(agent), HANDOFF_AT);
         assert!(!ctx_next(&mut s, agent, "fix the failing tests").0);
         // past handoff_at it starts fresh, as it always did
         let (mut s, agent) = ctx_session("codex", HANDOFF_AT + 1);
         assert!(ctx_next(&mut s, agent, "fix the failing tests").0);
+    }
+
+    #[test]
+    fn native_compaction_warnings_use_the_running_turns_policy() {
+        use context_policy::Compaction;
+        let mut s = record_session();
+        let agent = Agent::from_name("claude").unwrap();
+        let kind = Kind::Agent { agent, write: false };
+        s.set_compaction(Compaction::Adaptive);
+        let adaptive = s.new_job(kind.clone(), "adaptive turn").unwrap();
+        s.set_compaction(Compaction::Window(400_000));
+        let windowed = s.new_job(kind, "windowed turn").unwrap();
+        s.native_compacted(adaptive);
+        assert!(s.jobs[adaptive - 1].log.iter().any(|line| line.contains("warning:")));
+        s.set_compaction(Compaction::Adaptive);
+        s.native_compacted(windowed);
+        assert!(!s.jobs[windowed - 1].log.iter().any(|line| line.contains("warning:")));
     }
 
     #[test]
@@ -6602,9 +7181,15 @@ mod tests {
         assert!(s.handoff_pinned);
         assert_eq!(s.static_threshold(agent), 48_000);
         s.context.insert(agent, 40_000);
-        assert!(!ctx_next(&mut s, agent, "fix the failing tests").0, "40k is under the owner's 48k");
+        assert!(
+            !ctx_next(&mut s, agent, "fix the failing tests").0,
+            "40k is under the owner's 48k"
+        );
         s.context.insert(agent, 50_000);
-        assert!(ctx_next(&mut s, agent, "fix the failing tests").0, "50k is past the owner's 48k");
+        assert!(
+            ctx_next(&mut s, agent, "fix the failing tests").0,
+            "50k is past the owner's 48k"
+        );
         // a policy without handoff_at pins nothing
         s.set_turn_policy(turn_policy::TurnPolicy::from_json(&serde_json::json!({"instruction": "x"})).unwrap());
         assert!(!s.handoff_pinned);
@@ -6632,20 +7217,30 @@ mod tests {
         s.context_mode = context_policy::Mode::Adaptive;
         s.bases.insert(agent, VecDeque::from([13_000]));
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
-        assert!(fresh && log.contains("ctx codex: fresh — fills 56.0k base 13.0k record "), "{log}");
-        assert!(log.contains("calls~5") && log.contains("save~") && log.contains("idle 0m (warm)"), "{log}");
+        assert!(
+            fresh && log.contains("ctx codex: fresh — fills 56.0k base 13.0k record "),
+            "{log}"
+        );
+        assert!(
+            log.contains("calls~5") && log.contains("save~") && log.contains("idle 0m (warm)"),
+            "{log}"
+        );
         // a short turn behind a small conversation resumes, and the line says why
         let (mut s, agent) = ctx_session("codex", 30_000);
         s.jobs[0].calls = 1;
         s.context_mode = context_policy::Mode::Adaptive;
         s.bases.insert(agent, VecDeque::from([13_000]));
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
-        assert!(!fresh && log.contains("ctx codex: resume — fills 30.0k base 13.0k"), "{log}");
+        assert!(
+            !fresh && log.contains("ctx codex: resume — fills 30.0k base 13.0k"),
+            "{log}"
+        );
         // adaptive acts below the static threshold too: 40k, a long turn behind it, cold
         let (mut s, agent) = ctx_session("codex", 40_000);
         s.context_mode = context_policy::Mode::Adaptive;
         s.bases.insert(agent, VecDeque::from([13_000]));
-        if age(&mut s, 3 * 3600) { // a machine up for less than that cannot hold an Instant so old (Windows)
+        if age(&mut s, 3 * 3600) {
+            // a machine up for less than that cannot hold an Instant so old (Windows)
             let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
             assert!(fresh && log.contains("(cold)"), "{log}");
         }
@@ -6653,7 +7248,14 @@ mod tests {
         let (mut s, agent) = ctx_session("codex", HANDOFF_AT + 6_000);
         s.context_mode = context_policy::Mode::Adaptive;
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
-        assert!(fresh && log.contains(&format!("ctx codex: fresh — no base yet: static {}k", HANDOFF_AT / 1000)), "{log}");
+        assert!(
+            fresh
+                && log.contains(&format!(
+                    "ctx codex: fresh — no base yet: static {}k",
+                    HANDOFF_AT / 1000
+                )),
+            "{log}"
+        );
         // Claude too
         let (mut s, agent) = ctx_session("claude", 56_000);
         s.context_mode = context_policy::Mode::Adaptive;
@@ -6675,38 +7277,80 @@ mod tests {
         let (mut s, agent) = ctx_session("codex", 30_000);
         s.context_mode = context_policy::Mode::Adaptive;
         s.bases.insert(agent, VecDeque::from([13_000]));
-        let task = s.task_store().unwrap().create("estimate-create", &"o".repeat(28_000)).unwrap();
+        let task = s
+            .task_store()
+            .unwrap()
+            .create("estimate-create", &"o".repeat(28_000))
+            .unwrap();
         s.select_task(&task.id).unwrap();
         let store = task_assignment::AssignmentStore::new(&s.root, &task.repository).unwrap();
-        let full = store.prepare(&task, "codex", None, task_assignment::ContextPolicy::bounded()).unwrap().unwrap();
-        store.acknowledge(&task, "codex", "thread-1", &full.manifest.assignment_id).unwrap();
+        let full = store
+            .prepare(&task, "codex", None, task_assignment::ContextPolicy::bounded())
+            .unwrap()
+            .unwrap();
+        store
+            .acknowledge(&task, "codex", "thread-1", &full.manifest.assignment_id)
+            .unwrap();
         assert_eq!(s.assignment_extra(agent, Some("thread-1")), full.text.len());
-        assert_eq!(s.assignment_extra(agent, None), 0, "a new conversation gets the full assignment either way");
+        assert_eq!(
+            s.assignment_extra(agent, None),
+            0,
+            "a new conversation gets the full assignment either way"
+        );
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
         assert!(!fresh, "{log}");
-        assert!(log.contains(&format!("a fresh start also sends the full task assignment, {} bytes more", full.text.len())), "{log}");
+        assert!(
+            log.contains(&format!(
+                "a fresh start also sends the full task assignment, {} bytes more",
+                full.text.len()
+            )),
+            "{log}"
+        );
         // the verdict's record is the lean record plus the assignment's bytes / 4 (over 7k tokens here, not ~0.1k)
-        assert!(log.contains("ctx codex: resume — fills 30.0k base 13.0k record 7."), "{log}");
+        assert!(
+            log.contains("ctx codex: resume — fills 30.0k base 13.0k record 7."),
+            "{log}"
+        );
         // measuring persisted nothing and acknowledged nothing
-        assert_eq!(store.acknowledged(&task, "codex", "thread-1").unwrap(), Some(full.manifest.assignment_id.clone()));
+        assert_eq!(
+            store.acknowledged(&task, "codex", "thread-1").unwrap(),
+            Some(full.manifest.assignment_id.clone())
+        );
         // the static rule is unchanged by it: past handoff_at the turn starts fresh, the task selected or not
         let (mut s, agent) = ctx_session("codex", HANDOFF_AT + 1);
-        let task = s.task_store().unwrap().create("estimate-static", &"o".repeat(28_000)).unwrap();
+        let task = s
+            .task_store()
+            .unwrap()
+            .create("estimate-static", &"o".repeat(28_000))
+            .unwrap();
         s.select_task(&task.id).unwrap();
         assert!(ctx_next(&mut s, agent, "fix the failing tests").0);
     }
 
     #[test]
     fn adaptive_mode_keeps_the_guards() {
-        for (status, prompt, why) in [(Status::Cancelled, "fix the failing tests", "previous turn stopped or failed"),
-                                      (Status::Failed("x".into()), "fix the failing tests", "previous turn stopped or failed"),
-                                      (Status::Done, "continue", "owner continues")] {
+        for (status, prompt, why) in [
+            (
+                Status::Cancelled,
+                "fix the failing tests",
+                "previous turn stopped or failed",
+            ),
+            (
+                Status::Failed("x".into()),
+                "fix the failing tests",
+                "previous turn stopped or failed",
+            ),
+            (Status::Done, "continue", "owner continues"),
+        ] {
             let (mut s, agent) = ctx_session("codex", 120_000);
             s.context_mode = context_policy::Mode::Adaptive;
             s.bases.insert(agent, VecDeque::from([13_000]));
             s.jobs[0].status = status;
             let (fresh, log) = ctx_next(&mut s, agent, prompt);
-            assert!(!fresh && log.contains(&format!("ctx codex: resume — guard: {why}")), "{log}");
+            assert!(
+                !fresh && log.contains(&format!("ctx codex: resume — guard: {why}")),
+                "{log}"
+            );
         }
         // a fresh start does not follow a fresh start
         let (mut s, agent) = ctx_session("codex", 120_000);
@@ -6730,7 +7374,10 @@ mod tests {
         s.handoff_at = 96_000;
         s.handoff_pinned = true;
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
-        assert!(!fresh && log.contains("ctx claude: resume — owner handoff_at 96k"), "{log}");
+        assert!(
+            !fresh && log.contains("ctx claude: resume — owner handoff_at 96k"),
+            "{log}"
+        );
     }
 
     #[test]
@@ -6739,16 +7386,28 @@ mod tests {
         let (mut s, agent) = ctx_session("codex", HANDOFF_AT + 6_000);
         s.context_mode = context_policy::Mode::Off;
         s.handoff_pinned = true;
-        assert!(ctx_next(&mut s, agent, "fix the failing tests").0, "fills > pinned handoff_at");
+        assert!(
+            ctx_next(&mut s, agent, "fix the failing tests").0,
+            "fills > pinned handoff_at"
+        );
         // an evaluation arm's policy names adaptive with its own handoff_at: the cost model decides
         let (mut s, agent) = ctx_session("codex", 56_000);
-        s.set_turn_policy(turn_policy::TurnPolicy::from_json(&serde_json::json!({"handoff_at": 64000, "context": "adaptive"})).unwrap());
+        s.set_turn_policy(
+            turn_policy::TurnPolicy::from_json(&serde_json::json!({"handoff_at": 64000, "context": "adaptive"}))
+                .unwrap(),
+        );
         s.bases.insert(agent, VecDeque::from([13_000]));
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
-        assert!(fresh && log.contains("ctx codex: fresh — fills 56.0k base 13.0k"), "{log}");
+        assert!(
+            fresh && log.contains("ctx codex: fresh — fills 56.0k base 13.0k"),
+            "{log}"
+        );
         // without a base, the policy's number is the fallback
         let (mut s, agent) = ctx_session("codex", 56_000);
-        s.set_turn_policy(turn_policy::TurnPolicy::from_json(&serde_json::json!({"handoff_at": 64000, "context": "adaptive"})).unwrap());
+        s.set_turn_policy(
+            turn_policy::TurnPolicy::from_json(&serde_json::json!({"handoff_at": 64000, "context": "adaptive"}))
+                .unwrap(),
+        );
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
         assert!(!fresh && log.contains("no base yet: static 64k"), "{log}");
         assert!(turn_policy::TurnPolicy::from_json(&serde_json::json!({"context": "sometimes"})).is_err());
@@ -6772,7 +7431,11 @@ mod tests {
         s.context_note = Some("sometimes".into());
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
         assert!(fresh && log.contains("RINGO_CONTEXT=sometimes"), "{log}");
-        assert!(!ctx_next(&mut s, agent, "fix the failing tests").1.contains("RINGO_CONTEXT"));
+        assert!(
+            !ctx_next(&mut s, agent, "fix the failing tests")
+                .1
+                .contains("RINGO_CONTEXT")
+        );
     }
 
     #[test]
@@ -6783,7 +7446,10 @@ mod tests {
         s.bases.insert(agent, VecDeque::from([13_000]));
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
         assert!(!fresh, "the shadow never changes what the static rule did");
-        assert!(log.contains("ctx codex (shadow): adaptive would fresh — fills 50.0k base 13.0k"), "{log}");
+        assert!(
+            log.contains("ctx codex (shadow): adaptive would fresh — fills 50.0k base 13.0k"),
+            "{log}"
+        );
         // both say fresh
         let (mut s, agent) = ctx_session("codex", HANDOFF_AT + 6_000);
         s.context_mode = context_policy::Mode::Static;
@@ -6813,7 +7479,10 @@ mod tests {
     /// Makes the first job's turn `secs` older, when this machine's clock can hold such an Instant.
     fn age(s: &mut Session, secs: u64) -> bool {
         match s.jobs[0].started.checked_sub(Duration::from_secs(secs)) {
-            Some(t) => { s.jobs[0].started = t; true }
+            Some(t) => {
+                s.jobs[0].started = t;
+                true
+            }
             None => false,
         }
     }
@@ -6853,7 +7522,11 @@ mod tests {
     /// Like `ctx_session` but with a state folder of its own, so a finished job's usage.jsonl stays in the test.
     fn ledger_session(name: &str, fills: u64) -> (Session, Agent) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!("ringo-ledger-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
+        let path = std::env::temp_dir().join(format!(
+            "ringo-ledger-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
         let repo = path.join("repo");
         fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q"]).unwrap();
@@ -6878,13 +7551,20 @@ mod tests {
         let (s, _) = ledger_session("codex", 0);
         let path = s.root.join("usage.jsonl");
         let _ = fs::remove_file(&path);
-        let writers: Vec<_> = (0..8).map(|w| {
-            let path = path.clone();
-            thread::spawn(move || for n in 0..50 {
-                // a long row (past one pipe-sized write) is the one a plain writeln! could split
-                append_row(&path, &serde_json::json!({"at": n, "agent": format!("w{w}"), "pad": "x".repeat(6000)}));
+        let writers: Vec<_> = (0..8)
+            .map(|w| {
+                let path = path.clone();
+                thread::spawn(move || {
+                    for n in 0..50 {
+                        // a long row (past one pipe-sized write) is the one a plain writeln! could split
+                        append_row(
+                            &path,
+                            &serde_json::json!({"at": n, "agent": format!("w{w}"), "pad": "x".repeat(6000)}),
+                        );
+                    }
+                })
             })
-        }).collect();
+            .collect();
         for w in writers {
             w.join().unwrap();
         }
@@ -6904,7 +7584,15 @@ mod tests {
         s.say_awake(Some("could not keep the computer awake: powershell.exe exited".into()));
         assert!(s.awake_note.is_some(), "kept, with no job to say it to");
         let id = s.new_job(Kind::Ringo { command: "x".into() }, "next").unwrap();
-        assert!(s.job(id).unwrap().log.iter().any(|l| l.contains("powershell.exe exited")), "{:?}", s.job(id).unwrap().log);
+        assert!(
+            s.job(id)
+                .unwrap()
+                .log
+                .iter()
+                .any(|l| l.contains("powershell.exe exited")),
+            "{:?}",
+            s.job(id).unwrap().log
+        );
         assert!(s.awake_note.is_none(), "said once");
         // with a job running it goes straight to that job
         s.say_awake(Some("second".into()));
@@ -6919,7 +7607,10 @@ mod tests {
         let mut bytes = format!("{{\"at\":{now},\"agent\":\"codex\",\"input\":5,\"output\":1}}\n").into_bytes();
         bytes.extend_from_slice(b"{\"at\":1,\"agent\":\"x\xff\xfe\"}\n"); // lossy: still a row, with replacement characters
         bytes.extend_from_slice(b"\xff\xfe not json\n");
-        bytes.extend_from_slice(format!("{{\"at\":{now},\"agent\":\"codex\",\"input\":2,\"output\":1,\"limit\":{{\"kind\":\"usage\"}}}}\n").as_bytes());
+        bytes.extend_from_slice(
+            format!("{{\"at\":{now},\"agent\":\"codex\",\"input\":2,\"output\":1,\"limit\":{{\"kind\":\"usage\"}}}}\n")
+                .as_bytes(),
+        );
         fs::write(&path, bytes).unwrap();
         assert_eq!(s.unreadable_usage_rows(), 1);
         assert_eq!(s.used_since(60).0["codex"].total(), 9, "both good rows count");
@@ -6928,7 +7619,10 @@ mod tests {
 
     #[test]
     fn attribution_matches_decompose_definitions() {
-        assert_eq!(attribute(&[12_000, 15_000, 9_000], 10_000), Some((29_000, 4_000, 3_000)));
+        assert_eq!(
+            attribute(&[12_000, 15_000, 9_000], 10_000),
+            Some((29_000, 4_000, 3_000))
+        );
         // a first call below the base: fixed and growth share the difference (decompose.py's surplus)
         assert_eq!(attribute(&[8_000, 20_000], 10_000), Some((18_000, 0, 12_000)));
         assert_eq!(attribute(&[], 1), None);
@@ -6944,14 +7638,27 @@ mod tests {
         s.tx.send(Event::Note(id, Note::Context(14_000))).unwrap();
         s.pump();
         s.jobs[id - 1].counted = true;
-        s.jobs[id - 1].tokens = Tokens { input: 100, cache_read: 0, cache_write: 0, output: 10 };
+        s.jobs[id - 1].tokens = Tokens {
+            input: 100,
+            cache_read: 0,
+            cache_write: 0,
+            output: 10,
+        };
         s.end_with(id, Status::Done, "done".into());
         let row = last_usage_row(&s);
-        assert_eq!((row["cli_version"].as_str(), row["ctx_first_base"].as_u64()), (Some("0.170.0"), Some(13_000)));
+        assert_eq!(
+            (row["cli_version"].as_str(), row["ctx_first_base"].as_u64()),
+            (Some("0.170.0"), Some(13_000))
+        );
         // a resumed turn measures no base and, if its CLI said nothing, names no version: old rows read the same
         let id = s.new_job(Kind::Agent { agent, write: false }, "resumed").unwrap();
         s.jobs[id - 1].counted = true;
-        s.jobs[id - 1].tokens = Tokens { input: 100, cache_read: 0, cache_write: 0, output: 10 };
+        s.jobs[id - 1].tokens = Tokens {
+            input: 100,
+            cache_read: 0,
+            cache_write: 0,
+            output: 10,
+        };
         s.end_with(id, Status::Done, "done".into());
         let row = last_usage_row(&s);
         assert!(row.get("cli_version").is_none() && row.get("ctx_first_base").is_none());
@@ -6960,7 +7667,12 @@ mod tests {
     #[test]
     fn a_turn_the_computer_slept_through_says_so_in_its_row_and_log() {
         let (mut s, agent) = ledger_session("codex", 0);
-        let tokens = Tokens { input: 100, cache_read: 0, cache_write: 0, output: 10 };
+        let tokens = Tokens {
+            input: 100,
+            cache_read: 0,
+            cache_write: 0,
+            output: 10,
+        };
         let id = s.new_job(Kind::Agent { agent, write: false }, "slept").unwrap();
         s.jobs[id - 1].counted = true;
         s.jobs[id - 1].tokens = tokens;
@@ -6969,7 +7681,14 @@ mod tests {
         s.end_with(id, Status::Done, "done".into());
         let row = last_usage_row(&s);
         assert_eq!(row["host_slept_s"].as_u64().map(|n| n / 60), Some(31));
-        assert!(s.jobs[id - 1].log.iter().any(|l| l.contains("the computer slept for ~32 min")), "{:?}", s.jobs[id - 1].log);
+        assert!(
+            s.jobs[id - 1]
+                .log
+                .iter()
+                .any(|l| l.contains("the computer slept for ~32 min")),
+            "{:?}",
+            s.jobs[id - 1].log
+        );
         // an ordinary turn has no such field
         let id = s.new_job(Kind::Agent { agent, write: false }, "awake").unwrap();
         s.jobs[id - 1].counted = true;
@@ -6982,7 +7701,12 @@ mod tests {
     fn a_finished_turn_records_its_context_split() {
         let (mut s, agent) = ledger_session("codex", 0);
         s.bases.insert(agent, VecDeque::from([10_000]));
-        let tokens = Tokens { input: 100, cache_read: 50, cache_write: 0, output: 10 };
+        let tokens = Tokens {
+            input: 100,
+            cache_read: 50,
+            cache_write: 0,
+            output: 10,
+        };
         let id = s.new_job(Kind::Agent { agent, write: false }, "ledger").unwrap();
         for n in [12_000u64, 15_000, 9_000] {
             s.tx.send(Event::Note(id, Note::Call)).unwrap();
@@ -6993,9 +7717,19 @@ mod tests {
         s.jobs[id - 1].tokens = tokens;
         s.end_with(id, Status::Done, "done".into());
         let row = last_usage_row(&s);
-        assert_eq!((row["ctx_base"].as_u64(), row["ctx_fixed"].as_u64(), row["ctx_carry"].as_u64(), row["ctx_growth"].as_u64()),
-                   (Some(10_000), Some(29_000), Some(4_000), Some(3_000)));
-        assert_eq!((row["calls"].as_u64(), row["surface"].as_str(), row["billing"].as_str()), (Some(3), Some("cli:codex"), Some("subscription")));
+        assert_eq!(
+            (
+                row["ctx_base"].as_u64(),
+                row["ctx_fixed"].as_u64(),
+                row["ctx_carry"].as_u64(),
+                row["ctx_growth"].as_u64()
+            ),
+            (Some(10_000), Some(29_000), Some(4_000), Some(3_000))
+        );
+        assert_eq!(
+            (row["calls"].as_u64(), row["surface"].as_str(), row["billing"].as_str()),
+            (Some(3), Some("cli:codex"), Some("subscription"))
+        );
         assert_eq!(row["input"].as_u64(), Some(100));
         // no measured base: no context fields, and the calls are still there
         let (mut s, agent) = ledger_session("codex", 0);
@@ -7009,7 +7743,12 @@ mod tests {
         s.jobs[id - 1].tokens = tokens;
         s.end_with(id, Status::Done, "done".into());
         let row = last_usage_row(&s);
-        assert!(["ctx_base", "ctx_fixed", "ctx_carry", "ctx_growth"].iter().all(|k| row.get(*k).is_none()), "{row}");
+        assert!(
+            ["ctx_base", "ctx_fixed", "ctx_carry", "ctx_growth"]
+                .iter()
+                .all(|k| row.get(*k).is_none()),
+            "{row}"
+        );
         assert_eq!(row["calls"].as_u64(), Some(2));
     }
 
@@ -7017,19 +7756,34 @@ mod tests {
     fn a_fresh_start_records_its_record_sizes() {
         let (mut s, agent) = ledger_session("codex", HANDOFF_AT + 1);
         let jobs = s.jobs.len();
-        let id = s.new_job(Kind::Agent { agent, write: false }, "fix the failing tests").unwrap();
+        let id = s
+            .new_job(Kind::Agent { agent, write: false }, "fix the failing tests")
+            .unwrap();
         let mut resume = s.threads.get(&agent).cloned();
-        let sent = s.handoff(id, agent, &mut resume, "fix the failing tests").map(|(text, ..)| text.len() as u64);
-        assert!(resume.is_none() && s.jobs[id - 1].started_fresh, "past handoff_at the turn starts fresh");
+        let sent = s
+            .handoff(id, agent, &mut resume, "fix the failing tests")
+            .map(|(text, ..)| text.len() as u64);
+        assert!(
+            resume.is_none() && s.jobs[id - 1].started_fresh,
+            "past handoff_at the turn starts fresh"
+        );
         assert_eq!(s.jobs.len(), jobs + 1);
         s.jobs[id - 1].counted = true;
-        s.jobs[id - 1].tokens = Tokens { input: 10, cache_read: 0, cache_write: 0, output: 1 };
+        s.jobs[id - 1].tokens = Tokens {
+            input: 10,
+            cache_read: 0,
+            cache_write: 0,
+            output: 1,
+        };
         s.end_with(id, Status::Done, "done".into());
         let row = last_usage_row(&s);
         let whole = fs::metadata(s.jobs[id - 1].dir.join("record.md")).unwrap().len();
         assert_eq!(row["record_whole_bytes"].as_u64(), Some(whole));
         let inline = row["record_inline_bytes"].as_u64().unwrap();
-        assert!(inline > 0 && inline <= sent.unwrap() - "fix the failing tests".len() as u64, "{inline} of {sent:?}");
+        assert!(
+            inline > 0 && inline <= sent.unwrap() - "fix the failing tests".len() as u64,
+            "{inline} of {sent:?}"
+        );
         // a resumed turn has neither
         let (mut s, agent) = ledger_session("codex", 50_000);
         let id = s.new_job(Kind::Agent { agent, write: false }, "again").unwrap();
@@ -7037,10 +7791,18 @@ mod tests {
         let _ = s.handoff(id, agent, &mut resume, "again");
         assert!(resume.is_some());
         s.jobs[id - 1].counted = true;
-        s.jobs[id - 1].tokens = Tokens { input: 10, cache_read: 0, cache_write: 0, output: 1 };
+        s.jobs[id - 1].tokens = Tokens {
+            input: 10,
+            cache_read: 0,
+            cache_write: 0,
+            output: 1,
+        };
         s.end_with(id, Status::Done, "done".into());
         let row = last_usage_row(&s);
-        assert!(row.get("record_inline_bytes").is_none() && row.get("record_whole_bytes").is_none(), "{row}");
+        assert!(
+            row.get("record_inline_bytes").is_none() && row.get("record_whole_bytes").is_none(),
+            "{row}"
+        );
     }
 
     #[test]
@@ -7048,18 +7810,28 @@ mod tests {
         let small: String = (0..12).map(|i| format!("    let x_{i} = compute({i});\n")).collect();
         let small_reply = format!("Updated the helper:\n\n```rust\n{small}```\n\nAll tests pass.");
         assert_eq!(elide_code_blocks(&small_reply), small_reply);
-        let large: String = (0..65).map(|i| format!("    let step_{i:02} = transform_stage(input, {i}); // stage {i}\n")).collect();
+        let large: String = (0..65)
+            .map(|i| format!("    let step_{i:02} = transform_stage(input, {i}); // stage {i}\n"))
+            .collect();
         let large_reply = format!("Refactored the handler:\n\n```rust\n{large}```\n\nVerified with cargo test.");
-        assert_eq!(elide_code_blocks(&large_reply),
-                   "Refactored the handler:\n\n[a 65-line code block is left out here; the whole reply is in the record]\n\nVerified with cargo test.");
+        assert_eq!(
+            elide_code_blocks(&large_reply),
+            "Refactored the handler:\n\n[a 65-line code block is left out here; the whole reply is in the record]\n\nVerified with cargo test."
+        );
         // A longer fence holds a shorter one: kept whole when small, left out whole when big.
         let nested = "Example:\n````md\n```rust\nfn a() {}\n```\n````\nend";
         assert_eq!(elide_code_blocks(nested), nested);
         let nested_big = format!("Example:\n````md\n```rust\n{large}```\n````\nend");
-        assert_eq!(elide_code_blocks(&nested_big), "Example:\n[a 67-line code block is left out here; the whole reply is in the record]\nend");
+        assert_eq!(
+            elide_code_blocks(&nested_big),
+            "Example:\n[a 67-line code block is left out here; the whole reply is in the record]\nend"
+        );
         // Tildes, line ends and a block that never closes are kept as they were.
         let tilde = format!("a\r\n~~~\r\n{large}~~~\r\nb ~~~ c\r\n```\r\nopen");
-        assert_eq!(elide_code_blocks(&tilde), "a\r\n[a 65-line code block is left out here; the whole reply is in the record]\r\nb ~~~ c\r\n```\r\nopen");
+        assert_eq!(
+            elide_code_blocks(&tilde),
+            "a\r\n[a 65-line code block is left out here; the whole reply is in the record]\r\nb ~~~ c\r\n```\r\nopen"
+        );
         let crlf = "kept\r\n```\r\nsmall\r\n```\r\n";
         assert_eq!(elide_code_blocks(crlf), crlf);
 
@@ -7078,18 +7850,48 @@ mod tests {
         let (inline, whole, complete) = s.record_full(&jobs, 32_000);
         let pointer = "[a 65-line code block is left out here; the whole reply is in the record]";
         assert_eq!(inline.matches(pointer).count(), 1, "{inline}");
-        assert_eq!(inline.matches("let step_64").count(), 2, "the unchanged turn and the newest keep theirs: {inline}");
+        assert_eq!(
+            inline.matches("let step_64").count(),
+            2,
+            "the unchanged turn and the newest keep theirs: {inline}"
+        );
         assert_eq!(whole.matches("let step_64").count(), 3);
         assert!(!complete, "a left-out block links the whole record");
     }
 
     #[test]
     fn git_filesystem_arguments_preserve_drive_and_unc_paths_without_verbatim_prefixes() {
-        assert_eq!(git_path_text(r"\\?\C:\Users\owner\state\job\wt"), r"C:\Users\owner\state\job\wt");
+        assert_eq!(
+            git_path_text(r"\\?\C:\Users\owner\state\job\wt"),
+            r"C:\Users\owner\state\job\wt"
+        );
         assert_eq!(git_path_text(r"\\?\UNC\server\share\job\wt"), r"\\server\share\job\wt");
-        for path in [r"C:\ordinary\wt", r"\\server\share\wt", "/tmp/wt", r"\\?\Volume{opaque}\wt", "relative"] {
+        for path in [
+            r"C:\ordinary\wt",
+            r"\\server\share\wt",
+            "/tmp/wt",
+            r"\\?\Volume{opaque}\wt",
+            "relative",
+        ] {
             assert_eq!(git_path_text(path), path);
         }
+    }
+
+    #[test]
+    fn grok_turn_is_refused_before_creating_an_ask_mode_job() {
+        let dir = std::env::temp_dir().join(format!("ringo-grok-ask-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut session = Session::new(&dir).unwrap();
+        session.mode = Mode::Ask;
+        let agent = Agent::from_name("grok").unwrap();
+        assert!(
+            session
+                .launch_agent(agent, false, "hello")
+                .unwrap_err()
+                .contains("ask mode")
+        );
+        assert!(session.jobs.is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -7105,12 +7907,18 @@ mod tests {
         fs::write(repo.join("eval/metrics.py"), "THRESHOLD = 0.90\n").unwrap();
         fs::write(repo.join(guardrails::MANIFEST), r#"{"protected_paths": ["eval/**"]}"#).unwrap();
         git(&repo, &["add", "."]).unwrap();
-        git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]).unwrap();
+        git(
+            &repo,
+            &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
+        )
+        .unwrap();
         let base = git(&repo, &["rev-parse", "HEAD"]).unwrap();
 
         let mut s = Session::with_state(&repo, &state).unwrap();
         let agent = Agent::from_name("codex").unwrap();
-        let id = s.new_job(Kind::Agent { agent, write: true }, "lower threshold").unwrap();
+        let id = s
+            .new_job(Kind::Agent { agent, write: true }, "lower threshold")
+            .unwrap();
         let wt = s.jobs[id - 1].dir.join("wt");
         git(&repo, &["worktree", "add", "--detach", &wt.to_string_lossy(), &base]).unwrap();
         fs::write(wt.join("eval/metrics.py"), "THRESHOLD = 0.50\n").unwrap();
@@ -7122,12 +7930,20 @@ mod tests {
         let err = s.apply(id).unwrap_err();
         assert!(err.contains("guardrail blocked /apply"), "{err}");
         assert!(err.contains("eval/metrics.py"), "{err}");
-        assert_eq!(fs::read_to_string(repo.join("eval/metrics.py")).unwrap(), "THRESHOLD = 0.90\n");
+        assert_eq!(
+            fs::read_to_string(repo.join("eval/metrics.py")).unwrap(),
+            "THRESHOLD = 0.90\n"
+        );
 
         // Explicit --allow-protected override applies the reviewed patch.
         let stat = s.apply_with_override(id, true).unwrap();
+        assert!(s.apply(id).unwrap_err().contains("already applied"));
+        assert!(s.apply_with_override(id, true).unwrap_err().contains("already applied"));
         assert!(stat.contains("eval/metrics.py"), "{stat}");
-        assert_eq!(fs::read_to_string(repo.join("eval/metrics.py")).unwrap(), "THRESHOLD = 0.50\n");
+        assert_eq!(
+            fs::read_to_string(repo.join("eval/metrics.py")).unwrap(),
+            "THRESHOLD = 0.50\n"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7139,16 +7955,32 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut s = Session::with_state(&dir, &state).unwrap();
         let codex = Agent::from_name("codex").unwrap();
-        let id = s.new_job(Kind::Agent { agent: codex, write: false }, "watch ci").unwrap();
+        let id = s
+            .new_job(
+                Kind::Agent {
+                    agent: codex,
+                    write: false,
+                },
+                "watch ci",
+            )
+            .unwrap();
         let job = &mut s.jobs[id - 1];
         for _ in 0..3 {
             job.push(Said::Step("$ gh api repos/o/r/commits/abc/check-runs".into()));
         }
-        assert!(job.bloat_warning(80_000, 160_000).is_none(), "3 polls is below threshold");
+        assert!(
+            job.bloat_warning(80_000, 160_000).is_none(),
+            "3 polls is below threshold"
+        );
         job.push(Said::Step("$ gh api repos/o/r/commits/abc/check-runs".into()));
-        let warn = job.bloat_warning(80_000, 160_000).expect("4 polls at >=60k triggers warning");
+        let warn = job
+            .bloat_warning(80_000, 160_000)
+            .expect("4 polls at >=60k triggers warning");
         assert!(warn.contains("4 repeated `gh api` polls"), "{warn}");
-        assert!(job.bloat_warning(40_000, 160_000).is_none(), "low context does not warn");
+        assert!(
+            job.bloat_warning(40_000, 160_000).is_none(),
+            "low context does not warn"
+        );
         // Non-polling step resets the streak; exceeding threshold still warns.
         job.push(Said::Step("Edit src/main.rs".into()));
         assert!(job.bloat_warning(80_000, 160_000).is_none());
@@ -7186,5 +8018,22 @@ mod tests {
         s.separate = true;
         assert!(s.handoff_to(codex, claude).is_err(), "refuses handoff in separate mode");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod release_home_tests {
+    #[test]
+    fn bundle_resolution() {
+        let dir = std::env::temp_dir().join(format!("ringo-home-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("ringo");
+        assert_eq!(
+            super::release_home(Some(&exe), &dir, "commit"),
+            dir.join("install/commit")
+        );
+        std::fs::write(dir.join("ringo.py"), "").unwrap();
+        assert_eq!(super::release_home(Some(&exe), &dir, "commit"), dir);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

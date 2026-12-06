@@ -37,8 +37,9 @@ fn re(pattern: &str) -> Regex {
 }
 
 /// `^#{2,4}\s*\**\s*[A-Za-z]{0,2}(\d+)\s*[.):]\s*(.*)$` with re.M: a numbered finding heading.
-pub static HEAD: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?m)^#{2,4}[\s\x1C-\x1F]*\**[\s\x1C-\x1F]*[A-Za-z]{0,2}(\d+)[\s\x1C-\x1F]*[.):][\s\x1C-\x1F]*(.*)$"));
+pub static HEAD: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?m)^#{2,4}[\s\x1C-\x1F]*\**[\s\x1C-\x1F]*[A-Za-z]{0,2}(\d+)[\s\x1C-\x1F]*[.):][\s\x1C-\x1F]*(.*)$")
+});
 /// The "Open questions" / "Not checked" section heading (re.M | re.I).
 pub static SECTION: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
@@ -50,23 +51,25 @@ pub static SECTION: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// `^[^\w\n]*(ID\.\d+)[^\w\n]+(KEEP|REFUTED|DUP|OPEN)\b(.*)$` with re.M; group 3 is Python's `(.*)`.
 pub static VERDICT: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?m)^[^\p{L}\p{N}_\n]*([A-Za-z][\p{L}\p{N}_-]*\.\d+)[^\p{L}\p{N}_\n]+(KEEP|REFUTED|DUP|OPEN)((?:[^\p{L}\p{N}_\n].*)?)$")
+    re(
+        r"(?m)^[^\p{L}\p{N}_\n]*([A-Za-z][\p{L}\p{N}_-]*\.\d+)[^\p{L}\p{N}_\n]+(KEEP|REFUTED|DUP|OPEN)((?:[^\p{L}\p{N}_\n].*)?)$",
+    )
 });
 /// `\bID\.\d+`; Python's leading `\b` is matched as a character here, so group 1 is the finding id
 /// (use [`finding_id`] for Python's `FINDING_ID.search(text).group(0)`).
-pub static FINDING_ID: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?:\A|[^\p{L}\p{N}_])([A-Za-z][\p{L}\p{N}_-]*\.\d+)"));
+pub static FINDING_ID: LazyLock<Regex> = LazyLock::new(|| re(r"(?:\A|[^\p{L}\p{N}_])([A-Za-z][\p{L}\p{N}_-]*\.\d+)"));
 /// `^[^\w\n]*(ID\.\d+)[^\w\n]+CUT\b[^\w\n"]*"(.+)"[^\w\n]*$` with re.M (the `\b` always holds when the rest matches).
 pub static CUT: LazyLock<Regex> = LazyLock::new(|| {
-    re(r#"(?m)^[^\p{L}\p{N}_\n]*([A-Za-z][\p{L}\p{N}_-]*\.\d+)[^\p{L}\p{N}_\n]+CUT[^\p{L}\p{N}_\n"]*"(.+?)"(?:\s*[-–—:]\s*[^\n]*)?[^\p{L}\p{N}_\n]*$"#)
+    re(
+        r#"(?m)^[^\p{L}\p{N}_\n]*([A-Za-z][\p{L}\p{N}_-]*\.\d+)[^\p{L}\p{N}_\n]+CUT[^\p{L}\p{N}_\n"]*"(.+?)"(?:\s*[-–—:]\s*[^\n]*)?[^\p{L}\p{N}_\n]*$"#,
+    )
 });
 /// `^\W*no defects found\b` with re.M | re.I. Use it for `is_match` only: the trailing `\b` consumes a character.
 pub static NO_DEFECTS: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?m)^[^\p{L}\p{N}_]*[nN][oO] [dD][eE][fF][eE][cC][tT][sS\x{17F}] [fF][oO][uU][nN][dD](?:[^\p{L}\p{N}_]|\z)")
 });
-static NONE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"\A[^\p{L}\p{N}_\n]*[nN][oO][nN][eE][^\p{L}\p{N}_\n]*(?:[-\x{2013}\x{2014}:] [^\n]*)?\z")
-});
+static NONE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"\A[^\p{L}\p{N}_\n]*[nN][oO][nN][eE][^\p{L}\p{N}_\n]*(?:[-\x{2013}\x{2014}:] [^\n]*)?\z"));
 static OPENING: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^[ \t]{0,3}(`{3,}|~{3,})[^\n]*$"));
 static ID_FULL: LazyLock<Regex> = LazyLock::new(|| re(r"\A[A-Za-z][\p{L}\p{N}_-]*\z"));
 static MODEL: LazyLock<Regex> = LazyLock::new(|| re(r"\A[\p{L}\p{N}_.:-]+\z"));
@@ -97,7 +100,10 @@ pub struct NeedVerdicts {
 
 impl NeedVerdicts {
     pub fn new(ids: Vec<String>, reason: impl Into<String>) -> NeedVerdicts {
-        NeedVerdicts { ids, reason: reason.into() }
+        NeedVerdicts {
+            ids,
+            reason: reason.into(),
+        }
     }
 
     pub fn error(&self) -> Error {
@@ -111,8 +117,16 @@ impl NeedVerdicts {
             return None;
         }
         let data = e.data.as_ref()?;
-        let ids = data.get("ids")?.as_array()?.iter().map(|i| i.as_str().map(str::to_string)).collect::<Option<_>>()?;
-        Some(NeedVerdicts { ids, reason: data.get("reason")?.as_str()?.to_string() })
+        let ids = data
+            .get("ids")?
+            .as_array()?
+            .iter()
+            .map(|i| i.as_str().map(str::to_string))
+            .collect::<Option<_>>()?;
+        Some(NeedVerdicts {
+            ids,
+            reason: data.get("reason")?.as_str()?.to_string(),
+        })
     }
 }
 
@@ -124,7 +138,9 @@ impl From<NeedVerdicts> for Error {
 
 /// Python's `PROMPTS`: `<home, resolved>/prompts`.
 pub fn prompts_dir(home: &Path) -> PathBuf {
-    py::realpath(home).unwrap_or_else(|_| home.to_path_buf()).join("prompts")
+    py::realpath(home)
+        .unwrap_or_else(|_| home.to_path_buf())
+        .join("prompts")
 }
 
 /// Python's `PLANS`: `<home, resolved>/plans`.
@@ -141,7 +157,9 @@ pub fn load_plan(home: &Path, path: Option<&Path>, kind: &str) -> Result<Value> 
     };
     let text = py::read_text(&path)?;
     let plan = pyjson::loads(&text)?;
-    let Value::Object(obj) = &plan else { return Err(Error::value("a plan is a JSON object")) };
+    let Value::Object(obj) = &plan else {
+        return Err(Error::value("a plan is a JSON object"));
+    };
     if obj.get("kind").and_then(Value::as_str) != Some(kind) {
         return Err(Error::value(format!("a {kind} task needs a {kind} plan")));
     }
@@ -165,7 +183,11 @@ fn passes(plan: &Value) -> &[Value] {
 }
 
 fn inputs(p: &Value) -> impl Iterator<Item = &str> {
-    get(p, "inputs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+    get(p, "inputs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
 }
 
 /// Python's text of an integer JSON number (no fraction or exponent), as `type(x) is int` tells.
@@ -196,11 +218,23 @@ fn truthy(v: Option<&Value>) -> bool {
 
 /// The plan with each pass's prompt text loaded; ValueError on anything malformed.
 pub fn validate(mut plan: Value, prompts_dir: &Path) -> Result<Value> {
-    let Value::Object(obj) = &mut plan else { return Err(not_an_object(&plan)) };
-    let mut unknown: Vec<&str> = obj.keys().map(String::as_str).filter(|k| !PLAN_KEYS.contains(k)).collect();
+    let Value::Object(obj) = &mut plan else {
+        return Err(not_an_object(&plan));
+    };
+    let mut unknown: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !PLAN_KEYS.contains(k))
+        .collect();
     unknown.sort_unstable();
-    let kind = obj.get("kind").and_then(Value::as_str).filter(|k| matches!(*k, "review" | "design")).map(str::to_string);
-    let Some(kind) = kind.filter(|_| unknown.is_empty() && obj.get("version").is_some_and(|v| py::eq(v, &Value::from(1)))) else {
+    let kind = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|k| matches!(*k, "review" | "design"))
+        .map(str::to_string);
+    let Some(kind) =
+        kind.filter(|_| unknown.is_empty() && obj.get("version").is_some_and(|v| py::eq(v, &Value::from(1))))
+    else {
         let keys: Vec<String> = unknown.iter().map(|k| py::repr(k)).collect();
         return Err(Error::value(format!(
             "a plan needs version 1 and kind review or design; unknown keys: [{}]",
@@ -217,7 +251,10 @@ pub fn validate(mut plan: Value, prompts_dir: &Path) -> Result<Value> {
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut kinds: Vec<String> = Vec::new();
     for p in passes.iter_mut() {
-        let Some(m) = p.as_object_mut().filter(|m| m.keys().all(|k| PASS_KEYS.contains(&k.as_str()))) else {
+        let Some(m) = p
+            .as_object_mut()
+            .filter(|m| m.keys().all(|k| PASS_KEYS.contains(&k.as_str())))
+        else {
             return Err(Error::value(format!("pass {}: unknown keys", py::value_repr(p))));
         };
         let pid = match m.get("id") {
@@ -234,7 +271,8 @@ pub fn validate(mut plan: Value, prompts_dir: &Path) -> Result<Value> {
             _ => return Err(Error::value(format!("pass {pid}: reply must be one of {REPLIES_REPR}"))),
         };
         let given = m.entry("inputs").or_insert_with(|| Value::Array(Vec::new()));
-        if !matches!(given, Value::Array(a) if a.iter().all(|i| matches!(i, Value::String(s) if seen.contains_key(s)))) {
+        if !matches!(given, Value::Array(a) if a.iter().all(|i| matches!(i, Value::String(s) if seen.contains_key(s))))
+        {
             return Err(Error::value(format!("pass {pid}: inputs must name earlier passes")));
         }
         if let Some(w) = m.get("when")
@@ -244,8 +282,12 @@ pub fn validate(mut plan: Value, prompts_dir: &Path) -> Result<Value> {
                 "pass {pid}: when must name an earlier issues pass; a verdicts pass always runs"
             )));
         }
-        if m.get("batch").is_some_and(|b| reply != "verdicts" || positive(b).is_none()) {
-            return Err(Error::value(format!("pass {pid}: batch is a positive integer, for verdicts passes only")));
+        if m.get("batch")
+            .is_some_and(|b| reply != "verdicts" || positive(b).is_none())
+        {
+            return Err(Error::value(format!(
+                "pass {pid}: batch is a positive integer, for verdicts passes only"
+            )));
         }
         if let Some(model) = m.get("model")
             && !matches!(model, Value::String(s) if MODEL.is_match(s))
@@ -257,9 +299,14 @@ pub fn validate(mut plan: Value, prompts_dir: &Path) -> Result<Value> {
             _ => return Err(Error::value(format!("pass {pid}: prompt must be a .md file name"))),
         };
         let file = py::realpath(&prompts_dir.join(&name))?;
-        let parent_ok = file.parent().is_some_and(|d| py::realpath(prompts_dir).is_ok_and(|base| d == base));
+        let parent_ok = file
+            .parent()
+            .is_some_and(|d| py::realpath(prompts_dir).is_ok_and(|base| d == base));
         if !parent_ok || !std::fs::metadata(&file).is_ok_and(|md| md.is_file()) {
-            return Err(Error::value(format!("pass {pid}: prompt {name} not found in {}", prompts_dir.display())));
+            return Err(Error::value(format!(
+                "pass {pid}: prompt {name} not found in {}",
+                prompts_dir.display()
+            )));
         }
         let text = py::read_text(&file)?;
         m.insert("text".into(), Value::String(py::strip(&text).to_string()));
@@ -281,8 +328,13 @@ pub fn validate(mut plan: Value, prompts_dir: &Path) -> Result<Value> {
         }
     }
     let output = if kind == "review" { "findings" } else { "proposal" };
-    if !passes.iter().any(|p| field(p, "reply") == output && get(p, "when").is_none()) {
-        return Err(Error::value(format!("a {kind} plan needs a {output} pass without when")));
+    if !passes
+        .iter()
+        .any(|p| field(p, "reply") == output && get(p, "when").is_none())
+    {
+        return Err(Error::value(format!(
+            "a {kind} plan needs a {output} pass without when"
+        )));
     }
     Ok(plan)
 }
@@ -296,7 +348,10 @@ fn not_an_object(plan: &Value) -> Error {
         Value::Array(a) => {
             if let Some(bad) = a.iter().find(|v| v.is_array() || v.is_object()) {
                 let t = if bad.is_array() { "list" } else { "dict" };
-                return Error::new(Exc::Type, format!("cannot use '{t}' as a set element (unhashable type: '{t}')"));
+                return Error::new(
+                    Exc::Type,
+                    format!("cannot use '{t}' as a set element (unhashable type: '{t}')"),
+                );
             }
             if !a.iter().all(Value::is_string) {
                 return Error::new(Exc::Type, "a plan is a JSON object");
@@ -305,20 +360,29 @@ fn not_an_object(plan: &Value) -> Error {
         }
         _ => return Error::new(Exc::Type, format!("'{type_name}' object is not iterable")),
     };
-    let mut unknown: Vec<&str> = elements.iter().map(String::as_str).filter(|k| !PLAN_KEYS.contains(k)).collect();
+    let mut unknown: Vec<&str> = elements
+        .iter()
+        .map(String::as_str)
+        .filter(|k| !PLAN_KEYS.contains(k))
+        .collect();
     if unknown.is_empty() {
         return Error::new(Exc::Attribute, format!("'{type_name}' object has no attribute 'get'"));
     }
     unknown.sort_unstable();
     unknown.dedup();
     let keys: Vec<String> = unknown.iter().map(|k| py::repr(k)).collect();
-    Error::value(format!("a plan needs version 1 and kind review or design; unknown keys: [{}]", keys.join(", ")))
+    Error::value(format!(
+        "a plan needs version 1 and kind review or design; unknown keys: [{}]",
+        keys.join(", ")
+    ))
 }
 
 /// Passes grouped into waves: the first pass alone (it writes the cache), then each set whose inputs are ready.
 pub fn waves(plan: &Value) -> Result<Vec<Vec<&Value>>> {
     let all = passes(plan);
-    let Some(first) = all.first() else { return Ok(Vec::new()) };
+    let Some(first) = all.first() else {
+        return Ok(Vec::new());
+    };
     let first_id = field(first, "id");
     let mut done: HashSet<&str> = HashSet::from([first_id]);
     let mut out = vec![vec![first]];
@@ -331,7 +395,9 @@ pub fn waves(plan: &Value) -> Result<Vec<Vec<&Value>>> {
                 inputs(p).all(|i| done.contains(i))
                     && done.contains(get(p, "when").map_or(first_id, |w| w.as_str().unwrap_or("")))
                     && !(field(p, "reply") == "verdicts"
-                        && rest.iter().any(|q| !std::ptr::eq(*q, *p) && field(q, "reply") == "findings"))
+                        && rest
+                            .iter()
+                            .any(|q| !std::ptr::eq(*q, *p) && field(q, "reply") == "findings"))
             })
             .collect();
         if ready.is_empty() {
@@ -355,7 +421,11 @@ fn spans(value: &str) -> Vec<Span> {
         let (whole, marker) = (m.get(0).expect("group 0"), m.get(1).expect("group 1").as_str());
         let key = (marker.chars().next().unwrap_or('`'), marker.len());
         let close = closers.entry(key).or_insert_with(|| {
-            re(&format!(r"(?m)^[ \t]{{0,3}}{}{{{},}}[ \t]*$", regex::escape(&key.0.to_string()), key.1))
+            re(&format!(
+                r"(?m)^[ \t]{{0,3}}{}{{{},}}[ \t]*$",
+                regex::escape(&key.0.to_string()),
+                key.1
+            ))
         });
         match close.find_at(value, (whole.end() + 1).min(value.len())) {
             Some(end) => {
@@ -400,10 +470,16 @@ struct Offsets {
 impl Offsets {
     fn new(text: &str, masked: &str) -> Offsets {
         if text.len() == masked.len() {
-            return Offsets { masked: Vec::new(), text: Vec::new() };
+            return Offsets {
+                masked: Vec::new(),
+                text: Vec::new(),
+            };
         }
         let starts = |s: &str| s.char_indices().map(|(i, _)| i).chain([s.len()]).collect();
-        Offsets { masked: starts(masked), text: starts(text) }
+        Offsets {
+            masked: starts(masked),
+            text: starts(text),
+        }
     }
 
     fn at(&self, b: usize) -> usize {
@@ -423,17 +499,29 @@ fn depth(heading: &str) -> usize {
 pub fn findings(pid: &str, text: &str) -> (String, IndexMap<String, String>, IndexMap<String, String>) {
     let (text, masked) = unfenced(text);
     let map = Offsets::new(&text, &masked);
-    let heads: Vec<(usize, usize)> = HEAD.find_iter(&masked).map(|m| (map.at(m.start()), depth(m.as_str()))).collect();
+    let heads: Vec<(usize, usize)> = HEAD
+        .find_iter(&masked)
+        .map(|m| (map.at(m.start()), depth(m.as_str())))
+        .collect();
     let terminal: Vec<(usize, usize, String)> = SECTION
         .captures_iter(&masked)
         .filter_map(|c| {
             let m = c.get(0)?;
-            (heads.is_empty() || depth(m.as_str()) <= heads[0].1)
-                .then(|| (map.at(m.start()), map.at(m.end()), c.get(1).map_or("", |g| g.as_str()).to_lowercase()))
+            (heads.is_empty() || depth(m.as_str()) <= heads[0].1).then(|| {
+                (
+                    map.at(m.start()),
+                    map.at(m.end()),
+                    c.get(1).map_or("", |g| g.as_str()).to_lowercase(),
+                )
+            })
         })
         .collect();
     let ends: Vec<usize> = terminal.iter().map(|t| t.0).collect();
-    let marks: Vec<usize> = heads.iter().map(|h| h.0).filter(|&s| ends.first().is_none_or(|&e| s < e)).collect();
+    let marks: Vec<usize> = heads
+        .iter()
+        .map(|h| h.0)
+        .filter(|&s| ends.first().is_none_or(|&e| s < e))
+        .collect();
     let mut found = IndexMap::new();
     for (k, &m) in marks.iter().enumerate() {
         let next = marks.get(k + 1).copied().unwrap_or(text.len());
@@ -489,12 +577,20 @@ pub fn check_reply(plan: &Value, p: &Value, text: &str) -> Result<()> {
         let masked = unfenced(text).1;
         let headings = HEAD.find_iter(&masked).count();
         if findings(&id, text).1.len() != headings {
-            return Err(Error::value(format!("pass {id}: finding headings appear after a terminal section")));
+            return Err(Error::value(format!(
+                "pass {id}: finding headings appear after a terminal section"
+            )));
         }
         if headings == 0 && !NO_DEFECTS.is_match(&masked) {
-            return Err(Error::value(format!("pass {id}: no finding headings and no \"No defects found\" line")));
+            return Err(Error::value(format!(
+                "pass {id}: no finding headings and no \"No defects found\" line"
+            )));
         }
-        if headings > MAX_FINDINGS && all.iter().any(|q| field(q, "reply") == "verdicts" && truthy(get(q, "batch"))) {
+        if headings > MAX_FINDINGS
+            && all
+                .iter()
+                .any(|q| field(q, "reply") == "verdicts" && truthy(get(q, "batch")))
+        {
             return Err(Error::value(format!(
                 "pass {id}: {headings} findings, more than the {MAX_FINDINGS} a batched checker plan allows per reply"
             )));
@@ -510,7 +606,10 @@ pub fn has_issues(text: &str) -> bool {
 
 /// Declared input replies; checker findings already travel in its batch listing.
 pub fn instruction(plan: &Value, p: &Value, replies: &Replies) -> String {
-    let kinds: HashMap<&str, &str> = passes(plan).iter().map(|q| (field(q, "id"), field(q, "reply"))).collect();
+    let kinds: HashMap<&str, &str> = passes(plan)
+        .iter()
+        .map(|q| (field(q, "id"), field(q, "reply")))
+        .collect();
     let checker = field(p, "reply") == "verdicts";
     let mut parts = vec![field(p, "text").to_string()];
     for i in inputs(p) {
@@ -591,8 +690,11 @@ pub fn scope_verdicts(text: &str, ids: &[String]) -> String {
 /// The message asking the checker again for the findings in need.
 pub fn repair_request(plan: &Value, p: &Value, replies: &Replies, need: &NeedVerdicts) -> String {
     let items = all_findings(plan, replies);
-    let listing: Vec<String> =
-        need.ids.iter().filter_map(|fid| items.get(fid).map(|body| format!("[{fid}]\n{body}"))).collect();
+    let listing: Vec<String> = need
+        .ids
+        .iter()
+        .filter_map(|fid| items.get(fid).map(|body| format!("[{fid}]\n{body}")))
+        .collect();
     format!(
         "{}\n\nThese findings still need a verdict ({}). Judge each on its own merits; give DUP only for a finding that repeats one you KEEP.\n\n=== Findings ===\n{}",
         instruction(plan, p, replies),
@@ -611,7 +713,11 @@ pub fn verdicts(text: &str) -> (Verdicts, Cuts) {
     let mut out = Verdicts::new();
     for c in VERDICT.captures_iter(text) {
         let verdict = c[2].to_string();
-        let target = if verdict == "DUP" { finding_id(&c[3]).map(str::to_string) } else { None };
+        let target = if verdict == "DUP" {
+            finding_id(&c[3]).map(str::to_string)
+        } else {
+            None
+        };
         out.insert(c[1].to_string(), (verdict, target));
     }
     let mut cuts = Cuts::new();
@@ -644,19 +750,28 @@ fn whole_hits(body: &str, sentence: &str) -> Vec<(usize, usize)> {
 pub fn assemble(plan: &Value, replies: &Replies) -> Result<(String, Value)> {
     let all = passes(plan);
     if field(plan, "kind") == "design" {
-        let ran: Vec<&Value> =
-            all.iter().filter(|p| field(p, "reply") == "proposal" && replies.contains_key(field(p, "id"))).collect();
-        let Some(last) = ran.last() else { return Err(Error::value("no proposal pass ran")) };
+        let ran: Vec<&Value> = all
+            .iter()
+            .filter(|p| field(p, "reply") == "proposal" && replies.contains_key(field(p, "id")))
+            .collect();
+        let Some(last) = ran.last() else {
+            return Err(Error::value("no proposal pass ran"));
+        };
         let id = field(last, "id");
         return Ok((py::strip(&replies[id]).to_string(), json!({"selected": id})));
     }
-    let readers: Vec<&Value> =
-        all.iter().filter(|p| field(p, "reply") == "findings" && replies.contains_key(field(p, "id"))).collect();
+    let readers: Vec<&Value> = all
+        .iter()
+        .filter(|p| field(p, "reply") == "findings" && replies.contains_key(field(p, "id")))
+        .collect();
     if readers.is_empty() {
         return Err(Error::value("no findings pass ran"));
     }
     let Some(checker) = all.iter().find(|p| field(p, "reply") == "verdicts") else {
-        return Ok((py::strip(&replies[field(readers[0], "id")]).to_string(), json!({"kept": null})));
+        return Ok((
+            py::strip(&replies[field(readers[0], "id")]).to_string(),
+            json!({"kept": null}),
+        ));
     };
     let mut pre = String::new();
     let mut sections: IndexMap<String, Vec<String>> = IndexMap::new();
@@ -664,12 +779,18 @@ pub fn assemble(plan: &Value, replies: &Replies) -> Result<(String, Value)> {
     for p in &readers {
         let (head, found, secs) = findings(field(p, "id"), &replies[field(p, "id")]);
         if pre.is_empty() {
-            let lines: Vec<&str> = py::splitlines(&head, false).into_iter().filter(|l| !NO_DEFECTS.is_match(l)).collect();
+            let lines: Vec<&str> = py::splitlines(&head, false)
+                .into_iter()
+                .filter(|l| !NO_DEFECTS.is_match(l))
+                .collect();
             pre = py::strip(&lines.join("\n")).to_string();
         }
         items.extend(found);
         for (k, v) in secs {
-            let lines = py::splitlines(&v, false).into_iter().filter(|l| !py::strip(l).is_empty()).map(str::to_string);
+            let lines = py::splitlines(&v, false)
+                .into_iter()
+                .filter(|l| !py::strip(l).is_empty())
+                .map(str::to_string);
             sections.entry(k).or_default().extend(lines);
         }
     }
@@ -680,18 +801,21 @@ pub fn assemble(plan: &Value, replies: &Replies) -> Result<(String, Value)> {
         .filter(|(f, (v, target))| {
             items.contains_key(*f)
                 && v == "DUP"
-                && target.as_ref().is_none_or(|t| {
-                    !items.contains_key(t) || verdict.get(t).is_none_or(|(tv, _)| tv != "KEEP")
-                })
+                && target
+                    .as_ref()
+                    .is_none_or(|t| !items.contains_key(t) || verdict.get(t).is_none_or(|(tv, _)| tv != "KEEP"))
         })
         .map(|(f, _)| f.clone())
         .collect();
     if !missing.is_empty() || !orphan.is_empty() {
-        let reasons: Vec<&str> = [(&missing, "no verdict"), (&orphan, "duplicate of a finding that was not kept")]
-            .into_iter()
-            .filter(|(ids, _)| !ids.is_empty())
-            .map(|(_, reason)| reason)
-            .collect();
+        let reasons: Vec<&str> = [
+            (&missing, "no verdict"),
+            (&orphan, "duplicate of a finding that was not kept"),
+        ]
+        .into_iter()
+        .filter(|(ids, _)| !ids.is_empty())
+        .map(|(_, reason)| reason)
+        .collect();
         return Err(NeedVerdicts::new([missing, orphan].concat(), reasons.join(" and ")).error());
     }
     let (mut kept, mut opened, mut uncut) = (Vec::new(), Vec::new(), 0usize);
@@ -719,10 +843,17 @@ pub fn assemble(plan: &Value, replies: &Replies) -> Result<(String, Value)> {
         }
     }
     if !kept.is_empty() && NO_DEFECTS.is_match(&pre) {
-        let lines: Vec<&str> = py::splitlines(&pre, false).into_iter().filter(|l| !NO_DEFECTS.is_match(l)).collect();
+        let lines: Vec<&str> = py::splitlines(&pre, false)
+            .into_iter()
+            .filter(|l| !NO_DEFECTS.is_match(l))
+            .collect();
         pre = lines.join("\n");
     }
-    let mut out: Vec<String> = if pre.is_empty() { Vec::new() } else { vec![pre, String::new()] };
+    let mut out: Vec<String> = if pre.is_empty() {
+        Vec::new()
+    } else {
+        vec![pre, String::new()]
+    };
     for (n, body) in kept.iter().enumerate() {
         let renumbered = HEAD.replacen(body, 1, |c: &Captures| format!("### {}. {}", n + 1, &c[2]));
         out.extend([renumbered.into_owned(), String::new()]);
@@ -733,7 +864,11 @@ pub fn assemble(plan: &Value, replies: &Replies) -> Result<(String, Value)> {
     let mut questions: Vec<String> = opened.iter().map(|q| format!("- {q}")).collect();
     for line in unique(sections.get("open questions")) {
         if line.trim_matches(['-', ' ']).to_lowercase() != "none" {
-            questions.push(if line.starts_with('-') { line.to_string() } else { format!("- {line}") });
+            questions.push(if line.starts_with('-') {
+                line.to_string()
+            } else {
+                format!("- {line}")
+            });
         }
     }
     out.push("### Open questions (not findings)".into());
@@ -754,7 +889,12 @@ pub fn assemble(plan: &Value, replies: &Replies) -> Result<(String, Value)> {
 /// `list(dict.fromkeys(lines))`.
 fn unique(lines: Option<&Vec<String>>) -> Vec<&str> {
     let mut seen = HashSet::new();
-    lines.into_iter().flatten().map(String::as_str).filter(|l| seen.insert(*l)).collect()
+    lines
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .filter(|l| seen.insert(*l))
+        .collect()
 }
 
 #[cfg(test)]
@@ -763,8 +903,13 @@ mod tests {
 
     #[test]
     fn python_reprs_and_paths() {
-        assert_eq!(py::value_repr(&json!({"id": "a'b", "n": [1, 2.5, true, null], "x": "\u{a0}\u{2000}é"})),
-                   format!("{{'id': \"a'b\", 'n': [1, 2.5, True, None], 'x': '\\xa0\\{}é'}}", "u2000"));
+        assert_eq!(
+            py::value_repr(&json!({"id": "a'b", "n": [1, 2.5, true, null], "x": "\u{a0}\u{2000}é"})),
+            format!(
+                "{{'id': \"a'b\", 'n': [1, 2.5, True, None], 'x': '\\xa0\\{}é'}}",
+                "u2000"
+            )
+        );
         assert_eq!(py::path(Path::new("a//b/./c/")), Path::new("a/b/c"));
         assert_eq!(py::path(Path::new("//a")), Path::new("//a"));
         assert_eq!(py::path(Path::new("")), Path::new("."));

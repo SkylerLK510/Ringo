@@ -47,14 +47,25 @@ pub fn expand(file: &Path, root: &Path) -> std::io::Result<Expanded> {
     let root = root.canonicalize()?;
     let canonical = file.canonicalize()?;
     if !canonical.starts_with(&root) {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
-                                       format!("{} resolves outside the repository", file.display())));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} resolves outside the repository", file.display()),
+        ));
     }
     let bytes = std::fs::read(&canonical)?;
-    let mut state = State { root, included: vec![canonical.clone()], added: 0, notes: Vec::new() };
+    let mut state = State {
+        root,
+        included: vec![canonical.clone()],
+        added: 0,
+        notes: Vec::new(),
+    };
     let first = state.included.len(); // the document itself is not an import
     let text = expand_text(&bytes, canonical.parent().unwrap_or(Path::new(".")), 0, &mut state);
-    Ok(Expanded { text, imported: state.included.split_off(first), notes: state.notes })
+    Ok(Expanded {
+        text,
+        imported: state.included.split_off(first),
+        notes: state.notes,
+    })
 }
 
 /// A code fence's opening or closing line: its character, its length, and whether anything but the fence is on the
@@ -78,8 +89,14 @@ fn import_tokens(line: &[u8]) -> Vec<(usize, usize)> {
     while i < line.len() {
         match line[i] {
             b'`' => code = !code,
-            b'@' if !code && (i == 0 || line[i - 1].is_ascii_whitespace()) && line.get(i + 1).is_some_and(|b| !b.is_ascii_whitespace()) => {
-                let end = line[i..].iter().position(|b| b.is_ascii_whitespace()).map_or(line.len(), |n| i + n);
+            b'@' if !code
+                && (i == 0 || line[i - 1].is_ascii_whitespace())
+                && line.get(i + 1).is_some_and(|b| !b.is_ascii_whitespace()) =>
+            {
+                let end = line[i..]
+                    .iter()
+                    .position(|b| b.is_ascii_whitespace())
+                    .map_or(line.len(), |n| i + n);
                 found.push((i, end));
                 i = end;
                 continue;
@@ -95,10 +112,15 @@ fn import_tokens(line: &[u8]) -> Vec<(usize, usize)> {
 /// resolved is inside the repository. Read from the importing file's folder; `~` paths are never followed. A token
 /// that ends in punctuation ("see @AGENTS.md.") names the file without it.
 fn resolve(token: &[u8], folder: &Path, state: &State) -> Option<PathBuf> {
-    let token = std::str::from_utf8(token).ok().filter(|t| !t.starts_with('~') && !t.contains('\0'))?;
+    let token = std::str::from_utf8(token)
+        .ok()
+        .filter(|t| !t.starts_with('~') && !t.contains('\0'))?;
     let mut name = token;
     loop {
-        if let Ok(file) = folder.join(name).canonicalize() && file.is_file() && file.starts_with(&state.root) {
+        if let Ok(file) = folder.join(name).canonicalize()
+            && file.is_file()
+            && file.starts_with(&state.root)
+        {
             return Some(file);
         }
         name = name.strip_suffix(['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"'])?;
@@ -117,17 +139,29 @@ fn include(file: &Path, depth: usize, state: &mut State) -> Option<Vec<u8>> {
     // At most what is left of the budget, and one byte more to tell it is over: a huge file is never read whole.
     let room = MAX_ADDED.saturating_sub(state.added) as u64;
     let mut bytes = Vec::new();
-    std::fs::File::open(file).ok()?.take(room + 1).read_to_end(&mut bytes).ok()?;
+    std::fs::File::open(file)
+        .ok()?
+        .take(room + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.len() as u64 > room {
         if state.notes.is_empty() {
             let shown = file.strip_prefix(&state.root).unwrap_or(file).display();
-            state.notes.push(format!("@import {shown} is left as written: the imports would add more than {} KiB", MAX_ADDED / 1024));
+            state.notes.push(format!(
+                "@import {shown} is left as written: the imports would add more than {} KiB",
+                MAX_ADDED / 1024
+            ));
         }
         return None;
     }
     state.added += bytes.len();
     state.included.push(file.to_path_buf());
-    Some(expand_text(&bytes, file.parent().unwrap_or(Path::new(".")), depth + 1, state))
+    Some(expand_text(
+        &bytes,
+        file.parent().unwrap_or(Path::new(".")),
+        depth + 1,
+        state,
+    ))
 }
 
 fn expand_text(bytes: &[u8], folder: &Path, depth: usize, state: &mut State) -> Vec<u8> {
@@ -149,8 +183,10 @@ fn expand_text(bytes: &[u8], folder: &Path, depth: usize, state: &mut State) -> 
             out.extend_from_slice(line);
             continue;
         }
-        let found: Vec<(usize, usize, PathBuf)> = import_tokens(content).into_iter()
-            .filter_map(|(start, end)| Some((start, end, resolve(&content[start + 1..end], folder, state)?))).collect();
+        let found: Vec<(usize, usize, PathBuf)> = import_tokens(content)
+            .into_iter()
+            .filter_map(|(start, end)| Some((start, end, resolve(&content[start + 1..end], folder, state)?)))
+            .collect();
         if found.is_empty() {
             out.extend_from_slice(line);
         } else if found.len() == 1 && content.trim_ascii() == &content[found[0].0..found[0].1] {
@@ -168,7 +204,14 @@ fn expand_text(bytes: &[u8], folder: &Path, depth: usize, state: &mut State) -> 
             out.extend_from_slice(line);
             for (_, _, file) in found {
                 if let Some(text) = include(&file, depth, state) {
-                    after.push((file.strip_prefix(&state.root).unwrap_or(&file).display().to_string().replace('\\', "/"), text));
+                    after.push((
+                        file.strip_prefix(&state.root)
+                            .unwrap_or(&file)
+                            .display()
+                            .to_string()
+                            .replace('\\', "/"),
+                        text,
+                    ));
                 }
             }
         }
@@ -222,10 +265,16 @@ mod tests {
         let r = repo("inline");
         fs::create_dir_all(r.join("docs")).unwrap();
         fs::write(r.join("docs/style.md"), "Use tabs.\n").unwrap();
-        fs::write(r.join("CLAUDE.md"), "Follow @docs/style.md, always.\nSee also @docs/style.md.\nEnd.\n").unwrap();
+        fs::write(
+            r.join("CLAUDE.md"),
+            "Follow @docs/style.md, always.\nSee also @docs/style.md.\nEnd.\n",
+        )
+        .unwrap();
         // the line stays; the file is added once, after the document (trailing punctuation is not part of the name)
-        assert_eq!(text(&r, "CLAUDE.md"),
-                   "Follow @docs/style.md, always.\nSee also @docs/style.md.\nEnd.\n\n## Imported from docs/style.md\n\nUse tabs.\n");
+        assert_eq!(
+            text(&r, "CLAUDE.md"),
+            "Follow @docs/style.md, always.\nSee also @docs/style.md.\nEnd.\n\n## Imported from docs/style.md\n\nUse tabs.\n"
+        );
     }
 
     #[test]
@@ -243,7 +292,10 @@ mod tests {
         }
         fs::write(r.join("deep.md"), "@d0.md\n").unwrap();
         let deep = text(&r, "deep.md");
-        assert!(deep.contains("level 4\n") && deep.ends_with("level 4\n@d5.md\n"), "{deep}");
+        assert!(
+            deep.contains("level 4\n") && deep.ends_with("level 4\n@d5.md\n"),
+            "{deep}"
+        );
     }
 
     #[cfg(unix)]
@@ -255,11 +307,21 @@ mod tests {
         fs::write(r.join("inside.md"), "fine\n").unwrap();
         std::os::unix::fs::symlink(outside.join("secret.md"), r.join("link.md")).unwrap();
         std::os::unix::fs::symlink(&outside, r.join("dir")).unwrap();
-        fs::write(r.join("CLAUDE.md"), format!("@link.md\n@dir/secret.md\n@../{0}/secret.md\n@{1}/secret.md\n@~/.bashrc\n@inside.md\n",
-                                               outside.file_name().unwrap().to_string_lossy(), outside.display())).unwrap();
+        fs::write(
+            r.join("CLAUDE.md"),
+            format!(
+                "@link.md\n@dir/secret.md\n@../{0}/secret.md\n@{1}/secret.md\n@~/.bashrc\n@inside.md\n",
+                outside.file_name().unwrap().to_string_lossy(),
+                outside.display()
+            ),
+        )
+        .unwrap();
         let got = text(&r, "CLAUDE.md");
         assert!(!got.contains("SECRET"), "{got}");
-        assert!(got.contains("@link.md\n@dir/secret.md\n") && got.contains("@~/.bashrc\n") && got.ends_with("fine\n"), "{got}");
+        assert!(
+            got.contains("@link.md\n@dir/secret.md\n") && got.contains("@~/.bashrc\n") && got.ends_with("fine\n"),
+            "{got}"
+        );
     }
 
     #[test]
@@ -268,8 +330,15 @@ mod tests {
         let r = repo("climb");
         let outside = repo("climb-secret");
         fs::write(outside.join("secret.md"), "SECRET\n").unwrap();
-        fs::write(r.join("CLAUDE.md"), format!("@../{}/secret.md\n@{}\n", outside.file_name().unwrap().to_string_lossy(),
-                                               outside.join("secret.md").display())).unwrap();
+        fs::write(
+            r.join("CLAUDE.md"),
+            format!(
+                "@../{}/secret.md\n@{}\n",
+                outside.file_name().unwrap().to_string_lossy(),
+                outside.join("secret.md").display()
+            ),
+        )
+        .unwrap();
         assert!(!text(&r, "CLAUDE.md").contains("SECRET"));
     }
 
@@ -308,7 +377,12 @@ mod tests {
         // the indented line (alone on it) is the first real import and takes the file in; the last line names it
         // again, and a file is included once, so that one stays as written
         let got = text(&r, "CLAUDE.md");
-        assert!(got.starts_with("In `@x.md` it is code.\n```\n@x.md\n```\n~~~md\n@x.md\n~~~\nmail me@x.md or \"@x.md\" or @missing.md\n"), "{got}");
+        assert!(
+            got.starts_with(
+                "In `@x.md` it is code.\n```\n@x.md\n```\n~~~md\n@x.md\n~~~\nmail me@x.md or \"@x.md\" or @missing.md\n"
+            ),
+            "{got}"
+        );
         assert_eq!(got.matches("X\n").count(), 1, "{got}");
     }
 
@@ -329,6 +403,10 @@ mod tests {
         fs::write(r.join("CLAUDE.md"), "@big.md\n@more.md\n").unwrap();
         let got = expand(&r.join("CLAUDE.md"), &r).unwrap();
         assert_eq!(got.imported.len(), 1, "the second would pass the cap");
-        assert!(got.text.ends_with(b"\n@more.md\n") && got.notes.len() == 1 && got.notes[0].contains("more.md"), "{:?}", got.notes);
+        assert!(
+            got.text.ends_with(b"\n@more.md\n") && got.notes.len() == 1 && got.notes[0].contains("more.md"),
+            "{:?}",
+            got.notes
+        );
     }
 }

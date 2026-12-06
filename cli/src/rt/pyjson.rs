@@ -3,7 +3,7 @@
 //! float repr (shortest round trip; exponent form below 1e-4 and from 1e16). Values are `serde_json::Value`
 //! built with the `preserve_order` and `arbitrary_precision` features, so key order and big integers survive.
 
-use crate::rt::{py, Error, Exc, Result};
+use crate::rt::{Error, Exc, Result, py};
 use serde_json::{Map, Number, Value};
 use std::fmt::Write;
 
@@ -19,7 +19,12 @@ pub struct Opts<'a> {
 
 impl Default for Opts<'_> {
     fn default() -> Self {
-        Opts { indent: None, separators: None, ensure_ascii: true, sort_keys: false }
+        Opts {
+            indent: None,
+            separators: None,
+            ensure_ascii: true,
+            sort_keys: false,
+        }
     }
 }
 
@@ -30,16 +35,32 @@ pub fn dumps(value: &Value) -> String {
 
 /// `json.dumps(value, indent=n)`.
 pub fn dumps_indent(value: &Value, indent: usize) -> String {
-    dumps_with(value, Opts { indent: Some(indent), ..Opts::default() })
+    dumps_with(
+        value,
+        Opts {
+            indent: Some(indent),
+            ..Opts::default()
+        },
+    )
 }
 
 /// `json.dumps(value, separators=(',', ':'))`, the compact form.
 pub fn dumps_compact(value: &Value) -> String {
-    dumps_with(value, Opts { separators: Some((",", ":")), ..Opts::default() })
+    dumps_with(
+        value,
+        Opts {
+            separators: Some((",", ":")),
+            ..Opts::default()
+        },
+    )
 }
 
 pub fn dumps_with(value: &Value, opts: Opts) -> String {
-    let (item, key) = opts.separators.unwrap_or(if opts.indent.is_some() { (",", ": ") } else { (", ", ": ") });
+    let (item, key) = opts.separators.unwrap_or(if opts.indent.is_some() {
+        (",", ": ")
+    } else {
+        (", ", ": ")
+    });
     let mut out = String::new();
     write_value(&mut out, value, &opts, item, key, 0);
     out
@@ -149,12 +170,22 @@ pub fn float(f: f64) -> String {
         return if f > 0.0 { "Infinity".into() } else { "-Infinity".into() };
     }
     if f == 0.0 {
-        return if f.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+        return if f.is_sign_negative() {
+            "-0.0".into()
+        } else {
+            "0.0".into()
+        };
     }
     // Python's repr: the fewest digits that round-trip, correctly rounded (ties to even). Rust's shortest form has
     // the right number of digits but may round an exact tie up, so the digits are re-made with exact formatting.
     let shortest = format!("{f:e}");
-    let count = shortest.split_once('e').unwrap().0.chars().filter(char::is_ascii_digit).count();
+    let count = shortest
+        .split_once('e')
+        .unwrap()
+        .0
+        .chars()
+        .filter(char::is_ascii_digit)
+        .count();
     let sci = format!("{f:.*e}", count - 1);
     let (mantissa, exp) = sci.split_once('e').expect("LowerExp has an exponent");
     let exp: i32 = exp.parse().expect("an integer exponent");
@@ -162,8 +193,18 @@ pub fn float(f: f64) -> String {
     let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
     let decpt = exp + 1;
     let body = if !(-3..=16).contains(&decpt) {
-        let rest = if digits.len() > 1 { format!(".{}", &digits[1..]) } else { String::new() };
-        format!("{}{}e{}{:02}", &digits[..1], rest, if exp < 0 { '-' } else { '+' }, exp.unsigned_abs())
+        let rest = if digits.len() > 1 {
+            format!(".{}", &digits[1..])
+        } else {
+            String::new()
+        };
+        format!(
+            "{}{}e{}{:02}",
+            &digits[..1],
+            rest,
+            if exp < 0 { '-' } else { '+' },
+            exp.unsigned_abs()
+        )
     } else if decpt <= 0 {
         format!("0.{}{}", "0".repeat((-decpt) as usize), digits)
     } else if decpt as usize >= digits.len() {
@@ -183,7 +224,11 @@ pub fn float_value(f: f64) -> Value {
     if f.is_nan() {
         return Value::Null;
     }
-    Value::Number((if f > 0.0 { "1e400" } else { "-1e400" }).parse().expect("a JSON number"))
+    Value::Number(
+        (if f > 0.0 { "1e400" } else { "-1e400" })
+            .parse()
+            .expect("a JSON number"),
+    )
 }
 
 /// `json.loads(text)`, with Python's error texts.
@@ -229,7 +274,10 @@ impl JsonFail {
 }
 
 fn recursion_error(what: &str) -> Error {
-    Error::new(Exc::Recursion, format!("maximum recursion depth exceeded while decoding a JSON {what} from a unicode string"))
+    Error::new(
+        Exc::Recursion,
+        format!("maximum recursion depth exceeded while decoding a JSON {what} from a unicode string"),
+    )
 }
 
 /// `str(JSONDecodeError(msg, doc, pos))`: "msg: line L column C (char pos)".
@@ -314,7 +362,10 @@ fn surrogate_error((at, run, unit): Lone) -> Error {
         if run == 1 {
             format!("'utf-8' codec can't encode character '\\u{unit:04x}' in position {at}: surrogates not allowed")
         } else {
-            format!("'utf-8' codec can't encode characters in position {at}-{}: surrogates not allowed", at + run - 1)
+            format!(
+                "'utf-8' codec can't encode characters in position {at}-{}: surrogates not allowed",
+                at + run - 1
+            )
         },
     )
 }
@@ -385,7 +436,10 @@ impl Decoder<'_> {
     pub fn loads_bytes(&self, data: &[u8]) -> std::result::Result<Value, JsonFail> {
         let s = decode_bytes(data).map_err(JsonFail::Raised)?;
         self.decode(&s).map_err(|e| match e {
-            JsonFail::Decode { msg, pos } => JsonFail::Raised(Error::new(Exc::JsonDecode, decode_error_text(msg, s.iter().copied(), pos))),
+            JsonFail::Decode { msg, pos } => JsonFail::Raised(Error::new(
+                Exc::JsonDecode,
+                decode_error_text(msg, s.iter().copied(), pos),
+            )),
             other => other,
         })
     }
@@ -413,7 +467,12 @@ impl Decoder<'_> {
         self.scan(s, idx, &mut None)
     }
 
-    fn scan(&self, s: &[char], mut idx: usize, lone: &mut Option<Lone>) -> std::result::Result<(Value, usize), JsonFail> {
+    fn scan(
+        &self,
+        s: &[char],
+        mut idx: usize,
+        lone: &mut Option<Lone>,
+    ) -> std::result::Result<(Value, usize), JsonFail> {
         let n = s.len();
         // the hooks' Python frames need this much room under max_depth
         let (hook_room, float_room) = if self.hook_headroom { (3, 4) } else { (0, 0) };
@@ -461,7 +520,9 @@ impl Decoder<'_> {
                     'n' if idx + 3 < n && starts(s, idx + 1, "ull") => (Value::Null, idx + 4),
                     't' if idx + 3 < n && starts(s, idx + 1, "rue") => (Value::Bool(true), idx + 4),
                     'f' if idx + 4 < n && starts(s, idx + 1, "alse") => (Value::Bool(false), idx + 5),
-                    'N' if idx + 2 < n && starts(s, idx + 1, "aN") => (self.constant(stack.len() + hook_room, "NaN")?, idx + 3),
+                    'N' if idx + 2 < n && starts(s, idx + 1, "aN") => {
+                        (self.constant(stack.len() + hook_room, "NaN")?, idx + 3)
+                    }
                     'I' if idx + 7 < n && starts(s, idx + 1, "nfinity") => {
                         (self.constant(stack.len() + hook_room, "Infinity")?, idx + 8)
                     }
@@ -500,7 +561,11 @@ impl Decoder<'_> {
                 let j = skip_ws(s, i + 1);
                 if j < n && s[j] == close {
                     return Err(fail(
-                        if close == ']' { "Illegal trailing comma before end of array" } else { "Illegal trailing comma before end of object" },
+                        if close == ']' {
+                            "Illegal trailing comma before end of array"
+                        } else {
+                            "Illegal trailing comma before end of object"
+                        },
                         i,
                     ));
                 }
@@ -601,7 +666,9 @@ fn key(s: &[char], i: usize, lone: &mut Option<Lone>) -> std::result::Result<(St
 }
 
 fn hex4(s: &[char], at: usize) -> Option<u32> {
-    s[at..at + 4].iter().try_fold(0u32, |acc, c| c.to_digit(16).map(|d| (acc << 4) | d))
+    s[at..at + 4]
+        .iter()
+        .try_fold(0u32, |acc, c| c.to_digit(16).map(|d| (acc << 4) | d))
 }
 
 /// `scanstring_unicode(s, end, strict=True)`: the string whose opening quote is at end - 1, and the index after it.
@@ -686,7 +753,11 @@ fn decode_bytes(b: &[u8]) -> Result<Vec<char>> {
     let bad = |enc: &str| Error::value(format!("'{enc}' codec can't decode the bytes"));
     let units = |b: &[u8], size: usize, big: bool| -> Vec<u32> {
         b.chunks(size)
-            .map(|c| c.iter().enumerate().fold(0u32, |acc, (i, &x)| acc | ((x as u32) << (8 * if big { size - 1 - i } else { i }))))
+            .map(|c| {
+                c.iter().enumerate().fold(0u32, |acc, (i, &x)| {
+                    acc | ((x as u32) << (8 * if big { size - 1 - i } else { i }))
+                })
+            })
             .collect()
     };
     let utf16 = |b: &[u8], big: bool, enc: &str| -> Result<Vec<char>> {
@@ -789,13 +860,29 @@ mod tests {
     #[test]
     fn dumps_matches_python_layout() {
         let v = json!({"b": [1, 2.0, "é\u{1f600}\n"], "a": {}, "c": [], "d": null, "e": true});
-        let want = r#"{"b": [1, 2.0, "~u00e9~ud83d~ude00~n"], "a": {}, "c": [], "d": null, "e": true}"#.replace('~', "\\");
+        let want =
+            r#"{"b": [1, 2.0, "~u00e9~ud83d~ude00~n"], "a": {}, "c": [], "d": null, "e": true}"#.replace('~', "\\");
         assert_eq!(dumps(&v), want);
-        assert_eq!(dumps_indent(&json!({"a": [1, {"b": 2}]}), 1), "{\n \"a\": [\n  1,\n  {\n   \"b\": 2\n  }\n ]\n}");
+        assert_eq!(
+            dumps_indent(&json!({"a": [1, {"b": 2}]}), 1),
+            "{\n \"a\": [\n  1,\n  {\n   \"b\": 2\n  }\n ]\n}"
+        );
         assert_eq!(dumps_compact(&json!({"a": [1, 2]})), r#"{"a":[1,2]}"#);
         let parsed = loads(r#"{"z": 1, "a": 2, "z": 3, "big": 123456789012345678901234567890}"#).unwrap();
-        assert_eq!(dumps(&parsed), r#"{"z": 3, "a": 2, "big": 123456789012345678901234567890}"#);
-        assert_eq!(dumps_with(&json!("\u{7f}é"), Opts { ensure_ascii: false, ..Opts::default() }), "\"\u{7f}é\"");
+        assert_eq!(
+            dumps(&parsed),
+            r#"{"z": 3, "a": 2, "big": 123456789012345678901234567890}"#
+        );
+        assert_eq!(
+            dumps_with(
+                &json!("\u{7f}é"),
+                Opts {
+                    ensure_ascii: false,
+                    ..Opts::default()
+                }
+            ),
+            "\"\u{7f}é\""
+        );
     }
 
     #[test]
@@ -809,8 +896,20 @@ mod tests {
     #[test]
     fn json_errors_read_as_python_writes_them() {
         let err = |text: &str| loads(text).map_err(|e| (e.type_name(), e.msg)).err();
-        assert_eq!(err("[1,]"), Some(("JSONDecodeError", "Illegal trailing comma before end of array: line 1 column 3 (char 2)".into())));
-        assert_eq!(err("{\"a\" 1}"), Some(("JSONDecodeError", "Expecting ':' delimiter: line 1 column 6 (char 5)".into())));
+        assert_eq!(
+            err("[1,]"),
+            Some((
+                "JSONDecodeError",
+                "Illegal trailing comma before end of array: line 1 column 3 (char 2)".into()
+            ))
+        );
+        assert_eq!(
+            err("{\"a\" 1}"),
+            Some((
+                "JSONDecodeError",
+                "Expecting ':' delimiter: line 1 column 6 (char 5)".into()
+            ))
+        );
         assert_eq!(err(" {} "), None);
     }
 }

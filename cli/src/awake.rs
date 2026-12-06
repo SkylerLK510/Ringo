@@ -58,7 +58,13 @@ pub struct KeepAwake<S: Spawner> {
 
 impl<S: Spawner> KeepAwake<S> {
     pub fn new(spawner: S) -> Self {
-        KeepAwake { spawner, hold: None, idle_since: None, gave_up: false, grace: RELEASE_GRACE }
+        KeepAwake {
+            spawner,
+            hold: None,
+            idle_since: None,
+            gave_up: false,
+            grace: RELEASE_GRACE,
+        }
     }
 
     pub fn held(&self) -> bool {
@@ -132,12 +138,29 @@ impl System {
 fn command(wsl: bool, os: &str, pid: u32) -> Option<(String, Vec<String>, bool)> {
     let own = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     if wsl {
-        return Some(("powershell.exe".into(), own(&["-NoProfile", "-NonInteractive", "-Command", WINDOWS_HOLD_SCRIPT]), true));
+        return Some((
+            "powershell.exe".into(),
+            own(&["-NoProfile", "-NonInteractive", "-Command", WINDOWS_HOLD_SCRIPT]),
+            true,
+        ));
     }
     match os {
-        "macos" => Some(("caffeinate".into(), vec!["-i".into(), "-w".into(), pid.to_string()], false)),
-        "linux" => Some(("systemd-inhibit".into(), own(&["--what=sleep", "--who=Ringo", "--why=Ringo: model call running",
-                                                          "--mode=block", "cat"]), true)),
+        "macos" => Some((
+            "caffeinate".into(),
+            vec!["-i".into(), "-w".into(), pid.to_string()],
+            false,
+        )),
+        "linux" => Some((
+            "systemd-inhibit".into(),
+            own(&[
+                "--what=sleep",
+                "--who=Ringo",
+                "--why=Ringo: model call running",
+                "--mode=block",
+                "cat",
+            ]),
+            true,
+        )),
         _ => None,
     }
 }
@@ -149,10 +172,13 @@ impl Spawner for System {
         if !crate::installed(std::path::Path::new(&program)) {
             return Err(format!("{program} is not installed"));
         }
-        let child = Command::new(&program).args(&args)
+        let child = Command::new(&program)
+            .args(&args)
             .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::null()).stderr(Stdio::null())
-            .spawn().map_err(|e| format!("{program}: {e}"))?;
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("{program}: {e}"))?;
         Ok(Box::new(Process(child, program)))
     }
 }
@@ -276,7 +302,10 @@ mod tests {
         let (mut k, _) = machine(true);
         let t0 = Instant::now();
         let line = k.tick(true, t0).expect("one line");
-        assert!(line.contains("cannot keep the computer awake") && line.contains("not installed"), "{line}");
+        assert!(
+            line.contains("cannot keep the computer awake") && line.contains("not installed"),
+            "{line}"
+        );
         assert_eq!(k.tick(true, t0 + Duration::from_secs(1)), None);
         assert!(!k.held());
     }
@@ -286,12 +315,24 @@ mod tests {
         let (p, a, stdin) = command(true, "linux", 7).unwrap();
         assert_eq!(p, "powershell.exe");
         assert_eq!(&a[..3], ["-NoProfile", "-NonInteractive", "-Command"]);
-        assert!(stdin && a[3].contains("SetThreadExecutionState") && a[3].contains("2147483649") && a[3].contains("ReadToEnd"));
+        assert!(
+            stdin
+                && a[3].contains("SetThreadExecutionState")
+                && a[3].contains("2147483649")
+                && a[3].contains("ReadToEnd")
+        );
         let (p, a, stdin) = command(false, "linux", 7).unwrap();
         assert_eq!((p.as_str(), stdin), ("systemd-inhibit", true));
-        assert!(a.contains(&"--what=sleep".to_string()) && a.contains(&"--mode=block".to_string()) && a.last().unwrap() == "cat");
+        assert!(
+            a.contains(&"--what=sleep".to_string())
+                && a.contains(&"--mode=block".to_string())
+                && a.last().unwrap() == "cat"
+        );
         let (p, a, stdin) = command(false, "macos", 42).unwrap();
-        assert_eq!((p.as_str(), a, stdin), ("caffeinate", vec!["-i".to_string(), "-w".into(), "42".into()], false));
+        assert_eq!(
+            (p.as_str(), a, stdin),
+            ("caffeinate", vec!["-i".to_string(), "-w".into(), "42".into()], false)
+        );
         assert!(command(false, "windows", 1).is_none());
     }
 

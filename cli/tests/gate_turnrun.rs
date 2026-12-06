@@ -51,7 +51,13 @@ fn root() -> PathBuf {
 }
 
 fn git(dir: &Path, args: &[&str]) -> bool {
-    Command::new("git").arg("-C").arg(dir).args(args).status().map(|s| s.success()).unwrap_or(false)
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// A one-commit repository: the fixture a run refuses to leave dirty.
@@ -61,13 +67,20 @@ fn repo(name: &str) -> PathBuf {
     git(&dir, &["init", "-q"]);
     fs::write(dir.join("a.txt"), "one\n").unwrap();
     git(&dir, &["add", "."]);
-    git(&dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    git(
+        &dir,
+        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
+    );
     dir
 }
 
 fn fake(dir: &Path, name: &str, script: &str) -> PathBuf {
     let path = dir.join(name);
-    let script = if script.starts_with("#!") { script.to_string() } else { format!("#!/bin/sh\n{script}") };
+    let script = if script.starts_with("#!") {
+        script.to_string()
+    } else {
+        format!("#!/bin/sh\n{script}")
+    };
     fs::write(&path, script).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     path
@@ -76,17 +89,29 @@ fn fake(dir: &Path, name: &str, script: &str) -> PathBuf {
 /// One run of the runner: its exit code, stdout record, and the record file when asked for.
 fn turnrun(project: &Path, program: &Path, args: &[&str]) -> (i32, Value) {
     let out = Command::new(env!("CARGO_BIN_EXE_turnrun"))
-        .arg("--project").arg(project).arg("--agent").arg("codex").arg("--program").arg(program)
-        .arg("--message").arg("do the thing")
+        .arg("--project")
+        .arg(project)
+        .arg("--agent")
+        .arg("codex")
+        .arg("--program")
+        .arg(program)
+        .arg("--message")
+        .arg("do the thing")
         .args(args)
         .env("HOME", root().join("home"))
         .env("RINGO_NO_UPDATE_CHECK", "1")
         // Controlled native runs ignore the owner's host prompt ceiling, even if malformed.
         .env("RINGO_PROMPT_MAX_BYTES", "invalid-inherited-ceiling")
-        .env_remove("RINGO_CHILD").env_remove("RINGO_HOME").env_remove("CODEX_HOME")
-        .output().unwrap();
+        .env_remove("RINGO_CHILD")
+        .env_remove("RINGO_HOME")
+        .env_remove("CODEX_HOME")
+        .output()
+        .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let record: Value = stdout.lines().rev().find_map(|l| serde_json::from_str(l).ok())
+    let record: Value = stdout
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str(l).ok())
         .unwrap_or_else(|| panic!("no record on stdout: {stdout}"));
     (out.status.code().unwrap_or(-1), record)
 }
@@ -94,7 +119,10 @@ fn turnrun(project: &Path, program: &Path, args: &[&str]) -> (i32, Value) {
 fn codex_turn(codex: &Path) -> String {
     let turn: Value = serde_json::from_str(&fs::read_to_string(codex.with_extension("turn")).unwrap_or_default())
         .unwrap_or(Value::Null);
-    turn["params"]["input"][0]["text"].as_str().unwrap_or_default().to_string()
+    turn["params"]["input"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// A turn that stopped must end its agent's process: the marker file stops growing.
@@ -121,7 +149,11 @@ fn records_a_finished_turns_accounting_and_change() {
     let codex = fake(&root(), "codex-ok", CODEX_OK);
     fs::create_dir_all(root().join("home")).unwrap();
     let record_path = root().join("records/ok.json");
-    let (code, rec) = turnrun(&r, &codex, &["--record", record_path.to_str().unwrap(), "--source-id", "src-ok"]);
+    let (code, rec) = turnrun(
+        &r,
+        &codex,
+        &["--record", record_path.to_str().unwrap(), "--source-id", "src-ok"],
+    );
     assert_eq!(code, 0);
     assert_eq!(rec["outcome"], "done");
     assert_eq!(rec["usage"]["input"], 6, "raw input 10 minus its 4 cached tokens");
@@ -130,7 +162,10 @@ fn records_a_finished_turns_accounting_and_change() {
     assert_eq!(rec["usage"]["cache_write"], 0);
     assert_eq!(rec["usage_total"], 12);
     assert_eq!(rec["usage"]["counted"], true);
-    assert_eq!(rec["agent"]["cap_detection"], "post_turn", "codex reports only at a turn's end");
+    assert_eq!(
+        rec["agent"]["cap_detection"], "post_turn",
+        "codex reports only at a turn's end"
+    );
     assert_eq!(rec["changed"], serde_json::json!(["made.txt"]));
     assert_eq!(rec["fixture"]["clean"], true);
     assert_eq!(rec["source_id"], "src-ok");
@@ -150,16 +185,27 @@ fn records_a_finished_turns_accounting_and_change() {
     assert!(!env.contains("API_KEY"));
     assert!(env.contains("RINGO_CHILD=1"));
     let actual_home = env.lines().find_map(|l| l.strip_prefix("HOME=")).unwrap();
-    assert_ne!(Path::new(actual_home), root().join("home"), "the inherited home is replaced");
+    assert_ne!(
+        Path::new(actual_home),
+        root().join("home"),
+        "the inherited home is replaced"
+    );
     assert!(Path::new(actual_home).is_dir());
-    assert!(env.lines().any(|l| l == format!("CLAUDE_CONFIG_DIR={actual_home}/.claude")));
+    assert!(
+        env.lines()
+            .any(|l| l == format!("CLAUDE_CONFIG_DIR={actual_home}/.claude"))
+    );
 }
 
 #[test]
 fn a_finished_turn_without_counts_keeps_its_total_unknown() {
     let r = repo("unknown-usage");
-    let script = CODEX_OK.lines().filter(|line| !line.contains("thread/tokenUsage/updated"))
-        .collect::<Vec<_>>().join("\n") + "\n";
+    let script = CODEX_OK
+        .lines()
+        .filter(|line| !line.contains("thread/tokenUsage/updated"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
     let codex = fake(&root(), "codex-unknown", &script);
     let (code, rec) = turnrun(&r, &codex, &[]);
     assert_eq!(code, 0);
@@ -191,25 +237,53 @@ fn refuses_a_dirty_fixture_the_recursion_and_bad_usage() {
 
     fs::write(r.join("a.txt"), "one\n").unwrap();
     git(&r, &["add", "."]);
-    git(&r, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "back"]);
+    git(
+        &r,
+        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "back"],
+    );
     // A runner started by an agent Ringo launched refuses to start agents of its own.
     let out = Command::new(env!("CARGO_BIN_EXE_turnrun"))
-        .arg("--project").arg(&r).arg("--agent").arg("codex").arg("--program").arg(&codex)
-        .arg("--message").arg("x").env("RINGO_CHILD", "1").env_remove("RINGO_HOME").output().unwrap();
+        .arg("--project")
+        .arg(&r)
+        .arg("--agent")
+        .arg("codex")
+        .arg("--program")
+        .arg(&codex)
+        .arg("--message")
+        .arg("x")
+        .env("RINGO_CHILD", "1")
+        .env_remove("RINGO_HOME")
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let rec: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rec["reason"], "RINGO_CHILD is set");
 
     let (code, rec) = turnrun(&r, &codex, &["--budget-tokens", "words"]);
-    assert_eq!((code, rec["reason"].as_str().unwrap()), (2, "--budget-tokens needs a number"));
+    assert_eq!(
+        (code, rec["reason"].as_str().unwrap()),
+        (2, "--budget-tokens needs a number")
+    );
 
     // Without --program the run would start the installed agent: a live session, refused.
     let out = Command::new(env!("CARGO_BIN_EXE_turnrun"))
-        .arg("--project").arg(&r).arg("--agent").arg("codex").arg("--message").arg("x")
-        .env("HOME", root().join("home")).env_remove("RINGO_CHILD").env_remove("RINGO_HOME").output().unwrap();
+        .arg("--project")
+        .arg(&r)
+        .arg("--agent")
+        .arg("codex")
+        .arg("--message")
+        .arg("x")
+        .env("HOME", root().join("home"))
+        .env_remove("RINGO_CHILD")
+        .env_remove("RINGO_HOME")
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let rec: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(rec["reason"].as_str().unwrap().starts_with("--program is required"), "{rec}");
+    assert!(
+        rec["reason"].as_str().unwrap().starts_with("--program is required"),
+        "{rec}"
+    );
 
     // A program that is an agent's own command (by name, or as PATH finds it) is a live session.
     let named = root().join("live");
@@ -217,17 +291,39 @@ fn refuses_a_dirty_fixture_the_recursion_and_bad_usage() {
     let live = fake(&named, "claude", CODEX_OK);
     let (code, rec) = turnrun(&r, &live, &[]);
     assert_eq!((code, rec["outcome"].as_str().unwrap()), (2, "refused"));
-    assert!(rec["reason"].as_str().unwrap().contains("installed claude command"), "{rec}");
+    assert!(
+        rec["reason"].as_str().unwrap().contains("installed claude command"),
+        "{rec}"
+    );
     let alias = root().join("looks-offline");
     std::os::unix::fs::symlink(&live, &alias).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_turnrun"))
-        .arg("--project").arg(&r).arg("--agent").arg("codex").arg("--program").arg(&alias).arg("--message").arg("x")
-        .env("PATH", std::env::join_paths(std::iter::once(named.clone())
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).unwrap())
-        .env_remove("RINGO_CHILD").env_remove("RINGO_HOME").output().unwrap();
+        .arg("--project")
+        .arg(&r)
+        .arg("--agent")
+        .arg("codex")
+        .arg("--program")
+        .arg(&alias)
+        .arg("--message")
+        .arg("x")
+        .env(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(named.clone())
+                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+            )
+            .unwrap(),
+        )
+        .env_remove("RINGO_CHILD")
+        .env_remove("RINGO_HOME")
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let rec: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(rec["reason"].as_str().unwrap().contains("installed claude command"), "{rec}");
+    assert!(
+        rec["reason"].as_str().unwrap().contains("installed claude command"),
+        "{rec}"
+    );
 
     // A seed the shell cannot go on from would run an unseeded turn under a seeded label: refused.
     let bad = root().join("not-a-conversation.json");
@@ -242,21 +338,46 @@ fn refuses_a_dirty_fixture_the_recursion_and_bad_usage() {
 #[test]
 fn stops_a_live_turn_at_its_token_cap() {
     let r = repo("cap");
-    let claude = fake(&root(), "claude-cap", &format!("export TURNRUN_UNITS=1000\n{CLAUDE_WORKS}"));
+    let claude = fake(
+        &root(),
+        "claude-cap",
+        &format!("export TURNRUN_UNITS=1000\n{CLAUDE_WORKS}"),
+    );
     let work = root().join("claude-cap.work");
     let out = Command::new(env!("CARGO_BIN_EXE_turnrun"))
-        .arg("--project").arg(&r).arg("--agent").arg("claude").arg("--program").arg(&claude)
-        .arg("--message").arg("do the thing").arg("--budget-tokens").arg("3000")
-        .env("HOME", root().join("home")).env("RINGO_NO_UPDATE_CHECK", "1")
-        .env_remove("RINGO_CHILD").env_remove("RINGO_HOME").env_remove("CODEX_HOME")
-        .output().unwrap();
+        .arg("--project")
+        .arg(&r)
+        .arg("--agent")
+        .arg("claude")
+        .arg("--program")
+        .arg(&claude)
+        .arg("--message")
+        .arg("do the thing")
+        .arg("--budget-tokens")
+        .arg("3000")
+        .env("HOME", root().join("home"))
+        .env("RINGO_NO_UPDATE_CHECK", "1")
+        .env_remove("RINGO_CHILD")
+        .env_remove("RINGO_HOME")
+        .env_remove("CODEX_HOME")
+        .output()
+        .unwrap();
     let rec: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(rec["outcome"], "cap_breach");
     assert_eq!(rec["agent"]["cap_detection"], "live");
-    assert!(rec["stopped_by"]["tokens"].as_u64().unwrap() > 3000, "the count that showed the breach is recorded");
-    assert!(rec["usage"]["counted"].as_bool().unwrap(), "the stopped turn's messages' counts are kept");
-    assert!(marker_stops(&work, Duration::from_secs(5)), "the stopped turn's process was ended");
+    assert!(
+        rec["stopped_by"]["tokens"].as_u64().unwrap() > 3000,
+        "the count that showed the breach is recorded"
+    );
+    assert!(
+        rec["usage"]["counted"].as_bool().unwrap(),
+        "the stopped turn's messages' counts are kept"
+    );
+    assert!(
+        marker_stops(&work, Duration::from_secs(5)),
+        "the stopped turn's process was ended"
+    );
 }
 
 /// The wall cap stops a turn whose usage never arrives: with no count, usage stays unknown, not
@@ -264,19 +385,38 @@ fn stops_a_live_turn_at_its_token_cap() {
 #[test]
 fn stops_at_the_wall_cap() {
     let r = repo("wall");
-    let claude = fake(&root(), "claude-slow", &format!("export TURNRUN_UNITS=1\n{CLAUDE_WORKS}"));
+    let claude = fake(
+        &root(),
+        "claude-slow",
+        &format!("export TURNRUN_UNITS=1\n{CLAUDE_WORKS}"),
+    );
     let work = root().join("claude-slow.work");
     let out = Command::new(env!("CARGO_BIN_EXE_turnrun"))
-        .arg("--project").arg(&r).arg("--agent").arg("claude").arg("--program").arg(&claude)
-        .arg("--message").arg("do the thing").arg("--budget-seconds").arg("1")
-        .env("HOME", root().join("home")).env("RINGO_NO_UPDATE_CHECK", "1")
-        .env_remove("RINGO_CHILD").env_remove("RINGO_HOME").env_remove("CODEX_HOME")
-        .output().unwrap();
+        .arg("--project")
+        .arg(&r)
+        .arg("--agent")
+        .arg("claude")
+        .arg("--program")
+        .arg(&claude)
+        .arg("--message")
+        .arg("do the thing")
+        .arg("--budget-seconds")
+        .arg("1")
+        .env("HOME", root().join("home"))
+        .env("RINGO_NO_UPDATE_CHECK", "1")
+        .env_remove("RINGO_CHILD")
+        .env_remove("RINGO_HOME")
+        .env_remove("CODEX_HOME")
+        .output()
+        .unwrap();
     let rec: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(rec["outcome"], "timeout");
     assert!(rec["stopped_by"]["seconds"].as_u64().unwrap() >= 1);
-    assert!(marker_stops(&work, Duration::from_secs(5)), "the stopped turn's process was ended");
+    assert!(
+        marker_stops(&work, Duration::from_secs(5)),
+        "the stopped turn's process was ended"
+    );
 }
 
 /// A codex whose usage arrives with its completion, in one write, after a pause: the runner sees a
@@ -326,40 +466,72 @@ fn seeds_a_restarted_conversation_through_the_handoff() {
     let r = repo("resume");
     let codex = fake(&root(), "codex-resume", CODEX_OK);
     let kept = root().join("resume.json");
-    fs::write(&kept, serde_json::json!({
-        "threads": [["codex", "t-old"]],
-        "told": [["codex", "The owner asked for a retry with backoff, and the turn was cut short."]],
-        "records": [],
-        "usage": [["codex", "t-old", [100, 0, 0, 20]]],
-        "separate": false, "reached": [], "conversation": null, "about": "test", "saved": 1
-    }).to_string()).unwrap();
+    fs::write(
+        &kept,
+        serde_json::json!({
+            "threads": [["codex", "t-old"]],
+            "told": [["codex", "The owner asked for a retry with backoff, and the turn was cut short."]],
+            "records": [],
+            "usage": [["codex", "t-old", [100, 0, 0, 20]]],
+            "separate": false, "reached": [], "conversation": null, "about": "test", "saved": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
     let (code, rec) = turnrun(&r, &codex, &["--resume-json", kept.to_str().unwrap()]);
     assert_eq!((code, rec["outcome"].as_str().unwrap()), (0, "done"));
     assert_eq!(rec["resume"]["path"], kept.to_str().unwrap());
-    assert_eq!(rec["resume"]["sha256"].as_str().map(str::len), Some(64), "the seed is pinned by its hash");
+    assert_eq!(
+        rec["resume"]["sha256"].as_str().map(str::len),
+        Some(64),
+        "the seed is pinned by its hash"
+    );
     let sent = codex_turn(&codex);
-    assert!(sent.contains("Before Ringo restarted"), "the seeded record travels as the restart handoff: {sent}");
-    assert!(sent.contains("The owner asked for a retry with backoff"), "the seeded text is in the message: {sent}");
-    assert!(sent.ends_with("The owner's new message:\ndo the thing"), "the scripted message follows it: {sent}");
+    assert!(
+        sent.contains("Before Ringo restarted"),
+        "the seeded record travels as the restart handoff: {sent}"
+    );
+    assert!(
+        sent.contains("The owner asked for a retry with backoff"),
+        "the seeded text is in the message: {sent}"
+    );
+    assert!(
+        sent.ends_with("The owner's new message:\ndo the thing"),
+        "the scripted message follows it: {sent}"
+    );
 }
 
 #[test]
 fn termination_cleans_up_the_sessions_separate_agent_group() {
     let r = repo("terminate");
-    let claude = fake(&root(), "claude-terminate", &format!("export TURNRUN_UNITS=1\n{CLAUDE_WORKS}"));
+    let claude = fake(
+        &root(),
+        "claude-terminate",
+        &format!("export TURNRUN_UNITS=1\n{CLAUDE_WORKS}"),
+    );
     let work = root().join("claude-terminate.work");
     let mut child = Command::new(env!("CARGO_BIN_EXE_turnrun"))
-        .arg("--project").arg(&r).arg("--agent").arg("claude").arg("--program").arg(&claude)
+        .arg("--project")
+        .arg(&r)
+        .arg("--agent")
+        .arg("claude")
+        .arg("--program")
+        .arg(&claude)
         .args(["--message", "keep working"])
-        .env_remove("RINGO_CHILD").env_remove("RINGO_HOME")
-        .stdout(std::process::Stdio::null()).spawn().unwrap();
+        .env_remove("RINGO_CHILD")
+        .env_remove("RINGO_HOME")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     while !work.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(work.exists(), "the fake agent started");
     // SAFETY: this is the runner process this test just spawned.
-    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM); }
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -373,5 +545,8 @@ fn termination_cleans_up_the_sessions_separate_agent_group() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(marker_stops(&work, Duration::from_secs(3)), "the separate agent group ended");
+    assert!(
+        marker_stops(&work, Duration::from_secs(3)),
+        "the separate agent group ended"
+    );
 }
