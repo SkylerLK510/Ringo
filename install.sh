@@ -76,6 +76,7 @@ echo "Downloading Ringo (${TARGET}) from ${BASE_URL}..."
 fetch "${BASE_URL}/${ASSET}" "$SCRATCH/$ASSET"
 
 python3 - "$SCRATCH/$ASSET" "$EXPECTED" "$STATE/install" "$COMMIT" "$INSTALL_DIR" <<'PYINSTALL'
+import fcntl
 import hashlib
 import json
 import os
@@ -116,15 +117,39 @@ with tempfile.TemporaryDirectory(prefix="unpack-", dir=state) as tmp:
         "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
     }))
     dest = state / commit
+
+    def whole(folder):
+        # as the updater's cached_prebuilt: this archive's bundle, its binary as unpacked, its runtime all there
+        try:
+            meta = json.loads((folder / ".prebuilt.json").read_text())
+            return (meta.get("archive_sha256") == expected
+                    and (folder / "ringo.py").is_file()
+                    and all((folder / name).is_dir() for name in ("prompts", "plans", "local_worker"))
+                    and hashlib.sha256((folder / "ringo").read_bytes()).hexdigest() == meta.get("binary_sha256"))
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    # The updater's lock for this version (state_file::lock in the CLI): a shell staging it meanwhile waits.
+    lock = os.open(state / f"{commit}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        bundle.rename(dest)
-        binary = dest / "ringo"
-    except OSError:
-        for path in bundle.rglob("*"):
-            if path.is_file() and path.name not in {"ringo", ".prebuilt.json"}:
-                existing = dest / path.relative_to(bundle)
-                if not existing.is_file() or existing.read_bytes() != path.read_bytes():
-                    sys.exit(f"ringo install: existing runtime at {dest} differs from the verified bundle")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if whole(dest):
+            pass  # installed before: the binary below is the same
+        elif (dest / ".git").exists():
+            # a version Ringo built from source: kept only when its runtime is this bundle's
+            for path in bundle.rglob("*"):
+                if path.is_file() and path.name not in {"ringo", ".prebuilt.json", ".ringo-commit"}:
+                    existing = dest / path.relative_to(bundle)
+                    if not existing.is_file() or existing.read_bytes() != path.read_bytes():
+                        sys.exit(f"ringo install: existing runtime at {dest} differs from the verified bundle")
+        else:
+            # missing, damaged, or the binary alone (Ringo before #126 staged a release that way): replaced
+            if dest.exists() or dest.is_symlink():
+                dest.rename(Path(tmp) / "replaced")
+            bundle.rename(dest)
+            binary = dest / "ringo"
+    finally:
+        os.close(lock)
 
     install.mkdir(parents=True, exist_ok=True)
     fd, staged = tempfile.mkstemp(prefix=".ringo-", dir=install)

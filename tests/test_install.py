@@ -1,0 +1,84 @@
+"""install.sh against a release on disk (file://): what it installs, and a version folder it finds there already."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+# as install.sh names them from `uname -s` and `uname -m`
+TARGETS = {
+    ("Darwin", "arm64"): "aarch64-apple-darwin",
+    ("Darwin", "x86_64"): "x86_64-apple-darwin",
+    ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
+    ("Linux", "aarch64"): "aarch64-unknown-linux-gnu",
+}
+TARGET = TARGETS.get((platform.system(), platform.machine()))
+COMMIT = "b19799a17c4c8de0c3333b1123d57d846f564006"
+BINARY = "#!/bin/sh\necho release ringo\n"
+
+
+@unittest.skipUnless(TARGET and shutil.which("sh") and shutil.which("python3"), "install.sh is for macOS and Linux")
+class InstallScriptTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.feed, self.state, self.bin = root / "feed", root / "state", root / "bin"
+        self.dest = self.state / "install" / COMMIT
+        payload = root / "payload"
+        for folder in ("prompts", "plans", "local_worker"):
+            (payload / folder).mkdir(parents=True)
+        (payload / "ringo").write_text(BINARY)
+        (payload / "ringo.py").write_text("# runtime\n")
+        (payload / "prompts" / "p.md").write_text("prompt\n")
+        (payload / ".ringo-commit").write_text(COMMIT + "\n")
+        self.feed.mkdir()
+        name = f"ringo-{TARGET}-{COMMIT[:7]}.tar.gz"
+        with tarfile.open(self.feed / name, "w:gz") as archive:
+            for path in sorted(payload.rglob("*")):
+                archive.add(path, arcname=path.relative_to(payload).as_posix(), recursive=False)
+        digest = hashlib.sha256((self.feed / name).read_bytes()).hexdigest()
+        (self.feed / "manifest.json").write_text(json.dumps(
+            {"tag": "latest", "commit": COMMIT, "assets": {TARGET: {"name": name, "sha256": digest}}}))
+
+    def install(self):
+        env = dict(os.environ, RINGO_RELEASE_URL=f"file://{self.feed}", RINGO_RELEASE_HOME=str(self.state),
+                   RINGO_INSTALL_DIR=str(self.bin))
+        return subprocess.run(["sh", str(ROOT / "install.sh")], env=env, capture_output=True, text=True,
+                              timeout=60)
+
+    def assert_installed(self, result):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.bin / "ringo").read_text(), BINARY)
+        self.assertEqual((self.dest / "ringo").read_text(), BINARY)
+        self.assertEqual((self.dest / "prompts" / "p.md").read_text(), "prompt\n")
+        self.assertTrue((self.dest / "ringo.py").is_file() and (self.dest / "local_worker").is_dir())
+        self.assertEqual(json.loads((self.dest / ".prebuilt.json").read_text())["commit"], COMMIT)
+        self.assertEqual(list(self.dest.parent.glob("unpack-*")), [], "nothing left half-done")
+
+    def test_installs_the_runtime_with_the_binary_and_keeps_it_on_a_second_install(self):
+        self.assert_installed(self.install())
+        kept = self.dest / "kept"
+        kept.write_text("")
+        self.assert_installed(self.install())
+        self.assertTrue(kept.exists(), "a whole bundle is kept, not unpacked again")
+
+    def test_a_binary_an_older_ringo_staged_alone_is_replaced_with_the_whole_bundle(self):
+        self.dest.mkdir(parents=True)
+        (self.dest / "ringo").write_text("staged by Ringo before #126\n")
+        self.assert_installed(self.install())
+
+    def test_a_damaged_bundle_is_replaced(self):
+        self.assert_installed(self.install())
+        (self.dest / "ringo").write_text("tampered\n")
+        self.assert_installed(self.install())
+
+
+if __name__ == "__main__":
+    unittest.main()

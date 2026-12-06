@@ -38,9 +38,19 @@ local models through Ollama. Ringo orchestrates models; it does not train their 
 
 ## Quick start
 
-For the terminal shell, install git, a current stable [Rust toolchain](https://www.rust-lang.org/tools/install),
-Python 3.11+, and at least one supported agent CLI such as
-[Codex](https://github.com/openai/codex) or [Claude Code](https://code.claude.com/docs/en/setup).
+Install git, Python 3.11+, and at least one supported agent CLI such as
+[Codex](https://github.com/openai/codex) or [Claude Code](https://code.claude.com/docs/en/setup). Then, on macOS
+(Apple silicon) or Linux (x86-64):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SkylerLK510/Ringo/main/install.sh | sh
+```
+
+This installs the latest release's prebuilt `ringo` in `~/.local/bin` (SHA-256 verified) and its runtime in
+`~/.local/share/ringo`. That copy keeps itself up to date: an open shell fetches each new release in the background and
+says `↑ update ready · /restart`, and quitting applies it too.
+
+To build from source instead, also install a current stable [Rust toolchain](https://www.rust-lang.org/tools/install):
 
 ```sh
 git clone https://github.com/SkylerLK510/Ringo.git
@@ -48,9 +58,11 @@ cd Ringo
 cargo install --locked --path cli
 ```
 
+Keep that checkout: the installed binary uses its prompts, plans and Python runtime. A build of your own does not
+replace itself; `/update` (or `git pull` and the same `cargo install`) moves it to the release.
+
 Then open a terminal in a project you want to work on and type `ringo`.
 First-run setup helps you select agents and sign in.
-Keep the Ringo checkout: the installed binary uses its prompts, plans and Python runtime.
 
 A few things to try in the shell:
 
