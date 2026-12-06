@@ -861,7 +861,14 @@ pub fn install_interrupt() {
             action.sa_sigaction = on_sigint as *const () as usize;
             action.sa_flags = libc::SA_RESTART;
             libc::sigemptyset(&mut action.sa_mask);
-            libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+            // As Python: its KeyboardInterrupt handler replaces only the default, so a run started with SIGINT
+            // ignored (a script's background, where Ctrl-C at the terminal is not meant for it) keeps ignoring it.
+            // Ringo's shell starts its pipelines with the default, so /kill still reaches them.
+            let mut before: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut before);
+            if before.sa_sigaction != libc::SIG_IGN {
+                libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+            }
             libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
         }
         INSTALLED.store(true, std::sync::atomic::Ordering::SeqCst);

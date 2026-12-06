@@ -3400,8 +3400,9 @@ open(sys.argv[1], 'w').write(f'{os.getpid()} {child.pid}')
 time.sleep(60)
 "#;
 
-fn interrupted_run(python: bool, base: &Path) -> (Option<i32>, Value) {
-    let dir = base.join(if python { "py" } else { "rs" });
+/// A review whose call hangs (the stand-in and its child write their pids to `pids`), started with SIGINT at
+/// `sigint` (SIG_DFL as a terminal starts one; SIG_IGN as a script's background does), once the call is under way.
+fn hanging_run(python: bool, dir: &Path, sigint: libc::sighandler_t) -> (std::process::Child, PathBuf, Instant) {
     fs::create_dir_all(dir.join("home")).unwrap();
     fs::create_dir_all(dir.join("release-state")).unwrap();
     fs::write(dir.join("m.txt"), "M").unwrap();
@@ -3430,19 +3431,18 @@ fn interrupted_run(python: bool, base: &Path) -> (Option<i32>, Value) {
         "--timeout",
         "30",
     ])
-    .current_dir(&dir);
-    cli_env(&mut cmd, &dir, "80");
-    // Ctrl-C as a terminal sends it: a test run started with SIGINT ignored (in a script's background) would
-    // otherwise hand that on, and Python, which keeps an inherited ignore, would never see the interrupt.
+    .current_dir(dir);
+    cli_env(&mut cmd, dir, "80");
+    // Set either way: a test run started with SIGINT ignored would otherwise hand that on to every run.
     // SAFETY: the closure runs between fork and exec and calls only signal, which is async-signal-safe.
     unsafe {
         use std::os::unix::process::CommandExt;
-        cmd.pre_exec(|| {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
+        cmd.pre_exec(move || {
+            libc::signal(libc::SIGINT, sigint);
             Ok(())
         });
     }
-    let mut child = cmd
+    let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -3456,6 +3456,12 @@ fn interrupted_run(python: bool, base: &Path) -> (Option<i32>, Value) {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    (child, pids, started)
+}
+
+fn interrupted_run(python: bool, base: &Path) -> (Option<i32>, Value) {
+    let dir = base.join(if python { "py" } else { "rs" });
+    let (mut child, pids, started) = hanging_run(python, &dir, libc::SIG_DFL);
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
     let status = child.wait().unwrap();
     assert!(
@@ -3498,6 +3504,27 @@ fn is_zombie(pid: i32) -> bool {
 
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+/// A run started with SIGINT ignored keeps ignoring it, as Python does (it installs its KeyboardInterrupt handler
+/// only over the default): Ctrl-C at a terminal does not reach a script's background run.
+#[test]
+fn an_inherited_sigint_ignore_is_kept_as_python_keeps_it() {
+    let base = scratch("sigint-ignored");
+    for python in [true, false] {
+        let dir = base.join(if python { "py" } else { "rs" });
+        let (mut child, pids, _) = hanging_run(python, &dir, libc::SIG_IGN);
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+        std::thread::sleep(Duration::from_millis(1500));
+        let running = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        for pid in fs::read_to_string(&pids).unwrap().split(' ') {
+            unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGKILL) };
+        }
+        assert!(running, "python={python}: the run ended on an ignored SIGINT");
+    }
+    fs::remove_dir_all(&base).unwrap();
 }
 
 #[test]
