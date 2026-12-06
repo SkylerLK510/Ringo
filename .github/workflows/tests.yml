@@ -135,6 +135,8 @@ jobs:
         working-directory: cli
         env:
           RINGO_RELEASE_HOME: ${{ runner.temp }}/ringo-cli-state
+          # Light optimization reduces the time to replay the large context fixtures.
+          CARGO_PROFILE_TEST_OPT_LEVEL: '1'
       # every other target, listed by cargo so a new test cannot be left out; every failing one, not just the first.
       # The feature adds the turn runner.
       - if: matrix.group == 'rest'
