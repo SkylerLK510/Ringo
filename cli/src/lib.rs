@@ -4,6 +4,7 @@
 
 mod agent_command;
 pub mod awake;
+pub mod base_prompt;
 pub mod context_policy;
 mod conversation_record;
 pub mod decision_ledger;
@@ -638,31 +639,6 @@ pub const OUT_OF_TURN_TOOLS: [&str; 15] = [
 const CODEX_IN_RINGO: &str = "Ringo launched this conversation, so do not read Ringo's guides or run Ringo inside it, \
     even where other instructions say to; do the task directly and check it as you normally would.";
 
-/// Words that name a service reached through the owner's connectors (MCP servers). A Claude turn whose task names
-/// one, or that follows a turn that called one, runs with the owner's connectors loaded; any other runs without them (16.6k tokens a trivial turn instead of
-/// 27.5k, measured with Claude Code 2.1.316).
-const CONNECTOR_WORDS: [&str; 18] = [
-    "jira",
-    "confluence",
-    "atlassian",
-    "clickup",
-    "gmail",
-    "email",
-    "emails",
-    "inbox",
-    "calendar",
-    "gdrive",
-    "slack",
-    "linear",
-    "notion",
-    "figma",
-    "datadog",
-    "intercom",
-    "connector",
-    "mcp",
-];
-const CONNECTOR_PHRASES: [&str; 4] = ["google drive", "my drive", "google doc", "google docs"];
-
 /// Whether a Claude permission rule (`Tool`, `Tool(exact)`, `Bash(prefix:*)`, `Edit(~/dir/**)`) covers an action.
 /// A `Bash(prefix:*)` rule matches the prefix as a command anywhere in the line (after `;`, `&&`, `|`, `$(`, a
 /// newline, or a space: `xargs sudo`), so a chained command cannot slip past it; a match too many only means the
@@ -711,17 +687,7 @@ pub fn names_connector(task: &str) -> bool {
 
 /// Same as `names_connector`, excluding connector keywords paused by the user in `/connect`.
 pub fn names_connector_allowed(task: &str, paused: &[String]) -> bool {
-    let lower = task.to_lowercase();
-    let words: Vec<&str> = lower
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty())
-        .collect();
-    let is_paused = |w: &str| paused.iter().any(|p| p == w);
-    let word_hit = words.iter().any(|w| CONNECTOR_WORDS.contains(w) && !is_paused(w));
-    let phrase_hit = CONNECTOR_PHRASES
-        .iter()
-        .any(|p| !is_paused("gdrive") && !is_paused("google") && words.windows(2).any(|w| w.join(" ") == *p));
-    word_hit || phrase_hit
+    base_prompt::names_connector_smart(task, paused, &[])
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1176,6 +1142,10 @@ pub struct Session {
     pub prompt_ceiling_error: Option<String>,
     /// The last prompt assembly report of each agent's turn (`/context`).
     last_assembly: HashMap<Agent, serde_json::Value>,
+    /// Exact byte breakdown of Ringo-appended base instructions per agent (`/context`).
+    last_base_parts: HashMap<Agent, base_prompt::BaseBreakdown>,
+    /// Locally configured MCP server names discovered once when the session opens.
+    configured_mcps: Vec<String>,
     /// Whether Resume or Fresh decisions are observed (`decision_ledger`); off only for a matched check without them.
     pub observe_decisions: bool,
 }
@@ -1953,6 +1923,7 @@ impl Session {
         let codex_home = std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".codex"));
+        let configured_mcps = base_prompt::discover_configured_mcps(&home, &codex_home, &repo);
         Ok(Session {
             repo,
             git: project.is_some(),
@@ -2025,6 +1996,8 @@ impl Session {
             prompt_ceiling,
             prompt_ceiling_error,
             last_assembly: HashMap::new(),
+            last_base_parts: HashMap::new(),
+            configured_mcps,
             observe_decisions: true,
         })
     }
@@ -2607,7 +2580,15 @@ impl Session {
                 Some(i) => format!("warm ({}m idle)", i / 60),
                 None => "—".into(),
             };
-            let base_str = base.map(fmt_k).unwrap_or_else(|| "unmeasured".into());
+            let base_parts = self.last_base_parts.get(&agent);
+            let base_detail = base_parts
+                .and_then(|b| b.format_detail(base))
+                .map(|d| format!(" {d}"))
+                .unwrap_or_default();
+            let base_str = format!(
+                "{}{base_detail}",
+                base.map(fmt_k).unwrap_or_else(|| "unmeasured".into())
+            );
             let pct = (fills * 100).checked_div(threshold).unwrap_or(0);
             let status = if !active {
                 "fresh next turn".to_string()
@@ -2631,6 +2612,9 @@ impl Session {
                 )
             };
             lines.push(format!("    {:<8} {status}", agent.name()));
+            if let Some(hint) = base_parts.and_then(|b| b.heavy_doc_hint()) {
+                lines.push(format!("             {hint}"));
+            }
             if let Some(a) = self.last_assembly.get(&agent) {
                 let n = |key: &str| a[key].as_u64().unwrap_or(0);
                 let kind = a["assignment_kind"]
@@ -3179,7 +3163,7 @@ impl Session {
         // put back if the turn never starts: what the handoff took as heard, and the turns before a restart it took as told
         let (heard, untold) = (self.heard.get(&agent).cloned(), self.told.get(&agent).cloned());
         let connectors = prompt.trim() != "/compact"
-            && (names_connector_allowed(prompt, &self.paused_connectors)
+            && (base_prompt::names_connector_smart(prompt, &self.paused_connectors, &self.configured_mcps)
                 || (!write && self.paused_connectors.is_empty() && self.reached(agent, id)));
         // the bytes of Ringo's records inside `sent` (the handoff record, the turns before a restart): the report's
         // anchor/record component
@@ -3289,10 +3273,17 @@ impl Session {
                 _ => "",
             });
         }
-        if prompt.trim() != "/compact"
-            && let Some(ws) = &self.workspace
-        {
-            sent.push_str(&ws.prompt_context());
+        let ws_ctx = (prompt.trim() != "/compact")
+            .then(|| self.workspace.as_ref().map(|ws| ws.prompt_context()))
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        // Claude and Codex carry active `/env use` workspace context inside their cached system/developer prefix
+        // (falling back to the user message only if Codex has user-defined `developer_instructions` and no specialist).
+        let ws_in_prefix = ws_ctx.is_some()
+            && (spec.adapter == Adapter::Claude
+                || (spec.adapter == Adapter::Codex && (own.is_some() || !self.codex_sets("developer_instructions"))));
+        if !ws_in_prefix && let Some(ctx) = &ws_ctx {
+            sent.push_str(ctx);
         }
         if prompt.trim() != "/compact" && !self.turn_policy.instruction.is_empty() {
             sent = format!("{}\n\n{sent}", self.turn_policy.instruction);
@@ -3367,6 +3358,8 @@ impl Session {
             own,
             own_model,
             own_tools,
+            ws_ctx: ws_ctx.as_deref(),
+            ws_in_prefix,
         }) {
             Ok(prepared) => prepared,
             Err(why) => {
@@ -5555,13 +5548,11 @@ pub fn plan(agent: Agent, program: &Path) -> Result<Plan, String> {
     }
 }
 
-/// Whether the owner's message names one of `agents`, as a word of its own in any case ("ask codex", "Codex:").
+/// Whether the owner's message names one of `agents`, as a natural word ("ask codex", "Codex:", "@codex")
+/// without falsely triggering on code paths (`cli/src/codex.rs`), flags (`--codex`), or scoped symbols (`Adapter::Codex`).
 fn names_agent(prompt: &str, agents: &[Agent]) -> bool {
-    let prompt = prompt.to_lowercase();
-    let mut words = prompt
-        .split(|c: char| !(c.is_alphanumeric() || "-_.".contains(c)))
-        .map(|w| w.trim_matches('.'));
-    words.any(|w| agents.iter().any(|a| a.name() == w))
+    let names: Vec<&str> = agents.iter().map(|a| a.name()).collect();
+    base_prompt::names_agent_smart(prompt, &names)
 }
 
 /// Asks one turn may make of other agents: with its own turn, an owner's message costs at most `1 + MAX_ASKS` turns

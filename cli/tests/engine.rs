@@ -6342,3 +6342,125 @@ echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'
         );
     }
 }
+
+#[test]
+fn base_prompt_refinements_preserve_cache_and_parity_across_claude_and_codex() {
+    let r = repo("base-prompt-refinements");
+    fs::write(r.join("CLAUDE.md"), "Always keep functions concise.\n").unwrap();
+    let state = root().join("base-prompt-refinements-state");
+    let _ = fs::remove_dir_all(&state);
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("rules.md"), "Never commit secrets.\n").unwrap();
+
+    let claude = fake(
+        &state,
+        "claude-base-refine",
+        r#"#!/usr/bin/env python3
+import json, pathlib, sys
+out = pathlib.Path(sys.argv[0])
+out.with_suffix('.argv').write_text('\n'.join(sys.argv[1:]))
+if '--append-system-prompt-file' in sys.argv:
+    f = sys.argv[sys.argv.index('--append-system-prompt-file') + 1]
+    out.with_suffix('.sys').write_text(pathlib.Path(f).read_text())
+else:
+    out.with_suffix('.sys').write_text('')
+msg = json.loads(sys.stdin.readline())['message']['content']
+out.with_suffix('.msg').write_text(msg if isinstance(msg, str) else json.dumps(msg))
+print(json.dumps({'type':'system','subtype':'init','session_id':'c-base'}), flush=True)
+print(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':'ok'}],'usage':{'input_tokens':9200,'output_tokens':5}}}), flush=True)
+print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'ok','session_id':'c-base','usage':{'input_tokens':9200,'output_tokens':5}}), flush=True)
+"#,
+    );
+    let codex = fake(
+        &state,
+        "codex-base-refine",
+        r#"#!/usr/bin/env python3
+import json, pathlib, sys
+out = pathlib.Path(sys.argv[0])
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get('method')
+    if method == 'initialize':
+        print(json.dumps({'id': m['id'], 'result': {'userAgent': 'codex/0.170.0'}}), flush=True)
+    elif method in ('thread/start', 'thread/resume'):
+        out.with_suffix('.dev').write_text(m.get('params', {}).get('developerInstructions', ''))
+        print(json.dumps({'id': m['id'], 'result': {'thread': {'id': 'x-base'}}}), flush=True)
+    elif method == 'turn/start':
+        out.with_suffix('.msg').write_text(json.dumps(m.get('params', {}).get('input', '')))
+        print(json.dumps({'id': m['id'], 'result': {'turn': {'id': 't1'}}}), flush=True)
+        print(json.dumps({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'ok'}}}), flush=True)
+        print(json.dumps({'method': 'turn/completed', 'params': {'turn': {'id': 't1', 'status': 'completed'}, 'usage': {'input_tokens': 12500, 'output_tokens': 5}}}), flush=True)
+        break
+"#,
+    );
+
+    let mut s = Session::with_state(&r, &state).unwrap();
+    s.programs.insert(agent("claude"), claude.clone());
+    s.programs.insert(agent("codex"), codex.clone());
+    s.workspace = Some(ringo_cli::workspace::WorkspaceTarget {
+        name: "staging".into(),
+        kind: ringo_cli::workspace::TargetKind::Ssh {
+            host: "staging.example.com".into(),
+            user: Some("deploy".into()),
+            port: None,
+            path: "/srv/app".into(),
+            preview_url: None,
+        },
+        local_url: None,
+        notes: None,
+    });
+
+    // 1. Coding/math phrase ("linear interpolation") stays in --safe-mode on Claude, and carries
+    //    rules.md + CLAUDE.md + /env workspace context inside --append-system-prompt-file (not user msg).
+    let c1 = s
+        .launch_agent(
+            agent("claude"),
+            false,
+            "use linear interpolation for the email validation regex",
+        )
+        .unwrap();
+    assert_eq!(wait(&mut s, c1), Status::Done);
+    let c_argv = fs::read_to_string(claude.with_extension("argv")).unwrap();
+    assert!(
+        c_argv.contains("--safe-mode"),
+        "coding phrase should stay in --safe-mode: {c_argv}"
+    );
+    let c_sys = fs::read_to_string(claude.with_extension("sys")).unwrap();
+    assert!(
+        c_sys.contains("Never commit secrets."),
+        "Claude system prompt missing rules.md: {c_sys}"
+    );
+    assert!(
+        c_sys.contains("Always keep functions concise."),
+        "Claude system prompt missing CLAUDE.md: {c_sys}"
+    );
+    assert!(
+        c_sys.contains("[Active Workspace Target: staging"),
+        "Claude system prompt missing /env context: {c_sys}"
+    );
+    let c_msg = fs::read_to_string(claude.with_extension("msg")).unwrap();
+    assert!(
+        !c_msg.contains("[Active Workspace Target:"),
+        "workspace context should be in system prefix, not user msg: {c_msg}"
+    );
+
+    // 2. Codex receives rules.md + /env workspace context in developerInstructions (parity with Claude).
+    let x1 = s.launch_agent(agent("codex"), false, "check staging status").unwrap();
+    assert_eq!(wait(&mut s, x1), Status::Done);
+    let x_dev = fs::read_to_string(codex.with_extension("dev")).unwrap();
+    assert!(
+        x_dev.contains("Never commit secrets."),
+        "Codex developerInstructions missing rules.md: {x_dev}"
+    );
+    assert!(
+        x_dev.contains("[Active Workspace Target: staging"),
+        "Codex developerInstructions missing /env context: {x_dev}"
+    );
+
+    // 3. `/context` prints the base prompt breakdown for Claude and Codex.
+    let report = s.context_report(&[agent("claude"), agent("codex")]);
+    assert!(
+        report.contains("CLAUDE.md") && report.contains("rules.md") && report.contains("env"),
+        "{report}"
+    );
+}

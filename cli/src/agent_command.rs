@@ -18,6 +18,10 @@ pub(super) struct CommandRequest<'a> {
     pub own: Option<Vec<u8>>,
     pub own_model: Option<String>,
     pub own_tools: Option<Vec<String>>,
+    /// Active `/env use` workspace context for this turn, when there is any.
+    pub ws_ctx: Option<&'a str>,
+    /// Whether that context goes in the agent's cached system/developer prefix rather than the message.
+    pub ws_in_prefix: bool,
 }
 
 pub(super) struct PreparedCommand {
@@ -46,6 +50,8 @@ impl Session {
             own,
             own_model,
             own_tools,
+            ws_ctx,
+            ws_in_prefix,
         } = request;
         let spec = agent.spec();
         let mut cmd = Command::new(self.program(agent));
@@ -180,20 +186,41 @@ impl Session {
                 if let Some(model) = chosen_model {
                     thread["model"] = model.into();
                 }
-                // Kept by the thread once it is given; given on resuming too, for a thread started without it. A
-                // specialist's instructions go the same way, ahead of it: for its turns they stand in for any
-                // developer instructions in the owner's Codex settings, which the thread's replace.
-                let told = self.codex_told_to_use_ringo().then_some(CODEX_IN_RINGO);
-                match (&own, told) {
-                    (Some(own), told) => {
-                        thread["developerInstructions"] = [&*String::from_utf8_lossy(own), told.unwrap_or("")]
-                            .join("\n\n")
-                            .trim_end()
-                            .into()
+                // Kept by the thread once it is given; given on resuming too, for a thread started without it.
+                // Parity with Claude: Ringo's `rules.md` and active `/env use` workspace context go into Codex's
+                // cached `developerInstructions` unless the user set custom `developer_instructions` in config.toml.
+                let codex_can_set_dev = own.is_some() || !self.codex_sets("developer_instructions");
+                let rules_for_codex = if codex_can_set_dev {
+                    match fs::read(self.rules_path()) {
+                        Ok(bytes) => Some(bytes).filter(|b| !b.trim_ascii().is_empty()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => {
+                            self.jobs[id - 1].push_log(format!("your rules.md is left out of this turn: {e}"));
+                            None
+                        }
                     }
-                    (None, Some(told)) => thread["developerInstructions"] = told.into(),
-                    (None, None) => {}
+                } else {
+                    None
+                };
+                let ws_for_codex = ws_in_prefix.then_some(ws_ctx).flatten();
+                let told = self.codex_told_to_use_ringo().then_some(CODEX_IN_RINGO);
+                if let Some(dev) = base_prompt::compose_codex_developer_instructions(
+                    rules_for_codex.as_deref(),
+                    own.as_deref(),
+                    ws_for_codex,
+                    told,
+                ) {
+                    thread["developerInstructions"] = dev.into();
                 }
+                self.last_base_parts.insert(
+                    agent,
+                    base_prompt::BaseBreakdown {
+                        rules_bytes: rules_for_codex.as_ref().map_or(0, Vec::len),
+                        agent_bytes: own.as_ref().map_or(0, Vec::len),
+                        workspace_bytes: ws_for_codex.map_or(0, |s| s.trim().len()),
+                        ..Default::default()
+                    },
+                );
                 let method = match resume {
                     Some(id) => {
                         thread["threadId"] = id.into();
@@ -410,6 +437,10 @@ impl Session {
                 // The owner's own rules (`rules_path`), which safe mode would otherwise drop with their CLAUDE.md, go
                 // first; with the repository's file as well, the two go in one file of the job's, as bytes, so neither
                 // needs to be UTF-8. Nothing here stops the turn: a file that cannot be read or written is said in its log.
+                let mut breakdown = base_prompt::BaseBreakdown {
+                    agent_bytes: own.as_ref().map_or(0, Vec::len),
+                    ..Default::default()
+                };
                 let doc = ["CLAUDE.md", "AGENTS.md"]
                     .iter()
                     .map(|d| cwd.join(d))
@@ -428,6 +459,9 @@ impl Session {
                         let copy = dir.join("project.md");
                         match fs::write(&copy, &done.text) {
                             Ok(()) => {
+                                breakdown.project_doc_name = file.file_name().map(|n| n.to_string_lossy().into_owned());
+                                breakdown.project_doc_bytes = done.text.len();
+                                breakdown.project_imports = done.imported.len();
                                 if !done.imported.is_empty() {
                                     let names: Vec<String> = done
                                         .imported
@@ -473,18 +507,23 @@ impl Session {
                         None
                     }
                 };
-                let append = match (rules, &own, doc) {
-                    (None, None, doc) => doc,
-                    (Some(_), None, None) => Some(self.rules_path()),
-                    (None, Some(_), None) => Some(dir.join("agent.md")),
-                    // the owner's rules, then what makes this agent a specialist, then the project's own file
-                    (rules, own, doc) => {
+                breakdown.rules_bytes = rules.as_ref().map_or(0, Vec::len);
+                let ws_bytes = ws_in_prefix.then(|| ws_ctx.map(|s| s.trim().as_bytes())).flatten();
+                breakdown.workspace_bytes = ws_bytes.map_or(0, |b| b.len());
+                self.last_base_parts.insert(agent, breakdown);
+                let append = match (rules, &own, doc, ws_bytes) {
+                    (None, None, doc, None) => doc,
+                    (Some(_), None, None, None) => Some(self.rules_path()),
+                    (None, Some(_), None, None) => Some(dir.join("agent.md")),
+                    // the owner's rules, then what makes this agent a specialist, then the project's own file, then active /env
+                    (rules, own, doc, ws_bytes) => {
                         let both = dir.join("instructions.md");
                         let joined = doc.as_ref().map(fs::read).transpose().map(|text| {
                             [
                                 rules.as_deref().map(<[u8]>::trim_ascii_end),
                                 own.as_deref(),
                                 text.as_deref(),
+                                ws_bytes,
                             ]
                             .into_iter()
                             .flatten()
