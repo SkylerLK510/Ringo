@@ -35,6 +35,13 @@ command -v python3 >/dev/null 2>&1 || {
   echo "ringo install: python3 (3.11 or newer) is needed, for the install and for Ringo's pipelines" >&2
   exit 1
 }
+python3 - <<'PYINSTALL'
+import sys
+
+if sys.version_info < (3, 11):
+    sys.exit("ringo install: Ringo needs Python 3.11 or newer, and python3 here is %d.%d; "
+             "install a newer python3 first" % sys.version_info[:2])
+PYINSTALL
 fetch "${BASE_URL}/manifest.json" "$SCRATCH/manifest.json"
 manifest_entry="$(python3 - "$SCRATCH/manifest.json" "$TARGET" <<'PYINSTALL'
 import json
@@ -42,9 +49,6 @@ import pathlib
 import re
 import sys
 
-if sys.version_info < (3, 11):
-    sys.exit("ringo install: Ringo needs Python 3.11 or newer, and python3 here is %d.%d; "
-             "install a newer python3 first" % sys.version_info[:2])
 path, target = sys.argv[1:]
 try:
     manifest = json.loads(pathlib.Path(path).read_text())

@@ -795,6 +795,7 @@ fn cached_prebuilt(dir: &Path, asset: &ReleaseAsset) -> bool {
         && dir.join("ringo.py").is_file()
         && dir.join("prompts").is_dir()
         && dir.join("plans").is_dir()
+        && dir.join("local_worker").is_dir()
         && fs::read(dir.join(bin_name()))
             .ok()
             .is_some_and(|b| verify_sha256(&b, meta["binary_sha256"].as_str().unwrap_or("")))
@@ -849,22 +850,25 @@ fn stage_prebuilt(
     let dir = install.join(&manifest.commit);
     let bin = dir.join(bin_name());
     let staged = || {
+        let _ = fs::write(dir.join(".used"), "");
         Outcome::Staged(
             format!("  Ringo updated to {short}{lacks} (prebuilt, SHA-256 verified) · /restart to apply"),
             bin.clone(),
         )
     };
+    let failed = |why: String| Outcome::Failed(format!("  Ringo {short} is out, but {why}"));
+    // Each shell checks and, if necessary, repairs a release under the same lock.
+    let _lock = match ringo_cli::state_file::lock(&dir) {
+        Ok(lock) => lock,
+        Err(err) => return failed(format!("{} could not be locked: {err}", dir.display())),
+    };
     if cached_prebuilt(&dir, asset) {
         return staged();
     }
-    let failed = |why: String| Outcome::Failed(format!("  Ringo {short} is out, but {why}"));
-    if fs::create_dir_all(install).is_err() {
-        return failed(format!("{} could not be made", install.display()));
-    }
-    let pid = std::process::id();
+    let request = ringo_cli::task::request_id();
     let (archive, unpack) = (
-        install.join(format!("{}.{pid}.part", asset.name)),
-        install.join(format!("unpack-{short}-{pid}")),
+        install.join(format!("{}.{request}.part", asset.name)),
+        install.join(format!("unpack-{short}-{request}")),
     );
     let cleanup = || {
         let _ = fs::remove_file(&archive);
@@ -911,6 +915,7 @@ fn stage_prebuilt(
         ("ringo.py", unpack.join("ringo.py").is_file()),
         ("prompts", unpack.join("prompts").is_dir()),
         ("plans", unpack.join("plans").is_dir()),
+        ("local_worker", unpack.join("local_worker").is_dir()),
     ];
     if let Some((missing, _)) = required.into_iter().find(|(_, present)| !present) {
         cleanup();
@@ -928,7 +933,7 @@ fn stage_prebuilt(
         cleanup();
         return failed(format!("{} could not be written", unpack.display()));
     }
-    // another shell may have staged this version while this one downloaded it: that copy is used, not deleted
+    // The standalone installer can stage a copy without this updater's lock.
     if cached_prebuilt(&dir, asset) {
         cleanup();
         return staged();
@@ -2169,6 +2174,7 @@ mod tests {
         fs::write(payload_dir.join("ringo.py"), "# runtime").unwrap();
         fs::create_dir(payload_dir.join("prompts")).unwrap();
         fs::create_dir(payload_dir.join("plans")).unwrap();
+        fs::create_dir(payload_dir.join("local_worker")).unwrap();
         let target = "aarch64-apple-darwin";
         let asset_name = format!("ringo-{target}.tar.gz");
         let archive = release_dir.join(&asset_name);
@@ -2296,19 +2302,21 @@ mod tests {
             Outcome::Current
         );
         fs::write(&staged, "tampered").unwrap();
-        assert!(matches!(
-            update_to_release(
-                "aaaaaaa",
-                &dir,
-                &install,
-                &base_url,
-                Some(target),
-                OsStr::new("cargo"),
-                true,
-                None
-            ),
-            Outcome::Staged(..)
-        ));
+        let manifest = fetch_release_manifest(&base_url).unwrap();
+        let asset = &manifest.assets[target];
+        let start = std::sync::Barrier::new(2);
+        let repair = || {
+            start.wait();
+            assert!(matches!(
+                stage_prebuilt(&manifest, asset, &base_url, &install, ""),
+                Outcome::Staged(_, path) if path == staged
+            ));
+            assert!(cached_prebuilt(&install.join(new_commit), asset));
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(repair);
+            scope.spawn(repair);
+        });
         assert_eq!(fs::read(&staged).unwrap(), fs::read(&exe).unwrap());
         fs::remove_file(release_dir.join("manifest.json")).unwrap();
         assert!(matches!(
