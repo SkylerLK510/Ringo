@@ -648,7 +648,7 @@ The update is put where the running `ringo` is when the shell ends or restarts. 
 pipelines it starts, stay on its own version. `/restart` (once no job runs) starts the new version in the same
 terminal, and what the screen showed comes back as plain text. Each agent's conversation goes on as it would have
 without the restart: Ringo hands on how full each conversation is and its own record of it. On its first turn, each
-agent is told the turns it had not heard yet, or, if its conversation is past its handoff size (64k by default), starts fresh from the record (see
+agent is told the turns it had not heard yet, or, if its conversation is past its handoff point (`/compaction`; adaptive by default), starts fresh from the record (see
 [One conversation and a fresh start](#one-conversation-and-a-fresh-start)); a later fresh start
 still begins with the turns before the restart. Until 11/07 the size was not handed on, so a long conversation went
 on after every restart: two turns on 11/04 re-read 98k and 155k tokens at every call. Ringo keeps the three newest versions and any version an open
