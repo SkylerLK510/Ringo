@@ -103,6 +103,8 @@ fn open_shell(dir: &Path) -> (Child, fs::File) {
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    // macOS declares the size `*mut`, Linux `*const`: a raw pointer suits both (a `&mut` trips clippy on Linux).
+    let size: *mut libc::winsize = &mut size;
     // SAFETY: openpty fills the two descriptors, which this test then owns; the name and settings may be null.
     let (mut terminal, shell_side) = unsafe {
         assert_eq!(
@@ -111,7 +113,7 @@ fn open_shell(dir: &Path) -> (Child, fs::File) {
                 &mut shell_side,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut size
+                size
             ),
             0
         );
