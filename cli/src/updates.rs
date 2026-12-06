@@ -1010,6 +1010,31 @@ pub fn own_binary(exe: &Path) -> PathBuf {
     }
 }
 
+/// This build is the release. Ringo before #126 staged a release's binary alone in `install/COMMIT`, which is where a
+/// release build finds its runtime, so a binary it installed has no `ringo.py`, prompts or plans to run pipelines
+/// with. The release's bundle is unpacked there again. A folder with a runtime (a whole bundle, or a version built
+/// from source as a worktree) is left alone, as is any build whose runtime is elsewhere.
+fn repair_runtime(
+    manifest: &ReleaseManifest,
+    home: &Path,
+    install: &Path,
+    base_url: &str,
+    target: Option<&str>,
+) -> Outcome {
+    let dir = install.join(&manifest.commit);
+    if home != dir || dir.join("ringo.py").is_file() {
+        return Outcome::Current;
+    }
+    let Some(asset) = target.and_then(|t| manifest.assets.get(t)) else {
+        return Outcome::Current;
+    };
+    match stage_prebuilt(manifest, asset, base_url, install, "") {
+        Outcome::Staged(..) => Outcome::Current, // the same binary: nothing to restart into
+        Outcome::Failed(why) => Outcome::Failed(format!("{why} (its runtime files are missing)")),
+        other => other,
+    }
+}
+
 /// `commit`: this binary's (empty for a build with changes of its own). `yours`: why this build is the owner's to
 /// update whatever its commit (RINGO_HOME is set). `explicit`: `/update` or `ringo update`, which take the release
 /// even for such a build, never touching `home`.
@@ -1030,7 +1055,7 @@ fn update_to_release(
     };
     let new = manifest.commit.as_str();
     if commit == new {
-        return Outcome::Current;
+        return repair_runtime(&manifest, home, install, base_url, target);
     }
     let head = checkout_git(home, &["rev-parse", "HEAD"]);
     let changed = checkout_git(home, &["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
@@ -2318,6 +2343,34 @@ mod tests {
             scope.spawn(repair);
         });
         assert_eq!(fs::read(&staged).unwrap(), fs::read(&exe).unwrap());
+
+        // 5. The release's own build, its runtime folder holding the binary alone (as Ringo before #126 staged it),
+        // gets the runtime back in a background check, and says it is current: the binary is the same.
+        let release_home = install.join(new_commit);
+        for file in ["ringo.py", PREBUILT] {
+            fs::remove_file(release_home.join(file)).unwrap();
+        }
+        for folder in ["prompts", "plans", "local_worker"] {
+            fs::remove_dir_all(release_home.join(folder)).unwrap();
+        }
+        let check = |home: &Path| {
+            update_to_release(
+                new_commit,
+                home,
+                &install,
+                &base_url,
+                Some(target),
+                OsStr::new("cargo"),
+                false,
+                None,
+            )
+        };
+        assert_eq!(check(&release_home), Outcome::Current);
+        assert!(cached_prebuilt(&release_home, asset), "runtime restored");
+        // a folder that has a runtime (a version built from source has no PREBUILT) is left as it is
+        fs::remove_file(release_home.join(PREBUILT)).unwrap();
+        assert_eq!(check(&release_home), Outcome::Current);
+        assert!(!release_home.join(PREBUILT).exists());
         fs::remove_file(release_dir.join("manifest.json")).unwrap();
         assert!(matches!(
             update_to_release(

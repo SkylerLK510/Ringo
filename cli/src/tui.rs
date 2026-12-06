@@ -2690,6 +2690,8 @@ struct App {
     talking: Option<Talk>,
     revision: Option<String>,
     revision_id: Option<usize>,
+    /// One-shot fresh retry queued after a resumed turn failed with zero work due to a lost/poisoned session.
+    auto_retry: Option<String>,
     /// Explicit task starts never schedule automatic review or repair turns.
     task_turns: std::collections::HashSet<usize>,
     /// Ultra: the plan read a turn here started (the turn, the read), then its answer (see `reviewer`).
@@ -2847,6 +2849,7 @@ impl App {
             talking: None,
             revision: None,
             revision_id: None,
+            auto_retry: None,
             task_turns: Default::default(),
             quota: None,
             reviewer: None,
@@ -3616,8 +3619,9 @@ impl App {
             return false;
         };
         let revision = self.revision.as_deref() == Some(task.as_str());
-        if !revision {
-            self.echo(&line); // the revision is Ringo's, said by after_end, not the owner's
+        let auto_retry = self.auto_retry.as_deref() == Some(task.as_str());
+        if !revision && !auto_retry {
+            self.echo(&line); // the revision and auto-retry are Ringo's, said by after_end, not the owner's
         }
         match self.turn(agent, &task) {
             Ok(_) if revision => self.revision_id = Some(self.s.jobs.len()), // its handoff is the review shown above
@@ -3627,6 +3631,9 @@ impl App {
         }
         if revision {
             self.revision = None;
+        }
+        if auto_retry {
+            self.auto_retry = None;
         }
         true
     }
@@ -3691,6 +3698,26 @@ impl App {
                     "  review #{review} did not finish, so #{turn}'s change stands unreviewed"
                 )),
             }
+            return;
+        }
+        // One-shot automatic recovery when a resumed read turn fails with zero work because the saved
+        // provider session could not continue (`start_over` already cleared it, so the retry starts fresh
+        // from Ringo's record and can never loop).
+        // A turn another agent asked for is not retried: its question would go in as the owner's, and the asker has
+        // already been told it failed.
+        if job.retry_fresh
+            && let Kind::Agent { agent, write: false } = job.kind
+            && job.title_full.trim() != "/compact"
+            && job.asked_by.is_none()
+            && self.auto_retry.is_none()
+        {
+            let task = job.title_full.clone();
+            self.say(format!(
+                "  retrying #{id} on a fresh {} session from Ringo's record",
+                agent.name()
+            ));
+            self.auto_retry = Some(task.clone());
+            self.queue.push_front((agent, task.clone(), task));
             return;
         }
         let (Kind::Agent { agent, write: false }, Status::Done) = (&job.kind, &job.status) else {
@@ -11806,5 +11833,76 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             Some(pad.len() + 2),
             "at the fence's start, never inside it"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_poisoned_resumed_turn_auto_retries_once_on_a_fresh_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ringo-tui-retry-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (repo, state) = (dir.join("repo"), dir.join("state"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let claude = dir.join("claude");
+        std::fs::write(
+            &claude,
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+             head -n 1 > /dev/null\n\
+             if grep -qx -- --resume \"$0.argv\"; then\n\
+               echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-bad\",\"apiKeySource\":\"none\"}'\n\
+               echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"model_usage_since_last_result\":{}}'\n\
+               exit 0\n\
+             fi\n\
+             echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-good\",\"apiKeySource\":\"none\"}'\n\
+             echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"recovered fresh\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let s = Session::with_state(&repo, &state).unwrap();
+        let mut a = App::new(
+            s,
+            vec![Agent::from_name("claude").unwrap()],
+            "repo".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
+        a.s.programs.insert(a.main, claude);
+
+        // Turn 1: establishes session.
+        assert_eq!(a.talk(a.main, "hello".into(), "hello".into()), Ok(None));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while a.s.running() > 0 {
+            assert!(Instant::now() < deadline, "turn 1 did not finish");
+            a.s.pump();
+            a.feed();
+            a.dispatch();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(a.s.jobs.len(), 1);
+        assert_eq!(a.s.jobs[0].status, Status::Done);
+
+        // Turn 2: resumes poisoned session -> fails with `no final reply` -> auto-retries as turn 3 fresh.
+        assert_eq!(a.talk(a.main, "follow up".into(), "follow up".into()), Ok(None));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while a.s.jobs.len() < 3 || a.s.running() > 0 || !a.queue.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "auto-retry did not complete: {} jobs",
+                a.s.jobs.len()
+            );
+            a.s.pump();
+            a.feed();
+            a.dispatch();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(a.s.jobs.len(), 3);
+        assert_eq!(a.s.jobs[1].status, Status::Failed("no final reply".into()));
+        assert!(a.s.jobs[1].retry_fresh);
+        assert_eq!(a.s.jobs[2].status, Status::Done);
+        assert_eq!(a.s.jobs[2].reply(), "recovered fresh");
+        assert!(a.auto_retry.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
