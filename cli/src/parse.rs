@@ -1445,6 +1445,16 @@ impl Parser {
                 // A frame that carries the diagnostic without calling itself an error is kept in mind: if the process then
                 // exits unsuccessfully, that is the same loss (`lost_session_seen`).
                 let failed = e.get("is_error") == Some(&Value::Bool(true)) || subtype != "success";
+                let errors_text: String = e
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    })
+                    .unwrap_or_default();
                 if self.resumed
                     && mentions_lost_session(&format!(
                         "{} {}",
@@ -1460,7 +1470,7 @@ impl Parser {
                 if self.compacted && self.reply.trim().is_empty() {
                     self.reply = "compacted the conversation".into(); // a compaction is done without words
                 }
-                if e.get("is_error") == Some(&Value::Bool(true)) || subtype != "success" {
+                if failed {
                     // a limit says so plainly: the API's own status (429: the plan's limit; 529: the provider is busy,
                     // and the same request may go through a moment later), or the turn's end reason
                     let status = e.get("api_error_status").and_then(Value::as_u64);
@@ -1470,9 +1480,14 @@ impl Parser {
                         _ if s(e, "terminal_reason") == "blocking_limit" => Some(LimitKind::Usage),
                         _ => self.limit.as_ref().map(|l| l.kind),
                     };
+                    let detail = if !self.reply.trim().is_empty() {
+                        self.reply.as_str()
+                    } else {
+                        errors_text.as_str()
+                    };
+                    let said = short(detail, 200);
                     match kind {
                         Some(kind) => {
-                            let said = short(&self.reply.clone(), 200);
                             notes.extend(self.claude_limit(kind, None, said));
                             let limit = self.limit.clone().expect("set just above");
                             let reason = format!(
@@ -1481,10 +1496,7 @@ impl Parser {
                             );
                             notes.extend(self.fail(reason));
                         }
-                        None => notes.extend(self.fail(format!(
-                            "claude ended with {subtype}: {}",
-                            short(&self.reply.clone(), 200)
-                        ))),
+                        None => notes.extend(self.fail(format!("claude ended with {subtype}: {said}"))),
                     }
                 }
             }
@@ -1819,6 +1831,35 @@ impl Parser {
 /// Whether text says a resumed Claude conversation is gone from its store.
 pub fn mentions_lost_session(text: &str) -> bool {
     text.contains(RESUME_GONE)
+}
+
+/// Whether an error message from a resumed turn indicates the provider's saved session can no longer
+/// be continued (deleted/missing session, corrupted `tool_use`/`tool_result` transcript, context window
+/// overflow, or missing Codex rollout) and must be reset to start fresh from Ringo's record.
+pub fn is_unresumable_session_error(text: &str) -> bool {
+    if mentions_lost_session(text) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("prompt is too long")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("input is too long")
+        || lower.contains("exceeds the context window")
+        || lower.contains("request too large")
+    {
+        return true;
+    }
+    if lower.contains("unexpected `tool_use_id`")
+        || lower.contains("unexpected tool_use_id")
+        || (lower.contains("tool_use") && lower.contains("tool_result"))
+    {
+        return true;
+    }
+    if lower.contains("thread/resume failed") || lower.contains("no rollout") {
+        return true;
+    }
+    false
 }
 
 /// Claude's tokens for this run, every model and subagent included. A resumed session's `modelUsage` is the whole
@@ -3573,5 +3614,43 @@ mod tests {
             })
             .collect();
         assert_eq!(c_acts, ["thinking", "thinking · Auditing compaction thresholds"]);
+    }
+
+    #[test]
+    fn claude_error_result_surfaces_errors_array_when_reply_is_empty() {
+        let err = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"","errors":["Prompt is too long","context limit reached"]}"#;
+        let (p, _) = run(Style::Claude, &[err]);
+        let reason = p.finish().unwrap_err();
+        assert!(
+            reason.contains("Prompt is too long"),
+            "errors array should be surfaced when result text is empty: {reason}"
+        );
+    }
+
+    #[test]
+    fn unresumable_session_errors_are_detected_without_catching_transient_failures() {
+        for bad in [
+            "Error: No conversation found with session ID: s-1",
+            "claude ended with error_during_execution: Prompt is too long",
+            "claude ended with error_during_execution: messages.8: `tool_use` ids were found without `tool_result` blocks immediately after",
+            "claude ended with error_during_execution: unexpected `tool_use_id` found in `tool_result` blocks",
+            "codex: thread/resume failed: no rollout found",
+            "request too large (context_length_exceeded)",
+        ] {
+            assert!(is_unresumable_session_error(bad), "expected unresumable: {bad}");
+        }
+        for transient in [
+            "exit 1: cannot reach the login service",
+            "no result event",
+            "codex: no model work",
+            "codex: stopped after compaction",
+            "claude: usage limit reached — resets at 4:00 PM",
+            "fine",
+        ] {
+            assert!(
+                !is_unresumable_session_error(transient),
+                "transient error must not reset session: {transient}"
+            );
+        }
     }
 }

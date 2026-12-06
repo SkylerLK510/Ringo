@@ -784,7 +784,10 @@ pub struct Job {
     /// Codex: the plan's rate-limit snapshot as live updates built it during this turn.
     pub rate_limits: Option<serde_json::Value>,
     /// Claude said the conversation this turn resumed is gone: the next turn starts fresh from Ringo's record.
-    resume_lost: bool,
+    pub resume_lost: bool,
+    /// A resumed read turn failed cleanly with zero work because its saved session could not continue;
+    /// the shell may auto-retry it once on a fresh session from Ringo's record.
+    pub retry_fresh: bool,
     /// The model the agent said it runs, when it says (for the usage record).
     pub model: Option<String>,
     /// A turn in the agents' talk (the shell's /discuss): the others hear all of its reply, not its first lines.
@@ -3010,6 +3013,7 @@ impl Session {
             limit: None,
             rate_limits: None,
             resume_lost: false,
+            retry_fresh: false,
             retry: Arc::default(),
             compactions: 0,
             native_compaction_expected: self.context_mode == context_policy::Mode::Off
@@ -4180,7 +4184,7 @@ impl Session {
         // in: what its start marked as told goes back, so the agent's next turn is told it again. Before, only a
         // turn whose program could not start gave it back, and one that died while starting lost it for good.
         let unread = matches!(status, Status::Failed(_))
-            && !job.counted
+            && job.calls == 0
             && used.total() == 0
             && job.steps.is_empty()
             && job.reply().trim().is_empty();
@@ -4204,12 +4208,37 @@ impl Session {
                 self.told.entry(agent).or_insert(untold);
             }
         }
-        // Claude's saved conversation is gone: forget it, so this agent's next turn starts fresh from Ringo's record
-        // of the conversation instead of resuming the dead session again (and failing the same way).
-        if self.jobs[id - 1].resume_lost
-            && let Kind::Agent { agent, write: false } = self.jobs[id - 1].kind
-        {
-            self.start_over(agent);
+        // A resumed read turn whose saved session is gone, poisoned, or returned an empty `no final reply`
+        // with zero work cannot recover by resuming the same session ID again (even across `/restart`).
+        // Reset the agent's native session so the next turn starts fresh from Ringo's record.
+        if let Kind::Agent { agent, write: false } = self.jobs[id - 1].kind {
+            let job = &mut self.jobs[id - 1];
+            let poisoned = !job.resume_lost
+                && job.task_resume.is_some()
+                && job.limit.is_none()
+                && matches!(
+                    &status,
+                    Status::Failed(reason)
+                        if (unread && reason == "no final reply")
+                            || parse::is_unresumable_session_error(reason)
+                );
+            if poisoned {
+                let why = match &status {
+                    Status::Failed(r) => r.as_str(),
+                    _ => "",
+                };
+                job.resume_lost = true;
+                job.push_log(format!(
+                    "the resumed conversation could not continue ({why}): starting fresh from Ringo's record"
+                ));
+            }
+            if job.resume_lost {
+                // Safe to auto-retry once on a fresh session when the failed turn did zero work/side effects.
+                if unread && job.task_resume.is_some() && job.limit.is_none() {
+                    job.retry_fresh = true;
+                }
+                self.start_over(agent);
+            }
         }
         let job = &mut self.jobs[id - 1];
         job.asks.clear(); // nobody is waiting for these answers any more
