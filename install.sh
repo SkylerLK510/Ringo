@@ -19,39 +19,123 @@ case "${OS}:${ARCH}" in
     ;;
 esac
 
-ASSET="ringo-${TARGET}.tar.gz"
 BASE_URL="${RINGO_RELEASE_URL:-https://github.com/${REPO}/releases/download/${TAG}}"
-TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR"' EXIT
+BASE_URL="${BASE_URL%/}"
+STATE="${RINGO_RELEASE_HOME:-$HOME/.local/share/ringo}"
+SCRATCH="$(mktemp -d)"
+trap 'rm -rf "$SCRATCH"' EXIT
 
+case "$BASE_URL" in
+  https://*) fetch() { curl -q -fsSL --proto '=https' --proto-redir '=https' "$1" -o "$2"; } ;;
+  file://*) fetch() { cp "${1#file://}" "$2"; } ;;
+  *) echo "ringo install: release URL must start with https:// or file://" >&2; exit 1 ;;
+esac
+
+command -v python3 >/dev/null 2>&1 || {
+  echo "ringo install: python3 (3.11 or newer) is needed, for the install and for Ringo's pipelines" >&2
+  exit 1
+}
+python3 - <<'PYINSTALL'
+import sys
+
+if sys.version_info < (3, 11):
+    sys.exit("ringo install: Ringo needs Python 3.11 or newer, and python3 here is %d.%d; "
+             "install a newer python3 first" % sys.version_info[:2])
+PYINSTALL
+fetch "${BASE_URL}/manifest.json" "$SCRATCH/manifest.json"
+manifest_entry="$(python3 - "$SCRATCH/manifest.json" "$TARGET" <<'PYINSTALL'
+import json
+import pathlib
+import re
+import sys
+
+path, target = sys.argv[1:]
+try:
+    manifest = json.loads(pathlib.Path(path).read_text())
+    commit = manifest["commit"]
+    asset = manifest["assets"].get(target)
+    if asset is None:
+        sys.exit(f"ringo install: no prebuilt for {target}; build from source with "
+                 "cargo install --locked --path cli in a checkout")
+    name, digest = asset["name"], asset["sha256"]
+    if (not re.fullmatch("[0-9a-f]{40}", commit)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*[.]tar[.]gz", name)
+            or not re.fullmatch("[0-9a-fA-F]{64}", digest)):
+        raise ValueError("invalid commit, archive name, or SHA-256")
+except (AttributeError, KeyError, TypeError, ValueError) as error:
+    sys.exit(f"ringo install: invalid manifest ({error})")
+print(commit, name, digest.lower())
+PYINSTALL
+)"
+# The manifest parser emits only three validated, shell-safe fields.
+set -- $manifest_entry
+COMMIT="$1"
+ASSET="$2"
+EXPECTED="$3"
 echo "Downloading Ringo (${TARGET}) from ${BASE_URL}..."
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt"
-curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMPDIR}/${ASSET}"
+fetch "${BASE_URL}/${ASSET}" "$SCRATCH/$ASSET"
 
-EXPECTED="$(awk -v name="$ASSET" '$2 == name { print $1 }' "${TMPDIR}/SHA256SUMS.txt")"
-if [ -z "$EXPECTED" ]; then
-  echo "ringo install: ${ASSET} not listed in SHA256SUMS.txt" >&2
-  exit 1
-fi
+python3 - "$SCRATCH/$ASSET" "$EXPECTED" "$STATE/install" "$COMMIT" "$INSTALL_DIR" <<'PYINSTALL'
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tarfile
+import tempfile
 
-if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL="$(sha256sum "${TMPDIR}/${ASSET}" | awk '{ print $1 }')"
-elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL="$(shasum -a 256 "${TMPDIR}/${ASSET}" | awk '{ print $1 }')"
-else
-  echo "ringo install: neither sha256sum nor shasum found" >&2
-  exit 1
-fi
+archive, expected, state, commit, install = sys.argv[1:]
+archive, state, install = map(Path, (archive, state, install))
+with archive.open("rb") as source:
+    if hashlib.file_digest(source, "sha256").hexdigest() != expected:
+        sys.exit(f"ringo install: SHA-256 mismatch for {archive.name}")
 
-if [ "$ACTUAL" != "$EXPECTED" ]; then
-  echo "ringo install: SHA-256 mismatch for ${ASSET} (expected ${EXPECTED}, got ${ACTUAL})" >&2
-  exit 1
-fi
+state.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory(prefix="unpack-", dir=state) as tmp:
+    bundle = Path(tmp) / "bundle"
+    with tarfile.open(archive, "r:gz") as source:
+        members = source.getmembers()
+        for member in members:
+            name = member.name
+            if (name.startswith("/") or ".." in name.split("/") or "\\" in name
+                    or ":" in name or not (member.isfile() or member.isdir())):
+                sys.exit(f"ringo install: refused archive member {name!r}")
+        if hasattr(tarfile, "data_filter"):
+            source.extractall(bundle, members, filter="data")
+        else:  # Python 3.11.0 to 3.11.3, before extraction filters: the members were checked above
+            source.extractall(bundle, members)
 
-tar -xzf "${TMPDIR}/${ASSET}" -C "${TMPDIR}"
-mkdir -p "${INSTALL_DIR}"
-mv -f "${TMPDIR}/ringo" "${INSTALL_DIR}/ringo"
-chmod 0755 "${INSTALL_DIR}/ringo"
+    binary = bundle / "ringo"
+    if not (binary.is_file() and (bundle / "ringo.py").is_file()
+            and all((bundle / name).is_dir() for name in ("prompts", "plans", "local_worker"))):
+        sys.exit("ringo install: archive is missing its binary or runtime files")
+    binary.chmod(0o755)
+    (bundle / ".prebuilt.json").write_text(json.dumps({
+        "commit": commit, "asset": archive.name, "archive_sha256": expected,
+        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+    }))
+    dest = state / commit
+    try:
+        bundle.rename(dest)
+        binary = dest / "ringo"
+    except OSError:
+        for path in bundle.rglob("*"):
+            if path.is_file() and path.name not in {"ringo", ".prebuilt.json"}:
+                existing = dest / path.relative_to(bundle)
+                if not existing.is_file() or existing.read_bytes() != path.read_bytes():
+                    sys.exit(f"ringo install: existing runtime at {dest} differs from the verified bundle")
+
+    install.mkdir(parents=True, exist_ok=True)
+    fd, staged = tempfile.mkstemp(prefix=".ringo-", dir=install)
+    os.close(fd)
+    try:
+        shutil.copyfile(binary, staged)
+        os.chmod(staged, 0o755)
+        os.replace(staged, install / "ringo")
+    finally:
+        Path(staged).unlink(missing_ok=True)
+PYINSTALL
 
 echo "Installed ringo to ${INSTALL_DIR}/ringo (SHA-256 verified)."
 case ":${PATH}:" in

@@ -66,7 +66,10 @@ pub struct Workflow {
 /// `(name, description, body_without_frontmatter)`.
 fn parse_frontmatter(raw: &str) -> (Option<String>, Option<String>, &str) {
     let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-    let Some(rest) = trimmed.strip_prefix("---\n").or_else(|| trimmed.strip_prefix("---\r\n")) else {
+    let Some(rest) = trimmed
+        .strip_prefix("---\n")
+        .or_else(|| trimmed.strip_prefix("---\r\n"))
+    else {
         return (None, None, trimmed);
     };
     let mut offset = 0usize;
@@ -110,7 +113,13 @@ fn load_entry(path: PathBuf, fallback_name: String, source: Source, scope: Scope
     let description = fm_desc
         .map(|d| ringo_cli::parse::short(&d, 72))
         .unwrap_or_else(|| first_summary_line(body));
-    Some(Workflow { name, source, scope, description, path })
+    Some(Workflow {
+        name,
+        source,
+        scope,
+        description,
+        path,
+    })
 }
 
 fn scan_skill_dirs(dir: &Path, source: Source, scope: Scope, out: &mut Vec<Workflow>) {
@@ -120,8 +129,13 @@ fn scan_skill_dirs(dir: &Path, source: Source, scope: Scope, out: &mut Vec<Workf
     for subdir in dirs {
         let skill_md = subdir.join("SKILL.md");
         if skill_md.is_file() {
-            let fallback = subdir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            if !fallback.is_empty() && let Some(wf) = load_entry(skill_md, fallback, source, scope) {
+            let fallback = subdir
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !fallback.is_empty()
+                && let Some(wf) = load_entry(skill_md, fallback, source, scope)
+            {
                 out.push(wf);
             }
         }
@@ -137,8 +151,13 @@ fn scan_md_files(dir: &Path, source: Source, scope: Scope, out: &mut Vec<Workflo
         .collect();
     files.sort();
     for file in files {
-        let fallback = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        if !fallback.is_empty() && let Some(wf) = load_entry(file, fallback, source, scope) {
+        let fallback = file
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !fallback.is_empty()
+            && let Some(wf) = load_entry(file, fallback, source, scope)
+        {
             out.push(wf);
         }
     }
@@ -148,14 +167,39 @@ fn scan_md_files(dir: &Path, source: Source, scope: Scope, out: &mut Vec<Workflo
 pub fn discover(repo: &Path, home: &Path) -> Vec<Workflow> {
     let mut raw = Vec::new();
     // Project scope first so project-local workflows take precedence over user-home ones of the same name.
-    scan_skill_dirs(&repo.join(".claude/skills"), Source::ClaudeSkill, Scope::Project, &mut raw);
-    scan_md_files(&repo.join(".claude/commands"), Source::ClaudeCommand, Scope::Project, &mut raw);
-    scan_skill_dirs(&repo.join(".codex/skills"), Source::CodexSkill, Scope::Project, &mut raw);
-    scan_md_files(&repo.join(".claude/agents"), Source::ClaudeAgent, Scope::Project, &mut raw);
+    scan_skill_dirs(
+        &repo.join(".claude/skills"),
+        Source::ClaudeSkill,
+        Scope::Project,
+        &mut raw,
+    );
+    scan_md_files(
+        &repo.join(".claude/commands"),
+        Source::ClaudeCommand,
+        Scope::Project,
+        &mut raw,
+    );
+    scan_skill_dirs(
+        &repo.join(".codex/skills"),
+        Source::CodexSkill,
+        Scope::Project,
+        &mut raw,
+    );
+    scan_md_files(
+        &repo.join(".claude/agents"),
+        Source::ClaudeAgent,
+        Scope::Project,
+        &mut raw,
+    );
 
     if home != repo {
         scan_skill_dirs(&home.join(".claude/skills"), Source::ClaudeSkill, Scope::User, &mut raw);
-        scan_md_files(&home.join(".claude/commands"), Source::ClaudeCommand, Scope::User, &mut raw);
+        scan_md_files(
+            &home.join(".claude/commands"),
+            Source::ClaudeCommand,
+            Scope::User,
+            &mut raw,
+        );
         scan_skill_dirs(&home.join(".codex/skills"), Source::CodexSkill, Scope::User, &mut raw);
         scan_md_files(&home.join(".claude/agents"), Source::ClaudeAgent, Scope::User, &mut raw);
     }
@@ -168,14 +212,20 @@ pub fn discover(repo: &Path, home: &Path) -> Vec<Workflow> {
             out.push(wf);
         }
     }
-    out.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));
+    out.sort_by(|a, b| {
+        a.source
+            .cmp(&b.source)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
     out
 }
 
 /// Finds a discovered workflow by exact case-insensitive name.
 pub fn find(repo: &Path, home: &Path, name: &str) -> Option<Workflow> {
     let needle = name.trim().trim_start_matches('/');
-    discover(repo, home).into_iter().find(|w| w.name.eq_ignore_ascii_case(needle))
+    discover(repo, home)
+        .into_iter()
+        .find(|w| w.name.eq_ignore_ascii_case(needle))
 }
 
 /// Renders a workflow file + optional user task into a self-contained prompt that any connected subscription
@@ -212,11 +262,17 @@ pub fn format_list(workflows: &[Workflow]) -> String {
         return "  no Claude or Codex workflows found (.claude/skills, .claude/commands, .claude/agents, .codex/skills)\n  \
                 add a skill or command in any of those folders and Ringo picks it up automatically for all subscriptions".into();
     }
-    let mut lines = vec![
-        format!("  discovered {} workflow{} · run `/use NAME [TASK]` on any active subscription:",
-                workflows.len(), if workflows.len() == 1 { "" } else { "s" }),
-    ];
-    for source in [Source::ClaudeSkill, Source::ClaudeCommand, Source::CodexSkill, Source::ClaudeAgent] {
+    let mut lines = vec![format!(
+        "  discovered {} workflow{} · run `/use NAME [TASK]` on any active subscription:",
+        workflows.len(),
+        if workflows.len() == 1 { "" } else { "s" }
+    )];
+    for source in [
+        Source::ClaudeSkill,
+        Source::ClaudeCommand,
+        Source::CodexSkill,
+        Source::ClaudeAgent,
+    ] {
         let group: Vec<&Workflow> = workflows.iter().filter(|w| w.source == source).collect();
         if group.is_empty() {
             continue;
@@ -224,7 +280,11 @@ pub fn format_list(workflows: &[Workflow]) -> String {
         lines.push(format!("  {}:", source.heading()));
         let pad = group.iter().map(|w| w.name.len()).max().unwrap_or(0).min(24);
         for wf in group {
-            let desc = if wf.description.is_empty() { String::new() } else { format!(" — {}", wf.description) };
+            let desc = if wf.description.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", wf.description)
+            };
             lines.push(format!("    {:<pad$}  ({}){desc}", wf.name, wf.scope.label()));
         }
     }
@@ -252,20 +312,23 @@ mod tests {
         fs::write(
             repo.join(".claude/commands/release-notes.md"),
             "Draft concise release notes from git log.\n",
-        ).unwrap();
+        )
+        .unwrap();
 
         fs::create_dir_all(home.join(".codex/skills/sql-audit")).unwrap();
         fs::write(
             home.join(".codex/skills/sql-audit/SKILL.md"),
             "---\ndescription: Audit SQL migrations for locks\n---\nInspect all migrations carefully.\n",
-        ).unwrap();
+        )
+        .unwrap();
 
         // Duplicate name in home should lose to project-local deploy-check.
         fs::create_dir_all(home.join(".claude/skills/deploy-check")).unwrap();
         fs::write(
             home.join(".claude/skills/deploy-check/SKILL.md"),
             "---\ndescription: Old global version\n---\nOld body.\n",
-        ).unwrap();
+        )
+        .unwrap();
 
         let all = discover(&repo, &home);
         assert_eq!(all.len(), 3, "{all:#?}");
@@ -274,17 +337,32 @@ mod tests {
         assert_eq!(deploy.description, "Verify staging rollout");
 
         let rendered = render_prompt(&deploy, "prod-us-east").unwrap();
-        assert!(rendered.contains("[Workflow: deploy-check (claude skill, project)]"), "{rendered}");
-        assert!(rendered.contains("Check health endpoints for prod-us-east."), "{rendered}");
+        assert!(
+            rendered.contains("[Workflow: deploy-check (claude skill, project)]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Check health endpoints for prod-us-east."),
+            "{rendered}"
+        );
         assert!(!rendered.contains("description:"), "frontmatter stripped: {rendered}");
 
         let sql = find(&repo, &home, "sql-audit").expect("codex skill found");
         assert_eq!(sql.source, Source::CodexSkill);
         let sql_prompt = render_prompt(&sql, "check migrations/004.sql").unwrap();
-        assert!(sql_prompt.contains("Inspect all migrations carefully.") && sql_prompt.contains("Task:\ncheck migrations/004.sql"), "{sql_prompt}");
+        assert!(
+            sql_prompt.contains("Inspect all migrations carefully.")
+                && sql_prompt.contains("Task:\ncheck migrations/004.sql"),
+            "{sql_prompt}"
+        );
 
         let listing = format_list(&all);
-        assert!(listing.contains("Claude Code skills:") && listing.contains("Codex skills:") && listing.contains("release-notes"), "{listing}");
+        assert!(
+            listing.contains("Claude Code skills:")
+                && listing.contains("Codex skills:")
+                && listing.contains("release-notes"),
+            "{listing}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

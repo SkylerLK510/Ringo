@@ -3,8 +3,8 @@
 //! Python standard library (the ignored sweep).
 #![cfg(unix)]
 
-use ringo_cli::rt::{context, Error};
-use serde_json::{json, Value};
+use ringo_cli::rt::{Error, context};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -126,7 +126,12 @@ fn oracle(calls: &[(&str, Value)]) -> Vec<Value> {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "the oracle failed");
     serde_json::from_slice::<Vec<Value>>(&out.stdout).unwrap()
@@ -193,7 +198,11 @@ fn g(dir: &Path, args: &[&str], input: &[u8]) -> String {
         .unwrap();
     child.stdin.take().unwrap().write_all(input).unwrap();
     let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
@@ -279,7 +288,9 @@ fn same_builds_mode(cases: &[(PathBuf, String, String, Option<String>, i64)], mo
 }
 
 fn material_len(repo: &Path, base: &str, head: &str, budget: i64) -> i64 {
-    context::build_mode(repo, base, head, None, budget, "full", context::CHANGED_WINDOW).unwrap().len() as i64
+    context::build_mode(repo, base, head, None, budget, "full", context::CHANGED_WINDOW)
+        .unwrap()
+        .len() as i64
 }
 
 /// Bytes of the change alone (PR text, diff, changed files, README) in full mode.
@@ -288,8 +299,13 @@ fn change_alone(repo: &Path, base: &str, head: &str) -> i64 {
     m.split("\n=== context manifest ===").next().unwrap().len() as i64
 }
 
-const PRS: [Option<&str>; 5] =
-    [None, Some(""), Some("Bump scale"), Some("Ünïcödé — ☃ 𝔘\r\nline two\r\n"), Some("x\u{2028}y\u{0c}z\n")];
+const PRS: [Option<&str>; 5] = [
+    None,
+    Some(""),
+    Some("Bump scale"),
+    Some("Ünïcödé — ☃ 𝔘\r\nline two\r\n"),
+    Some("x\u{2028}y\u{0c}z\n"),
+];
 
 // ---------------------------------------------------------------------------------------------------------------
 // The fixture of tests/test_context.py, and budgets across the whole truncation range.
@@ -297,13 +313,25 @@ const PRS: [Option<&str>; 5] =
 fn fixture(extra: &[File]) -> (PathBuf, String, String) {
     let repo = init("fixture");
     let base_files = [
-        f("a.py", "LIMIT = 3\n\n\nclass Shape:\n    def area(self, x):\n        return x * LIMIT\n\n\ndef scale(x):\n    return x + 1\n\n\ndef retired(x):\n    return x\n"),
-        f("callers.py", "from a import scale\n\n\ndef grow():\n    return scale(2)\n"),
+        f(
+            "a.py",
+            "LIMIT = 3\n\n\nclass Shape:\n    def area(self, x):\n        return x * LIMIT\n\n\ndef scale(x):\n    return x + 1\n\n\ndef retired(x):\n    return x\n",
+        ),
+        f(
+            "callers.py",
+            "from a import scale\n\n\ndef grow():\n    return scale(2)\n",
+        ),
         f("square.py", "from a import Shape\n\n\nclass Square(Shape):\n    pass\n"),
-        f("tests/test_a.py", "from a import scale\n\n\ndef test_scale():\n    assert scale(1) == 2\n"),
+        f(
+            "tests/test_a.py",
+            "from a import scale\n\n\ndef test_scale():\n    assert scale(1) == 2\n",
+        ),
         f("old_user.py", "from a import retired\n\nVALUE = retired(1)\n"),
         f("unrelated.py", "def nothing():\n    return None\n"),
-        f("web/cart.js", "function computeTotal(items) {\n  return items.length;\n}\n"),
+        f(
+            "web/cart.js",
+            "function computeTotal(items) {\n  return items.length;\n}\n",
+        ),
         f("web/page.js", "const n = computeTotal([1, 2]);\n"),
         f("README.md", "# Demo\n"),
     ];
@@ -312,19 +340,35 @@ fn fixture(extra: &[File]) -> (PathBuf, String, String) {
     let base = commit(&repo, &files, &[]);
     let head_a = "LIMIT = 3\n\n\nclass Shape:\n    def area(self, x):\n        return x * LIMIT * 2\n\n\ndef scale(x):\n    return x + 2\n";
     files[0] = f("a.py", head_a);
-    files[6] = f("web/cart.js", "function computeTotal(items) {\n  return items.length + 1;\n}\n");
+    files[6] = f(
+        "web/cart.js",
+        "function computeTotal(items) {\n  return items.length + 1;\n}\n",
+    );
     files.push(f("NOTES.md", "The function unrelated_prose is not a symbol.\n"));
     let head = commit(&repo, &files, &[&base]);
     (repo, base, head)
 }
 
 /// Budgets from just under the change alone to just over the whole material, `steps` of them.
-fn budget_sweep(repo: &Path, base: &str, head: &str, steps: i64) -> Vec<(PathBuf, String, String, Option<String>, i64)> {
+fn budget_sweep(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    steps: i64,
+) -> Vec<(PathBuf, String, String, Option<String>, i64)> {
     let full = material_len(repo, base, head, context::BUDGET);
     let required = material_len(repo, base, head, 1);
     let step = ((full - required + 20) / steps).max(1);
     (0..=steps)
-        .map(|k| (repo.to_path_buf(), base.to_string(), head.to_string(), None, required - 10 + k * step))
+        .map(|k| {
+            (
+                repo.to_path_buf(),
+                base.to_string(),
+                head.to_string(),
+                None,
+                required - 10 + k * step,
+            )
+        })
         .collect()
 }
 
@@ -343,9 +387,21 @@ fn fixture_material_is_identical_at_every_budget() {
         cases.push((repo.clone(), base.clone(), head.clone(), None, budget));
     }
     // short revisions, a reversed range, an empty range
-    cases.push((repo.clone(), base[..12].to_string(), head.clone(), None, context::BUDGET));
+    cases.push((
+        repo.clone(),
+        base[..12].to_string(),
+        head.clone(),
+        None,
+        context::BUDGET,
+    ));
     cases.push((repo.clone(), head.clone(), base.clone(), None, context::BUDGET));
-    cases.push((repo.clone(), head.clone(), head.clone(), Some("same".into()), context::BUDGET));
+    cases.push((
+        repo.clone(),
+        head.clone(),
+        head.clone(),
+        Some("same".into()),
+        context::BUDGET,
+    ));
     assert!(same_builds(&cases) > 55);
 }
 
@@ -353,7 +409,12 @@ fn fixture_material_is_identical_at_every_budget() {
 fn many_left_out_files_are_summarized_identically() {
     // test_context.py's long left-out list, plus more than LISTED context files and symbols
     let extra: Vec<File> = (0..150)
-        .map(|i| f(&format!("pkg/{}{i}/user_{i}.py", "long_directory_name_".repeat(3)), "from a import scale\nV = scale(1)\n"))
+        .map(|i| {
+            f(
+                &format!("pkg/{}{i}/user_{i}.py", "long_directory_name_".repeat(3)),
+                "from a import scale\nV = scale(1)\n",
+            )
+        })
         .collect();
     let (repo, base, head) = fixture(&extra);
     let required = material_len(&repo, &base, &head, 10);
@@ -363,9 +424,18 @@ fn many_left_out_files_are_summarized_identically() {
     }
     // 205 changed functions, each used by its own file: lists past LISTED in every manifest section
     let r2 = init("many");
-    let funcs = |k: usize| (0..205).map(|i| format!("def func_{i:03}(x):\n    return x + {k}\n\n\n")).collect::<String>();
+    let funcs = |k: usize| {
+        (0..205)
+            .map(|i| format!("def func_{i:03}(x):\n    return x + {k}\n\n\n"))
+            .collect::<String>()
+    };
     let mut files: Vec<File> = vec![f("lib.py", &funcs(1))];
-    files.extend((0..205).map(|i| f(&format!("use/u{i:03}.py"), &format!("from lib import func_{i:03}\nY = func_{i:03}(1)\n"))));
+    files.extend((0..205).map(|i| {
+        f(
+            &format!("use/u{i:03}.py"),
+            &format!("from lib import func_{i:03}\nY = func_{i:03}(1)\n"),
+        )
+    }));
     let b2 = commit(&r2, &files, &[]);
     files[0] = f("lib.py", &funcs(2));
     let h2 = commit(&r2, &files, &[&b2]);
@@ -374,7 +444,10 @@ fn many_left_out_files_are_summarized_identically() {
         cases.push((r2.clone(), b2.clone(), h2.clone(), None, budget));
     }
     let m = context::build_mode(&r2, &b2, &h2, None, context::BUDGET, "full", context::CHANGED_WINDOW).unwrap();
-    assert!(m.contains("- ... and 5 more\n") && m.contains(", ... and 5 more."), "LISTED summaries");
+    assert!(
+        m.contains("- ... and 5 more\n") && m.contains(", ... and 5 more."),
+        "LISTED summaries"
+    );
     same_builds(&cases);
 }
 
@@ -410,15 +483,30 @@ import os\n\nLIMIT: int = 3\nMAX_ITEMS = OTHER = 10\n\n\n@decorator(\n    1)\ncl
         .replace("return 6\n\n\ndef delta", "return 60\n\n\ndef delta")
         .replace("def delta_six():\n    return 6\n", "def delta_six():\n    return 66\n");
     let common: Vec<File> = vec![
-        f("callers.py", "from a import scale\n\n\ndef grow():\n    return scale(2) + Shape().area(1)\n"),
-        f("square.py", "from a import Shape\n\n\nclass Square(Shape):\n    pass\n\nclass Cube(pkg.Shape, Mixin):\n    pass\n"),
-        f("tests/test_a.py", "from a import scale\n\n\ndef test_scale():\n    assert scale(1) == 2\n"),
+        f(
+            "callers.py",
+            "from a import scale\n\n\ndef grow():\n    return scale(2) + Shape().area(1)\n",
+        ),
+        f(
+            "square.py",
+            "from a import Shape\n\n\nclass Square(Shape):\n    pass\n\nclass Cube(pkg.Shape, Mixin):\n    pass\n",
+        ),
+        f(
+            "tests/test_a.py",
+            "from a import scale\n\n\ndef test_scale():\n    assert scale(1) == 2\n",
+        ),
         f("foo_test.go", "func TestScale(t *testing.T) { scale(1) }\n"),
         f("src/contest.py", "x = scale(3)\n"),
         f("old_user.py", "from a import retired\n\nVALUE = retired(1)\n"),
         f("web/page.js", "const n = computeTotal([1, 2]);\n"),
-        f("web/Cart.java", "public class Cart extends Base implements Api {\n  int computeTotal() { return 1; }\n}\n"),
-        f("rs/lib.rs", "impl Display for Shape {\n}\nimpl<T> fmt::Debug for Shape {\n}\n"),
+        f(
+            "web/Cart.java",
+            "public class Cart extends Base implements Api {\n  int computeTotal() { return 1; }\n}\n",
+        ),
+        f(
+            "rs/lib.rs",
+            "impl Display for Shape {\n}\nimpl<T> fmt::Debug for Shape {\n}\n",
+        ),
         f("dir with space/x [1].py", "y = scale(1)\n"),
         f("ünï/çødé.js", "computeTotal(1)\n"),
         f("usés_café.py", "z = café()\n"),
@@ -452,7 +540,10 @@ import os\n\nLIMIT: int = 3\nMAX_ITEMS = OTHER = 10\n\n\n@decorator(\n    1)\ncl
         f("lib/same.py", "def unchanged_rename():\n    return 0\n"),
         fb(b"image.png", "100644", b"\x89PNG\r\n\x1a\n\x00\x00binary"),
         fb(b"sub", "160000", gitlink_a.as_bytes()),
-        f("rust/server.go", "func (s *Server) Handle(w http.ResponseWriter) {\n}\n"),
+        f(
+            "rust/server.go",
+            "func (s *Server) Handle(w http.ResponseWriter) {\n}\n",
+        ),
         f("notes/CHANGES.MD", "def not_a_symbol(): prose\n"),
         f("..md", "def dotdot_prose(): x\n"),
         f("prose.markdown", "class NotSymbol\n"),
@@ -465,8 +556,8 @@ import os\n\nLIMIT: int = 3\nMAX_ITEMS = OTHER = 10\n\n\n@decorator(\n    1)\ncl
     for file in &common {
         let p = String::from_utf8_lossy(&file.0).into_owned();
         match p.as_str() {
-            "gone.py" | "lib/old_name.py" | "lib/same.py" | "type_change" | "sub" | "image.png" | "crlf.txt.js" | "ff.js"
-            | "chmod.sh" | "rust/server.go" | "notes/CHANGES.MD" | "..md" | "prose.markdown" => {}
+            "gone.py" | "lib/old_name.py" | "lib/same.py" | "type_change" | "sub" | "image.png" | "crlf.txt.js"
+            | "ff.js" | "chmod.sh" | "rust/server.go" | "notes/CHANGES.MD" | "..md" | "prose.markdown" => {}
             _ => f1.push(file.clone()),
         }
     }
@@ -521,13 +612,28 @@ fn edge_repository_material_is_identical() {
     let (repo, c) = edge_repo();
     let mut cases = budget_sweep(&repo, &c[0], &c[1], 6);
     for (b, h) in [(0, 1), (1, 0), (1, 2), (2, 3), (0, 0), (1, 5), (4, 5)] {
-        cases.push((repo.clone(), c[b].clone(), c[h].clone(), Some("PR ☃\r\n".to_string()), context::BUDGET));
+        cases.push((
+            repo.clone(),
+            c[b].clone(),
+            c[h].clone(),
+            Some("PR ☃\r\n".to_string()),
+            context::BUDGET,
+        ));
     }
     for budget in [20_000, 1] {
         cases.push((repo.clone(), c[0].clone(), c[1].clone(), None, budget));
     }
     let n = same_builds(&cases);
-    let m = context::build_mode(&repo, &c[0], &c[1], None, context::BUDGET, "full", context::CHANGED_WINDOW).unwrap();
+    let m = context::build_mode(
+        &repo,
+        &c[0],
+        &c[1],
+        None,
+        context::BUDGET,
+        "full",
+        context::CHANGED_WINDOW,
+    )
+    .unwrap();
     // the cases this repository is for really occur
     for needle in [
         "=== sub (after the change) ===\n(submodule at commit ",
@@ -542,14 +648,34 @@ fn edge_repository_material_is_identical() {
     ] {
         assert!(m.contains(needle), "{needle:?} not in the material");
     }
-    let searched = m.split("Changed symbols searched").nth(1).unwrap().split('\n').next().unwrap();
-    for sym in ["injectedName", "zzz", "file_name", "café", "dotdot_prose", "broken", "Half", "TOTAL_BROKEN", "MAX_ITEMS", "retired"] {
+    let searched = m
+        .split("Changed symbols searched")
+        .nth(1)
+        .unwrap()
+        .split('\n')
+        .next()
+        .unwrap();
+    for sym in [
+        "injectedName",
+        "zzz",
+        "file_name",
+        "café",
+        "dotdot_prose",
+        "broken",
+        "Half",
+        "TOTAL_BROKEN",
+        "MAX_ITEMS",
+        "retired",
+    ] {
         assert!(searched.contains(sym), "{sym} not searched: {searched}");
     }
     for sym in ["not_a_symbol", "NotSymbol"] {
         assert!(!searched.contains(sym), "{sym} searched: {searched}");
     }
-    assert!(m.find("=== r/a2.py").unwrap() < m.find("=== r/b1.py").unwrap(), "an exact 5/6 tie goes by path");
+    assert!(
+        m.find("=== r/a2.py").unwrap() < m.find("=== r/b1.py").unwrap(),
+        "an exact 5/6 tie goes by path"
+    );
     assert!(n > 15);
 }
 
@@ -565,12 +691,23 @@ fn module_functions_match_on_the_edge_repository() {
     let found = context::matches(&repo, &c[1], &syms, &owners, &exclude.iter().cloned().collect()).unwrap();
     let found_json: serde_json::Map<String, Value> = found
         .iter()
-        .map(|(p, e)| (p.clone(), json!({"lines": e.lines, "why": e.why.iter().map(|(k, s)| json!([k, s])).collect::<Vec<_>>()})))
+        .map(|(p, e)| {
+            (
+                p.clone(),
+                json!({"lines": e.lines, "why": e.why.iter().map(|(k, s)| json!([k, s])).collect::<Vec<_>>()}),
+            )
+        })
         .collect();
     let ranked: Vec<String> = context::rank(found.clone()).into_iter().map(|(p, _)| p).collect();
     let reads = [
-        (c[1].as_str(), "a.py"), (c[1].as_str(), "new\nline.py"), (c[1].as_str(), "sub"), (c[1].as_str(), "lib"),
-        (c[1].as_str(), "missing.py"), (c[3].as_str(), "sub2"), (c[1].as_str(), "symlink.py"), (c[1].as_str(), "ünï/new [x].py"),
+        (c[1].as_str(), "a.py"),
+        (c[1].as_str(), "new\nline.py"),
+        (c[1].as_str(), "sub"),
+        (c[1].as_str(), "lib"),
+        (c[1].as_str(), "missing.py"),
+        (c[3].as_str(), "sub2"),
+        (c[1].as_str(), "symlink.py"),
+        (c[1].as_str(), "ünï/new [x].py"),
         (c[1].as_str(), "a.py"),
     ];
     let mut objects = context::Objects::new(&repo);
@@ -605,7 +742,13 @@ fn module_functions_match_on_the_edge_repository() {
     ];
     let want = oracle(&calls);
     let all = context::all_hunks(&repo, &c[0], &c[1], &pairs).unwrap();
-    let grep = |names: &[&str]| res!(context::grep(&repo, &c[1], &names.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
+    let grep = |names: &[&str]| {
+        res!(context::grep(
+            &repo,
+            &c[1],
+            &names.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        ))
+    };
     let got = [
         res!(context::changes(&repo, &c[0], &c[1])),
         json!({"ok": all}),
@@ -638,7 +781,10 @@ fn module_functions_match_on_the_edge_repository() {
         args.extend(["-e", n]);
     }
     args.extend([c[1].as_str(), "--"]);
-    assert_eq!(context::git_ok(&repo, &args, &[0, 1]).unwrap(), context::grep(&repo, &c[1], &names.map(String::from)).unwrap());
+    assert_eq!(
+        context::git_ok(&repo, &args, &[0, 1]).unwrap(),
+        context::grep(&repo, &c[1], &names.map(String::from)).unwrap()
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -649,20 +795,43 @@ fn module_functions_match_on_the_edge_repository() {
 #[test]
 fn thousands_of_names_grep_and_match_as_python_does() {
     let repo = init("many-names");
-    let head = commit(&repo, &[f("a.py", "x = name_00000_symbol\ny = name_02599_symbol(name_01300_symbol)\nz = 1\n")], &[]);
+    let head = commit(
+        &repo,
+        &[f(
+            "a.py",
+            "x = name_00000_symbol\ny = name_02599_symbol(name_01300_symbol)\nz = 1\n",
+        )],
+        &[],
+    );
     let names: Vec<String> = (0..2600).map(|i| format!("name_{i:05}_symbol")).collect();
     let r = repo.to_str().unwrap();
     let started = std::time::Instant::now();
     let out = context::grep(&repo, &head, &names).unwrap();
-    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
-    let lines: Vec<&str> = out.split('\n').filter(|l| !l.is_empty()).map(|l| l.split('\0').nth(1).unwrap()).collect();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    let lines: Vec<&str> = out
+        .split('\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| l.split('\0').nth(1).unwrap())
+        .collect();
     assert_eq!(lines, ["1", "2"]);
     let found = context::matches(&repo, &head, &names, &[], &Default::default()).unwrap();
     let found_json: serde_json::Map<String, Value> = found
         .iter()
-        .map(|(p, e)| (p.clone(), json!({"lines": e.lines, "why": e.why.iter().map(|(k, s)| json!([k, s])).collect::<Vec<_>>()})))
+        .map(|(p, e)| {
+            (
+                p.clone(),
+                json!({"lines": e.lines, "why": e.why.iter().map(|(k, s)| json!([k, s])).collect::<Vec<_>>()}),
+            )
+        })
         .collect();
-    let want = oracle(&[("grep", json!([r, head, names])), ("matches", json!([r, head, names, [], []]))]);
+    let want = oracle(&[
+        ("grep", json!([r, head, names])),
+        ("matches", json!([r, head, names, [], []])),
+    ]);
     assert_eq!(want[0], json!({"ok": out}));
     assert_eq!(want[1], json!({"ok": found_json}));
 }
@@ -671,16 +840,40 @@ fn thousands_of_names_grep_and_match_as_python_does() {
 fn errors_have_python_s_exact_text() {
     let (repo, base, head) = fixture(&[]);
     let mut cases = Vec::new();
-    for bad in ["--output=/tmp/x", "", "nope", "0000000000000000000000000000000000000000", "it's", "a\"b'c", "tab\there",
-                "zwsp\u{200b}", "nbsp\u{a0}", "emoji😀", "\u{e0001}tag", "-", "HEAD~999", "\u{7f}del"] {
+    for bad in [
+        "--output=/tmp/x",
+        "",
+        "nope",
+        "0000000000000000000000000000000000000000",
+        "it's",
+        "a\"b'c",
+        "tab\there",
+        "zwsp\u{200b}",
+        "nbsp\u{a0}",
+        "emoji😀",
+        "\u{e0001}tag",
+        "-",
+        "HEAD~999",
+        "\u{7f}del",
+    ] {
         cases.push((repo.clone(), bad.to_string(), head.clone(), None, context::BUDGET));
         cases.push((repo.clone(), base.clone(), bad.to_string(), None, context::BUDGET));
     }
     let missing = repo.parent().unwrap().join("missing");
-    for p in [missing.clone(), PathBuf::from(format!("{}//./", missing.display())), PathBuf::from("")] {
+    for p in [
+        missing.clone(),
+        PathBuf::from(format!("{}//./", missing.display())),
+        PathBuf::from(""),
+    ] {
         cases.push((p, base.clone(), head.clone(), None, context::BUDGET));
     }
-    cases.push((PathBuf::from(format!("{}/.//", repo.display())), base.clone(), head.clone(), None, 0));
+    cases.push((
+        PathBuf::from(format!("{}/.//", repo.display())),
+        base.clone(),
+        head.clone(),
+        None,
+        0,
+    ));
     cases.push((repo.clone(), base.clone(), head.clone(), None, -5));
     // unrelated histories: no merge base
     let other = commit(&repo, &[f("x.py", "def x():\n    pass\n")], &[]);
@@ -688,11 +881,22 @@ fn errors_have_python_s_exact_text() {
     // a changed path that is not UTF-8: its text cannot be read back by name
     let r2 = init("nonutf8");
     let b2 = commit(&r2, &[f("a.py", "x = 1\n")], &[]);
-    let h2 = commit(&r2, &[f("a.py", "x = 1\n"), fb(b"caf\xe9.py", "100644", b"y = 2\n")], &[&b2]);
+    let h2 = commit(
+        &r2,
+        &[f("a.py", "x = 1\n"), fb(b"caf\xe9.py", "100644", b"y = 2\n")],
+        &[&b2],
+    );
     cases.push((r2.clone(), b2.clone(), h2.clone(), None, context::BUDGET));
     // a gitlink whose commit is not in the repository: git 2.54 answers '<id> submodule', which context.py's
     // batch reader indexes past (IndexError)
-    let h3 = commit(&r2, &[f("a.py", "x = 1\n"), fb(b"sub", "160000", b"2222222222222222222222222222222222222222")], &[&b2]);
+    let h3 = commit(
+        &r2,
+        &[
+            f("a.py", "x = 1\n"),
+            fb(b"sub", "160000", b"2222222222222222222222222222222222222222"),
+        ],
+        &[&b2],
+    );
     cases.push((r2.clone(), b2.clone(), h3.clone(), None, context::BUDGET));
     // an incomplete partial clone is refused, and nothing is fetched
     g(&repo, &["config", "uploadpack.allowFilter", "true"], b"");
@@ -712,9 +916,19 @@ fn errors_have_python_s_exact_text() {
     same_builds(&cases);
     assert_eq!(before, g(&clone, &["count-objects", "-v"], b""));
     let e = context::build(&clone, &base, &head, None, context::BUDGET).unwrap_err();
-    assert!(e.msg.starts_with("the repository is an incomplete partial clone: "), "{}", e.msg);
+    assert!(
+        e.msg.starts_with("the repository is an incomplete partial clone: "),
+        "{}",
+        e.msg
+    );
     let e = context::build(&repo, "nope", &head, None, context::BUDGET).unwrap_err();
-    assert_eq!((e.exc.name(), e.msg.as_str()), ("ContextError", format!("base 'nope' is not a commit in {}", repo.display()).as_str()));
+    assert_eq!(
+        (e.exc.name(), e.msg.as_str()),
+        (
+            "ContextError",
+            format!("base 'nope' is not a commit in {}", repo.display()).as_str()
+        )
+    );
 }
 
 #[test]
@@ -725,7 +939,9 @@ fn repr_matches_python_for_every_code_point() {
     let got: Vec<String> = chunks
         .iter()
         .map(|c| {
-            let rev: String = std::iter::once('-').chain(c.iter().map(|&p| char::from_u32(p).unwrap())).collect();
+            let rev: String = std::iter::once('-')
+                .chain(c.iter().map(|&p| char::from_u32(p).unwrap()))
+                .collect();
             context::commit(Path::new("."), &rev, "base").unwrap_err().msg
         })
         .collect();
@@ -738,16 +954,31 @@ fn repr_matches_python_for_every_code_point() {
 /// Python's `\s`, `\w`, `\b`, `\d` and int() against the Rust patterns, through public functions, on `points`.
 fn regex_classes_match_python(points: &[u32]) {
     let chars = || points.iter().map(|&c| (c, char::from_u32(c).unwrap()));
-    let space: Vec<u32> = chars().filter(|(_, c)| !context::text_symbols(&[], &[format!("{c}ABC = 1")]).is_empty()).map(|p| p.0).collect();
-    let word: Vec<u32> = chars().filter(|(_, c)| context::is_test(&format!("a_test.{c}"))).map(|p| p.0).collect();
-    let boundary: Vec<u32> = chars().filter(|(_, c)| context::kind(&format!("def abc{c}"), "abc") == "definition").map(|p| p.0).collect();
+    let space: Vec<u32> = chars()
+        .filter(|(_, c)| !context::text_symbols(&[], &[format!("{c}ABC = 1")]).is_empty())
+        .map(|p| p.0)
+        .collect();
+    let word: Vec<u32> = chars()
+        .filter(|(_, c)| context::is_test(&format!("a_test.{c}")))
+        .map(|p| p.0)
+        .collect();
+    let boundary: Vec<u32> = chars()
+        .filter(|(_, c)| context::kind(&format!("def abc{c}"), "abc") == "definition")
+        .map(|p| p.0)
+        .collect();
     let digit: Vec<Value> = chars()
         .filter_map(|(p, c)| {
-            let (olds, ..) = context::hunks(Path::new("."), "", "", None, None, Some(&format!("@@ -{c} +1 @@"))).unwrap();
+            let (olds, ..) =
+                context::hunks(Path::new("."), "", "", None, None, Some(&format!("@@ -{c} +1 @@"))).unwrap();
             (!olds.is_empty()).then(|| json!([p, olds]))
         })
         .collect();
-    let want = oracle(&[("cp_space", json!([points])), ("cp_word", json!([points])), ("cp_boundary", json!([points])), ("cp_digit", json!([points]))]);
+    let want = oracle(&[
+        ("cp_space", json!([points])),
+        ("cp_word", json!([points])),
+        ("cp_boundary", json!([points])),
+        ("cp_digit", json!([points])),
+    ]);
     assert_eq!(want[0], json!({"ok": space}), "\\s");
     assert_eq!(want[1], json!({"ok": word}), "\\w");
     assert_eq!(want[2], json!({"ok": boundary}), "\\b");
@@ -761,9 +992,13 @@ fn all_points() -> impl Iterator<Item = u32> {
 #[test]
 fn regex_classes_match_python_on_a_code_point_sample() {
     // every code point below U+0800 and every 13th above, plus the ones where Python and Rust classes part ways
-    let special = [0x1c, 0x1d, 0x1e, 0x1f, 0x85, 0xa0, 0xad, 0xb2, 0x2028, 0x2029, 0x200b, 0x200c, 0x200d, 0x203f, 0x2160, 0x2189,
-        0x3007, 0x0301, 0xfb01, 0xff10, 0x1d7ce, 0x1d7ff, 0x1fbf0, 0xe0001, 0x10ffff];
-    let points: Vec<u32> = all_points().filter(|&c| c < 0x800 || c % 13 == 0 || special.contains(&c)).collect();
+    let special = [
+        0x1c, 0x1d, 0x1e, 0x1f, 0x85, 0xa0, 0xad, 0xb2, 0x2028, 0x2029, 0x200b, 0x200c, 0x200d, 0x203f, 0x2160, 0x2189,
+        0x3007, 0x0301, 0xfb01, 0xff10, 0x1d7ce, 0x1d7ff, 0x1fbf0, 0xe0001, 0x10ffff,
+    ];
+    let points: Vec<u32> = all_points()
+        .filter(|&c| c < 0x800 || c % 13 == 0 || special.contains(&c))
+        .collect();
     regex_classes_match_python(&points);
 }
 
@@ -778,7 +1013,10 @@ struct Lcg(u64);
 
 impl Lcg {
     fn next(&mut self, n: u64) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (self.0 >> 33) % n.max(1)
     }
     fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
@@ -787,40 +1025,156 @@ impl Lcg {
 }
 
 const PIECES: &[&str] = &[
-    "def ", "class ", "fn ", "func ", "struct ", "impl ", "for ", "extends ", "implements ", "object ", "export ", "const ",
-    "static ", "type ", "(", ")", "(s *Server) ", "[T]", "<T>", "{", "}", ";", ":", "::", "=", "==", " ", "\t", "\u{1c}", "\u{a0}",
-    "\u{2028}", "\r", "\n", "\x0c", "MAX_ITEMS", "Base", "Api", "abc", "abc_1", "café", "²", "x\u{301}", "‿", "_", "__",
-    "return", "public int ", "Shape", "Mixin", "pkg.", ",", "*", "&", ".", "@@ -1,2 +3 @@ ", "-", "+", "Σ", "٣", "export\u{1f}",
-    "\u{200d}", "日本",
+    "def ",
+    "class ",
+    "fn ",
+    "func ",
+    "struct ",
+    "impl ",
+    "for ",
+    "extends ",
+    "implements ",
+    "object ",
+    "export ",
+    "const ",
+    "static ",
+    "type ",
+    "(",
+    ")",
+    "(s *Server) ",
+    "[T]",
+    "<T>",
+    "{",
+    "}",
+    ";",
+    ":",
+    "::",
+    "=",
+    "==",
+    " ",
+    "\t",
+    "\u{1c}",
+    "\u{a0}",
+    "\u{2028}",
+    "\r",
+    "\n",
+    "\x0c",
+    "MAX_ITEMS",
+    "Base",
+    "Api",
+    "abc",
+    "abc_1",
+    "café",
+    "²",
+    "x\u{301}",
+    "‿",
+    "_",
+    "__",
+    "return",
+    "public int ",
+    "Shape",
+    "Mixin",
+    "pkg.",
+    ",",
+    "*",
+    "&",
+    ".",
+    "@@ -1,2 +3 @@ ",
+    "-",
+    "+",
+    "Σ",
+    "٣",
+    "export\u{1f}",
+    "\u{200d}",
+    "日本",
 ];
 
 fn random_lines(seed: u64, count: usize) -> Vec<String> {
     let mut r = Lcg(seed);
-    (0..count).map(|_| (0..r.next(9) + 1).map(|_| r.pick(PIECES)).collect()).collect()
+    (0..count)
+        .map(|_| (0..r.next(9) + 1).map(|_| r.pick(PIECES)).collect())
+        .collect()
 }
 
 #[test]
 fn pure_functions_match_on_many_inputs() {
     let lines = random_lines(7, 4000);
     let mut fixed: Vec<String> = [
-        "func (s *Server) Handle(w http.ResponseWriter) {", "pub fn parse_line(s: &str) -> u8 {", "public int countItems(List x) {",
-        "return helper(x) {", "MAX_ITEMS = 10", "x = 1", "export ABC_DEF: number = 3", "ABC == 3", "  static void main(String[] a) {",
-        "class Sub(pkg.Base, Mixin):", "public class Sub extends Base implements Api {", "impl Display for Base {",
-        "impl<T> std::fmt::Debug for Base {", "def Base(x):", "y = Base()", "object Foo: Base {", "struct S: Base {",
-        "class Cube(pkg.Shape, Mixin):", "type Alias = Base", "Base = 1", "export Base: int = 2", "Base: int == 2",
-        "def café(): pass", "class Base[T](Generic[T]):", "interface Api extends Base, Other {", "if (x) {",
+        "func (s *Server) Handle(w http.ResponseWriter) {",
+        "pub fn parse_line(s: &str) -> u8 {",
+        "public int countItems(List x) {",
+        "return helper(x) {",
+        "MAX_ITEMS = 10",
+        "x = 1",
+        "export ABC_DEF: number = 3",
+        "ABC == 3",
+        "  static void main(String[] a) {",
+        "class Sub(pkg.Base, Mixin):",
+        "public class Sub extends Base implements Api {",
+        "impl Display for Base {",
+        "impl<T> std::fmt::Debug for Base {",
+        "def Base(x):",
+        "y = Base()",
+        "object Foo: Base {",
+        "struct S: Base {",
+        "class Cube(pkg.Shape, Mixin):",
+        "type Alias = Base",
+        "Base = 1",
+        "export Base: int = 2",
+        "Base: int == 2",
+        "def café(): pass",
+        "class Base[T](Generic[T]):",
+        "interface Api extends Base, Other {",
+        "if (x) {",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
     fixed.extend(lines.iter().cloned());
-    let syms = ["Base", "Api", "Display", "abc", "café", "Shape", "MAX_ITEMS", "x\u{301}", "abc_1", "Mixin"];
-    let pairs: Vec<(String, String)> =
-        fixed.iter().enumerate().flat_map(|(i, l)| [(l.clone(), syms[i % syms.len()].to_string()), (l.clone(), "Base".to_string())]).collect();
+    let syms = [
+        "Base",
+        "Api",
+        "Display",
+        "abc",
+        "café",
+        "Shape",
+        "MAX_ITEMS",
+        "x\u{301}",
+        "abc_1",
+        "Mixin",
+    ];
+    let pairs: Vec<(String, String)> = fixed
+        .iter()
+        .enumerate()
+        .flat_map(|(i, l)| {
+            [
+                (l.clone(), syms[i % syms.len()].to_string()),
+                (l.clone(), "Base".to_string()),
+            ]
+        })
+        .collect();
     let paths: Vec<String> = [
-        "pkg/tests/util.py", "foo_test.go", "src/contest.py", "test_x.py", "a/b/FooTests.java", "a/specs/x.rb", "x.spec.ts",
-        "x_test.py\n", "__tests__/a.js", "testing", "a/test", "café_test.ç", "a.test.", "Test.java", "x_spec.", "./tests/x",
-        "a//tests//b.py", "atest_x.py", "test_", "a/testing/b", "FooTest.Ⅻ",
+        "pkg/tests/util.py",
+        "foo_test.go",
+        "src/contest.py",
+        "test_x.py",
+        "a/b/FooTests.java",
+        "a/specs/x.rb",
+        "x.spec.ts",
+        "x_test.py\n",
+        "__tests__/a.js",
+        "testing",
+        "a/test",
+        "café_test.ç",
+        "a.test.",
+        "Test.java",
+        "x_spec.",
+        "./tests/x",
+        "a//tests//b.py",
+        "atest_x.py",
+        "test_",
+        "a/testing/b",
+        "FooTest.Ⅻ",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -830,8 +1184,14 @@ fn pure_functions_match_on_many_inputs() {
     let texts: Vec<(String, Vec<u64>, i64)> = (0..300)
         .map(|_| {
             let n = r.next(120) as usize;
-            let text: String = (0..n).map(|i| format!("{}{}", r.pick(&["row", "\u{c}", "é", "", "x\r"]), i) + r.pick(&["\n", "\r\n", "\n"])).collect();
-            let text = if r.next(3) == 0 { text.trim_end().to_string() } else { text };
+            let text: String = (0..n)
+                .map(|i| format!("{}{}", r.pick(&["row", "\u{c}", "é", "", "x\r"]), i) + r.pick(&["\n", "\r\n", "\n"]))
+                .collect();
+            let text = if r.next(3) == 0 {
+                text.trim_end().to_string()
+            } else {
+                text
+            };
             let lines: Vec<u64> = (0..r.next(6)).map(|_| r.next(n as u64 + 20) + 1).collect();
             (text, lines, r.next(4000) as i64 - 100)
         })
@@ -840,19 +1200,40 @@ fn pure_functions_match_on_many_inputs() {
         .map(|_| {
             (0..r.next(12))
                 .map(|_| {
-                    r.pick(&["@@ -1,2 +3,4 @@ def f():", "@@ -5 +6 @@", "@@ -0,0 +1 @@ ctx", "-old", "+new", " ctx", "\\ No newline",
-                        "@@ -١٢ +٣,0 @@", "@@ -7,1 +7,1 @@x", "diff --git a/x b/x", "+\u{2028}@@ -9 +9 @@ y", "@@ -3,0 +3,0 @@",
-                        "@@-1 +1 @@", "+\u{c}-x", "-\r+y"])
-                        .to_string()
+                    r.pick(&[
+                        "@@ -1,2 +3,4 @@ def f():",
+                        "@@ -5 +6 @@",
+                        "@@ -0,0 +1 @@ ctx",
+                        "-old",
+                        "+new",
+                        " ctx",
+                        "\\ No newline",
+                        "@@ -١٢ +٣,0 @@",
+                        "@@ -7,1 +7,1 @@x",
+                        "diff --git a/x b/x",
+                        "+\u{2028}@@ -9 +9 @@ y",
+                        "@@ -3,0 +3,0 @@",
+                        "@@-1 +1 @@",
+                        "+\u{c}-x",
+                        "-\r+y",
+                    ])
+                    .to_string()
                         + r.pick(&["\n", "\r\n", "\u{85}", "\u{b}"])
                 })
                 .collect()
         })
         .collect();
     let whys: Vec<Vec<(String, String)>> = (0..50)
-        .map(|_| (0..r.next(6)).map(|_| (r.pick(&context::KIND_ORDER).to_string(), r.pick(&syms).to_string())).collect())
+        .map(|_| {
+            (0..r.next(6))
+                .map(|_| (r.pick(&context::KIND_ORDER).to_string(), r.pick(&syms).to_string()))
+                .collect()
+        })
         .collect();
-    let items: Vec<Vec<String>> = [0usize, 1, 199, 200, 201, 450].iter().map(|&n| (0..n).map(|i| format!("item {i}")).collect()).collect();
+    let items: Vec<Vec<String>> = [0usize, 1, 199, 200, 201, 450]
+        .iter()
+        .map(|&n| (0..n).map(|i| format!("item {i}")).collect())
+        .collect();
 
     let mut calls: Vec<(&str, Value)> = vec![
         ("text_symbols_each", json!([fixed])),
@@ -872,8 +1253,16 @@ fn pure_functions_match_on_many_inputs() {
         json!({"ok": pairs.iter().map(|(l, s)| context::kind(l, s)).collect::<Vec<_>>()}),
         json!({"ok": paths.iter().map(|p| context::is_test(p)).collect::<Vec<_>>()}),
     ];
-    got.extend(texts.iter().map(|(t, l, room)| json!({"ok": context::windows(t, &l.iter().copied().collect(), *room)})));
-    got.extend(diffs.iter().map(|d| res!(context::hunks(Path::new("."), "", "", None, None, Some(d)))));
+    got.extend(
+        texts
+            .iter()
+            .map(|(t, l, room)| json!({"ok": context::windows(t, &l.iter().copied().collect(), *room)})),
+    );
+    got.extend(
+        diffs
+            .iter()
+            .map(|d| res!(context::hunks(Path::new("."), "", "", None, None, Some(d)))),
+    );
     got.extend(whys.iter().map(|w| {
         let why: BTreeSet<(&'static str, String)> = w
             .iter()
@@ -883,7 +1272,13 @@ fn pure_functions_match_on_many_inputs() {
     }));
     got.extend(items.iter().map(|i| json!({"ok": context::listing(i)})));
     for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-        assert_eq!(g, w, "call {i}: {} {}", calls[i].0, calls[i].1.to_string().chars().take(300).collect::<String>());
+        assert_eq!(
+            g,
+            w,
+            "call {i}: {} {}",
+            calls[i].0,
+            calls[i].1.to_string().chars().take(300).collect::<String>()
+        );
     }
 }
 
@@ -895,11 +1290,23 @@ fn embedded_python_symbols_is_context_py_s() {
     assert_eq!(one("getsource", json!([])), json!({"ok": context::PYTHON_SYMBOLS}));
     let src = "class Box:\n    SIZE = 2\n\n    def __init__(self):\n        self.n = 1\n\n    def open(self):\n        def helper():\n            return 1\n        return helper()\n";
     let cases: Vec<(&str, Vec<u64>)> = vec![
-        (src, vec![5]), (src, vec![9]), (src, vec![10]), (src, vec![2]), (src, (1..=10).collect()), ("def (:", vec![1]),
-        ("x = '\0'", vec![1]), ("\u{feff}x = 1\n", vec![1]), ("", vec![1]), ("A_B = ＭＡＸ = 1\n", vec![1]),
-        ("@a\n@b(\n 1)\ndef f():\n    pass\n# trailing\n", vec![2]), ("x = 1\ry = 2\rZZZ = 3\r", vec![3]),
-        ("class 𝔘𝔫𝔦𝔠𝔬𝔡𝔢:\n    def __eq__(s, o): pass\n", vec![2]), ("def f[T = int](): pass\n", vec![1]),
-        ("x = t'{a}'\n", vec![1]), ("try:\n    pass\nexcept A, B:\n    pass\n", vec![1]), ("print 'x'\n", vec![1]),
+        (src, vec![5]),
+        (src, vec![9]),
+        (src, vec![10]),
+        (src, vec![2]),
+        (src, (1..=10).collect()),
+        ("def (:", vec![1]),
+        ("x = '\0'", vec![1]),
+        ("\u{feff}x = 1\n", vec![1]),
+        ("", vec![1]),
+        ("A_B = ＭＡＸ = 1\n", vec![1]),
+        ("@a\n@b(\n 1)\ndef f():\n    pass\n# trailing\n", vec![2]),
+        ("x = 1\ry = 2\rZZZ = 3\r", vec![3]),
+        ("class 𝔘𝔫𝔦𝔠𝔬𝔡𝔢:\n    def __eq__(s, o): pass\n", vec![2]),
+        ("def f[T = int](): pass\n", vec![1]),
+        ("x = t'{a}'\n", vec![1]),
+        ("try:\n    pass\nexcept A, B:\n    pass\n", vec![1]),
+        ("print 'x'\n", vec![1]),
     ];
     let calls: Vec<(&str, Value)> = cases.iter().map(|(s, l)| ("python_symbols", json!([s, l]))).collect();
     let want = oracle(&calls);
@@ -914,11 +1321,27 @@ fn embedded_python_units_is_context_py_s() {
     assert_eq!(one("getsource_units", json!([])), json!({"ok": context::PYTHON_UNITS}));
     let src = "import x\n\n\n@deco\n@other(\n    1)\ndef top(a):\n    def inner(b):\n        def deeper():\n            return b\n        return deeper()\n    return inner(a)\n\n\nclass Box:\n    SIZE = 2\n\n    @property\n    def size(self):\n        return self.SIZE\n\n    class Inner:\n        LIMIT = 1\n\n        async def go(self):\n            return 1\n\n\nTAIL = 1\n";
     let cases: Vec<(&str, Vec<u64>)> = vec![
-        (src, vec![1]), (src, vec![4]), (src, vec![5]), (src, vec![10]), (src, vec![12]), (src, vec![16]), (src, vec![18]),
-        (src, vec![20]), (src, vec![23]), (src, vec![26]), (src, vec![29]), (src, (1..=30).collect()), (src, vec![0, 999]),
-        ("def (:", vec![1]), ("x = '\0'", vec![1]), ("", vec![1]), ("print 'x'\n", vec![1]),
-        ("class 𝔘:\n    def é(s): pass\n", vec![2]), ("x = 1\ry = 2\rdef f():\r    return 3\r", vec![4]),
-        ("def f[T = int](): pass\n", vec![1]), ("def f():\r\n    return 1\r\n", vec![2]),
+        (src, vec![1]),
+        (src, vec![4]),
+        (src, vec![5]),
+        (src, vec![10]),
+        (src, vec![12]),
+        (src, vec![16]),
+        (src, vec![18]),
+        (src, vec![20]),
+        (src, vec![23]),
+        (src, vec![26]),
+        (src, vec![29]),
+        (src, (1..=30).collect()),
+        (src, vec![0, 999]),
+        ("def (:", vec![1]),
+        ("x = '\0'", vec![1]),
+        ("", vec![1]),
+        ("print 'x'\n", vec![1]),
+        ("class 𝔘:\n    def é(s): pass\n", vec![2]),
+        ("x = 1\ry = 2\rdef f():\r    return 3\r", vec![4]),
+        ("def f[T = int](): pass\n", vec![1]),
+        ("def f():\r\n    return 1\r\n", vec![2]),
     ];
     let calls: Vec<(&str, Value)> = cases.iter().map(|(s, l)| ("python_units", json!([s, l]))).collect();
     let want = oracle(&calls);
@@ -927,7 +1350,15 @@ fn embedded_python_units_is_context_py_s() {
         assert_eq!(&got, w, "{s:?} {l:?}");
     }
     // deep nesting: the parser's or the walk's limits give None or the same exception
-    for src in [format!("x = {}1\n", "-".repeat(100_000)), format!("{}pass\n", (0..90).map(|i| format!("{}def f{i}():\n", "    ".repeat(i))).collect::<String>())] {
+    for src in [
+        format!("x = {}1\n", "-".repeat(100_000)),
+        format!(
+            "{}pass\n",
+            (0..90)
+                .map(|i| format!("{}def f{i}():\n", "    ".repeat(i)))
+                .collect::<String>()
+        ),
+    ] {
         let deepest = src.lines().count() as u64;
         let want = one("python_units", json!([src, [deepest]]));
         assert_eq!(res!(context::python_units(&src, &BTreeSet::from([deepest]))), want);
@@ -936,22 +1367,78 @@ fn embedded_python_units_is_context_py_s() {
 
 #[test]
 fn structured_helpers_match_python() {
-    let diffs = ["@@ -10,2 +9,0 @@\n@@ -20 +19 @@\n", "@@ -1 +0,0 @@\n", "@@ -3,0 +4,2 @@ def f\n", "@@ -5,3 +7 @@\n", "x\n@@ -1,1 +1,0 @@\n"];
+    let diffs = [
+        "@@ -10,2 +9,0 @@\n@@ -20 +19 @@\n",
+        "@@ -1 +0,0 @@\n",
+        "@@ -3,0 +4,2 @@ def f\n",
+        "@@ -5,3 +7 @@\n",
+        "x\n@@ -1,1 +1,0 @@\n",
+    ];
     let calls: Vec<(&str, Value)> = diffs.iter().map(|d| ("deletion_neighbors", json!([d]))).collect();
     for (d, w) in diffs.iter().zip(oracle(&calls)) {
         assert_eq!(json!({"ok": context::deletion_neighbors(d)}), w, "{d:?}");
     }
-    let spans = vec![vec![(5, 9), (1, 3), (4, 4), (12, 20), (15, 16)], vec![], vec![(3, 2), (1, 1)]];
+    let spans = vec![
+        vec![(5, 9), (1, 3), (4, 4), (12, 20), (15, 16)],
+        vec![],
+        vec![(3, 2), (1, 1)],
+    ];
     for s in &spans {
-        let got: Vec<[i64; 2]> = context::merge_spans(s.clone()).into_iter().map(|(a, b)| [a, b]).collect();
-        assert_eq!(json!({"ok": got}), one("merge_spans", json!([s.iter().map(|(a, b)| [a, b]).collect::<Vec<_>>()])));
+        let got: Vec<[i64; 2]> = context::merge_spans(s.clone())
+            .into_iter()
+            .map(|(a, b)| [a, b])
+            .collect();
+        assert_eq!(
+            json!({"ok": got}),
+            one(
+                "merge_spans",
+                json!([s.iter().map(|(a, b)| [a, b]).collect::<Vec<_>>()])
+            )
+        );
     }
-    let rows: Vec<String> = (1..=900).map(|i| if i % 97 == 0 { format!("def f{i}():") } else { format!("    x = {i}") }).collect();
-    let units = vec![(1, 5, "a".to_string()), (40, 60, "b".to_string()), (100, 600, "huge".to_string()), (890, 950, "tail".to_string()), (899, 2, "odd".to_string())];
-    for (points, width, cut) in [(vec![50u64], 3i64, vec![45i64]), (vec![1, 300, 900], 0, vec![]), (vec![0, 2000], 25, vec![1, 55, 899])] {
-        let (body, shown, long, clipped) = context::structured_windows(&rows, &points.iter().copied().collect(), width, &units, &cut.iter().copied().collect());
-        let want = one("structured_windows", json!([rows, points, width, units.iter().map(|(a, b, n)| json!([a, b, n])).collect::<Vec<_>>(), cut]));
-        assert_eq!(json!({"ok": [body, shown, long, clipped]}), want, "{points:?} {width} {cut:?}");
+    let rows: Vec<String> = (1..=900)
+        .map(|i| {
+            if i % 97 == 0 {
+                format!("def f{i}():")
+            } else {
+                format!("    x = {i}")
+            }
+        })
+        .collect();
+    let units = vec![
+        (1, 5, "a".to_string()),
+        (40, 60, "b".to_string()),
+        (100, 600, "huge".to_string()),
+        (890, 950, "tail".to_string()),
+        (899, 2, "odd".to_string()),
+    ];
+    for (points, width, cut) in [
+        (vec![50u64], 3i64, vec![45i64]),
+        (vec![1, 300, 900], 0, vec![]),
+        (vec![0, 2000], 25, vec![1, 55, 899]),
+    ] {
+        let (body, shown, long, clipped) = context::structured_windows(
+            &rows,
+            &points.iter().copied().collect(),
+            width,
+            &units,
+            &cut.iter().copied().collect(),
+        );
+        let want = one(
+            "structured_windows",
+            json!([
+                rows,
+                points,
+                width,
+                units.iter().map(|(a, b, n)| json!([a, b, n])).collect::<Vec<_>>(),
+                cut
+            ]),
+        );
+        assert_eq!(
+            json!({"ok": [body, shown, long, clipped]}),
+            want,
+            "{points:?} {width} {cut:?}"
+        );
     }
 }
 
@@ -968,8 +1455,22 @@ fn structured_repo() -> (PathBuf, String, String) {
             filler("q")
         )
     };
-    let long_unit = |tag: &str| format!("{}def huge(x):\n{}    return x  # {tag}\n\n{}", filler("h"), "    x += 1\n".repeat(450), filler("i"));
-    let clipped = |tag: &str| format!("{}def wide(x):\n    s = '{}'\n    return x  # {tag}\n\n{}", filler("w"), "é".repeat(1500), filler("v"));
+    let long_unit = |tag: &str| {
+        format!(
+            "{}def huge(x):\n{}    return x  # {tag}\n\n{}",
+            filler("h"),
+            "    x += 1\n".repeat(450),
+            filler("i")
+        )
+    };
+    let clipped = |tag: &str| {
+        format!(
+            "{}def wide(x):\n    s = '{}'\n    return x  # {tag}\n\n{}",
+            filler("w"),
+            "é".repeat(1500),
+            filler("v")
+        )
+    };
     let crlf = |t: String| t.replace('\n', "\r\n");
     let lone_cr = |tag: &str| format!("A = 1\rB = 2\r\n{}", funcs(600, tag));
     let base_files = vec![
@@ -986,14 +1487,33 @@ fn structured_repo() -> (PathBuf, String, String) {
     ];
     let base = commit(&repo, &base_files, &[]);
     let head_files = vec![
-        f("deco.py", &decorated("b", "\n    return inner(x)\n").replacen("SIZE = 2  # b", "SIZE = 3  # b", 1)),
+        f(
+            "deco.py",
+            &decorated("b", "\n    return inner(x)\n").replacen("SIZE = 2  # b", "SIZE = 3  # b", 1),
+        ),
         f("ends.py", &decorated("a", "")), // a deletion at the end of a function
         f("long.py", &long_unit("b")),
         f("clip.py", &clipped("b")),
-        f("crlf.py", &crlf(filler("c").replacen("return x + 7 ", "return x + 70 ", 1).replacen("def f0(x):\n    return x + 0  # c\n\n", "", 1))),
+        f(
+            "crlf.py",
+            &crlf(filler("c").replacen("return x + 7 ", "return x + 70 ", 1).replacen(
+                "def f0(x):\n    return x + 0  # c\n\n",
+                "",
+                1,
+            )),
+        ),
         f("cr.py", &lone_cr("a").replacen("return x + 20 ", "return x + 200 ", 1)),
-        f("broken.py", &format!("{}def oops(:\n", filler("b").replacen("return x + 9 ", "return x + 90 ", 1))),
-        f("web/app.js", &js_funcs(700, "a").replacen("return a + 350; // a", "return a + 351; // a", 1)),
+        f(
+            "broken.py",
+            &format!(
+                "{}def oops(:\n",
+                filler("b").replacen("return x + 9 ", "return x + 90 ", 1)
+            ),
+        ),
+        f(
+            "web/app.js",
+            &js_funcs(700, "a").replacen("return a + 350; // a", "return a + 351; // a", 1),
+        ),
         f("small.py", "def tiny(x):\n    return x + 1\n"),
         f("README.md", "# S\n"),
     ];
@@ -1004,7 +1524,16 @@ fn structured_repo() -> (PathBuf, String, String) {
 #[test]
 fn structured_material_is_identical_and_defaults_are_untouched() {
     let (repo, base, head) = structured_repo();
-    let s = context::build_mode(&repo, &base, &head, None, context::BUDGET, "structured", context::CHANGED_WINDOW).unwrap();
+    let s = context::build_mode(
+        &repo,
+        &base,
+        &head,
+        None,
+        context::BUDGET,
+        "structured",
+        context::CHANGED_WINDOW,
+    )
+    .unwrap();
     // the cases this repository is for really occur
     for needle in [
         "; changed files: structured.",
@@ -1018,23 +1547,63 @@ fn structured_material_is_identical_and_defaults_are_untouched() {
     ] {
         assert!(s.contains(needle), "{needle:?} not in the structured material");
     }
-    let cr = s.split("=== cr.py (after the change) ===\n").nth(1).unwrap().split("\n=== ").next().unwrap();
-    assert!(cr.split("--- outline ---").next().unwrap().contains(":     return x + 200  # a\n"), "lone CR fallback retains the actual git edit");
-    let ends = s.split("=== ends.py (after the change) ===\n").nth(1).unwrap().split("\n=== ").next().unwrap();
-    assert!(ends.contains(": @decorate\n") && ends.contains(": def target(x):\n"), "the end-of-function deletion keeps its unit");
+    let cr = s
+        .split("=== cr.py (after the change) ===\n")
+        .nth(1)
+        .unwrap()
+        .split("\n=== ")
+        .next()
+        .unwrap();
+    assert!(
+        cr.split("--- outline ---")
+            .next()
+            .unwrap()
+            .contains(":     return x + 200  # a\n"),
+        "lone CR fallback retains the actual git edit"
+    );
+    let ends = s
+        .split("=== ends.py (after the change) ===\n")
+        .nth(1)
+        .unwrap()
+        .split("\n=== ")
+        .next()
+        .unwrap();
+    assert!(
+        ends.contains(": @decorate\n") && ends.contains(": def target(x):\n"),
+        "the end-of-function deletion keeps its unit"
+    );
     // the other modes never say structured, and auto never chooses it
     for mode in ["auto", "full", "windowed"] {
         for budget in [context::BUDGET, 1000] {
             let m = context::build_mode(&repo, &base, &head, None, budget, mode, context::CHANGED_WINDOW).unwrap();
-            assert!(!m.contains("structured") && !m.contains("Enclosing units"), "{mode} {budget}");
+            assert!(
+                !m.contains("structured") && !m.contains("Enclosing units"),
+                "{mode} {budget}"
+            );
         }
     }
     let need = change_alone(&repo, &base, &head);
     let mut total = 0;
-    for (mode, window) in [("structured", 25), ("structured", 0), ("structured", 3), ("windowed", 25), ("auto", 25), ("full", 25)] {
+    for (mode, window) in [
+        ("structured", 25),
+        ("structured", 0),
+        ("structured", 3),
+        ("windowed", 25),
+        ("auto", 25),
+        ("full", 25),
+    ] {
         let mut cases = Vec::new();
-        for (i, budget) in [context::BUDGET, need, need / 2, 20_000, 5_000, 1].into_iter().enumerate() {
-            cases.push((repo.clone(), base.clone(), head.clone(), PRS[i % PRS.len()].map(str::to_string), budget));
+        for (i, budget) in [context::BUDGET, need, need / 2, 20_000, 5_000, 1]
+            .into_iter()
+            .enumerate()
+        {
+            cases.push((
+                repo.clone(),
+                base.clone(),
+                head.clone(),
+                PRS[i % PRS.len()].map(str::to_string),
+                budget,
+            ));
         }
         total += same_builds_mode(&cases, Some((mode, window)));
     }
@@ -1050,7 +1619,13 @@ fn structured_material_is_identical_and_defaults_are_untouched() {
     total += same_builds_mode(&cases, Some(("structured", 25)));
     assert!(total > 30, "{total}");
     let bad = context::build_mode(&repo, &base, &head, None, 1, "Structured", 25).unwrap_err();
-    assert_eq!(err(&bad), one("build", json!([repo.to_str().unwrap(), base, head, null, 1, "Structured", 25])));
+    assert_eq!(
+        err(&bad),
+        one(
+            "build",
+            json!([repo.to_str().unwrap(), base, head, null, 1, "Structured", 25])
+        )
+    );
 }
 
 #[test]
@@ -1065,9 +1640,18 @@ fn deep_sources_raise_where_the_python_runtime_raises() {
         let head = commit(&repo, &[f("deep.py", &src)], &[&base]);
         cases.push((repo.clone(), base.clone(), head, None, context::BUDGET));
     }
-    let head = commit(&repo, &[f("deep.py", &format!("x = {}1\n", "-".repeat(100_000)))], &[&base]);
+    let head = commit(
+        &repo,
+        &[f("deep.py", &format!("x = {}1\n", "-".repeat(100_000)))],
+        &[&base],
+    );
     cases.push((repo.clone(), base.clone(), head, None, context::BUDGET));
-    let want = oracle(&cases.iter().map(|(r, b, h, p, n)| ("build", json!([r.to_str().unwrap(), b, h, p, n]))).collect::<Vec<_>>());
+    let want = oracle(
+        &cases
+            .iter()
+            .map(|(r, b, h, p, n)| ("build", json!([r.to_str().unwrap(), b, h, p, n])))
+            .collect::<Vec<_>>(),
+    );
     let errs = |v: &[Value]| v.iter().map(|x| x.get("err").map(|e| e[0].clone())).collect::<Vec<_>>();
     assert!(errs(&want).iter().any(|e| e.is_none()) && errs(&want).iter().any(|e| e == &Some(json!("RecursionError"))));
     assert_eq!(errs(&want).last().unwrap(), &Some(json!("MemoryError")));
@@ -1122,8 +1706,16 @@ fn python_symbols_matches_cpython_on_the_stdlib_and_this_repository() {
     }
     let mut disagreements = 0;
     for chunk in cases.chunks(400) {
-        let want = oracle(&chunk.iter().map(|(s, l)| ("python_symbols", json!([s, l]))).collect::<Vec<_>>());
-        let requests: Vec<(&str, BTreeSet<u64>)> = chunk.iter().map(|(s, l)| (s.as_str(), l.iter().copied().collect())).collect();
+        let want = oracle(
+            &chunk
+                .iter()
+                .map(|(s, l)| ("python_symbols", json!([s, l])))
+                .collect::<Vec<_>>(),
+        );
+        let requests: Vec<(&str, BTreeSet<u64>)> = chunk
+            .iter()
+            .map(|(s, l)| (s.as_str(), l.iter().copied().collect()))
+            .collect();
         let refs: Vec<(&str, &BTreeSet<u64>)> = requests.iter().map(|(s, l)| (*s, l)).collect();
         let got: Vec<Value> = match context::python_symbols_many(&refs) {
             Ok(all) => all.into_iter().map(|x| json!({"ok": x})).collect(),
@@ -1131,7 +1723,10 @@ fn python_symbols_matches_cpython_on_the_stdlib_and_this_repository() {
         };
         disagreements += got.iter().zip(&want).filter(|(g, w)| g != w).count();
     }
-    println!("python_symbols corpus sweep: {files} files, {} cases, {disagreements} disagreements", cases.len());
+    println!(
+        "python_symbols corpus sweep: {files} files, {} cases, {disagreements} disagreements",
+        cases.len()
+    );
     assert_eq!(disagreements, 0);
 }
 
@@ -1139,11 +1734,15 @@ fn python_symbols_matches_cpython_on_the_stdlib_and_this_repository() {
 // Windowed and auto modes.
 
 fn funcs(n: usize, tag: &str) -> String {
-    (0..n).map(|i| format!("def f{i}(x):\n    return x + {i}  # {tag}\n\n")).collect()
+    (0..n)
+        .map(|i| format!("def f{i}(x):\n    return x + {i}  # {tag}\n\n"))
+        .collect()
 }
 
 fn js_funcs(n: usize, tag: &str) -> String {
-    (0..n).map(|i| format!("function name_{i}(a) {{\n  return a + {i}; // {tag}\n}}\n\nconst LIMIT_{i} = {i};\n")).collect()
+    (0..n)
+        .map(|i| format!("function name_{i}(a) {{\n  return a + {i}; // {tag}\n}}\n\nconst LIMIT_{i} = {i};\n"))
+        .collect()
 }
 
 /// A repository whose base and head differ in large changed files (windows, merging, outlines past the cap, a
@@ -1155,7 +1754,11 @@ fn windowed_repo() -> (PathBuf, String, String) {
     let sub_b = commit(&repo, &[f("g.txt", "b\n")], &[]);
     let crlf = |t: String| t.replace('\n', "\r\n");
     let multi = |tag: &str| format!("x = 1\n{}\ny = 2  # {tag}\n{}", "é".repeat(1500), funcs(900, "m"));
-    let user = format!("from a import f100\n\nV = f100(1)\n{}\n{}\n", "日".repeat(1400), "z".repeat(3000));
+    let user = format!(
+        "from a import f100\n\nV = f100(1)\n{}\n{}\n",
+        "日".repeat(1400),
+        "z".repeat(3000)
+    );
     let base_files = vec![
         f("a.py", &funcs(900, "a")),
         f("b.py", &funcs(900, "b")),
@@ -1189,20 +1792,49 @@ fn windowed_repo() -> (PathBuf, String, String) {
     ];
     let base = commit(&repo, &base_files, &[]);
     let edit = |text: &str, pairs: &[(&str, &str)]| pairs.iter().fold(text.to_string(), |t, (a, b)| t.replace(a, b));
-    let a1 = edit(&funcs(900, "a"), &[("return x + 100 ", "return x + 1000 "), ("return x + 110 ", "return x + 1100 "), ("return x + 500 ", "return x + 5000 "),
-        ("def f300(x):\n    return x + 300  # a\n\n", ""), ("return x + 899 ", "return x + 8990 ")]);
+    let a1 = edit(
+        &funcs(900, "a"),
+        &[
+            ("return x + 100 ", "return x + 1000 "),
+            ("return x + 110 ", "return x + 1100 "),
+            ("return x + 500 ", "return x + 5000 "),
+            ("def f300(x):\n    return x + 300  # a\n\n", ""),
+            ("return x + 899 ", "return x + 8990 "),
+        ],
+    );
     let long_row = "Q".repeat(2500);
-    let b1 = edit(&funcs(900, "b"), &[("return x + 100 ", &format!("return x + 1000 # {long_row} ")), ("return x + 3 ", "return x + 33 ")]);
+    let b1 = edit(
+        &funcs(900, "b"),
+        &[
+            ("return x + 100 ", &format!("return x + 1000 # {long_row} ")),
+            ("return x + 3 ", "return x + 33 "),
+        ],
+    );
     let c1 = format!("{}{}", funcs(900, "c"), "def appended(x):\n    return x\n"); // an end-of-file edit
     let c1 = c1.replacen("def f0(x):\n    return x + 0  # c\n\n", "", 1); // and a deletion at the very start
     let mut head_files: Vec<File> = vec![
         f("a.py", &a1),
         f("b.py", &b1),
         f("c.py", &c1),
-        f("web/app.js", &edit(&js_funcs(700, "a"), &[("return a + 350; // a", "return a + 351; // a"), ("const LIMIT_10 = 10;", "const LIMIT_10 = 11;")])),
-        f("crlf.py", &crlf(edit(&funcs(900, "a"), &[("return x + 400 ", "return x + 4000 ")]))),
+        f(
+            "web/app.js",
+            &edit(
+                &js_funcs(700, "a"),
+                &[
+                    ("return a + 350; // a", "return a + 351; // a"),
+                    ("const LIMIT_10 = 10;", "const LIMIT_10 = 11;"),
+                ],
+            ),
+        ),
+        f(
+            "crlf.py",
+            &crlf(edit(&funcs(900, "a"), &[("return x + 400 ", "return x + 4000 ")])),
+        ),
         f("multi.py", &multi("b")),
-        f("rename_new.py", &edit(&funcs(900, "r"), &[("return x + 5 ", "return x + 55 ")])),
+        f(
+            "rename_new.py",
+            &edit(&funcs(900, "r"), &[("return x + 5 ", "return x + 55 ")]),
+        ),
         f("rename_same2.py", &funcs(900, "s")),
         fb(b"modeonly.py", "100755", funcs(900, "o").as_bytes()),
         f("added_big.py", &funcs(900, "n")),
@@ -1235,29 +1867,78 @@ fn windowed_repo() -> (PathBuf, String, String) {
 /// (windowed and refilled) up to the full material, so every refill step is the last one that fits somewhere.
 fn mode_sweep(repo: &Path, base: &str, head: &str, steps: i64) -> usize {
     let need = change_alone(repo, base, head);
-    let windowed = |w: i64| context::build_mode(repo, base, head, None, 1, "windowed", w).unwrap().split("\n=== context manifest ===").next().unwrap().len() as i64;
+    let windowed = |w: i64| {
+        context::build_mode(repo, base, head, None, 1, "windowed", w)
+            .unwrap()
+            .split("\n=== context manifest ===")
+            .next()
+            .unwrap()
+            .len() as i64
+    };
     let (small, mid) = (windowed(25), windowed(150));
-    let mut budgets = vec![context::BUDGET, need + 20_000, need, need - 1, need - 100, small, small - 1, mid, mid + 1, small + 700, 10, 1];
+    let mut budgets = vec![
+        context::BUDGET,
+        need + 20_000,
+        need,
+        need - 1,
+        need - 100,
+        small,
+        small - 1,
+        mid,
+        mid + 1,
+        small + 700,
+        10,
+        1,
+    ];
     budgets.extend((0..=steps).map(|k| small - 50 + k * ((need - small + 100) / steps).max(1)));
     let mut total = 0;
     for (mode, window) in [("windowed", 25), ("windowed", 0), ("auto", 25), ("auto", 60)] {
         let mut cases = Vec::new();
         for (i, &budget) in budgets.iter().enumerate() {
             if budget > 0 {
-                cases.push((repo.to_path_buf(), base.to_string(), head.to_string(), PRS[i % PRS.len()].map(str::to_string), budget));
+                cases.push((
+                    repo.to_path_buf(),
+                    base.to_string(),
+                    head.to_string(),
+                    PRS[i % PRS.len()].map(str::to_string),
+                    budget,
+                ));
             }
         }
         total += same_builds_mode(&cases, Some((mode, window)));
     }
-    let mut cases = vec![(repo.to_path_buf(), base.to_string(), head.to_string(), None, context::BUDGET)];
-    cases.extend(budgets.iter().filter(|&&b| b > 0).map(|&b| (repo.to_path_buf(), base.to_string(), head.to_string(), Some("PR".into()), b)));
+    let mut cases = vec![(
+        repo.to_path_buf(),
+        base.to_string(),
+        head.to_string(),
+        None,
+        context::BUDGET,
+    )];
+    cases.extend(budgets.iter().filter(|&&b| b > 0).map(|&b| {
+        (
+            repo.to_path_buf(),
+            base.to_string(),
+            head.to_string(),
+            Some("PR".into()),
+            b,
+        )
+    }));
     total + same_builds_mode(&cases, None)
 }
 
 #[test]
 fn windowed_and_auto_material_is_identical_on_large_changed_files() {
     let (repo, base, head) = windowed_repo();
-    let w = context::build_mode(&repo, &base, &head, None, context::BUDGET, "windowed", context::CHANGED_WINDOW).unwrap();
+    let w = context::build_mode(
+        &repo,
+        &base,
+        &head,
+        None,
+        context::BUDGET,
+        "windowed",
+        context::CHANGED_WINDOW,
+    )
+    .unwrap();
     // the cases this repository is for really occur
     for needle in [
         "- a.py: lines 277-357, 876-926, 1474-1524, 2671-2697 of 2697",
@@ -1288,8 +1969,17 @@ fn windowed_and_auto_material_is_identical_on_large_changed_files() {
     ] {
         assert!(w.contains(needle), "{needle:?} not in the windowed material");
     }
-    let b_block = w.split("=== b.py (after the change) ===\n").nth(1).unwrap().split("\n=== ").next().unwrap();
-    assert!(!b_block.contains(&"Q".repeat(1001)) && w.contains(&"Q".repeat(2500)), "cut in the window, whole in the diff");
+    let b_block = w
+        .split("=== b.py (after the change) ===\n")
+        .nth(1)
+        .unwrap()
+        .split("\n=== ")
+        .next()
+        .unwrap();
+    assert!(
+        !b_block.contains(&"Q".repeat(1001)) && w.contains(&"Q".repeat(2500)),
+        "cut in the window, whole in the diff"
+    );
     assert!(w.contains(&"日".repeat(1000)) && !w.contains(&"日".repeat(1001)));
     let n = mode_sweep(&repo, &base, &head, 8);
     assert!(n > 80, "{n}");
@@ -1299,7 +1989,13 @@ fn windowed_and_auto_material_is_identical_on_large_changed_files() {
 fn auto_refill_is_identical_where_it_stops_at_every_step() {
     // two large changed files: at the budgets below, refill ends with both at 60, both at 150, one whole, both whole
     let repo = init("refill");
-    let files = |tag: &str| vec![f("a.py", &funcs(900, tag)), f("b.py", &funcs(900, tag)), f("README.md", "# R\n")];
+    let files = |tag: &str| {
+        vec![
+            f("a.py", &funcs(900, tag)),
+            f("b.py", &funcs(900, tag)),
+            f("README.md", "# R\n"),
+        ]
+    };
     let base = commit(&repo, &files("a"), &[]);
     let head_files = vec![
         f("a.py", &funcs(900, "a").replace("return x + 100 ", "return x + 1000 ")),
@@ -1308,9 +2004,23 @@ fn auto_refill_is_identical_where_it_stops_at_every_step() {
     ];
     let head = commit(&repo, &head_files, &[&base]);
     let need = change_alone(&repo, &base, &head);
-    let size = |w: i64| context::build_mode(&repo, &base, &head, None, 1, "windowed", w).unwrap().len() as i64;
-    let budgets = [size(25) + 10, (size(60) + size(150)) / 2, size(150) + 400, need - 100, need - 1, need];
-    let cases: Vec<_> = budgets.iter().map(|&b| (repo.clone(), base.clone(), head.clone(), None, b)).collect();
+    let size = |w: i64| {
+        context::build_mode(&repo, &base, &head, None, 1, "windowed", w)
+            .unwrap()
+            .len() as i64
+    };
+    let budgets = [
+        size(25) + 10,
+        (size(60) + size(150)) / 2,
+        size(150) + 400,
+        need - 100,
+        need - 1,
+        need,
+    ];
+    let cases: Vec<_> = budgets
+        .iter()
+        .map(|&b| (repo.clone(), base.clone(), head.clone(), None, b))
+        .collect();
     same_builds_mode(&cases, None);
     // how many changed files end at each width: (25, 60, 150, whole); a file that reached whole is no longer windowed
     let seen: Vec<[usize; 4]> = budgets
@@ -1321,7 +2031,18 @@ fn auto_refill_is_identical_where_it_stops_at_every_step() {
             [n("25"), n("60"), n("150"), 2 - m.matches("(windowed:").count()]
         })
         .collect();
-    assert_eq!(seen, [[2, 0, 0, 0], [0, 1, 1, 0], [0, 0, 2, 0], [0, 0, 1, 1], [0, 0, 1, 1], [0, 0, 0, 2]], "{seen:?}");
+    assert_eq!(
+        seen,
+        [
+            [2, 0, 0, 0],
+            [0, 1, 1, 0],
+            [0, 0, 2, 0],
+            [0, 0, 1, 1],
+            [0, 0, 1, 1],
+            [0, 0, 0, 2]
+        ],
+        "{seen:?}"
+    );
 }
 
 #[test]
@@ -1333,7 +2054,13 @@ fn windowed_and_auto_material_is_identical_on_the_fixture_and_edge_repositories(
         let mut cases = budget_sweep(&repo, &base, &head, 20);
         cases.extend(budget_sweep(&r2, &c[0], &c[1], 12));
         for (b, h) in [(0, 1), (1, 0), (1, 2), (2, 3), (0, 0), (1, 5), (4, 5)] {
-            cases.push((r2.clone(), c[b].clone(), c[h].clone(), Some("PR ☃\r\n".to_string()), context::BUDGET));
+            cases.push((
+                r2.clone(),
+                c[b].clone(),
+                c[h].clone(),
+                Some("PR ☃\r\n".to_string()),
+                context::BUDGET,
+            ));
             cases.push((r2.clone(), c[b].clone(), c[h].clone(), None, 5_000));
         }
         total += same_builds_mode(&cases, Some((mode, window)));
@@ -1345,15 +2072,30 @@ fn windowed_and_auto_material_is_identical_on_the_fixture_and_edge_repositories(
 fn a_window_as_wide_as_i64_max_covers_the_file_as_python_does() {
     assert_eq!(context::spans_around(10, &BTreeSet::from([5]), i64::MAX), vec![(1, 10)]);
     // two points at the limit: the first span ends at i64::MAX, and the second still merges into it
-    assert_eq!(context::spans_around(i64::MAX, &BTreeSet::from([1, 2]), i64::MAX), vec![(1, i64::MAX)]);
+    assert_eq!(
+        context::spans_around(i64::MAX, &BTreeSet::from([1, 2]), i64::MAX),
+        vec![(1, i64::MAX)]
+    );
     let repo = init("wide");
     let base = commit(&repo, &[f("a.py", &funcs(900, "a")), f("README.md", "# R\n")], &[]);
-    let head = commit(&repo, &[f("a.py", &funcs(900, "a").replace("return x + 100 ", "return x + 1000 ")), f("README.md", "# R\n")], &[&base]);
+    let head = commit(
+        &repo,
+        &[
+            f("a.py", &funcs(900, "a").replace("return x + 100 ", "return x + 1000 ")),
+            f("README.md", "# R\n"),
+        ],
+        &[&base],
+    );
     let mut cases = Vec::new();
     for budget in [context::BUDGET, 1000, 20_000] {
         cases.push((repo.clone(), base.clone(), head.clone(), None, budget));
     }
-    for (mode, window) in [("windowed", i64::MAX), ("auto", i64::MAX), ("windowed", i64::MAX - 1), ("windowed", 1 << 62)] {
+    for (mode, window) in [
+        ("windowed", i64::MAX),
+        ("auto", i64::MAX),
+        ("windowed", i64::MAX - 1),
+        ("windowed", 1 << 62),
+    ] {
         same_builds_mode(&cases, Some((mode, window)));
     }
 }
@@ -1362,24 +2104,61 @@ fn a_window_as_wide_as_i64_max_covers_the_file_as_python_does() {
 fn windowing_never_sends_more_than_full_and_auto_returns_the_smaller_when_neither_fits() {
     let repo = init("never-larger");
     let base = commit(&repo, &[f("a.py", &funcs(900, "a")), f("README.md", "# R\n")], &[]);
-    let head = commit(&repo, &[f("a.py", &funcs(900, "a")), f("added.py", &funcs(900, "n")), f("README.md", "# R\n")], &[&base]);
+    let head = commit(
+        &repo,
+        &[
+            f("a.py", &funcs(900, "a")),
+            f("added.py", &funcs(900, "n")),
+            f("README.md", "# R\n"),
+        ],
+        &[&base],
+    );
     let w = context::build_mode(&repo, &base, &head, None, context::BUDGET, "windowed", 25).unwrap();
-    assert!(w.contains("=== added.py (after the change) ===\ndef f0(x):\n    return x + 0  # n\n") && !w.contains("added.py: lines"));
-    let cases: Vec<_> = [1000, 20_000, context::BUDGET].iter().map(|&b| (repo.clone(), base.clone(), head.clone(), None, b)).collect();
+    assert!(
+        w.contains("=== added.py (after the change) ===\ndef f0(x):\n    return x + 0  # n\n")
+            && !w.contains("added.py: lines")
+    );
+    let cases: Vec<_> = [1000, 20_000, context::BUDGET]
+        .iter()
+        .map(|&b| (repo.clone(), base.clone(), head.clone(), None, b))
+        .collect();
     same_builds_mode(&cases, None);
     same_builds_mode(&cases, Some(("windowed", 25)));
-    let size = |mode: &str| context::build_mode(&repo, &base, &head, None, 1000, mode, 25).unwrap().len();
-    assert_eq!(context::build(&repo, &base, &head, None, 1000).unwrap().len(), size("full").min(size("windowed")));
+    let size = |mode: &str| {
+        context::build_mode(&repo, &base, &head, None, 1000, mode, 25)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(
+        context::build(&repo, &base, &head, None, 1000).unwrap().len(),
+        size("full").min(size("windowed"))
+    );
     // windows that save fewer bytes than auto's explanation line costs: auto still returns the plain windowed build
     let r2 = init("small-saving");
     let rows = |marked: bool| -> String {
-        (1..=100).map(|i| format!("L{i:03} {}\n", if marked && [1, 44, 100].contains(&i) { "yyy".to_string() + &"x".repeat(158) } else { "x".repeat(161) })).collect()
+        (1..=100)
+            .map(|i| {
+                format!(
+                    "L{i:03} {}\n",
+                    if marked && [1, 44, 100].contains(&i) {
+                        "yyy".to_string() + &"x".repeat(158)
+                    } else {
+                        "x".repeat(161)
+                    }
+                )
+            })
+            .collect()
     };
     let b2 = commit(&r2, &[f("a.py", &rows(false))], &[]);
     let h2 = commit(&r2, &[f("a.py", &rows(true))], &[&b2]);
     let full = context::build_mode(&r2, &b2, &h2, None, 1000, "full", 25).unwrap();
     let plain = context::build_mode(&r2, &b2, &h2, None, 1000, "windowed", 25).unwrap();
-    assert!(plain.len() < full.len() && full.len() - plain.len() < 89, "{} {}", full.len(), plain.len());
+    assert!(
+        plain.len() < full.len() && full.len() - plain.len() < 89,
+        "{} {}",
+        full.len(),
+        plain.len()
+    );
     assert_eq!(context::build(&r2, &b2, &h2, None, 1000).unwrap(), plain);
     same_builds_mode(&[(r2.clone(), b2.clone(), h2.clone(), None, 1000)], None);
 }
@@ -1388,11 +2167,28 @@ fn windowing_never_sends_more_than_full_and_auto_returns_the_smaller_when_neithe
 fn mode_errors_have_python_s_exact_text() {
     let (repo, base, head) = fixture(&[]);
     let r = repo.to_str().unwrap();
-    let bad: Vec<(Value, i64)> = vec![(json!("wide"), 25), (json!(""), 25), (json!("AUTO"), 25), (json!("full"), -1), (json!("auto"), -7), (json!("it's"), 25)];
-    let calls: Vec<(&str, Value)> = bad.iter().map(|(m, w)| ("build", json!([r, base, head, null, context::BUDGET, m, w]))).collect();
+    let bad: Vec<(Value, i64)> = vec![
+        (json!("wide"), 25),
+        (json!(""), 25),
+        (json!("AUTO"), 25),
+        (json!("full"), -1),
+        (json!("auto"), -7),
+        (json!("it's"), 25),
+    ];
+    let calls: Vec<(&str, Value)> = bad
+        .iter()
+        .map(|(m, w)| ("build", json!([r, base, head, null, context::BUDGET, m, w])))
+        .collect();
     let want = oracle(&calls);
     for ((m, w), want) in bad.iter().zip(&want) {
-        let got = rust_build(&repo, &base, &head, None, context::BUDGET, Some((m.as_str().unwrap(), *w)));
+        let got = rust_build(
+            &repo,
+            &base,
+            &head,
+            None,
+            context::BUDGET,
+            Some((m.as_str().unwrap(), *w)),
+        );
         assert_eq!(&got, want, "{m} {w}");
         assert!(got.get("err").is_some());
     }
@@ -1405,16 +2201,41 @@ fn windowed_helpers_match_on_many_inputs() {
     let long: Vec<String> = [0usize, 1, 999, 1000, 1001, 1002, 2500]
         .iter()
         .flat_map(|&n| words.iter().map(move |w| w.repeat(n)))
-        .chain((0..60).map(|_| (0..r.next(1100) as usize).map(|_| words[r.next(6) as usize]).collect::<String>()))
+        .chain((0..60).map(|_| {
+            (0..r.next(1100) as usize)
+                .map(|_| words[r.next(6) as usize])
+                .collect::<String>()
+        }))
         .collect();
     let named: Vec<(&str, &str)> = vec![
-        ("Cargo.lock", ""), ("a/b/yarn.lock", "x"), ("x.min.js", ""), ("x.min.css", ""), ("a.map", ""), ("x.min.json", ""), ("dir/Cargo.lock.bak", ""), ("go.sum", ""),
-        ("a.py", "# @generated"), ("a.py", "a\nb\nc\nd\n// DO NOT EDIT\n"), ("a.py", "a\nb\nc\nd\ne\nDO NOT EDIT\n"), ("a.py", "do not edit\n"), ("a.rs", "x @generated y\n"),
-        ("flake.lock", "x"), ("pnpm-lock.yaml", ""), ("sub\n/Gemfile.lock", ""), ("./uv.lock", ""), ("x.MAP", ""),
+        ("Cargo.lock", ""),
+        ("a/b/yarn.lock", "x"),
+        ("x.min.js", ""),
+        ("x.min.css", ""),
+        ("a.map", ""),
+        ("x.min.json", ""),
+        ("dir/Cargo.lock.bak", ""),
+        ("go.sum", ""),
+        ("a.py", "# @generated"),
+        ("a.py", "a\nb\nc\nd\n// DO NOT EDIT\n"),
+        ("a.py", "a\nb\nc\nd\ne\nDO NOT EDIT\n"),
+        ("a.py", "do not edit\n"),
+        ("a.rs", "x @generated y\n"),
+        ("flake.lock", "x"),
+        ("pnpm-lock.yaml", ""),
+        ("sub\n/Gemfile.lock", ""),
+        ("./uv.lock", ""),
+        ("x.MAP", ""),
     ];
-    let mut paths_texts: Vec<(String, Option<String>, Option<String>, bool, bool)> = Vec::new();
+    type GeneratedFileCase = (String, Option<String>, Option<String>, bool, bool);
+    let mut paths_texts: Vec<GeneratedFileCase> = Vec::new();
     for (p, t) in &named {
-        for base in [None, Some(t.to_string()), Some("plain\n".to_string()), Some("# @generated\n".to_string())] {
+        for base in [
+            None,
+            Some(t.to_string()),
+            Some("plain\n".to_string()),
+            Some("# @generated\n".to_string()),
+        ] {
             for deleted in [false, true] {
                 // existed: no old version, an unreadable one (binary), or a readable one
                 for existed in [false, true] {
@@ -1428,16 +2249,35 @@ fn windowed_helpers_match_on_many_inputs() {
     }
     // replace_generated: changes (old, new), a diff of some of their headers (a type change prints two), stats for some
     let pairs: Vec<(Option<&str>, Option<&str>)> = vec![
-        (Some("a.py"), Some("a.py")), (None, Some("n.py")), (Some("o.py"), None), (Some("old.py"), Some("new.py")),
-        (Some("t.lock"), Some("t.lock")), (Some("odd dir/x"), Some("odd dir/x")), (Some("y.lock"), None), (Some("a.py"), Some("a.py")),
+        (Some("a.py"), Some("a.py")),
+        (None, Some("n.py")),
+        (Some("o.py"), None),
+        (Some("old.py"), Some("new.py")),
+        (Some("t.lock"), Some("t.lock")),
+        (Some("odd dir/x"), Some("odd dir/x")),
+        (Some("y.lock"), None),
+        (Some("a.py"), Some("a.py")),
     ];
-    let headers = ["diff --git a/a.py b/a.py", "diff --git a/n.py b/n.py", "diff --git a/o.py b/o.py", "diff --git a/old.py b/new.py",
-        "diff --git a/t.lock b/t.lock", "diff --git a/odd dir/x b/odd dir/x", "diff --git a/y.lock b/y.lock", "diff --git a/zzz b/zzz"];
-    let mut replaces: Vec<(String, Vec<(usize, (usize, usize))>)> = Vec::new();
+    let headers = [
+        "diff --git a/a.py b/a.py",
+        "diff --git a/n.py b/n.py",
+        "diff --git a/o.py b/o.py",
+        "diff --git a/old.py b/new.py",
+        "diff --git a/t.lock b/t.lock",
+        "diff --git a/odd dir/x b/odd dir/x",
+        "diff --git a/y.lock b/y.lock",
+        "diff --git a/zzz b/zzz",
+    ];
+    type DiffStats = Vec<(usize, (usize, usize))>;
+    let mut replaces: Vec<(String, DiffStats)> = Vec::new();
     {
         let mut q = Lcg(21);
         for _ in 0..120 {
-            let mut diff = if q.next(4) == 0 { "preamble\n".to_string() } else { String::new() };
+            let mut diff = if q.next(4) == 0 {
+                "preamble\n".to_string()
+            } else {
+                String::new()
+            };
             for _ in 0..q.next(9) {
                 diff += &format!("{}\nindex 1..2\n+x\n", headers[q.next(headers.len() as u64) as usize]);
             }
@@ -1453,40 +2293,106 @@ fn windowed_helpers_match_on_many_inputs() {
     let diffs: Vec<String> = (0..200)
         .map(|_| {
             (0..r.next(8))
-                .map(|_| r.pick(&["@@ -1,2 +3,4 @@ def f():", "@@ -5 +6 @@", "@@ -0,0 +1 @@ ctx", "@@ -4,3 +9,0 @@", "@@ -4 +0,0 @@", "@@ -١٢ +٣,٠ @@", "-old", "+new", " ctx", "@@ -2 +7,2 @@x"]).to_string() + "\n")
+                .map(|_| {
+                    r.pick(&[
+                        "@@ -1,2 +3,4 @@ def f():",
+                        "@@ -5 +6 @@",
+                        "@@ -0,0 +1 @@ ctx",
+                        "@@ -4,3 +9,0 @@",
+                        "@@ -4 +0,0 @@",
+                        "@@ -١٢ +٣,٠ @@",
+                        "-old",
+                        "+new",
+                        " ctx",
+                        "@@ -2 +7,2 @@x",
+                    ])
+                    .to_string()
+                        + "\n"
+                })
                 .collect()
         })
         .collect();
     let texts: Vec<String> = (0..120)
         .map(|_| {
             let n = r.next(90) as usize;
-            let text: String = (0..n).map(|_| format!("{}{}", r.pick(&["row", "def f():", "class A:", "    async def g():", "int main(int a) {", "ABC = 1", "\u{c}", "é", "x\r", "fn z() {", "export const AB_C = 2;", ""]), r.pick(&["\n", "\r\n"]))).collect();
-            if r.next(3) == 0 { text.trim_end().to_string() } else { text }
+            let text: String = (0..n)
+                .map(|_| {
+                    format!(
+                        "{}{}",
+                        r.pick(&[
+                            "row",
+                            "def f():",
+                            "class A:",
+                            "    async def g():",
+                            "int main(int a) {",
+                            "ABC = 1",
+                            "\u{c}",
+                            "é",
+                            "x\r",
+                            "fn z() {",
+                            "export const AB_C = 2;",
+                            ""
+                        ]),
+                        r.pick(&["\n", "\r\n"])
+                    )
+                })
+                .collect();
+            if r.next(3) == 0 {
+                text.trim_end().to_string()
+            } else {
+                text
+            }
         })
         .collect();
     let mut cases: Vec<(String, Vec<u64>, i64)> = Vec::new(); // (path, points, width)
-    for i in 0..texts.len() {
-        let n = texts[i].split('\n').count() as u64;
-        cases.push((if i % 2 == 0 { "m.py" } else { "m.js" }.to_string(), (0..r.next(5)).map(|_| r.next(n + 6)).collect(), r.next(12) as i64));
+    for (i, text) in texts.iter().enumerate() {
+        let n = text.split('\n').count() as u64;
+        cases.push((
+            if i % 2 == 0 { "m.py" } else { "m.js" }.to_string(),
+            (0..r.next(5)).map(|_| r.next(n + 6)).collect(),
+            r.next(12) as i64,
+        ));
     }
     let mut calls: Vec<(&str, Value)> = vec![
         ("cut_line_each", json!([long])),
         ("generated_kind_each", json!([paths_texts])),
         ("change_counts_each", json!([diffs])),
     ];
-    calls.extend(replaces.iter().map(|(d, st)| ("replace_generated", json!([d, pairs, st.iter().map(|(i, (a, b))| json!([i, [a, b]])).collect::<Vec<_>>()]))));
+    calls.extend(replaces.iter().map(|(d, st)| {
+        (
+            "replace_generated",
+            json!([
+                d,
+                pairs,
+                st.iter().map(|(i, (a, b))| json!([i, [a, b]])).collect::<Vec<_>>()
+            ]),
+        )
+    }));
     calls.extend(diffs.iter().map(|d| ("new_points", json!([d]))));
     calls.extend(texts.iter().map(|t| ("line_rows", json!([t]))));
     calls.extend(texts.iter().map(|t| ("cut_long_lines", json!([t]))));
-    let rows_of = |t: &String| context::line_rows(t).into_iter().map(context::cut_line).collect::<Vec<_>>();
-    calls.extend(texts.iter().zip(&cases).map(|(t, (p, pts, w))| ("changed_windows", json!([p, rows_of(t), pts, w]))));
+    let rows_of = |t: &String| {
+        context::line_rows(t)
+            .into_iter()
+            .map(context::cut_line)
+            .collect::<Vec<_>>()
+    };
+    calls.extend(
+        texts
+            .iter()
+            .zip(&cases)
+            .map(|(t, (p, pts, w))| ("changed_windows", json!([p, rows_of(t), pts, w]))),
+    );
     let want = oracle(&calls);
     let mut got = vec![
         json!({"ok": long.iter().map(|l| context::cut_line(l)).collect::<Vec<_>>()}),
         json!({"ok": paths_texts.iter().map(|(p, t, b, d, e)| context::generated_kind(p, t.as_deref(), b.as_deref(), *d, *e)).collect::<Vec<_>>()}),
         json!({"ok": diffs.iter().map(|d| context::change_counts(d)).collect::<Vec<_>>()}),
     ];
-    let rust_pairs: Vec<context::Pair> = pairs.iter().map(|(o, n)| (o.map(str::to_string), n.map(str::to_string))).collect();
+    let rust_pairs: Vec<context::Pair> = pairs
+        .iter()
+        .map(|(o, n)| (o.map(str::to_string), n.map(str::to_string)))
+        .collect();
     got.extend(replaces.iter().map(|(d, st)| {
         let (out, matched) = context::replace_generated(d, &rust_pairs, &st.iter().copied().collect());
         json!({"ok": [out, matched]})
@@ -1494,9 +2400,17 @@ fn windowed_helpers_match_on_many_inputs() {
     got.extend(diffs.iter().map(|d| json!({"ok": context::new_points(d)})));
     got.extend(texts.iter().map(|t| json!({"ok": context::line_rows(t)})));
     got.extend(texts.iter().map(|t| json!({"ok": context::cut_long_lines(t)})));
-    got.extend(texts.iter().zip(&cases).map(|(t, (p, pts, w))| json!({"ok": context::changed_windows(p, &rows_of(t), &pts.iter().copied().collect(), *w)})));
+    got.extend(texts.iter().zip(&cases).map(
+        |(t, (p, pts, w))| json!({"ok": context::changed_windows(p, &rows_of(t), &pts.iter().copied().collect(), *w)}),
+    ));
     for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-        assert_eq!(g, w, "call {i}: {} {}", calls[i].0, calls[i].1.to_string().chars().take(300).collect::<String>());
+        assert_eq!(
+            g,
+            w,
+            "call {i}: {} {}",
+            calls[i].0,
+            calls[i].1.to_string().chars().take(300).collect::<String>()
+        );
     }
 }
 
@@ -1505,7 +2419,12 @@ fn windowed_helpers_match_on_many_inputs() {
 
 fn history() -> (PathBuf, Vec<(String, Vec<String>)>) {
     let repo = root();
-    let out = Command::new("git").arg("-C").arg(&repo).args(["rev-list", "--parents", "--max-count=150", "--all"]).output().unwrap();
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["rev-list", "--parents", "--max-count=150", "--all"])
+        .output()
+        .unwrap();
     let commits = String::from_utf8(out.stdout)
         .unwrap()
         .lines()
@@ -1522,7 +2441,13 @@ fn history_cases(limit: usize, budgets: &[i64]) -> Vec<(PathBuf, String, String,
     let mut cases = Vec::new();
     let mut add = |b: &str, h: &str, pr: Option<&str>| {
         for &budget in budgets {
-            cases.push((repo.clone(), b.to_string(), h.to_string(), pr.map(str::to_string), budget));
+            cases.push((
+                repo.clone(),
+                b.to_string(),
+                h.to_string(),
+                pr.map(str::to_string),
+                budget,
+            ));
         }
     };
     let mut merges = 0;
@@ -1547,12 +2472,27 @@ fn history_cases(limit: usize, budgets: &[i64]) -> Vec<(PathBuf, String, String,
 fn history_subset_is_identical() {
     // the first few small commits of HEAD's history (and a merge), so a debug build stays quick
     let repo = root();
-    let out = Command::new("git").arg("-C").arg(&repo).args(["rev-list", "--parents", "--max-count=60", "HEAD"]).output().unwrap();
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["rev-list", "--parents", "--max-count=60", "HEAD"])
+        .output()
+        .unwrap();
     let small = |b: &str, h: &str| {
-        let stat = Command::new("git").arg("-C").arg(&repo).args(["diff", "--numstat", &format!("{b}...{h}")]).output().unwrap();
+        let stat = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["diff", "--numstat", &format!("{b}...{h}")])
+            .output()
+            .unwrap();
         let lines: i64 = String::from_utf8_lossy(&stat.stdout)
             .lines()
-            .map(|l| l.split('\t').take(2).map(|n| n.parse::<i64>().unwrap_or(1000)).sum::<i64>())
+            .map(|l| {
+                l.split('\t')
+                    .take(2)
+                    .map(|n| n.parse::<i64>().unwrap_or(1000))
+                    .sum::<i64>()
+            })
             .sum();
         lines <= 150
     };
@@ -1568,12 +2508,21 @@ fn history_subset_is_identical() {
         }
         for (k, p) in sides.iter().enumerate() {
             let pr = PRS[(plain + merges + k) % PRS.len()].map(str::to_string);
-            cases.push((repo.clone(), p.to_string(), c.to_string(), pr, if k == 0 { context::BUDGET } else { 3000 }));
+            cases.push((
+                repo.clone(),
+                p.to_string(),
+                c.to_string(),
+                pr,
+                if k == 0 { context::BUDGET } else { 3000 },
+            ));
         }
         if parents.len() > 1 { merges += 1 } else { plain += 1 }
     }
-    assert!(merges == 1 && plain == 3, "{merges} merge(s), {plain} commit(s): this test needs the repository's \
-             history (a full clone, or fetch-depth: 0 in CI)");
+    assert!(
+        merges == 1 && plain == 3,
+        "{merges} merge(s), {plain} commit(s): this test needs the repository's \
+             history (a full clone, or fetch-depth: 0 in CI)"
+    );
     same_builds(&cases);
     // the same commits in windowed and auto modes: this repository's changed files are mostly over 16 KB
     same_builds_mode(&cases, Some(("windowed", context::CHANGED_WINDOW)));

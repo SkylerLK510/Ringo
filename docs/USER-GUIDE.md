@@ -41,12 +41,12 @@ add a dark mode switch to the settings page
 - The agent remembers the conversation, so you can follow up with "now add a test for it" or "why did you do that?".
   `/clear` starts a new conversation.
 - A long conversation costs more with every call, because the agent reads all of it again each time, though mostly
-  from the provider's cache at a fraction of the price. Once it passes 64,000 tokens (Claude; Codex compacts itself
-  there first), the next turn starts fresh from Ringo's own record of it instead: your messages word for word, each
+  from the provider's cache at a fraction of the price. When it grows long (`/compaction` chooses when; by default
+  Ringo decides from what it costs), the next turn starts fresh from Ringo's own record of it instead: your messages word for word, each
   reply, the steps taken, the files changed and the change itself. No extra call writes it, and the turn's log says
-  when it happens. Within one turn, Codex also compacts at a 64,000-token context threshold; Claude uses its
-  minimum 100,000-token window, minus its own output reserve and compaction headroom. Your explicit native
-  overrides take precedence. `/compact` compacts any agent with zero model calls (starting a fresh thread from Ringo's ground-truth handoff; `/compact llm` runs Claude's native summary), `/handoff @AGENT` hands the conversation over to another agent with full context at zero model cost, and `/context` shows live fill, cache warmth, adaptive next-turn status, and session savings.
+  when it happens. Within one turn, the agents' own compaction is held off, since Ringo's record replaces it,
+  unless `/compaction` names a window, which they then compact within. Your explicit native overrides (Claude's
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `DISABLE_AUTO_COMPACT`, Codex's `model_auto_compact_token_limit`) take precedence. `/compact` compacts any agent with zero model calls (starting a fresh thread from Ringo's ground-truth handoff; `/compact llm` runs Claude's native summary), `/handoff @AGENT` hands the conversation over to another agent with full context at zero model cost, and `/context` shows live fill, cache warmth, adaptive next-turn status, and session savings.
 - `/use [NAME] [TASK]` (also `/skills` or `/workflows`) auto-discovers your existing Claude Code skills (`.claude/skills`), commands (`.claude/commands`), agents (`.claude/agents`), and Codex skills (`.codex/skills`)—both project-local and user-home—and lets you run any of them on any connected subscription (e.g. `/use @codex my-claude-skill fix auth`).
 - To give every Claude turn your own rules (how you push, what never to do), write them in `rules.md` in Ringo's
   state folder (`~/.local/share/ringo/rules.md`). Keep it short: every line is read on every call.
@@ -108,7 +108,8 @@ agent's settings.
 
 Shift-Tab cycles the modes, `/mode ask|auto|read` sets one, and `/auto` turns auto on (never off: `/mode ask` does). A new mode
 applies to the turns started after it and is remembered for next time. Codex cannot stop to ask, so in `ask` mode it
-changes files in this folder but has no network.
+changes files in this folder but has no network. Grok runs only as `@grok!` in `auto` mode. Its tools run
+with automatic approval inside the job's worktree.
 
 ## Choose how hard agents think
 
@@ -368,23 +369,34 @@ after every turn, so a crash loses at most the turn it cut short.
 |---|---|
 | `/setup` | connect, re-sign in, or remove an agent |
 | `/connect [NAME\|web yes\|no]` | manage connected services (GitHub, Git, ClickUp...) and web access yes/no |
-| `/doctor` | check connected subscriptions, subscription-only billing hygiene, and Python/git readiness (also `/status`) |
-| `/update` | update the agents that are out of date, with no tokens; `/update auto on` does it when Ringo opens. If you use releases, it also checks whether the pipelines' release is behind this Ringo |
+| `/doctor` | check connected subscriptions, subscription-only billing hygiene, and Python/git readiness |
+| `/status` | alias for `/doctor` |
+| `/env [COMMAND]` | manage workspace targets and select prompt context. Agent processes run in the local project or job worktree |
+| `/dev` | toggle prompt-assembly diagnostics |
+| `/update` | update the agents that are out of date, with no tokens; `/update auto on` installs only tested versions with a version-pinned package manager when Ringo opens. If you use releases, it also checks whether the pipelines' release is behind this Ringo |
 | `/update check` | re-check Ringo, connected agents, and pipelines for updates right now |
 | `/update status` | show current Ringo and connected agent versions and update status |
 | `/update approve` | move the pipelines to the release `/update` checked |
-
 | `/restart` | start the updated Ringo: it updates itself in the background and says when this applies it (quitting applies it too); the conversations go on |
 | `/tier NAME` | how hard agents think: quick, standard, deep or ultra (above) |
+| `/compaction [CHOICE]` | when a long conversation starts fresh from Ringo's record: `adaptive` (the default), a window as Claude offers one (`200k`, `400k`, `600k`, `800k`, `1m`, or any size between), or `off`. Alone, it shows the rule in use. Saved for next time |
 | `/usage` | what you have used, and how much of your plans is left |
 | `/theme NAME` | colours: siamese, siamese-light, pink, midnight or mono |
-| `/quit` | leave |
+| `/quit` | leave. If jobs or task checks are active, use `/quit --force` to confirm stopping them |
 
-Long conversations start fresh from Ringo's record once an agent's window passes 64k (Codex compacts itself at 64k,
-so by default its thread goes on: a fresh start was found to cost more plan credits than it saves). Set `RINGO_CONTEXT=adaptive` before starting Ringo to try a cost-based rule instead, `RINGO_CONTEXT=off` to never
-start an existing conversation fresh on its own; unset is the default, which only logs what the adaptive rule would
-have done (`ctx ... (shadow)`). Adaptive is experimental and no saving is claimed for it yet; see
-[One conversation](SHELL.md#one-conversation-and-a-fresh-start-past-64k).
+Long conversations start fresh from Ringo's record between turns, and `/compaction` chooses when:
+
+- `adaptive`, the default: Ringo's cost model starts one fresh when that saves more than the record costs, and soon
+  after the provider's cache has gone cold. Until it has measured an agent, a conversation past 160k starts fresh.
+- a window, as Claude Code offers one: `200k`, `400k`, `600k`, `800k` or `1m`, or any size between (`350k`). A
+  conversation past four fifths of it starts fresh (160k for 200k, 800k for 1m), and the agents are told the window
+  too, so a single turn that outgrows it is compacted by the agent within it. An agent caps a window larger than its
+  model's: Claude's `1m` needs a long-context model, such as `/model opus[1m]`.
+- `off`: Ringo never starts an existing conversation fresh on its own, and each agent compacts on its own.
+
+The choice applies from the next turn and is kept for the next shell; `/context` shows it beside each agent's fill.
+`RINGO_CONTEXT=adaptive|static|off`, set before starting Ringo, overrides the saved choice for that shell. See
+[One conversation](SHELL.md#one-conversation-and-a-fresh-start).
 
 When a newer Ringo is there, the top line says so until you have it: `↑ update ready · /restart` when Ringo has
 built it for you, or `↑ update available · /update` when your copy is one you update yourself, and `/update` then

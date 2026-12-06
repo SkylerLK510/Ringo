@@ -11,36 +11,65 @@ use std::path::Path;
 
 /// Unambiguous external service / MCP keywords that almost never collide with ordinary coding terms.
 const UNAMBIGUOUS_CONNECTORS: [&str; 12] = [
-    "jira", "confluence", "atlassian", "clickup", "gmail", "gdrive",
-    "notion", "figma", "datadog", "intercom", "connector", "mcp",
+    "jira",
+    "confluence",
+    "atlassian",
+    "clickup",
+    "gmail",
+    "gdrive",
+    "notion",
+    "figma",
+    "datadog",
+    "intercom",
+    "connector",
+    "mcp",
 ];
 
 /// Everyday English / CS words that can refer to either an external connector or ordinary code/math.
-const AMBIGUOUS_CONNECTORS: [&str; 6] = [
-    "email", "emails", "inbox", "calendar", "slack", "linear",
-];
+const AMBIGUOUS_CONNECTORS: [&str; 6] = ["email", "emails", "inbox", "calendar", "slack", "linear"];
 
-const CONNECTOR_PHRASES: [&str; 4] = [
-    "google drive", "my drive", "google doc", "google docs",
-];
+const CONNECTOR_PHRASES: [&str; 4] = ["google drive", "my drive", "google doc", "google docs"];
 
 /// Multi-word coding/math/UI phrases where an ambiguous connector word is clearly NOT an MCP call.
 const CODE_PHRASE_EXCLUSIONS: [&str; 32] = [
-    "linear regression", "linear interpolation", "linear search", "linear time",
-    "linear algebra", "linear scan", "linear gradient", "linear equation",
-    "linear model", "linear scale", "linear backoff", "linear probing",
-    "email validation", "email validator", "email regex", "email field",
-    "email address", "email addresses", "email column", "email template",
-    "email format", "email parser", "email input",
-    "calendar component", "calendar widget", "calendar picker", "calendar view",
-    "calendar date", "calendar year", "calendar grid",
-    "slack time", "slack variable",
+    "linear regression",
+    "linear interpolation",
+    "linear search",
+    "linear time",
+    "linear algebra",
+    "linear scan",
+    "linear gradient",
+    "linear equation",
+    "linear model",
+    "linear scale",
+    "linear backoff",
+    "linear probing",
+    "email validation",
+    "email validator",
+    "email regex",
+    "email field",
+    "email address",
+    "email addresses",
+    "email column",
+    "email template",
+    "email format",
+    "email parser",
+    "email input",
+    "calendar component",
+    "calendar widget",
+    "calendar picker",
+    "calendar view",
+    "calendar date",
+    "calendar year",
+    "calendar grid",
+    "slack time",
+    "slack variable",
 ];
 
 /// File extensions that indicate a token is a source/config filename rather than a service or agent name.
 const CODE_EXTENSIONS: [&str; 18] = [
-    ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".kt",
-    ".c", ".cc", ".cpp", ".h", ".hpp", ".rb", ".toml", ".json", ".yaml",
+    ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp", ".rb",
+    ".toml", ".json", ".yaml",
 ];
 
 /// Exact byte breakdown of the instructions Ringo appended into an agent's cached base prefix.
@@ -128,7 +157,11 @@ fn is_code_token(raw: &str) -> bool {
     if trimmed.starts_with('`') && trimmed.ends_with('`') && trimmed.len() >= 2 {
         return true;
     }
-    if trimmed.starts_with("--") || (trimmed.starts_with('-') && trimmed.len() > 1 && trimmed.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic())) {
+    if trimmed.starts_with("--")
+        || (trimmed.starts_with('-')
+            && trimmed.len() > 1
+            && trimmed.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic()))
+    {
         return true;
     }
     if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("::") {
@@ -201,15 +234,16 @@ pub fn names_connector_smart(task: &str, paused: &[String], configured_mcps: &[S
     }
 
     // 1. Unambiguous service/MCP names always match (unless paused).
-    if words.iter().any(|w| UNAMBIGUOUS_CONNECTORS.contains(&w.as_str()) && !is_paused(w)) {
+    if words
+        .iter()
+        .any(|w| UNAMBIGUOUS_CONNECTORS.contains(&w.as_str()) && !is_paused(w))
+    {
         return true;
     }
 
     // 2. Multi-word connector phrases ("google drive", "google docs", etc.).
     if CONNECTOR_PHRASES.iter().any(|p| {
-        !is_paused("gdrive")
-            && !is_paused("google")
-            && words.windows(2).any(|w| format!("{} {}", w[0], w[1]) == *p)
+        !is_paused("gdrive") && !is_paused("google") && words.windows(2).any(|w| format!("{} {}", w[0], w[1]) == *p)
     }) {
         return true;
     }
@@ -233,8 +267,12 @@ pub fn names_connector_smart(task: &str, paused: &[String], configured_mcps: &[S
         }
         let next_pair = words.get(i + 1).map(|n| format!("{w} {n}"));
         let prev_pair = i.checked_sub(1).and_then(|p| words.get(p)).map(|p| format!("{p} {w}"));
-        let excluded = next_pair.as_deref().is_some_and(|pair| CODE_PHRASE_EXCLUSIONS.contains(&pair))
-            || prev_pair.as_deref().is_some_and(|pair| CODE_PHRASE_EXCLUSIONS.contains(&pair));
+        let excluded = next_pair
+            .as_deref()
+            .is_some_and(|pair| CODE_PHRASE_EXCLUSIONS.contains(&pair))
+            || prev_pair
+                .as_deref()
+                .is_some_and(|pair| CODE_PHRASE_EXCLUSIONS.contains(&pair));
         if !excluded {
             return true;
         }
@@ -313,9 +351,21 @@ mod tests {
         assert!(names_connector_smart("check my inbox", &[], &[]));
 
         // Ordinary coding/math/UI phrases do NOT falsely bust safe mode & cache
-        assert!(!names_connector_smart("use linear interpolation for the chart", &[], &[]));
-        assert!(!names_connector_smart("implement linear regression in python", &[], &[]));
-        assert!(!names_connector_smart("fix the email validation regex in auth.rs", &[], &[]));
+        assert!(!names_connector_smart(
+            "use linear interpolation for the chart",
+            &[],
+            &[]
+        ));
+        assert!(!names_connector_smart(
+            "implement linear regression in python",
+            &[],
+            &[]
+        ));
+        assert!(!names_connector_smart(
+            "fix the email validation regex in auth.rs",
+            &[],
+            &[]
+        ));
         assert!(!names_connector_smart("build a calendar picker component", &[], &[]));
         assert!(!names_connector_smart("compute slack time in the scheduler", &[], &[]));
         assert!(!names_connector_smart("refactor the email_parser module", &[], &[]));
@@ -323,10 +373,18 @@ mod tests {
         assert!(!names_connector_smart("fix `linear` and `slack` constants", &[], &[]));
 
         // Paused connectors stay suppressed
-        assert!(!names_connector_smart("what is in my Jira sprint?", &["jira".into()], &[]));
+        assert!(!names_connector_smart(
+            "what is in my Jira sprint?",
+            &["jira".into()],
+            &[]
+        ));
 
         // Custom configured MCP server triggers naturally
-        assert!(names_connector_smart("query supabase for active users", &[], &["supabase".into()]));
+        assert!(names_connector_smart(
+            "query supabase for active users",
+            &[],
+            &["supabase".into()]
+        ));
     }
 
     #[test]
@@ -368,7 +426,10 @@ mod tests {
             ..Default::default()
         };
         let hint = heavy.heavy_doc_hint().unwrap();
-        assert!(hint.contains("AGENTS.md (+@imports)") && hint.contains("5.0k"), "{hint}");
+        assert!(
+            hint.contains("AGENTS.md (+@imports)") && hint.contains("5.0k"),
+            "{hint}"
+        );
     }
 
     #[test]
@@ -376,13 +437,13 @@ mod tests {
         let out = compose_codex_developer_instructions(
             Some(b"Always run cargo test.\n"),
             Some(b"You are a Rust specialist."),
-            Some("\n\n[Active Workspace Target: staging (ssh://host:/srv)]"),
+            Some("\n\n[Workspace context: staging (ssh://host:/srv)]"),
             Some("Ringo launched this conversation."),
         )
         .unwrap();
         assert!(out.contains("Always run cargo test."));
         assert!(out.contains("You are a Rust specialist."));
-        assert!(out.contains("[Active Workspace Target: staging (ssh://host:/srv)]"));
+        assert!(out.contains("[Workspace context: staging (ssh://host:/srv)]"));
         assert!(out.contains("Ringo launched this conversation."));
     }
 }

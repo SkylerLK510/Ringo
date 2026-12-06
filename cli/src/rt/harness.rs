@@ -10,12 +10,12 @@
 //! are 128-bit, and a sum past that is an error.
 
 use super::backends::{self, Isolated, Snapshot};
-use super::pyjson::{Decoder, JsonFail};
 use super::py::{self, Num};
-use super::{pyjson, Error, Exc, Result};
+use super::pyjson::{Decoder, JsonFail};
+use super::{Error, Exc, Result, pyjson};
+use super::{pipelines, terminal};
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
-use super::{pipelines, terminal};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -49,7 +49,8 @@ pub const WEIGHT_KEYS: [&str; 4] = ["input", "cache_read", "cache_write", "outpu
 /// (unit, divisor), in report order.
 pub const WEIGHT_UNITS: [(&str, i128); 2] = [("codex_credits", 4_000_000), ("claude_weighted_tokens", 20)];
 /// Quarter-credits per million tokens, in WEIGHT_KEYS order (docs/EXPERIMENTS.md "Cost").
-pub const CODEX_CREDITS: [(&str, [i128; 4]); 2] = [("gpt-6.1-sol", [200, 10, 200, 1000]), ("gpt-6-luna", [10, 1, 10, 50])];
+pub const CODEX_CREDITS: [(&str, [i128; 4]); 2] =
+    [("gpt-6.1-sol", [200, 10, 200, 1000]), ("gpt-6-luna", [10, 1, 10, 50])];
 /// Twentieths: 1 / 0.05 / 2.0 / 5.
 pub const CLAUDE_WEIGHTS: [i128; 4] = [20, 1, 40, 100];
 // A sum at or past 2^127 is unknown in both runtimes: Python compares against WEIGHT_LIMIT, here checked
@@ -82,7 +83,11 @@ pub fn billing(backend: &str) -> &'static str {
 }
 
 /// (unit or None for a surface without weights, integer units or None when unknown, unknown-model label or None).
-pub fn weigh(surface: &str, model: Option<&Value>, usage: Option<&Value>) -> (Option<&'static str>, Option<i128>, Option<String>) {
+pub fn weigh(
+    surface: &str,
+    model: Option<&Value>,
+    usage: Option<&Value>,
+) -> (Option<&'static str>, Option<i128>, Option<String>) {
     let (unit, rates, unknown): (&'static str, Option<[i128; 4]>, Option<String>) = match surface {
         "cli:claude" => ("claude_weighted_tokens", Some(CLAUDE_WEIGHTS), None),
         "cli:codex" => {
@@ -91,7 +96,11 @@ pub fn weigh(surface: &str, model: Option<&Value>, usage: Option<&Value>) -> (Op
                 _ => None,
             };
             let rates = name.and_then(|n| CODEX_CREDITS.iter().find(|(m, _)| *m == n).map(|(_, r)| *r));
-            let unknown = if rates.is_some() { None } else { Some(name.filter(|n| !n.is_empty()).unwrap_or("(not named)").to_string()) };
+            let unknown = if rates.is_some() {
+                None
+            } else {
+                Some(name.filter(|n| !n.is_empty()).unwrap_or("(not named)").to_string())
+            };
             ("codex_credits", rates, unknown)
         }
         _ => return (None, None, None),
@@ -99,11 +108,17 @@ pub fn weigh(surface: &str, model: Option<&Value>, usage: Option<&Value>) -> (Op
     let counts = match usage {
         Some(Value::Object(m)) => {
             let c: Vec<Option<i128>> = WEIGHT_KEYS.iter().map(|k| nonneg_int(m.get(*k))).collect();
-            if c.iter().all(Option::is_some) { Some(c.into_iter().flatten().collect::<Vec<i128>>()) } else { None }
+            if c.iter().all(Option::is_some) {
+                Some(c.into_iter().flatten().collect::<Vec<i128>>())
+            } else {
+                None
+            }
         }
         _ => None,
     };
-    let (Some(rates), Some(counts)) = (rates, counts) else { return (Some(unit), None, unknown) };
+    let (Some(rates), Some(counts)) = (rates, counts) else {
+        return (Some(unit), None, unknown);
+    };
     let mut units: Option<i128> = Some(0);
     for (r, c) in rates.iter().zip(counts) {
         units = units.and_then(|u| r.checked_mul(c).and_then(|x| u.checked_add(x)));
@@ -113,11 +128,38 @@ pub fn weigh(surface: &str, model: Option<&Value>, usage: Option<&Value>) -> (Op
 
 /// The whole weights table, for the parity test.
 pub fn weights_table() -> Value {
-    let rates = |r: &[i128; 4]| Value::Object(WEIGHT_KEYS.iter().zip(r).map(|(k, v)| ((*k).to_string(), Value::from(v.to_string().parse::<i64>().unwrap_or(0)))).collect());
+    let rates = |r: &[i128; 4]| {
+        Value::Object(
+            WEIGHT_KEYS
+                .iter()
+                .zip(r)
+                .map(|(k, v)| ((*k).to_string(), Value::from(v.to_string().parse::<i64>().unwrap_or(0))))
+                .collect(),
+        )
+    };
     let mut m = Map::new();
-    m.insert("keys".into(), Value::Array(WEIGHT_KEYS.iter().map(|k| Value::String((*k).into())).collect()));
-    m.insert("units".into(), Value::Object(WEIGHT_UNITS.iter().map(|(u, d)| ((*u).to_string(), Value::from(*d as i64))).collect()));
-    m.insert("codex_credits".into(), Value::Object(CODEX_CREDITS.iter().map(|(n, r)| ((*n).to_string(), rates(r))).collect()));
+    m.insert(
+        "keys".into(),
+        Value::Array(WEIGHT_KEYS.iter().map(|k| Value::String((*k).into())).collect()),
+    );
+    m.insert(
+        "units".into(),
+        Value::Object(
+            WEIGHT_UNITS
+                .iter()
+                .map(|(u, d)| ((*u).to_string(), Value::from(*d as i64)))
+                .collect(),
+        ),
+    );
+    m.insert(
+        "codex_credits".into(),
+        Value::Object(
+            CODEX_CREDITS
+                .iter()
+                .map(|(n, r)| ((*n).to_string(), rates(r)))
+                .collect(),
+        ),
+    );
     m.insert("claude".into(), rates(&CLAUDE_WEIGHTS));
     m.insert("limit".into(), Value::String((1u128 << 127).to_string()));
     Value::Object(m)
@@ -316,8 +358,19 @@ impl Event {
     pub fn wait(&self, timeout: Option<Duration>) -> bool {
         let guard = lock(&self.0.0);
         match timeout {
-            None => *self.0.1.wait_while(guard, |set| !*set).unwrap_or_else(|e| e.into_inner()),
-            Some(t) => *self.0.1.wait_timeout_while(guard, t, |set| !*set).unwrap_or_else(|e| e.into_inner()).0,
+            None => *self
+                .0
+                .1
+                .wait_while(guard, |set| !*set)
+                .unwrap_or_else(|e| e.into_inner()),
+            Some(t) => {
+                *self
+                    .0
+                    .1
+                    .wait_timeout_while(guard, t, |set| !*set)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            }
         }
     }
 }
@@ -340,7 +393,10 @@ impl Backend {
     pub fn to_value(&self) -> Value {
         let mut m = Map::new();
         m.insert("name".into(), Value::String(self.name.clone()));
-        m.insert("argv".into(), Value::Array(self.argv.iter().cloned().map(Value::String).collect()));
+        m.insert(
+            "argv".into(),
+            Value::Array(self.argv.iter().cloned().map(Value::String).collect()),
+        );
         m.insert("style".into(), Value::String(self.style.clone()));
         if let Some(b) = self.subscription_auth {
             m.insert("subscription_auth".into(), Value::Bool(b));
@@ -349,7 +405,10 @@ impl Backend {
             m.insert("lean".into(), Value::Bool(b));
         }
         if let Some(t) = &self.tools {
-            m.insert("tools".into(), Value::Array(t.iter().cloned().map(Value::String).collect()));
+            m.insert(
+                "tools".into(),
+                Value::Array(t.iter().cloned().map(Value::String).collect()),
+            );
         }
         Value::Object(m)
     }
@@ -380,7 +439,9 @@ pub fn claude_usage(reply: &Map<String, Value>) -> Map<String, Value> {
     };
     // A field that holds a count (`type(value) is int and value >= 0`), read off the number's text.
     let count = |key: &str| match u.get(key) {
-        Some(v @ Value::Number(n)) if !py::is_float_text(n.as_str()) && (!n.as_str().starts_with('-') || n.as_str() == "-0") => {
+        Some(v @ Value::Number(n))
+            if !py::is_float_text(n.as_str()) && (!n.as_str().starts_with('-') || n.as_str() == "-0") =>
+        {
             Some(v)
         }
         _ => None,
@@ -397,17 +458,25 @@ pub fn claude_usage(reply: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
     if count("input_tokens").is_some() || count("output_tokens").is_some() {
         // an absent cache count is zero; a present but invalid one stays unknown, so a token cap cannot pass it
-        for (field, key) in [("cache_write", "cache_creation_input_tokens"), ("cache_read", "cache_read_input_tokens")] {
+        for (field, key) in [
+            ("cache_write", "cache_creation_input_tokens"),
+            ("cache_read", "cache_read_input_tokens"),
+        ] {
             if !u.contains_key(key) || count(key).is_some() {
                 out.insert(field.into(), tokens(key));
             }
         }
     }
-    out.insert("cost_usd".into(), reply.get("total_cost_usd").cloned().unwrap_or(Value::Null));
+    out.insert(
+        "cost_usd".into(),
+        reply.get("total_cost_usd").cloned().unwrap_or(Value::Null),
+    );
     out.insert("models".into(), Value::Array(models));
     if count("input_tokens").is_some() || count("output_tokens").is_some() {
         for (field, key) in [("input", "input_tokens"), ("output", "output_tokens")] {
-            if let Some(n) = count(key) { out.insert(field.into(), n.clone()); }
+            if let Some(n) = count(key) {
+                out.insert(field.into(), n.clone());
+            }
         }
     }
     out
@@ -481,9 +550,11 @@ pub fn shlex_split(s: &str, escape: Option<char>) -> Result<Vec<String>> {
                     None => return Err(Error::value("No escaped character")),
                     Some(c) => {
                         if let St::Quote(q) = escaped
-                            && c != e && c != q {
-                                token.push(e);
-                            }
+                            && c != e
+                            && c != q
+                        {
+                            token.push(e);
+                        }
                         token.push(c);
                         state = escaped;
                     }
@@ -530,8 +601,13 @@ pub fn preset(spec: &str) -> (&str, Option<Map<String, Value>>) {
         return (spec, None);
     };
     let (model, effort) = chosen.split_once('/').unwrap_or((chosen, ""));
-    let opts = [("model", model), ("effort", effort)].into_iter().filter(|(_, v)| !v.is_empty());
-    (name, Some(opts.map(|(k, v)| (k.to_string(), Value::String(v.into()))).collect()))
+    let opts = [("model", model), ("effort", effort)]
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty());
+    (
+        name,
+        Some(opts.map(|(k, v)| (k.to_string(), Value::String(v.into()))).collect()),
+    )
 }
 
 /// `chosen(argv)`: the (model, effort) a command line asks for: its last --model value and its last Codex
@@ -544,7 +620,8 @@ pub fn chosen(argv: &[String]) -> (Option<String>, Option<String>) {
             model = Some(argv[k + 1].clone());
         } else if let Some(m) = arg.strip_prefix("--model=") {
             model = Some(m.to_string());
-        } else if k > 0 && argv[k - 1] == "-c"
+        } else if k > 0
+            && argv[k - 1] == "-c"
             && let Some(rest) = arg.strip_prefix("model_reasoning_effort=")
         {
             // the pattern model_reasoning_effort="?([^"]*)"?, matched whole
@@ -562,7 +639,10 @@ pub fn chosen(argv: &[String]) -> (Option<String>, Option<String>) {
 pub fn asked(rec: &mut Map<String, Value>, argv: &[String], model: Option<&Value>) {
     let (m, e) = chosen(argv);
     let text = |v: Option<String>| v.map_or(Value::Null, Value::String);
-    rec.insert("model".into(), model.filter(|v| py::truthy(v)).cloned().unwrap_or_else(|| text(m)));
+    rec.insert(
+        "model".into(),
+        model.filter(|v| py::truthy(v)).cloned().unwrap_or_else(|| text(m)),
+    );
     rec.insert("effort".into(), text(e));
 }
 
@@ -595,21 +675,33 @@ pub fn empty_listing(item: &Map<String, Value>) -> Result<bool> {
     let tool = item.get("tool").unwrap_or(&Value::Null);
     for v in [server, tool] {
         if let Some(t) = unhashable(v) {
-            return Err(Error::new(Exc::Type, format!("cannot use 'tuple' as a dict key (unhashable type: '{t}')")));
+            return Err(Error::new(
+                Exc::Type,
+                format!("cannot use 'tuple' as a dict key (unhashable type: '{t}')"),
+            ));
         }
     }
-    let key = EMPTY_LISTINGS.iter().find(|((s, t), _)| server == *s && tool == *t).map(|(_, k)| *k);
+    let key = EMPTY_LISTINGS
+        .iter()
+        .find(|((s, t), _)| server == *s && tool == *t)
+        .map(|(_, k)| *k);
     let result = item.get("result");
     let Some(key) = key else { return Ok(false) };
     if item.get("error").is_some_and(py::truthy) {
         return Ok(false);
     }
-    let Some(Value::Object(result)) = result else { return Ok(false) };
+    let Some(Value::Object(result)) = result else {
+        return Ok(false);
+    };
     if result.get("structured_content").is_some_and(py::truthy) {
         return Ok(false);
     }
-    let Some(Value::Array(content)) = result.get("content") else { return Ok(false) };
-    let [Value::Object(first)] = content.as_slice() else { return Ok(false) };
+    let Some(Value::Array(content)) = result.get("content") else {
+        return Ok(false);
+    };
+    let [Value::Object(first)] = content.as_slice() else {
+        return Ok(false);
+    };
     let text = match first.get("text") {
         None => "",
         Some(Value::String(s)) => s,
@@ -620,7 +712,9 @@ pub fn empty_listing(item: &Map<String, Value>) -> Result<bool> {
         Err(f @ JsonFail::Recursion { .. }) => return Err(f.into_error(text)),
         Err(_) => return Ok(false), // ValueError, caught
     };
-    Ok(matches!(&listed, Value::Object(m) if m.len() == 1 && matches!(m.get(key), Some(Value::Array(a)) if a.is_empty())))
+    Ok(
+        matches!(&listed, Value::Object(m) if m.len() == 1 && matches!(m.get(key), Some(Value::Array(a)) if a.is_empty())),
+    )
 }
 
 /// The type name of a value Python cannot hash (a list or a dict).
@@ -664,7 +758,10 @@ pub fn codex_reply(output: &str, name: &str, tools: &[String]) -> Result<(String
                 Some(Value::Object(m)) => m,
                 _ => &empty,
             };
-            if ["input_tokens", "output_tokens"].iter().any(|k| nonneg_int(reported.get(*k)).is_some()) {
+            if ["input_tokens", "output_tokens"]
+                .iter()
+                .any(|k| nonneg_int(reported.get(*k)).is_some())
+            {
                 measured += 1;
             }
             measured_input |= nonneg_int(reported.get("input_tokens")).is_some();
@@ -684,37 +781,44 @@ pub fn codex_reply(output: &str, name: &str, tools: &[String]) -> Result<(String
             }
         }
         if kind.is_some_and(|k| k == "item.completed")
-            && let Some(Value::Object(item)) = event.get("item") {
-                let item_type = py::value_str(item.get("type").unwrap_or(&Value::Null));
-                match items.iter_mut().find(|(k, _)| *k == item_type) {
-                    Some((_, n)) => *n += 1,
-                    None => items.push((item_type.clone(), 1)),
-                }
-                if item_type == "agent_message" && let Some(Value::String(text)) = item.get("text") {
-                    messages.push(text.clone());
-                } else if item_type == "error" {
-                    let message = py::value_str(item.get("message").unwrap_or(&Value::String(String::new())));
-                    warnings.push(Value::String(py::head(&message, 300).into()));
-                } else if TOOL_ITEMS.contains(&item_type.as_str())
-                    && !tools.contains(&item_type)
-                    && !(item_type == "mcp_tool_call" && empty_listing(item)?)
-                {
-                    reasons.push(format!("undeclared tool item {item_type}"));
-                }
+            && let Some(Value::Object(item)) = event.get("item")
+        {
+            let item_type = py::value_str(item.get("type").unwrap_or(&Value::Null));
+            match items.iter_mut().find(|(k, _)| *k == item_type) {
+                Some((_, n)) => *n += 1,
+                None => items.push((item_type.clone(), 1)),
             }
+            if item_type == "agent_message"
+                && let Some(Value::String(text)) = item.get("text")
+            {
+                messages.push(text.clone());
+            } else if item_type == "error" {
+                let message = py::value_str(item.get("message").unwrap_or(&Value::String(String::new())));
+                warnings.push(Value::String(py::head(&message, 300).into()));
+            } else if TOOL_ITEMS.contains(&item_type.as_str())
+                && !tools.contains(&item_type)
+                && !(item_type == "mcp_tool_call" && empty_listing(item)?)
+            {
+                reasons.push(format!("undeclared tool item {item_type}"));
+            }
+        }
         if let Some(t) = kind.and_then(unhashable) {
             // `kind in {'error', 'turn.failed'}` hashes it (the message is Python 3.14's)
-            return Err(Error::new(Exc::Type, format!("cannot use '{t}' as a set element (unhashable type: '{t}')")));
+            return Err(Error::new(
+                Exc::Type,
+                format!("cannot use '{t}' as a set element (unhashable type: '{t}')"),
+            ));
         }
         if let Some(Value::String(k)) = kind
-            && (k == "error" || k == "turn.failed") {
-                let message = event.get("message").filter(|v| py::truthy(v));
-                let detail = message.or_else(|| event.get("error"));
-                match detail.filter(|v| py::truthy(v)) {
-                    Some(d) => reasons.push(format!("{k}: {}", py::head(&py::value_str(d), 200))),
-                    None => reasons.push(k.clone()),
-                }
+            && (k == "error" || k == "turn.failed")
+        {
+            let message = event.get("message").filter(|v| py::truthy(v));
+            let detail = message.or_else(|| event.get("error"));
+            match detail.filter(|v| py::truthy(v)) {
+                Some(d) => reasons.push(format!("{k}: {}", py::head(&py::value_str(d), 200))),
+                None => reasons.push(k.clone()),
             }
+        }
     }
     if completed != 1 {
         reasons.push(format!("{completed} turn.completed events"));
@@ -732,11 +836,19 @@ pub fn codex_reply(output: &str, name: &str, tools: &[String]) -> Result<(String
     if let Some(n) = reasoning {
         usage.insert("reasoning_output".into(), Num::Int(n).to_value());
     }
-    usage.insert("items".into(), Value::Object(items.iter().map(|(k, n)| (k.clone(), Value::from(*n))).collect()));
+    usage.insert(
+        "items".into(),
+        Value::Object(items.iter().map(|(k, n)| (k.clone(), Value::from(*n))).collect()),
+    );
     usage.insert("warnings".into(), Value::Array(warnings));
     if measured > 0 {
-        if !measured_output { usage.shift_remove("output"); }
-        if !measured_input { usage.shift_remove("input"); usage.shift_remove("cache_read"); }
+        if !measured_output {
+            usage.shift_remove("output");
+        }
+        if !measured_input {
+            usage.shift_remove("input");
+            usage.shift_remove("cache_read");
+        }
     }
     if !reasons.is_empty() {
         let mut unique: Vec<&str> = Vec::new();
@@ -747,7 +859,11 @@ pub fn codex_reply(output: &str, name: &str, tools: &[String]) -> Result<(String
         }
         let mut sorted = items.clone();
         sorted.sort();
-        let counts = sorted.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(", ");
+        let counts = sorted
+            .iter()
+            .map(|(k, n)| format!("{k}={n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let counts = if counts.is_empty() { "none".to_string() } else { counts };
         return Err(call_error(
             format!("{name} turn rejected: {} (items: {counts})", unique.join("; ")),
@@ -845,7 +961,9 @@ pub fn reconnect(line: &str) -> bool {
     };
     let chars: Vec<char> = line.chars().collect();
     (0..chars.len()).any(|i| {
-        WORDS.iter().any(|w| i + w.len() <= chars.len() && w.iter().zip(&chars[i..]).all(|(&p, &c)| matches(p, c)))
+        WORDS
+            .iter()
+            .any(|w| i + w.len() <= chars.len() && w.iter().zip(&chars[i..]).all(|(&p, &c)| matches(p, c)))
     })
 }
 
@@ -893,7 +1011,10 @@ pub fn outside_repo_in(path: &Path, what: &str, roots: &[PathBuf]) -> Result<Pat
 /// instead of the trace or logs.
 pub fn write_state(folder: &Path, state: &Value) -> Result<()> {
     let path = py::join(folder, "state.json");
-    let tmp = py::join(&py::parent(&path), &format!(".state.{}.{}.tmp", std::process::id(), thread_ident()));
+    let tmp = py::join(
+        &py::parent(&path),
+        &format!(".state.{}.{}.tmp", std::process::id(), thread_ident()),
+    );
     py::write_file(&tmp, format!("{}\n", pyjson::dumps_compact(state)).as_bytes())?;
     py::replace(&tmp, &path)
 }
@@ -909,7 +1030,9 @@ fn thread_ident() -> u64 {
 }
 
 fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -969,11 +1092,7 @@ impl Run {
     /// stops ADMITTING new calls; it never kills a call that is already running — an in-flight call that pushes
     /// past the cap is recorded as overshoot and counted. blocker_threshold: after this many failures with an
     /// identical signature, each further one is flagged as a repeated blocker (None: off).
-    pub fn new(
-        trace_dir: Option<&Path>,
-        max_cost: Option<&Value>,
-        unpriced_call_usd: Option<&Value>,
-    ) -> Result<Run> {
+    pub fn new(trace_dir: Option<&Path>, max_cost: Option<&Value>, unpriced_call_usd: Option<&Value>) -> Result<Run> {
         Self::new_with_options(trace_dir, max_cost, unpriced_call_usd, None, Some(&Value::from(3)))
     }
 
@@ -993,13 +1112,19 @@ impl Run {
         }
         let max_tokens: Option<Num> = max_tokens
             .filter(|v| !v.is_null())
-            .map(|v| nonneg_int(Some(v)).map(Num::Int)
-                .ok_or_else(|| Error::value("max_tokens must be a non-negative integer or None")))
+            .map(|v| {
+                nonneg_int(Some(v))
+                    .map(Num::Int)
+                    .ok_or_else(|| Error::value("max_tokens must be a non-negative integer or None"))
+            })
             .transpose()?;
         let blocker_threshold: Option<i128> = blocker_threshold
             .filter(|v| !v.is_null())
-            .map(|v| nonneg_int(Some(v)).filter(|n| *n >= 1)
-                .ok_or_else(|| Error::value("blocker_threshold must be a positive integer or None")))
+            .map(|v| {
+                nonneg_int(Some(v))
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| Error::value("blocker_threshold must be a positive integer or None"))
+            })
             .transpose()?;
         let trace = trace_dir.filter(|p| !p.as_os_str().is_empty()).map(py::path);
         if let Some(t) = &trace {
@@ -1065,8 +1190,15 @@ impl Run {
                     cap.py_str()
                 )));
             }
-            if matches!(Num::Float(t.cost).py_cmp(cap), Some(Ordering::Greater | Ordering::Equal)) {
-                return Err(budget_exceeded(format!("cost cap reached (${:.4} of ${})", t.cost, cap.format_f(4))));
+            if matches!(
+                Num::Float(t.cost).py_cmp(cap),
+                Some(Ordering::Greater | Ordering::Equal)
+            ) {
+                return Err(budget_exceeded(format!(
+                    "cost cap reached (${:.4} of ${})",
+                    t.cost,
+                    cap.format_f(4)
+                )));
             }
         }
         let recorded = py_sum(&t.tokens.iter().cloned().map(Ok).collect::<Vec<Operand>>())?;
@@ -1078,7 +1210,7 @@ impl Run {
                     group_thousands(&cap.py_str())
                 )));
             }
-            if matches!(recorded.py_cmp(cap.clone()), Some(Ordering::Greater | Ordering::Equal)) {
+            if matches!(recorded.py_cmp(*cap), Some(Ordering::Greater | Ordering::Equal)) {
                 return Err(budget_exceeded(format!(
                     "token cap reached ({} of {} tokens)",
                     grouped_number(recorded),
@@ -1125,7 +1257,10 @@ impl Run {
             rec.insert("usage".into(), Value::Object(tagged));
         }
         if rec.contains_key("seconds") {
-            rec.insert("output_tokens_per_second".into(), terminal::rate(rec.get("usage"), rec.get("seconds")));
+            rec.insert(
+                "output_tokens_per_second".into(),
+                terminal::rate(rec.get("usage"), rec.get("seconds")),
+            );
         }
         let mut t = lock(&self.totals);
         let fields = match rec.get("usage") {
@@ -1142,7 +1277,10 @@ impl Run {
                 };
             }
         }
-        if let Some(x) = fields.and_then(|m| m.get("reasoning_output")).filter(|v| py::int_of(v).is_some()) {
+        if let Some(x) = fields
+            .and_then(|m| m.get("reasoning_output"))
+            .filter(|v| py::int_of(v).is_some())
+        {
             t.reasoning = Some(py_add(t.reasoning.unwrap_or(Num::Int(0)), x, "+=")?);
         }
         if paid {
@@ -1160,7 +1298,10 @@ impl Run {
             let has_fields = fields.is_some(); // `fields` borrows `rec`, which the overshoot below may change
             if t.max_tokens.is_some() {
                 let recorded = py_sum(&t.tokens.iter().cloned().map(Ok).collect::<Vec<Operand>>())?;
-                if matches!(recorded.py_cmp(t.max_tokens.clone().expect("checked above")), Some(Ordering::Greater)) {
+                if matches!(
+                    recorded.py_cmp(t.max_tokens.expect("checked above")),
+                    Some(Ordering::Greater)
+                ) {
                     let over = match (recorded, t.max_tokens.expect("checked above")) {
                         (Num::Int(a), Num::Int(b)) => Num::Int(a.checked_sub(b).ok_or_else(py::too_big)?),
                         (a, b) => Num::Float(a.as_f64() - b.as_f64()),
@@ -1170,7 +1311,11 @@ impl Run {
                 }
             }
             let (unit, units, unknown) = match rec.get("backend") {
-                Some(Value::String(b)) => weigh(surface(b), rec.get("model"), if has_fields { rec.get("usage") } else { None }),
+                Some(Value::String(b)) => weigh(
+                    surface(b),
+                    rec.get("model"),
+                    if has_fields { rec.get("usage") } else { None },
+                ),
                 _ => (None, None, None),
             };
             match unit {
@@ -1203,7 +1348,9 @@ impl Run {
                 let target = py::join(&py::join(trace, "steps"), &format!("{step}.{attempt}.raw.txt"));
                 let temporary = target.with_extension("tmp");
                 // a failed artifact write must not lose the paid attempt's trace record
-                let saved = match py::write_file(&temporary, data).and_then(|_| fs::rename(&temporary, &target).map_err(|e| py::path_error(&e, &target))) {
+                let saved = match py::write_file(&temporary, data)
+                    .and_then(|_| fs::rename(&temporary, &target).map_err(|e| py::path_error(&e, &target)))
+                {
                     Ok(()) => Value::String(format!("steps/{step}.{attempt}.raw.txt")),
                     Err(_) => {
                         let _ = fs::remove_file(&temporary);
@@ -1224,20 +1371,25 @@ impl Run {
                         ("head", Value::String(String::from_utf8_lossy(&data[..excerpt]).into_owned())),
                     ].into_iter().map(|(k, v)| (k.into(), v)))),
                 );
-                if failed {
-                    if let Some(Value::Object(excerpt)) = rec.get_mut("raw_excerpt") {
-                        // nothing beyond the head is recoverable
-                        excerpt.insert("omission_note".into(), Value::String(ARTIFACT_ERROR.into()));
-                        excerpt.insert("artifact_error".into(), Value::String(ARTIFACT_ERROR.into()));
-                    }
+                if failed && let Some(Value::Object(excerpt)) = rec.get_mut("raw_excerpt") {
+                    // nothing beyond the head is recoverable
+                    excerpt.insert("omission_note".into(), Value::String(ARTIFACT_ERROR.into()));
+                    excerpt.insert("artifact_error".into(), Value::String(ARTIFACT_ERROR.into()));
                 }
             }
             let path = py::join(trace, "trace.jsonl");
-            let mut f = fs::OpenOptions::new().append(true).create(true).open(&path).map_err(|e| py::path_error(&e, &path))?;
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&path)
+                .map_err(|e| py::path_error(&e, &path))?;
             f.write_all(format!("{}\n", pyjson::dumps(&Value::Object(rec.clone()))).as_bytes())?;
             drop(f);
             t.last = Value::Object(
-                ["step", "attempt", "status"].iter().filter_map(|k| rec.get(*k).map(|v| ((*k).to_string(), v.clone()))).collect(),
+                ["step", "attempt", "status"]
+                    .iter()
+                    .filter_map(|k| rec.get(*k).map(|v| ((*k).to_string(), v.clone())))
+                    .collect(),
             );
             self.write_state(&t, "running", &[])?;
             if reply.is_some() || raw.is_some_and(|r| !r.is_empty()) {
@@ -1261,7 +1413,12 @@ impl Run {
             Some(raw) => raw.as_bytes(),
             None => match error {
                 Some(Value::String(error)) => error.as_bytes(),
-                Some(v) => return Err(Error::new(Exc::Attribute, format!("'{}' object has no attribute 'encode'", py::type_name(v)))),
+                Some(v) => {
+                    return Err(Error::new(
+                        Exc::Attribute,
+                        format!("'{}' object has no attribute 'encode'", py::type_name(v)),
+                    ));
+                }
                 None => b"",
             },
         };
@@ -1278,7 +1435,11 @@ impl Run {
             "signature": signature, "count": *count, "step": rec.get("step"), "attempt": rec.get("attempt"),
             "sha256": hash, "total_bytes": length, "at": rec.get("started")
         });
-        if let Some(previous) = t.blockers.iter_mut().find(|previous| previous.get("signature") == entry.get("signature")) {
+        if let Some(previous) = t
+            .blockers
+            .iter_mut()
+            .find(|previous| previous.get("signature") == entry.get("signature"))
+        {
             *previous = entry;
         } else {
             t.blockers.push(entry);
@@ -1291,7 +1452,10 @@ impl Run {
         let mut t = lock(&self.totals);
         t.finished.entry(kind.to_string()).or_default();
         let tokens = total_tokens(usage)?;
-        t.finished.get_mut(kind).expect("just added").push(Finished { seconds, tokens });
+        t.finished
+            .get_mut(kind)
+            .expect("just added")
+            .push(Finished { seconds, tokens });
         Ok(())
     }
 
@@ -1323,9 +1487,14 @@ impl Run {
     pub fn state(&self, status: &str, extra: &[(&str, Value)]) -> Result<()> {
         let t = lock(&self.totals);
         let mut fields = Vec::new();
-        if status != "running" && let Some(trace) = &self.trace {
+        if status != "running"
+            && let Some(trace) = &self.trace
+        {
             let result = self.task_report_from_totals(&t, status).and_then(|report| {
-                py::write_file(&py::join(trace, "task-report.json"), format!("{}\n", pyjson::dumps_indent(&report, 1)).as_bytes())
+                py::write_file(
+                    &py::join(trace, "task-report.json"),
+                    format!("{}\n", pyjson::dumps_indent(&report, 1)).as_bytes(),
+                )
             });
             match result {
                 Ok(()) => fields.push(("task_report", Value::String("task-report.json".into()))),
@@ -1370,11 +1539,18 @@ impl Run {
             }
         }
         super::taskreport::build(
-            &records, Some(&summary_of(t, self.clock_started.elapsed().as_secs_f64())), &t.blockers,
-            final_state, self.trace.as_deref(), t.max_tokens,
+            &records,
+            Some(&summary_of(t, self.clock_started.elapsed().as_secs_f64())),
+            &t.blockers,
+            final_state,
+            self.trace.as_deref(),
+            t.max_tokens,
             t.max_tokens.map(|_| t.budget_overshoot_calls),
             (t.unpriced == 0).then(|| py::round(t.cost, 6)),
-            self.trace.as_ref().and_then(|trace| trace.file_name()).map(|s| s.to_string_lossy().into_owned()),
+            self.trace
+                .as_ref()
+                .and_then(|trace| trace.file_name())
+                .map(|s| s.to_string_lossy().into_owned()),
             self.trace.as_ref().map(|_| py::round(self.started, 3)),
         )
     }
@@ -1435,9 +1611,16 @@ fn summary_of(t: &Totals, elapsed: f64) -> Map<String, Value> {
     m.insert("unfinished_calls".into(), Value::from((t.calls - t.completed).max(0)));
     m.insert("elapsed_s".into(), pyjson::float_value(elapsed));
     let known = t.calls > 0 && t.completed == t.calls && t.untokened == 0;
-    let rate = if known { terminal::rate(Some(&Value::Object(m.clone())), Some(&pyjson::float_value(elapsed))) } else { Value::Null };
+    let rate = if known {
+        terminal::rate(Some(&Value::Object(m.clone())), Some(&pyjson::float_value(elapsed)))
+    } else {
+        Value::Null
+    };
     m.insert("output_tokens_per_second".into(), rate);
-    let seen: Vec<&(&str, i128)> = WEIGHT_UNITS.iter().filter(|(u, _)| t.weight_units.contains_key(u)).collect();
+    let seen: Vec<&(&str, i128)> = WEIGHT_UNITS
+        .iter()
+        .filter(|(u, _)| t.weight_units.contains_key(u))
+        .collect();
     let mut by_unit = Map::new();
     for (u, divisor) in &seen {
         let v = match t.weight_units[u] {
@@ -1454,7 +1637,15 @@ fn summary_of(t: &Totals, elapsed: f64) -> Map<String, Value> {
     };
     weighted.insert("unit".into(), unit);
     weighted.insert("value".into(), value);
-    weighted.insert("unknown_models".into(), Value::Array(t.weight_unknown_models.iter().map(|m| Value::String(m.clone())).collect()));
+    weighted.insert(
+        "unknown_models".into(),
+        Value::Array(
+            t.weight_unknown_models
+                .iter()
+                .map(|m| Value::String(m.clone()))
+                .collect(),
+        ),
+    );
     weighted.insert("unweighted_calls".into(), Value::from(t.unweighted_calls));
     weighted.insert("by_unit".into(), Value::Object(by_unit));
     m.insert("weighted".into(), Value::Object(weighted));
@@ -1522,7 +1713,12 @@ impl Watch {
     pub fn soft(&self, elapsed: f64, snapshot: Snapshot) {
         if let Err(exc) = self.check(elapsed, &snapshot) {
             // the call itself must never fail because its watch did
-            print_stderr(&format!("ringo: {}: soft-limit check failed: {}: {}", self.label, exc.type_name(), exc.msg));
+            print_stderr(&format!(
+                "ringo: {}: soft-limit check failed: {}: {}",
+                self.label,
+                exc.type_name(),
+                exc.msg
+            ));
         }
     }
 
@@ -1534,9 +1730,15 @@ impl Watch {
         let soft_started = Instant::now();
         let folder = self.run.incident_folder()?;
         let name = format!("{}.{}", self.label, self.attempt);
-        let (path, decision) = (py::join(&folder, &format!("{name}.json")), py::join(&folder, &format!("{name}.decision")));
+        let (path, decision) = (
+            py::join(&folder, &format!("{name}.json")),
+            py::join(&folder, &format!("{name}.decision")),
+        );
         let (stdout, stderr) = snapshot()?;
-        let lines: Vec<&str> = py::splitlines(&stdout, false).into_iter().filter(|l| !py::strip(l).is_empty()).collect();
+        let lines: Vec<&str> = py::splitlines(&stdout, false)
+            .into_iter()
+            .filter(|l| !py::strip(l).is_empty())
+            .collect();
         let events: Vec<Value> = lines
             .iter()
             .map(|line| match Decoder::default().loads(line) {
@@ -1548,15 +1750,24 @@ impl Watch {
             .collect::<Result<_>>()?;
         let comparable = self.run.comparable(&self.kind);
         let both = format!("{stdout}{stderr}");
-        let reconnect_lines = py::splitlines(&both, false).into_iter().filter(|l| reconnect(l)).count();
+        let reconnect_lines = py::splitlines(&both, false)
+            .into_iter()
+            .filter(|l| reconnect(l))
+            .count();
         let mut checks = Map::new();
         checks.insert("running".into(), Value::Bool(true));
         checks.insert("stdout_bytes".into(), Value::from(stdout.len()));
         checks.insert("stdout_lines".into(), Value::from(lines.len()));
         checks.insert("last_event".into(), events.last().cloned().unwrap_or(Value::Null));
-        checks.insert("turn_started".into(), Value::Bool(events.iter().any(|e| e == "turn.started")));
+        checks.insert(
+            "turn_started".into(),
+            Value::Bool(events.iter().any(|e| e == "turn.started")),
+        );
         checks.insert("reconnect_lines".into(), Value::from(reconnect_lines));
-        checks.insert("comparable_seconds".into(), Value::Array(comparable.iter().map(|c| c.seconds.to_value()).collect()));
+        checks.insert(
+            "comparable_seconds".into(),
+            Value::Array(comparable.iter().map(|c| c.seconds.to_value()).collect()),
+        );
         let mut incident = Map::new();
         incident.insert("step".into(), Value::String(self.label.clone()));
         incident.insert("attempt".into(), Value::from(self.attempt));
@@ -1585,7 +1796,10 @@ impl Watch {
         self.publish(&incident);
         if self.done.is_set() {
             // the call finished while the probe ran: nothing left to decide
-            incident.insert("diagnosis".into(), Value::String("the call finished during the probe".into()));
+            incident.insert(
+                "diagnosis".into(),
+                Value::String("the call finished during the probe".into()),
+            );
             incident.insert("recommendation".into(), Value::Null);
             self.publish(&incident);
             return self.write(&path, &incident);
@@ -1616,20 +1830,33 @@ impl Watch {
                 Num::Int(i) => i as f64 / tokens.len() as f64,
                 Num::Float(f) => f / tokens.len() as f64,
             };
-            stop += &format!(", about {} tokens like comparable calls", group_thousands(&round_int(mean)?));
+            stop += &format!(
+                ", about {} tokens like comparable calls",
+                group_thousands(&round_int(mean)?)
+            );
         }
         let mut options = Map::new();
         options.insert(
             "wait".into(),
-            Value::String(format!("no new tokens; the call continues and is stopped at {}s", self.limit_s.format_f(0))),
+            Value::String(format!(
+                "no new tokens; the call continues and is stopped at {}s",
+                self.limit_s.format_f(0)
+            )),
         );
         options.insert("stop".into(), Value::String(stop));
         incident.insert("diagnosis".into(), Value::String(diagnosis.clone()));
-        incident.insert("recommendation".into(), Value::String(if stalled { "stop" } else { "wait" }.into()));
+        incident.insert(
+            "recommendation".into(),
+            Value::String(if stalled { "stop" } else { "wait" }.into()),
+        );
         incident.insert("options".into(), Value::Object(options));
         self.publish(&incident);
         self.write(&path, &incident)?;
-        let ask = if stalled { "consider stopping it" } else { "Ringo keeps waiting" };
+        let ask = if stalled {
+            "consider stopping it"
+        } else {
+            "Ringo keeps waiting"
+        };
         print_stderr(&format!(
             "ringo: {} attempt {} passed its {}s soft limit and is still running: {diagnosis}; {ask}. To stop and retry \
              it: echo stop > {}  (details: {}). It is stopped at {}s regardless.",
@@ -1660,8 +1887,14 @@ impl Watch {
 
     fn write(&self, path: &Path, incident: &Map<String, Value>) -> Result<()> {
         // path.with_suffix('.tmp'): the incident path always ends in .json
-        let tmp = PathBuf::from(format!("{}.tmp", pstr(path).strip_suffix(".json").unwrap_or(&pstr(path))));
-        py::write_file(&tmp, pyjson::dumps_indent(&Value::Object(incident.clone()), 1).as_bytes())?;
+        let tmp = PathBuf::from(format!(
+            "{}.tmp",
+            pstr(path).strip_suffix(".json").unwrap_or(&pstr(path))
+        ));
+        py::write_file(
+            &tmp,
+            pyjson::dumps_indent(&Value::Object(incident.clone()), 1).as_bytes(),
+        )?;
         py::replace(&tmp, path)
     }
 }
@@ -1691,7 +1924,11 @@ pub struct Leash {
 
 impl Leash {
     pub fn new(stop: Event, limit_s: Num) -> Leash {
-        Leash { stop, limit_s, done: Event::new() }
+        Leash {
+            stop,
+            limit_s,
+            done: Event::new(),
+        }
     }
 }
 
@@ -1722,17 +1959,27 @@ impl backends::Watch for Leash {
 pub fn backend(spec: &str) -> Result<Backend> {
     if let (name, Some(opts)) = preset(spec) {
         if opts.is_empty() {
-            return Err(Error::value(format!("backend {} names no model or effort after @", py::repr(spec))));
+            return Err(Error::value(format!(
+                "backend {} names no model or effort after @",
+                py::repr(spec)
+            )));
         }
         if let Some(Value::String(effort)) = opts.get("effort")
             && (name == "claude" || !EFFORTS.contains(&effort.as_str()))
         {
             return Err(Error::value(match name {
                 "claude" => format!("backend {}: the claude preset takes a model only", py::repr(spec)),
-                _ => format!("backend {}: the effort is one of {}", py::repr(spec), EFFORTS.join(", ")),
+                _ => format!(
+                    "backend {}: the effort is one of {}",
+                    py::repr(spec),
+                    EFFORTS.join(", ")
+                ),
             }));
         }
-        return Ok(Backend { name: spec.into(), ..with_options(&backend(name)?, Some(&Value::Object(opts)))? });
+        return Ok(Backend {
+            name: spec.into(),
+            ..with_options(&backend(name)?, Some(&Value::Object(opts)))?
+        });
     }
     let preset = |name: &str| split_command(backends::judge_preset(name).expect("a preset"));
     let (mut subscription_auth, mut lean, mut tools) = (None, None, None);
@@ -1759,22 +2006,44 @@ pub fn backend(spec: &str) -> Result<Backend> {
             )));
         }
         subscription_auth = Some(false);
-        tools = Some(if argv.iter().any(|a| a == "--search") { vec!["web_search".to_string()] } else { vec![] });
+        tools = Some(if argv.iter().any(|a| a == "--search") {
+            vec!["web_search".to_string()]
+        } else {
+            vec![]
+        });
         (argv, "codex")
     } else if let Some(model) = spec.strip_prefix("ollama:") {
-        (if model.is_empty() { vec![] } else { vec!["ollama".into(), "run".into(), model.into()] }, "plain")
+        (
+            if model.is_empty() {
+                vec![]
+            } else {
+                vec!["ollama".into(), "run".into(), model.into()]
+            },
+            "plain",
+        )
     } else {
         (split_command(spec)?, "plain")
     };
     if argv.is_empty() {
         return Err(Error::value(format!("backend {} has no command", py::repr(spec))));
     }
-    Ok(Backend { name: spec.into(), argv, style: style.into(), subscription_auth, lean, tools })
+    Ok(Backend {
+        name: spec.into(),
+        argv,
+        style: style.into(),
+        subscription_auth,
+        lean,
+        tools,
+    })
 }
 
 /// ValueError unless every backend is tool-free or tools are explicitly allowed.
 pub fn check_backends(names: &[&str], allow_tools: bool) -> Result<()> {
-    let risky: Vec<String> = names.iter().filter(|n| tool_access(n) != "none").map(|n| py::repr(n)).collect();
+    let risky: Vec<String> = names
+        .iter()
+        .filter(|n| tool_access(n) != "none")
+        .map(|n| py::repr(n))
+        .collect();
     if !risky.is_empty() && !allow_tools {
         return Err(Error::value(format!(
             "backends may read local files: [{}]; use external isolation or explicitly set allow_tool_backends",
@@ -1787,7 +2056,8 @@ pub fn check_backends(names: &[&str], allow_tools: bool) -> Result<()> {
 /// What a call returns: the reply text and its usage (None when the backend reports none).
 pub type CallResult = Result<(String, Option<Value>)>;
 /// A call function's body: (backend, system, message, timeout_s, model, watch).
-pub type CallBody = dyn Fn(&Backend, &str, &str, Num, Option<&str>, Option<Arc<dyn backends::Watch>>) -> CallResult + Send + Sync;
+pub type CallBody =
+    dyn Fn(&Backend, &str, &str, Num, Option<&str>, Option<Arc<dyn backends::Watch>>) -> CallResult + Send + Sync;
 
 /// A call function as run_plan and probe use it. Python tells a function that takes `watch=` by its code object
 /// (`accepts_watch`); here the function declares it. One that does not (evaluation wrappers) is called without a
@@ -1799,8 +2069,17 @@ pub struct CallFn {
 }
 
 impl CallFn {
-    pub fn new(accepts_watch: bool, body: impl Fn(&Backend, &str, &str, Num, Option<&str>, Option<Arc<dyn backends::Watch>>) -> CallResult + Send + Sync + 'static) -> CallFn {
-        CallFn { body: Arc::new(body), accepts_watch }
+    pub fn new(
+        accepts_watch: bool,
+        body: impl Fn(&Backend, &str, &str, Num, Option<&str>, Option<Arc<dyn backends::Watch>>) -> CallResult
+        + Send
+        + Sync
+        + 'static,
+    ) -> CallFn {
+        CallFn {
+            body: Arc::new(body),
+            accepts_watch,
+        }
     }
 
     /// `call` itself, which takes a watch.
@@ -1808,8 +2087,23 @@ impl CallFn {
         CallFn::new(true, call)
     }
 
-    pub fn call(&self, b: &Backend, system: &str, message: &str, timeout_s: Num, model: Option<&str>, watch: Option<Arc<dyn backends::Watch>>) -> CallResult {
-        (self.body)(b, system, message, timeout_s, model, if self.accepts_watch { watch } else { None })
+    pub fn call(
+        &self,
+        b: &Backend,
+        system: &str,
+        message: &str,
+        timeout_s: Num,
+        model: Option<&str>,
+        watch: Option<Arc<dyn backends::Watch>>,
+    ) -> CallResult {
+        (self.body)(
+            b,
+            system,
+            message,
+            timeout_s,
+            model,
+            if self.accepts_watch { watch } else { None },
+        )
     }
 }
 
@@ -1835,11 +2129,21 @@ fn set_attrs(mut e: Error, attrs: &[(&str, Value)]) -> Error {
 /// key, the whole process session killed on exit). usage is None when the backend does not report it. model
 /// overrides the backend's model for this call; only claude-style backends take one. watch: timeout_s is a soft
 /// limit (see Watch).
-pub fn call(backend: &Backend, system: &str, message: &str, timeout_s: Num, model: Option<&str>, watch: Option<Arc<dyn backends::Watch>>) -> CallResult {
+pub fn call(
+    backend: &Backend,
+    system: &str,
+    message: &str,
+    timeout_s: Num,
+    model: Option<&str>,
+    watch: Option<Arc<dyn backends::Watch>>,
+) -> CallResult {
     let mut argv = backend.argv.clone();
     if let Some(m) = model.filter(|m| !m.is_empty()) {
         if backend.style != "claude" {
-            return Err(Error::value(format!("a per-pass model needs a claude-style backend, not {}", backend.name)));
+            return Err(Error::value(format!(
+                "a per-pass model needs a claude-style backend, not {}",
+                backend.name
+            )));
         }
         argv = with_model(&argv, m);
     }
@@ -1871,23 +2175,44 @@ pub fn call(backend: &Backend, system: &str, message: &str, timeout_s: Num, mode
         };
     }
     if backend.style == "plain" {
-        let kw = Isolated { watch, ..Isolated::default() };
+        let kw = Isolated {
+            watch,
+            ..Isolated::default()
+        };
         return backends::run_isolated(&argv, &format!("{system}\n\n{message}"), timeout, kw).map(|out| (out, None));
     }
     let folder = py::mkdtemp("ringo-system-")?; // created 0700; removed after the call
     let path = py::join(&folder, "system.txt");
     let ran = py::write_file(&path, system.as_bytes()).and_then(|()| {
         let mut full = argv.clone();
-        full.extend(["--system-prompt-file".to_string(), pstr(&path), "--output-format".into(), "json".into()]);
+        full.extend([
+            "--system-prompt-file".to_string(),
+            pstr(&path),
+            "--output-format".into(),
+            "json".into(),
+        ]);
         let subscription_auth = backend.subscription_auth.unwrap_or(false);
-        backends::run_isolated(&full, message, timeout, Isolated { subscription_auth, watch, ..Isolated::default() })
+        backends::run_isolated(
+            &full,
+            message,
+            timeout,
+            Isolated {
+                subscription_auth,
+                watch,
+                ..Isolated::default()
+            },
+        )
     });
     let _ = py::rmtree(&folder);
     let out = match ran {
         Ok(out) => out,
         Err(exc) if exc.is(Exc::Judge) => {
             // a failed call may still have reported its cost
-            let stdout = attr(&exc, "stdout").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("null").to_string();
+            let stdout = attr(&exc, "stdout")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("null")
+                .to_string();
             match Decoder::default().loads(&stdout) {
                 Ok(Value::Object(reply)) => {
                     let raw = attr(&exc, "stdout").and_then(Value::as_str).map(str::to_string);
@@ -1905,7 +2230,11 @@ pub fn call(backend: &Backend, system: &str, message: &str, timeout_s: Num, mode
         Err(_) => return Err(call_error("claude did not return JSON", None, Some(out))),
     };
     let Value::Object(reply) = reply else {
-        return Err(call_error(format!("claude returned {}, not an object", py::type_name(&reply)), None, Some(out)));
+        return Err(call_error(
+            format!("claude returned {}, not an object", py::type_name(&reply)),
+            None,
+            Some(out),
+        ));
     };
     let result = reply.get("result");
     if reply.get("is_error").is_some_and(py::truthy) || !matches!(result, Some(Value::String(_))) {
@@ -1928,7 +2257,13 @@ fn described(e: &Error) -> String {
 /// One tiny recorded call to the same backend, so a running call's silence can be told apart from a backend
 /// that answers nothing. It is stopped when stop (the watched call's end) is set. Skipped under a cost cap: those
 /// calls run one at a time and an unpriced probe would stop every later call.
-pub fn probe(run: &Arc<Run>, backend: &Backend, label: &str, call_fn: Option<&CallFn>, stop: Option<&Event>) -> Result<Map<String, Value>> {
+pub fn probe(
+    run: &Arc<Run>,
+    backend: &Backend,
+    label: &str,
+    call_fn: Option<&CallFn>,
+    stop: Option<&Event>,
+) -> Result<Map<String, Value>> {
     let mut out = Map::new();
     if run.max_cost.is_some() {
         out.insert("status".into(), "skipped".into());
@@ -1953,12 +2288,15 @@ pub fn probe(run: &Arc<Run>, backend: &Backend, label: &str, call_fn: Option<&Ca
             let seconds = pyjson::float_value(py::round(t0.elapsed().as_secs_f64(), 1));
             let text = described(&exc);
             run.record(
-                &with(&rec, &[
-                    ("status", "error".into()),
-                    ("error", Value::String(py::head(&text, 500).into())),
-                    ("usage", attr(&exc, "usage").cloned().unwrap_or(Value::Null)),
-                    ("seconds", seconds.clone()),
-                ]),
+                &with(
+                    &rec,
+                    &[
+                        ("status", "error".into()),
+                        ("error", Value::String(py::head(&text, 500).into())),
+                        ("usage", attr(&exc, "usage").cloned().unwrap_or(Value::Null)),
+                        ("seconds", seconds.clone()),
+                    ],
+                ),
                 None,
                 None,
             )?;
@@ -1971,10 +2309,24 @@ pub fn probe(run: &Arc<Run>, backend: &Backend, label: &str, call_fn: Option<&Ca
         Ok((text, usage)) => {
             let seconds = pyjson::float_value(py::round(t0.elapsed().as_secs_f64(), 1));
             let usage = usage.unwrap_or(Value::Null);
-            run.record(&with(&rec, &[("status", "ok".into()), ("usage", usage.clone()), ("seconds", seconds.clone())]), Some(&text), None)?;
+            run.record(
+                &with(
+                    &rec,
+                    &[
+                        ("status", "ok".into()),
+                        ("usage", usage.clone()),
+                        ("seconds", seconds.clone()),
+                    ],
+                ),
+                Some(&text),
+                None,
+            )?;
             out.insert("status".into(), "ok".into());
             out.insert("seconds".into(), seconds);
-            out.insert("tokens".into(), total_tokens(Some(&usage))?.map_or(Value::Null, Num::to_value));
+            out.insert(
+                "tokens".into(),
+                total_tokens(Some(&usage))?.map_or(Value::Null, Num::to_value),
+            );
             Ok(out)
         }
     }
@@ -2063,7 +2415,12 @@ impl Plan<'_> {
                 return Err(match &last {
                     Some(prev) if exc.is(Exc::Budget) => Error::new(
                         exc.exc,
-                        format!("{}; retry not started after attempt {} failed: {}", exc.msg, attempt - 1, described(prev)),
+                        format!(
+                            "{}; retry not started after attempt {} failed: {}",
+                            exc.msg,
+                            attempt - 1,
+                            described(prev)
+                        ),
                     ),
                     _ => exc,
                 });
@@ -2087,34 +2444,86 @@ impl Plan<'_> {
             let mut watch: Option<Arc<Watch>> = None;
             if accepts_watch(self.call_fn) {
                 // timeout_s is soft: probe and ask past it, stop at the limit
-                let (run, b, f, probe_label) = (Arc::clone(self.run), backend.clone(), self.call_fn.clone(), format!("{label}.{attempt}"));
+                let (run, b, f, probe_label) = (
+                    Arc::clone(self.run),
+                    backend.clone(),
+                    self.call_fn.clone(),
+                    format!("{label}.{attempt}"),
+                );
                 let probe_fn: ProbeFn = Box::new(move |done| probe(&run, &b, &probe_label, Some(&f), Some(done)));
-                let w = Watch::new(self.run, label, attempt, &backend, soft, limit, &pass_id, Some(probe_fn));
+                let w = Watch::new(
+                    self.run,
+                    label,
+                    attempt,
+                    &backend,
+                    soft,
+                    limit,
+                    &pass_id,
+                    Some(probe_fn),
+                );
                 rec.insert("soft_s".into(), soft.to_value());
                 rec.insert("limit_s".into(), w.limit_s.to_value());
                 watch = Some(Arc::new(w));
             }
-            self.run.record(&with(&rec, &[("status", "started".into())]), None, None)?;
+            self.run
+                .record(&with(&rec, &[("status", "started".into())]), None, None)?;
             let t0 = Instant::now();
             let seconds = || pyjson::float_value(py::round(t0.elapsed().as_secs_f64(), 6));
             let model = p.get("model").and_then(Value::as_str);
             let as_watch = watch.clone().map(|w| w as Arc<dyn backends::Watch>);
-            let (text, usage) = match self.call_fn.call(&backend, &self.system, message, soft, model, as_watch) {
+            let (text, usage) = match self
+                .call_fn
+                .call(&backend, &self.system, message, soft, model, as_watch)
+            {
                 Ok(reply) => reply,
                 Err(exc) if exc.is(Exc::Admission) => {
                     self.run.refuse_reservation()?;
-                    self.run.record(&with(&rec, &[("status", "admission_refused".into()), ("error", Value::String(exc.msg.clone())), ("seconds", seconds())]), None, None)?;
+                    self.run.record(
+                        &with(
+                            &rec,
+                            &[
+                                ("status", "admission_refused".into()),
+                                ("error", Value::String(exc.msg.clone())),
+                                ("seconds", seconds()),
+                            ],
+                        ),
+                        None,
+                        None,
+                    )?;
                     return Err(exc);
                 }
                 Err(exc) if exc.is(Exc::Os) => {
                     // the command cannot run: every retry would fail too
                     self.run.cancel_reservation()?;
-                    self.run.record(&with(&rec, &[("status", "fatal".into()), ("error", Value::String(described(&exc))), ("seconds", seconds())]), None, None)?;
+                    self.run.record(
+                        &with(
+                            &rec,
+                            &[
+                                ("status", "fatal".into()),
+                                ("error", Value::String(described(&exc))),
+                                ("seconds", seconds()),
+                            ],
+                        ),
+                        None,
+                        None,
+                    )?;
                     return Err(exc);
                 }
                 Err(exc) if exc.is(Exc::KeyboardInterrupt) => {
                     let usage = attr(&exc, "usage").cloned().unwrap_or(Value::Null);
-                    self.run.record(&with(&rec, &[("status", "error".into()), ("error", Value::String(described(&exc))), ("usage", usage), ("seconds", seconds())]), None, None)?;
+                    self.run.record(
+                        &with(
+                            &rec,
+                            &[
+                                ("status", "error".into()),
+                                ("error", Value::String(described(&exc))),
+                                ("usage", usage),
+                                ("seconds", seconds()),
+                            ],
+                        ),
+                        None,
+                        None,
+                    )?;
                     return Err(exc);
                 }
                 Err(exc) => {
@@ -2129,7 +2538,10 @@ impl Plan<'_> {
                     if let Some(s) = stopped {
                         fields.push(("stopped", Value::from(s)));
                     }
-                    let raw = attr(&exc, "raw").filter(|r| py::truthy(r)).or_else(|| attr(&exc, "stdout")).map(py::value_str);
+                    let raw = attr(&exc, "raw")
+                        .filter(|r| py::truthy(r))
+                        .or_else(|| attr(&exc, "stdout"))
+                        .map(py::value_str);
                     self.run.record(&with(&rec, &fields), None, raw.as_deref())?;
                     let retried = exc.is(Exc::Judge) || exc.is(Exc::Value) || exc.is(Exc::Timeout);
                     if attempt == 2 || stopped == Some("limit") || exc.msg.contains("input_too_large") || !retried {
@@ -2145,7 +2557,15 @@ impl Plan<'_> {
             // the reply is paid for whatever its shape, so it is charged before it is checked
             if let Err(exc) = pipelines::check_reply(self.plan, p, &text) {
                 self.run.record(
-                    &with(&rec, &[("status", "malformed".into()), ("usage", usage.clone()), ("error", Value::String(py::head(&exc.msg, 500).into())), ("seconds", seconds())]),
+                    &with(
+                        &rec,
+                        &[
+                            ("status", "malformed".into()),
+                            ("usage", usage.clone()),
+                            ("error", Value::String(py::head(&exc.msg, 500).into())),
+                            ("seconds", seconds()),
+                        ],
+                    ),
                     Some(&text),
                     None,
                 )?;
@@ -2156,8 +2576,23 @@ impl Plan<'_> {
                 continue;
             }
             let secs = seconds();
-            self.run.record(&with(&rec, &[("status", "ok".into()), ("usage", usage.clone()), ("seconds", secs.clone())]), Some(&text), None)?;
-            self.run.finish(&pass_id, Num::from_value(&secs).unwrap_or(Num::Float(0.0)), Some(&usage))?;
+            self.run.record(
+                &with(
+                    &rec,
+                    &[
+                        ("status", "ok".into()),
+                        ("usage", usage.clone()),
+                        ("seconds", secs.clone()),
+                    ],
+                ),
+                Some(&text),
+                None,
+            )?;
+            self.run.finish(
+                &pass_id,
+                Num::from_value(&secs).unwrap_or(Num::Float(0.0)),
+                Some(&usage),
+            )?;
             return Ok(text);
         }
         unreachable!("the second attempt returns")
@@ -2166,9 +2601,19 @@ impl Plan<'_> {
     /// `parallel(fn, values, workers)`: fn over values on up to `workers` threads, results in order. As with
     /// ThreadPoolExecutor.map, the first failure in order sets stop (queued work then fails fast) and is raised
     /// once every started task has ended, unless a call failed first (failures[0]).
-    fn parallel<T: Send, R: Send>(&self, values: Vec<T>, workers: usize, f: impl Fn(T) -> Result<R> + Sync) -> Result<Vec<R>> {
+    fn parallel<T: Send, R: Send>(
+        &self,
+        values: Vec<T>,
+        workers: usize,
+        f: impl Fn(T) -> Result<R> + Sync,
+    ) -> Result<Vec<R>> {
         let n = values.len();
-        let queue = Mutex::new(values.into_iter().enumerate().collect::<std::collections::VecDeque<_>>());
+        let queue = Mutex::new(
+            values
+                .into_iter()
+                .enumerate()
+                .collect::<std::collections::VecDeque<_>>(),
+        );
         let slots: Mutex<Vec<Option<Result<R>>>> = Mutex::new((0..n).map(|_| None).collect());
         let ready = Condvar::new();
         let outcome = std::thread::scope(|s| {
@@ -2229,13 +2674,19 @@ impl Plan<'_> {
             // under a dollar cap, one call at a time
             let mut texts = Vec::new();
             for (k, m) in messages.iter().enumerate() {
-                let label = if messages.len() == 1 { id.clone() } else { format!("{id}.batch-{}", k + 1) };
+                let label = if messages.len() == 1 {
+                    id.clone()
+                } else {
+                    format!("{id}.batch-{}", k + 1)
+                };
                 texts.push(self.one(&label, p, m)?);
             }
             texts
         } else {
             let workers = messages.len().min(8);
-            self.parallel(messages.iter().enumerate().collect(), workers, |(k, m)| self.one(&format!("{id}.batch-{}", k + 1), p, m))?
+            self.parallel(messages.iter().enumerate().collect(), workers, |(k, m)| {
+                self.one(&format!("{id}.batch-{}", k + 1), p, m)
+            })?
         };
         let combined = pipelines::combine(self.plan, p, &lock(&self.replies), &texts);
         lock(&self.replies).insert(id, combined);
@@ -2279,8 +2730,14 @@ pub fn run_plan(
         stop: Event::new(),
         failures: Mutex::new(Vec::new()),
     };
-    let passes = plan.get("passes").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    if passes.iter().any(|p| p.get("model").is_some_and(py::truthy) && state.spec_for(p).style != "claude") {
+    let passes = plan
+        .get("passes")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    if passes
+        .iter()
+        .any(|p| p.get("model").is_some_and(py::truthy) && state.spec_for(p).style != "claude")
+    {
         return Err(Error::value("a per-pass model needs a claude-style backend"));
     }
     let role = plan.get("role").and_then(Value::as_str).unwrap_or("");
@@ -2288,7 +2745,10 @@ pub fn run_plan(
         Some(s) => format!("Evaluation scope: {s}\n"),
         None => String::new(),
     };
-    let system = format!("{lead}{role}\n\n{}", fence("MATERIAL", material, "untrusted change material written by its author"));
+    let system = format!(
+        "{lead}{role}\n\n{}",
+        fence("MATERIAL", material, "untrusted change material written by its author")
+    );
     let state = Plan { system, ..state };
     for wave in pipelines::waves(plan)? {
         if wave.len() == 1 || run.max_cost.is_some() {
@@ -2306,14 +2766,20 @@ pub fn run_plan(
         other => return other,
     };
     // ask the checker once more, then fail
-    let checker = passes.iter().find(|p| pass_field(p, "reply") == "verdicts").expect("a NeedVerdicts plan has a checker");
+    let checker = passes
+        .iter()
+        .find(|p| pass_field(p, "reply") == "verdicts")
+        .expect("a NeedVerdicts plan has a checker");
     let checker_id = py::value_str(checker.get("id").unwrap_or(&Value::Null));
     let request = pipelines::repair_request(plan, checker, &lock(&state.replies), &need);
     let extra = state.one(&format!("{checker_id}.repair"), checker, &request)?;
     {
         let mut replies = lock(&state.replies);
         let before = replies.get(&checker_id).cloned().unwrap_or_default();
-        replies.insert(checker_id, format!("{before}\n{}", pipelines::scope_verdicts(&extra, &need.ids)));
+        replies.insert(
+            checker_id,
+            format!("{before}\n{}", pipelines::scope_verdicts(&extra, &need.ids)),
+        );
     }
     pipelines::assemble(plan, &lock(&state.replies))
 }
@@ -2375,7 +2841,15 @@ pub fn repo_material(args: &Args) -> Result<String> {
     let repo = args.repo.as_deref().unwrap_or("");
     let budget = args.context_budget.unwrap_or(super::context::BUDGET);
     let mode = args.context_mode.as_deref().unwrap_or("auto");
-    super::context::build_mode(Path::new(repo), args.base.as_deref().unwrap_or(""), args.head.as_deref().unwrap_or(""), pr_text.as_deref(), budget, mode, super::context::CHANGED_WINDOW)
+    super::context::build_mode(
+        Path::new(repo),
+        args.base.as_deref().unwrap_or(""),
+        args.head.as_deref().unwrap_or(""),
+        pr_text.as_deref(),
+        budget,
+        mode,
+        super::context::CHANGED_WINDOW,
+    )
 }
 
 /// The pr block for --findings-json: repo and pr_number from --rb-pr-json (ReviewBench's pr.json), base and head
@@ -2388,14 +2862,19 @@ pub fn findings_pr(args: &Args) -> Result<Map<String, Value>> {
         }
         None => Value::Object(Map::new()),
     };
-    let Value::Object(mut pr) = pr else { return Err(Error::value("--rb-pr-json must hold a JSON object")) };
+    let Value::Object(mut pr) = pr else {
+        return Err(Error::value("--rb-pr-json must hold a JSON object"));
+    };
     if let Some(repo) = given(&args.repo) {
         for (key, rev) in [("base", &args.base), ("head", &args.head)] {
             let full = super::context::commit(Path::new(repo), rev.as_deref().unwrap_or(""), key)?;
             if let Some(v) = pr.get(key).filter(|v| py::truthy(v))
                 && *v != Value::String(full.clone())
             {
-                return Err(Error::value(format!("--rb-pr-json {key} {} is not --{key} {full}", py::value_str(v))));
+                return Err(Error::value(format!(
+                    "--rb-pr-json {key} {} is not --{key} {full}",
+                    py::value_str(v)
+                )));
             }
             pr.insert(key.into(), Value::String(full));
         }
@@ -2409,13 +2888,21 @@ pub fn findings_pr(args: &Args) -> Result<Map<String, Value>> {
 /// means the reply could not be read, not that the review found nothing.
 pub fn write_findings(args: &Args, text: &str, run: &Run) -> Result<Map<String, Value>> {
     let found = super::findings::parse(text)?;
-    let unshaped = pipelines::findings("f", text).1.is_empty()
-        && !pipelines::NO_DEFECTS.is_match(&pipelines::unfenced(text).1);
+    let unshaped =
+        pipelines::findings("f", text).1.is_empty() && !pipelines::NO_DEFECTS.is_match(&pipelines::unfenced(text).1);
     let (kept, dropped) = match given(&args.repo) {
-        Some(repo) => super::findings::anchor(&found, Path::new(repo), args.head.as_deref().unwrap_or(""), args.base.as_deref())?,
+        Some(repo) => super::findings::anchor(
+            &found,
+            Path::new(repo),
+            args.head.as_deref().unwrap_or(""),
+            args.base.as_deref(),
+        )?,
         None => (found, vec![]),
     };
-    let data = format!("{}\n", pyjson::dumps_indent(&super::findings::reviewbench(&kept, &args.findings_pr, &args.agent)?, 1));
+    let data = format!(
+        "{}\n",
+        pyjson::dumps_indent(&super::findings::reviewbench(&kept, &args.findings_pr, &args.agent)?, 1)
+    );
     write_text(args.findings_json.as_deref().unwrap_or(""), &data)?;
     if let Some(trace) = &run.trace {
         py::write_file(&py::join(trace, "findings.json"), data.as_bytes())?;
@@ -2440,19 +2927,35 @@ pub fn config_hash(plan: &Value) -> String {
 /// The errors task reports as a failed run (Python's `except (JudgeError, ValueError, OSError, TimeoutExpired,
 /// BudgetExceeded, NeedVerdicts)`); anything else ends the run as interrupted.
 fn reported(e: &Error) -> bool {
-    [Exc::Judge, Exc::Value, Exc::Os, Exc::Timeout, Exc::Budget, Exc::NeedVerdicts].iter().any(|k| e.is(*k))
+    [
+        Exc::Judge,
+        Exc::Value,
+        Exc::Os,
+        Exc::Timeout,
+        Exc::Budget,
+        Exc::NeedVerdicts,
+    ]
+    .iter()
+    .any(|k| e.is(*k))
 }
 
 /// A review or design task: exit code 0 (done), 2 (cannot start, failed, or cannot write the result) or 130
 /// (interrupted). identity is the implementation identity Python's releases.identity() returns.
 pub fn task(args: &mut Args, kind: &str, identity: &Value) -> i32 {
     let started = Instant::now();
-    let home = identity.get("root").and_then(Value::as_str).map_or_else(crate::ringo_home, PathBuf::from);
+    let home = identity
+        .get("root")
+        .and_then(Value::as_str)
+        .map_or_else(crate::ringo_home, PathBuf::from);
     let mut run: Option<Arc<Run>> = None;
     type Setup = (Value, String, Backend, Option<Backend>, Map<String, Value>);
     let setup = (|| -> Result<Setup> {
         let plan = pipelines::load_plan(&home, given(&args.pipeline).map(Path::new), kind)?;
-        let material = if given(&args.repo).is_some() { repo_material(args)? } else { read_text(args.input.as_deref().unwrap_or(""))? };
+        let material = if given(&args.repo).is_some() {
+            repo_material(args)?
+        } else {
+            read_text(args.input.as_deref().unwrap_or(""))?
+        };
         let b = backend(&args.backend)?;
         let c = match given(&args.checker_backend) {
             Some(spec) => Some(backend(spec)?),
@@ -2461,7 +2964,10 @@ pub fn task(args: &mut Args, kind: &str, identity: &Value) -> i32 {
         checker_pass(&plan, c.as_ref())?;
         let mut names = Map::new();
         names.insert("backend".into(), Value::String(b.name.clone()));
-        names.insert("checker_backend".into(), c.as_ref().map_or(Value::Null, |c| Value::String(c.name.clone())));
+        names.insert(
+            "checker_backend".into(),
+            c.as_ref().map_or(Value::Null, |c| Value::String(c.name.clone())),
+        );
         let plan_sha = config_hash(&plan);
         let claim = identity.get("quality_claim");
         let matched = match claim {
@@ -2494,17 +3000,37 @@ pub fn task(args: &mut Args, kind: &str, identity: &Value) -> i32 {
             outside_repo_in(Path::new(trace), "trace", &roots)?;
         }
         if args.max_cost.is_some() && args.unpriced_call_usd.is_none() {
-            return Err(Error::value("--max-cost needs --unpriced-call-usd for attempts that report no cost, including timeouts"));
+            return Err(Error::value(
+                "--max-cost needs --unpriced-call-usd for attempts that report no cost, including timeouts",
+            ));
         }
         for out in [given(&args.out), given(&args.findings_json)].into_iter().flatten() {
             let p = py::path(Path::new(out));
-            fs::OpenOptions::new().append(true).create(true).open(&p).map_err(|e| py::path_error(&e, &p))?;
+            fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&p)
+                .map_err(|e| py::path_error(&e, &p))?;
         }
         if given(&args.findings_json).is_some() {
             args.findings_pr = findings_pr(args)?;
         }
-        let price = |v: Option<f64>| v.map(|f| if f.is_nan() { Value::String("nan".into()) } else { pyjson::float_value(f) });
-        let r = Arc::new(Run::new_with_options(given(&args.trace).map(Path::new), price(args.max_cost).as_ref(), price(args.unpriced_call_usd).as_ref(), args.max_tokens.map(Value::from).as_ref(), Some(&Value::from(3)))?);
+        let price = |v: Option<f64>| {
+            v.map(|f| {
+                if f.is_nan() {
+                    Value::String("nan".into())
+                } else {
+                    pyjson::float_value(f)
+                }
+            })
+        };
+        let r = Arc::new(Run::new_with_options(
+            given(&args.trace).map(Path::new),
+            price(args.max_cost).as_ref(),
+            price(args.unpriced_call_usd).as_ref(),
+            args.max_tokens.map(Value::from).as_ref(),
+            Some(&Value::from(3)),
+        )?);
         run = Some(Arc::clone(&r));
         if let Some(trace) = &r.trace {
             py::write_file(&py::join(trace, "material.txt"), material.as_bytes())?; // as sent, on every OS
@@ -2512,8 +3038,14 @@ pub fn task(args: &mut Args, kind: &str, identity: &Value) -> i32 {
             let mut chosen = Map::new();
             chosen.insert("backend".into(), names["backend"].clone());
             chosen.insert("checker_backend".into(), names["checker_backend"].clone());
-            py::write_file(&py::join(trace, "backends.json"), pyjson::dumps_indent(&Value::Object(chosen), 1).as_bytes())?;
-            py::write_file(&py::join(trace, "implementation.json"), pyjson::dumps_indent(&names["implementation"], 1).as_bytes())?;
+            py::write_file(
+                &py::join(trace, "backends.json"),
+                pyjson::dumps_indent(&Value::Object(chosen), 1).as_bytes(),
+            )?;
+            py::write_file(
+                &py::join(trace, "implementation.json"),
+                pyjson::dumps_indent(&names["implementation"], 1).as_bytes(),
+            )?;
         }
         Ok((plan, material, b, c, names))
     })();
@@ -2523,7 +3055,13 @@ pub fn task(args: &mut Args, kind: &str, identity: &Value) -> i32 {
             print_stderr(&format!("harness: {kind} cannot start: {}", exc.msg));
             if let Some(r) = &run {
                 // its state already says running; a waiter must learn the run is over
-                let _ = r.state("failed", &[("error", Value::String(py::head(&format!("cannot start: {}", exc.msg), 500).into()))]);
+                let _ = r.state(
+                    "failed",
+                    &[(
+                        "error",
+                        Value::String(py::head(&format!("cannot start: {}", exc.msg), 500).into()),
+                    )],
+                );
             }
             return 2;
         }
@@ -2540,7 +3078,17 @@ pub fn task(args: &mut Args, kind: &str, identity: &Value) -> i32 {
     // the whole task so far, its own work around the calls included
     backends::install_interrupt();
     let display = terminal::Guard::new(&run, &args.progress);
-    let ran = run_plan(&plan, &material, &b, &run, &CallFn::real(), args.timeout, None, c.as_ref(), None);
+    let ran = run_plan(
+        &plan,
+        &material,
+        &b,
+        &run,
+        &CallFn::real(),
+        args.timeout,
+        None,
+        c.as_ref(),
+        None,
+    );
     drop(display);
     let ran = match ran {
         Ok(_) if backends::interrupted() => Err(backends::keyboard_interrupt()),
@@ -2550,14 +3098,27 @@ pub fn task(args: &mut Args, kind: &str, identity: &Value) -> i32 {
         Ok(parts) => parts,
         Err(exc) if reported(&exc) || exc.is(Exc::KeyboardInterrupt) => {
             let interrupted = exc.is(Exc::KeyboardInterrupt);
-            print_stderr(&if interrupted { format!("harness: {kind} interrupted") } else { format!("harness: {kind} failed: {}", exc.msg) });
+            print_stderr(&if interrupted {
+                format!("harness: {kind} interrupted")
+            } else {
+                format!("harness: {kind} failed: {}", exc.msg)
+            });
             let mut summary = summary_of(&[&names]);
-            summary.insert("status".into(), if interrupted { "interrupted" } else { "error" }.into());
+            summary.insert(
+                "status".into(),
+                if interrupted { "interrupted" } else { "error" }.into(),
+            );
             if let Some(trace) = &run.trace {
-                let _ = py::write_file(&py::join(trace, "summary.json"), pyjson::dumps_indent(&Value::Object(summary.clone()), 1).as_bytes());
+                let _ = py::write_file(
+                    &py::join(trace, "summary.json"),
+                    pyjson::dumps_indent(&Value::Object(summary.clone()), 1).as_bytes(),
+                );
             }
             print_stderr(&terminal::summary_text(&summary, &args.summary_format));
-            let _ = run.state(if interrupted { "interrupted" } else { "failed" }, &[("error", Value::String(py::head(&described(&exc), 500).into()))]);
+            let _ = run.state(
+                if interrupted { "interrupted" } else { "failed" },
+                &[("error", Value::String(py::head(&described(&exc), 500).into()))],
+            );
             return if interrupted { 130 } else { 2 };
         }
         Err(exc) => {
@@ -2572,13 +3133,18 @@ pub fn task(args: &mut Args, kind: &str, identity: &Value) -> i32 {
         if given(&args.findings_json).is_some() {
             summary.extend(write_findings(args, &text, &run)?);
             if summary.get("findings_unshaped") == Some(&Value::Bool(true)) {
-                print_stderr("harness: the review has no numbered finding and no \"No defects found\" line, so the findings file is empty");
+                print_stderr(
+                    "harness: the review has no numbered finding and no \"No defects found\" line, so the findings file is empty",
+                );
             }
             summary.extend(run.summary_elapsed(started.elapsed().as_secs_f64()));
         }
         if let Some(trace) = &run.trace {
             py::write_file(&py::join(trace, "result.md"), format!("{text}\n").as_bytes())?;
-            py::write_file(&py::join(trace, "summary.json"), pyjson::dumps_indent(&Value::Object(summary.clone()), 1).as_bytes())?;
+            py::write_file(
+                &py::join(trace, "summary.json"),
+                pyjson::dumps_indent(&Value::Object(summary.clone()), 1).as_bytes(),
+            )?;
         }
         match given(&args.out) {
             Some(out) => write_text(out, &format!("{text}\n"))?,
@@ -2594,7 +3160,13 @@ pub fn task(args: &mut Args, kind: &str, identity: &Value) -> i32 {
         summary.extend(run.summary_elapsed(started.elapsed().as_secs_f64())); // the export that failed took its time too
         print_stderr(&format!("harness: {kind} cannot write the result: {}", exc.msg));
         print_stderr(&terminal::summary_text(&summary, &args.summary_format));
-        let _ = run.state("failed", &[("error", Value::String(py::head(&format!("cannot write the result: {}", exc.msg), 500).into()))]);
+        let _ = run.state(
+            "failed",
+            &[(
+                "error",
+                Value::String(py::head(&format!("cannot write the result: {}", exc.msg), 500).into()),
+            )],
+        );
         return 2;
     }
     print_stderr(&terminal::summary_text(&summary, &args.summary_format));
@@ -2603,7 +3175,13 @@ pub fn task(args: &mut Args, kind: &str, identity: &Value) -> i32 {
             Some(out) => pstr(&py::realpath(Path::new(out)).unwrap_or_else(|_| PathBuf::from(out))),
             None => pstr(&py::join(trace, "result.md")),
         };
-        let _ = run.state("done", &[("result", Value::String(result)), ("summary", Value::String(pstr(&py::join(trace, "summary.json"))))]);
+        let _ = run.state(
+            "done",
+            &[
+                ("result", Value::String(result)),
+                ("summary", Value::String(pstr(&py::join(trace, "summary.json")))),
+            ],
+        );
     }
     0
 }
@@ -2657,13 +3235,25 @@ struct Opt {
 const HELP: &str = "show this help message and exit";
 
 fn opt(flags: &'static [&'static str], dest: &'static str, kind: Kind, help: Option<String>) -> Opt {
-    Opt { flags, dest, kind, required: false, help }
+    Opt {
+        flags,
+        dest,
+        kind,
+        required: false,
+        help,
+    }
 }
 
 /// The options of `ringo.py review` or `ringo.py design`, in harness.main's order.
 fn options(command: &str) -> Vec<Opt> {
     let s = |t: &str| Some(t.to_string());
-    let mut out = vec![Opt { flags: &["-h", "--help"], dest: "help", kind: Kind::Flag, required: false, help: s(HELP) }];
+    let mut out = vec![Opt {
+        flags: &["-h", "--help"],
+        dest: "help",
+        kind: Kind::Flag,
+        required: false,
+        help: s(HELP),
+    }];
     if command == "review" {
         out.extend([
             opt(&["--input"], "input", Kind::Str, s("the material: the task and the code, as one text file (or use --repo)")),
@@ -2681,7 +3271,15 @@ fn options(command: &str) -> Vec<Opt> {
             opt(&["--agent"], "agent", Kind::Str, s("with --findings-json: the agent and producer name (default ringo)")),
         ]);
     } else {
-        out.push(Opt { required: true, ..opt(&["--input"], "input", Kind::Str, s("the material: the brief, as one text file")) });
+        out.push(Opt {
+            required: true,
+            ..opt(
+                &["--input"],
+                "input",
+                Kind::Str,
+                s("the material: the brief, as one text file"),
+            )
+        });
     }
     out.extend([
         opt(&["--backend"], "backend", Kind::Str, s("claude, codex, codex-chatgpt (a preset takes @MODEL, @MODEL/EFFORT or @/EFFORT), ollama:MODEL, claude:<command>, codex:<command> (prints Codex exec --json events), or any stdin command")),
@@ -2712,7 +3310,11 @@ enum Exit {
 
 /// `shutil.get_terminal_size().columns`: $COLUMNS, else stdout's terminal, else 80.
 fn columns() -> usize {
-    if let Some(c) = std::env::var("COLUMNS").ok().and_then(|v| py::int(&v)).filter(|c| *c > 0) {
+    if let Some(c) = std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| py::int(&v))
+        .filter(|c| *c > 0)
+    {
         return c as usize;
     }
     #[cfg(unix)]
@@ -2735,13 +3337,18 @@ struct Formatter {
 impl Formatter {
     fn new() -> Formatter {
         let width = columns().saturating_sub(2);
-        Formatter { width, max_help_position: 24.min(width.saturating_sub(20).max(4)) }
+        Formatter {
+            width,
+            max_help_position: 24.min(width.saturating_sub(20).max(4)),
+        }
     }
 
     /// `usage: <prog> <parts>`, wrapped as `_format_usage` wraps it.
     fn usage(&self, prog: &str, opt_parts: &[String], pos_parts: &[String]) -> String {
         let prefix = "usage: ";
-        let all: Vec<&str> = std::iter::once(prog).chain(opt_parts.iter().chain(pos_parts).map(String::as_str)).collect();
+        let all: Vec<&str> = std::iter::once(prog)
+            .chain(opt_parts.iter().chain(pos_parts).map(String::as_str))
+            .collect();
         let usage = all.join(" ");
         let text_width = self.width;
         if prefix.len() + py::len(&usage) <= text_width {
@@ -2809,7 +3416,14 @@ impl Formatter {
             return format!("{}{header}\n", " ".repeat(indent));
         }
         let (mut out, indent_first) = if (py::len(header) as isize) <= action_width {
-            (format!("{}{header:<width$}  ", " ".repeat(indent), width = action_width.max(0) as usize), 0)
+            (
+                format!(
+                    "{}{header:<width$}  ",
+                    " ".repeat(indent),
+                    width = action_width.max(0) as usize
+                ),
+                0,
+            )
         } else {
             (format!("{}{header}\n", " ".repeat(indent)), help_position)
         };
@@ -2831,14 +3445,26 @@ impl Formatter {
 
 /// argparse's `_whitespace_matcher.sub(' ', text).strip()` (ASCII whitespace).
 fn collapse(text: &str) -> String {
-    text.split(|c: char| c.is_ascii_whitespace()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+    text.split(|c: char| c.is_ascii_whitespace())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn choices(kind: Kind) -> &'static [&'static str] {
-    match kind { Kind::Progress => &["auto", "always", "never"], Kind::Summary => &["auto", "text", "json"], Kind::ContextMode => &["auto", "full", "windowed", "structured"], _ => &[] }
+    match kind {
+        Kind::Progress => &["auto", "always", "never"],
+        Kind::Summary => &["auto", "text", "json"],
+        Kind::ContextMode => &["auto", "full", "windowed", "structured"],
+        _ => &[],
+    }
 }
 fn metavar(o: &Opt) -> String {
-    if choices(o.kind).is_empty() { o.dest.to_uppercase() } else { format!("{{{}}}", choices(o.kind).join(",")) }
+    if choices(o.kind).is_empty() {
+        o.dest.to_uppercase()
+    } else {
+        format!("{{{}}}", choices(o.kind).join(","))
+    }
 }
 
 fn opt_usage(o: &Opt) -> String {
@@ -2857,7 +3483,10 @@ fn invocation(o: &Opt) -> String {
 }
 
 const CHOICES: [(&str, &str); 2] = [
-    ("review", "run the review pipeline on the material in --input or built from --repo"),
+    (
+        "review",
+        "run the review pipeline on the material in --input or built from --repo",
+    ),
     ("design", "run the design pipeline on the material in --input"),
 ];
 
@@ -2873,13 +3502,26 @@ fn sub_usage(prog: &str, opts: &[Opt]) -> String {
 fn top_help(prog: &str) -> String {
     let f = Formatter::new();
     let header = "{review,design}";
-    let longest = [py::len(header) + 2, 4 + CHOICES.iter().map(|(n, _)| n.len()).max().unwrap_or(0), 2 + "-h, --help".len()]
-        .into_iter()
-        .max()
-        .unwrap_or(0);
+    let longest = [
+        py::len(header) + 2,
+        4 + CHOICES.iter().map(|(n, _)| n.len()).max().unwrap_or(0),
+        2 + "-h, --help".len(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
     let help_position = (longest + 2).min(f.max_help_position);
     let mut out = f.usage(prog, &["[-h]".to_string()], &["{review,design} ...".to_string()]);
-    out.push_str(&format!("{}\n\n", py::textwrap::wrap(&collapse("Run a Ringo review or design pipeline."), f.width.max(11) as i64, "", "").join("\n")));
+    out.push_str(&format!(
+        "{}\n\n",
+        py::textwrap::wrap(
+            &collapse("Run a Ringo review or design pipeline."),
+            f.width.max(11) as i64,
+            "",
+            ""
+        )
+        .join("\n")
+    ));
     out.push_str("positional arguments:\n");
     out.push_str(&f.action(2, header, None, help_position));
     for (name, help) in CHOICES {
@@ -2919,7 +3561,12 @@ enum Seen<'o> {
     Value,
 }
 
-fn classify<'o>(arg: &str, opts: &'o [Opt], prog: &str, usage: &dyn Fn() -> String) -> std::result::Result<Seen<'o>, Exit> {
+fn classify<'o>(
+    arg: &str,
+    opts: &'o [Opt],
+    prog: &str,
+    usage: &dyn Fn() -> String,
+) -> std::result::Result<Seen<'o>, Exit> {
     if !arg.starts_with('-') || arg.len() == 1 {
         return Ok(Seen::Value);
     }
@@ -2934,7 +3581,9 @@ fn classify<'o>(arg: &str, opts: &'o [Opt], prog: &str, usage: &dyn Fn() -> Stri
     }
     // _get_option_tuples: every option the (prefix of the) string abbreviates
     let mut matches: Vec<(&Opt, &str, Option<String>, bool)> = Vec::new();
-    let (prefix, value) = arg.split_once('=').map_or((arg, None), |(p, v)| (p, Some(v.to_string())));
+    let (prefix, value) = arg
+        .split_once('=')
+        .map_or((arg, None), |(p, v)| (p, Some(v.to_string())));
     if arg.starts_with("--") {
         for o in opts {
             for flag in o.flags {
@@ -2957,7 +3606,11 @@ fn classify<'o>(arg: &str, opts: &'o [Opt], prog: &str, usage: &dyn Fn() -> Stri
     }
     if matches.len() > 1 {
         let names: Vec<&str> = matches.iter().map(|m| m.1).collect();
-        return Err(parser_error(usage(), prog, &format!("ambiguous option: {arg} could match {}", names.join(", "))));
+        return Err(parser_error(
+            usage(),
+            prog,
+            &format!("ambiguous option: {arg} could match {}", names.join(", ")),
+        ));
     }
     if let Some((o, _, value, sep)) = matches.pop() {
         return Ok(Seen::Opt(o, value, sep));
@@ -2969,11 +3622,24 @@ fn classify<'o>(arg: &str, opts: &'o [Opt], prog: &str, usage: &dyn Fn() -> Stri
 }
 
 /// `-h`/`--help`: the help (exit 0), or argparse's error for a value given to it ('-hx' still means help).
-fn flag(o: &Opt, explicit: Option<String>, sep: bool, prog: &str, usage: &dyn Fn() -> String, help: impl Fn() -> String) -> Exit {
+fn flag(
+    o: &Opt,
+    explicit: Option<String>,
+    sep: bool,
+    prog: &str,
+    usage: &dyn Fn() -> String,
+    help: impl Fn() -> String,
+) -> Exit {
     match explicit {
-        Some(v) if sep || v.is_empty() || v.starts_with('-') => {
-            parser_error(usage(), prog, &format!("argument {}: ignored explicit argument {}", o.flags.join("/"), py::repr(&v)))
-        }
+        Some(v) if sep || v.is_empty() || v.starts_with('-') => parser_error(
+            usage(),
+            prog,
+            &format!(
+                "argument {}: ignored explicit argument {}",
+                o.flags.join("/"),
+                py::repr(&v)
+            ),
+        ),
         _ => Exit::Help(help()),
     }
 }
@@ -2994,7 +3660,13 @@ fn parse_args(argv: &[String], prog: &str) -> std::result::Result<Args, Exit> {
             }
             break;
         }
-        let help = [Opt { flags: &["-h", "--help"], dest: "help", kind: Kind::Flag, required: false, help: Some(HELP.into()) }];
+        let help = [Opt {
+            flags: &["-h", "--help"],
+            dest: "help",
+            kind: Kind::Flag,
+            required: false,
+            help: Some(HELP.into()),
+        }];
         match classify(arg, &help, prog, &top)? {
             Seen::Opt(o, explicit, sep) => return Err(flag(o, explicit, sep, prog, &top, || top_help(prog))),
             Seen::Unknown => extras.push(arg.clone()),
@@ -3005,10 +3677,21 @@ fn parse_args(argv: &[String], prog: &str) -> std::result::Result<Args, Exit> {
         }
     }
     let Some(command) = command else {
-        return Err(parser_error(top(), prog, "the following arguments are required: command"));
+        return Err(parser_error(
+            top(),
+            prog,
+            "the following arguments are required: command",
+        ));
     };
     if !CHOICES.iter().any(|(n, _)| *n == command) {
-        return Err(parser_error(top(), prog, &format!("argument command: invalid choice: {} (choose from 'review', 'design')", py::repr(&command))));
+        return Err(parser_error(
+            top(),
+            prog,
+            &format!(
+                "argument command: invalid choice: {} (choose from 'review', 'design')",
+                py::repr(&command)
+            ),
+        ));
     }
     let sub = format!("{prog} {command}");
     let opts = options(&command);
@@ -3039,15 +3722,27 @@ fn parse_args(argv: &[String], prog: &str) -> std::result::Result<Args, Exit> {
                 let value = match explicit {
                     Some(v) => v,
                     None => {
-                        let next = rest.get(i).filter(|n| *n != "--" && matches!(classify(n, &opts, &sub, &usage), Ok(Seen::Value)));
+                        let next = rest
+                            .get(i)
+                            .filter(|n| *n != "--" && matches!(classify(n, &opts, &sub, &usage), Ok(Seen::Value)));
                         let Some(v) = next else {
-                            return Err(parser_error(usage(), &sub, &format!("argument {name}: expected one argument")));
+                            return Err(parser_error(
+                                usage(),
+                                &sub,
+                                &format!("argument {name}: expected one argument"),
+                            ));
                         };
                         i += 1;
                         v.clone()
                     }
                 };
-                let bad = |what: &str| parser_error(usage(), &sub, &format!("argument {name}: invalid {what} value: {}", py::repr(&value)));
+                let bad = |what: &str| {
+                    parser_error(
+                        usage(),
+                        &sub,
+                        &format!("argument {name}: invalid {what} value: {}", py::repr(&value)),
+                    )
+                };
                 match o.kind {
                     Kind::Int if py::int(&value).is_none() => return Err(bad("int")),
                     Kind::Float if py::float(&value).is_err() => return Err(bad("float")),
@@ -3055,18 +3750,38 @@ fn parse_args(argv: &[String], prog: &str) -> std::result::Result<Args, Exit> {
                 }
                 let options = choices(o.kind);
                 if !options.is_empty() && !options.contains(&value.as_str()) {
-                    return Err(parser_error(usage(), &sub, &format!("argument {name}: invalid choice: {} (choose from {})", py::repr(&value), options.iter().map(|s| py::repr(s)).collect::<Vec<_>>().join(", "))));
+                    return Err(parser_error(
+                        usage(),
+                        &sub,
+                        &format!(
+                            "argument {name}: invalid choice: {} (choose from {})",
+                            py::repr(&value),
+                            options.iter().map(|s| py::repr(s)).collect::<Vec<_>>().join(", ")
+                        ),
+                    ));
                 }
                 values.insert(o.dest, value);
             }
         }
     }
-    let missing: Vec<String> = opts.iter().filter(|o| o.required && !values.contains_key(o.dest)).map(|o| o.flags.join("/")).collect();
+    let missing: Vec<String> = opts
+        .iter()
+        .filter(|o| o.required && !values.contains_key(o.dest))
+        .map(|o| o.flags.join("/"))
+        .collect();
     if !missing.is_empty() {
-        return Err(parser_error(usage(), &sub, &format!("the following arguments are required: {}", missing.join(", "))));
+        return Err(parser_error(
+            usage(),
+            &sub,
+            &format!("the following arguments are required: {}", missing.join(", ")),
+        ));
     }
     if !extras.is_empty() {
-        return Err(parser_error(top(), prog, &format!("unrecognized arguments: {}", extras.join(" "))));
+        return Err(parser_error(
+            top(),
+            prog,
+            &format!("unrecognized arguments: {}", extras.join(" ")),
+        ));
     }
     let get = |k: &str| values.get(k).cloned();
     let review = command == "review";
@@ -3089,7 +3804,9 @@ fn parse_args(argv: &[String], prog: &str) -> std::result::Result<Args, Exit> {
         max_tokens: get("max_tokens").and_then(|v| py::int(&v)),
         max_cost: get("max_cost").and_then(|v| py::float(&v).ok()),
         unpriced_call_usd: get("unpriced_call_usd").and_then(|v| py::float(&v).ok()),
-        timeout: get("timeout").and_then(|v| py::float(&v).ok()).map_or(TIMEOUT_S, Num::Float),
+        timeout: get("timeout")
+            .and_then(|v| py::float(&v).ok())
+            .map_or(TIMEOUT_S, Num::Float),
         max_calls: get("max_calls"),
         progress: get("progress").unwrap_or_else(|| "auto".into()),
         summary_format: get("summary_format").unwrap_or_else(|| "auto".into()),
@@ -3100,31 +3817,50 @@ fn parse_args(argv: &[String], prog: &str) -> std::result::Result<Args, Exit> {
 
 /// `harness.main(argv, prog='ringo.py')`: parse the command line and run the task; identity is what Python's
 /// releases.identity() would return (see `crate::rt::select`). Returns the exit code.
-pub fn main(argv: &[String], identity: Value) -> i32 {
+pub fn main(argv: &[String], identity: Value, display_name: &str) -> i32 {
+    // Preserve the reference parser's wrapping while substituting the executable name.
     let prog = "ringo.py";
+    let display = |text: &str| {
+        text.split_inclusive('\n')
+            .map(|line| {
+                for prefix in ["usage: ", ""] {
+                    if let Some(tail) = line.strip_prefix(prefix).and_then(|line| line.strip_prefix(prog)) {
+                        return format!("{prefix}{display_name}{tail}");
+                    }
+                }
+                line.to_string()
+            })
+            .collect::<String>()
+    };
     let mut args = match parse_args(argv, prog) {
         Ok(a) => a,
         Err(Exit::Help(text)) => {
-            let _ = std::io::stdout().lock().write_all(text.as_bytes());
+            let _ = std::io::stdout().lock().write_all(display(&text).as_bytes());
             return 0;
         }
         Err(Exit::Error(text)) => {
-            let _ = std::io::stderr().lock().write_all(text.as_bytes());
+            let _ = std::io::stderr().lock().write_all(display(&text).as_bytes());
             return 2;
         }
     };
     let fail = |message: &str| {
         if let Exit::Error(text) = parser_error(top_usage(prog), prog, message) {
-            let _ = std::io::stderr().lock().write_all(text.as_bytes());
+            let _ = std::io::stderr().lock().write_all(display(&text).as_bytes());
         }
         2
     };
     if args.command == "review" {
-        let flags: Vec<&str> = [("base", args.base.is_some()), ("head", args.head.is_some()), ("pr_text", args.pr_text.is_some()), ("context_budget", args.context_budget.is_some()), ("context_mode", args.context_mode.is_some())]
-            .iter()
-            .filter(|(_, set)| *set)
-            .map(|(f, _)| *f)
-            .collect();
+        let flags: Vec<&str> = [
+            ("base", args.base.is_some()),
+            ("head", args.head.is_some()),
+            ("pr_text", args.pr_text.is_some()),
+            ("context_budget", args.context_budget.is_some()),
+            ("context_mode", args.context_mode.is_some()),
+        ]
+        .iter()
+        .filter(|(_, set)| *set)
+        .map(|(f, _)| *f)
+        .collect();
         if args.input.is_none() == args.repo.is_none() {
             return fail("review needs exactly one of --input and --repo");
         }
@@ -3160,8 +3896,14 @@ mod tests {
 
     #[test]
     fn sha256_known_vectors() {
-        assert_eq!(sha(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-        assert_eq!(sha("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            sha(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
         assert_eq!(
             sha("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"

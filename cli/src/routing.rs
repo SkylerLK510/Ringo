@@ -30,7 +30,9 @@ impl Role {
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|role| role.name() == text.trim().to_ascii_lowercase())
+        Self::ALL
+            .into_iter()
+            .find(|role| role.name() == text.trim().to_ascii_lowercase())
     }
 }
 
@@ -111,8 +113,17 @@ impl Capability {
             Readiness::Unavailable { reason, corrective } => format!("unavailable: {reason} ({corrective})"),
         };
         let context = self.context.map_or("unknown".to_string(), |tokens| tokens.to_string());
-        format!("{} [{}] · {state} · installed {} · sign-in {} · roles {roles} · tools {} · edit {} · cancellation {} · context {context} · usage {}",
-                self.name, self.adapter, self.installed, self.sign_in, self.tools, self.edit, self.cancellation, self.usage.name())
+        format!(
+            "{} [{}] · {state} · installed {} · sign-in {} · roles {roles} · tools {} · edit {} · cancellation {} · context {context} · usage {}",
+            self.name,
+            self.adapter,
+            self.installed,
+            self.sign_in,
+            self.tools,
+            self.edit,
+            self.cancellation,
+            self.usage.name()
+        )
     }
 }
 
@@ -121,7 +132,12 @@ impl Capability {
 /// `read_mode`: the shell is in read mode, where no agent edits, so an adapter whose only turns edit its own copy
 /// cannot take a worker turn until the owner changes mode.
 pub fn agent_capability(
-    agent: Agent, program: &Path, installed: bool, sign_in: &SignIn, git: bool, read_mode: bool,
+    agent: Agent,
+    program: &Path,
+    installed: bool,
+    sign_in: &SignIn,
+    git: bool,
+    read_mode: bool,
 ) -> Capability {
     let spec: &Spec = agent.spec();
     let signed = match sign_in {
@@ -135,7 +151,10 @@ pub fn agent_capability(
             corrective: "install it and run /setup".into(),
         }
     } else if let SignIn::No(why) = sign_in {
-        Readiness::Unavailable { reason: format!("not signed in ({why})"), corrective: sign_in_action(spec).into() }
+        Readiness::Unavailable {
+            reason: format!("not signed in ({why})"),
+            corrective: sign_in_action(spec),
+        }
     } else if !git && !spec.read {
         Readiness::Unavailable {
             reason: "its only edit mode is its own git worktree copy, which needs a git repository".into(),
@@ -248,13 +267,24 @@ pub struct Effective {
 pub fn effective(role: Role, agent: Agent, assigned_model: Option<&str>, session_model: Option<&str>) -> Effective {
     match assigned_model {
         Some(model) => Effective {
-            role, agent, model: Some(model.to_string()), origin: ModelOrigin::TaskAssignment,
+            role,
+            agent,
+            model: Some(model.to_string()),
+            origin: ModelOrigin::TaskAssignment,
         },
         None => match session_model {
             Some(model) => Effective {
-                role, agent, model: Some(model.to_string()), origin: ModelOrigin::SessionModel,
+                role,
+                agent,
+                model: Some(model.to_string()),
+                origin: ModelOrigin::SessionModel,
             },
-            None => Effective { role, agent, model: None, origin: ModelOrigin::AgentDefault },
+            None => Effective {
+                role,
+                agent,
+                model: None,
+                origin: ModelOrigin::AgentDefault,
+            },
         },
     }
 }
@@ -273,7 +303,10 @@ impl Effective {
 /// failure: the agent's own default applies.
 pub fn model_problem(agent: Agent, model: &str) -> Option<String> {
     if !takes_model(agent) {
-        return Some(format!("{} chooses its own model and takes none from Ringo", agent.name()));
+        return Some(format!(
+            "{} chooses its own model and takes none from Ringo",
+            agent.name()
+        ));
     }
     if !valid_model(model) {
         return Some("a model's name is one word, as its agent takes it (for example opus or gpt-6-astra)".into());
@@ -317,19 +350,37 @@ mod tests {
 
     #[test]
     fn not_installed_has_a_corrective_action() {
-        let capability = agent_capability(claude(), Path::new("/nope/claude"), false, &SignIn::Unknown, true, false);
+        let capability = agent_capability(
+            claude(),
+            Path::new("/nope/claude"),
+            false,
+            &SignIn::Unknown,
+            true,
+            false,
+        );
         assert!(!capability.available());
         let problem = capability.readiness.problem().unwrap();
-        assert!(problem.contains("not installed") && problem.contains("/setup"), "{problem}");
+        assert!(
+            problem.contains("not installed") && problem.contains("/setup"),
+            "{problem}"
+        );
     }
 
     #[test]
     fn an_api_key_login_is_unavailable_and_names_the_subscription_login() {
         let capability = agent_capability(
-            claude(), Path::new("/bin/true"), true, &SignIn::No("signed in with api_key".into()), true, false,
+            claude(),
+            Path::new("/bin/true"),
+            true,
+            &SignIn::No("signed in with api_key".into()),
+            true,
+            false,
         );
         let problem = capability.readiness.problem().unwrap();
-        assert!(problem.contains("not signed in") && problem.contains("claude auth login"), "{problem}");
+        assert!(
+            problem.contains("not signed in") && problem.contains("claude auth login"),
+            "{problem}"
+        );
     }
 
     #[test]
@@ -346,13 +397,23 @@ mod tests {
         // Read mode lets no agent edit, so a write-only adapter cannot take a worker turn; a read adapter still can.
         let read_mode = agent_capability(grok, Path::new("/bin/true"), true, &SignIn::Unknown, true, true);
         let problem = read_mode.readiness.problem().unwrap();
-        assert!(problem.contains("read mode") && problem.contains("/mode ask"), "{problem}");
+        assert!(
+            problem.contains("read mode") && problem.contains("/mode ask"),
+            "{problem}"
+        );
         assert!(agent_capability(claude(), Path::new("/bin/true"), true, &SignIn::Unknown, true, true).available());
     }
 
     #[test]
     fn token_reporting_is_partial_not_complete_and_plain_is_unknown() {
-        let claude = agent_capability(self::claude(), Path::new("/bin/true"), true, &SignIn::Yes("claude.ai".into()), true, false);
+        let claude = agent_capability(
+            self::claude(),
+            Path::new("/bin/true"),
+            true,
+            &SignIn::Yes("claude.ai".into()),
+            true,
+            false,
+        );
         assert_eq!(claude.usage, UsageCoverage::Partial);
         let grok = Agent::from_name("grok").unwrap();
         let plain = agent_capability(grok, Path::new("/bin/true"), true, &SignIn::Unknown, true, false);
@@ -363,7 +424,10 @@ mod tests {
     fn the_local_worker_is_never_advertised_available() {
         let here = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let capability = local_worker_capability(here);
-        assert!(capability.local && capability.installed, "the package is in this checkout");
+        assert!(
+            capability.local && capability.installed,
+            "the package is in this checkout"
+        );
         assert!(!capability.available(), "live generation is not certified");
         assert!(capability.readiness.problem().unwrap().contains("cancellation"));
         let missing = local_worker_capability(Path::new("/nonexistent"));
@@ -374,12 +438,33 @@ mod tests {
     #[test]
     fn precedence_is_task_model_then_session_model_then_default() {
         let agent = claude();
-        assert_eq!(effective(Role::Worker, agent, Some("opus"), Some("sonnet")),
-                   Effective { role: Role::Worker, agent, model: Some("opus".into()), origin: ModelOrigin::TaskAssignment });
-        assert_eq!(effective(Role::Worker, agent, None, Some("sonnet")),
-                   Effective { role: Role::Worker, agent, model: Some("sonnet".into()), origin: ModelOrigin::SessionModel });
-        assert_eq!(effective(Role::Worker, agent, None, None),
-                   Effective { role: Role::Worker, agent, model: None, origin: ModelOrigin::AgentDefault });
+        assert_eq!(
+            effective(Role::Worker, agent, Some("opus"), Some("sonnet")),
+            Effective {
+                role: Role::Worker,
+                agent,
+                model: Some("opus".into()),
+                origin: ModelOrigin::TaskAssignment
+            }
+        );
+        assert_eq!(
+            effective(Role::Worker, agent, None, Some("sonnet")),
+            Effective {
+                role: Role::Worker,
+                agent,
+                model: Some("sonnet".into()),
+                origin: ModelOrigin::SessionModel
+            }
+        );
+        assert_eq!(
+            effective(Role::Worker, agent, None, None),
+            Effective {
+                role: Role::Worker,
+                agent,
+                model: None,
+                origin: ModelOrigin::AgentDefault
+            }
+        );
     }
 
     #[test]
