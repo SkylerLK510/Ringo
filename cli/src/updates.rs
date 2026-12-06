@@ -928,7 +928,12 @@ fn stage_prebuilt(
         cleanup();
         return failed(format!("{} could not be written", unpack.display()));
     }
-    // what was there is a damaged or older copy of this version (cached_prebuilt said no)
+    // another shell may have staged this version while this one downloaded it: that copy is used, not deleted
+    if cached_prebuilt(&dir, asset) {
+        cleanup();
+        return staged();
+    }
+    // what is there is a damaged or older copy of this version
     if dir.exists() {
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1092,8 +1097,8 @@ fn update_to_release(
             }
         }
     };
-    if let (Outcome::Staged(..), Some(repo)) = (&outcome, repo.as_deref()) {
-        prune(repo, install);
+    if let Outcome::Staged(..) = &outcome {
+        prune(repo.as_deref(), install); // prebuilt versions go without git too
     }
     outcome
 }
@@ -1225,8 +1230,9 @@ pub fn install(exe: &Path, new: &Path) -> Result<(), String> {
 }
 
 /// Removes versions past the three newest that no open shell has used for three days: each open shell marks its own
-/// (`.used`) when it opens and at every hourly check.
-fn prune(repo: &Path, install: &Path) {
+/// (`.used`) when it opens and at every hourly check. A version built from source is a worktree of `repo`, left alone
+/// when there is none to remove it from.
+fn prune(repo: Option<&Path>, install: &Path) {
     let age = |p: &Path| {
         fs::metadata(p)
             .and_then(|m| m.modified())
@@ -1245,7 +1251,7 @@ fn prune(repo: &Path, install: &Path) {
         if age(&dir.join(".used")).is_none_or(|a| a > Duration::from_secs(3 * DAY_S)) {
             if !dir.join(".git").is_file() {
                 let _ = fs::remove_dir_all(&dir); // unpacked from a release archive, not a worktree
-            } else {
+            } else if let Some(repo) = repo {
                 let _ = git(repo, &["worktree", "remove", "--force", &dir.to_string_lossy()]);
             }
         }
