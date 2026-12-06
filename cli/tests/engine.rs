@@ -6464,3 +6464,115 @@ for line in sys.stdin:
         "{report}"
     );
 }
+
+#[test]
+fn a_poisoned_resumed_claude_session_is_reset_across_restart_and_preserves_handoff() {
+    let r = repo("poisoned-resumed-claude");
+    let claude = fake(
+        &root(),
+        "claude-poisoned-empty",
+        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+         head -n 1 > \"$0.stdin\"\n\
+         if grep -qx -- --resume \"$0.argv\"; then\n\
+           echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-poison\",\"apiKeySource\":\"none\"}'\n\
+           echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"model_usage_since_last_result\":{}}'\n\
+           exit 0\n\
+         fi\n\
+         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-fresh\",\"apiKeySource\":\"none\"}'\n\
+         echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"recovered\"}'\n",
+    );
+    let codex = fake(
+        &root(),
+        "codex-poisoned-peer",
+        "#!/bin/sh\n\
+         read -r _ && echo '{\"id\":1,\"result\":{}}'\n\
+         read -r _ && echo '{\"id\":2,\"result\":{\"thread\":{\"id\":\"t-peer\"}}}'\n\
+         read -r _ && echo '{\"id\":3,\"result\":{\"turn\":{\"id\":\"u-peer\"}}}'\n\
+         echo '{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t-peer\",\"item\":{\"type\":\"agentMessage\",\"text\":\"codex fixed the build\"}}}'\n\
+         echo '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t-peer\",\"turn\":{\"id\":\"u-peer\",\"status\":\"completed\"}}}'\n",
+    );
+    let mut s = session(&r, agent("claude"), &claude);
+    s.programs.insert(agent("codex"), codex);
+
+    // Turn 1: Claude establishes a session.
+    said(&mut s, "claude", "initial task");
+    assert!(s.has_conversation(agent("claude")));
+
+    // Turn 2: Codex does work in the shared conversation.
+    said(&mut s, "codex", "fix the build");
+
+    // Turn 3: Resumed Claude returns empty result with 0 tokens (`model_usage_since_last_result: {}`).
+    let id = s.launch_agent(agent("claude"), false, "continue work").unwrap();
+    assert_eq!(wait(&mut s, id), Status::Failed("no final reply".into()));
+    let job = s.job(id).unwrap();
+    assert!(job.resume_lost, "poisoned resumed turn should mark resume_lost");
+    assert!(job.retry_fresh, "zero-work poisoned turn should mark retry_fresh");
+    assert!(
+        !s.has_conversation(agent("claude")),
+        "poisoned session must be cleared immediately"
+    );
+
+    // Simulated /restart: keep() + go_on() must NOT reload the poisoned session.
+    let kept = s.keep(None).unwrap();
+    let mut restarted = session(&r, agent("claude"), &claude);
+    assert!(restarted.go_on(&kept).is_some());
+    assert!(
+        !restarted.has_conversation(agent("claude")),
+        "restarted session must not reload the poisoned thread"
+    );
+
+    // Turn 4 after restart: starts fresh (no --resume) and still receives Codex's turn #2 handoff.
+    said(&mut restarted, "claude", "continue work");
+    let (heard, resumed) = claude_heard(&claude);
+    assert!(!resumed, "turn after reset must start fresh, not --resume");
+    assert!(
+        heard.contains("codex fixed the build"),
+        "handoff from #2 must be preserved when #3 did zero work: {heard}"
+    );
+}
+
+#[test]
+fn an_unresumable_tool_use_or_prompt_too_long_error_resets_resumed_session() {
+    for (name, err) in [
+        ("prompt-too-long", "Prompt is too long"),
+        (
+            "dangling-tool-use",
+            "messages.4: tool_use ids were found without tool_result blocks immediately after",
+        ),
+    ] {
+        let r = repo(&format!("unresumable-{name}"));
+        let claude = fake(
+            &root(),
+            &format!("claude-unresumable-{name}"),
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+                 head -n 1 > \"$0.stdin\"\n\
+                 if grep -qx -- --resume \"$0.argv\"; then\n\
+                   echo '{{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"\",\"errors\":[\"{err}\"]}}'\n\
+                   exit 1\n\
+                 fi\n\
+                 echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-ok\",\"apiKeySource\":\"none\"}}'\n\
+                 echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}}'\n"
+            ),
+        );
+        let mut s = session(&r, agent("claude"), &claude);
+        said(&mut s, "claude", "start");
+        assert!(s.has_conversation(agent("claude")));
+
+        let id = s.launch_agent(agent("claude"), false, "next").unwrap();
+        let status = wait(&mut s, id);
+        assert!(
+            matches!(&status, Status::Failed(reason) if reason.contains(err)),
+            "{name}: error detail should be surfaced: {status:?}"
+        );
+        assert!(
+            !s.has_conversation(agent("claude")),
+            "{name}: unresumable session must be cleared"
+        );
+        assert!(s.job(id).unwrap().retry_fresh, "{name}: zero-work turn should retry fresh");
+
+        said(&mut s, "claude", "next");
+        let (_, resumed) = claude_heard(&claude);
+        assert!(!resumed, "{name}: next turn must start fresh");
+    }
+}
