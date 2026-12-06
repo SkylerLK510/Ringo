@@ -6435,12 +6435,12 @@ for line in sys.stdin:
         "Claude system prompt missing CLAUDE.md: {c_sys}"
     );
     assert!(
-        c_sys.contains("[Active Workspace Target: staging"),
+        c_sys.contains("[Workspace context: staging"),
         "Claude system prompt missing /env context: {c_sys}"
     );
     let c_msg = fs::read_to_string(claude.with_extension("msg")).unwrap();
     assert!(
-        !c_msg.contains("[Active Workspace Target:"),
+        !c_msg.contains("[Workspace context:"),
         "workspace context should be in system prefix, not user msg: {c_msg}"
     );
 
@@ -6453,7 +6453,7 @@ for line in sys.stdin:
         "Codex developerInstructions missing rules.md: {x_dev}"
     );
     assert!(
-        x_dev.contains("[Active Workspace Target: staging"),
+        x_dev.contains("[Workspace context: staging"),
         "Codex developerInstructions missing /env context: {x_dev}"
     );
 

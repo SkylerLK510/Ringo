@@ -437,13 +437,13 @@ mod tests {
         let out = compose_codex_developer_instructions(
             Some(b"Always run cargo test.\n"),
             Some(b"You are a Rust specialist."),
-            Some("\n\n[Active Workspace Target: staging (ssh://host:/srv)]"),
+            Some("\n\n[Workspace context: staging (ssh://host:/srv)]"),
             Some("Ringo launched this conversation."),
         )
         .unwrap();
         assert!(out.contains("Always run cargo test."));
         assert!(out.contains("You are a Rust specialist."));
-        assert!(out.contains("[Active Workspace Target: staging (ssh://host:/srv)]"));
+        assert!(out.contains("[Workspace context: staging (ssh://host:/srv)]"));
         assert!(out.contains("Ringo launched this conversation."));
     }
 }
