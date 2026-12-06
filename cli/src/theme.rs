@@ -285,7 +285,13 @@ pub fn update_settings(change: impl FnOnce(&mut serde_json::Value)) -> Result<()
 fn update_settings_at(path: &std::path::Path, change: impl FnOnce(&mut serde_json::Value)) -> Result<(), String> {
     let _lock = ringo_cli::state_file::lock(path).map_err(|e| e.to_string())?;
     let mut all = match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| e.to_string())?,
+        // a damaged file is left for the owner to see, not overwritten with this one change and lose the rest
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| {
+            format!(
+                "{} is not valid JSON ({e}); fix or remove it, then set this again",
+                path.display()
+            )
+        })?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
         Err(e) => return Err(e.to_string()),
     };
