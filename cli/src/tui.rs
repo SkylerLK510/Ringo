@@ -121,6 +121,13 @@ const COMMANDS: &[CommandHelp] = &[
         takes_args: false,
     },
     CommandHelp {
+        name: "compaction",
+        usage: "/compaction adaptive|200k|400k|600k|800k|1m|off",
+        description: "when a long conversation starts fresh: Ringo's adaptive rule (the default), a window as Claude offers, or off",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
         name: "separate",
         usage: "/separate",
         description: "a conversation of its own for each agent, so none is told what the others do",
@@ -639,6 +646,8 @@ pub enum Cmd {
     /// `/handoff @AGENT`: zero-token cross-provider handoff to another agent in the shared conversation.
     Handoff(Agent),
     Context,
+    /// `/compaction` alone shows the rule; with a choice, it sets and saves it.
+    Compaction(Option<ringo_cli::context_policy::Compaction>),
     /// `/separate` (true): each agent a conversation of its own, at the same time; `/together` (false): one again.
     Separate(bool),
     /// `?`: the keys.
@@ -925,6 +934,11 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "attach" => Ok(Cmd::Attach(tail.into())),
             "clear" => Ok(Cmd::Clear),
             "context" => Ok(Cmd::Context),
+            "compaction" => match (words.next(), words.next()) {
+                (None, _) => Ok(Cmd::Compaction(None)),
+                (Some(choice), None) => ringo_cli::context_policy::Compaction::parse(choice).map(|c| Cmd::Compaction(Some(c))),
+                _ => Err(ringo_cli::context_policy::Compaction::parse("").unwrap_err()),
+            },
             "compact" => match (words.next(), words.next()) {
                 (None, _) => Ok(Cmd::Compact(false)),
                 (Some("llm"), None) => Ok(Cmd::Compact(true)),
@@ -3719,6 +3733,54 @@ impl App {
         }
     }
 
+    /// `/compaction` alone: the rule in use, where it came from, and the choices.
+    fn compaction_text(&self) -> String {
+        use ringo_cli::context_policy::{Compaction, fmt_window};
+        let current = self.s.compaction();
+        let others: Vec<String> = [Compaction::Adaptive]
+            .into_iter()
+            .chain(Compaction::WINDOWS.map(Compaction::Window))
+            .chain([Compaction::Off])
+            .filter(|c| *c != current)
+            .map(Compaction::name)
+            .collect();
+        format!(
+            "  compaction: {}\n  also: {} (or any window from {} to {}, such as 300k)",
+            self.s.compaction_line(),
+            others.join(", "),
+            fmt_window(Compaction::MIN),
+            fmt_window(Compaction::MAX)
+        )
+    }
+
+    /// `/compaction CHOICE`: the rule for the turns started from now on (a running turn keeps its own), saved for the
+    /// next shell. RINGO_CONTEXT, when set, still decides how a new shell starts.
+    fn set_compaction(&mut self, choice: ringo_cli::context_policy::Compaction) -> String {
+        use ringo_cli::context_policy::Compaction;
+        self.s.set_compaction(choice);
+        let saved = crate::theme::set_setting("compaction", serde_json::json!(choice.name()))
+            .err()
+            .map_or(String::new(), |e| format!(" (not saved: {e})"));
+        let mut text = format!(
+            "  compaction: {}; a turn already running keeps its own{saved}",
+            self.s.compaction_line()
+        );
+        if let Compaction::Window(w) = choice
+            && w > Compaction::MIN
+        {
+            text.push_str(
+                "\n  a window past a model's own is capped by its agent: Claude's 1m needs a long-context model \
+                 (/model opus[1m], for one)",
+            );
+        }
+        if let Some(env) = std::env::var("RINGO_CONTEXT").ok().filter(|v| !v.trim().is_empty()) {
+            text.push_str(&format!(
+                "\n  RINGO_CONTEXT={env} is set, so a new shell starts with that instead"
+            ));
+        }
+        text
+    }
+
     /// `/tier`: the effort the turns started from now on run at; it lasts for this session.
     fn set_tier(&mut self, tier: Tier) -> String {
         self.s.tier = tier;
@@ -5240,6 +5302,8 @@ impl App {
                 ))
             }
             Cmd::Context => Some(self.s.context_report(&self.agents)),
+            Cmd::Compaction(None) => Some(self.compaction_text()),
+            Cmd::Compaction(Some(choice)) => Some(self.set_compaction(choice)),
             Cmd::Compact(false) => {
                 // Zero-token ground-truth compaction for any agent: resets its native thread so the next turn
                 // starts fresh carrying Ringo's structured handoff record.
@@ -7327,6 +7391,15 @@ pub fn run(start: Start) -> ExitCode {
     if let Some(mode) = saved.get("mode").and_then(|v| v.as_str().and_then(Mode::from_name)) {
         app.s.mode = mode;
     }
+    // the compaction rule the owner chose (/compaction), unless RINGO_CONTEXT names one for this shell
+    if std::env::var("RINGO_CONTEXT").ok().is_none_or(|v| v.trim().is_empty())
+        && let Some(choice) = saved
+            .get("compaction")
+            .and_then(|v| v.as_str())
+            .and_then(|t| ringo_cli::context_policy::Compaction::parse(t).ok())
+    {
+        app.s.set_compaction(choice);
+    }
     // the model each agent runs on, where the owner chose one (/model)
     for (name, model) in saved.get("models").and_then(|v| v.as_object()).into_iter().flatten() {
         if let (Some(agent), Some(model)) = (
@@ -9278,6 +9351,63 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         listed_for(&mut a, "/model");
         a.want_models();
         assert!(a.asked_models);
+    }
+
+    #[test]
+    fn compaction_offers_claudes_windows_beside_adaptive_and_is_saved() {
+        use ringo_cli::context_policy::{Compaction, Mode};
+        let all = [Agent::from_name("claude").unwrap()];
+        assert_eq!(parse("/compaction", &all), Ok(Cmd::Compaction(None)));
+        assert_eq!(
+            parse("/compaction 1m", &all),
+            Ok(Cmd::Compaction(Some(Compaction::Window(1_000_000))))
+        );
+        assert_eq!(
+            parse("/compaction adaptive", &all),
+            Ok(Cmd::Compaction(Some(Compaction::Adaptive)))
+        );
+        assert!(
+            parse("/compaction 2m", &all)
+                .unwrap_err()
+                .contains("200k, 400k, 600k, 800k, 1m")
+        );
+        assert!(parse("/compaction 400k now", &all).is_err());
+        // /compact is its own command still
+        assert_eq!(parse("/compact", &all), Ok(Cmd::Compact(false)));
+
+        let mut a = app(&["claude"]);
+        a.s.context_mode = Mode::Adaptive; // whatever RINGO_CONTEXT the test runs under
+        let shown = a.run(Cmd::Compaction(None), "/compaction").unwrap().unwrap();
+        assert!(
+            shown.contains("adaptive: Ringo's cost model") && shown.contains("also: 200k, 400k, 600k, 800k, 1m, off"),
+            "{shown}"
+        );
+        let said = a
+            .run(Cmd::Compaction(Some(Compaction::Window(400_000))), "/compaction 400k")
+            .unwrap()
+            .unwrap();
+        assert!(
+            said.contains("400k window: a conversation past 320k starts fresh"),
+            "{said}"
+        );
+        assert_eq!(
+            (a.s.context_mode, a.s.compaction_window, a.s.handoff_at),
+            (Mode::Static, Some(400_000), 320_000)
+        );
+        assert_eq!(crate::theme::settings_all()["compaction"], "400k");
+        assert!(
+            a.run(Cmd::Context, "/context")
+                .unwrap()
+                .unwrap()
+                .contains("400k window")
+        );
+        a.run(Cmd::Compaction(Some(Compaction::Adaptive)), "/compaction adaptive")
+            .unwrap();
+        assert_eq!(
+            (a.s.context_mode, a.s.compaction_window, a.s.handoff_at),
+            (Mode::Adaptive, None, ringo_cli::HANDOFF_AT)
+        );
+        assert_eq!(crate::theme::settings_all()["compaction"], "adaptive");
     }
 
     #[test]

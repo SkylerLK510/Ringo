@@ -1070,9 +1070,21 @@ fn claude_turns_suppress_native_compaction_and_carry_the_owners_rules() {
     );
     assert_eq!(
         run(&mut s),
-        (expected_env, "Project rule.\n".to_string()),
+        (expected_env.clone(), "Project rule.\n".to_string()),
         "resumed turn suppresses native auto-compact"
     );
+    // a window chosen with /compaction is Claude's own instead, unless the owner set either variable themselves
+    s.set_compaction(ringo_cli::context_policy::Compaction::Window(400_000));
+    let owners = std::env::var_os("DISABLE_AUTO_COMPACT").is_some()
+        || std::env::var_os("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_some();
+    let windowed = if owners {
+        expected_env.clone()
+    } else {
+        "|400000".to_string()
+    };
+    assert_eq!(run(&mut s).0, windowed, "the chosen window");
+    s.set_compaction(ringo_cli::context_policy::Compaction::Adaptive);
+    assert_eq!(run(&mut s).0, expected_env, "adaptive again");
     fs::write(s.rules_path(), "My rule.\n\n").unwrap();
     assert_eq!(
         run(&mut s).1,
@@ -3960,6 +3972,14 @@ fn codex_suppresses_native_compaction_on_new_and_resumed_turns_unless_the_owner_
             .any(|l| l == "model_auto_compact_token_limit=1000000")
     );
     assert_eq!(threads(&codex).last().unwrap()["method"], "thread/resume");
+    // a window chosen with /compaction: Codex compacts at nine tenths of it, past Ringo's start at four fifths
+    s.set_compaction(ringo_cli::context_policy::Compaction::Window(1_000_000));
+    assert!(
+        args(&mut s)
+            .lines()
+            .any(|l| l == "model_auto_compact_token_limit=900000")
+    );
+    s.set_compaction(ringo_cli::context_policy::Compaction::Adaptive);
     fs::write(
         home.join("config.toml"),
         "model = \"x\"\nmodel_auto_compact_token_limit = 350000\n",

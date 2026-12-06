@@ -163,9 +163,12 @@ impl Session {
                 // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy: raise Codex's
                 // native auto-compact ceiling so Codex does not compact natively on top of Ringo's handoff (unless
                 // the owner set model_auto_compact_token_limit in config.toml or disabled Ringo compaction).
+                // A window the owner chose with /compaction is Codex's limit instead, at nine tenths of it: past Ringo's
+                // between-turn start at four fifths, so Codex compacts only a turn that outgrows the window mid-way.
                 if self.context_mode != context_policy::Mode::Off && !self.codex_sets("model_auto_compact_token_limit")
                 {
-                    cmd.args(["-c", "model_auto_compact_token_limit=1000000"]);
+                    let limit = self.compaction_window.map_or(1_000_000, |w| w / 10 * 9);
+                    cmd.args(["-c", &format!("model_auto_compact_token_limit={limit}")]);
                 }
                 let mut thread = serde_json::json!({"cwd": cwd, "sandbox": sandbox,
                                                     "approvalPolicy": if auto { "on-request" } else { "never" }});
@@ -382,11 +385,17 @@ impl Session {
                 // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy rather than
                 // letting Claude Code auto-compact natively on top of Ringo's handoff (unless the owner opted in
                 // via env or disabled Ringo compaction with RINGO_CONTEXT=off).
+                // A window the owner chose with /compaction is told to Claude Code as its own (autoCompactWindow),
+                // which it caps at what the model allows: Ringo starts the conversation fresh between turns at four
+                // fifths of it, and Claude compacts only a turn that outgrows the window mid-way.
                 if self.context_mode != context_policy::Mode::Off
                     && std::env::var_os("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none()
                     && std::env::var_os("DISABLE_AUTO_COMPACT").is_none()
                 {
-                    cmd.env("DISABLE_AUTO_COMPACT", "1");
+                    match self.compaction_window {
+                        Some(window) => cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", window.to_string()),
+                        None => cmd.env("DISABLE_AUTO_COMPACT", "1"),
+                    };
                 }
                 if let Some(session) = resume {
                     cmd.args(["--resume", session]);

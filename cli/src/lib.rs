@@ -1084,8 +1084,10 @@ pub struct Session {
     pub handoff_at: u64,
     /// Whether the turn policy (or turnrun) set `handoff_at`: the owner's number is then used exactly, for every agent.
     pub handoff_pinned: bool,
-    /// `RINGO_CONTEXT`, read once when the session opens (tests set the field).
+    /// `RINGO_CONTEXT`, read once when the session opens (tests set the field), or what `/compaction` chose.
     pub context_mode: context_policy::Mode,
+    /// The window `/compaction` chose (the mode is then static): the agents are told it too. None: no window chosen.
+    pub compaction_window: Option<u64>,
     /// Number of zero-token Ringo handoff compactions performed in this session.
     pub compactions: u32,
     /// Cumulative context tokens shed across Ringo handoff compactions in this session.
@@ -1984,6 +1986,7 @@ impl Session {
             handoff_at: HANDOFF_AT,
             handoff_pinned: false,
             context_mode,
+            compaction_window: None,
             compactions: 0,
             context_saved: 0,
             context_note,
@@ -2069,6 +2072,49 @@ impl Session {
             .unwrap_or_else(|| PathBuf::from(&agent.spec().program))
     }
 
+    /// How context is managed between turns, as `/compaction` names it. RINGO_CONTEXT=static counts as the 200k window
+    /// (its 160k size test), though only a window `/compaction` chose is told to the agents.
+    pub fn compaction(&self) -> context_policy::Compaction {
+        use context_policy::{Compaction, Mode};
+        match (self.context_mode, self.compaction_window) {
+            (Mode::Adaptive, _) => Compaction::Adaptive,
+            (Mode::Off, _) => Compaction::Off,
+            (Mode::Static, Some(window)) => Compaction::Window(window),
+            (Mode::Static, None) => Compaction::Window(Compaction::MIN),
+        }
+    }
+
+    /// The compaction rule in a few words, for `/compaction` and `/context`.
+    pub fn compaction_line(&self) -> String {
+        use context_policy::Mode;
+        match (self.context_mode, self.compaction_window) {
+            (Mode::Adaptive, _) => "adaptive: Ringo's cost model decides when a conversation starts fresh".into(),
+            (Mode::Static, Some(w)) => format!(
+                "{} window: a conversation past {}k starts fresh from Ringo's record, and the agents compact within it",
+                context_policy::fmt_window(w),
+                self.handoff_at / 1000
+            ),
+            // RINGO_CONTEXT=static, or an evaluation's policy: the size test alone, the agents' own compaction held off
+            (Mode::Static, None) => format!(
+                "static: a conversation past {}k starts fresh from Ringo's record",
+                self.handoff_at / 1000
+            ),
+            (Mode::Off, _) => "off: each agent compacts its conversation on its own".into(),
+        }
+    }
+
+    /// `/compaction`: the rule the turns started from now on use (a running turn keeps its own).
+    pub fn set_compaction(&mut self, compaction: context_policy::Compaction) {
+        use context_policy::{Compaction, Mode};
+        (self.context_mode, self.compaction_window, self.handoff_at) = match compaction {
+            Compaction::Adaptive => (Mode::Adaptive, None, HANDOFF_AT),
+            Compaction::Off => (Mode::Off, None, HANDOFF_AT),
+            Compaction::Window(w) => (Mode::Static, Some(w), Compaction::handoff_at(w)),
+        };
+        // the owner's choice replaces a bad RINGO_CONTEXT, whose note would now be wrong
+        self.context_note = None;
+    }
+
     /// Select an experimental policy explicitly. Normal sessions retain the exact default behavior.
     pub fn set_turn_policy(&mut self, policy: turn_policy::TurnPolicy) {
         self.handoff_at = policy.handoff_at.unwrap_or(HANDOFF_AT);
@@ -2077,6 +2123,7 @@ impl Session {
             // a policy names its context mode so a matched evaluation records and pins it (RINGO_CONTEXT does not)
             self.context_mode = mode;
             self.context_from_policy = true;
+            self.compaction_window = None; // the arm's mode alone: no window is told to the agents
         }
         self.turn_policy = policy;
     }
@@ -2534,13 +2581,9 @@ impl Session {
     /// Live context & compaction inspector for `/context`: shows active policy mode, per-agent context fill,
     /// measured fixed base, cache warmth, and next-turn handoff verdict.
     pub fn context_report(&self, agents: &[Agent]) -> String {
-        let mode_str = match self.context_mode {
-            context_policy::Mode::Static => "static",
-            context_policy::Mode::Adaptive => "adaptive",
-            context_policy::Mode::Off => "off",
-        };
         let mut lines = vec![format!(
-            "  Context & compaction policy: {mode_str} (RINGO_CONTEXT=static|adaptive|off)"
+            "  Context & compaction policy: {} · /compaction changes it",
+            self.compaction_line()
         )];
         for &agent in agents {
             let fills = self.context.get(&agent).copied().unwrap_or(0);
@@ -4325,8 +4368,10 @@ impl Session {
         let Kind::Agent { agent, .. } = self.jobs[id - 1].kind else {
             return;
         };
-        let unexpected =
-            self.context_mode != context_policy::Mode::Off && self.jobs[id - 1].title_full.trim() != "/compact";
+        // expected with RINGO compaction off, after /compact llm, and within a window /compaction told the agent
+        let unexpected = self.context_mode != context_policy::Mode::Off
+            && self.compaction_window.is_none()
+            && self.jobs[id - 1].title_full.trim() != "/compact";
         let job = &mut self.jobs[id - 1];
         if unexpected {
             job.push_log(format!(

@@ -841,13 +841,23 @@ When a turn policy (or
 fallback until a base is measured).
 Claude's threshold is 64,000 too. agy reports no context, so it never hands off.
 
+`/compaction` chooses the mode in the shell and saves it (`shell-settings.json`, key `compaction`); a new shell
+starts with the saved choice unless `RINGO_CONTEXT` is set. `adaptive` and `off` are the modes below. A window `W`
+from 200k to 1M (`/compaction 400k`; `Compaction::parse` reads `400k`, `1m`, `400000` and bare thousands as Claude
+Code does) is the static size test at `handoff_at = 4W/5`, so 200k gives the 160k default. It is also told to the
+agents: Claude Code gets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=W` in place of `DISABLE_AUTO_COMPACT=1`, and Codex
+`model_auto_compact_token_limit=9W/10` in place of 1,000,000. A turn that outgrows the window mid-way is then
+compacted by the agent instead of overflowing, and a window past the model's own is capped by the agent. An owner's
+own native setting still wins. `RINGO_CONTEXT=static` and an evaluation arm's `static` keep native compaction held
+off, so a matched evaluation is unchanged.
+
 `RINGO_CONTEXT`, read when the session opens, chooses how the between-turn decision is made for Codex and Claude
 threads that can be resumed:
 
-- unset or `static`: the size test above. Ringo also works out what the adaptive rule below would have done and, only
+- `static`: the size test above. Ringo also works out what the adaptive rule below would have done and, only
   when that differs from what happened, adds one line to the turn's log: `ctx codex (shadow): adaptive would resume —
   fills 50.0k base 13.0k ...`. It never changes the turn; the lines are evidence for the evaluation.
-- `adaptive` (opt-in): the cost model replaces the size test. With the thread's fills `f`, the agent's fixed base `B`
+- unset or `adaptive` (the default): the cost model replaces the size test. With the thread's fills `f`, the agent's fixed base `B`
   (the first call of a fresh conversation, less what was sent, median of the last three), the record's size `R`
   (bytes / 4, the exact text a fresh start would send) and `N`, the median model calls of the agent's last five read
   turns that made any (5 until it has one; Codex counts a call per new token total, Claude per message): the saving per call is `0.75 (f - B) - R`, and the thread starts fresh when that is at least `R` (the record costs

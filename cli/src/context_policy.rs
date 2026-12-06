@@ -27,6 +27,80 @@ impl Mode {
     }
 }
 
+/// What `/compaction` chose: Ringo's cost model, a fixed window as Claude Code's `autoCompactWindow` offers one, or each
+/// agent's own compaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compaction {
+    Adaptive,
+    /// A window of this many tokens: the next turn starts fresh from Ringo's record past `handoff_at` of it, and the
+    /// agent itself is told the window, so a turn that outgrows it mid-way is compacted by the agent within it.
+    Window(u64),
+    Off,
+}
+
+impl Compaction {
+    /// The windows `/compaction` lists, from Claude's standard 200k to its 1M long context; any size between is taken.
+    pub const WINDOWS: [u64; 5] = [200_000, 400_000, 600_000, 800_000, 1_000_000];
+    pub const MIN: u64 = 200_000;
+    pub const MAX: u64 = 1_000_000;
+
+    /// `adaptive`, `off`, or a window as Claude Code writes one: `400k`, `1m`, `400000`, or `400` meaning thousands.
+    pub fn parse(text: &str) -> Result<Compaction, String> {
+        let text = text.trim().to_ascii_lowercase();
+        match text.as_str() {
+            "adaptive" | "auto" | "default" => return Ok(Compaction::Adaptive),
+            "off" | "native" => return Ok(Compaction::Off),
+            _ => {}
+        }
+        let (digits, unit) = match text.strip_suffix('m') {
+            Some(d) => (d, 1_000_000),
+            None => match text.strip_suffix('k') {
+                Some(d) => (d, 1_000),
+                None => (text.as_str(), 1),
+            },
+        };
+        let usage = || {
+            format!(
+                "/compaction adaptive, off, or a window from {} to {}: {}",
+                fmt_window(Self::MIN),
+                fmt_window(Self::MAX),
+                Self::WINDOWS.map(fmt_window).join(", ")
+            )
+        };
+        let n: u64 = digits.trim().parse().map_err(|_| usage())?;
+        // a bare small number is thousands, as Claude Code reads one (`400` is 400k)
+        let tokens = if unit == 1 && n < 10_000 { n * 1_000 } else { n * unit };
+        if (Self::MIN..=Self::MAX).contains(&tokens) {
+            Ok(Compaction::Window(tokens))
+        } else {
+            Err(usage())
+        }
+    }
+
+    pub fn name(self) -> String {
+        match self {
+            Compaction::Adaptive => "adaptive".into(),
+            Compaction::Off => "off".into(),
+            Compaction::Window(w) => fmt_window(w),
+        }
+    }
+
+    /// Where a window's conversation starts fresh between turns: four fifths of it, so that a turn has the last fifth
+    /// to grow in before the agent's own compaction near the end. 200k gives 160k, Ringo's static default.
+    pub fn handoff_at(window: u64) -> u64 {
+        window / 5 * 4
+    }
+}
+
+/// `200k`, `1m`: a window as it is typed.
+pub fn fmt_window(tokens: u64) -> String {
+    if tokens.is_multiple_of(1_000_000) {
+        format!("{}m", tokens / 1_000_000)
+    } else {
+        format!("{}k", tokens / 1_000)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Resume,
@@ -521,6 +595,37 @@ mod tests {
         ] {
             assert!(!is_continuation(no), "{no}");
         }
+    }
+
+    #[test]
+    fn compaction_reads_the_windows_claude_offers_and_refuses_others() {
+        for (text, want) in [
+            ("adaptive", Compaction::Adaptive),
+            (" Auto ", Compaction::Adaptive),
+            ("off", Compaction::Off),
+            ("200k", Compaction::Window(200_000)),
+            ("400K", Compaction::Window(400_000)),
+            ("1m", Compaction::Window(1_000_000)),
+            ("1M", Compaction::Window(1_000_000)),
+            ("1000k", Compaction::Window(1_000_000)),
+            ("350k", Compaction::Window(350_000)),
+            ("600000", Compaction::Window(600_000)),
+            ("500", Compaction::Window(500_000)),
+        ] {
+            assert_eq!(Compaction::parse(text), Ok(want), "{text}");
+        }
+        for bad in ["150k", "2m", "1.5m", "0", "", "big", "1100k", "199999"] {
+            let err = Compaction::parse(bad).unwrap_err();
+            assert!(err.contains("200k, 400k, 600k, 800k, 1m"), "{bad}: {err}");
+        }
+        assert_eq!(
+            Compaction::WINDOWS.map(|w| Compaction::Window(w).name()),
+            ["200k", "400k", "600k", "800k", "1m"]
+        );
+        assert_eq!(Compaction::Window(350_000).name(), "350k");
+        // the standard window gives the static default exactly
+        assert_eq!(Compaction::handoff_at(200_000), crate::HANDOFF_AT);
+        assert_eq!(Compaction::handoff_at(1_000_000), 800_000);
     }
 
     #[test]
