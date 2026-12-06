@@ -1105,13 +1105,6 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
     Ok(Cmd::Agents(agents, rest.to_string()))
 }
 
-fn is_standalone_greeting(text: &str) -> bool {
-    let word = text.trim().trim_end_matches(['!', '.', '?']);
-    ["hi", "hello", "hey"]
-        .iter()
-        .any(|greeting| word.eq_ignore_ascii_case(greeting))
-}
-
 /// A time to come, roughly: 40 min, 4 h 49 min, 2 d 13 h.
 fn fmt_until(secs: u64) -> String {
     match secs {
@@ -5229,9 +5222,6 @@ impl App {
     fn run(&mut self, cmd: Cmd, line: &str) -> Result<Option<String>, String> {
         Ok(match cmd {
             Cmd::Talk(text) if self.talking.is_some() => Some(self.join_talk(text)),
-            Cmd::Talk(text) if is_standalone_greeting(&text) && self.s.running() == 0 && !self.must_wait(self.main) => {
-                Some("  ringo  Hi! What can I help with?".into())
-            }
             Cmd::Talk(text) => return self.talk(self.main, text, line.to_string()),
             Cmd::Discuss(agents, topic) => return self.discuss(agents, topic),
             Cmd::Attach(source) => {
@@ -10509,33 +10499,6 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
                 .contains("already")
         );
         a.s.shutdown();
-    }
-
-    #[test]
-    fn idle_greetings_get_a_local_reply_without_starting_an_agent_turn() {
-        let mut a = app(&["claude"]);
-        a.s.programs.insert(a.main, a.s.dir.join("unused-agent"));
-
-        for greeting in ["hello", " Hi! ", "HEY?"] {
-            a.send(greeting);
-        }
-        let rows = screen(&mut a, 100, 24);
-        assert_eq!(
-            rows.iter()
-                .filter(|row| row.contains("Hi! What can I help with?"))
-                .count(),
-            3,
-            "{rows:#?}"
-        );
-        assert!(a.s.jobs.is_empty());
-        assert!(a.queue.is_empty());
-
-        a.s.max_jobs = 0;
-        a.send("@claude hello");
-        a.send("hello, check the release");
-        a.send("hello");
-        let queued: Vec<_> = a.queue.iter().map(|(_, task, _)| task.as_str()).collect();
-        assert_eq!(queued, ["hello", "hello, check the release", "hello"]);
     }
 
     #[test]

@@ -860,8 +860,9 @@ threads that can be resumed:
   fills 56.0k base 13.0k record 10.0k calls~5 save~111.2k idle 41m (cold)` (5 × (0.75 × 43.0k − 10.0k)). When the
   model says fresh but the half-size rule below stops it, the line says so and keeps the inputs.
   It resumes whatever the numbers say when the previous turn failed or was stopped (`guard: previous turn stopped or
-  failed`), when the owner's message only says to go on (a phrase such as "continue", or three words or fewer), or when
-  the previous turn was itself a fresh start. A pinned `handoff_at` overrides it (`ctx claude: resume — owner handoff_at
+  failed`) or when the previous turn was itself a fresh start. An explicit continuation such as "continue" keeps the
+  native thread while its context is at or below `handoff_at`. Above that size, adaptive evaluates the handoff as usual.
+  A pinned `handoff_at` overrides it (`ctx claude: resume — owner handoff_at
   96k`). The half-size rule above applies in every mode.
 - `off`: an existing thread is never started fresh automatically (a new conversation still gets the record), unless a
   pinned `handoff_at` says otherwise.

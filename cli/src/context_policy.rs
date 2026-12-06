@@ -121,7 +121,7 @@ impl Action {
 
 /// Names this formula, its guards and its assumed parameters in what is recorded of a decision. Raise it with any change
 /// to one of them, so rows of two policies are never pooled. A label only, not evidence for either.
-pub const REVISION: u64 = 1;
+pub const REVISION: u64 = 2;
 
 /// Assumed: the share of the carried context (fills minus the fixed base) that a fresh agent reads back in
 /// (PROPOSAL.md, not yet calibrated).
@@ -212,7 +212,7 @@ pub fn decide(s: &Signals, fallback_threshold: u64) -> Verdict {
     if s.previous_ended_badly {
         return guard("previous turn stopped or failed");
     }
-    if s.continuation {
+    if s.continuation && s.fills <= fallback_threshold {
         return guard("owner continues");
     }
     if s.fresh_last_turn {
@@ -299,7 +299,7 @@ const CONTINUATIONS: [&str; 11] = [
     "continue please",
 ];
 
-/// Whether the owner's message only says to go on: an exact phrase, or at most 3 words (image markers are not words).
+/// Whether the owner's message explicitly asks to go on, after removing image markers.
 pub fn is_continuation(prompt: &str) -> bool {
     let mut text = String::new();
     let mut rest = prompt;
@@ -317,7 +317,7 @@ pub fn is_continuation(prompt: &str) -> bool {
     text.push_str(rest);
     let lower = text.trim().to_lowercase();
     let lower = lower.trim_end_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace());
-    CONTINUATIONS.contains(&lower) || lower.split_whitespace().count() <= 3
+    CONTINUATIONS.contains(&lower)
 }
 
 #[cfg(test)]
@@ -538,10 +538,24 @@ mod tests {
                 "guard: fresh start last turn",
             ),
         ] {
-            let v = decide(&s, 48_000);
+            let v = decide(&s, 160_000);
             assert_eq!((v.action, v.reason.as_str(), v.saving), (Action::Resume, why, None));
         }
-        assert_eq!(decide(&big, 48_000).action, Action::Fresh);
+        assert_eq!(decide(&big, 160_000).action, Action::Fresh);
+    }
+
+    #[test]
+    fn an_oversized_thread_runs_the_policy_even_for_an_explicit_continuation() {
+        let s = Signals {
+            continuation: true,
+            base: None,
+            record: Some(3_673),
+            calls: None,
+            idle_s: None,
+            ..warm(285_324, 1)
+        };
+        assert_eq!(decide(&s, 160_000).action, Action::Fresh);
+        assert_eq!(decide(&s, s.fills).action, Action::Resume);
     }
 
     #[test]
@@ -570,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn continuations_are_phrases_or_at_most_three_words() {
+    fn only_explicit_continuation_phrases_are_guarded() {
         for yes in [
             "continue",
             "Continue.",
@@ -584,13 +598,15 @@ mod tests {
             "carry on",
             "please continue",
             "continue please",
-            "do it now",
-            "[image:/tmp/a.png] [image:/tmp/b.png] yes please",
-            "[image:/tmp/a.png] look",
+            "[image:/tmp/a.png] [image:/tmp/b.png] yes",
         ] {
             assert!(is_continuation(yes), "{yes}");
         }
         for no in [
+            "hello",
+            "review this",
+            "run the tests",
+            "[image:/tmp/a.png] look",
             "fix the failing tests",
             "please continue with the parser rewrite",
             "what does this do?",
