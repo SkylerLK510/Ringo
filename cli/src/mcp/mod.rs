@@ -400,7 +400,16 @@ while True:
     #[test]
     fn resolve_polylogue_tolerates_missing_vendor() {
         let dir = tempfile_dir("poly-miss");
-        assert!(resolve_polylogue(&dir, &dir).is_none());
+        // Clear PATH so a machine-installed deepiri-polylogue-mcp cannot shadow "missing".
+        let prev = std::env::var_os("PATH");
+        // SAFETY: test-only PATH mutation; restored below.
+        unsafe { std::env::set_var("PATH", "") };
+        let resolved = resolve_polylogue(&dir, &dir);
+        match prev {
+            Some(p) => unsafe { std::env::set_var("PATH", p) },
+            None => unsafe { std::env::remove_var("PATH") },
+        }
+        assert!(resolved.is_none(), "{resolved:?}");
     }
 
     /// Live vendor smoke: needs `vendor/deepiri-polylogue` with a `.venv` (see scripts/setup-polylogue.sh).
