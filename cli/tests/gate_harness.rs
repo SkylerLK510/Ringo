@@ -899,12 +899,12 @@ fn codex_cases() -> Vec<Value> {
         let mut text = String::new();
         for (k, p) in parts.iter().enumerate() {
             if k > 0 {
-                text.push_str(rng.pick(SEPARATORS));
+                text.push_str(*rng.pick(SEPARATORS));
             }
             text.push_str(p);
         }
         if rng.chance(30) {
-            text.push_str(rng.pick(SEPARATORS));
+            text.push_str(*rng.pick(SEPARATORS));
         }
         cases.push(json!([text, rng.pick(&names), rng.pick(&tools)]));
     }
@@ -1161,12 +1161,12 @@ fn script_cases(base: &Path) -> Vec<Value> {
         if rng.chance(25) {
             ops.push(rng.pick(&setups).to_string());
         }
-        let mut new: Map<String, Value> = v(rng.pick(&news)).as_object().unwrap().clone();
+        let mut new: Map<String, Value> = v(*rng.pick(&news)).as_object().unwrap().clone();
         if rng.chance(40) {
-            new.insert("max_cost".into(), v(rng.pick(&caps)));
+            new.insert("max_cost".into(), v(*rng.pick(&caps)));
         }
         if rng.chance(40) {
-            new.insert("unpriced".into(), v(rng.pick(&unpriced)));
+            new.insert("unpriced".into(), v(*rng.pick(&unpriced)));
         }
         ops.push(serde_json::to_string(&Value::Object(new)).unwrap()); // keeps 1e400 as written
         for _ in 0..rng.below(14) + 1 {

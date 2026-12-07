@@ -523,10 +523,10 @@ fn fill(form: &str, rng: &mut Rng) -> String {
 
 fn line(rng: &mut Rng) -> String {
     match rng.below(20) {
-        0..=4 => fill(rng.pick(HEADINGS), rng),
+        0..=4 => fill(*rng.pick(HEADINGS), rng),
         5..=6 => rng.pick(SECTIONS).to_string(),
         7..=8 => rng.pick(FENCES).to_string(),
-        9..=10 => fill(rng.pick(VERDICT_LINES), rng),
+        9..=10 => fill(*rng.pick(VERDICT_LINES), rng),
         _ => rng.pick(BODY).to_string(),
     }
 }
@@ -656,7 +656,7 @@ fn checker(rng: &mut Rng, items: &[(String, String)]) -> String {
         }
     }
     if rng.chance(20) {
-        lines.push(fill(rng.pick(VERDICT_LINES), rng));
+        lines.push(fill(*rng.pick(VERDICT_LINES), rng));
     }
     let sep = if rng.chance(10) { "\r\n" } else { "\n" };
     lines.join(sep)
