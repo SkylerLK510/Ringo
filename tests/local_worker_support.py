@@ -1,7 +1,7 @@
 """Fixtures for the standalone local-worker tests."""
-
 from __future__ import annotations
 
+import pathsetup  # noqa: F401
 import json
 import sys
 import tempfile

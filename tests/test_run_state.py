@@ -1,4 +1,5 @@
 """Durable run state and deterministic waiting: what an agent reads instead of re-entering its model to poll."""
+import pathsetup  # noqa: F401
 import contextlib
 import io
 import json

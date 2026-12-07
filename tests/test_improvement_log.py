@@ -1,4 +1,5 @@
 """The improvement log admits only what its committed evidence shows, and the page is never hand-edited."""
+import pathsetup  # noqa: F401
 import copy
 import hashlib
 import json

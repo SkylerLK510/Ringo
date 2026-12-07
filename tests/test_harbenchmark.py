@@ -1,4 +1,5 @@
 """Benchmark contract tests use fixture answers; none are model performance results."""
+import pathsetup  # noqa: F401
 import copy
 import json
 from pathlib import Path

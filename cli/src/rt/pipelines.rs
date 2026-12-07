@@ -136,16 +136,25 @@ impl From<NeedVerdicts> for Error {
     }
 }
 
-/// Python's `PROMPTS`: `<home, resolved>/prompts`.
-pub fn prompts_dir(home: &Path) -> PathBuf {
-    py::realpath(home)
-        .unwrap_or_else(|_| home.to_path_buf())
-        .join("prompts")
+/// Resolve a checkout or release root to the directory that actually holds prompts/plans.
+fn runtime_root(home: &Path) -> PathBuf {
+    let home = py::realpath(home).unwrap_or_else(|_| home.to_path_buf());
+    let nested = home.join("src").join("ringo");
+    if nested.join("harness.py").is_file() || nested.join("prompts").is_dir() {
+        nested
+    } else {
+        home
+    }
 }
 
-/// Python's `PLANS`: `<home, resolved>/plans`.
+/// Python's `PROMPTS`: `<runtime>/prompts` (`src/ringo/prompts` in a checkout).
+pub fn prompts_dir(home: &Path) -> PathBuf {
+    runtime_root(home).join("prompts")
+}
+
+/// Python's `PLANS`: `<runtime>/plans` (`src/ringo/plans` in a checkout).
 pub fn plans_dir(home: &Path) -> PathBuf {
-    py::realpath(home).unwrap_or_else(|_| home.to_path_buf()).join("plans")
+    runtime_root(home).join("plans")
 }
 
 /// The plan in the JSON file at path (default: the built-in `plans/<kind>.json` under home), validated.

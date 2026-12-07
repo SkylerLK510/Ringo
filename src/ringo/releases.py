@@ -14,11 +14,12 @@ import time
 from latency import canonical, read_json, sha
 
 HERE = Path(__file__).resolve().parent
-RUNTIME = ('ringo.py', 'harness.py', 'taskreport.py', 'backends.py', 'pipelines.py', 'context.py', 'findings.py',
-           'workflow.py', 'spec_runner.py', 'evaluate.py', 'improve.py', 'releases.py', 'latency.py', 'research.py')
+RUNTIME = ('ringo.py', '_paths.py', 'harness.py', 'taskreport.py', 'backends.py', 'pipelines.py', 'context.py',
+           'findings.py', 'workflow.py', 'spec_runner.py', 'evaluate.py', 'improve.py', 'releases.py', 'latency.py',
+           'research.py')
 # Files that joined the runtime after releases already existed. New bundles always include them; a bundle staged
 # before one joined still verifies without it, since that bundle has no feature that runs it.
-LATER_RUNTIME = {'spec_runner.py', 'research.py', 'taskreport.py'}
+LATER_RUNTIME = {'spec_runner.py', 'research.py', 'taskreport.py', '_paths.py'}
 IDENT = re.compile(r'[0-9a-f]{64}')
 # A release may also carry the Rust runtime (the `ringo` binary built from cli/), with the differential gate report
 # that proved it sends the same requests as this Python runtime. Then review, design and work run the bundled binary.
@@ -469,6 +470,9 @@ def bench(out, active, root):
     import bench_latency
     with contextlib.redirect_stdout(sys.stderr):  # its progress lines; the result is the caller's stdout
         bench_latency.run(None, out, baseline_release=active, baseline_state=root, execution='active-fixture')
+
+
+
 
 
 def update(root, source=HERE, check=False, measure=bench):

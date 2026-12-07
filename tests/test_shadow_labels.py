@@ -1,11 +1,12 @@
 """Shadow labels read finished work runs: eligibility, byte identity, tokens by round, regimes and exact bounds."""
+import pathsetup  # noqa: F401
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src' / 'ringo'))
 import shadow_labels
 import workflow
 

@@ -1524,6 +1524,25 @@ pub fn is_release_build() -> bool {
     matches!(env!("RINGO_BUILD_HOME"), RELEASE_HOME)
 }
 
+/// Directory that holds the Python runtime modules, `prompts/`, and `plans/` for this binary's `ringo_home()`.
+pub fn runtime_dir() -> PathBuf {
+    runtime_dir_in(&ringo_home())
+}
+
+/// Directory under `home` that holds the Python runtime modules, `prompts/`, and `plans/`.
+///
+/// Checkouts use `src/ringo/`; staged release bundles keep the flat layout at the bundle root.
+pub fn runtime_dir_in(home: &Path) -> PathBuf {
+    let home = home.to_path_buf();
+    let nested = home.join("src").join("ringo");
+    if nested.join("harness.py").is_file() || nested.join("prompts").is_dir() {
+        nested
+    } else {
+        home
+    }
+}
+
+
 /// The commit this binary was built from; empty for a build outside git.
 pub const COMMIT: &str = env!("RINGO_COMMIT");
 
@@ -3650,7 +3669,7 @@ impl Session {
         let mut args: Vec<OsString> = vec![
             "design".into(),
             "--pipeline".into(),
-            self.ringo_home.join("plans/ask.json").into(),
+            runtime_dir_in(&self.ringo_home).join("plans/ask.json").into(),
             "--input".into(),
             dir.join("ask.md").into(),
         ];

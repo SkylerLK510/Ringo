@@ -122,12 +122,15 @@ def admission_schedule(value):
 
 
 def code_identity():
-    root = Path(__file__).resolve().parent
-    return {name: sha256_file(root / name) for name in ('turnrun_campaign.py', 'turnrun_isolation.py',
+    from _paths import PACKAGE, REPO
+    package_names = ('turnrun_campaign.py', 'turnrun_isolation.py',
             'turnrun_broker.py', 'turnrun_certify.py', 'turnrun_live.py',
-            'turnrun_native.py', 'turnrun_native_bridge.py',
-            'turnrun.py', 'cli/src/turn_policy.rs', 'cli/src/bin/scenariorun.rs',
-            'cli/src/bin/turnrun.rs', 'cli/src/lib.rs', 'cli/src/parse.rs', 'cli/src/context_policy.rs')}
+            'turnrun_native.py', 'turnrun_native_bridge.py', 'turnrun.py')
+    repo_names = ('cli/src/turn_policy.rs', 'cli/src/bin/scenariorun.rs',
+            'cli/src/bin/turnrun.rs', 'cli/src/lib.rs', 'cli/src/parse.rs', 'cli/src/context_policy.rs')
+    out = {name: sha256_file(PACKAGE / name) for name in package_names}
+    out.update({name: sha256_file(REPO / name) for name in repo_names})
+    return out
 
 
 def demonstration_plan():

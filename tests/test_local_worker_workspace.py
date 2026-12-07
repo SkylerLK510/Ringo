@@ -1,5 +1,5 @@
 """Git-worktree workspace lifecycle, including failed-entry cleanup."""
-
+import pathsetup  # noqa: F401
 import subprocess
 import tempfile
 import unittest

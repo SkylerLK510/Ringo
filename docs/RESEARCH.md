@@ -48,7 +48,7 @@ The individual documents record their sources and benchmark versions.
 
 | Document | Scope | Status |
 |---|---|---|
-| [HarBenchmark](../HarBenchmark.md) | Twelve public development cases, reproducible scorer contract and sourced comparison tables | Standalone scorer and fixture tests included; no model HarBenchmark score |
+| [HarBenchmark](benchmarks/HarBenchmark.md) | Twelve public development cases, reproducible scorer contract and sourced comparison tables | Standalone scorer and fixture tests included; no model HarBenchmark score |
 | [Benchmark gaps](BENCHMARK-GAPS.md) | What coding, review, research, artifact and security benchmarks leave untested | Research and proposed harder cases |
 | [Security and CI bot](SECURITY-CI-BOT-RESEARCH.md) | Separate future bot, threat/detection coverage and latency acceptance questions | Proposal; no scanner or IDE integration installed |
 | [Release architecture](RELEASES.md) | Versioned bundles, explicit activation/rollback, pinned runs and a separate latency gate | Implementation and tests published; explicitly active in the owner's local installation |
@@ -59,7 +59,7 @@ The individual documents record their sources and benchmark versions.
 | [Latency optimization options](LATENCY-OPTIMIZATION.md) | Component profiling, possible optimizations and validation plan | Measured component costs; proposed improvements are not claimed speedups |
 | [Research requirements](RESEARCH-REQUIREMENTS.md) | Evidence, reproducibility and ML/finance validation goals | Requirements and future-work scope |
 | [Harness guide](HARNESS.md) | Runtime/evaluation architecture, provenance and guardrails | Implementation and tests included |
-| [ReviewBench adapter](../adapters/reviewbench/README.md) | Container/contract integration and scoring procedure | Adapter source and offline tests included; no official result claimed |
+| [ReviewBench adapter](../src/ringo/adapters/reviewbench/README.md) | Container/contract integration and scoring procedure | Adapter source and offline tests included; no official result claimed |
 | [Council workflow](COUNCIL-WORKFLOW.md) | Executable checks and separate Design Council assessment | Implementation and tests included |
 | [Engineering objectives](ENGINEERING-OBJECTIVES.md) | Coding ability, design judgment, architectural insight and quality-conditioned token efficiency | Requirements and proposed pilot; no campaign or measured gain |
 | [Research role](RESEARCH-ROLE.md) | `ringo.py research`: one search call, a deterministic quote verifier with a guarded fetcher, one tool-free write call | Implementation and offline tests; unmeasured, no quality or token claim |

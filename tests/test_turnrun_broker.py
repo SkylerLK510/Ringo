@@ -1,4 +1,5 @@
 """Exercise real HTTP/MCP boundaries without provider inference."""
+import pathsetup  # noqa: F401
 import http.client
 import json
 import os

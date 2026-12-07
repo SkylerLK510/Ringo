@@ -62,7 +62,7 @@ Other options:
 - **ReviewBench output:** `--findings-json FILE` also writes the findings as
   [ReviewBench](https://github.com/review-bench/ReviewBench) agent-contract JSON, one entry per finding and file.
   With `--repo`, files are checked against head and lines are clamped.
-  [adapters/reviewbench](../adapters/reviewbench/README.md) runs Ringo as a ReviewBench reviewer image, so runs can be
+  [adapters/reviewbench](../src/ringo/adapters/reviewbench/README.md) runs Ringo as a ReviewBench reviewer image, so runs can be
   reproduced and scored with the benchmark's own judge. No ReviewBench result is claimed here.
 - **Custom plans:** JSON files under `plans/`, with their instructions under `prompts/`.
 
@@ -303,7 +303,7 @@ More detail:
 | [Releases and latency checks](RELEASES.md) | Release bundles, activation, rollback and the latency gate |
 | [Optimization regression cases](OPTIMIZE-CASES.md) | Release integrity before inference, fresh-invocation rechecks and complete timing schedules |
 | [Overfitting audit](OVERFITTING-GUARDRAILS.md) | The evidence and held-out-data guardrails, their tests and their remaining limits |
-| [HarBenchmark](../HarBenchmark.md) | Twelve public development cases and an offline scorer, covering review, constrained repairs, design calculations, artifact consistency, research arithmetic and evaluation/accounting. Its tables keep sourced external results apart from local development evidence and unmeasured coverage |
+| [HarBenchmark](benchmarks/HarBenchmark.md) | Twelve public development cases and an offline scorer, covering review, constrained repairs, design calculations, artifact consistency, research arithmetic and evaluation/accounting. Its tables keep sourced external results apart from local development evidence and unmeasured coverage |
 | [Benchmark gaps](BENCHMARK-GAPS.md) and [security/CI bot brief](SECURITY-CI-BOT-RESEARCH.md) | Research on benchmark gaps, and a brief for a separate security and CI bot |
 
 These tools make no provider calls and add no work to a normal harness run. The full offline suite also runs in

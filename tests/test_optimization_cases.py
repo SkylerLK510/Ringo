@@ -4,6 +4,7 @@ These are correctness tests, not performance observations or an RRSI campaign.
 Subprocess scheduling is mocked only in the measurement-runner cases; release
 cases launch real fresh Python processes against a local fixture backend.
 """
+import pathsetup  # noqa: F401
 import contextlib
 import copy
 import io
@@ -145,10 +146,15 @@ class OptimizationCases(unittest.TestCase):
         commands = []
 
         def execute(command, **kwargs):
-            commands.append((command, kwargs['env']))
+            # Release staging may call `git submodule` without an env kwarg; only
+            # latency fixture launches carry RINGO_FAKE_* in env.
+            env = kwargs.get('env')
+            if env is None:
+                return subprocess.CompletedProcess(command, 0, b'', b'')
+            commands.append((command, env))
             if any('review-trace-0-candidate-trace' in str(arg) for arg in command):
                 raise subprocess.TimeoutExpired(command, 45)
-            code = 2 if kwargs['env']['RINGO_FAKE_FAIL'] == '1' else 0
+            code = 2 if env['RINGO_FAKE_FAIL'] == '1' else 0
             return subprocess.CompletedProcess(command, code, b'', b'fixture stderr')
 
         before = releases.pointer(releases.state_root())

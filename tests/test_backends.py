@@ -1,4 +1,5 @@
 """Offline contracts for the extracted backend runtime."""
+import pathsetup  # noqa: F401
 import json
 import os
 import stat
