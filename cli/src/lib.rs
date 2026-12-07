@@ -4233,9 +4233,15 @@ impl Session {
                 ));
             }
             if job.resume_lost {
-                // Safe to auto-retry once on a fresh session when the failed turn did zero work/side effects.
+                // Mark for a one-shot fresh retry only on known-safe empty failures — not every
+                // `is_unresumable` string (those can be broad). The TUI also respects
+                // shell-settings `auto_retry_fresh` (default on).
                 if unread && job.task_resume.is_some() && job.limit.is_none() {
-                    job.retry_fresh = true;
+                    let why = match &status {
+                        Status::Failed(r) => r.as_str(),
+                        _ => "",
+                    };
+                    job.retry_fresh = why == "no final reply" || parse::mentions_lost_session(why);
                 }
                 self.start_over(agent);
             }

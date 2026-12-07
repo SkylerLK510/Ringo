@@ -412,7 +412,14 @@ terminal: after every turn and at the end, the shell keeps what /restart hands o
 it has yet to hear, its size and Ringo's record, whether /separate is on, and which agent's last turn called a
 connector, so a follow-up keeps them) in `resume.json`, written whole and then renamed. The list shows the
 newest ten for this folder by the owner's latest message. Once the shell that went on keeps its own, the old file is
-renamed `resumed.json`, so one conversation is listed once. /restart goes through the same file. The manual, the step-by-step [user guide](USER-GUIDE.md), is not on screen until you ask for it: `/help` (or
+renamed `resumed.json`, so one conversation is listed once. /restart goes through the same file.
+
+When a resumed **read** turn fails with an empty `no final reply` (or a lost-session error) and did no model work,
+Ringo may retry that line once on a fresh provider session and say so in the conversation. Set
+`"auto_retry_fresh": false` in `shell-settings.json` to turn that off. Broad “unresumable” errors still clear the
+poisoned session for the next owner turn, but they no longer auto-replay the prompt.
+
+The manual, the step-by-step [user guide](USER-GUIDE.md), is not on screen until you ask for it: `/help` (or
 `/usrman`) prints it into the conversation, followed by the settings in force, and `?` prints just its keys.
 
 | You type | What happens |

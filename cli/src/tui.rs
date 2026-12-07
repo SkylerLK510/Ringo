@@ -3705,7 +3705,13 @@ impl App {
         // from Ringo's record and can never loop).
         // A turn another agent asked for is not retried: its question would go in as the owner's, and the asker has
         // already been told it failed.
+        // Opt out: set `"auto_retry_fresh": false` in shell-settings.json (default remains on).
+        let auto_retry_fresh = crate::theme::settings_all()
+            .get("auto_retry_fresh")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         if job.retry_fresh
+            && auto_retry_fresh
             && let Kind::Agent { agent, write: false } = job.kind
             && job.title_full.trim() != "/compact"
             && job.asked_by.is_none()
