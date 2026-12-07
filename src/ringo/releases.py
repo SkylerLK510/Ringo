@@ -237,6 +237,7 @@ def stage(source, root, candidate_plan=None, evaluation_store=None, digest=None,
         raise ValueError('a native binary needs its gate report, and a gate report its binary (--native, --native-gate)')
     if native is not None and os.name == 'nt':
         raise ValueError('the native runtime runs on macOS and Linux')
+    sync_submodules(source)
     files = inventory(source)
     if native is not None:
         binary = Path(native).read_bytes()
@@ -473,6 +474,46 @@ def bench(out, active, root):
 
 
 
+def sync_submodules(source=HERE):
+    """Refresh git submodules when already present locally (including vendor/deepiri-polylogue).
+
+    Release staging and `/update` must not depend on a network fetch: if the vendor
+    tree is already checked out, keep it; if `git submodule update` fails offline,
+    return a soft skip instead of failing the release. Prebuilt installs with no
+    `.git` are a no-op (vendor ships inside the release archive when packaged).
+    """
+    import subprocess
+    source = Path(source).resolve()
+    root = source.parents[1] if source.name == 'ringo' and source.parent.name == 'src' else source
+    if not (root / '.gitmodules').is_file():
+        return {'updated': False, 'reason': 'no .gitmodules'}
+    if not (root / '.git').exists():
+        vendor = root / 'vendor' / 'deepiri-polylogue'
+        if vendor.is_dir() and any(vendor.iterdir()):
+            return {'updated': False, 'reason': 'vendored tree present (no git)'}
+        return {'updated': False, 'reason': 'not a git checkout'}
+    # Prefer an already-populated vendor tree over a network init.
+    vendor = root / 'vendor' / 'deepiri-polylogue'
+    if vendor.is_dir() and any(vendor.iterdir()):
+        proc = subprocess.run(
+            ['git', '-C', str(root), 'submodule', 'update', '--recursive'],
+            capture_output=True, text=True,
+        )
+        if proc.returncode == 0:
+            return {'updated': True, 'stdout': (proc.stdout or '').strip()}
+        return {
+            'updated': False,
+            'reason': 'local vendor kept; submodule refresh skipped',
+            'detail': (proc.stderr or proc.stdout or '').strip(),
+        }
+    proc = subprocess.run(
+        ['git', '-C', str(root), 'submodule', 'update', '--init', '--recursive'],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or str(proc.returncode)).strip()
+        return {'updated': False, 'reason': 'submodule update skipped (offline or unavailable)', 'detail': detail}
+    return {'updated': True, 'stdout': (proc.stdout or '').strip()}
 
 
 def update(root, source=HERE, check=False, measure=bench):
@@ -488,6 +529,7 @@ def update(root, source=HERE, check=False, measure=bench):
     # the bundle's own copies of the sources (a candidate-plan release, with its rewritten plan, always differs)
     staged = {k: v for k, v in manifest['files'].items() if not k.startswith('__pycache__/') and k not in NATIVE.values()}
     result = {'active': active, 'behind': inventory(source) != staged}
+    sync_submodules(source)
     if check or not result['behind']:
         return result
 
