@@ -5,10 +5,12 @@ import sys
 from pathlib import Path
 
 _PACKAGE = Path(__file__).resolve().parent / 'src' / 'ringo'
-if str(_PACKAGE) not in sys.path:
-    sys.path.insert(0, str(_PACKAGE))
+_s = str(_PACKAGE)
+if _s in sys.path:
+    sys.path.remove(_s)
+sys.path.insert(0, _s)
 
-import ringo as ringo_cli
+import ringo as ringo_cli  # src/ringo/ringo.py (this file is __main__, not `ringo`)
 
 if __name__ == '__main__':
     sys.exit(ringo_cli.main())
