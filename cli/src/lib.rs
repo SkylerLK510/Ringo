@@ -549,10 +549,22 @@ fn rebuilds_prompt(program: &std::ffi::OsStr) -> bool {
     ok
 }
 
+#[cfg(unix)]
+fn terminated_by_sigterm(code: &std::process::ExitStatus) -> bool {
+    std::os::unix::process::ExitStatusExt::signal(code) == Some(libc::SIGTERM)
+}
+
+#[cfg(not(unix))]
+fn terminated_by_sigterm(_: &std::process::ExitStatus) -> bool {
+    false
+}
+
 /// What a process's failed exit says: its code, or the signal that ended it, and the line of its stderr that says why.
 pub(crate) fn exit_reason(code: &std::process::ExitStatus, stderr: &str) -> String {
     let how = match code.code() {
+        Some(143) => "exit 143 (conventional SIGTERM status)".into(),
         Some(n) => format!("exit {n}"),
+        None if terminated_by_sigterm(code) => "terminated by SIGTERM".into(),
         #[cfg(unix)]
         None => match std::os::unix::process::ExitStatusExt::signal(code) {
             Some(signal) => format!("ended by signal {signal}"),
@@ -3844,6 +3856,7 @@ impl Session {
                     .flatten(),
                 framing::MAX_EVENTS_LOG,
             );
+            let mut closed_after_result = false;
             let mut handle = |line: &str, parser: &mut Parser| {
                 events.write(line);
                 for note in parser.line(line) {
@@ -3871,7 +3884,7 @@ impl Session {
                         && let Some(close) = closer.take()
                     {
                         gate.closed = true;
-                        let _ = close.send(None);
+                        closed_after_result = close.send(None).is_ok();
                     }
                 }
             };
@@ -3966,6 +3979,20 @@ impl Session {
             } else {
                 match exit {
                     Ok(code) if code.success() => Status::Done,
+                    // Claude can terminate during shutdown after a valid result and our normal stdin closure.
+                    Ok(code)
+                        if style == Style::Claude
+                            && closed_after_result
+                            && parser.settled(sent)
+                            && (code.code() == Some(143) || terminated_by_sigterm(&code)) =>
+                    {
+                        let why = exit_reason(&code, &stderr_tail(&dir.join("stderr.txt")));
+                        let _ = tx.send(Event::Note(
+                            id,
+                            Note::Log(format!("Claude completed its reply before shutdown ({why})")),
+                        ));
+                        Status::Done
+                    }
                     Ok(code) => Status::Failed(exit_reason(&code, &stderr_tail(&dir.join("stderr.txt")))),
                     Err(e) => Status::Failed(e.to_string()),
                 }
@@ -6068,6 +6095,46 @@ mod tests {
         assert!(error.contains("true"), "{error}");
         assert!(matches!(s.jobs[id - 1].status, Status::Failed(_)));
         assert!(!s.jobs[id - 1].running());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_keeps_a_completed_reply_when_shutdown_ends_with_sigterm() {
+        let mut s = record_session();
+        let agent = Agent::from_name("claude").unwrap();
+        let result = r#"{"type":"result","subtype":"success","result":"The completed reply."}"#;
+        for (frame, shutdown, expected, done) in [
+            (result, "143", "exit 143 (conventional SIGTERM status)", true),
+            (result, "signal", "terminated by SIGTERM", true),
+            ("", "143", "exit 143 (conventional SIGTERM status)", false),
+            (result, "7", "exit 7", false),
+        ] {
+            let id = s.new_job(Kind::Agent { agent, write: false }, "a Claude turn").unwrap();
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "read -r prompt; printf '%s\n' \"$1\"; if [ -n \"$1\" ]; then read -r extra; fi
+                 if [ \"$2\" = signal ]; then kill -TERM \"$$\"; else exit \"$2\"; fi",
+                "fake-claude",
+                frame,
+                shutdown,
+            ]);
+            s.spawn(id, cmd, Parser::new(Style::Claude), Some("prompt\n".into()), None)
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while s.jobs[id - 1].running() && Instant::now() < deadline {
+                s.pump();
+                thread::sleep(Duration::from_millis(10));
+            }
+            let job = &s.jobs[id - 1];
+            if done {
+                assert_eq!(job.status, Status::Done);
+                assert_eq!(job.reply(), "The completed reply.");
+                assert!(job.log.iter().any(|line| line.contains(expected)), "{:?}", job.log);
+            } else {
+                assert_eq!(job.status, Status::Failed(expected.into()));
+            }
+        }
     }
 
     /// An agent that writes a newline-free frame past the cap is stopped and the turn fails closed, with bounded memory.
