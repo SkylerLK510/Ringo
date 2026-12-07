@@ -6,8 +6,8 @@
 #![cfg(unix)]
 
 use ringo_cli::rt::backends::{self, Isolated, Snapshot, Watch};
-use ringo_cli::rt::pyjson::{Decoder, JsonFail};
 use ringo_cli::rt::pyjson;
+use ringo_cli::rt::pyjson::{Decoder, JsonFail};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -25,14 +25,20 @@ fn root() -> PathBuf {
 fn python_exe() -> &'static str {
     static EXE: OnceLock<String> = OnceLock::new();
     EXE.get_or_init(|| {
-        let out = Command::new(ringo_cli::python()).args(["-c", "import sys; print(sys.executable)"]).output().expect("python3");
+        let out = Command::new(ringo_cli::python())
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .expect("python3");
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     })
 }
 
 /// Runs Python code with the worktree root on sys.path, input on stdin; returns stdout.
 fn python(code: &str, input: &str) -> String {
-    let prelude = format!("import sys; sys.path.insert(0, {})\n", pyjson::quote(&root().to_string_lossy()));
+    let prelude = format!(
+        "import sys; sys.path.insert(0, {})\n",
+        pyjson::quote(&root().to_string_lossy())
+    );
     let mut child = Command::new(python_exe())
         .args(["-B", "-c", &(prelude + code)])
         .stdin(Stdio::piped())
@@ -45,7 +51,11 @@ fn python(code: &str, input: &str) -> String {
     let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
     let out = child.wait_with_output().unwrap();
     writer.join().unwrap().unwrap();
-    assert!(out.status.success(), "python failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "python failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout).unwrap()
 }
 
@@ -68,21 +78,91 @@ impl Rng {
 
 const PIECES: &[&str] = &[
     // the Python test's pieces
-    "{", "}", "{\"a\": 1}", "{\"a\": {\"b\": [1, 2]}}", "\"", "\\\"", " ", "\n", "prose ", ":", ",", "[", "]",
-    "{ \"k\" : \"v\" }", "{}", "{\"x\": NaN}", "{\"x\": 1e999}", "{\"a\": 1, \"a\": 2}", "{\"a\": \"{\"}", "```json\n",
-    "{\"q1\": \"c\", \"q2\": true}", "{'single': 1}", "{ a: 1 }", "{\"t\": 1,}", "\t{\r\"n\": null}",
+    "{",
+    "}",
+    "{\"a\": 1}",
+    "{\"a\": {\"b\": [1, 2]}}",
+    "\"",
+    "\\\"",
+    " ",
+    "\n",
+    "prose ",
+    ":",
+    ",",
+    "[",
+    "]",
+    "{ \"k\" : \"v\" }",
+    "{}",
+    "{\"x\": NaN}",
+    "{\"x\": 1e999}",
+    "{\"a\": 1, \"a\": 2}",
+    "{\"a\": \"{\"}",
+    "```json\n",
+    "{\"q1\": \"c\", \"q2\": true}",
+    "{'single': 1}",
+    "{ a: 1 }",
+    "{\"t\": 1,}",
+    "\t{\r\"n\": null}",
     // more of the scanner's paths
-    "{\"a\": -1.5e3, \"b\": [true, false, null]}", "{\"u\": \"\\u00e9\\ud83d\\ude00\\/\\b\\f\\n\\r\\t\"}", "{\"x\": Infinity}",
-    "{\"x\": -Infinity}", "{\"x\": -1e400}", "{\"x\": 1e-400}", "{\"x\": 12345678901234567890123}", "{\"e\": \"\\x\"}",
-    "{\"c\": \"\u{1}\"}", "{\"k\": 1 \"j\": 2}", "{\"k\" 1}", "{\"k\": [1, 2,]}", "{\"k\": [1 2]}", "{\"a\":",
-    "{\"a\": {\"b\": {\"c\": {}}}}", "é", "😀", "\r\n", "{\"\\\"\": \"}\"}", "{\"x\": -}", "{\"x\": 01}", "{\"x\": 1.}",
-    "{\"x\": 1e}", "{\"x\": 1e+}", "{\"x\": .5}", "{\"x\": nul}", "{\"x\": tru}", "{\"x\": fals}", "{\"x\": \"\\u12\"}",
-    "{\"x\": \"\\ud83d\\ude0\"}", "{\"x\": -0}", "{\"x\": -0.0}", "{\"x\": 1E+2}", "{\"x\": 2.5E-3}", "{  }", "{\n}",
-    "{\"dup\": 1, \"dup\": {\"dup\": 2, \"dup\": 3}}", "[{\"in\": \"array\"}]", "{\"a\": \"line\nbreak\"}",
-    "{\"n\": [[[[]]], {}, [{}]]}", "{\"a\": [1, {\"b\": NaN}]}", "{\"a\" : 1 , \"b\" : [ ] }", "{\"a\": [1,\n]}",
-    "{\"x\": 0.1, \"y\": 1e16, \"z\": 1e-7, \"w\": 123.456}", "{\"€\": \"é\"}", "{\"x\": \"\\\\\"}", "\\u007b", "{\"x\": I}",
-    "{\"x\": -I}", "{\"x\": Na}", "{\"x\": [", "{\"x\": {\"y\":", "{\"x\": \"abc", "{\"x\": \"a\\", "{\"x\": \"\\u",
-    "{\"x\": \"\\u0041", "{\"x\": \"\\ud83d\\ude00", "{\"x\": \"\\ud83d\\ude0", "{\"\\u00e9\": 1}",
+    "{\"a\": -1.5e3, \"b\": [true, false, null]}",
+    "{\"u\": \"\\u00e9\\ud83d\\ude00\\/\\b\\f\\n\\r\\t\"}",
+    "{\"x\": Infinity}",
+    "{\"x\": -Infinity}",
+    "{\"x\": -1e400}",
+    "{\"x\": 1e-400}",
+    "{\"x\": 12345678901234567890123}",
+    "{\"e\": \"\\x\"}",
+    "{\"c\": \"\u{1}\"}",
+    "{\"k\": 1 \"j\": 2}",
+    "{\"k\" 1}",
+    "{\"k\": [1, 2,]}",
+    "{\"k\": [1 2]}",
+    "{\"a\":",
+    "{\"a\": {\"b\": {\"c\": {}}}}",
+    "é",
+    "😀",
+    "\r\n",
+    "{\"\\\"\": \"}\"}",
+    "{\"x\": -}",
+    "{\"x\": 01}",
+    "{\"x\": 1.}",
+    "{\"x\": 1e}",
+    "{\"x\": 1e+}",
+    "{\"x\": .5}",
+    "{\"x\": nul}",
+    "{\"x\": tru}",
+    "{\"x\": fals}",
+    "{\"x\": \"\\u12\"}",
+    "{\"x\": \"\\ud83d\\ude0\"}",
+    "{\"x\": -0}",
+    "{\"x\": -0.0}",
+    "{\"x\": 1E+2}",
+    "{\"x\": 2.5E-3}",
+    "{  }",
+    "{\n}",
+    "{\"dup\": 1, \"dup\": {\"dup\": 2, \"dup\": 3}}",
+    "[{\"in\": \"array\"}]",
+    "{\"a\": \"line\nbreak\"}",
+    "{\"n\": [[[[]]], {}, [{}]]}",
+    "{\"a\": [1, {\"b\": NaN}]}",
+    "{\"a\" : 1 , \"b\" : [ ] }",
+    "{\"a\": [1,\n]}",
+    "{\"x\": 0.1, \"y\": 1e16, \"z\": 1e-7, \"w\": 123.456}",
+    "{\"€\": \"é\"}",
+    "{\"x\": \"\\\\\"}",
+    "\\u007b",
+    "{\"x\": I}",
+    "{\"x\": -I}",
+    "{\"x\": Na}",
+    "{\"x\": [",
+    "{\"x\": {\"y\":",
+    "{\"x\": \"abc",
+    "{\"x\": \"a\\",
+    "{\"x\": \"\\u",
+    "{\"x\": \"\\u0041",
+    "{\"x\": \"\\ud83d\\ude00",
+    "{\"x\": \"\\ud83d\\ude0",
+    "{\"\\u00e9\": 1}",
 ];
 
 const SOUP: &[char] = &[
@@ -94,13 +174,25 @@ fn random_value(rng: &mut Rng, depth: usize) -> String {
     let ws = |rng: &mut Rng| [" ", "", "\n", "\t", "  ", "\r\n"][rng.below(6)].to_string();
     match rng.below(if depth > 3 { 6 } else { 9 }) {
         0 => ["null", "true", "false"][rng.below(3)].into(),
-        1 => ["0", "-1", "42", "3.25", "-0.5e-3", "1E10", "123456789012345678901234567890", "-0"][rng.below(8)].into(),
+        1 => [
+            "0",
+            "-1",
+            "42",
+            "3.25",
+            "-0.5e-3",
+            "1E10",
+            "123456789012345678901234567890",
+            "-0",
+        ][rng.below(8)]
+        .into(),
         2 => pyjson::quote(["", "a", "é", "{}", "\"q\"", "line\nbreak", "\\", "😀", "tab\t"][rng.below(9)]),
         3 => ["\"\\u00e9\"", "\"\\ud83d\\ude00\"", "\"\\/\"", "\"a\\\"b\""][rng.below(4)].into(),
         4 | 5 => pyjson::quote(["k", "key", "é", ""][rng.below(4)]),
         6 => {
             let n = rng.below(4);
-            let items: Vec<String> = (0..n).map(|_| format!("{}{}{}", ws(rng), random_value(rng, depth + 1), ws(rng))).collect();
+            let items: Vec<String> = (0..n)
+                .map(|_| format!("{}{}{}", ws(rng), random_value(rng, depth + 1), ws(rng)))
+                .collect();
             format!("[{}]", items.join(","))
         }
         _ => {
@@ -108,7 +200,14 @@ fn random_value(rng: &mut Rng, depth: usize) -> String {
             let items: Vec<String> = (0..n)
                 .map(|_| {
                     let k = pyjson::quote(["a", "b", "a", "é", "x y", ""][rng.below(6)]);
-                    format!("{}{k}{}:{}{}{}", ws(rng), ws(rng), ws(rng), random_value(rng, depth + 1), ws(rng))
+                    format!(
+                        "{}{k}{}:{}{}{}",
+                        ws(rng),
+                        ws(rng),
+                        ws(rng),
+                        random_value(rng, depth + 1),
+                        ws(rng)
+                    )
                 })
                 .collect();
             format!("{{{}}}", items.join(","))
@@ -123,7 +222,8 @@ fn lone_surrogate_escape(text: &str) -> bool {
     let c: Vec<char> = text.chars().collect();
     let escape = |i: usize| i + 2 <= c.len() && c[i] == '\\' && c[i + 1] == 'u';
     let unit = |i: usize| -> Option<u32> {
-        (escape(i) && i + 6 <= c.len()).then(|| c[i + 2..i + 6].iter().collect::<String>())
+        (escape(i) && i + 6 <= c.len())
+            .then(|| c[i + 2..i + 6].iter().collect::<String>())
             .filter(|h| h.chars().all(|x| x.is_ascii_hexdigit()))
             .and_then(|h| u32::from_str_radix(&h, 16).ok())
     };
@@ -191,7 +291,9 @@ print(json.dumps(out))
 
 fn top_level_rust(text: &str) -> Value {
     match backends::top_level_objects(text) {
-        Ok(objs) => json!({"ok": objs.into_iter().map(|o| json!([pyjson::dumps(&Value::Object(o.map)), o.repeats_a_key])).collect::<Vec<_>>()}),
+        Ok(objs) => {
+            json!({"ok": objs.into_iter().map(|o| json!([pyjson::dumps(&Value::Object(o.map)), o.repeats_a_key])).collect::<Vec<_>>()})
+        }
         Err(e) => json!({"err": [e.exc.name(), e.msg]}),
     }
 }
@@ -204,7 +306,12 @@ fn compare_top_level(texts: &[String]) -> (usize, usize) {
     let (mut found, mut raised) = (0, 0);
     for (text, want) in texts.iter().zip(&py) {
         let got = top_level_rust(text);
-        assert_eq!(&got, want, "top_level_objects({})", pyjson::quote(&text.chars().take(300).collect::<String>()));
+        assert_eq!(
+            &got,
+            want,
+            "top_level_objects({})",
+            pyjson::quote(&text.chars().take(300).collect::<String>())
+        );
         found += usize::from(want["ok"].as_array().is_some_and(|a| !a.is_empty()));
         raised += usize::from(want.get("err").is_some());
     }
@@ -215,7 +322,10 @@ fn compare_top_level(texts: &[String]) -> (usize, usize) {
 fn top_level_objects_matches_python_on_generated_replies() {
     let texts = corpus();
     let (found, raised) = compare_top_level(&texts);
-    eprintln!("top_level_objects: {} texts, {found} with objects, {raised} raising", texts.len());
+    eprintln!(
+        "top_level_objects: {} texts, {found} with objects, {raised} raising",
+        texts.len()
+    );
     assert!(found > 3000, "the corpus must exercise successes: {found}");
 }
 
@@ -255,10 +365,17 @@ fn top_level_objects_matches_python_at_the_budget_bounds() {
     for text in &texts {
         let started = Instant::now();
         let _ = backends::top_level_objects(text);
-        assert!(started.elapsed() < Duration::from_secs(4), "slow on a {}-char text", text.len());
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "slow on a {}-char text",
+            text.len()
+        );
     }
     let (found, raised) = compare_top_level(&texts);
-    eprintln!("budget bounds: {} texts, {found} with objects, {raised} raising", texts.len());
+    eprintln!(
+        "budget bounds: {} texts, {found} with objects, {raised} raising",
+        texts.len()
+    );
 }
 
 #[test]
@@ -269,8 +386,14 @@ fn reported_deviation_objects_nested_deeper_than_rust_keeps() {
     let texts = [deep(pyjson::MAX_DEPTH + 1), deep(20_000)];
     let py: Vec<Value> = serde_json::from_str(&python(TOP_LEVEL_PY, &pyjson::dumps(&json!(texts)))).unwrap();
     let outer = |v: &Value| v["ok"][0][0].as_str().map(|t| t.len());
-    assert_eq!(outer(&py[0]), Some(deep(pyjson::MAX_DEPTH + 1).len() + pyjson::MAX_DEPTH + 1)); // the whole object
-    assert_eq!(outer(&top_level_rust(&texts[0])), Some(deep(pyjson::MAX_DEPTH).len() + pyjson::MAX_DEPTH)); // the inner one
+    assert_eq!(
+        outer(&py[0]),
+        Some(deep(pyjson::MAX_DEPTH + 1).len() + pyjson::MAX_DEPTH + 1)
+    ); // the whole object
+    assert_eq!(
+        outer(&top_level_rust(&texts[0])),
+        Some(deep(pyjson::MAX_DEPTH).len() + pyjson::MAX_DEPTH)
+    ); // the inner one
     assert_eq!(outer(&py[1]), Some(deep(20_000).len() + 20_000));
     assert_eq!(top_level_rust(&texts[1]), json!({"ok": []}));
 }
@@ -280,9 +403,11 @@ fn unpaired_surrogate_escapes_become_replacement_characters() {
     // A Rust string cannot hold a lone surrogate: Python yields '\ud800', Rust U+FFFD (a reported deviation).
     let text = "{\"s\": \"\\ud800\", \"t\": \"\\udc00x\", \"u\": \"\\ud800\\u0041\", \"v\": \"\\ud800\\ud800\\udc00\"}";
     let py: Vec<Value> = serde_json::from_str(&python(TOP_LEVEL_PY, &pyjson::dumps(&json!([text])))).unwrap();
-    let want = "{\"s\": \"~ud800\", \"t\": \"~udc00x\", \"u\": \"~ud800A\", \"v\": \"~ud800~ud800~udc00\"}".replace('~', "\\");
+    let want =
+        "{\"s\": \"~ud800\", \"t\": \"~udc00x\", \"u\": \"~ud800A\", \"v\": \"~ud800~ud800~udc00\"}".replace('~', "\\");
     assert_eq!(py[0], json!({"ok": [[want, false]]}));
-    let got = "{\"s\": \"~ufffd\", \"t\": \"~ufffdx\", \"u\": \"~ufffdA\", \"v\": \"~ufffd~ud800~udc00\"}".replace('~', "\\");
+    let got =
+        "{\"s\": \"~ufffd\", \"t\": \"~ufffdx\", \"u\": \"~ufffdA\", \"v\": \"~ufffd~ud800~udc00\"}".replace('~', "\\");
     assert_eq!(top_level_rust(text), json!({"ok": [[got, false]]}));
 }
 
@@ -312,7 +437,12 @@ fn compare_loads(texts: &[String]) -> (usize, usize) {
             Err(JsonFail::Recursion { .. }) => json!({"recursion": true}),
             Err(e) => json!({"err": e.into_error(text).msg}),
         };
-        assert_eq!(&got, want, "json.loads({})", pyjson::quote(&text.chars().take(200).collect::<String>()));
+        assert_eq!(
+            &got,
+            want,
+            "json.loads({})",
+            pyjson::quote(&text.chars().take(200).collect::<String>())
+        );
         ok += usize::from(want.get("ok").is_some());
         errs += usize::from(want.get("err").is_some());
     }
@@ -325,12 +455,54 @@ fn strict_loads_matches_python_values_and_error_texts() {
     texts.retain(|t| t.len() < 400);
     texts.truncate(6000);
     for t in [
-        "", " ", "1", " -0 ", "\"a\"", "[1, 2]", "-", "NaN", "Infinity", "-Infinity", "1e400", "-1e400", "[1,]", "{\"a\":1,}",
-        "nul", "\u{feff}{}", "{} x", "{}\n\n x", "[1] [2]", "\"\\ud83d\\ude00\"", "1.", "1e5", "1E-5", "0.0000001", "[\n\n  ,]",
-        "\"unterminated", "\"\\ud800\\uzzzz\"", "\"\\ud800\\u00\"", "{\"a\" 1}", "{1: 2}",
+        "",
+        " ",
+        "1",
+        " -0 ",
+        "\"a\"",
+        "[1, 2]",
+        "-",
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "1e400",
+        "-1e400",
+        "[1,]",
+        "{\"a\":1,}",
+        "nul",
+        "\u{feff}{}",
+        "{} x",
+        "{}\n\n x",
+        "[1] [2]",
+        "\"\\ud83d\\ude00\"",
+        "1.",
+        "1e5",
+        "1E-5",
+        "0.0000001",
+        "[\n\n  ,]",
+        "\"unterminated",
+        "\"\\ud800\\uzzzz\"",
+        "\"\\ud800\\u00\"",
+        "{\"a\" 1}",
+        "{1: 2}",
         // the \\u bounds: four digits that end the text, and a pair whose second escape ends it
-        "\"\\u0041", "\"\\u004", "\"\\ud800\\udc00", "\"\\ud800\\udc0", "\"\\ud800\\u", "\"\\ud800\\", "\"\\ud800\\udzzz",
-        "\"\\ud800\\udzzzx", "\"\\ud800\\udc00x", "[\"\\u0041", "{\"\\ud83d\\ude00", "[\"a\" \"b\"]", "\"\\q\"", "\"\\u00zz\"", "\"\u{7}\"", "tru", "[true,false,null]",
+        "\"\\u0041",
+        "\"\\u004",
+        "\"\\ud800\\udc00",
+        "\"\\ud800\\udc0",
+        "\"\\ud800\\u",
+        "\"\\ud800\\",
+        "\"\\ud800\\udzzz",
+        "\"\\ud800\\udzzzx",
+        "\"\\ud800\\udc00x",
+        "[\"\\u0041",
+        "{\"\\ud83d\\ude00",
+        "[\"a\" \"b\"]",
+        "\"\\q\"",
+        "\"\\u00zz\"",
+        "\"\u{7}\"",
+        "tru",
+        "[true,false,null]",
     ] {
         texts.push(t.to_string());
     }
@@ -338,8 +510,14 @@ fn strict_loads_matches_python_values_and_error_texts() {
     texts.push("[".repeat(pyjson::MAX_DEPTH) + &"]".repeat(pyjson::MAX_DEPTH));
     let (ok, errs) = compare_loads(&texts);
     eprintln!("strict loads: {} texts, {ok} values, {errs} error texts", texts.len());
-    assert_eq!(backends::no_constant("NaN").unwrap_err().msg, "NaN is not a JSON number");
-    assert_eq!(backends::finite_float("1e400").unwrap_err().msg, "1e400 is not a finite number");
+    assert_eq!(
+        backends::no_constant("NaN").unwrap_err().msg,
+        "NaN is not a JSON number"
+    );
+    assert_eq!(
+        backends::finite_float("1e400").unwrap_err().msg,
+        "1e400 is not a finite number"
+    );
     assert_eq!(backends::finite_float("-2.5e3").unwrap(), -2500.0);
 }
 
@@ -363,7 +541,17 @@ fn utf8_files(dir: &Path, exts: &[&str], out: &mut Vec<String>) {
 #[ignore]
 fn corpus_sweep_matches_python() {
     let mut texts = Vec::new();
-    let git = |args: &[&str]| String::from_utf8_lossy(&Command::new("git").args(args).current_dir(root()).output().unwrap().stdout).into_owned();
+    let git = |args: &[&str]| {
+        String::from_utf8_lossy(
+            &Command::new("git")
+                .args(args)
+                .current_dir(root())
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .into_owned()
+    };
     for name in git(&["ls-files"]).lines() {
         if let Ok(text) = fs::read_to_string(root().join(name)) {
             texts.push(text);
@@ -371,7 +559,12 @@ fn corpus_sweep_matches_python() {
     }
     let files = texts.len();
     let history = git(&["log", "-p", "--format=@@COMMIT@@%n%B"]);
-    texts.extend(history.split("@@COMMIT@@\n").filter(|c| !c.is_empty()).map(String::from));
+    texts.extend(
+        history
+            .split("@@COMMIT@@\n")
+            .filter(|c| !c.is_empty())
+            .map(String::from),
+    );
     let commits = texts.len() - files;
     let stdlib = python("import sysconfig; print(sysconfig.get_paths()['stdlib'])", "");
     utf8_files(Path::new(stdlib.trim()), &["py", "json", "txt"], &mut texts);
@@ -428,7 +621,10 @@ fn every(prefix: &str, alphabet: &[char], max: usize) -> Vec<String> {
     let mut all = vec![prefix.to_string()];
     let mut layer = vec![prefix.to_string()];
     for _ in 0..max {
-        layer = layer.iter().flat_map(|p| alphabet.iter().map(move |c| format!("{p}{c}"))).collect();
+        layer = layer
+            .iter()
+            .flat_map(|p| alphabet.iter().map(move |c| format!("{p}{c}")))
+            .collect();
         all.extend(layer.iter().cloned());
     }
     all.retain(|t| !t.is_empty() && !lone_surrogate_escape(t));
@@ -450,7 +646,11 @@ fn scanner_matches_python_on_every_short_input() {
     }
     let constant = |name: &str| Ok(json!(format!("C{name}")));
     let float = |text: &str| Ok(json!(format!("F{text}")));
-    let decoder = Decoder { parse_constant: &constant, parse_float: &float, ..Decoder::default() };
+    let decoder = Decoder {
+        parse_constant: &constant,
+        parse_float: &float,
+        ..Decoder::default()
+    };
     let mut compared = 0;
     for chunk in texts.chunks(100_000) {
         let py: Vec<Value> = serde_json::from_str(&python(RAW_DECODE_PY, &pyjson::dumps(&json!(chunk)))).unwrap();
@@ -478,7 +678,10 @@ fn presets_and_constants_match_python() {
         "",
     );
     let rust = json!([
-        backends::JUDGE_PRESETS.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+        backends::JUDGE_PRESETS
+            .iter()
+            .map(|(k, v)| json!([k, v]))
+            .collect::<Vec<_>>(),
         backends::RAW_PEEK,
         backends::CODEX_INSTRUCTIONS,
         backends::CATALOG_TOOL_FIELDS,
@@ -699,7 +902,10 @@ impl Watch for GateWatch {
             self.stop.store(true, Ordering::SeqCst);
         }
         let done = self.done.lock().unwrap();
-        let (done, _) = self.wake.wait_timeout_while(done, Duration::from_secs(30), |d| !*d).unwrap();
+        let (done, _) = self
+            .wake
+            .wait_timeout_while(done, Duration::from_secs(30), |d| !*d)
+            .unwrap();
         call["done_seen"] = json!(*done);
         self.calls.lock().unwrap().push(call);
     }
@@ -708,9 +914,16 @@ impl Watch for GateWatch {
 /// The Rust side of each run_isolated case: this test binary re-run with the case's environment.
 #[test]
 fn driver() {
-    let Some(path) = std::env::var_os("RINGO_GATE_REQUEST") else { return };
+    let Some(path) = std::env::var_os("RINGO_GATE_REQUEST") else {
+        return;
+    };
     let req: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-    let argv: Vec<String> = req["argv"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect();
+    let argv: Vec<String> = req["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap().to_string())
+        .collect();
     let timeout_s = req["timeout_s"].as_f64().unwrap();
     let watch = req["watch"].as_object().map(|w| {
         Arc::new(GateWatch {
@@ -776,8 +989,16 @@ fn norm(text: &str) -> String {
         let mut from = 0;
         while let Some(i) = out[from..].find(marker) {
             let at = from + i + marker.len();
-            let end = out[at..].char_indices().take(8).last().map_or(at, |(j, c)| at + j + c.len_utf8());
-            if out[at..end].len() == 8 && out[at..end].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+            let end = out[at..]
+                .char_indices()
+                .take(8)
+                .last()
+                .map_or(at, |(j, c)| at + j + c.len_utf8());
+            if out[at..end].len() == 8
+                && out[at..end]
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            {
                 out.replace_range(at..end, "XXXXXXXX");
             }
             from = at;
@@ -789,7 +1010,9 @@ fn norm(text: &str) -> String {
 /// The seconds in "timed out after N seconds", replaced by N.
 fn split_seconds(msg: &str) -> (String, Option<f64>) {
     let key = "' timed out after ";
-    let Some(i) = msg.rfind(key) else { return (msg.to_string(), None) };
+    let Some(i) = msg.rfind(key) else {
+        return (msg.to_string(), None);
+    };
     let rest = &msg[i + key.len()..];
     let n = rest.split(' ').next().unwrap();
     (format!("{}{key}N{}", &msg[..i], &rest[n.len()..]), n.parse().ok())
@@ -838,7 +1061,9 @@ fn env_dump(path: &Path) -> Value {
 }
 
 fn read_json(path: &Path) -> Value {
-    fs::read_to_string(path).ok().map_or(Value::Null, |t| serde_json::from_str(&norm(&t)).unwrap())
+    fs::read_to_string(path)
+        .ok()
+        .map_or(Value::Null, |t| serde_json::from_str(&norm(&t)).unwrap())
 }
 
 #[derive(Debug, PartialEq)]
@@ -930,7 +1155,11 @@ fn codex_owner(home: &Path) {
 
 fn cached_owner(home: &Path) {
     codex_owner(home);
-    fs::write(home.join(".codex/models_cache.json"), "{\"models\": [], \"etag\": \"e1\"}").unwrap();
+    fs::write(
+        home.join(".codex/models_cache.json"),
+        "{\"models\": [], \"etag\": \"e1\"}",
+    )
+    .unwrap();
 }
 
 fn no_login_owner(home: &Path) {
@@ -977,7 +1206,13 @@ fn run_case(case: &Case) -> (Seen, Seen) {
     fs::write(&fake, FAKE_PY).unwrap();
     for name in ["codex", "claude"] {
         let wrapper = bin.join(name);
-        fs::write(&wrapper, WRAPPER.replace("{python}", python_exe()).replace("{fake}", &fake.to_string_lossy())).unwrap();
+        fs::write(
+            &wrapper,
+            WRAPPER
+                .replace("{python}", python_exe())
+                .replace("{fake}", &fake.to_string_lossy()),
+        )
+        .unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     }
     fs::write(bin.join("not-executable"), "#!/bin/sh\n").unwrap();
@@ -987,13 +1222,18 @@ fn run_case(case: &Case) -> (Seen, Seen) {
     let report = dir.join("report");
     let ticks = dir.join("ticks");
     let subst = |s: &str| {
-        s.replace("{bin}", &bin.to_string_lossy()).replace("{home}", &home.to_string_lossy()).replace("{dir}", &dir.to_string_lossy())
+        s.replace("{bin}", &bin.to_string_lossy())
+            .replace("{home}", &home.to_string_lossy())
+            .replace("{dir}", &dir.to_string_lossy())
     };
     let mut env: Vec<(String, String)> = vec![
         ("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())),
         ("LANG".into(), "en_US.UTF-8".into()),
         // Python on macOS adds this one to its own environment; giving it to both keeps the environments equal
-        ("__CF_USER_TEXT_ENCODING".into(), format!("0x{:X}:0x0:0x0", unsafe { libc::getuid() })),
+        (
+            "__CF_USER_TEXT_ENCODING".into(),
+            format!("0x{:X}:0x0:0x0", unsafe { libc::getuid() }),
+        ),
         // Where the locale LANG names is not installed, Python coerces its own locale and adds LC_CTYPE=C.UTF-8 to
         // its environment (PEP 538), which only the Python side would hand on; turning that off for both keeps the
         // environments equal on such machines (seen on WSL without en_US.UTF-8)
@@ -1045,7 +1285,10 @@ fn run_case(case: &Case) -> (Seen, Seen) {
         let mut cmd = match lang {
             Lang::Python => {
                 let mut c = Command::new(python_exe());
-                let prelude = format!("import sys; sys.path.insert(0, {})\n", pyjson::quote(&root().to_string_lossy()));
+                let prelude = format!(
+                    "import sys; sys.path.insert(0, {})\n",
+                    pyjson::quote(&root().to_string_lossy())
+                );
                 c.args(["-B", "-c", &(prelude + DRIVER_PY)]);
                 c
             }
@@ -1055,8 +1298,19 @@ fn run_case(case: &Case) -> (Seen, Seen) {
                 c
             }
         };
-        let out = cmd.env_clear().envs(env.iter().cloned()).current_dir(&dir).stdin(Stdio::null()).output().unwrap();
-        assert!(out.status.success(), "{} driver failed: {}", case.name, String::from_utf8_lossy(&out.stderr));
+        let out = cmd
+            .env_clear()
+            .envs(env.iter().cloned())
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{} driver failed: {}",
+            case.name,
+            String::from_utf8_lossy(&out.stderr)
+        );
         let ticks_stopped = fs::metadata(&ticks).ok().map(|m| {
             std::thread::sleep(Duration::from_millis(500));
             fs::metadata(&ticks).unwrap().len() == m.len()
@@ -1093,14 +1347,22 @@ fn run_case(case: &Case) -> (Seen, Seen) {
 fn same(case: Case) -> Seen {
     let (mut py, mut rs) = run_case(&case);
     if let (Some(a), Some(b)) = (py.seconds, rs.seconds) {
-        assert!((a - b).abs() <= 0.5, "{}: timed out after {a} (Python) and {b} (Rust) seconds", case.name);
+        assert!(
+            (a - b).abs() <= 0.5,
+            "{}: timed out after {a} (Python) and {b} (Rust) seconds",
+            case.name
+        );
     }
     (py.seconds, rs.seconds) = (None, None);
     assert_eq!(py.result, rs.result, "{}: result", case.name);
     assert_eq!(py.report, rs.report, "{}: what the child saw", case.name);
     assert_eq!(py.env, rs.env, "{}: the child's environment", case.name);
     assert_eq!(py.models, rs.models, "{}: the `debug models` call", case.name);
-    assert_eq!(py.models_env, rs.models_env, "{}: the `debug models` environment", case.name);
+    assert_eq!(
+        py.models_env, rs.models_env,
+        "{}: the `debug models` environment",
+        case.name
+    );
     assert_eq!(py.owner, rs.owner, "{}: the owner's home afterwards", case.name);
     assert_eq!(py.stderr, rs.stderr, "{}: stderr", case.name);
     assert_eq!(py.ticks_stopped, rs.ticks_stopped, "{}: the grandchild", case.name);
@@ -1110,7 +1372,12 @@ fn same(case: Case) -> Seen {
 }
 
 fn env_keys(seen: &Seen) -> Vec<String> {
-    seen.env.as_array().unwrap().iter().map(|p| p[0].as_str().unwrap().to_string()).collect()
+    seen.env
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p[0].as_str().unwrap().to_string())
+        .collect()
 }
 
 #[test]
@@ -1125,9 +1392,20 @@ fn run_isolated_environment_stdin_and_working_folder() {
 
     let seen = same(Case::new("subscription", &["{bin}/codex", "exec", "-"]).kw(json!({"subscription_auth": true})));
     let keys = env_keys(&seen);
-    for gone in ["TYPESAFE_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "MY_API_KEY", "XAPI_KEY", "OPENAI_BASE_URL",
-                 "OPENAI_API_BASE", "OPENAI_ACCESS_TOKEN", "ANTHROPIC_AUTH_TOKEN", "OPENAI_IDENTITY_TOKEN_FILE",
-                 "OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID", "ANTHROPIC_BASE_URL"] {
+    for gone in [
+        "TYPESAFE_API_KEY",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "MY_API_KEY",
+        "XAPI_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "OPENAI_ACCESS_TOKEN",
+        "ANTHROPIC_AUTH_TOKEN",
+        "OPENAI_IDENTITY_TOKEN_FILE",
+        "OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID",
+        "ANTHROPIC_BASE_URL",
+    ] {
         assert!(!keys.contains(&gone.to_string()), "{gone} reached the child");
     }
     for kept in ["API_KEY_PREFIXED", "KEEP_ME", "HOME", "PATH"] {
@@ -1141,25 +1419,59 @@ fn run_isolated_environment_stdin_and_working_folder() {
 
 #[test]
 fn run_isolated_failures_carry_the_texts_python_writes() {
-    let seen = same(Case::new("exit-7", &["{bin}/codex", "exec"]).env("FAKE_EXIT", "7").env("FAKE_STDERR", "long"));
+    let seen = same(
+        Case::new("exit-7", &["{bin}/codex", "exec"])
+            .env("FAKE_EXIT", "7")
+            .env("FAKE_STDERR", "long"),
+    );
     assert_eq!(seen.result["exc"], json!("JudgeError"));
-    assert!(seen.result["msg"].as_str().unwrap().starts_with("codex exited with 7: "));
+    assert!(
+        seen.result["msg"]
+            .as_str()
+            .unwrap()
+            .starts_with("codex exited with 7: ")
+    );
     assert_eq!(seen.result["fatal"], json!(false));
-    same(Case::new("exit-1-quiet", &["{bin}/claude"]).env("FAKE_EXIT", "1").env("FAKE_STDOUT", "claude"));
-    same(Case::new("exit-invalid-stderr", &["{bin}/codex"]).env("FAKE_EXIT", "3").env("FAKE_STDERR", "invalid"));
+    same(
+        Case::new("exit-1-quiet", &["{bin}/claude"])
+            .env("FAKE_EXIT", "1")
+            .env("FAKE_STDOUT", "claude"),
+    );
+    same(
+        Case::new("exit-invalid-stderr", &["{bin}/codex"])
+            .env("FAKE_EXIT", "3")
+            .env("FAKE_STDERR", "invalid"),
+    );
     let seen = same(Case::new("killed-by-signal", &["{bin}/codex"]).env("FAKE_KILLSELF", "1"));
     assert_eq!(seen.result["msg"], json!("codex exited with -9"));
     let seen = same(Case::new("missing-program", &["{bin}/nonexistent", "exec"]));
-    assert!(seen.result["msg"].as_str().unwrap().starts_with("[Errno 2] No such file or directory: '"));
+    assert!(
+        seen.result["msg"]
+            .as_str()
+            .unwrap()
+            .starts_with("[Errno 2] No such file or directory: '")
+    );
     let seen = same(Case::new("not-executable", &["{bin}/not-executable"]));
-    assert!(seen.result["msg"].as_str().unwrap().starts_with("[Errno 13] Permission denied: '"));
+    assert!(
+        seen.result["msg"]
+            .as_str()
+            .unwrap()
+            .starts_with("[Errno 13] Permission denied: '")
+    );
     same(Case::new("missing-by-name", &["no-such-codex"]));
 }
 
 #[test]
 fn run_isolated_timeouts_kill_the_whole_session() {
-    let seen = same(Case::new("timeout", &["{bin}/codex"]).timeout(1.0).env("FAKE_SLEEP", "30"));
-    assert_eq!((&seen.result["exc"], &seen.result["limit"]), (&json!("TimeoutExpired"), &json!(true)));
+    let seen = same(
+        Case::new("timeout", &["{bin}/codex"])
+            .timeout(1.0)
+            .env("FAKE_SLEEP", "30"),
+    );
+    assert_eq!(
+        (&seen.result["exc"], &seen.result["limit"]),
+        (&json!("TimeoutExpired"), &json!(true))
+    );
     assert!(seen.result["stdout"].as_str().unwrap().contains("thread.started"));
     let seen = same(
         Case::new("timeout-grandchild-term-ignored", &["{bin}/codex"])
@@ -1176,98 +1488,249 @@ fn run_isolated_timeouts_kill_the_whole_session() {
 
 #[test]
 fn run_isolated_soft_limit_peeks_and_stops() {
-    let seen = same(Case::new("soft-stop", &["{bin}/codex"]).timeout(1.0).watch(20.0, true).env("FAKE_STDOUT", "flood")
-        .env("FAKE_STDERR", "warn é").env("FAKE_SLEEP", "30"));
-    assert_eq!((&seen.result["exc"], &seen.result["limit"]), (&json!("Stopped"), &json!(false)));
+    let seen = same(
+        Case::new("soft-stop", &["{bin}/codex"])
+            .timeout(1.0)
+            .watch(20.0, true)
+            .env("FAKE_STDOUT", "flood")
+            .env("FAKE_STDERR", "warn é")
+            .env("FAKE_SLEEP", "30"),
+    );
+    assert_eq!(
+        (&seen.result["exc"], &seen.result["limit"]),
+        (&json!("Stopped"), &json!(false))
+    );
     let soft = &seen.result["soft"][0];
     assert_eq!(soft["stdout"].as_str().unwrap().len(), 999_999 + 3); // cut inside 'é': one U+FFFD (3 bytes)
-    assert_eq!((&soft["stderr"], &soft["done_seen"], &soft["elapsed_ok"]), (&json!("warn é"), &json!(true), &json!(true)));
-    let seen = same(Case::new("soft-limit", &["{bin}/codex"]).timeout(0.3).watch(1.0, false).env("FAKE_SLEEP", "30"));
-    assert_eq!((&seen.result["exc"], &seen.result["limit"]), (&json!("TimeoutExpired"), &json!(true)));
+    assert_eq!(
+        (&soft["stderr"], &soft["done_seen"], &soft["elapsed_ok"]),
+        (&json!("warn é"), &json!(true), &json!(true))
+    );
+    let seen = same(
+        // the peek comes at the soft limit: long enough that a busy machine has started the stand-in and it has
+        // printed, or the two runtimes' peeks can differ by timing alone
+        Case::new("soft-limit", &["{bin}/codex"])
+            .timeout(1.0)
+            .watch(2.0, false)
+            .env("FAKE_SLEEP", "30"),
+    );
+    assert_eq!(
+        (&seen.result["exc"], &seen.result["limit"]),
+        (&json!("TimeoutExpired"), &json!(true))
+    );
     assert_eq!(seen.result["soft"].as_array().unwrap().len(), 1);
-    let seen = same(Case::new("soft-unused", &["{bin}/codex"]).timeout(5.0).watch(10.0, true));
+    let seen = same(
+        Case::new("soft-unused", &["{bin}/codex"])
+            .timeout(5.0)
+            .watch(10.0, true),
+    );
     assert_eq!(seen.result["soft"], json!([]));
 }
 
 fn codex_case(name: &'static str) -> Case {
-    Case::new(name, &["{bin}/codex", "exec", "--json", "-"]).kw(json!({"codex_home": true})).env("FAKE_CODEX", "1").owner(codex_owner)
+    Case::new(name, &["{bin}/codex", "exec", "--json", "-"])
+        .kw(json!({"codex_home": true}))
+        .env("FAKE_CODEX", "1")
+        .owner(codex_owner)
 }
 
 #[test]
 fn private_codex_home_and_login_write_back() {
     let seen = same(codex_case("home-no-refresh"));
-    assert_eq!(seen.report["codex_home"], json!({".": "0o700", "auth.json": {"mode": "0o600", "data": "{\"tokens\": {\"refresh_token\": \"r1\"}}"}}));
+    assert_eq!(
+        seen.report["codex_home"],
+        json!({".": "0o700", "auth.json": {"mode": "0o600", "data": "{\"tokens\": {\"refresh_token\": \"r1\"}}"}})
+    );
     assert_eq!(seen.report["home"], json!({".": "0o700"}));
-    assert_eq!(seen.report["tmp_root"], json!({"codex": "0o700", "home": "0o700", "work": "0o755"}));
+    assert_eq!(
+        seen.report["tmp_root"],
+        json!({"codex": "0o700", "home": "0o700", "work": "0o755"})
+    );
     assert!(seen.owner.get(".codex/.ringo-auth.lock").is_none());
-    let seen = same(codex_case("home-cache").owner(cached_owner).env("FAKE_REFRESH", "r2").env("FAKE_CACHE_EDIT", "1"));
+    let seen = same(
+        codex_case("home-cache")
+            .owner(cached_owner)
+            .env("FAKE_REFRESH", "r2")
+            .env("FAKE_CACHE_EDIT", "1"),
+    );
     assert_eq!(seen.report["codex_home"]["models_cache.json"]["mode"], json!("0o600"));
-    assert_eq!(seen.owner[".codex/models_cache.json"]["data"], json!("{\"models\": [], \"etag\": \"e1\"}"));
-    let seen = same(codex_case("refresh"). env("FAKE_REFRESH", "r2"));
-    assert_eq!(seen.owner[".codex/auth.json"], json!({"mode": "600", "data": "{\"tokens\": {\"refresh_token\": \"r2\"}}"}));
+    assert_eq!(
+        seen.owner[".codex/models_cache.json"]["data"],
+        json!("{\"models\": [], \"etag\": \"e1\"}")
+    );
+    let seen = same(codex_case("refresh").env("FAKE_REFRESH", "r2"));
+    assert_eq!(
+        seen.owner[".codex/auth.json"],
+        json!({"mode": "600", "data": "{\"tokens\": {\"refresh_token\": \"r2\"}}"})
+    );
     assert_eq!(seen.owner[".codex/.ringo-auth.lock"]["mode"], json!("600"));
     same(codex_case("refresh-garbage").env("FAKE_REFRESH", "garbage"));
     same(codex_case("refresh-utf16").env("FAKE_REFRESH", "utf16"));
     same(codex_case("refresh-nan").env("FAKE_REFRESH", "nan"));
     same(codex_case("refresh-deep-but-valid").env("FAKE_REFRESH", "deep5k"));
-    let seen = same(codex_case("owner-changed").env("FAKE_REFRESH", "r2").env("FAKE_OWNER_WRITE", "{home}/.codex/auth.json"));
-    assert_eq!(seen.owner[".codex/auth.json"]["data"], json!("{\"tokens\": {\"refresh_token\": \"owner\"}}"));
-    let seen = same(codex_case("refresh-then-exit-7").env("FAKE_REFRESH", "r2").env("FAKE_EXIT", "7"));
-    assert_eq!(seen.owner[".codex/auth.json"]["data"], json!("{\"tokens\": {\"refresh_token\": \"r2\"}}"));
-    same(codex_case("refresh-then-timeout").env("FAKE_REFRESH", "r3").env("FAKE_SLEEP", "30").timeout(1.0));
-    let seen = same(codex_case("no-owner-login").owner(no_login_owner).env("FAKE_REFRESH", "r2"));
+    let seen = same(
+        codex_case("owner-changed")
+            .env("FAKE_REFRESH", "r2")
+            .env("FAKE_OWNER_WRITE", "{home}/.codex/auth.json"),
+    );
+    assert_eq!(
+        seen.owner[".codex/auth.json"]["data"],
+        json!("{\"tokens\": {\"refresh_token\": \"owner\"}}")
+    );
+    let seen = same(
+        codex_case("refresh-then-exit-7")
+            .env("FAKE_REFRESH", "r2")
+            .env("FAKE_EXIT", "7"),
+    );
+    assert_eq!(
+        seen.owner[".codex/auth.json"]["data"],
+        json!("{\"tokens\": {\"refresh_token\": \"r2\"}}")
+    );
+    same(
+        codex_case("refresh-then-timeout")
+            .env("FAKE_REFRESH", "r3")
+            .env("FAKE_SLEEP", "30")
+            .timeout(1.0),
+    );
+    let seen = same(
+        codex_case("no-owner-login")
+            .owner(no_login_owner)
+            .env("FAKE_REFRESH", "r2"),
+    );
     assert!(seen.owner.get(".codex/auth.json").is_none());
-    let seen = same(codex_case("symlinked-owner").owner(symlinked_owner).env("FAKE_REFRESH", "r2"));
+    let seen = same(
+        codex_case("symlinked-owner")
+            .owner(symlinked_owner)
+            .env("FAKE_REFRESH", "r2"),
+    );
     assert!(seen.stderr.contains("is a symlink"), "{}", seen.stderr);
-    let seen = same(codex_case("symlinked-lock").owner(symlinked_lock_owner).env("FAKE_REFRESH", "r2"));
-    assert!(seen.stderr.contains("[Errno 62] Too many levels of symbolic links") || seen.stderr.contains("[Errno 40]"), "{}", seen.stderr);
-    let seen = same(codex_case("read-only-owner").owner(read_only_owner).env("FAKE_REFRESH", "r2"));
+    let seen = same(
+        codex_case("symlinked-lock")
+            .owner(symlinked_lock_owner)
+            .env("FAKE_REFRESH", "r2"),
+    );
+    assert!(
+        seen.stderr.contains("[Errno 62] Too many levels of symbolic links") || seen.stderr.contains("[Errno 40]"),
+        "{}",
+        seen.stderr
+    );
+    let seen = same(
+        codex_case("read-only-owner")
+            .owner(read_only_owner)
+            .env("FAKE_REFRESH", "r2"),
+    );
     assert!(seen.stderr.contains("Permission denied"), "{}", seen.stderr);
-    let seen = same(codex_case("codex-home-variable").owner(other_owner).env("CODEX_HOME", "{home}/other/").env("FAKE_REFRESH", "o2"));
-    assert_eq!(seen.owner["other/auth.json"]["data"], json!("{\"tokens\": {\"refresh_token\": \"o2\"}}"));
-    let seen = same(codex_case("copy-symlinked-by-child").owner(json_target_owner).env("FAKE_REFRESH", "symlink:{home}/other.json"));
+    let seen = same(
+        codex_case("codex-home-variable")
+            .owner(other_owner)
+            .env("CODEX_HOME", "{home}/other/")
+            .env("FAKE_REFRESH", "o2"),
+    );
+    assert_eq!(
+        seen.owner["other/auth.json"]["data"],
+        json!("{\"tokens\": {\"refresh_token\": \"o2\"}}")
+    );
+    let seen = same(
+        codex_case("copy-symlinked-by-child")
+            .owner(json_target_owner)
+            .env("FAKE_REFRESH", "symlink:{home}/other.json"),
+    );
     // a symlink the child put in place of its copy is not followed: the owner keeps their login
-    assert_eq!(seen.owner[".codex/auth.json"]["data"], json!("{\"tokens\": {\"refresh_token\": \"r1\"}}"));
+    assert_eq!(
+        seen.owner[".codex/auth.json"]["data"],
+        json!("{\"tokens\": {\"refresh_token\": \"r1\"}}")
+    );
     // a FIFO the child leaves in place of its copy is not read, so it cannot hang the write-back
     let seen = same(codex_case("copy-replaced-by-fifo").env("FAKE_REFRESH", "fifo"));
-    assert_eq!(seen.owner[".codex/auth.json"]["data"], json!("{\"tokens\": {\"refresh_token\": \"r1\"}}"));
-    same(codex_case("child-locks-its-homes").env("FAKE_LOCKDOWN", "1").env("FAKE_REFRESH", "r2"));
+    assert_eq!(
+        seen.owner[".codex/auth.json"]["data"],
+        json!("{\"tokens\": {\"refresh_token\": \"r1\"}}")
+    );
+    same(
+        codex_case("child-locks-its-homes")
+            .env("FAKE_LOCKDOWN", "1")
+            .env("FAKE_REFRESH", "r2"),
+    );
     same(codex_case("plain-preset-keeps-keys").kw(json!({"codex_home": true, "subscription_auth": false})));
     let mut missing = codex_case("codex-missing-program");
     missing.argv = vec!["{bin}/nonexistent".into(), "exec".into()];
     let seen = same(missing);
     assert_eq!(seen.result["exc"], json!("OSError"));
     let seen = same(codex_case("tmpdir-with-extra-slashes").env("TMPDIR", "{dir}//tmp/./"));
-    assert!(seen.report["cwd"].as_str().unwrap().contains("/tmp/council-judge-XXXXXXXX/work"));
+    assert!(
+        seen.report["cwd"]
+            .as_str()
+            .unwrap()
+            .contains("/tmp/council-judge-XXXXXXXX/work")
+    );
 }
 
 #[test]
 fn lean_codex_catalogs_match_python() {
     for (name, catalog) in [
-        ("lean-ok", "ok"), ("lean-fail", "fail"), ("lean-garbage", "garbage"), ("lean-dict-empty", "dict-empty"),
-        ("lean-dict", "dict"), ("lean-str-empty", "str-empty"), ("lean-str", "str"), ("lean-list-of-list", "list-of-list"),
-        ("lean-list-of-str", "list-of-str"), ("lean-num", "num"), ("lean-none", "none"), ("lean-nomodels", "nomodels"),
-        ("lean-toplist", "toplist"), ("lean-inf", "inf"), ("lean-big", "big"), ("lean-utf16", "utf16"),
-        ("lean-utf16le", "utf16le"), ("lean-utf16be", "utf16be"), ("lean-utf32", "utf32"), ("lean-utf32le", "utf32le"),
-        ("lean-bom", "bom"), ("lean-bom2", "bom2"), ("lean-latin1", "latin1"), ("lean-bigint", "bigint"),
-        ("lean-trailing", "trailing"), ("lean-ws", "ws"), ("lean-empty", "empty"),
+        ("lean-ok", "ok"),
+        ("lean-fail", "fail"),
+        ("lean-garbage", "garbage"),
+        ("lean-dict-empty", "dict-empty"),
+        ("lean-dict", "dict"),
+        ("lean-str-empty", "str-empty"),
+        ("lean-str", "str"),
+        ("lean-list-of-list", "list-of-list"),
+        ("lean-list-of-str", "list-of-str"),
+        ("lean-num", "num"),
+        ("lean-none", "none"),
+        ("lean-nomodels", "nomodels"),
+        ("lean-toplist", "toplist"),
+        ("lean-inf", "inf"),
+        ("lean-big", "big"),
+        ("lean-utf16", "utf16"),
+        ("lean-utf16le", "utf16le"),
+        ("lean-utf16be", "utf16be"),
+        ("lean-utf32", "utf32"),
+        ("lean-utf32le", "utf32le"),
+        ("lean-bom", "bom"),
+        ("lean-bom2", "bom2"),
+        ("lean-latin1", "latin1"),
+        ("lean-bigint", "bigint"),
+        ("lean-trailing", "trailing"),
+        ("lean-ws", "ws"),
+        ("lean-empty", "empty"),
     ] {
-        let seen = same(codex_case(name).kw(json!({"codex_home": true, "lean": true, "subscription_auth": true})).env("FAKE_CATALOG", catalog));
+        let seen = same(
+            codex_case(name)
+                .kw(json!({"codex_home": true, "lean": true, "subscription_auth": true}))
+                .env("FAKE_CATALOG", catalog),
+        );
         let files = &seen.report["files"];
-        assert_eq!(files["model_instructions_file"], json!(backends::CODEX_INSTRUCTIONS), "{name}");
+        assert_eq!(
+            files["model_instructions_file"],
+            json!(backends::CODEX_INSTRUCTIONS),
+            "{name}"
+        );
         let argv = seen.report["argv"].as_array().unwrap();
         assert_eq!(argv.last(), Some(&json!("-")), "{name}: stdin stays last");
         if name == "lean-ok" {
             let catalog: Value = serde_json::from_str(files["model_catalog_json"].as_str().unwrap()).unwrap();
-            assert_eq!(catalog, json!({"models": [{"slug": "a", "experimental_supported_tools": [], "context_window": 9},
-                                                  {"slug": "b", "experimental_supported_tools": []}]}));
+            assert_eq!(
+                catalog,
+                json!({"models": [{"slug": "a", "experimental_supported_tools": [], "context_window": 9},
+                                                  {"slug": "b", "experimental_supported_tools": []}]})
+            );
             assert_eq!(seen.models["stdin"], json!(""));
             assert!(seen.models["cwd"].as_str().unwrap().ends_with("/codex"));
         }
     }
     // `debug models` outlives the whole window: the model is never launched
-    let seen = same(codex_case("lean-setup-uses-the-window").kw(json!({"codex_home": true, "lean": true})).env("FAKE_CATALOG", "sleep").timeout(0.5));
-    assert_eq!((&seen.result["exc"], &seen.result["limit"], &seen.report), (&json!("TimeoutExpired"), &json!(true), &Value::Null));
+    let seen = same(
+        codex_case("lean-setup-uses-the-window")
+            .kw(json!({"codex_home": true, "lean": true}))
+            .env("FAKE_CATALOG", "sleep")
+            .timeout(0.5),
+    );
+    assert_eq!(
+        (&seen.result["exc"], &seen.result["limit"], &seen.report),
+        (&json!("TimeoutExpired"), &json!(true), &Value::Null)
+    );
 }
 
 #[test]
@@ -1275,23 +1738,48 @@ fn reported_deviations_in_lean_catalogs() {
     // NaN and unpaired surrogates have no serde_json value: Python writes the catalog back with them, Rust keeps
     // only the instructions override (NaN) or writes U+FFFD (surrogate).
     let lean = |name: &'static str, catalog: &str| {
-        run_case(&codex_case(name).kw(json!({"codex_home": true, "lean": true})).env("FAKE_CATALOG", catalog))
+        run_case(
+            &codex_case(name)
+                .kw(json!({"codex_home": true, "lean": true}))
+                .env("FAKE_CATALOG", catalog),
+        )
     };
     let (py, rs) = lean("deviation-nan", "nan");
-    assert!(py.report["files"]["model_catalog_json"].as_str().unwrap().contains("NaN"));
+    assert!(
+        py.report["files"]["model_catalog_json"]
+            .as_str()
+            .unwrap()
+            .contains("NaN")
+    );
     assert!(rs.report["files"].get("model_catalog_json").is_none());
     let (py, rs) = lean("deviation-surrogate", "surrogate");
-    assert!(py.report["files"]["model_catalog_json"].as_str().unwrap().contains("\\ud800"));
-    assert!(rs.report["files"]["model_catalog_json"].as_str().unwrap().contains("\\ufffd"));
+    assert!(
+        py.report["files"]["model_catalog_json"]
+            .as_str()
+            .unwrap()
+            .contains("\\ud800")
+    );
+    assert!(
+        rs.report["files"]["model_catalog_json"]
+            .as_str()
+            .unwrap()
+            .contains("\\ufffd")
+    );
     // both raise RecursionError
     let (py, rs) = lean("deviation-deep", "deep");
     assert_eq!(py.result["exc"], json!("RecursionError"));
     assert_eq!(rs.result["exc"], json!("RecursionError"));
-    assert_eq!(rs.result["msg"], json!("maximum recursion depth exceeded while decoding a JSON array from a unicode string"));
+    assert_eq!(
+        rs.result["msg"],
+        json!("maximum recursion depth exceeded while decoding a JSON array from a unicode string")
+    );
     assert_eq!((py.owner, py.tmp_left, rs.tmp_left), (rs.owner, json!({}), json!({})));
     // a refreshed login nested deeper than Python 3.14 parses: both raise RecursionError out of the call
     let (py, rs) = run_case(&codex_case("deviation-deep-login").env("FAKE_REFRESH", "deep"));
-    assert_eq!((py.result["exc"].as_str(), rs.result["exc"].as_str()), (Some("RecursionError"), Some("RecursionError")));
+    assert_eq!(
+        (py.result["exc"].as_str(), rs.result["exc"].as_str()),
+        (Some("RecursionError"), Some("RecursionError"))
+    );
     assert_eq!((py.owner, py.tmp_left, rs.tmp_left), (rs.owner, json!({}), json!({})));
 }
 
@@ -1304,7 +1792,10 @@ fn file_lock_excludes_other_holders() {
     let refused = backends::file_lock(&b, false).err().unwrap();
     assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
     let text = ringo_cli::rt::Error::from(refused).msg;
-    assert_eq!(text, format!("[Errno {}] Resource temporarily unavailable", libc::EWOULDBLOCK));
+    assert_eq!(
+        text,
+        format!("[Errno {}] Resource temporarily unavailable", libc::EWOULDBLOCK)
+    );
     drop(held);
     drop(backends::file_lock(&b, false).unwrap());
     unlock_remove(&dir);
@@ -1314,8 +1805,18 @@ fn file_lock_excludes_other_holders() {
 fn spawn_and_kill_tree_end_the_session() {
     let dir = scratch("spawn");
     let ticks = dir.join("ticks");
-    let script = format!("(while :; do printf x >> '{}'; sleep 0.05; done) & sleep 30", ticks.display());
-    let child = backends::spawn(&["/bin/sh".into(), "-c".into(), script], backends::Popen { cwd: Some(dir.clone()), ..Default::default() }).unwrap();
+    let script = format!(
+        "(while :; do printf x >> '{}'; sleep 0.05; done) & sleep 30",
+        ticks.display()
+    );
+    let child = backends::spawn(
+        &["/bin/sh".into(), "-c".into(), script],
+        backends::Popen {
+            cwd: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     std::thread::sleep(Duration::from_millis(300));
     backends::kill_tree(&child).unwrap();
     let mut child = child;
@@ -1326,8 +1827,26 @@ fn spawn_and_kill_tree_end_the_session() {
     assert_eq!(fs::metadata(&ticks).unwrap().len(), size);
     let gone = backends::kill_tree(&child).unwrap_err(); // ESRCH (ProcessLookupError), or EPERM while zombies remain
     assert!(matches!(gone.raw_os_error(), Some(libc::ESRCH | libc::EPERM)), "{gone}");
-    let missing = backends::spawn(&["/bin/true".into()], backends::Popen { cwd: Some(dir.join("nowhere")), ..Default::default() }).unwrap_err();
-    assert_eq!(missing.msg, format!("[Errno 2] No such file or directory: '{}'", dir.join("nowhere").display()));
-    assert_eq!(backends::spawn(&["a\0b".into()], backends::Popen::default()).unwrap_err().msg, "embedded null byte");
+    let missing = backends::spawn(
+        &["/bin/true".into()],
+        backends::Popen {
+            cwd: Some(dir.join("nowhere")),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        missing.msg,
+        format!(
+            "[Errno 2] No such file or directory: '{}'",
+            dir.join("nowhere").display()
+        )
+    );
+    assert_eq!(
+        backends::spawn(&["a\0b".into()], backends::Popen::default())
+            .unwrap_err()
+            .msg,
+        "embedded null byte"
+    );
     unlock_remove(&dir);
 }

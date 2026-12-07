@@ -59,7 +59,9 @@ fn insert(v: &mut Value, k: &str, x: Value) {
     let m = obj(v);
     let note = m.shift_remove("note");
     m.insert(k.into(), x);
-    if let Some(note) = note { m.insert("note".into(), note); }
+    if let Some(note) = note {
+        m.insert("note".into(), note);
+    }
 }
 
 fn string_value(v: Option<String>) -> Value {
@@ -88,11 +90,16 @@ fn dedupe(records: &[Value], gaps: &mut Vec<Value>) -> Vec<Value> {
     let mut started: Vec<f64> = vec![];
     for rec in records {
         if !rec.is_object() {
-            gaps.push(gap("unparseable_trace_line", "a trace line that is not a JSON object was skipped"));
+            gaps.push(gap(
+                "unparseable_trace_line",
+                "a trace line that is not a JSON object was skipped",
+            ));
             continue;
         }
-        let mut opts = crate::rt::pyjson::Opts::default();
-        opts.sort_keys = true;
+        let opts = crate::rt::pyjson::Opts {
+            sort_keys: true,
+            ..Default::default()
+        };
         let identity = crate::rt::sha256_hex(crate::rt::pyjson::dumps_with(rec, opts).as_bytes());
         if !seen.insert(identity) {
             duplicates += 1;
@@ -104,12 +111,18 @@ fn dedupe(records: &[Value], gaps: &mut Vec<Value>) -> Vec<Value> {
         kept.push(rec.clone());
     }
     if duplicates > 0 {
-        let mut g = gap("duplicate_records", "identical trace lines were collapsed so a duplicated event is not counted twice");
+        let mut g = gap(
+            "duplicate_records",
+            "identical trace lines were collapsed so a duplicated event is not counted twice",
+        );
         insert(&mut g, "dropped", Value::from(duplicates));
         gaps.push(g);
     }
     if started.windows(2).any(|w| w[1] < w[0]) {
-        gaps.push(gap("out_of_order_records", "records carry out-of-order timestamps; consumption is order-independent"));
+        gaps.push(gap(
+            "out_of_order_records",
+            "records carry out-of-order timestamps; consumption is order-independent",
+        ));
     }
     kept
 }
@@ -139,7 +152,11 @@ fn counters(usage: &M) -> (M, Vec<String>) {
 
 /// The usage dict as captured, with a warning-text list bounded to a count (the report must stay bounded).
 fn raw_usage(usage: &M) -> Value {
-    let mut raw: M = usage.iter().filter(|(k, _)| *k != "warnings").map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut raw: M = usage
+        .iter()
+        .filter(|(k, _)| *k != "warnings")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     if let Some(Value::Array(w)) = usage.get("warnings") {
         raw.insert("warning_count".into(), Value::from(w.len()));
     }
@@ -150,7 +167,9 @@ fn raw_usage(usage: &M) -> Value {
 fn rows_of(kept: &[Value], gaps: &mut Vec<Value>) -> Vec<Value> {
     let mut rows = vec![];
     for rec in kept {
-        let Some(usage) = rec.get("usage").and_then(Value::as_object) else { continue };
+        let Some(usage) = rec.get("usage").and_then(Value::as_object) else {
+            continue;
+        };
         let (counters, problems) = counters(usage);
         let mut row = M::new();
         for k in ["step", "attempt", "status", "backend", "model", "started"] {
@@ -164,7 +183,11 @@ fn rows_of(kept: &[Value], gaps: &mut Vec<Value>) -> Vec<Value> {
         row.insert("raw_usage".into(), raw_usage(usage));
         row.insert(
             "scope".into(),
-            if usage.contains_key("models") { "provider_turn_aggregate".into() } else { "backend_call".into() },
+            if usage.contains_key("models") {
+                "provider_turn_aggregate".into()
+            } else {
+                "backend_call".into()
+            },
         );
         let settled = matches!(rec.get("status"), Some(Value::String(s)) if PAID.contains(&s.as_str()));
         if rec.get("stopped").map(py::truthy).unwrap_or(false) {
@@ -208,7 +231,9 @@ fn discontinuities(rows: &[Value], gaps: &mut Vec<Value>) {
     let mut last: HashMap<String, i128> = HashMap::new();
     for row in rows {
         let o = row.as_object().expect("a row is an object");
-        let Some(raw) = o.get("raw_usage").and_then(Value::as_object) else { continue };
+        let Some(raw) = o.get("raw_usage").and_then(Value::as_object) else {
+            continue;
+        };
         for (field, value) in raw {
             let lower = field.to_lowercase();
             if !(lower.contains("total") || lower.contains("cumulative")) {
@@ -216,22 +241,22 @@ fn discontinuities(rows: &[Value], gaps: &mut Vec<Value>) {
             }
             let Some(value) = nonneg_int(value) else { continue };
             let key = format!("{}\u{0}{}", o.get("step").map(py::value_str).unwrap_or_default(), field);
-            if let Some(previous) = last.get(&key) {
-                if value < *previous {
-                    let mut g = gap(
-                        "counter_discontinuity",
-                        "a cumulative-style counter fell between requests; the ledger sums the normalized per-request counts, never the raw cumulative fields",
-                    );
-                    let go = obj(&mut g);
-                    let note = go.shift_remove("note").unwrap();
-                    go.insert("step".into(), o.get("step").cloned().unwrap_or(Value::Null));
-                    go.insert("attempt".into(), o.get("attempt").cloned().unwrap_or(Value::Null));
-                    go.insert("field".into(), field.clone().into());
-                    go.insert("from".into(), Num::Int(*previous).to_value());
-                    go.insert("to".into(), Num::Int(value).to_value());
-                    go.insert("note".into(), note);
-                    gaps.push(g);
-                }
+            if let Some(previous) = last.get(&key)
+                && value < *previous
+            {
+                let mut g = gap(
+                    "counter_discontinuity",
+                    "a cumulative-style counter fell between requests; the ledger sums the normalized per-request counts, never the raw cumulative fields",
+                );
+                let go = obj(&mut g);
+                let note = go.shift_remove("note").unwrap();
+                go.insert("step".into(), o.get("step").cloned().unwrap_or(Value::Null));
+                go.insert("attempt".into(), o.get("attempt").cloned().unwrap_or(Value::Null));
+                go.insert("field".into(), field.clone().into());
+                go.insert("from".into(), Num::Int(*previous).to_value());
+                go.insert("to".into(), Num::Int(value).to_value());
+                go.insert("note".into(), note);
+                gaps.push(g);
             }
             let high = value.max(*last.get(&key).unwrap_or(&value));
             last.insert(key, high);
@@ -250,14 +275,21 @@ fn ledger(rows: &[Value]) -> Result<(Value, Value, i64)> {
         if o.get("unsettled").map(py::truthy).unwrap_or(false) {
             continue;
         }
-        let counters = o.get("counters").and_then(Value::as_object).expect("a row carries counters");
+        let counters = o
+            .get("counters")
+            .and_then(Value::as_object)
+            .expect("a row carries counters");
         let known: Vec<bool> = TOKEN_KEYS.iter().map(|k| !counters[*k].is_null()).collect();
         if known.iter().any(|b| *b) {
             requests += 1;
             for (i, k) in TOKEN_KEYS.iter().enumerate() {
-                let v = if counters[*k].is_null() { Value::from(0) } else { counters[*k].clone() };
+                let v = if counters[*k].is_null() {
+                    Value::from(0)
+                } else {
+                    counters[*k].clone()
+                };
                 let x = Num::from_value(&v).ok_or_else(py::too_big)?;
-                sums[i] = num_add(sums[i].clone(), x, "+=")?;
+                sums[i] = num_add(sums[i], x, "+=")?;
             }
             if known.iter().any(|b| !*b) {
                 unknown_inputs += 1;
@@ -310,7 +342,9 @@ fn active_context(kept: &[Value]) -> Value {
     let mut estimates: Vec<Value> = vec![];
     for rec in kept {
         for (key, value) in candidates(rec) {
-            if ["context_tokens", "active_context_tokens", "context_size_tokens"].contains(&key.to_lowercase().as_str()) && nonneg(&value) {
+            if ["context_tokens", "active_context_tokens", "context_size_tokens"].contains(&key.to_lowercase().as_str())
+                && nonneg(&value)
+            {
                 let mut e = M::new();
                 e.insert("step".into(), rec.get("step").cloned().unwrap_or(Value::Null));
                 e.insert("attempt".into(), rec.get("attempt").cloned().unwrap_or(Value::Null));
@@ -333,7 +367,10 @@ fn active_context(kept: &[Value]) -> Value {
     m.insert("available".into(), Value::Bool(true));
     m.insert("latest".into(), latest["value"].clone());
     m.insert("source".into(), latest["source"].clone());
-    m.insert("peak".into(), Num::Int(values.iter().max().copied().unwrap_or(0)).to_value());
+    m.insert(
+        "peak".into(),
+        Num::Int(values.iter().max().copied().unwrap_or(0)).to_value(),
+    );
     m.insert("trajectory".into(), Value::Array(estimates));
     m.insert("uncertainty".into(), "provider estimates are approximate: they are sampled at different moments of each call and can exclude prompt parts the provider does not report".into());
     Value::Object(m)
@@ -343,9 +380,10 @@ fn compactions(kept: &[Value], requests: &Value) -> Result<Value> {
     let events: Vec<&Value> = kept
         .iter()
         .filter(|rec| {
-            candidates(rec).iter().any(|(k, v)|
+            candidates(rec).iter().any(|(k, v)| {
                 ["compacted", "compaction_count", "context_compacted"].contains(&k.to_lowercase().as_str())
-                && (*v == Value::Bool(true) || nonneg_int(v).is_some_and(|n| n > 0)))
+                    && (*v == Value::Bool(true) || nonneg_int(v).is_some_and(|n| n > 0))
+            })
         })
         .collect();
     if events.is_empty() {
@@ -358,7 +396,13 @@ fn compactions(kept: &[Value], requests: &Value) -> Result<Value> {
     // `round(requests / len(events), 1) if requests else None`: a non-numeric request count is Python's TypeError.
     let count = if py::truthy(requests) {
         let n = Num::from_value(requests).ok_or_else(|| {
-            Error::new(Exc::Type, format!("unsupported operand type(s) for /: 'int' and '{}'", py::type_name(requests)))
+            Error::new(
+                Exc::Type,
+                format!(
+                    "unsupported operand type(s) for /: 'int' and '{}'",
+                    py::type_name(requests)
+                ),
+            )
         })?;
         pyjson_float(py::round(n.as_f64() / events.len() as f64, 1))
     } else {
@@ -379,8 +423,14 @@ fn tool_artifacts(trace: Option<&Path>) -> (Value, i64) {
     if !folder.is_dir() {
         return (Value::from(0), 0);
     }
-    let Ok(entries) = std::fs::read_dir(&folder) else { return (Value::Null, 0) };
-    let mut names: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(".raw.txt")).collect();
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+        return (Value::Null, 0);
+    };
+    let mut names: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(".raw.txt"))
+        .collect();
     names.sort();
     let mut total = 0i64;
     for p in &names {
@@ -422,10 +472,10 @@ pub fn hostname() -> Option<String> {
 /// `getpass.getuser()`: the login name from the environment, or None when unset.
 pub fn getuser() -> Option<String> {
     for key in ["LOGNAME", "USER", "LNAME", "USERNAME"] {
-        if let Ok(name) = std::env::var(key) {
-            if !name.is_empty() {
-                return Some(name);
-            }
+        if let Ok(name) = std::env::var(key)
+            && !name.is_empty()
+        {
+            return Some(name);
         }
     }
     None
@@ -477,7 +527,10 @@ pub fn build(
         let status = &row["status"];
         if status.is_array() || status.is_object() {
             let t = py::type_name(status);
-            return Err(Error::new(Exc::Type, format!("cannot use '{t}' as a dict key (unhashable type: '{t}')")));
+            return Err(Error::new(
+                Exc::Type,
+                format!("cannot use '{t}' as a dict key (unhashable type: '{t}')"),
+            ));
         }
         match by_status.iter_mut().find(|(s, _)| py::eq(s, status)) {
             Some((_, group)) => group.push(row.clone()),
@@ -485,7 +538,9 @@ pub fn build(
         }
     }
     // Compare in insertion order before sorting, as Python does when discovering its first run.
-    for pair in by_status.windows(2) { status_cmp(&pair[1].0, &pair[0].0)?; }
+    for pair in by_status.windows(2) {
+        status_cmp(&pair[1].0, &pair[0].0)?;
+    }
     by_status.sort_by(|a, b| status_cmp(&a.0, &b.0).expect("status types were checked"));
     let mut statuses = M::new();
     for (status, group) in &by_status {
@@ -498,7 +553,10 @@ pub fn build(
         let (ledger, _, _) = ledger(group)?;
         statuses.insert(name, ledger);
     }
-    let paid_rows = kept.iter().filter(|r| matches!(r.get("status"), Some(Value::String(s)) if PAID.contains(&s.as_str()))).count() as i64;
+    let paid_rows = kept
+        .iter()
+        .filter(|r| matches!(r.get("status"), Some(Value::String(s)) if PAID.contains(&s.as_str())))
+        .count() as i64;
 
     let has_tokens = |rec: &Value| -> bool {
         rec.get("usage")
@@ -509,17 +567,29 @@ pub fn build(
     // a paid record whose usage carries no token fields — or none at all — is an unknown, never a zero request
     let unknown_requests = kept
         .iter()
-        .filter(|rec| matches!(rec.get("status"), Some(Value::String(s)) if PAID.contains(&s.as_str())) && !has_tokens(rec))
+        .filter(|rec| {
+            matches!(rec.get("status"), Some(Value::String(s)) if PAID.contains(&s.as_str())) && !has_tokens(rec)
+        })
         .count() as i64;
     // the harness counts a paid call as untokened when any category is missing, so reconcile against that count
     let incomplete_requests = kept
         .iter()
         .filter(|rec| matches!(rec.get("status"), Some(Value::String(s)) if PAID.contains(&s.as_str())))
-        .filter(|rec| !rec.get("usage").and_then(Value::as_object).is_some_and(|u| TOKEN_KEYS.iter().all(|k| u.get(*k).is_some_and(nonneg))))
+        .filter(|rec| {
+            !rec.get("usage")
+                .and_then(Value::as_object)
+                .is_some_and(|u| TOKEN_KEYS.iter().all(|k| u.get(*k).is_some_and(nonneg)))
+        })
         .count() as i64;
     let untokened_summary = summary.get("untokened_calls").cloned().unwrap_or(Value::Null);
-    if !rows.is_empty() && !untokened_summary.is_null() && !num_eq(&untokened_summary, &Value::from(incomplete_requests)) {
-        let mut g = gap("untokened_mismatch", "the run summary and the trace disagree about calls that reported no token counts");
+    if !rows.is_empty()
+        && !untokened_summary.is_null()
+        && !num_eq(&untokened_summary, &Value::from(incomplete_requests))
+    {
+        let mut g = gap(
+            "untokened_mismatch",
+            "the run summary and the trace disagree about calls that reported no token counts",
+        );
         insert(&mut g, "records", Value::from(incomplete_requests));
         insert(&mut g, "summary", untokened_summary.clone());
         gaps.push(g);
@@ -548,7 +618,11 @@ pub fn build(
     consumed.insert("unknown_usage_requests".into(), Value::from(unknown_requests));
     consumed.insert(
         "untokened_calls".into(),
-        if summary.contains_key("untokened_calls") { untokened_summary.clone() } else { Value::from(incomplete_requests) },
+        if summary.contains_key("untokened_calls") {
+            untokened_summary.clone()
+        } else {
+            Value::from(incomplete_requests)
+        },
     );
     if let Some(weighted @ Value::Object(_)) = summary.get("weighted") {
         consumed.insert("weighted".into(), weighted.clone());
@@ -560,25 +634,47 @@ pub fn build(
     let mut repeat_events = vec![];
     for blocker in blockers {
         if !blocker.is_object() {
-            return Err(Error::new(Exc::Attribute, format!("'{}' object has no attribute 'get'", py::type_name(blocker))));
+            return Err(Error::new(
+                Exc::Attribute,
+                format!("'{}' object has no attribute 'get'", py::type_name(blocker)),
+            ));
         }
         let signature = blocker.get("signature").cloned().unwrap_or(Value::Null);
         if signature.is_array() || signature.is_object() {
             let t = py::type_name(&signature);
-            return Err(Error::new(Exc::Type, format!("cannot use '{t}' as a set element (unhashable type: '{t}')")));
+            return Err(Error::new(
+                Exc::Type,
+                format!("cannot use '{t}' as a set element (unhashable type: '{t}')"),
+            ));
         }
-        if !signatures.iter().any(|s| py::eq(s, &signature)) { signatures.push(signature); }
+        if !signatures.iter().any(|s| py::eq(s, &signature)) {
+            signatures.push(signature);
+        }
         let count = blocker.get("count").cloned().unwrap_or(Value::from(1));
         let count = match count {
             Value::Bool(b) => Num::Int(b as i128),
             Value::Number(_) => Num::from_value(&count).ok_or_else(py::too_big)?,
-            _ => return Err(Error::new(Exc::Type, format!("unsupported operand type(s) for -: '{}' and 'int'", py::type_name(&count)))),
+            _ => {
+                return Err(Error::new(
+                    Exc::Type,
+                    format!(
+                        "unsupported operand type(s) for -: '{}' and 'int'",
+                        py::type_name(&count)
+                    ),
+                ));
+            }
         };
         let repeats = match count {
             Num::Int(n) => Num::Int(n.checked_sub(1).ok_or_else(py::too_big)?),
             Num::Float(n) => Num::Float(n - 1.0),
         };
-        repeat_events.push(if matches!(repeats.py_cmp(Num::Int(0)), Some(std::cmp::Ordering::Greater)) { repeats } else { Num::Int(0) });
+        repeat_events.push(
+            if matches!(repeats.py_cmp(Num::Int(0)), Some(std::cmp::Ordering::Greater)) {
+                repeats
+            } else {
+                Num::Int(0)
+            },
+        );
     }
     let mut repeated = M::new();
     repeated.insert("signatures".into(), Value::from(signatures.len()));
@@ -588,7 +684,13 @@ pub fn build(
     // `round(uncached / whole['requests'], 1) if whole.get('requests') else None`
     let uncached_input_per_usage_record = if py::truthy(&requests_v) {
         let n = Num::from_value(&requests_v).ok_or_else(|| {
-            Error::new(Exc::Type, format!("unsupported operand type(s) for /: 'int' and '{}'", py::type_name(&requests_v)))
+            Error::new(
+                Exc::Type,
+                format!(
+                    "unsupported operand type(s) for /: 'int' and '{}'",
+                    py::type_name(&requests_v)
+                ),
+            )
         })?;
         let input = Num::from_value(&uncached).ok_or_else(py::too_big)?;
         pyjson_float(py::round(input.as_f64() / n.as_f64(), 1))
@@ -596,8 +698,14 @@ pub fn build(
         Value::Null
     };
     let mut amplification = M::new();
-    amplification.insert("uncached_input_per_usage_record".into(), uncached_input_per_usage_record);
-    amplification.insert("uncached_input_at_completed_state".into(), if accepted { uncached } else { Value::Null });
+    amplification.insert(
+        "uncached_input_per_usage_record".into(),
+        uncached_input_per_usage_record,
+    );
+    amplification.insert(
+        "uncached_input_at_completed_state".into(),
+        if accepted { uncached } else { Value::Null },
+    );
     amplification.insert("raw_artifact_bytes".into(), artifact_bytes);
     amplification.insert("raw_artifacts".into(), Value::from(artifact_count));
     amplification.insert("repeated_failure_outputs".into(), Value::Object(repeated));
@@ -612,16 +720,32 @@ pub fn build(
     );
     let stopped = kept
         .iter()
-        .filter(|r| r.as_object().map(|o| o.get("stopped").map(py::truthy).unwrap_or(false)).unwrap_or(false))
+        .filter(|r| {
+            r.as_object()
+                .map(|o| o.get("stopped").map(py::truthy).unwrap_or(false))
+                .unwrap_or(false)
+        })
         .count() as i64;
     let calls_value = summary.get("calls").cloned().unwrap_or(Value::Null);
     let calls_completed = if !calls_value.is_null() {
         let unfinished = summary.get("unfinished_calls").cloned().unwrap_or(Value::from(0));
         let a = Num::from_value(&calls_value).ok_or_else(|| {
-            Error::new(Exc::Type, format!("unsupported operand type(s) for -: '{}' and 'int'", py::type_name(&calls_value)))
+            Error::new(
+                Exc::Type,
+                format!(
+                    "unsupported operand type(s) for -: '{}' and 'int'",
+                    py::type_name(&calls_value)
+                ),
+            )
         })?;
         let b = Num::from_value(&unfinished).ok_or_else(|| {
-            Error::new(Exc::Type, format!("unsupported operand type(s) for -: 'int' and '{}'", py::type_name(&unfinished)))
+            Error::new(
+                Exc::Type,
+                format!(
+                    "unsupported operand type(s) for -: 'int' and '{}'",
+                    py::type_name(&unfinished)
+                ),
+            )
         })?;
         match (a, b) {
             (Num::Int(a), Num::Int(b)) => Value::from(a.checked_sub(b).ok_or_else(py::too_big)?),
@@ -635,23 +759,43 @@ pub fn build(
     outcome.insert("calls_completed".into(), calls_completed);
     outcome.insert(
         "calls_failed".into(),
-        Value::from(kept.iter().filter(|r| matches!(r["status"], Value::String(ref s) if FAILED.contains(&s.as_str()))).count() as i64),
+        Value::from(
+            kept.iter()
+                .filter(|r| matches!(r["status"], Value::String(ref s) if FAILED.contains(&s.as_str())))
+                .count() as i64,
+        ),
     );
     outcome.insert("stopped_calls".into(), Value::from(stopped));
-    outcome.insert("elapsed_seconds".into(), summary.get("elapsed_s").cloned().unwrap_or(Value::Null));
+    outcome.insert(
+        "elapsed_seconds".into(),
+        summary.get("elapsed_s").cloned().unwrap_or(Value::Null),
+    );
     outcome.insert("cost_usd".into(), cost_usd.map(pyjson_float).unwrap_or(Value::Null));
-    outcome.insert("unpriced_calls".into(), summary.get("unpriced_calls").cloned().unwrap_or(Value::Null));
-    outcome.insert("admission_refusals".into(), summary.get("admission_refusals").cloned().unwrap_or(Value::Null));
-    outcome.insert("incidents".into(), summary.get("incidents").cloned().unwrap_or(Value::Null));
+    outcome.insert(
+        "unpriced_calls".into(),
+        summary.get("unpriced_calls").cloned().unwrap_or(Value::Null),
+    );
+    outcome.insert(
+        "admission_refusals".into(),
+        summary.get("admission_refusals").cloned().unwrap_or(Value::Null),
+    );
+    outcome.insert(
+        "incidents".into(),
+        summary.get("incidents").cloned().unwrap_or(Value::Null),
+    );
     let mut outcome_notes = vec![
         "cost_usd is the accounted cost: provider-reported prices plus any configured unpriced-call fallback charges; subscription token usage is not a monetary invoice".to_string(),
         "acceptance checks and constraint retention are not recorded by this harness and stay unknown".to_string(),
         "a budget stop is an incomplete outcome; the caller decides the final state".to_string(),
     ];
     if cost_usd.is_none() && summary.get("unpriced_calls").is_some_and(py::truthy) {
-        outcome_notes.push("cost_usd is null because some calls reported no price, so the total is not supportable".to_string());
+        outcome_notes
+            .push("cost_usd is null because some calls reported no price, so the total is not supportable".to_string());
     }
-    outcome.insert("notes".into(), Value::Array(outcome_notes.into_iter().map(Value::String).collect()));
+    outcome.insert(
+        "notes".into(),
+        Value::Array(outcome_notes.into_iter().map(Value::String).collect()),
+    );
     if let Some(max_tokens) = &max_tokens {
         // Python appends this key after 'notes' exists, so it sorts after it in the serialized object.
         let mut budget = M::new();
@@ -663,19 +807,21 @@ pub fn build(
                 if py::truthy(&v) { v } else { Value::from(0) }
             })
             .collect();
-        let operands: Vec<Operand> = recorded
-            .iter()
-            .map(operand)
-            .collect::<Result<_>>()?;
+        let operands: Vec<Operand> = recorded.iter().map(operand).collect::<Result<_>>()?;
         budget.insert("recorded_tokens".into(), py_sum(&operands)?.to_value());
-        budget.insert("overshoot".into(), overshoot_calls.map(Value::from).unwrap_or(Value::Null));
+        budget.insert(
+            "overshoot".into(),
+            overshoot_calls.map(Value::from).unwrap_or(Value::Null),
+        );
         outcome.insert("budget".into(), Value::Object(budget));
     }
     exclusions.push("the task report is a private artifact and is never sent to a model".into());
     exclusions.push("tool-result artifacts hold bytes, not tokens; they are outside every token count".into());
     exclusions.push("subscription token usage is not a monetary invoice".into());
     notes.push("ledger totals sum known counters only; missing categories are coverage gaps, not measured zero".into());
-    notes.push("identifiers for experiment, job, thread and parent are not recorded by this harness and stay unknown".into());
+    notes.push(
+        "identifiers for experiment, job, thread and parent are not recorded by this harness and stay unknown".into(),
+    );
     notes.push("provider-reported usage is the only source for every token category here".into());
     let mut identifiers = M::new();
     identifiers.insert("task_id".into(), string_value(task_id));
@@ -698,10 +844,24 @@ pub fn build(
 }
 
 fn status_cmp(a: &Value, b: &Value) -> Result<std::cmp::Ordering> {
-    if let (Value::String(a), Value::String(b)) = (a, b) { return Ok(a.cmp(b)); }
-    let numeric = |v: &Value| match v { Value::Bool(b) => Some(Num::Int(*b as i128)), _ => Num::from_value(v) };
-    if let (Some(a), Some(b)) = (numeric(a), numeric(b)) { return Ok(a.py_cmp(b).unwrap_or(std::cmp::Ordering::Equal)); }
-    Err(Error::new(Exc::Type, format!("'<' not supported between instances of '{}' and '{}'", py::type_name(a), py::type_name(b))))
+    if let (Value::String(a), Value::String(b)) = (a, b) {
+        return Ok(a.cmp(b));
+    }
+    let numeric = |v: &Value| match v {
+        Value::Bool(b) => Some(Num::Int(*b as i128)),
+        _ => Num::from_value(v),
+    };
+    if let (Some(a), Some(b)) = (numeric(a), numeric(b)) {
+        return Ok(a.py_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    Err(Error::new(
+        Exc::Type,
+        format!(
+            "'<' not supported between instances of '{}' and '{}'",
+            py::type_name(a),
+            py::type_name(b)
+        ),
+    ))
 }
 
 fn operand(v: &Value) -> Result<Operand> {
@@ -718,7 +878,17 @@ fn summary_truthy_calls(summary: &M) -> Result<bool> {
     if !py::truthy(&calls) {
         return Ok(false);
     }
-    let n = match calls { Value::Bool(b) => Num::Int(b as i128), _ => Num::from_value(&calls).ok_or_else(||
-        Error::new(Exc::Type, format!("'>' not supported between instances of '{}' and 'int'", py::type_name(&calls))))? };
+    let n = match calls {
+        Value::Bool(b) => Num::Int(b as i128),
+        _ => Num::from_value(&calls).ok_or_else(|| {
+            Error::new(
+                Exc::Type,
+                format!(
+                    "'>' not supported between instances of '{}' and 'int'",
+                    py::type_name(&calls)
+                ),
+            )
+        })?,
+    };
     Ok(matches!(n.py_cmp(Num::Int(0)), Some(std::cmp::Ordering::Greater)))
 }

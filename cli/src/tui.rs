@@ -5,23 +5,25 @@
 //! and a status line. The screen redraws only when something changed (an event, a key), and for the spinner (every
 //! SPIN_MS) while jobs run.
 
-use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
-                                EnableMouseCapture, Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-                                KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
-                                PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
-use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement,
-                                   EnterAlternateScreen, LeaveAlternateScreen};
-use ratatui::layout::{Constraint, Layout, Rect};
 use crate::theme::Theme;
+use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as Term, KeyCode,
+    KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement,
+};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 use ratatui::{DefaultTerminal, Frame, Terminal};
-use ringo_cli::{Agent, Decision, is_wsl, JobUsage, Kind, Mode, routing, Said, Session, Status, Tier};
 use ringo_cli::routing::Role;
 use ringo_cli::task::{ArtifactRef, DecisionStatus, Task, TaskUpdate};
+use ringo_cli::{Agent, Decision, JobUsage, Kind, Mode, Said, Session, Status, Tier, is_wsl, routing};
 use std::collections::VecDeque;
 use std::io::stdout;
 use std::path::{Path, PathBuf};
@@ -36,53 +38,368 @@ mod legacy;
 const MANUAL: &str = include_str!("../../docs/USER-GUIDE.md");
 
 /// What the menu offers as a line starts with `/`: each command as it reads, and what it does.
-const COMMANDS: &[(&str, &str)] = &[
-    ("/help", "the guide (also /usrman)"),
-    ("/undo", "take back the last change an agent made here"),
-    ("/copy", "copy the last answer"),
-    ("/export [PATH]", "save this conversation as Markdown (zero model calls)"),
-    ("/attach PATH", "attach an image; /attach clipboard or Ctrl-V pastes a screenshot on macOS"),
-    ("/clear", "start a new conversation"),
-    ("/compact", "shrink a long conversation so later turns cost less (zero model calls; /compact llm for Claude)"),
-    ("/handoff @AGENT", "hand this conversation over to another agent with full context (0 tokens)"),
-    ("/context", "show live context fill, cache warmth, and compaction policy"),
-    ("/separate", "a conversation of its own for each agent, so none is told what the others do"),
-    ("/together", "the agents back in one conversation, still working side by side"),
-    ("/discuss TOPIC", "the agents talk it over among themselves, in turn, while you read (alone: the last turn)"),
-    ("/ask TEXT", "a quick answer from one cheap call, without your files"),
-    ("/mode ask|auto|read", "what agents may do without asking"),
-    ("/tier quick|standard|deep|ultra", "how hard agents think; ultra also reviews each change and fixes what it finds"),
-    ("/model", "which model each agent runs on; with a space after it, a list to pick from"),
-    ("/model NAME", "that model, for the agent it belongs to (/model opus); /model AGENT NAME says whose"),
-    ("/use [NAME] [TASK]", "list or run your Claude/Codex skills, commands, and agents on any subscription"),
-    ("/agent", "your own agents: a specialist made from a file of instructions"),
-    ("/agent add NAME FILE", "make one, on claude (or: codex after FILE; skills: your Claude Code skills too)"),
-    ("/agent remove NAME", "take one of your own agents away"),
-    ("/usage", "what you have used, and how much of your plans is left"),
-    ("/auto", "auto mode on"),
-    ("/review #N", "review job N's change"),
-    ("/review BASE [HEAD]", "review BASE...HEAD of this repository"),
-    ("/design TEXT", "the one-call design pipeline"),
-    ("/research TOPIC", "live web search, every quoted source checked"),
-    ("/work SPEC.json", "the checked work loop on a task spec"),
-    ("/task ...", "persistent tasks: create, inspect, select, resume, update and attach agent jobs"),
-    ("/show N", "print job N's log"),
-    ("/diff N", "job N's change"),
-    ("/apply N", "put job N's change in your tree"),
-    ("/drop N", "remove job N's worktree"),
-    ("/kill N", "stop job N"),
-    ("/setup", "add an agent and sign in to it"),
-    ("/connect [NAME|web yes|no]", "manage connected services (GitHub, Git, ClickUp...) and web access yes/no"),
-    ("/doctor", "check connected subscriptions, billing hygiene, versions and environment"),
-    ("/status", "show connected subscriptions and session status"),
-    ("/update", "update the agents found out of date, and check the pipelines' release"),
-    ("/update check", "re-check Ringo and agent updates right now"),
-    ("/update status", "show installed vs. latest versions for Ringo and connected agents"),
-    ("/update approve", "move the pipelines to the release /update checked"),
-    ("/restart", "start Ringo again (an update applies), the conversations going on"),
-    ("/theme NAME", "colours"),
-    ("/backend SPEC", "backend for the pipelines"),
-    ("/quit", "leave (or Ctrl-C twice)"),
+struct CommandHelp {
+    name: &'static str,
+    usage: &'static str,
+    description: &'static str,
+    aliases: &'static [&'static str],
+    takes_args: bool,
+}
+
+impl CommandHelp {
+    fn head(&self) -> &str {
+        self.usage
+            .split_whitespace()
+            .next()
+            .expect("command syntax")
+            .trim_start_matches('/')
+    }
+}
+
+const COMMANDS: &[CommandHelp] = &[
+    CommandHelp {
+        name: "help",
+        usage: "/help",
+        description: "the guide (also /usrman)",
+        aliases: &["usrman", "instructions", "manual", "?"],
+        takes_args: false,
+    },
+    CommandHelp {
+        name: "undo",
+        usage: "/undo",
+        description: "take back the last change an agent made here",
+        aliases: &[],
+        takes_args: false,
+    },
+    CommandHelp {
+        name: "copy",
+        usage: "/copy",
+        description: "copy the last answer",
+        aliases: &[],
+        takes_args: false,
+    },
+    CommandHelp {
+        name: "export",
+        usage: "/export [PATH]",
+        description: "save this conversation as Markdown (zero model calls)",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "attach",
+        usage: "/attach PATH",
+        description: "attach an image; /attach clipboard or Ctrl-V pastes a screenshot on macOS",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "clear",
+        usage: "/clear",
+        description: "start a new conversation",
+        aliases: &["new"],
+        takes_args: false,
+    },
+    CommandHelp {
+        name: "compact",
+        usage: "/compact",
+        description: "shrink a long conversation so later turns cost less (zero model calls; /compact llm for Claude)",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "handoff",
+        usage: "/handoff @AGENT",
+        description: "hand this conversation over to another agent with full context (0 tokens)",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "context",
+        usage: "/context",
+        description: "show live context fill, cache warmth, and compaction policy",
+        aliases: &["ctx"],
+        takes_args: false,
+    },
+    CommandHelp {
+        name: "compaction",
+        usage: "/compaction adaptive|200k|400k|600k|800k|1m|off",
+        description: "when a long conversation starts fresh: Ringo's adaptive rule (the default), a window as Claude offers, or off",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "separate",
+        usage: "/separate",
+        description: "a conversation of its own for each agent, so none is told what the others do",
+        aliases: &[],
+        takes_args: false,
+    },
+    CommandHelp {
+        name: "together",
+        usage: "/together",
+        description: "the agents back in one conversation, still working side by side",
+        aliases: &[],
+        takes_args: false,
+    },
+    CommandHelp {
+        name: "discuss",
+        usage: "/discuss TOPIC",
+        description: "the agents talk it over among themselves, in turn, while you read (alone: the last turn)",
+        aliases: &["talk"],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "ask",
+        usage: "/ask TEXT",
+        description: "a quick answer from one cheap call, without your files",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "mode",
+        usage: "/mode ask|auto|read",
+        description: "what agents may do without asking",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "tier",
+        usage: "/tier quick|standard|deep|ultra",
+        description: "how hard agents think; ultra also reviews each change and fixes what it finds",
+        aliases: &["effort"],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "model",
+        usage: "/model",
+        description: "which model each agent runs on; with a space after it, a list to pick from",
+        aliases: &["models"],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "model",
+        usage: "/model NAME",
+        description: "that model, for the agent it belongs to (/model opus); /model AGENT NAME says whose",
+        aliases: &["models"],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "use",
+        usage: "/use [NAME] [TASK]",
+        description: "list or run your Claude/Codex skills, commands, and agents on any subscription",
+        aliases: &["skill", "skills", "workflow", "workflows"],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "agent",
+        usage: "/agent",
+        description: "your own agents: a specialist made from a file of instructions",
+        aliases: &["agents"],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "agent",
+        usage: "/agent add NAME FILE",
+        description: "make one, on claude (or: codex after FILE; skills: your Claude Code skills too)",
+        aliases: &["agents"],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "agent",
+        usage: "/agent remove NAME",
+        description: "take one of your own agents away",
+        aliases: &["agents"],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "usage",
+        usage: "/usage",
+        description: "what you have used, and how much of your plans is left",
+        aliases: &["cost"],
+        takes_args: false,
+    },
+    CommandHelp {
+        name: "auto",
+        usage: "/auto",
+        description: "auto mode on",
+        aliases: &[],
+        takes_args: false,
+    },
+    CommandHelp {
+        name: "review",
+        usage: "/review #N",
+        description: "review job N's change",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "review",
+        usage: "/review BASE [HEAD]",
+        description: "review BASE...HEAD of this repository",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "design",
+        usage: "/design TEXT",
+        description: "the one-call design pipeline",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "research",
+        usage: "/research TOPIC",
+        description: "live web search, every quoted source checked",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "work",
+        usage: "/work SPEC.json",
+        description: "the checked work loop on a task spec",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "task",
+        usage: "/task ...",
+        description: "persistent tasks: create, inspect, select, resume, update and attach agent jobs",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "show",
+        usage: "/show N",
+        description: "print job N's log",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "diff",
+        usage: "/diff N",
+        description: "job N's change",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "apply",
+        usage: "/apply N",
+        description: "put job N's change in your tree",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "drop",
+        usage: "/drop N",
+        description: "remove job N's worktree",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "kill",
+        usage: "/kill N",
+        description: "stop job N",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "setup",
+        usage: "/setup",
+        description: "add an agent and sign in to it",
+        aliases: &[],
+        takes_args: false,
+    },
+    CommandHelp {
+        name: "connect",
+        usage: "/connect [NAME|web yes|no]",
+        description: "manage connected services (GitHub, Git, ClickUp...) and web access yes/no",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "doctor",
+        usage: "/doctor",
+        description: "check connected subscriptions, billing hygiene, versions and environment",
+        aliases: &[],
+        takes_args: false,
+    },
+    CommandHelp {
+        name: "doctor",
+        usage: "/status",
+        description: "alias for /doctor",
+        aliases: &[],
+        takes_args: false,
+    },
+    CommandHelp {
+        name: "env",
+        usage: "/env [COMMAND]",
+        description: "manage workspace targets and select prompt context",
+        aliases: &["workspace", "ws"],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "dev",
+        usage: "/dev",
+        description: "toggle prompt-assembly diagnostics",
+        aliases: &[],
+        takes_args: false,
+    },
+    CommandHelp {
+        name: "update",
+        usage: "/update",
+        description: "update the agents found out of date, and check the pipelines' release",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "update",
+        usage: "/update check",
+        description: "re-check Ringo and agent updates right now",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "update",
+        usage: "/update status",
+        description: "show installed vs. latest versions for Ringo and connected agents",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "update",
+        usage: "/update approve",
+        description: "move the pipelines to the release /update checked",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "restart",
+        usage: "/restart",
+        description: "start Ringo again (an update applies), the conversations going on",
+        aliases: &[],
+        takes_args: false,
+    },
+    CommandHelp {
+        name: "theme",
+        usage: "/theme NAME",
+        description: "colours",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "backend",
+        usage: "/backend SPEC",
+        description: "backend for the pipelines",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "quit",
+        usage: "/quit",
+        description: "leave; /quit --force confirms stopping active work",
+        aliases: &["exit", "q"],
+        takes_args: true,
+    },
 ];
 
 /// The menu under the input for the word before the cursor: commands while the line's first word starts with `/`,
@@ -91,11 +408,16 @@ const COMMANDS: &[(&str, &str)] = &[
 fn menu(before: &str, agents: &[(&str, bool)]) -> Vec<(String, String, String)> {
     let word = before.rsplit([' ', '\n']).next().unwrap_or("");
     if word.starts_with('/') && word.len() == before.len() {
-        return COMMANDS.iter()
-            .filter(|(c, _)| c.split(' ').next().is_some_and(|head| head.starts_with(word)))
-            .map(|(c, what)| {
-                let head = c.split(' ').next().unwrap_or(c);
-                (format!("{head}{}", if c.contains(' ') { " " } else { "" }), c.to_string(), what.to_string())
+        return COMMANDS
+            .iter()
+            .filter(|command| command.head().starts_with(&word[1..]))
+            .map(|command| {
+                let space = if command.usage.contains(' ') { " " } else { "" };
+                (
+                    format!("/{}{space}", command.head()),
+                    command.usage.to_string(),
+                    command.description.to_string(),
+                )
             })
             .collect();
     }
@@ -104,8 +426,13 @@ fn menu(before: &str, agents: &[(&str, bool)]) -> Vec<(String, String, String)> 
     }
     let mut entries = Vec::new();
     for &(name, here) in agents {
-        let tags = [(format!("@{name}"), format!("talk to {name}: it works in this folder")),
-                    (format!("@{name}!"), format!("{name} works in its own copy; /apply keeps its change"))];
+        let tags = [
+            (format!("@{name}"), format!("talk to {name}: it works in this folder")),
+            (
+                format!("@{name}!"),
+                format!("{name} works in its own copy; /apply keeps its change"),
+            ),
+        ];
         for (tag, what) in tags {
             if tag.starts_with(word) && (here || tag.ends_with('!')) {
                 entries.push((format!("{tag} "), tag, what));
@@ -113,7 +440,11 @@ fn menu(before: &str, agents: &[(&str, bool)]) -> Vec<(String, String, String)> 
         }
     }
     if "@all".starts_with(word) {
-        entries.push(("@all ".into(), "@all".into(), "every agent, each in its own copy, to compare".into()));
+        entries.push((
+            "@all ".into(),
+            "@all".into(),
+            "every agent, each in its own copy, to compare".into(),
+        ));
     }
     entries
 }
@@ -160,7 +491,11 @@ fn end_signals(on: bool) {
                 }
             }
         }
-        let action = if on { ended as extern "C" fn(libc::c_int) as libc::sighandler_t } else { libc::SIG_DFL };
+        let action = if on {
+            ended as extern "C" fn(libc::c_int) as libc::sighandler_t
+        } else {
+            libc::SIG_DFL
+        };
         for signal in [libc::SIGTERM, libc::SIGHUP] {
             // SAFETY: the handler stores to an atomic and makes async-signal-safe calls only.
             unsafe { libc::signal(signal, action) };
@@ -180,12 +515,16 @@ fn watch_the_end() {
         // processes are not handed them).
         unsafe {
             (libc::pipe(fds.as_mut_ptr()) == 0).then(|| {
-                fds.iter().for_each(|&fd| { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC); });
+                fds.iter().for_each(|&fd| {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                });
                 (fds[0], fds[1])
             })
         }
     };
-    let (Some((idle, _open)), Some((woken, wake))) = (pipe(), pipe()) else { return };
+    let (Some((idle, _open)), Some((woken, wake))) = (pipe(), pipe()) else {
+        return;
+    };
     // SAFETY: sets a flag on a descriptor made above. Its writing end stays open, so it never reads as ended.
     unsafe { libc::fcntl(idle, libc::F_SETFL, libc::O_NONBLOCK) };
     IDLE.store(idle, Ordering::SeqCst);
@@ -227,7 +566,11 @@ fn save_history(line: &str) {
     if cfg!(test) {
         return;
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(history_file()) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(history_file())
+    {
         let _ = writeln!(file, "{}", serde_json::json!(line));
     }
 }
@@ -237,7 +580,12 @@ fn save_history(line: &str) {
 pub enum OwnAgent {
     /// `file`: its instructions, or the name of an agent made for Claude Code (none: one called `name`); `base`: the
     /// agent it runs on (none: claude when it is set up); `skills`: the owner's Claude Code skills load in its turns.
-    Add { name: String, file: Option<String>, base: Option<String>, skills: bool },
+    Add {
+        name: String,
+        file: Option<String>,
+        base: Option<String>,
+        skills: bool,
+    },
     Remove(String),
 }
 
@@ -253,11 +601,19 @@ pub enum TaskCmd {
     Resume(Option<String>),
     /// One explicit worker turn from the task's next action, with the assigned agent and model. Never a silent start.
     Start,
-    Assign { role: Role, agent: String, model: Option<String> },
+    Assign {
+        role: Role,
+        agent: String,
+        model: Option<String>,
+    },
     Unassign(Role),
     Capabilities(Option<String>),
     Progress,
-    CheckRun { request: String, seconds: u64, command: String },
+    CheckRun {
+        request: String,
+        seconds: u64,
+        command: String,
+    },
     CheckCancel(String),
     Attach(usize),
     Update(TaskUpdate),
@@ -290,6 +646,8 @@ pub enum Cmd {
     /// `/handoff @AGENT`: zero-token cross-provider handoff to another agent in the shared conversation.
     Handoff(Agent),
     Context,
+    /// `/compaction` alone shows the rule; with a choice, it sets and saves it.
+    Compaction(Option<ringo_cli::context_policy::Compaction>),
     /// `/separate` (true): each agent a conversation of its own, at the same time; `/together` (false): one again.
     Separate(bool),
     /// `?`: the keys.
@@ -341,7 +699,7 @@ pub enum Cmd {
     Usage,
     /// `/restart`: this shell ends and the installed `ringo` takes over the conversations.
     Restart,
-    Quit,
+    Quit(bool),
 }
 
 /// How many times each agent speaks in a talk (/discuss) at most, a line of the owner's aside: with `n` agents a talk
@@ -390,22 +748,29 @@ const CLAUDE_MODELS: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
 type Listing = std::thread::JoinHandle<Result<Vec<ringo_cli::Model>, String>>;
 
 fn job_number(word: Option<&str>) -> Result<usize, String> {
-    word.map(|w| w.trim_start_matches('#')).and_then(|w| w.parse().ok()).ok_or("give a job number, e.g. 3".into())
+    word.map(|w| w.trim_start_matches('#'))
+        .and_then(|w| w.parse().ok())
+        .ok_or("give a job number, e.g. 3".into())
 }
 
 fn task_command(tail: &str) -> Result<Cmd, String> {
-    let (verb, rest) = tail.split_once(char::is_whitespace).map_or((tail, ""), |(verb, rest)| (verb, rest.trim()));
+    let (verb, rest) = tail
+        .split_once(char::is_whitespace)
+        .map_or((tail, ""), |(verb, rest)| (verb, rest.trim()));
     let one = || (!rest.is_empty() && !rest.contains(char::is_whitespace)).then_some(rest);
     match verb {
         "" | "list" if rest.is_empty() => Ok(Cmd::Task(TaskCmd::List)),
         "create" if !rest.is_empty() => Ok(Cmd::Task(TaskCmd::Create(rest.into()))),
         "inspect" if rest.is_empty() || one().is_some() => Ok(Cmd::Task(TaskCmd::Inspect(one().map(str::to_string)))),
-        "select" => one().map(|id| Cmd::Task(TaskCmd::Select(id.into()))).ok_or_else(|| TASK_USAGE.into()),
+        "select" => one()
+            .map(|id| Cmd::Task(TaskCmd::Select(id.into())))
+            .ok_or_else(|| TASK_USAGE.into()),
         "resume" if rest.is_empty() || one().is_some() => Ok(Cmd::Task(TaskCmd::Resume(one().map(str::to_string)))),
         "start" if rest.is_empty() => Ok(Cmd::Task(TaskCmd::Start)),
         "progress" if rest.is_empty() => Ok(Cmd::Task(TaskCmd::Progress)),
-        "capabilities" if rest.is_empty() || one().is_some() =>
-            Ok(Cmd::Task(TaskCmd::Capabilities(one().map(str::to_string)))),
+        "capabilities" if rest.is_empty() || one().is_some() => {
+            Ok(Cmd::Task(TaskCmd::Capabilities(one().map(str::to_string))))
+        }
         "assign" => {
             let parts: Vec<&str> = rest.split_whitespace().collect();
             let (role, agent, model) = match parts.as_slice() {
@@ -413,14 +778,24 @@ fn task_command(tail: &str) -> Result<Cmd, String> {
                 [role, agent, model] => (role, agent, Some((*model).to_string())),
                 _ => return Err(TASK_USAGE.into()),
             };
-            Role::parse(role).map(|role| Cmd::Task(TaskCmd::Assign {
-                role, agent: (*agent).into(), model,
-            })).ok_or_else(|| TASK_USAGE.into())
+            Role::parse(role)
+                .map(|role| {
+                    Cmd::Task(TaskCmd::Assign {
+                        role,
+                        agent: (*agent).into(),
+                        model,
+                    })
+                })
+                .ok_or_else(|| TASK_USAGE.into())
         }
-        "unassign" => one().and_then(Role::parse).map(|role| Cmd::Task(TaskCmd::Unassign(role)))
+        "unassign" => one()
+            .and_then(Role::parse)
+            .map(|role| Cmd::Task(TaskCmd::Unassign(role)))
             .ok_or_else(|| TASK_USAGE.into()),
-        "attach" => one().map(|id| job_number(Some(id)).map(|id| Cmd::Task(TaskCmd::Attach(id))))
-            .transpose()?.ok_or_else(|| TASK_USAGE.into()),
+        "attach" => one()
+            .map(|id| job_number(Some(id)).map(|id| Cmd::Task(TaskCmd::Attach(id))))
+            .transpose()?
+            .ok_or_else(|| TASK_USAGE.into()),
         "check" => {
             let mut tail = rest.trim();
             let mut parts = Vec::new();
@@ -428,15 +803,25 @@ fn task_command(tail: &str) -> Result<Cmd, String> {
                 let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
                 parts.push(&tail[..end]);
                 tail = tail[end..].trim_start();
-                if tail.is_empty() { break; }
+                if tail.is_empty() {
+                    break;
+                }
             }
-            if !tail.is_empty() { parts.push(tail); }
+            if !tail.is_empty() {
+                parts.push(tail);
+            }
             match parts.as_slice() {
                 ["run", request, seconds, command] if !command.trim().is_empty() => {
                     let seconds = seconds.parse::<u64>().map_err(|_| TASK_USAGE.to_string())?;
-                    Ok(Cmd::Task(TaskCmd::CheckRun { request: (*request).into(), seconds, command: command.trim().into() }))
+                    Ok(Cmd::Task(TaskCmd::CheckRun {
+                        request: (*request).into(),
+                        seconds,
+                        command: command.trim().into(),
+                    }))
                 }
-                ["cancel", id] if ringo_cli::task_check::valid_id(id) => Ok(Cmd::Task(TaskCmd::CheckCancel((*id).into()))),
+                ["cancel", id] if ringo_cli::task_check::valid_id(id) => {
+                    Ok(Cmd::Task(TaskCmd::CheckCancel((*id).into())))
+                }
                 _ => Err(TASK_USAGE.into()),
             }
         }
@@ -450,9 +835,13 @@ fn task_index(value: &str) -> Result<usize, String> {
 }
 
 fn parse_task_update(tail: &str) -> Result<TaskUpdate, String> {
-    let (field, rest) = tail.split_once(char::is_whitespace).map_or((tail, ""), |(field, rest)| (field, rest.trim()));
+    let (field, rest) = tail
+        .split_once(char::is_whitespace)
+        .map_or((tail, ""), |(field, rest)| (field, rest.trim()));
     let parts: Vec<&str> = rest.split_whitespace().collect();
-    let text_value = rest.split_once(char::is_whitespace).map_or("", |(_, text)| text.trim_start());
+    let text_value = rest
+        .split_once(char::is_whitespace)
+        .map_or("", |(_, text)| text.trim_start());
     match (field, parts.as_slice()) {
         ("objective", _) if !rest.is_empty() => Ok(TaskUpdate::Objective(rest.into())),
         ("next", _) if !rest.is_empty() => Ok(TaskUpdate::NextAction(rest.into())),
@@ -460,26 +849,46 @@ fn parse_task_update(tail: &str) -> Result<TaskUpdate, String> {
         ("constraint", ["remove", index]) => Ok(TaskUpdate::RemoveConstraint(task_index(index)?)),
         ("constraint", ["replace", index, text @ ..]) if !text.is_empty() => {
             // `replace N TEXT`: the owner's exact words after the number
-            let text = text_value.split_once(char::is_whitespace).map_or("", |(_, text)| text.trim_start());
-            Ok(TaskUpdate::ReplaceConstraint { index: task_index(index)?, text: text.into() })
+            let text = text_value
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, text)| text.trim_start());
+            Ok(TaskUpdate::ReplaceConstraint {
+                index: task_index(index)?,
+                text: text.into(),
+            })
         }
         ("issue", ["add", text @ ..]) if !text.is_empty() => Ok(TaskUpdate::AddIssue(text_value.into())),
         ("issue", ["remove", index]) => Ok(TaskUpdate::RemoveIssue(task_index(index)?)),
-        ("decision", ["accept", text @ ..]) if !text.is_empty() =>
-            Ok(TaskUpdate::AddDecision { text: text_value.into(), status: DecisionStatus::Accepted }),
-        ("decision", ["propose", text @ ..]) if !text.is_empty() =>
-            Ok(TaskUpdate::AddDecision { text: text_value.into(), status: DecisionStatus::Proposed }),
-        ("decision", ["reject", text @ ..]) if !text.is_empty() =>
-            Ok(TaskUpdate::AddDecision { text: text_value.into(), status: DecisionStatus::Rejected }),
+        ("decision", ["accept", text @ ..]) if !text.is_empty() => Ok(TaskUpdate::AddDecision {
+            text: text_value.into(),
+            status: DecisionStatus::Accepted,
+        }),
+        ("decision", ["propose", text @ ..]) if !text.is_empty() => Ok(TaskUpdate::AddDecision {
+            text: text_value.into(),
+            status: DecisionStatus::Proposed,
+        }),
+        ("decision", ["reject", text @ ..]) if !text.is_empty() => Ok(TaskUpdate::AddDecision {
+            text: text_value.into(),
+            status: DecisionStatus::Rejected,
+        }),
         ("decision", ["retract", index, ..]) => {
             // `retract N [REASON]`: the reason is the owner's exact words after the number, when given
-            let reason = text_value.split_once(char::is_whitespace).map_or("", |(_, reason)| reason.trim());
-            Ok(TaskUpdate::RetractDecision { index: task_index(index)?, reason: (!reason.is_empty()).then(|| reason.to_string()) })
+            let reason = text_value
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, reason)| reason.trim());
+            Ok(TaskUpdate::RetractDecision {
+                index: task_index(index)?,
+                reason: (!reason.is_empty()).then(|| reason.to_string()),
+            })
         }
         ("decision", ["remove", index]) => Ok(TaskUpdate::RemoveDecision(task_index(index)?)),
-        ("artifact", ["add", reference]) => Ok(TaskUpdate::AddArtifact(ArtifactRef { reference: (*reference).into(), identity: None })),
+        ("artifact", ["add", reference]) => Ok(TaskUpdate::AddArtifact(ArtifactRef {
+            reference: (*reference).into(),
+            identity: None,
+        })),
         ("artifact", ["add", reference, identity]) => Ok(TaskUpdate::AddArtifact(ArtifactRef {
-            reference: (*reference).into(), identity: Some((*identity).into()),
+            reference: (*reference).into(),
+            identity: Some((*identity).into()),
         })),
         ("artifact", ["remove", index]) => Ok(TaskUpdate::RemoveArtifact(task_index(index)?)),
         _ => Err(TASK_USAGE.into()),
@@ -488,10 +897,6 @@ fn parse_task_update(tail: &str) -> Result<TaskUpdate, String> {
 
 /// One input line as a command. A line without `/` or `@` is for the agent the owner is talking to; @all means every
 /// set-up agent.
-/// Commands that take nothing after them.
-const BARE: [&str; 23] = ["usrman", "instructions", "manual", "help", "?", "quit", "exit", "q", "restart", "setup", "undo",
-                          "copy", "clear", "new", "context", "ctx", "separate", "together", "auto", "usage", "cost", "doctor", "status"];
-
 pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
     let line = line.trim();
     if line == "?" {
@@ -499,27 +904,41 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
     }
     if let Some(rest) = line.strip_prefix('/') {
         let mut words = rest.split_whitespace();
-        let name = words.next().unwrap_or("");
-        let tail = rest[name.len()..].trim();
-        // what comes after a command that takes nothing would otherwise be dropped unseen
-        if BARE.contains(&name) && !tail.is_empty() {
-            return Err(format!("/{name} takes nothing after it: send the rest on a line of its own"));
+        let typed = words.next().unwrap_or("");
+        let tail = rest[typed.len()..].trim();
+        let command = COMMANDS
+            .iter()
+            .find(|cmd| cmd.head() == typed || cmd.aliases.contains(&typed));
+        if command.is_some_and(|cmd| !cmd.takes_args) && !tail.is_empty() {
+            return Err(format!(
+                "/{typed} takes nothing after it: send the rest on a line of its own"
+            ));
         }
+        let name = command.map_or(typed, |cmd| cmd.name);
         return match name {
-            "usrman" | "instructions" | "manual" | "help" | "?" => Ok(Cmd::Help),
-            "quit" | "exit" | "q" => Ok(Cmd::Quit),
+            "help" => Ok(Cmd::Help),
+            "quit" => match tail {
+                "" => Ok(Cmd::Quit(false)),
+                "--force" => Ok(Cmd::Quit(true)),
+                _ => Err("/quit [--force]".into()),
+            },
             "restart" => Ok(Cmd::Restart),
             "setup" => Ok(Cmd::Setup),
             "connect" => Ok(Cmd::Connect(tail.into())),
-            "env" | "workspace" | "ws" => Ok(Cmd::Env(tail.into())),
+            "env" => Ok(Cmd::Env(tail.into())),
             "dev" => Ok(Cmd::Dev),
-            "doctor" | "status" => Ok(Cmd::Doctor),
+            "doctor" => Ok(Cmd::Doctor),
             "undo" => Ok(Cmd::Undo),
             "copy" => Ok(Cmd::Copy),
             "export" => Ok(Cmd::Export((!tail.is_empty()).then(|| tail.to_string()))),
             "attach" => Ok(Cmd::Attach(tail.into())),
-            "clear" | "new" => Ok(Cmd::Clear),
-            "context" | "ctx" => Ok(Cmd::Context),
+            "clear" => Ok(Cmd::Clear),
+            "context" => Ok(Cmd::Context),
+            "compaction" => match (words.next(), words.next()) {
+                (None, _) => Ok(Cmd::Compaction(None)),
+                (Some(choice), None) => ringo_cli::context_policy::Compaction::parse(choice).map(|c| Cmd::Compaction(Some(c))),
+                _ => Err(ringo_cli::context_policy::Compaction::parse("").unwrap_err()),
+            },
             "compact" => match (words.next(), words.next()) {
                 (None, _) => Ok(Cmd::Compact(false)),
                 (Some("llm"), None) => Ok(Cmd::Compact(true)),
@@ -537,20 +956,20 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "together" => Ok(Cmd::Separate(false)),
             "ask" if !tail.is_empty() => Ok(Cmd::Ask(tail.into())),
             "auto" => Ok(Cmd::Auto),
-            "usage" | "cost" => Ok(Cmd::Usage),
-            "tier" | "effort" => match words.next() {
+            "usage" => Ok(Cmd::Usage),
+            "tier" => match words.next() {
                 None => Ok(Cmd::Tier(None)),
                 Some(t) => Tier::from_name(t).map(|t| Cmd::Tier(Some(t)))
                     .ok_or("/tier quick, /tier standard, /tier deep or /tier ultra".into()),
             },
-            "model" | "models" => match (words.next(), words.next(), words.next()) {
+            "model" => match (words.next(), words.next(), words.next()) {
                 (None, ..) => Ok(Cmd::Model(None)),
                 (Some(model), None, _) => Ok(Cmd::Model(Some((String::new(), model.into())))),
                 (Some(agent), Some(model), None) => Ok(Cmd::Model(Some((agent.trim_start_matches('@').into(), model.into())))),
                 _ => Err("/model shows who runs on what; /model NAME sets one (/model opus), /model AGENT NAME says whose, and \
                           /model AGENT default goes back".into()),
             },
-            "discuss" | "talk" => {
+            "discuss" => {
                 let (mut agents, mut topic) = (Vec::new(), tail);
                 while let Some(word) = topic.split_whitespace().next().filter(|w| w.starts_with('@')) {
                     agents.push(Agent::from_name(&word[1..]).ok_or(format!("no agent {}", &word[1..]))?);
@@ -558,7 +977,7 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
                 }
                 Ok(Cmd::Discuss(agents, topic.to_string()))
             }
-            "use" | "skill" | "skills" | "workflow" | "workflows" => {
+            "use" => {
                 if tail.is_empty() {
                     Ok(Cmd::Workflow(None))
                 } else {
@@ -578,7 +997,7 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
                     Ok(Cmd::Workflow(Some((target, wf_name.to_string(), task))))
                 }
             }
-            "agent" | "agents" => match (words.next(), words.next()) {
+            "agent" => match (words.next(), words.next()) {
                 (None, _) => Ok(Cmd::Agent(None)),
                 (Some("add"), Some(name)) => {
                     let (mut file, mut base, mut skills) = (None, None, false);
@@ -611,19 +1030,28 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
                 _ => Err("/update, /update check, /update status, /update approve, or /update auto on|off".into()),
             },
             "backend" if !tail.is_empty() => Ok(Cmd::Backend(tail.into())),
-            "show" => job_number(words.next()).map(Cmd::Show),
-            "kill" => job_number(words.next()).map(Cmd::Kill),
-            "diff" => job_number(words.next()).map(Cmd::Diff),
-            "apply" => match (job_number(words.next()), words.next()) {
-                (Ok(n), None) => Ok(Cmd::Apply(n)),
-                (Ok(n), Some("--allow-protected")) => Ok(Cmd::ApplyAllowProtected(n)),
-                (Err(e), _) => Err(e),
+            "show" | "kill" | "diff" | "drop" => {
+                let id = job_number(words.next())?;
+                if words.next().is_some() {
+                    return Err(format!("/{name} expects exactly one job number"));
+                }
+                Ok(match name {
+                    "show" => Cmd::Show(id),
+                    "kill" => Cmd::Kill(id),
+                    "diff" => Cmd::Diff(id),
+                    _ => Cmd::Drop(id),
+                })
+            }
+            "apply" => match (job_number(words.next()), words.next(), words.next()) {
+                (Ok(n), None, None) => Ok(Cmd::Apply(n)),
+                (Ok(n), Some("--allow-protected"), None) => Ok(Cmd::ApplyAllowProtected(n)),
+                (Err(e), _, _) => Err(e),
                 _ => Err("/apply N [--allow-protected]".into()),
             },
-            "drop" => job_number(words.next()).map(Cmd::Drop),
-            "review" => match (words.next(), words.next()) {
-                (Some(w), None) if w.starts_with('#') => job_number(Some(w)).map(Cmd::ReviewJob),
-                (Some(base), head) => Ok(Cmd::ReviewRepo(base.into(), head.unwrap_or("HEAD").into())),
+            "review" => match (words.next(), words.next(), words.next()) {
+                (Some(w), None, None) if w.starts_with('#') => job_number(Some(w)).map(Cmd::ReviewJob),
+                (Some(base), head, None) if !base.starts_with('#') =>
+                    Ok(Cmd::ReviewRepo(base.into(), head.unwrap_or("HEAD").into())),
                 _ => Err("/review #N, or /review BASE [HEAD]".into()),
             },
             "design" if !tail.is_empty() => Ok(Cmd::Design(tail.into())),
@@ -632,7 +1060,7 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "task" => task_command(tail),
             _ => {
                 let heads: Vec<&str> = COMMANDS.iter()
-                    .filter_map(|(c, _)| c.strip_prefix('/')?.split_whitespace().next())
+                    .map(CommandHelp::head)
                     .collect();
                 let did_you_mean = crate::closest_match(name, &heads, 2)
                     .map(|m| format!(" — did you mean /{m}?"))
@@ -650,15 +1078,22 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
         };
         match name {
             "all" => agents.extend(all.iter().map(|a| (*a, true))), // each in its own copy, to compare
-            _ => agents.push((Agent::from_name(name).ok_or_else(|| {
-                let known: Vec<&str> = Agent::all().into_iter().map(|a| a.name()).collect();
-                format!("no agent {name}: {} or all (/setup adds one)", known.join(", "))
-            })?, write)),
+            _ => agents.push((
+                Agent::from_name(name).ok_or_else(|| {
+                    let known: Vec<&str> = Agent::all().into_iter().map(|a| a.name()).collect();
+                    format!("no agent {name}: {} or all (/setup adds one)", known.join(", "))
+                })?,
+                write,
+            )),
         }
         rest = rest.trim_start()[word.len()..].trim_start();
     }
     if agents.is_empty() {
-        return if rest.is_empty() { Err("type what you want, or /help".into()) } else { Ok(Cmd::Talk(rest.to_string())) };
+        return if rest.is_empty() {
+            Err("type what you want, or /help".into())
+        } else {
+            Ok(Cmd::Talk(rest.to_string()))
+        };
     }
     if rest.is_empty() {
         return match agents[..] {
@@ -693,9 +1128,17 @@ fn turn_gauge(fresh: u64, cached: u64, ctx: u64, limit: u64) -> (usize, bool, St
     let (cells, warn, label) = if measured {
         let pct = (ctx as f64 / limit as f64).min(1.0);
         let cells = ((pct * 8.0).ceil() as usize).clamp(1, 8);
-        (cells, ctx.saturating_mul(100) >= limit.saturating_mul(85), format!(" {}/{} ctx", fmt_tokens(ctx), fmt_tokens(limit)))
+        (
+            cells,
+            ctx.saturating_mul(100) >= limit.saturating_mul(85),
+            format!(" {}/{} ctx", fmt_tokens(ctx), fmt_tokens(limit)),
+        )
     } else {
-        ((fresh.div_ceil(12_500) as usize).min(8), fresh > 100_000, format!(" {} new", fmt_tokens(fresh)))
+        (
+            (fresh.div_ceil(12_500) as usize).min(8),
+            fresh > 100_000,
+            format!(" {} new", fmt_tokens(fresh)),
+        )
     };
     let breakdown = match (measured, cached > 0) {
         (true, true) => Some(format!("{} new · {} cached", fmt_tokens(fresh), fmt_tokens(cached))),
@@ -716,23 +1159,53 @@ fn used_style(percent: f64, t: &Theme) -> Style {
 
 /// An agent's name in its colour, bold, and what follows it, dim: the head of each agent's part of /usage.
 fn agent_head(name: &str, style: Style, rest: &str, t: &Theme) -> Out {
-    Out::Line(Line::from(vec![Span::styled(format!("  {name}"), style.add_modifier(Modifier::BOLD)),
-                              Span::styled(rest.to_string(), t.dim)]), 4)
+    Out::Line(
+        Line::from(vec![
+            Span::styled(format!("  {name}"), style.add_modifier(Modifier::BOLD)),
+            Span::styled(rest.to_string(), t.dim),
+        ]),
+        4,
+    )
 }
 
 /// A plan as /usage shows it: the agent and plan name, then a gauge for each limit with when it starts over.
 fn plan_rows(agent: &str, style: Style, plan: &ringo_cli::Plan, t: &Theme) -> Vec<Out> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let name = if plan.name.is_empty() { String::new() } else { format!(" · {} plan", plan.name) };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = if plan.name.is_empty() {
+        String::new()
+    } else {
+        format!(" · {} plan", plan.name)
+    };
     let notes = plan.notes.iter().map(|n| format!(" · {n}")).collect::<String>();
-    let none = if plan.windows.is_empty() { " · no limits reported" } else { "" };
+    let none = if plan.windows.is_empty() {
+        " · no limits reported"
+    } else {
+        ""
+    };
     let mut rows = vec![agent_head(agent, style, &format!("{name}{none}{notes}"), t)];
     // one width for every plan's names ("weekly scoped" is the longest seen), so the gauges line up
-    let pad = plan.windows.iter().map(|w| cols(&w.name)).max().unwrap_or(0).clamp(13, 16);
-    rows.extend(plan.windows.iter().map(|w| Out::Meter {
-        label: w.name.clone(), pad, percent: w.percent, value: format!("{:.0}%", w.percent),
-        note: w.resets.map(|r| format!("starts over in {}", fmt_until(r.saturating_sub(now)))).unwrap_or_default(),
-        fill: None,
+    let pad = plan
+        .windows
+        .iter()
+        .map(|w| cols(&w.name))
+        .max()
+        .unwrap_or(0)
+        .clamp(13, 16);
+    rows.extend(plan.windows.iter().map(|w| {
+        Out::Meter {
+            label: w.name.clone(),
+            pad,
+            percent: w.percent,
+            value: format!("{:.0}%", w.percent),
+            note: w
+                .resets
+                .map(|r| format!("starts over in {}", fmt_until(r.saturating_sub(now))))
+                .unwrap_or_default(),
+            fill: None,
+        }
     }));
     rows
 }
@@ -748,22 +1221,44 @@ type Pick = Result<(String, String), String>;
 /// stand in for each other) when that one can take it. `read` gives an agent's plan, or None when it is not set up,
 /// and is asked only as far as needed. A plan that could not be read counts as having room: the review then says
 /// itself whether it ran. Err: why neither can review now.
-fn reviewer(backend: &str, read: impl Fn(ringo_cli::Adapter) -> Option<Result<ringo_cli::Plan, String>>, now: u64) -> Pick {
+fn reviewer(
+    backend: &str,
+    read: impl Fn(ringo_cli::Adapter) -> Option<Result<ringo_cli::Plan, String>>,
+    now: u64,
+) -> Pick {
     use ringo_cli::Adapter::{Claude, Codex};
     let first = match backend {
         "codex-chatgpt" | "codex" => Codex,
         "claude" => Claude,
         _ => return Ok((backend.to_string(), String::new())), // the owner's own command: which plan it bills is unknown
     };
-    let (other, preset) = if first == Codex { (Claude, "claude") } else { (Codex, "codex-chatgpt") };
+    let (other, preset) = if first == Codex {
+        (Claude, "claude")
+    } else {
+        (Codex, "codex-chatgpt")
+    };
     let cannot = |adapter| -> Option<String> {
         let name = if adapter == Codex { "Codex" } else { "Claude" };
-        let Some(plan) = read(adapter) else { return Some(format!("{name} is not set up")) };
-        let full = plan.ok()?.windows.into_iter().find(|w| w.percent >= 100.0 && w.resets.is_none_or(|r| r > now))?;
-        let reset = full.resets.map(|r| format!(", starts over in {}", fmt_until(r - now))).unwrap_or_default();
-        Some(format!("{name} is out ({} {:.0}% used{reset})", full.name, full.percent))
+        let Some(plan) = read(adapter) else {
+            return Some(format!("{name} is not set up"));
+        };
+        let full = plan
+            .ok()?
+            .windows
+            .into_iter()
+            .find(|w| w.percent >= 100.0 && w.resets.is_none_or(|r| r > now))?;
+        let reset = full
+            .resets
+            .map(|r| format!(", starts over in {}", fmt_until(r - now)))
+            .unwrap_or_default();
+        Some(format!(
+            "{name} is out ({} {:.0}% used{reset})",
+            full.name, full.percent
+        ))
     };
-    let Some(why) = cannot(first) else { return Ok((backend.to_string(), String::new())) };
+    let Some(why) = cannot(first) else {
+        return Ok((backend.to_string(), String::new()));
+    };
     match cannot(other) {
         None => Ok((preset.to_string(), why)),
         Some(also) => Err(format!("{why} and {also}")),
@@ -774,12 +1269,20 @@ pub use ringo_cli::parse::fmt_tokens;
 
 fn fmt_age(d: Duration) -> String {
     let s = d.as_secs();
-    if s < 3600 { format!("{}:{:02}", s / 60, s % 60) } else { format!("{}h{:02}", s / 3600, s / 60 % 60) }
+    if s < 3600 {
+        format!("{}:{:02}", s / 60, s % 60)
+    } else {
+        format!("{}h{:02}", s / 3600, s / 60 % 60)
+    }
 }
 
 fn fmt_ttft(d: Duration) -> String {
     let ms = d.as_millis();
-    if ms < 1000 { format!("{ms}ms") } else { format!("{:.1}s", d.as_secs_f64()) }
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", d.as_secs_f64())
+    }
 }
 
 /// A job's state in one word, as the task progress view reports it.
@@ -802,8 +1305,11 @@ fn usage_line(usage: &JobUsage) -> String {
         return "usage unknown (not zero: counts unavailable)".into();
     }
     if usage.uncounted_calls > 0 {
-        return format!("usage partial: {} tokens in counted calls, {} uncounted", usage.tokens.total(),
-                       usage.uncounted_calls);
+        return format!(
+            "usage partial: {} tokens in counted calls, {} uncounted",
+            usage.tokens.total(),
+            usage.uncounted_calls
+        );
     }
     format!("usage {} tokens (subscription cost unknown)", usage.tokens.total())
 }
@@ -885,8 +1391,15 @@ fn closed_with(mut text: String, fenced: bool) -> String {
     let last = text.rsplit('\n').next().unwrap_or("");
     let odd = |line: &str, mark: &str| line.matches(mark).count() % 2 == 1;
     // bold is counted outside the line's code spans: `2 ** 3` opens nothing
-    let mark = if fenced { None } else if odd(last, "`") { Some("`") }
-        else if odd(&last.split('`').step_by(2).collect::<String>(), "**") { Some("**") } else { None };
+    let mark = if fenced {
+        None
+    } else if odd(last, "`") {
+        Some("`")
+    } else if odd(&last.split('`').step_by(2).collect::<String>(), "**") {
+        Some("**")
+    } else {
+        None
+    };
     let Some(mark) = mark else { return text };
     let after = last.rsplit(mark).next().unwrap_or("").len();
     if text[text.len() - after..].trim().is_empty() {
@@ -921,7 +1434,11 @@ fn steady(text: &str, age: Duration, floor: usize) -> (String, usize, Option<Dur
     let fenced = has_fence && text.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1;
     let (mut keep, mut again, mut note) = (text.len(), None, String::new());
     // Fast-path: skip allocating `lines` unless the last non-empty line actually looks like a table row.
-    let tail_is_table = text.strip_suffix('\n').unwrap_or(text).rsplit('\n').next()
+    let tail_is_table = text
+        .strip_suffix('\n')
+        .unwrap_or(text)
+        .rsplit('\n')
+        .next()
         .is_some_and(|l| l.trim_start().starts_with('|'));
     if !fenced && age < TABLE_HOLD && tail_is_table {
         // the lines at the end that start a table's rows; an empty line being started is not yet a line
@@ -930,7 +1447,11 @@ fn steady(text: &str, age: Duration, floor: usize) -> (String, usize, Option<Dur
         if !open {
             lines.pop();
         }
-        let run = lines.iter().rev().take_while(|l| l.trim_start().starts_with('|')).count();
+        let run = lines
+            .iter()
+            .rev()
+            .take_while(|l| l.trim_start().starts_with('|'))
+            .count();
         let start: usize = lines[..lines.len() - run].iter().map(|l| l.len() + 1).sum();
         if run > 0 && start >= floor {
             // its heading and the rule under it are not rows
@@ -944,10 +1465,18 @@ fn steady(text: &str, age: Duration, floor: usize) -> (String, usize, Option<Dur
         }
     }
     if note.is_empty() && age < WORD_HOLD {
-        let end = text.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+        let end = text
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(0, |(i, c)| i + c.len_utf8());
         let word = &text[end..];
         // wide characters (Chinese, Japanese, Korean) have no spaces between words: they show as they come
-        if !word.is_empty() && end >= floor && word.chars().count() <= HELD_WORD && word.chars().all(|c| c.width() != Some(2)) {
+        if !word.is_empty()
+            && end >= floor
+            && word.chars().count() <= HELD_WORD
+            && word.chars().all(|c| c.width() != Some(2))
+        {
             (keep, again) = (end, Some(WORD_HOLD));
         }
         let line = text[..keep].rfind('\n').map_or(0, |i| i + 1);
@@ -1042,26 +1571,48 @@ fn input_layout(input: &[char], cursor: usize, width: usize) -> InputLayout {
 /// Where the word before `at` starts (Ctrl-W, Alt-B), and where the one after it ends (Alt-D, Alt-F): words are runs
 /// of anything but white space, as in a shell.
 fn word_start(input: &[char], at: usize) -> usize {
-    let blank = input[..at].iter().rposition(|c| !c.is_whitespace()).map_or(0, |i| i + 1);
-    input[..blank].iter().rposition(|c| c.is_whitespace()).map_or(0, |i| i + 1)
+    let blank = input[..at]
+        .iter()
+        .rposition(|c| !c.is_whitespace())
+        .map_or(0, |i| i + 1);
+    input[..blank]
+        .iter()
+        .rposition(|c| c.is_whitespace())
+        .map_or(0, |i| i + 1)
 }
 
 fn word_end(input: &[char], at: usize) -> usize {
-    let word = input[at..].iter().position(|c| !c.is_whitespace()).map_or(input.len(), |i| at + i);
-    input[word..].iter().position(|c| c.is_whitespace()).map_or(input.len(), |i| word + i)
+    let word = input[at..]
+        .iter()
+        .position(|c| !c.is_whitespace())
+        .map_or(input.len(), |i| at + i);
+    input[word..]
+        .iter()
+        .position(|c| c.is_whitespace())
+        .map_or(input.len(), |i| word + i)
 }
 
 /// The start and end of the line the cursor is on, in a message of several lines.
 fn line_bounds(input: &[char], at: usize) -> (usize, usize) {
-    (input[..at].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1),
-     input[at..].iter().position(|c| *c == '\n').map_or(input.len(), |i| at + i))
+    (
+        input[..at].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1),
+        input[at..]
+            .iter()
+            .position(|c| *c == '\n')
+            .map_or(input.len(), |i| at + i),
+    )
 }
 
 /// Where Up or Down moves the cursor in a message of several lines, keeping its column; None on the first line (for
 /// Up) or the last (for Down), where the key goes through earlier messages instead.
 fn vertical(input: &[char], cursor: usize, up: bool) -> Option<usize> {
     let start = |at: usize| input[..at].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
-    let end = |at: usize| input[at..].iter().position(|&c| c == '\n').map_or(input.len(), |i| at + i);
+    let end = |at: usize| {
+        input[at..]
+            .iter()
+            .position(|&c| c == '\n')
+            .map_or(input.len(), |i| at + i)
+    };
     let here = start(cursor);
     let col = cursor - here;
     if up {
@@ -1091,7 +1642,9 @@ fn cols(text: &str) -> usize {
 fn fit(line: &Line<'static>, width: usize, indent: usize) -> Vec<Line<'static>> {
     let width = width.max(1);
     let indent = indent.min(width / 2);
-    let cells: Vec<(char, Style)> = line.spans.iter()
+    let cells: Vec<(char, Style)> = line
+        .spans
+        .iter()
         .flat_map(|s| {
             let style = line.style.patch(s.style);
             s.content.chars().filter(|c| *c != '\u{FE0F}').map(move |c| (c, style))
@@ -1110,7 +1663,10 @@ fn fit(line: &Line<'static>, width: usize, indent: usize) -> Vec<Line<'static>> 
     let mut i = 0;
     while i < cells.len() {
         let space = cells[i].0 == ' ';
-        let end = cells[i..].iter().position(|(c, _)| (*c == ' ') != space).map_or(cells.len(), |n| i + n);
+        let end = cells[i..]
+            .iter()
+            .position(|(c, _)| (*c == ' ') != space)
+            .map_or(cells.len(), |n| i + n);
         let token = &cells[i..end];
         let tw: usize = token.iter().map(|(c, _)| w(*c)).sum();
         let start = if rows.len() == 1 { 0 } else { indent };
@@ -1181,8 +1737,9 @@ fn safe_markdown_split(text: &str) -> Option<usize> {
 /// constant, per frame).
 fn markdown_cached(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     use std::cell::RefCell;
+    type CachedPrefix = (usize, &'static str, String, Vec<Line<'static>>);
     thread_local! {
-        static PREFIX_CACHE: RefCell<Vec<(usize, &'static str, String, Vec<Line<'static>>)>> = const { RefCell::new(Vec::new()) };
+        static PREFIX_CACHE: RefCell<Vec<CachedPrefix>> = const { RefCell::new(Vec::new()) };
     }
     let Some(split) = safe_markdown_split(text) else {
         return markdown(text, width, theme);
@@ -1192,21 +1749,26 @@ fn markdown_cached(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>
     if tail.is_empty() {
         return markdown(text, width, theme);
     }
-    let mut out = PREFIX_CACHE.with(|c| {
-        let cache = c.borrow();
-        cache.iter().rev().find(|(w, name, p, _)| *w == width && *name == theme.name && p == prefix)
-            .map(|(_, _, _, rows)| rows.clone())
-    }).unwrap_or_else(|| {
-        let rendered = markdown(prefix, width, theme);
-        PREFIX_CACHE.with(|c| {
-            let mut cache = c.borrow_mut();
-            if cache.len() >= 16 {
-                cache.remove(0);
-            }
-            cache.push((width, theme.name, prefix.to_string(), rendered.clone()));
+    let mut out = PREFIX_CACHE
+        .with(|c| {
+            let cache = c.borrow();
+            cache
+                .iter()
+                .rev()
+                .find(|(w, name, p, _)| *w == width && *name == theme.name && p == prefix)
+                .map(|(_, _, _, rows)| rows.clone())
+        })
+        .unwrap_or_else(|| {
+            let rendered = markdown(prefix, width, theme);
+            PREFIX_CACHE.with(|c| {
+                let mut cache = c.borrow_mut();
+                if cache.len() >= 16 {
+                    cache.remove(0);
+                }
+                cache.push((width, theme.name, prefix.to_string(), rendered.clone()));
+            });
+            rendered
         });
-        rendered
-    });
     let tail_rows = markdown(tail, width, theme);
     if !out.is_empty() && !tail_rows.is_empty() && !out.last().is_some_and(|l| l.spans.is_empty()) {
         out.push(Line::default());
@@ -1221,8 +1783,20 @@ fn markdown_cached(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>
 /// block per row: its first cell, then each other cell under its column's name).
 fn markdown(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     use pulldown_cmark::{Options, Parser};
-    let mut md = Md { t: *theme, width: width.max(8), out: Vec::new(), spans: Vec::new(), style: Vec::new(),
-                      lists: Vec::new(), marker: None, quote: 0, code: None, code_lang: None, table: None, links: Vec::new() };
+    let mut md = Md {
+        t: *theme,
+        width: width.max(8),
+        out: Vec::new(),
+        spans: Vec::new(),
+        style: Vec::new(),
+        lists: Vec::new(),
+        marker: None,
+        quote: 0,
+        code: None,
+        code_lang: None,
+        table: None,
+        links: Vec::new(),
+    };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     for event in Parser::new_ext(&text.replace('\u{FE0F}', ""), opts) {
         md.event(event);
@@ -1278,7 +1852,9 @@ impl Md {
                 Some(code) => code.push_str(&text),
                 None => self.spans.push(Span::styled(text.into_string(), self.cur())),
             },
-            E::Code(text) => self.spans.push(Span::styled(text.into_string(), self.cur().patch(self.t.ringo))),
+            E::Code(text) => self
+                .spans
+                .push(Span::styled(text.into_string(), self.cur().patch(self.t.ringo))),
             E::SoftBreak => self.spans.push(Span::styled(" ", self.cur())),
             E::HardBreak => self.flush(),
             E::Rule => {
@@ -1287,7 +1863,11 @@ impl Md {
                 self.blank();
             }
             E::TaskListMarker(done) => {
-                let (glyph, style) = if done { ("☑ ", self.t.ok) } else { ("☐ ", self.t.dim) };
+                let (glyph, style) = if done {
+                    ("☑ ", self.t.ok)
+                } else {
+                    ("☐ ", self.t.dim)
+                };
                 self.spans.push(Span::styled(glyph, style));
             }
             E::Html(text) | E::InlineHtml(text) => self.spans.push(Span::styled(text.into_string(), self.cur())),
@@ -1318,7 +1898,11 @@ impl Md {
                 self.flush();
                 self.code = Some(String::new());
                 self.code_lang = match kind {
-                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().filter(|s| !s.is_empty()).map(str::to_string),
+                    CodeBlockKind::Fenced(info) => info
+                        .split_whitespace()
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
                     CodeBlockKind::Indented => None,
                 };
             }
@@ -1412,7 +1996,10 @@ impl Md {
             T::Link => {
                 self.style.pop();
                 if let Some((url, at)) = self.links.pop() {
-                    let shown: String = self.spans[at.min(self.spans.len())..].iter().map(|s| s.content.as_ref()).collect();
+                    let shown: String = self.spans[at.min(self.spans.len())..]
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect();
                     if url.starts_with("http") && !shown.contains(&url) {
                         self.spans.push(Span::styled(format!(" ({url})"), self.t.dim));
                     }
@@ -1465,8 +2052,11 @@ impl Md {
         let marker = self.marker.take().unwrap_or_else(|| " ".repeat(mark_w));
         let quote = "│ ".repeat(self.quote);
         let hang = cols(&quote) + depth + extra;
-        let mut line = vec![Span::styled(quote.clone(), self.t.dim), Span::raw(" ".repeat(depth - mark_w)),
-                            Span::styled(marker, self.t.dim)];
+        let mut line = vec![
+            Span::styled(quote.clone(), self.t.dim),
+            Span::raw(" ".repeat(depth - mark_w)),
+            Span::styled(marker, self.t.dim),
+        ];
         line.extend(spans);
         let mut rows = fit(&Line::from(line), self.width, hang);
         for row in rows.iter_mut().skip(1).filter(|_| !quote.is_empty()) {
@@ -1515,7 +2105,10 @@ impl Md {
                 spans
             };
             let rule = total.min(self.width - depth);
-            let (head, rule) = (line(&table.head, true), vec![Span::styled("─".repeat(rule), self.t.dim)]);
+            let (head, rule) = (
+                line(&table.head, true),
+                vec![Span::styled("─".repeat(rule), self.t.dim)],
+            );
             self.emit_under(head, before);
             self.emit(rule);
             for row in &table.rows {
@@ -1524,14 +2117,27 @@ impl Md {
             }
             return;
         }
-        let names: Vec<String> = table.head.iter().map(|c| c.iter().map(|s| s.content.as_ref()).collect()).collect();
+        let names: Vec<String> = table
+            .head
+            .iter()
+            .map(|c| c.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
         for row in &table.rows {
             self.lists.push((None, 2));
             self.marker = Some("• ".into());
-            let first: Vec<Span<'static>> = row.first().cloned().unwrap_or_default().into_iter().map(|s| s.patch_style(bold)).collect();
+            let first: Vec<Span<'static>> = row
+                .first()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.patch_style(bold))
+                .collect();
             self.emit(first);
             for (c, cell) in row.iter().enumerate().skip(1) {
-                let name = names.get(c).filter(|n| !n.trim().is_empty()).map_or(String::new(), |n| format!("{n}: "));
+                let name = names
+                    .get(c)
+                    .filter(|n| !n.trim().is_empty())
+                    .map_or(String::new(), |n| format!("{n}: "));
                 let mut spans = vec![Span::styled(name, self.t.dim)];
                 spans.extend(cell.iter().cloned());
                 self.emit(spans);
@@ -1549,13 +2155,22 @@ fn open() -> std::io::Result<DefaultTerminal> {
     // before a /restart, where there is no alternate screen of its own) is made blank. Terminal::clear would ask the
     // terminal where its cursor is, and one that does not answer would stop the shell from opening.
     use ratatui::crossterm::terminal::{Clear, ClearType};
-    execute!(stdout(), EnterAlternateScreen, Clear(ClearType::All), EnableMouseCapture)?;
+    execute!(
+        stdout(),
+        EnterAlternateScreen,
+        Clear(ClearType::All),
+        EnableMouseCapture
+    )?;
     // A paste arrives as one event, not as keys (its newlines as Enter). Not fatal: the legacy Windows console has no
     // bracketed paste, and there a paste's keys are told apart by their timing (see BURST).
     let _ = execute!(stdout(), EnableBracketedPaste);
     // Shift-Enter reaches the shell only where the terminal speaks the kitty keyboard protocol; elsewhere it is Enter.
     let keys = supports_keyboard_enhancement().unwrap_or(false)
-        && execute!(stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)).is_ok();
+        && execute!(
+            stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok();
     SHIFT_ENTER.store(keys, Ordering::Relaxed);
     Terminal::new(CrosstermBackend::new(stdout()))
 }
@@ -1566,7 +2181,12 @@ fn restore() {
     if SHIFT_ENTER.swap(false, Ordering::Relaxed) {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(stdout(), DisableBracketedPaste, DisableMouseCapture, LeaveAlternateScreen);
+    let _ = execute!(
+        stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
     let _ = disable_raw_mode();
 }
 
@@ -1589,7 +2209,14 @@ enum Out {
     Looked([u32; 3]),
     /// A labelled gauge, four columns in: `label` (padded to `pad`), ▰ cells for `percent` of the row's room, then
     /// `value` and `note`. Its cells take `fill`, else the colour of how much is used (see `used_style`).
-    Meter { label: String, pad: usize, percent: f64, value: String, note: String, fill: Option<Style> },
+    Meter {
+        label: String,
+        pad: usize,
+        percent: f64,
+        value: String,
+        note: String,
+        fill: Option<Style>,
+    },
 }
 
 /// Ratatui serializes styles; lines restore owned text.
@@ -1603,8 +2230,16 @@ mod saved_line {
     }
 
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Line<'static>, D::Error> {
-        let (style, alignment, spans) = <(Style, Option<ratatui::layout::Alignment>, Vec<(String, Style)>)>::deserialize(deserializer)?;
-        Ok(Line { style, alignment, spans: spans.into_iter().map(|(text, style)| Span::styled(text, style)).collect() })
+        let (style, alignment, spans) =
+            <(Style, Option<ratatui::layout::Alignment>, Vec<(String, Style)>)>::deserialize(deserializer)?;
+        Ok(Line {
+            style,
+            alignment,
+            spans: spans
+                .into_iter()
+                .map(|(text, style)| Span::styled(text, style))
+                .collect(),
+        })
     }
 }
 
@@ -1612,7 +2247,8 @@ impl Out {
     fn rows(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         match self {
             Out::Line(line, indent) => fit(line, width, *indent),
-            Out::Reply(text) => markdown_cached(text, width.saturating_sub(2), theme).into_iter()
+            Out::Reply(text) => markdown_cached(text, width.saturating_sub(2), theme)
+                .into_iter()
                 .map(|mut line| {
                     line.spans.insert(0, Span::raw("  "));
                     line
@@ -1627,36 +2263,65 @@ impl Out {
                         Some(b'-') => theme.fail,
                         _ => theme.dim,
                     };
-                    Line::from(Span::styled(format!("      {}", cut(line, width.saturating_sub(6))), style))
+                    Line::from(Span::styled(
+                        format!("      {}", cut(line, width.saturating_sub(6))),
+                        style,
+                    ))
                 }));
                 rows
             }
             Out::Looked(n) => {
-                let parts: Vec<String> = [(n[0], "read", "file"), (n[1], "searched", "time"), (n[2], "listed", "folder")]
-                    .into_iter().filter(|(k, ..)| *k > 0)
-                    .map(|(k, verb, what)| format!("{verb} {k} {what}{}", if k == 1 { "" } else { "s" })).collect();
-                vec![Line::from(vec![Span::styled("  ✓ ", theme.ok),
-                                     Span::styled(cut(&parts.join(", "), width.saturating_sub(4)), theme.dim)])]
+                let parts: Vec<String> = [
+                    (n[0], "read", "file"),
+                    (n[1], "searched", "time"),
+                    (n[2], "listed", "folder"),
+                ]
+                .into_iter()
+                .filter(|(k, ..)| *k > 0)
+                .map(|(k, verb, what)| format!("{verb} {k} {what}{}", if k == 1 { "" } else { "s" }))
+                .collect();
+                vec![Line::from(vec![
+                    Span::styled("  ✓ ", theme.ok),
+                    Span::styled(cut(&parts.join(", "), width.saturating_sub(4)), theme.dim),
+                ])]
             }
-            Out::Meter { label, pad, percent, value, note, fill } => {
+            Out::Meter {
+                label,
+                pad,
+                percent,
+                value,
+                note,
+                fill,
+            } => {
                 // the gauge takes what the label, value and note leave, between 8 and 24 cells
-                let cells = width.saturating_sub(4 + pad + 1 + 1 + cols(value).max(4) + 2 + cols(note)).clamp(8, 24);
+                let cells = width
+                    .saturating_sub(4 + pad + 1 + 1 + cols(value).max(4) + 2 + cols(note))
+                    .clamp(8, 24);
                 let on = match (percent.clamp(0.0, 100.0) / 100.0 * cells as f64).round() as usize {
                     0 if *percent > 0.0 => 1, // a little used is not nothing
                     n => n,
                 };
-                fit(&Line::from(vec![Span::raw(format!("    {label:<pad$} ")),
-                                     Span::styled("▰".repeat(on), fill.unwrap_or_else(|| used_style(*percent, theme))),
-                                     Span::styled("▱".repeat(cells - on), theme.border),
-                                     Span::raw(format!(" {value:>4}")), Span::styled(format!("  {note}"), theme.dim)]),
-                    width, 4)
+                fit(
+                    &Line::from(vec![
+                        Span::raw(format!("    {label:<pad$} ")),
+                        Span::styled("▰".repeat(on), fill.unwrap_or_else(|| used_style(*percent, theme))),
+                        Span::styled("▱".repeat(cells - on), theme.border),
+                        Span::raw(format!(" {value:>4}")),
+                        Span::styled(format!("  {note}"), theme.dim),
+                    ]),
+                    width,
+                    4,
+                )
             }
         }
     }
 
     /// A line of text, its wrapped rows under its own leading spaces.
     fn text(line: &str) -> Out {
-        Out::Line(Line::raw(line.to_string()), line.len() - line.trim_start_matches(' ').len())
+        Out::Line(
+            Line::raw(line.to_string()),
+            line.len() - line.trim_start_matches(' ').len(),
+        )
     }
 
     fn blank(&self) -> bool {
@@ -1700,7 +2365,11 @@ fn cut(text: &str, room: usize) -> String {
 /// case (`run` for a command), and what came of it right-aligned at the row's end, or at 64 columns on a wide pane.
 fn step_row(text: &str, width: usize, theme: &Theme) -> Line<'static> {
     use ringo_cli::parse::{FAILED, STARTED, UNFINISHED};
-    let (mark, style, body) = match (text.strip_prefix(FAILED), text.strip_prefix(UNFINISHED), text.strip_prefix(STARTED)) {
+    let (mark, style, body) = match (
+        text.strip_prefix(FAILED),
+        text.strip_prefix(UNFINISHED),
+        text.strip_prefix(STARTED),
+    ) {
         (Some(body), ..) => ("✗", theme.fail, body),
         (_, Some(body), _) => ("◌", theme.dim, body),
         (.., Some(body)) => ("·", theme.dim, body),
@@ -1721,27 +2390,40 @@ fn step_row(text: &str, width: usize, theme: &Theme) -> Line<'static> {
     } else {
         (one_row(&body, room), 0, String::new())
     };
-    Line::from(vec![Span::styled(format!("  {mark} "), style), Span::styled(what, theme.dim), Span::raw(" ".repeat(pad)),
-                    Span::styled(came, theme.dim)])
+    Line::from(vec![
+        Span::styled(format!("  {mark} "), style),
+        Span::styled(what, theme.dim),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(came, theme.dim),
+    ])
 }
 
 /// The columns `from..to` of a row of text (a wide character counts where it starts).
 fn slice_cols(text: &str, from: usize, to: usize) -> String {
     let mut col = 0;
-    text.chars().filter(|c| {
-        let keep = col >= from && col < to;
-        col += c.width().unwrap_or(0);
-        keep
-    }).collect()
+    text.chars()
+        .filter(|c| {
+            let keep = col >= from && col < to;
+            col += c.width().unwrap_or(0);
+            keep
+        })
+        .collect()
 }
 
 fn base64(bytes: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
         for i in 0..4 {
-            out.push(if i <= chunk.len() { ABC[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+            out.push(if i <= chunk.len() {
+                ABC[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
         }
     }
     out
@@ -1759,9 +2441,19 @@ fn copy(text: &str) -> bool {
         }
     }
     for tool in clipboard_tools(is_wsl(), text.is_ascii()) {
-        let Ok(mut child) = Command::new(tool[0]).args(&tool[1..]).stdin(Stdio::piped()).stdout(Stdio::null())
-            .stderr(Stdio::null()).spawn() else { continue };
-        let wrote = child.stdin.take().is_some_and(|mut pipe| pipe.write_all(text.as_bytes()).is_ok());
+        let Ok(mut child) = Command::new(tool[0])
+            .args(&tool[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let wrote = child
+            .stdin
+            .take()
+            .is_some_and(|mut pipe| pipe.write_all(text.as_bytes()).is_ok());
         if child.wait().is_ok_and(|s| s.success()) && wrote {
             return true;
         }
@@ -1781,9 +2473,18 @@ fn clipboard_tools(wsl: bool, ascii_only: bool) -> &'static [&'static [&'static 
     } else if cfg!(windows) {
         if ascii_only { &[&["clip"]] } else { &[] }
     } else if wsl && ascii_only {
-        &[&["wl-copy"], &["xclip", "-selection", "clipboard"], &["xsel", "--clipboard", "--input"], &["clip.exe"]]
+        &[
+            &["wl-copy"],
+            &["xclip", "-selection", "clipboard"],
+            &["xsel", "--clipboard", "--input"],
+            &["clip.exe"],
+        ]
     } else {
-        &[&["wl-copy"], &["xclip", "-selection", "clipboard"], &["xsel", "--clipboard", "--input"]]
+        &[
+            &["wl-copy"],
+            &["xclip", "-selection", "clipboard"],
+            &["xsel", "--clipboard", "--input"],
+        ]
     }
 }
 
@@ -1796,9 +2497,14 @@ fn set_clipboard_unicode(text: &str) -> bool {
     if std::fs::write(&file, text.as_bytes()).is_err() {
         return false;
     }
-    let took = Command::new("powershell").args(["-NoProfile", "-Command",
-        "Get-Content -Raw -Encoding UTF8 -LiteralPath $env:RINGO_CLIPBOARD_FILE | Set-Clipboard"])
-        .env("RINGO_CLIPBOARD_FILE", &file).output()
+    let took = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Get-Content -Raw -Encoding UTF8 -LiteralPath $env:RINGO_CLIPBOARD_FILE | Set-Clipboard",
+        ])
+        .env("RINGO_CLIPBOARD_FILE", &file)
+        .output()
         .is_ok_and(|out| out.status.success());
     let _ = std::fs::remove_file(&file);
     took
@@ -1810,22 +2516,36 @@ fn a_unicode_answer_reaches_the_windows_clipboard_and_back() {
     use std::process::Command;
     assert!(set_clipboard_unicode("grüße ☺"));
     // the read-back sets its own output encoding: a console pipe's default codepage would garble what it prints
-    let back = Command::new("powershell").args(["-NoProfile", "-Command",
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard"]).output().expect("read the clipboard");
+    let back = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard",
+        ])
+        .output()
+        .expect("read the clipboard");
     assert_eq!(String::from_utf8_lossy(&back.stdout).trim_end(), "grüße ☺");
 }
 
 /// The Keys section of the guide, for `?`.
 fn keys() -> String {
-    let section = MANUAL.split_once("## Keys").map_or("", |(_, rest)| rest.split("\n## ").next().unwrap_or(rest));
-    format!("## Keys{section}\n\nImages: /attach PATH, or Ctrl-V / /attach clipboard on macOS. Add your message and press Enter. PNG, JPEG, GIF and WebP; up to 8 images, 20 MiB each. Send to @claude or @codex.")
+    let section = MANUAL
+        .split_once("## Keys")
+        .map_or("", |(_, rest)| rest.split("\n## ").next().unwrap_or(rest));
+    format!(
+        "## Keys{section}\n\nImages: /attach PATH, or Ctrl-V / /attach clipboard on macOS. Add your message and press Enter. PNG, JPEG, GIF and WebP; up to 8 images, 20 MiB each. Send to @claude or @codex."
+    )
 }
 
 /// The agent a plain line goes to before the owner picks one with @: claude for code, else codex, else any that
 /// works in the folder.
 fn first_choice(agents: &[Agent]) -> Agent {
-    ["claude", "codex"].iter().find_map(|n| agents.iter().find(|a| a.name() == *n))
-        .or_else(|| agents.iter().find(|a| a.spec().read)).copied().unwrap_or(agents[0])
+    ["claude", "codex"]
+        .iter()
+        .find_map(|n| agents.iter().find(|a| a.name() == *n))
+        .or_else(|| agents.iter().find(|a| a.spec().read))
+        .copied()
+        .unwrap_or(agents[0])
 }
 
 /// The one git project below `top` that every file in `touched` (relative to `top`) is in, if there is one.
@@ -1833,7 +2553,10 @@ fn one_project(top: &Path, touched: &std::collections::BTreeSet<String>) -> Opti
     let mut found: Option<PathBuf> = None;
     for file in touched {
         let path = top.join(file);
-        let project = path.ancestors().skip(1).take_while(|d| *d != top && d.starts_with(top))
+        let project = path
+            .ancestors()
+            .skip(1)
+            .take_while(|d| *d != top && d.starts_with(top))
             .find(|d| d.join(".git").exists())?;
         match &found {
             Some(f) if f != project => return None,
@@ -1860,8 +2583,15 @@ type Mark = (usize, usize, usize);
 /// How many entries the conversation keeps on screen before the oldest go (all of it is saved when the shell ends).
 const KEEP: usize = 20_000;
 
+type CapabilityProbe = (
+    PathBuf,
+    Instant,
+    std::sync::mpsc::Receiver<ringo_cli::SignIn>,
+    Option<ringo_cli::SignIn>,
+);
+
 struct App {
-    capability_probes: std::cell::RefCell<std::collections::HashMap<Agent, (PathBuf, Instant, std::sync::mpsc::Receiver<ringo_cli::SignIn>, Option<ringo_cli::SignIn>)>>,
+    capability_probes: std::cell::RefCell<std::collections::HashMap<Agent, CapabilityProbe>>,
     s: Session,
     input: Vec<char>,
     cursor: usize,
@@ -1960,6 +2690,8 @@ struct App {
     talking: Option<Talk>,
     revision: Option<String>,
     revision_id: Option<usize>,
+    /// One-shot fresh retry queued after a resumed turn failed with zero work due to a lost/poisoned session.
+    auto_retry: Option<String>,
     /// Explicit task starts never schedule automatic review or repair turns.
     task_turns: std::collections::HashSet<usize>,
     /// Ultra: the plan read a turn here started (the turn, the read), then its answer (see `reviewer`).
@@ -2029,7 +2761,9 @@ fn mascot(state: &str) -> &'static [Vec<&'static str>] {
                 if let Some(name) = cur {
                     all.entry(name).or_default().push(Vec::new());
                 }
-            } else if let Some(name) = cur && let Some(frame) = all.entry(name).or_default().last_mut() {
+            } else if let Some(name) = cur
+                && let Some(frame) = all.entry(name).or_default().last_mut()
+            {
                 frame.push(line);
             }
         }
@@ -2038,20 +2772,88 @@ fn mascot(state: &str) -> &'static [Vec<&'static str>] {
         }
         all
     });
-    map.get(state).filter(|f| !f.is_empty()).or_else(|| map.get("idle")).map(Vec::as_slice).unwrap_or(&[])
+    map.get(state)
+        .filter(|f| !f.is_empty())
+        .or_else(|| map.get("idle"))
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
 }
 
 impl App {
     fn new(s: Session, agents: Vec<Agent>, label: String, theme: Theme, history: Vec<String>) -> App {
-        App { capability_probes: Default::default(), s, input: Vec::new(), cursor: 0, input_anchor: None, input_dragging: false, input_view: Rect::default(),
-              input_top: 0, input_mark_w: 0, hist: history.len(), history, draft: None, cleared: None, out: Vec::new(), fitted: Vec::new(),
-              fitted_w: 0, scroll: 0, scrolled: 0, anchor: None, view: Rect::default(), top: 0, sel: None, dragging: false, toast: None,
-              ended_at: None, drawn_look: ("", 0), streams: Default::default(),
-              main: first_choice(&agents), queue: VecDeque::new(), pick: 0, menu_off: false, menu_page: 6, choice: 0, ended: Vec::new(),
-              last_key: Instant::now(), last: 0, quit_armed: false, quit: false, restart: false, updated: None, staged: None, setup: false, access: crate::connect::AccessConfig::default(), label, agents, theme,
-              started: Instant::now(), asked: None, pending: None, update: false, recheck: false, update_ringo_now: false, releasing: None, release: None, doctor_job: None, plans: Vec::new(), listing: None, offered: Vec::new(), asked_models: false, limits: Vec::new(),
-              limits_at: None, spoke: false, pointed: false, checking: None, talking: None,
-              revision: None, revision_id: None, task_turns: Default::default(), quota: None, reviewer: None }
+        App {
+            capability_probes: Default::default(),
+            s,
+            input: Vec::new(),
+            cursor: 0,
+            input_anchor: None,
+            input_dragging: false,
+            input_view: Rect::default(),
+            input_top: 0,
+            input_mark_w: 0,
+            hist: history.len(),
+            history,
+            draft: None,
+            cleared: None,
+            out: Vec::new(),
+            fitted: Vec::new(),
+            fitted_w: 0,
+            scroll: 0,
+            scrolled: 0,
+            anchor: None,
+            view: Rect::default(),
+            top: 0,
+            sel: None,
+            dragging: false,
+            toast: None,
+            ended_at: None,
+            drawn_look: ("", 0),
+            streams: Default::default(),
+            main: first_choice(&agents),
+            queue: VecDeque::new(),
+            pick: 0,
+            menu_off: false,
+            menu_page: 6,
+            choice: 0,
+            ended: Vec::new(),
+            last_key: Instant::now(),
+            last: 0,
+            quit_armed: false,
+            quit: false,
+            restart: false,
+            updated: None,
+            staged: None,
+            setup: false,
+            access: crate::connect::AccessConfig::default(),
+            label,
+            agents,
+            theme,
+            started: Instant::now(),
+            asked: None,
+            pending: None,
+            update: false,
+            recheck: false,
+            update_ringo_now: false,
+            releasing: None,
+            release: None,
+            doctor_job: None,
+            plans: Vec::new(),
+            listing: None,
+            offered: Vec::new(),
+            asked_models: false,
+            limits: Vec::new(),
+            limits_at: None,
+            spoke: false,
+            pointed: false,
+            checking: None,
+            talking: None,
+            revision: None,
+            revision_id: None,
+            auto_retry: None,
+            task_turns: Default::default(),
+            quota: None,
+            reviewer: None,
+        }
     }
 
     /// What the shell opens with: only what this session needs said. An empty conversation shows where to start
@@ -2063,10 +2865,12 @@ impl App {
         // Started in the home folder (or above it), a turn has no /undo and no project's instructions, and spends
         // its first steps finding the project it was asked about: one turn read 3.9M tokens that way.
         if self.s.at_home {
-            self.say("  Ringo is open in your home folder (or a folder above it). For work on a project, quit (Ctrl-C \
+            self.say(
+                "  Ringo is open in your home folder (or a folder above it). For work on a project, quit (Ctrl-C \
                       twice), cd into the project and \
                       start ringo there: /undo works, the project's own instructions load, and the agent does not \
-                      have to search for it.");
+                      have to search for it.",
+            );
         }
     }
 
@@ -2077,25 +2881,38 @@ impl App {
             None => "; /undo takes back its last change.".to_string(),
             Some(why) => format!(". /undo is off here: {why}."),
         };
-        format!("  Ringo in {} · agents {} (/setup adds another) · {} mode (Shift-Tab changes it)\n  \
+        format!(
+            "  Ringo in {} · agents {} (/setup adds another) · {} mode (Shift-Tab changes it)\n  \
                  Type what you want done, in your own words, and press Enter. {} works in this folder and asks before \
                  it runs a command{undo}\n  @codex or @claude picks who you talk to · / lists the commands · ? the keys",
-                home_short(&self.s.repo), found.join(", "), self.s.mode.name(), self.main.name())
+            home_short(&self.s.repo),
+            found.join(", "),
+            self.s.mode.name(),
+            self.main.name()
+        )
     }
 
     /// An empty conversation's middle: the cat (unless the side panel shows it), the name, and where to start.
     fn splash(&self, panel: bool, room: usize) -> Vec<Line<'static>> {
         let t = &self.theme;
-        let text = vec![Line::from(vec![Span::styled("▲▲ ", t.brand), Span::styled("ringo", t.brand.add_modifier(Modifier::BOLD))]),
-                        Line::default(),
-                        Line::styled("Tell Ringo what you want done, in your own words.", t.title),
-                        Line::styled("/usrman how it works · / commands · ? keys", t.dim)];
+        let text = vec![
+            Line::from(vec![
+                Span::styled("▲▲ ", t.brand),
+                Span::styled("ringo", t.brand.add_modifier(Modifier::BOLD)),
+            ]),
+            Line::default(),
+            Line::styled("Tell Ringo what you want done, in your own words.", t.title),
+            Line::styled("/usrman how it works · / commands · ? keys", t.dim),
+        ];
         let mut rows: Vec<Line<'static>> = Vec::new();
         if !panel && let Some(cat) = mascot("idle").first().filter(|cat| cat.len() + text.len() <= room) {
             // a cat only where the words under it still fit, since a splash too tall is not drawn at all; its rows
             // padded to one width, so centring them keeps the ears over the face
             let wide = cat.iter().map(|r| cols(r)).max().unwrap_or(0);
-            rows.extend(cat.iter().map(|r| Line::styled(format!("{r}{}", " ".repeat(wide - cols(r))), t.brand)));
+            rows.extend(
+                cat.iter()
+                    .map(|r| Line::styled(format!("{r}{}", " ".repeat(wide - cols(r))), t.brand)),
+            );
         }
         rows.extend(text);
         rows
@@ -2136,10 +2953,19 @@ impl App {
         // the speaker as a chip in its colour, as each agent's turn starts with one
         for (i, l) in clean(line).lines().enumerate() {
             let label = match i {
-                0 => vec![Span::styled(" you ", self.theme.focus.add_modifier(Modifier::BOLD | Modifier::REVERSED)), Span::raw(" ")],
+                0 => vec![
+                    Span::styled(
+                        " you ",
+                        self.theme.focus.add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                    ),
+                    Span::raw(" "),
+                ],
                 _ => vec![Span::raw("      ")],
             };
-            self.out.push(Out::Line(Line::from([label, vec![Span::styled(l.to_string(), self.theme.selected)]].concat()), 6));
+            self.out.push(Out::Line(
+                Line::from([label, vec![Span::styled(l.to_string(), self.theme.selected)]].concat()),
+                6,
+            ));
         }
         self.last = 0;
         self.spoke = true;
@@ -2151,12 +2977,27 @@ impl App {
 
     /// The settings in force, printed under the manual.
     fn settings(&self) -> String {
-        let chosen: Vec<String> = self.agents.iter().filter_map(|a| Some(format!("{} {}", a.name(), self.s.models.get(a)?))).collect();
-        let models = if chosen.is_empty() { "each agent's own".to_string() } else { chosen.join(", ") };
-        format!("  now: mode {} · tier {} · talking to {} · agents {} · models {models} (/model) · questions and pipelines on {} · \
+        let chosen: Vec<String> = self
+            .agents
+            .iter()
+            .filter_map(|a| Some(format!("{} {}", a.name(), self.s.models.get(a)?)))
+            .collect();
+        let models = if chosen.is_empty() {
+            "each agent's own".to_string()
+        } else {
+            chosen.join(", ")
+        };
+        format!(
+            "  now: mode {} · tier {} · talking to {} · agents {} · models {models} (/model) · questions and pipelines on {} · \
                  theme {}\n  private state: {}",
-                self.s.mode.name(), self.s.tier.name(), self.main.name(), if self.s.separate { "separate" } else { "together" },
-                self.s.backend, self.theme.name, self.s.dir.display())
+            self.s.mode.name(),
+            self.s.tier.name(),
+            self.main.name(),
+            if self.s.separate { "separate" } else { "together" },
+            self.s.backend,
+            self.theme.name,
+            self.s.dir.display()
+        )
     }
 
     /// An agent's reply, or the manual: markdown, between blank lines.
@@ -2177,8 +3018,10 @@ impl App {
     /// Who runs a job, as the shell names it, in that agent's colour.
     fn who(&self, job: &ringo_cli::Job) -> (String, Style) {
         match &job.kind {
-            Kind::Agent { agent, write } => (format!("{}{}", agent.name(), if *write { " (own copy)" } else { "" }),
-                                             self.agent_style(*agent)),
+            Kind::Agent { agent, write } => (
+                format!("{}{}", agent.name(), if *write { " (own copy)" } else { "" }),
+                self.agent_style(*agent),
+            ),
             Kind::Ringo { command } => (format!("ringo {command}"), self.theme.ringo),
         }
     }
@@ -2197,16 +3040,29 @@ impl App {
             if !fresh.is_empty() && self.last != id {
                 self.gap();
                 // with the model at work, as its agent reports it: which model does what is on screen, not assumed
-                let model = self.s.jobs[i].model.as_ref().map_or(String::new(), |m| format!(" · {m}"));
-                self.out.push(Out::Line(Line::from(vec![Span::styled(format!(" {who} "), style.add_modifier(Modifier::BOLD | Modifier::REVERSED)),
-                                                        Span::styled(format!(" #{id}{model}"), self.theme.dim)]), 0));
+                let model = self.s.jobs[i]
+                    .model
+                    .as_ref()
+                    .map_or(String::new(), |m| format!(" · {m}"));
+                self.out.push(Out::Line(
+                    Line::from(vec![
+                        Span::styled(
+                            format!(" {who} "),
+                            style.add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                        ),
+                        Span::styled(format!(" #{id}{model}"), self.theme.dim),
+                    ]),
+                    0,
+                ));
             }
             let mut streamed = false;
             for said in fresh {
                 // The owner answers what they read last: an agent's words in this folder make it the one plain lines
                 // go to, unless a line is being typed (it keeps the agent its prompt shows).
-                if matches!(said, Said::Partial(_) | Said::Reply(_)) && self.input.is_empty()
-                    && let Kind::Agent { agent, write: false } = self.s.jobs[i].kind {
+                if matches!(said, Said::Partial(_) | Said::Reply(_))
+                    && self.input.is_empty()
+                    && let Kind::Agent { agent, write: false } = self.s.jobs[i].kind
+                {
                     self.main = agent;
                 }
                 // anything but another piece means the reply's pieces have stopped for now: what was kept back shows
@@ -2221,7 +3077,11 @@ impl App {
                         let ends_cr = text.ends_with('\r');
                         match self.streams.get_mut(&id) {
                             Some(s) if s.at < self.out.len() => {
-                                let slice = if s.pending_cr { text.strip_prefix('\n').unwrap_or(&text) } else { &text };
+                                let slice = if s.pending_cr {
+                                    text.strip_prefix('\n').unwrap_or(&text)
+                                } else {
+                                    &text
+                                };
                                 s.raw.push_str(&clean(slice));
                                 s.pending_cr = ends_cr;
                                 s.last = Instant::now();
@@ -2229,8 +3089,17 @@ impl App {
                             _ => {
                                 self.gap();
                                 self.out.push(Out::Reply(String::new()));
-                                self.streams.insert(id, Stream { at: self.out.len() - 1, raw: clean(&text), pending_cr: ends_cr,
-                                                                 last: Instant::now(), floor: 0, due: None });
+                                self.streams.insert(
+                                    id,
+                                    Stream {
+                                        at: self.out.len() - 1,
+                                        raw: clean(&text),
+                                        pending_cr: ends_cr,
+                                        last: Instant::now(),
+                                        floor: 0,
+                                        due: None,
+                                    },
+                                );
                             }
                         }
                         streamed = true;
@@ -2303,7 +3172,9 @@ impl App {
     /// Shows job `id`'s reply being written as it stands `age` after its last piece (see `steady`). True when what
     /// shows changed.
     fn show_stream(&mut self, id: usize, age: Duration) -> bool {
-        let Some(s) = self.streams.get_mut(&id).filter(|s| s.at < self.out.len()) else { return false };
+        let Some(s) = self.streams.get_mut(&id).filter(|s| s.at < self.out.len()) else {
+            return false;
+        };
         let (text, kept, again) = steady(&s.raw, age, s.floor);
         s.floor = s.floor.max(kept);
         s.due = again.map(|after| s.last + after);
@@ -2319,9 +3190,14 @@ impl App {
     /// TABLE_HOLD), so the end of a sentence never waits on the next one. True when a row changed.
     fn settle(&mut self) -> bool {
         let now = Instant::now();
-        let due: Vec<(usize, Duration)> = self.streams.iter().filter(|(_, s)| s.due.is_some_and(|at| at <= now))
-            .map(|(id, s)| (*id, now - s.last)).collect();
-        due.into_iter().fold(false, |changed, (id, age)| self.show_stream(id, age) | changed)
+        let due: Vec<(usize, Duration)> = self
+            .streams
+            .iter()
+            .filter(|(_, s)| s.due.is_some_and(|at| at <= now))
+            .map(|(id, s)| (*id, now - s.last))
+            .collect();
+        due.into_iter()
+            .fold(false, |changed, (id, age)| self.show_stream(id, age) | changed)
     }
 
     /// Keeps this conversation for `ringo --resume` (see `Session::keep`), its text with it.
@@ -2345,9 +3221,20 @@ impl App {
             Status::Cancelled => ("■", t.cancelled, "stopped"),
             Status::Running => return Vec::new(),
         };
-        let calls = match job.calls { 0 => String::new(), 1 => " · 1 call".into(), n => format!(" · {n} calls") };
-        let ttft = job.first_token.map(|d| format!(" · {} first token", fmt_ttft(d))).unwrap_or_default();
-        let mut tail = format!(" · {}{ttft} · {} tokens{calls}", fmt_age(job.age()), fmt_tokens(job.tokens_so_far()));
+        let calls = match job.calls {
+            0 => String::new(),
+            1 => " · 1 call".into(),
+            n => format!(" · {n} calls"),
+        };
+        let ttft = job
+            .first_token
+            .map(|d| format!(" · {} first token", fmt_ttft(d)))
+            .unwrap_or_default();
+        let mut tail = format!(
+            " · {}{ttft} · {} tokens{calls}",
+            fmt_age(job.age()),
+            fmt_tokens(job.tokens_so_far())
+        );
         if job.unchanged {
             tail += &format!(" · no change; /drop {} removes its copy", job.id);
         } else if job.worktree.is_some() && job.status == Status::Done {
@@ -2360,17 +3247,35 @@ impl App {
             tail += &format!(" · changed {files} (/undo takes it back)");
         }
         // the job's own header above names it
-        let mut lines = vec![Line::from(vec![Span::styled("── ", t.border), Span::styled(format!("{mark} {what}"), style),
-                                             Span::styled(tail, t.dim)])];
-        let overlaps: Vec<String> = self.s.overlaps(job.id).into_iter()
-            .map(|(other, files)| format!("#{other} {}", files.join(", "))).collect();
+        let mut lines = vec![Line::from(vec![
+            Span::styled("── ", t.border),
+            Span::styled(format!("{mark} {what}"), style),
+            Span::styled(tail, t.dim),
+        ])];
+        let overlaps: Vec<String> = self
+            .s
+            .overlaps(job.id)
+            .into_iter()
+            .map(|(other, files)| format!("#{other} {}", files.join(", ")))
+            .collect();
         if !overlaps.is_empty() {
-            lines.push(Line::styled(format!("  ⚠ same files as {}", overlaps.join("; ")), t.warn));
+            lines.push(Line::styled(
+                format!("  ⚠ same files as {}", overlaps.join("; ")),
+                t.warn,
+            ));
         }
         // a plan that does not include the model chosen fails the turn: say where the choice came from
-        if let Status::Failed(ref reason) = job.status && let Kind::Agent { agent, .. } = job.kind {
+        if let Status::Failed(ref reason) = job.status
+            && let Kind::Agent { agent, .. } = job.kind
+        {
             if let Some(model) = self.s.models.get(&agent) {
-                lines.push(Line::styled(format!("  it ran on {model}, your choice for {0}: /model {0} default goes back to its own", agent.name()), t.dim));
+                lines.push(Line::styled(
+                    format!(
+                        "  it ran on {model}, your choice for {0}: /model {0} default goes back to its own",
+                        agent.name()
+                    ),
+                    t.dim,
+                ));
             }
             match crate::doctor::failure_hint(agent, reason, &self.agents) {
                 Some(hint) => lines.push(Line::styled(format!("  hint: {hint}"), t.warn)),
@@ -2383,14 +3288,20 @@ impl App {
     /// Sets the mode for the turns started from now on (a running turn keeps its own), and saves it.
     fn set_mode(&mut self, mode: Mode) -> String {
         self.s.mode = mode;
-        let saved = crate::theme::set_setting("mode", serde_json::json!(mode.name())).err()
+        let saved = crate::theme::set_setting("mode", serde_json::json!(mode.name()))
+            .err()
             .map_or(String::new(), |e| format!(" (not saved: {e})"));
         let what = match mode {
-            Mode::Ask => "agents edit files here (/undo takes it back) and ask before commands, the network, pushes and PRs",
+            Mode::Ask => {
+                "agents edit files here (/undo takes it back) and ask before commands, the network, pushes and PRs"
+            }
             Mode::Auto => "agents act on their own; flagged actions and always-ask rules still wait for you",
             Mode::Read => "agents look but do not touch",
         };
-        format!("  mode: {}: {what}; a turn already running keeps its own{saved}", mode.name())
+        format!(
+            "  mode: {}: {what}; a turn already running keeps its own{saved}",
+            mode.name()
+        )
     }
 
     /// Starts the task an /ask call routed (`ROUTE: <route>`): code turns go to the agent the owner talks to, sources
@@ -2401,22 +3312,33 @@ impl App {
             "edit" | "read" => {
                 let main = self.main;
                 match self.talk(main, line.clone(), line) {
-                    Ok(_) => self.say(format!("  → #{ask} is a task for the files here: {} takes it", main.name())),
+                    Ok(_) => self.say(format!(
+                        "  → #{ask} is a task for the files here: {} takes it",
+                        main.name()
+                    )),
                     Err(e) => self.say(format!("  → #{ask} is a task for {}: {e}", main.name())),
                 }
             }
             "research" => match self.s.research(&line) {
-                Ok(id) => self.say(format!("  → #{ask} is a task for live sources: started /research as #{id}")),
-                Err(e) => self.say(format!("  → #{ask} needs live sources, but /research did not start: {e}")),
+                Ok(id) => self.say(format!(
+                    "  → #{ask} is a task for live sources: started /research as #{id}"
+                )),
+                Err(e) => self.say(format!(
+                    "  → #{ask} needs live sources, but /research did not start: {e}"
+                )),
             },
             "review" => {
-                self.say(format!("  → #{ask} asks for a review: say what to review (Enter sends it)"));
+                self.say(format!(
+                    "  → #{ask} asks for a review: say what to review (Enter sends it)"
+                ));
                 if self.input.is_empty() {
                     self.input = "/review HEAD~1".chars().collect();
                     self.cursor = self.input.len();
                 }
             }
-            other => self.say(format!("  → #{ask} came back as route `{other}`, which Ringo does not know; nothing started")),
+            other => self.say(format!(
+                "  → #{ask} came back as route `{other}`, which Ringo does not know; nothing started"
+            )),
         }
     }
 
@@ -2435,26 +3357,40 @@ impl App {
         if self.s.separate {
             return Err("the agents work separately here, so none hears the others: /together first".into());
         }
-        let mut order: Vec<Agent> = if named.is_empty() { self.agents.iter().copied().filter(|a| a.spec().read).collect() } else { Vec::new() };
+        let mut order: Vec<Agent> = if named.is_empty() {
+            self.agents.iter().copied().filter(|a| a.spec().read).collect()
+        } else {
+            Vec::new()
+        };
         for agent in named {
             if !self.agents.contains(&agent) {
                 return Err(format!("{} is not set up here; /setup adds it", agent.name()));
             }
             if !agent.spec().read {
-                return Err(format!("{0} works only in its own copy of the folder, where it hears no one: a talk is for agents \
-                                    that work here", agent.name()));
+                return Err(format!(
+                    "{0} works only in its own copy of the folder, where it hears no one: a talk is for agents \
+                                    that work here",
+                    agent.name()
+                ));
             }
             if !order.contains(&agent) {
                 order.push(agent);
             }
         }
         if order.len() < 2 {
-            return Err(format!("a talk takes two agents that work in this folder, and here there is {}: /setup adds another, \
+            return Err(format!(
+                "a talk takes two agents that work in this folder, and here there is {}: /setup adds another, \
                                 /agent add makes a specialist of your own",
-                               order.first().map_or("none".to_string(), |a| format!("only {}", a.name()))));
+                order
+                    .first()
+                    .map_or("none".to_string(), |a| format!("only {}", a.name()))
+            ));
         }
         if topic.is_empty() && !order.iter().any(|a| self.s.has_conversation(*a)) {
-            return Err("say what they should talk over: /discuss TOPIC (alone, it is the last turn, and there is none yet)".into());
+            return Err(
+                "say what they should talk over: /discuss TOPIC (alone, it is the last turn, and there is none yet)"
+                    .into(),
+            );
         }
         // The agent the owner talks to opens a topic. With none it is the last turn they talk over, which that
         // agent took, so the others answer it first.
@@ -2467,25 +3403,44 @@ impl App {
         order.rotate_left(opens);
         let first = order[0];
         if self.must_wait(first) {
-            return Err(format!("{} is at work here: the talk can start when its turn ends (Esc stops it)", first.name()));
+            return Err(format!(
+                "{} is at work here: the talk can start when its turn ends (Esc stops it)",
+                first.name()
+            ));
         }
         let names: Vec<&str> = order.iter().map(|a| a.name()).collect();
         let others = listed(&names[1..]);
         // Said outright that the replies are carried: asked only to "talk it over with codex", Claude went looking
         // for a way to run Codex itself (live, 11/10: 1:46 and 155k tokens for two turns, and no view of its own).
         let prompt = match topic.is_empty() {
-            false => format!("I want you and {others} to talk this over; I am reading along: {topic}\n\n{TALK_RELAY} You \
+            false => format!(
+                "I want you and {others} to talk this over; I am reading along: {topic}\n\n{TALK_RELAY} You \
                               speak first. Say what you think and what you would do, in a few short paragraphs. Look at the \
-                              files if it helps; change nothing."),
-            true => format!("I want you and {others} to talk the last turn above over; I am reading along.\n\n{TALK_RELAY} \
+                              files if it helps; change nothing."
+            ),
+            true => format!(
+                "I want you and {others} to talk the last turn above over; I am reading along.\n\n{TALK_RELAY} \
                              You speak first. Say where you agree with it, where you differ and why, and what you would do, \
-                             in a few short paragraphs. Look at the files if it helps; change nothing."),
+                             in a few short paragraphs. Look at the files if it helps; change nothing."
+            ),
         };
         let job = self.talk_turn(first, &prompt)?;
         let limit = order.len() * TALK_ROUNDS;
-        self.talking = Some(Talk { order, at: 0, job, jobs: vec![job], limit, passes: 0, said: Vec::new(), started: Instant::now() });
-        Ok(Some(format!("  {} talk it over, one at a time, looking but not touching · at most {TALK_ROUNDS} turns each · a line \
-                         of yours joins in · Esc stops them", listed(&names))))
+        self.talking = Some(Talk {
+            order,
+            at: 0,
+            job,
+            jobs: vec![job],
+            limit,
+            passes: 0,
+            said: Vec::new(),
+            started: Instant::now(),
+        });
+        Ok(Some(format!(
+            "  {} talk it over, one at a time, looking but not touching · at most {TALK_ROUNDS} turns each · a line \
+                         of yours joins in · Esc stops them",
+            listed(&names)
+        )))
     }
 
     /// One turn of the agents' talk: in read mode whatever the session's (a running turn keeps its own), its reply
@@ -2493,7 +3448,10 @@ impl App {
     fn talk_turn(&mut self, agent: Agent, prompt: &str) -> Result<usize, String> {
         let prompt = self.s.expand(prompt)?;
         // in a talk the agents already hear each other: no turn of it asks another on the side
-        let (mode, peers) = (std::mem::replace(&mut self.s.mode, Mode::Read), std::mem::take(&mut self.s.peers));
+        let (mode, peers) = (
+            std::mem::replace(&mut self.s.mode, Mode::Read),
+            std::mem::take(&mut self.s.peers),
+        );
         let started = self.s.launch_agent(agent, false, &prompt);
         (self.s.mode, self.s.peers) = (mode, peers); // a turn already running keeps whom it may ask
         let id = started?;
@@ -2509,13 +3467,23 @@ impl App {
         let Some(mut talk) = self.talking.take() else { return };
         let job = &self.s.jobs[id - 1];
         let (done, speaker) = (job.status == Status::Done, talk.order[talk.at]);
-        talk.passes = if done && agreed(&job.reply()) { talk.passes + 1 } else { 0 };
+        talk.passes = if done && agreed(&job.reply()) {
+            talk.passes + 1
+        } else {
+            0
+        };
         let rounds = talk.limit / talk.order.len();
         let mut over = match &job.status {
             Status::Done if !talk.said.is_empty() => None, // the owner spoke: the next one answers them
             Status::Done if talk.passes + 1 >= talk.order.len() => Some("no one has more to add".to_string()),
-            Status::Done if talk.jobs.len() >= talk.limit =>
-                Some(format!("each has spoken {}", match rounds { 1 => "once".into(), 2 => "twice".into(), n => format!("{n} times") })),
+            Status::Done if talk.jobs.len() >= talk.limit => Some(format!(
+                "each has spoken {}",
+                match rounds {
+                    1 => "once".into(),
+                    2 => "twice".into(),
+                    n => format!("{n} times"),
+                }
+            )),
             Status::Done => None,
             Status::Cancelled => Some("stopped".into()),
             _ => Some(format!("{}'s turn failed", speaker.name())),
@@ -2525,11 +3493,18 @@ impl App {
             let next = talk.order[talk.at];
             let others: Vec<&str> = talk.order.iter().filter(|a| **a != next).map(|a| a.name()).collect();
             let said = std::mem::take(&mut talk.said);
-            let adds = if said.is_empty() { String::new() } else { format!("I add: {}\n\n", said.join("\n")) };
-            let prompt = format!("{adds}Go on with the talk: answer what {} said above{}. Write only your own part: where \
+            let adds = if said.is_empty() {
+                String::new()
+            } else {
+                format!("I add: {}\n\n", said.join("\n"))
+            };
+            let prompt = format!(
+                "{adds}Go on with the talk: answer what {} said above{}. Write only your own part: where \
                                   you agree, where you differ and why, what you would do, in a few short paragraphs; change \
-                                  nothing. If you have nothing to add, reply with the one word AGREED.", listed(&others),
-                                 if said.is_empty() { "" } else { ", and what I add" });
+                                  nothing. If you have nothing to add, reply with the one word AGREED.",
+                listed(&others),
+                if said.is_empty() { "" } else { ", and what I add" }
+            );
             let started = match self.must_wait(next) {
                 true => Err(format!("{} is at work on something else", next.name())),
                 false => self.talk_turn(next, &prompt),
@@ -2551,19 +3526,35 @@ impl App {
         };
         let t = self.theme;
         let tokens: u64 = talk.jobs.iter().map(|id| self.s.jobs[id - 1].tokens_so_far()).sum();
-        let turns = match talk.jobs.len() { 1 => "1 turn".to_string(), n => format!("{n} turns") };
+        let turns = match talk.jobs.len() {
+            1 => "1 turn".to_string(),
+            n => format!("{n} turns"),
+        };
         self.gap();
-        self.out.push(Out::Line(Line::from(vec![
-            Span::styled("── ", t.border), Span::styled(format!("the talk is over: {why}"), t.ok),
-            Span::styled(format!(" · {turns} · {} · {} tokens · /discuss goes on with it", fmt_age(talk.started.elapsed()),
-                                 fmt_tokens(tokens)), t.dim)]), 2));
+        self.out.push(Out::Line(
+            Line::from(vec![
+                Span::styled("── ", t.border),
+                Span::styled(format!("the talk is over: {why}"), t.ok),
+                Span::styled(
+                    format!(
+                        " · {turns} · {} · {} tokens · /discuss goes on with it",
+                        fmt_age(talk.started.elapsed()),
+                        fmt_tokens(tokens)
+                    ),
+                    t.dim,
+                ),
+            ]),
+            2,
+        ));
         self.last = 0;
     }
 
     /// A plain line of the owner's while the agents talk: the next one to speak hears it, and each may answer once
     /// more.
     fn join_talk(&mut self, line: String) -> String {
-        let Some(talk) = &mut self.talking else { return String::new() };
+        let Some(talk) = &mut self.talking else {
+            return String::new();
+        };
         talk.said.push(line);
         talk.limit = talk.limit.max(talk.jobs.len() + talk.order.len());
         let next = talk.order[(talk.at + 1) % talk.order.len()];
@@ -2576,14 +3567,23 @@ impl App {
         if !agent.spec().read {
             let expanded = self.s.expand(&task)?;
             let id = self.s.launch_agent(agent, true, &expanded)?;
-            return Ok(Some(format!("  #{id}: {} works only in its own copy; /apply {id} keeps its change", agent.name())));
+            return Ok(Some(format!(
+                "  #{id}: {} works only in its own copy; /apply {id} keeps its change",
+                agent.name()
+            )));
         }
         if self.must_wait(agent) {
             // A line for the agent working here goes into its turn, which reads it at its next step, as Claude Code
             // and Codex take a message typed while they work. Behind a line already waiting for it, or for a turn
             // that cannot take one (agy, /compact), it waits for the next turn.
-            let working = self.s.busy_for(agent).filter(|&id| self.s.jobs[id - 1].kind == Kind::Agent { agent, write: false });
-            if let Some(id) = working && task != "/compact" && !self.queue.iter().any(|(a, ..)| *a == agent) {
+            let working = self
+                .s
+                .busy_for(agent)
+                .filter(|&id| self.s.jobs[id - 1].kind == Kind::Agent { agent, write: false });
+            if let Some(id) = working
+                && task != "/compact"
+                && !self.queue.iter().any(|(a, ..)| *a == agent)
+            {
                 let expanded = self.s.expand(&task)?;
                 if self.s.steer(id, &expanded) {
                     self.echo(&line);
@@ -2599,8 +3599,11 @@ impl App {
     /// Whether `agent`'s turn in this folder has to wait: one of its own runs here, a line of its own waits before
     /// it, every job slot is taken, or an agent update holds the session. Other agents' turns do not hold it.
     fn must_wait(&self, agent: Agent) -> bool {
-        self.s.busy_for(agent).is_some() || self.queue.iter().any(|(a, ..)| *a == agent)
-            || self.s.running() >= self.s.max_jobs || self.s.hold.is_some() || self.checking.is_some()
+        self.s.busy_for(agent).is_some()
+            || self.queue.iter().any(|(a, ..)| *a == agent)
+            || self.s.running() >= self.s.max_jobs
+            || self.s.hold.is_some()
+            || self.checking.is_some()
     }
 
     /// Starts the oldest waiting line whose agent is free (each agent's lines go in order); true when it did.
@@ -2612,10 +3615,13 @@ impl App {
             let agent = self.queue[i].0;
             self.s.busy_for(agent).is_none() && !self.queue.iter().take(i).any(|(a, ..)| *a == agent)
         });
-        let Some((agent, task, line)) = free.and_then(|i| self.queue.remove(i)) else { return false };
+        let Some((agent, task, line)) = free.and_then(|i| self.queue.remove(i)) else {
+            return false;
+        };
         let revision = self.revision.as_deref() == Some(task.as_str());
-        if !revision {
-            self.echo(&line); // the revision is Ringo's, said by after_end, not the owner's
+        let auto_retry = self.auto_retry.as_deref() == Some(task.as_str());
+        if !revision && !auto_retry {
+            self.echo(&line); // the revision and auto-retry are Ringo's, said by after_end, not the owner's
         }
         match self.turn(agent, &task) {
             Ok(_) if revision => self.revision_id = Some(self.s.jobs.len()), // its handoff is the review shown above
@@ -2625,6 +3631,9 @@ impl App {
         }
         if revision {
             self.revision = None;
+        }
+        if auto_retry {
+            self.auto_retry = None;
         }
         true
     }
@@ -2653,12 +3662,17 @@ impl App {
         let job = &self.s.jobs[id - 1];
         // From the home folder, a turn whose edits all went to one project points there, once (11/03: a whole project
         // was built from the home folder, past the opening line that says to start in the project)
-        if self.s.at_home && !self.pointed && matches!(job.kind, Kind::Agent { write: false, .. })
-            && let Some(project) = one_project(&self.s.repo, &job.touched) {
+        if self.s.at_home
+            && !self.pointed
+            && matches!(job.kind, Kind::Agent { write: false, .. })
+            && let Some(project) = one_project(&self.s.repo, &job.touched)
+        {
             self.pointed = true;
             let at = home_short(&project);
-            self.say(format!("  #{id}'s edits are all in {at}. Started there, /undo works and the project's own \
-                              instructions load: quit (Ctrl-C twice), then cd {at} && ringo"));
+            self.say(format!(
+                "  #{id}'s edits are all in {at}. Started there, /undo works and the project's own \
+                              instructions load: quit (Ctrl-C twice), then cd {at} && ringo"
+            ));
         }
         let job = &self.s.jobs[id - 1];
         if let Some((review, turn, agent)) = self.checking.filter(|(review, ..)| *review == id) {
@@ -2667,24 +3681,56 @@ impl App {
             match (&job.status, found) {
                 (Status::Done, 0) => self.say(format!("  ✓ review #{review} found no defects in #{turn}")),
                 (Status::Done, n) => {
-                    let task = format!("Ringo's review #{review} of your change in #{turn} found {n} defect{}. Fix the \
+                    let task = format!(
+                        "Ringo's review #{review} of your change in #{turn} found {n} defect{}. Fix the \
                                         ones that are real, here in this folder, and say for each what you did; if one \
-                                        is wrong, say why and leave it: {{#{review}}}", if n == 1 { "" } else { "s" });
-                    self.say(format!("  ultra: {} gets one turn to fix what review #{review} found", agent.name()));
+                                        is wrong, say why and leave it: {{#{review}}}",
+                        if n == 1 { "" } else { "s" }
+                    );
+                    self.say(format!(
+                        "  ultra: {} gets one turn to fix what review #{review} found",
+                        agent.name()
+                    ));
                     self.revision = Some(task.clone());
                     self.queue.push_front((agent, task.clone(), task));
                 }
-                _ => self.say(format!("  review #{review} did not finish, so #{turn}'s change stands unreviewed")),
+                _ => self.say(format!(
+                    "  review #{review} did not finish, so #{turn}'s change stands unreviewed"
+                )),
             }
             return;
         }
-        let (Kind::Agent { agent, write: false }, Status::Done) = (&job.kind, &job.status) else { return };
+        // One-shot automatic recovery when a resumed read turn fails with zero work because the saved
+        // provider session could not continue (`start_over` already cleared it, so the retry starts fresh
+        // from Ringo's record and can never loop).
+        // A turn another agent asked for is not retried: its question would go in as the owner's, and the asker has
+        // already been told it failed.
+        if job.retry_fresh
+            && let Kind::Agent { agent, write: false } = job.kind
+            && job.title_full.trim() != "/compact"
+            && job.asked_by.is_none()
+            && self.auto_retry.is_none()
+        {
+            let task = job.title_full.clone();
+            self.say(format!(
+                "  retrying #{id} on a fresh {} session from Ringo's record",
+                agent.name()
+            ));
+            self.auto_retry = Some(task.clone());
+            self.queue.push_front((agent, task.clone(), task));
+            return;
+        }
+        let (Kind::Agent { agent, write: false }, Status::Done) = (&job.kind, &job.status) else {
+            return;
+        };
         let agent = *agent;
         if job.tier != Tier::Ultra || job.changed.is_empty() || self.revision_id == Some(id) {
             return;
         }
         if let Some((review, ..)) = self.checking {
-            self.say(format!("  ultra: #{id} ended while review #{review} runs; /review #{id} checks it"));
+            self.say(format!(
+                "  ultra: #{id} ended while review #{review} runs; /review #{id} checks it"
+            ));
             return;
         }
         self.quota_done();
@@ -2701,11 +3747,65 @@ impl App {
         match self.s.review_job(id, &backend) {
             Ok(review) => {
                 self.checking = Some((review, id, agent));
-                let on = if why.is_empty() { String::new() } else { format!(" on {backend}, since {why}") };
-                self.say(format!("  ultra: Ringo reviews #{id}'s change as #{review}{on}; lines you send wait for it (Esc stops it)"));
+                let on = if why.is_empty() {
+                    String::new()
+                } else {
+                    format!(" on {backend}, since {why}")
+                };
+                self.say(format!(
+                    "  ultra: Ringo reviews #{id}'s change as #{review}{on}; lines you send wait for it (Esc stops it)"
+                ));
             }
             Err(e) => self.say(format!("  ultra: no review of #{id}: {e}")),
         }
+    }
+
+    /// `/compaction` alone: the rule in use, where it came from, and the choices.
+    fn compaction_text(&self) -> String {
+        use ringo_cli::context_policy::{Compaction, fmt_window};
+        let current = self.s.compaction();
+        let others: Vec<String> = [Compaction::Adaptive]
+            .into_iter()
+            .chain(Compaction::WINDOWS.map(Compaction::Window))
+            .chain([Compaction::Off])
+            .filter(|c| Some(*c) != current)
+            .map(Compaction::name)
+            .collect();
+        format!(
+            "  compaction: {}\n  also: {} (or any window from {} to {}, such as 300k)",
+            self.s.compaction_line(),
+            others.join(", "),
+            fmt_window(Compaction::MIN),
+            fmt_window(Compaction::MAX)
+        )
+    }
+
+    /// `/compaction CHOICE`: the rule for the turns started from now on (a running turn keeps its own), saved for the
+    /// next shell. RINGO_CONTEXT, when set, still decides how a new shell starts.
+    fn set_compaction(&mut self, choice: ringo_cli::context_policy::Compaction) -> String {
+        use ringo_cli::context_policy::Compaction;
+        self.s.set_compaction(choice);
+        let saved = crate::theme::set_setting("compaction", serde_json::json!(choice.name()))
+            .err()
+            .map_or(String::new(), |e| format!(" (not saved: {e})"));
+        let mut text = format!(
+            "  compaction: {}; a turn already running keeps its own{saved}",
+            self.s.compaction_line()
+        );
+        if let Compaction::Window(w) = choice
+            && w > Compaction::MIN
+        {
+            text.push_str(
+                "\n  a window past a model's own is capped by its agent: Claude's 1m needs a long-context model \
+                 (/model opus[1m], for one)",
+            );
+        }
+        if let Some(env) = std::env::var("RINGO_CONTEXT").ok().filter(|v| !v.trim().is_empty()) {
+            text.push_str(&format!(
+                "\n  RINGO_CONTEXT={env} is set, so a new shell starts with that instead"
+            ));
+        }
+        text
     }
 
     /// `/tier`: the effort the turns started from now on run at; it lasts for this session.
@@ -2715,13 +3815,22 @@ impl App {
             Tier::Quick => "agents think less (low effort): fewer tokens, for small or plain tasks",
             Tier::Standard => "each agent's own default",
             Tier::Deep => "agents think more (xhigh effort): slower, and more tokens",
-            Tier::Ultra => "xhigh effort, then Ringo reviews each change made here (one call, about 70k tokens, on \
+            Tier::Ultra => {
+                "xhigh effort, then Ringo reviews each change made here (one call, about 70k tokens, on \
                             Codex or, when its plan is out, Claude) and the agent gets one turn to fix what the review \
-                            finds",
+                            finds"
+            }
         };
-        let mut text = format!("  tier: {}: {what}; for this session (Ringo starts in standard)", tier.name());
-        if tier == Tier::Ultra && let Some(why) = &self.s.no_undo {
-            text.push_str(&format!("\n  here Ringo cannot see what a turn changes ({why}), so there is nothing to review"));
+        let mut text = format!(
+            "  tier: {}: {what}; for this session (Ringo starts in standard)",
+            tier.name()
+        );
+        if tier == Tier::Ultra
+            && let Some(why) = &self.s.no_undo
+        {
+            text.push_str(&format!(
+                "\n  here Ringo cannot see what a turn changes ({why}), so there is nothing to review"
+            ));
         }
         text
     }
@@ -2733,7 +3842,10 @@ impl App {
         use std::collections::BTreeMap;
         let mut session: BTreeMap<String, u64> = BTreeMap::new();
         for job in &self.s.jobs {
-            let who = match job.kind { Kind::Agent { agent, .. } => agent.name().to_string(), Kind::Ringo { .. } => "ringo".into() };
+            let who = match job.kind {
+                Kind::Agent { agent, .. } => agent.name().to_string(),
+                Kind::Ringo { .. } => "ringo".into(),
+            };
             *session.entry(who).or_default() += job.tokens_so_far();
         }
         let sums = |m: BTreeMap<String, ringo_cli::parse::Tokens>| -> BTreeMap<String, u64> {
@@ -2742,9 +3854,14 @@ impl App {
         let (mut windows, first) = self.s.used_windows(&[86_400, 7 * 86_400]);
         let week = sums(windows.pop().expect("the week's window"));
         let day = sums(windows.pop().expect("the day's window"));
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let kept = match first {
-            Some(at) if now.saturating_sub(at) < 7 * 86_400 => format!(" (Ringo has kept this record for {})", fmt_until(now - at)),
+            Some(at) if now.saturating_sub(at) < 7 * 86_400 => {
+                format!(" (Ringo has kept this record for {})", fmt_until(now - at))
+            }
             Some(_) => String::new(),
             None => " (Ringo keeps this record from now on)".into(),
         };
@@ -2756,10 +3873,21 @@ impl App {
             n => format!("{kept} · {n} unreadable row{} skipped", if n == 1 { "" } else { "s" }),
         };
         self.gap();
-        self.out.push(Out::Line(Line::from(vec![
-            Span::styled("  tokens through Ringo", t.title.add_modifier(Modifier::BOLD)),
-            Span::styled(format!(" · this session {} · last 24 hours {} · last 7 days {}{kept}", total(&session),
-                                 total(&day), total(&week)), t.dim)]), 4));
+        self.out.push(Out::Line(
+            Line::from(vec![
+                Span::styled("  tokens through Ringo", t.title.add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!(
+                        " · this session {} · last 24 hours {} · last 7 days {}{kept}",
+                        total(&session),
+                        total(&day),
+                        total(&week)
+                    ),
+                    t.dim,
+                ),
+            ]),
+            4,
+        ));
         // a gauge an agent: its share of the week's tokens, in its own colour
         let mut names: Vec<String> = self.agents.iter().map(|a| a.name().to_string()).collect();
         for name in week.keys().chain(session.keys()) {
@@ -2771,57 +3899,120 @@ impl App {
         let pad = names.iter().map(|n| cols(n)).max().unwrap_or(0);
         for name in &names {
             let got = |m: &BTreeMap<String, u64>| m.get(name).copied().unwrap_or(0);
-            let fill = self.agents.iter().find(|a| a.name() == name.as_str()).map(|a| self.agent_style(*a)).unwrap_or(t.ringo);
-            self.out.push(Out::Meter { label: name.clone(), pad, percent: got(&week) as f64 * 100.0 / all as f64,
-                                       value: fmt_tokens(got(&week)), fill: Some(fill),
-                                       note: format!("in 7 days · {} in 24 hours · {} this session", fmt_tokens(got(&day)),
-                                                     fmt_tokens(got(&session))) });
+            let fill = self
+                .agents
+                .iter()
+                .find(|a| a.name() == name.as_str())
+                .map(|a| self.agent_style(*a))
+                .unwrap_or(t.ringo);
+            self.out.push(Out::Meter {
+                label: name.clone(),
+                pad,
+                percent: got(&week) as f64 * 100.0 / all as f64,
+                value: fmt_tokens(got(&week)),
+                fill: Some(fill),
+                note: format!(
+                    "in 7 days · {} in 24 hours · {} this session",
+                    fmt_tokens(got(&day)),
+                    fmt_tokens(got(&session))
+                ),
+            });
         }
         let ttft = self.s.ttft_summary(7 * 86_400);
         if !ttft.is_empty() {
-            let parts: Vec<String> = ttft.iter().map(|(name, (p50, p95, n))| {
-                format!("{name} p50 {} / p95 {} ({n})", fmt_ttft(Duration::from_millis(*p50)), fmt_ttft(Duration::from_millis(*p95)))
-            }).collect();
-            self.out.push(Out::Line(Line::from(vec![
-                Span::styled("  first token (7d)", t.title.add_modifier(Modifier::BOLD)),
-                Span::styled(format!(" · {}", parts.join(" · ")), t.dim),
-            ]), 4));
+            let parts: Vec<String> = ttft
+                .iter()
+                .map(|(name, (p50, p95, n))| {
+                    format!(
+                        "{name} p50 {} / p95 {} ({n})",
+                        fmt_ttft(Duration::from_millis(*p50)),
+                        fmt_ttft(Duration::from_millis(*p95))
+                    )
+                })
+                .collect();
+            self.out.push(Out::Line(
+                Line::from(vec![
+                    Span::styled("  first token (7d)", t.title.add_modifier(Modifier::BOLD)),
+                    Span::styled(format!(" · {}", parts.join(" · ")), t.dim),
+                ]),
+                4,
+            ));
         }
         if self.s.compactions > 0 {
             let s = if self.s.compactions == 1 { "" } else { "s" };
-            self.out.push(Out::Line(Line::from(vec![
-                Span::styled("  ringo savings", t.ok.add_modifier(Modifier::BOLD)),
-                Span::styled(format!(" · ~{} context tokens shed across {} handoff{s} (0 model calls)",
-                                     fmt_tokens(self.s.context_saved), self.s.compactions), t.dim),
-            ]), 4));
+            self.out.push(Out::Line(
+                Line::from(vec![
+                    Span::styled("  ringo savings", t.ok.add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!(
+                            " · ~{} context tokens shed across {} handoff{s} (0 model calls)",
+                            fmt_tokens(self.s.context_saved),
+                            self.s.compactions
+                        ),
+                        t.dim,
+                    ),
+                ]),
+                4,
+            ));
         }
         // a limit a turn ran into in the last day, from Ringo's record: which, how long ago, and when it starts over
         for (name, kind, at, resets) in self.s.limits_hit_since(86_400) {
             let style = Agent::from_name(&name).map(|a| self.agent_style(a)).unwrap_or(t.ringo);
-            let what = match kind.as_str() { "usage" => "its usage limit", "rate" => "a rate limit", _ => "an overloaded provider" };
+            let what = match kind.as_str() {
+                "usage" => "its usage limit",
+                "rate" => "a rate limit",
+                _ => "an overloaded provider",
+            };
             let ends = match resets {
-                Some(r) if r > now => format!(" · starts over at {}", ringo_cli::limits::fmt_reset(r, now, ringo_cli::limits::local_offset(now))),
+                Some(r) if r > now => format!(
+                    " · starts over at {}",
+                    ringo_cli::limits::fmt_reset(r, now, ringo_cli::limits::local_offset(now))
+                ),
                 Some(_) => " · has started over".to_string(),
                 None => String::new(),
             };
-            self.out.push(agent_head(&name, style, &format!(" hit {what} {} ago{ends}", fmt_until(now.saturating_sub(at))), &t));
+            self.out.push(agent_head(
+                &name,
+                style,
+                &format!(" hit {what} {} ago{ends}", fmt_until(now.saturating_sub(at))),
+                &t,
+            ));
         }
         let asked = self.plan_agents();
-        let others: Vec<Agent> = self.agents.iter().copied().filter(|a| self.s.installed(*a) && !asked.contains(a)).collect();
+        let others: Vec<Agent> = self
+            .agents
+            .iter()
+            .copied()
+            .filter(|a| self.s.installed(*a) && !asked.contains(a))
+            .collect();
         for agent in others {
-            self.out.push(agent_head(agent.name(), self.agent_style(agent), " · its plan's limits cannot be read", &t));
+            self.out.push(agent_head(
+                agent.name(),
+                self.agent_style(agent),
+                " · its plan's limits cannot be read",
+                &t,
+            ));
         }
         if asked.is_empty() {
             return None;
         }
         self.read_limits(&asked, true);
-        Some(format!("  asking {} for your plan's limits…", asked.iter().map(|a| a.name()).collect::<Vec<_>>().join(" and ")))
+        Some(format!(
+            "  asking {} for your plan's limits…",
+            asked.iter().map(|a| a.name()).collect::<Vec<_>>().join(" and ")
+        ))
     }
 
     /// The agents set up here whose plan's limits can be read: Claude's and Codex's.
     fn plan_agents(&self) -> Vec<Agent> {
-        let mut agents: Vec<Agent> = self.agents.iter().copied()
-            .filter(|a| matches!(a.spec().adapter, ringo_cli::Adapter::Claude | ringo_cli::Adapter::Codex) && self.s.installed(*a))
+        let mut agents: Vec<Agent> = self
+            .agents
+            .iter()
+            .copied()
+            .filter(|a| {
+                matches!(a.spec().adapter, ringo_cli::Adapter::Claude | ringo_cli::Adapter::Codex)
+                    && self.s.installed(*a)
+            })
             .collect();
         // a specialist of the owner's runs on the plan of the agent it is made from: one read, one gauge, under
         // that agent's name
@@ -2838,21 +4029,36 @@ impl App {
 
     /// The agent files Claude Code would find from here: this folder's, then the owner's own.
     fn claude_agent_files(&self) -> Vec<PathBuf> {
-        [self.s.repo.join(".claude/agents"), self.s.home.join(".claude/agents")].iter().flat_map(|dir| {
-            let mut found: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "md") && p.is_file()).collect();
-            found.sort();
-            found
-        }).collect()
+        [self.s.repo.join(".claude/agents"), self.s.home.join(".claude/agents")]
+            .iter()
+            .flat_map(|dir| {
+                let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "md") && p.is_file())
+                    .collect();
+                found.sort();
+                found
+            })
+            .collect()
     }
 
     /// /agent: the owner's own agents, then the agents they made for Claude Code that are not agents here yet.
     fn own_agents(&mut self) {
         let t = self.theme;
         self.gap();
-        self.out.push(Out::Line(Line::from(vec![
-            Span::styled("  your own agents", t.title.add_modifier(Modifier::BOLD)),
-            Span::styled(" · /agent add NAME FILE makes one · /agent remove NAME takes one away", t.dim)]), 4));
+        self.out.push(Out::Line(
+            Line::from(vec![
+                Span::styled("  your own agents", t.title.add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " · /agent add NAME FILE makes one · /agent remove NAME takes one away",
+                    t.dim,
+                ),
+            ]),
+            4,
+        ));
         let own: Vec<Agent> = Agent::all().into_iter().filter(|a| a.spec().custom).collect();
         let pad = own.iter().map(|a| cols(a.name())).max().unwrap_or(0);
         let mut used = Vec::new();
@@ -2869,57 +4075,108 @@ impl App {
                     let file = ringo_cli::home_path(file);
                     used.push(file.canonicalize().unwrap_or_else(|_| file.clone()));
                     let chars = String::from_utf8_lossy(&text).chars().count();
-                    format!("on {on} · {} · {chars} characters, about {} tokens more on each of its calls{}", home_short(&file),
-                            fmt_tokens(text.len() as u64 / 4),
-                            if spec.skills { " · with your Claude Code skills" } else { "" })
+                    format!(
+                        "on {on} · {} · {chars} characters, about {} tokens more on each of its calls{}",
+                        home_short(&file),
+                        fmt_tokens(text.len() as u64 / 4),
+                        if spec.skills {
+                            " · with your Claude Code skills"
+                        } else {
+                            ""
+                        }
+                    )
                 }
                 (Some(_), Err(e)) => format!("on {on} · {e}"),
                 _ => format!("on {on} · no instructions of its own"),
             };
-            let here = if self.agents.contains(agent) { "" } else { " · not set up here (/setup)" };
-            self.out.push(Out::Line(Line::from(vec![
-                Span::raw("    "), Span::styled(format!("{:<pad$}", agent.name()), self.agent_style(*agent)),
-                Span::styled(format!("  {what}{here}"), t.dim)]), 6 + pad));
+            let here = if self.agents.contains(agent) {
+                ""
+            } else {
+                " · not set up here (/setup)"
+            };
+            self.out.push(Out::Line(
+                Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(format!("{:<pad$}", agent.name()), self.agent_style(*agent)),
+                    Span::styled(format!("  {what}{here}"), t.dim),
+                ]),
+                6 + pad,
+            ));
         }
-        let found: Vec<PathBuf> = self.claude_agent_files().into_iter()
-            .filter(|p| !used.contains(&p.canonicalize().unwrap_or_else(|_| p.clone()))).collect();
+        let found: Vec<PathBuf> = self
+            .claude_agent_files()
+            .into_iter()
+            .filter(|p| !used.contains(&p.canonicalize().unwrap_or_else(|_| p.clone())))
+            .collect();
         if own.is_empty() {
             self.out.push(Out::text("    none yet. A specialist is a file of instructions: what it knows and how it works. /agent add \
                                      NAME FILE makes it an agent here, on claude (or on codex: add the word), and @NAME talks to it"));
         }
         if !found.is_empty() {
-            self.out.push(Out::Line(Line::styled("  made for Claude Code, and not agents here yet", t.dim), 4));
+            self.out.push(Out::Line(
+                Line::styled("  made for Claude Code, and not agents here yet", t.dim),
+                4,
+            ));
             for file in found {
-                let name = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                self.out.push(Out::Line(Line::from(vec![
-                    Span::raw(format!("    {name}")),
-                    Span::styled(format!("  {} · /agent add {name}", home_short(&file)), t.dim)]), 6));
+                let name = file
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.out.push(Out::Line(
+                    Line::from(vec![
+                        Span::raw(format!("    {name}")),
+                        Span::styled(format!("  {} · /agent add {name}", home_short(&file)), t.dim),
+                    ]),
+                    6,
+                ));
             }
         }
         self.last = 0;
     }
 
     /// /agent add: a specialist of the owner's, made from a file of instructions and an agent set up here.
-    fn add_own_agent(&mut self, name: String, file: Option<String>, base: Option<String>, skills: bool) -> Result<String, String> {
+    fn add_own_agent(
+        &mut self,
+        name: String,
+        file: Option<String>,
+        base: Option<String>,
+        skills: bool,
+    ) -> Result<String, String> {
         use ringo_cli::Adapter;
         if !ringo_cli::valid_name(&name) || name == "all" {
-            return Err(format!("`{name}` cannot be an agent's name: use letters, digits, - _ or ."));
+            return Err(format!(
+                "`{name}` cannot be an agent's name: use letters, digits, - _ or ."
+            ));
         }
         if let Some(taken) = Agent::from_name(&name) {
             return Err(match taken.spec().custom {
-                true => format!("you already have an agent called {name}: /agent remove {name} and then /restart free the name"),
+                true => format!(
+                    "you already have an agent called {name}: /agent remove {name} and then /restart free the name"
+                ),
                 false => format!("{name} is one of Ringo's own agents: give yours another name"),
             });
         }
-        let runs = |a: &Agent| matches!(a.spec().adapter, Adapter::Claude | Adapter::Codex) && a.spec().instructions.is_none();
+        let runs =
+            |a: &Agent| matches!(a.spec().adapter, Adapter::Claude | Adapter::Codex) && a.spec().instructions.is_none();
         let base = match base {
-            Some(b) => Agent::from_name(&b).filter(|a| self.agents.contains(a) && runs(a))
-                .ok_or(format!("an agent of your own runs on claude or codex, set up here, and {b} is not one"))?,
-            None => self.agents.iter().copied().filter(runs).min_by_key(|a| a.spec().adapter != Adapter::Claude)
+            Some(b) => Agent::from_name(&b)
+                .filter(|a| self.agents.contains(a) && runs(a))
+                .ok_or(format!(
+                    "an agent of your own runs on claude or codex, set up here, and {b} is not one"
+                ))?,
+            None => self
+                .agents
+                .iter()
+                .copied()
+                .filter(runs)
+                .min_by_key(|a| a.spec().adapter != Adapter::Claude)
                 .ok_or("an agent of your own runs on claude or codex, and neither is set up here: /setup adds one")?,
         };
         if skills && base.spec().adapter != Adapter::Claude {
-            return Err(format!("skills are Claude Code's: on {} a specialist goes without them", base.name()));
+            return Err(format!(
+                "skills are Claude Code's: on {} a specialist goes without them",
+                base.name()
+            ));
         }
         // the file as given, else an agent made for Claude Code by that name (this folder's first, then the owner's)
         let wanted = file.unwrap_or_else(|| name.clone());
@@ -2930,12 +4187,21 @@ impl App {
         };
         let path = match given.is_file() {
             true => given,
-            false => self.claude_agent_files().into_iter().find(|p| p.file_stem().is_some_and(|s| s.to_string_lossy() == wanted))
-                .ok_or(format!("no instructions file `{wanted}`: give its path, or the name of an agent you made for Claude \
-                                Code (/agent lists the ones found)"))?,
+            false => self
+                .claude_agent_files()
+                .into_iter()
+                .find(|p| p.file_stem().is_some_and(|s| s.to_string_lossy() == wanted))
+                .ok_or(format!(
+                    "no instructions file `{wanted}`: give its path, or the name of an agent you made for Claude \
+                                Code (/agent lists the ones found)"
+                ))?,
         };
         let path = path.canonicalize().unwrap_or(path);
-        let adapter = if base.spec().adapter == Adapter::Claude { "claude" } else { "codex" };
+        let adapter = if base.spec().adapter == Adapter::Claude {
+            "claude"
+        } else {
+            "codex"
+        };
         let entry = serde_json::json!({"name": name, "adapter": adapter, "program": base.spec().program, "read": true,
                                        "company": format!("your own, on {}", base.name()), "login": base.spec().login,
                                        "instructions": path, "skills": skills});
@@ -2949,45 +4215,83 @@ impl App {
         });
         let lines = match (&file.model, offered, adapter) {
             (None, None, _) => String::new(),
-            (_, _, "codex") => ". Its file's model and tools lines are Claude Code's, and codex goes without them".into(),
-            (model, offered, _) => format!(". From its file: {}", [model.as_ref().map(|m| format!("it runs on {m} until /model names another")), offered]
-                .into_iter().flatten().collect::<Vec<_>>().join(", and ")),
+            (_, _, "codex") => {
+                ". Its file's model and tools lines are Claude Code's, and codex goes without them".into()
+            }
+            (model, offered, _) => format!(
+                ". From its file: {}",
+                [
+                    model
+                        .as_ref()
+                        .map(|m| format!("it runs on {m} until /model names another")),
+                    offered
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(", and ")
+            ),
         };
         let agent = ringo_cli::add_custom_agent(self.s.state(), entry)?;
         if let Some(program) = self.s.programs.get(&base).cloned() {
             self.s.programs.insert(agent, program);
         }
         self.agents.push(agent);
-        let saved = ringo_cli::save_agents_in(self.s.state(), &self.agents).err().map_or(String::new(), |e| format!(" (not saved: {e})"));
-        Ok(format!("  {name} is an agent here now{saved}: {} with {} as its standing instructions ({size} characters, about {} \
+        let saved = ringo_cli::save_agents_in(self.s.state(), &self.agents)
+            .err()
+            .map_or(String::new(), |e| format!(" (not saved: {e})"));
+        Ok(format!(
+            "  {name} is an agent here now{saved}: {} with {} as its standing instructions ({size} characters, about {} \
                     tokens more on each of its calls){}{lines}.\n  @{name} talks to it. It keeps a conversation of its own and hears \
                     what the others do, as they hear it. /model {name} NAME picks its model, an edit to the file is in its \
                     next turn, and /agent remove {name} takes it away",
-                   base.name(), home_short(&path), fmt_tokens(file.text.len() as u64 / 4),
-                   if skills { ", with your Claude Code skills, plugins and connectors loaded in its turns" } else { "" }))
+            base.name(),
+            home_short(&path),
+            fmt_tokens(file.text.len() as u64 / 4),
+            if skills {
+                ", with your Claude Code skills, plugins and connectors loaded in its turns"
+            } else {
+                ""
+            }
+        ))
     }
 
     /// /agent remove: the entry goes; the instructions file is the owner's and stays.
     fn remove_own_agent(&mut self, name: &str) -> Result<String, String> {
-        let agent = Agent::from_name(name).filter(|a| a.spec().custom)
+        let agent = Agent::from_name(name)
+            .filter(|a| a.spec().custom)
             .ok_or(format!("{name} is not an agent of your own (/agent lists them)"))?;
-        if let Some(job) = self.s.jobs.iter().find(|j| j.running() && matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent)) {
-            return Err(format!("{name}'s #{0} is still working: wait for it, or /kill {0}", job.id));
+        if let Some(job) = self
+            .s
+            .jobs
+            .iter()
+            .find(|j| j.running() && matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
+        {
+            return Err(format!(
+                "{name}'s #{0} is still working: wait for it, or /kill {0}",
+                job.id
+            ));
         }
         if self.talking.as_ref().is_some_and(|talk| talk.order.contains(&agent)) {
             return Err(format!("{name} is in the talk under way: Esc stops the talk first"));
         }
         if self.agents == [agent] {
-            return Err(format!("{name} is the only agent set up here: /setup adds another first"));
+            return Err(format!(
+                "{name} is the only agent set up here: /setup adds another first"
+            ));
         }
         ringo_cli::remove_custom_agent(self.s.state(), name)?;
         self.agents.retain(|a| *a != agent);
         self.queue.retain(|(a, ..)| *a != agent);
-        if self.main == agent && let Some(next) = self.agents.first() {
+        if self.main == agent
+            && let Some(next) = self.agents.first()
+        {
             self.main = *next;
         }
-        Ok(format!("  {name} is gone from Ringo; its instructions file is untouched. The name is free again once Ringo \
-                    restarts (/restart)"))
+        Ok(format!(
+            "  {name} is gone from Ringo; its instructions file is untouched. The name is free again once Ringo \
+                    restarts (/restart)"
+        ))
     }
 
     /// Reads each agent's plan in the background (about a second each; no model call); `said`: the answers go into
@@ -2995,7 +4299,10 @@ impl App {
     fn read_limits(&mut self, agents: &[Agent], said: bool) {
         for &agent in agents {
             let program = self.s.program(agent);
-            self.plans.push((said, std::thread::spawn(move || (agent, ringo_cli::plan(agent, &program)))));
+            self.plans.push((
+                said,
+                std::thread::spawn(move || (agent, ringo_cli::plan(agent, &program))),
+            ));
         }
         self.limits_at = Some(Instant::now());
     }
@@ -3011,13 +4318,19 @@ impl App {
             return Some("  the pipelines' release is still being checked; it reports here when done".into());
         }
         if self.s.hold.is_some() || self.s.running() > 0 || self.checking.is_some() {
-            return Some("  the pipelines' speed check waits until no job runs, so it does not share the machine \
-                         with one: /update then".into());
+            return Some(
+                "  the pipelines' speed check waits until no job runs, so it does not share the machine \
+                         with one: /update then"
+                    .into(),
+            );
         }
         self.s.hold = Some(CHECKING.into());
         self.releasing = Some(std::thread::spawn(|| crate::updates::check_release(true)));
-        Some("  checking the pipelines' release against this Ringo: an offline speed check, no model calls, up to \
-              3 minutes; jobs wait until it finishes".into())
+        Some(
+            "  checking the pipelines' release against this Ringo: an offline speed check, no model calls, up to \
+              3 minutes; jobs wait until it finishes"
+                .into(),
+        )
     }
 
     /// The pipelines' check or approval, once it has answered.
@@ -3056,7 +4369,9 @@ impl App {
 
     /// The plan reads that have answered: kept for the side panel, and as gauges in the conversation for /usage.
     fn plans_done(&mut self) -> bool {
-        let (done, running): (Vec<_>, Vec<_>) = std::mem::take(&mut self.plans).into_iter().partition(|(_, h)| h.is_finished());
+        let (done, running): (Vec<_>, Vec<_>) = std::mem::take(&mut self.plans)
+            .into_iter()
+            .partition(|(_, h)| h.is_finished());
         self.plans = running;
         for (said, handle) in done {
             let Ok((agent, result)) = handle.join() else { continue };
@@ -3066,10 +4381,18 @@ impl App {
             let (plan, why) = match result {
                 Ok(plan) => (Some(plan), None),
                 Err(e) => match (agent.spec().adapter, &self.s.claude_limits, &self.s.codex_limits) {
-                    (ringo_cli::Adapter::Claude, Some(info), _) => (Some(ringo_cli::claude_plan_from_event(info)),
-                        Some(format!("from this session's last claude turn; its own answer failed: {e}"))),
-                    (ringo_cli::Adapter::Codex, _, Some(snapshot)) => (Some(ringo_cli::codex_plan(&serde_json::json!({"rateLimits": snapshot}))),
-                        Some(format!("from this session's last codex turn; its own answer failed: {e}"))),
+                    (ringo_cli::Adapter::Claude, Some(info), _) => (
+                        Some(ringo_cli::claude_plan_from_event(info)),
+                        Some(format!(
+                            "from this session's last claude turn; its own answer failed: {e}"
+                        )),
+                    ),
+                    (ringo_cli::Adapter::Codex, _, Some(snapshot)) => (
+                        Some(ringo_cli::codex_plan(&serde_json::json!({"rateLimits": snapshot}))),
+                        Some(format!(
+                            "from this session's last codex turn; its own answer failed: {e}"
+                        )),
+                    ),
                     _ => (None, Some(e)),
                 },
             };
@@ -3091,7 +4414,12 @@ impl App {
                         self.out.push(Out::Line(Line::styled(format!("    {why}"), t.dim), 4));
                     }
                 }
-                (None, why) => self.out.push(agent_head(agent.name(), style, &format!(" · {}", why.unwrap_or_default()), &t)),
+                (None, why) => self.out.push(agent_head(
+                    agent.name(),
+                    style,
+                    &format!(" · {}", why.unwrap_or_default()),
+                    &t,
+                )),
             }
             self.last = 0;
         }
@@ -3103,16 +4431,29 @@ impl App {
     fn models_of(&self, agent: Agent) -> Vec<(String, String)> {
         let mut models: Vec<(String, String)> = match agent.spec().adapter {
             ringo_cli::Adapter::Claude => CLAUDE_MODELS.iter().map(|m| (m.to_string(), String::new())).collect(),
-            _ => self.offered.iter().map(|m| (m.name.clone(), match m.default {
-                true => format!("its default · {}", m.what),
-                false => m.what.clone(),
-            })).collect(),
+            _ => self
+                .offered
+                .iter()
+                .map(|m| {
+                    (
+                        m.name.clone(),
+                        match m.default {
+                            true => format!("its default · {}", m.what),
+                            false => m.what.clone(),
+                        },
+                    )
+                })
+                .collect(),
         };
         models.insert(0, ("default".into(), "its own default".into()));
         let now = self.s.models.get(&agent).map_or("default", String::as_str);
         for (name, what) in &mut models {
             if name == now {
-                *what = if what.is_empty() { "← now".into() } else { format!("← now · {what}") };
+                *what = if what.is_empty() {
+                    "← now".into()
+                } else {
+                    format!("← now · {what}")
+                };
             }
         }
         models
@@ -3122,18 +4463,30 @@ impl App {
     /// talks to before any other; `default`, or a name Ringo cannot place, is for the agent the owner talks to.
     fn model_owner(&self, model: &str) -> Result<Agent, String> {
         use ringo_cli::Adapter::{Claude, Codex};
-        let takers: Vec<Agent> = self.agents.iter().copied().filter(|a| ringo_cli::takes_model(*a)).collect();
-        let first = |adapter| std::iter::once(self.main).chain(takers.iter().copied())
-            .find(|a| takers.contains(a) && a.spec().adapter == adapter);
+        let takers: Vec<Agent> = self
+            .agents
+            .iter()
+            .copied()
+            .filter(|a| ringo_cli::takes_model(*a))
+            .collect();
+        let first = |adapter| {
+            std::iter::once(self.main)
+                .chain(takers.iter().copied())
+                .find(|a| takers.contains(a) && a.spec().adapter == adapter)
+        };
         let kind = match model {
             m if CLAUDE_MODELS.contains(&m) || m.starts_with("claude") => Some(Claude),
-            m if self.offered.iter().any(|o| o.name == m) || m.starts_with("gpt") || m.starts_with("codex") => Some(Codex),
+            m if self.offered.iter().any(|o| o.name == m) || m.starts_with("gpt") || m.starts_with("codex") => {
+                Some(Codex)
+            }
             _ => None,
         };
         match (kind, &takers[..]) {
             (_, []) => Err("no agent set up here takes a model from Ringo".into()),
-            (Some(adapter), _) => first(adapter).ok_or(format!("{model} is a model for {}, which is not set up here; /setup adds it",
-                                                               if adapter == Claude { "claude" } else { "codex" })),
+            (Some(adapter), _) => first(adapter).ok_or(format!(
+                "{model} is a model for {}, which is not set up here; /setup adds it",
+                if adapter == Claude { "claude" } else { "codex" }
+            )),
             (None, _) if takers.contains(&self.main) => Ok(self.main),
             (None, [only]) => Ok(*only),
             (None, _) => Err(format!("whose model is {model}? /model AGENT {model}")),
@@ -3143,12 +4496,21 @@ impl App {
     /// The list under the input while /model is being typed: whose model (asked only when more than one agent
     /// takes one), then which. A model can be named at once, by its first letters.
     fn model_menu(&self, args: &str) -> Vec<(String, String, String)> {
-        let takers: Vec<Agent> = self.agents.iter().copied().filter(|a| ringo_cli::takes_model(*a)).collect();
+        let takers: Vec<Agent> = self
+            .agents
+            .iter()
+            .copied()
+            .filter(|a| ringo_cli::takes_model(*a))
+            .collect();
         let (first, second) = args.split_once(' ').map_or((args, None), |(a, b)| (a, Some(b)));
         if let Some(typed) = second {
             let agent = Agent::from_name(first.trim_start_matches('@')).filter(|a| takers.contains(a));
             return agent.filter(|_| !typed.contains(' ')).map_or(Vec::new(), |a| {
-                self.models_of(a).into_iter().filter(|(m, _)| m.starts_with(typed)).map(|(m, what)| (m.clone(), m, what)).collect()
+                self.models_of(a)
+                    .into_iter()
+                    .filter(|(m, _)| m.starts_with(typed))
+                    .map(|(m, what)| (m.clone(), m, what))
+                    .collect()
             });
         }
         let mut entries: Vec<(String, String, String)> = Vec::new();
@@ -3156,18 +4518,34 @@ impl App {
         // so /model claude and Enter opens claude's list either way
         if takers.len() > 1 || !first.is_empty() {
             entries.extend(takers.iter().filter(|a| a.name().starts_with(first)).map(|a| {
-                (format!("{} ", a.name()), a.name().to_string(),
-                 format!("runs on {} · pick its model", self.s.models.get(a).map_or("its own default", String::as_str)))
+                (
+                    format!("{} ", a.name()),
+                    a.name().to_string(),
+                    format!(
+                        "runs on {} · pick its model",
+                        self.s.models.get(a).map_or("its own default", String::as_str)
+                    ),
+                )
             }));
         }
         if takers.len() == 1 || !first.is_empty() {
-            let order = std::iter::once(self.main).filter(|a| takers.contains(a)).chain(takers.iter().copied().filter(|a| *a != self.main));
+            let order = std::iter::once(self.main)
+                .filter(|a| takers.contains(a))
+                .chain(takers.iter().copied().filter(|a| *a != self.main));
             for agent in order {
                 for (model, what) in self.models_of(agent) {
                     let fits = model.starts_with(first) && (takers.len() == 1 || model != "default");
                     if fits && !entries.iter().any(|(to, ..)| *to == model) {
-                        let whose = if takers.len() == 1 { String::new() } else { format!("{} · ", agent.name()) };
-                        entries.push((model.clone(), model, format!("{whose}{what}").trim_end_matches(" · ").to_string()));
+                        let whose = if takers.len() == 1 {
+                            String::new()
+                        } else {
+                            format!("{} · ", agent.name())
+                        };
+                        entries.push((
+                            model.clone(),
+                            model,
+                            format!("{whose}{what}").trim_end_matches(" · ").to_string(),
+                        ));
                     }
                 }
             }
@@ -3180,19 +4558,31 @@ impl App {
         if self.asked_models || self.listing.is_some() || !self.input.starts_with(&['/', 'm', 'o', 'd', 'e', 'l']) {
             return;
         }
-        let codex = self.agents.iter().copied().find(|a| a.spec().adapter == ringo_cli::Adapter::Codex && self.s.installed(*a));
+        let codex = self
+            .agents
+            .iter()
+            .copied()
+            .find(|a| a.spec().adapter == ringo_cli::Adapter::Codex && self.s.installed(*a));
         self.asked_models = true;
         if let Some(agent) = codex {
             let program = self.s.program(agent);
-            self.listing = Some((agent, std::thread::spawn(move || ringo_cli::models(agent, &program)), false));
+            self.listing = Some((
+                agent,
+                std::thread::spawn(move || ringo_cli::models(agent, &program)),
+                false,
+            ));
         }
     }
 
     /// /model's list of an agent's models, once it has answered.
     fn models_done(&mut self) -> bool {
-        let Some((agent, read, said)) = self.listing.take_if(|(_, read, _)| read.is_finished()) else { return false };
+        let Some((agent, read, said)) = self.listing.take_if(|(_, read, _)| read.is_finished()) else {
+            return false;
+        };
         let read = read.join().unwrap_or_else(|_| Err("the read stopped".into()));
-        if let Ok(models) = &read && !models.is_empty() {
+        if let Ok(models) = &read
+            && !models.is_empty()
+        {
             self.offered = models.clone();
         }
         if said {
@@ -3206,15 +4596,37 @@ impl App {
         let (style, t) = (self.agent_style(agent), self.theme);
         match read {
             Ok(models) if !models.is_empty() => {
-                self.out.push(agent_head(agent.name(), style, &format!(" · the models your plan offers (/model {} NAME)", agent.name()), &t));
+                self.out.push(agent_head(
+                    agent.name(),
+                    style,
+                    &format!(" · the models your plan offers (/model {} NAME)", agent.name()),
+                    &t,
+                ));
                 let pad = models.iter().map(|m| cols(&m.name)).max().unwrap_or(0);
                 for m in models {
-                    let what = if m.default { format!("its default · {}", m.what) } else { m.what };
-                    self.out.push(Out::Line(Line::from(vec![Span::raw(format!("    {:<pad$}  ", m.name)), Span::styled(what, t.dim)]), 6 + pad));
+                    let what = if m.default {
+                        format!("its default · {}", m.what)
+                    } else {
+                        m.what
+                    };
+                    self.out.push(Out::Line(
+                        Line::from(vec![
+                            Span::raw(format!("    {:<pad$}  ", m.name)),
+                            Span::styled(what, t.dim),
+                        ]),
+                        6 + pad,
+                    ));
                 }
             }
-            Ok(_) => self.out.push(agent_head(agent.name(), style, " · it listed no models", &t)),
-            Err(e) => self.out.push(agent_head(agent.name(), style, &format!(" · its models could not be read: {e}"), &t)),
+            Ok(_) => self
+                .out
+                .push(agent_head(agent.name(), style, " · it listed no models", &t)),
+            Err(e) => self.out.push(agent_head(
+                agent.name(),
+                style,
+                &format!(" · its models could not be read: {e}"),
+                &t,
+            )),
         }
         self.last = 0;
     }
@@ -3222,10 +4634,18 @@ impl App {
     /// Ultra's plan read, once it has answered: which backend the turn's review will run on. When no plan has room,
     /// the owner hears it while the turn still runs, so they can stop it.
     fn quota_done(&mut self) -> bool {
-        let Some((id, read)) = self.quota.take_if(|(_, read)| read.is_finished()) else { return false };
-        let answer = read.join().unwrap_or_else(|_| Ok((self.s.backend.clone(), String::new())));
-        if let Err(why) = &answer && self.s.job(id).is_ok_and(|j| j.running()) {
-            self.say(format!("  ultra: {why}, so #{id}'s change will not be reviewed (Esc stops the turn)"));
+        let Some((id, read)) = self.quota.take_if(|(_, read)| read.is_finished()) else {
+            return false;
+        };
+        let answer = read
+            .join()
+            .unwrap_or_else(|_| Ok((self.s.backend.clone(), String::new())));
+        if let Err(why) = &answer
+            && self.s.job(id).is_ok_and(|j| j.running())
+        {
+            self.say(format!(
+                "  ultra: {why}, so #{id}'s change will not be reviewed (Esc stops the turn)"
+            ));
         }
         self.reviewer = Some((id, answer));
         true
@@ -3234,7 +4654,12 @@ impl App {
     /// Persistent owner tasks. Resume prepares a draft; start explicitly launches one assigned worker turn.
     fn task(&mut self, command: TaskCmd) -> Result<Option<String>, String> {
         let store = self.s.task_store()?;
-        let selected = || self.s.selected_task.clone().ok_or("no task selected: /task select ID, or /task create OBJECTIVE".to_string());
+        let selected = || {
+            self.s
+                .selected_task
+                .clone()
+                .ok_or("no task selected: /task select ID, or /task create OBJECTIVE".to_string())
+        };
         let load_selected = || store.load(&selected()?).map_err(|e| e.to_string());
         let text = match command {
             TaskCmd::List => {
@@ -3242,14 +4667,29 @@ impl App {
                 if tasks.is_empty() {
                     "  no persistent tasks in this repository; /task create OBJECTIVE makes one (ordinary chat stays unchanged)".into()
                 } else {
-                    tasks.into_iter().map(|task| {
-                        format!("  {} · r{} · {}{}", task.id, task.revision, task.objective.text,
-                                if self.s.selected_task.as_deref() == Some(task.id.as_str()) { " · selected" } else { "" })
-                    }).collect::<Vec<_>>().join("\n")
+                    tasks
+                        .into_iter()
+                        .map(|task| {
+                            format!(
+                                "  {} · r{} · {}{}",
+                                task.id,
+                                task.revision,
+                                task.objective.text,
+                                if self.s.selected_task.as_deref() == Some(task.id.as_str()) {
+                                    " · selected"
+                                } else {
+                                    ""
+                                }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 }
             }
             TaskCmd::Create(objective) => {
-                let task = store.create(&ringo_cli::task::request_id(), &objective).map_err(|e| e.to_string())?;
+                let task = store
+                    .create(&ringo_cli::task::request_id(), &objective)
+                    .map_err(|e| e.to_string())?;
                 self.s.select_task(&task.id)?;
                 format!("  created and selected {}\n{}", task.id, task.concise_view())
             }
@@ -3272,32 +4712,49 @@ impl App {
                 let next = task.next_action.as_ref().unwrap_or(&task.objective).text.clone();
                 self.input = next.chars().collect();
                 self.cursor = self.input.len();
-                format!("  selected {} at revision {}; its next action (or objective) is in the input. Enter sends it through \
+                format!(
+                    "  selected {} at revision {}; its next action (or objective) is in the input. Enter sends it through \
                          the existing agent conversation; no agent was started. Worker: {}",
-                        task.id, task.revision, self.worker_line(&task))
+                    task.id,
+                    task.revision,
+                    self.worker_line(&task)
+                )
             }
             TaskCmd::Start => {
                 if !self.input.is_empty() {
                     return Err("the input already holds a draft; send or clear it before /task start".into());
                 }
                 let task = load_selected()?;
-                let effective = self.effective_assignment(&task, Role::Worker)?.ok_or(
-                    "no worker assignment: /task assign worker AGENT [MODEL]")?;
+                let effective = self
+                    .effective_assignment(&task, Role::Worker)?
+                    .ok_or("no worker assignment: /task assign worker AGENT [MODEL]")?;
                 if self.must_wait(effective.agent) {
-                    return Err("worker must wait for queued work or the current review; retry /task start when it finishes".into());
+                    return Err(
+                        "worker must wait for queued work or the current review; retry /task start when it finishes"
+                            .into(),
+                    );
                 }
                 let capability = self.capability(effective.agent);
                 if let Some(problem) = capability.readiness.problem() {
-                    return Err(format!("worker {} is unavailable: {problem}. No model call was started",
-                                       effective.agent.name()));
+                    return Err(format!(
+                        "worker {} is unavailable: {problem}. No model call was started",
+                        effective.agent.name()
+                    ));
                 }
                 let prompt = task.next_action.as_ref().unwrap_or(&task.objective).text.clone();
-                let head = format!("  starting worker {} · {} · one turn; no checks or review were started",
-                                   effective.summary(), capability.summary());
+                let head = format!(
+                    "  starting worker {} · {} · one turn; no checks or review were started",
+                    effective.summary(),
+                    capability.summary()
+                );
                 let expanded = self.s.expand(&prompt)?;
                 self.s.peers.clear();
-                let id = self.s.launch_agent_with_model(effective.agent, !effective.agent.spec().read,
-                                                       &expanded, effective.model.as_deref())?;
+                let id = self.s.launch_agent_with_model(
+                    effective.agent,
+                    !effective.agent.spec().read,
+                    &expanded,
+                    effective.model.as_deref(),
+                )?;
                 self.task_turns.insert(id);
                 let note: Option<String> = (expanded != prompt).then(|| format!("  expanded task:\n{expanded}"));
                 format!("{head}{}", note.map(|n| format!("\n{n}")).unwrap_or_default())
@@ -3308,22 +4765,49 @@ impl App {
                 if role != Role::Worker && !agent.spec().read {
                     return Err(format!("{} does not support the {role} role", agent.name()));
                 }
-                if let Some(model) = &model && let Some(problem) = routing::model_problem(agent, model) {
+                if let Some(model) = &model
+                    && let Some(problem) = routing::model_problem(agent, model)
+                {
                     return Err(problem);
                 }
-                let task = store.update(&before.id, before.revision, &ringo_cli::task::request_id(),
-                                        TaskUpdate::Assign { role, agent: agent.name().into(), model })
+                let task = store
+                    .update(
+                        &before.id,
+                        before.revision,
+                        &ringo_cli::task::request_id(),
+                        TaskUpdate::Assign {
+                            role,
+                            agent: agent.name().into(),
+                            model,
+                        },
+                    )
                     .map_err(|e| e.to_string())?;
                 let capability = self.capability(agent);
-                format!("  assigned {role} to {}{} at revision {} · {}\n  /task progress shows the effective assignment",
-                        agent.name(), task.assignment(role).and_then(|a| a.model.as_ref()).map(|m| format!("/{m}"))
-                            .unwrap_or_default(), task.revision, capability.summary())
+                format!(
+                    "  assigned {role} to {}{} at revision {} · {}\n  /task progress shows the effective assignment",
+                    agent.name(),
+                    task.assignment(role)
+                        .and_then(|a| a.model.as_ref())
+                        .map(|m| format!("/{m}"))
+                        .unwrap_or_default(),
+                    task.revision,
+                    capability.summary()
+                )
             }
             TaskCmd::Unassign(role) => {
                 let before = load_selected()?;
-                let task = store.update(&before.id, before.revision, &ringo_cli::task::request_id(),
-                                        TaskUpdate::Unassign(role)).map_err(|e| e.to_string())?;
-                format!("  {role} is unassigned at revision {}; no other role changes", task.revision)
+                let task = store
+                    .update(
+                        &before.id,
+                        before.revision,
+                        &ringo_cli::task::request_id(),
+                        TaskUpdate::Unassign(role),
+                    )
+                    .map_err(|e| e.to_string())?;
+                format!(
+                    "  {role} is unassigned at revision {}; no other role changes",
+                    task.revision
+                )
             }
             TaskCmd::Capabilities(agent) => {
                 let agents: Vec<Agent> = match agent {
@@ -3334,13 +4818,27 @@ impl App {
                 for agent in agents {
                     lines.push(format!("  {}", self.capability(agent).summary()));
                 }
-                lines.push(format!("  {}", routing::local_worker_capability(&self.s.ringo_home).summary()));
+                lines.push(format!(
+                    "  {}",
+                    routing::local_worker_capability(&self.s.ringo_home).summary()
+                ));
                 lines.join("\n")
             }
             TaskCmd::Progress => self.task_progress(&load_selected()?)?,
-            TaskCmd::CheckRun { request, seconds, command } => {
-                let check = self.s.check_store()?.run(&load_selected()?, &request, seconds, &command)?;
-                format!("  check {}: {} · zero model calls; /task progress shows results. Passing does not accept the task", check.id, self.s.check_store()?.status(&load_selected()?, &check))
+            TaskCmd::CheckRun {
+                request,
+                seconds,
+                command,
+            } => {
+                let check = self
+                    .s
+                    .check_store()?
+                    .run(&load_selected()?, &request, seconds, &command)?;
+                format!(
+                    "  check {}: {} · zero model calls; /task progress shows results. Passing does not accept the task",
+                    check.id,
+                    self.s.check_store()?.status(&load_selected()?, &check)
+                )
             }
             TaskCmd::CheckCancel(id) => {
                 self.s.check_store()?.cancel(&load_selected()?, &id)?;
@@ -3349,16 +4847,25 @@ impl App {
             TaskCmd::Attach(job_id) => {
                 let before = load_selected()?;
                 let job = ringo_cli::task::JobRef::from_job(self.s.job(job_id)?).map_err(|e| e.to_string())?;
-                let task = store.attach(&before.id, before.revision, &ringo_cli::task::request_id(), job)
+                let task = store
+                    .attach(&before.id, before.revision, &ringo_cli::task::request_id(), job)
                     .map_err(|e| e.to_string())?;
-                format!("  attached agent job #{job_id} to {} at revision {}; its durable evidence references are stored",
-                        task.id, task.revision)
+                format!(
+                    "  attached agent job #{job_id} to {} at revision {}; its durable evidence references are stored",
+                    task.id, task.revision
+                )
             }
             TaskCmd::Update(update) => {
                 let before = load_selected()?;
-                let task = store.update(&before.id, before.revision, &ringo_cli::task::request_id(), update)
+                let task = store
+                    .update(&before.id, before.revision, &ringo_cli::task::request_id(), update)
                     .map_err(|e| e.to_string())?;
-                format!("  updated {} to revision {}\n{}", task.id, task.revision, task.concise_view())
+                format!(
+                    "  updated {} to revision {}\n{}",
+                    task.id,
+                    task.revision,
+                    task.concise_view()
+                )
             }
         };
         Ok(Some(text))
@@ -3367,8 +4874,10 @@ impl App {
     /// An agent named by this shell, set up here. Unknown or not set up is refused before anything is stored or run.
     fn set_up_agent(&self, name: &str) -> Result<Agent, String> {
         let agent = Agent::from_name(name).ok_or_else(|| {
-            format!("no agent {name}: the agents here are {}",
-                    self.agents.iter().map(|a| a.name()).collect::<Vec<_>>().join(", "))
+            format!(
+                "no agent {name}: the agents here are {}",
+                self.agents.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ")
+            )
         })?;
         if !self.agents.contains(&agent) {
             return Err(format!("{} is not set up here; /setup adds it", agent.name()));
@@ -3381,31 +4890,59 @@ impl App {
     fn capability(&self, agent: Agent) -> routing::Capability {
         let program = self.s.program(agent);
         let mut probes = self.capability_probes.borrow_mut();
-        let entry = probes.entry(agent).or_insert_with(|| (PathBuf::new(), Instant::now(), std::sync::mpsc::channel().1, None));
+        let entry = probes
+            .entry(agent)
+            .or_insert_with(|| (PathBuf::new(), Instant::now(), std::sync::mpsc::channel().1, None));
         if entry.0 != program || entry.1.elapsed() > Duration::from_secs(10) {
             let (tx, rx) = std::sync::mpsc::channel();
             let path = program.clone();
-            std::thread::spawn(move || { let _ = tx.send(ringo_cli::sign_in(agent, &path)); });
+            std::thread::spawn(move || {
+                let _ = tx.send(ringo_cli::sign_in(agent, &path));
+            });
             *entry = (program.clone(), Instant::now(), rx, None);
         }
-        if let Ok(answer) = entry.2.try_recv() { entry.3 = Some(answer); }
-        let sign_in = entry.3.clone().unwrap_or_else(|| ringo_cli::SignIn::No("checking sign-in in background; retry this command shortly".into()));
-        routing::agent_capability(agent, &program, self.s.installed(agent), &sign_in, self.s.git, self.s.mode == Mode::Read)
+        if let Ok(answer) = entry.2.try_recv() {
+            entry.3 = Some(answer);
+        }
+        let sign_in = entry.3.clone().unwrap_or_else(|| {
+            ringo_cli::SignIn::No("checking sign-in in background; retry this command shortly".into())
+        });
+        routing::agent_capability(
+            agent,
+            &program,
+            self.s.installed(agent),
+            &sign_in,
+            self.s.git,
+            self.s.mode == Mode::Read,
+        )
     }
 
     /// The assignment a role resolves to in this task, or None when the role is unassigned. An assigned agent that is
     /// not set up here is an error, never a silent substitution.
     fn effective_assignment(&self, task: &Task, role: Role) -> Result<Option<routing::Effective>, String> {
-        let Some(item) = task.assignment(role) else { return Ok(None) };
+        let Some(item) = task.assignment(role) else {
+            return Ok(None);
+        };
         let agent = Agent::from_name(&item.agent)
             .ok_or_else(|| format!("{role} names agent {:?}, which Ringo does not know", item.agent))?;
         if !self.agents.contains(&agent) {
-            return Err(format!("{role} names {}, which is not set up here; /setup adds it", agent.name()));
+            return Err(format!(
+                "{role} names {}, which is not set up here; /setup adds it",
+                agent.name()
+            ));
         }
         if role != Role::Worker && !agent.spec().read {
-            return Err(format!("{role}: {} is unavailable: adapter does not support this role", agent.name()));
+            return Err(format!(
+                "{role}: {} is unavailable: adapter does not support this role",
+                agent.name()
+            ));
         }
-        Ok(Some(routing::effective(role, agent, item.model.as_deref(), self.s.models.get(&agent).map(String::as_str))))
+        Ok(Some(routing::effective(
+            role,
+            agent,
+            item.model.as_deref(),
+            self.s.models.get(&agent).map(String::as_str),
+        )))
     }
 
     fn worker_line(&self, task: &Task) -> String {
@@ -3426,7 +4963,12 @@ impl App {
     /// this change stores assignments and reads durable job usage, and the check/review workflow is the next one.
     fn task_progress(&self, task: &Task) -> Result<String, String> {
         let mut out = vec![
-            format!("  task {} · revision {} · {}", task.id, task.revision, task.repository.path.display()),
+            format!(
+                "  task {} · revision {} · {}",
+                task.id,
+                task.revision,
+                task.repository.path.display()
+            ),
             format!("  Objective: {}", task.objective.text),
             "  Effective assignments:".into(),
         ];
@@ -3435,8 +4977,12 @@ impl App {
                 Ok(Some(effective)) => {
                     let capability = self.capability(effective.agent);
                     match capability.readiness.problem() {
-                        None => format!("    {role}: {} · available · usage {} · edit {}",
-                                        effective.summary(), capability.usage.name(), capability.edit),
+                        None => format!(
+                            "    {role}: {} · available · usage {} · edit {}",
+                            effective.summary(),
+                            capability.usage.name(),
+                            capability.edit
+                        ),
                         Some(problem) => format!("    {role}: {} · unavailable: {problem}", effective.summary()),
                     }
                 }
@@ -3444,7 +4990,10 @@ impl App {
                 Err(why) => format!("    {role}: {why}"),
             });
         }
-        out.push(format!("  Next action: {}", task.next_action.as_ref().map_or("not set", |next| next.text.as_str())));
+        out.push(format!(
+            "  Next action: {}",
+            task.next_action.as_ref().map_or("not set", |next| next.text.as_str())
+        ));
         out.push("  Operations:".into());
         if task.jobs.is_empty() {
             out.push("    none attached (/task attach #N records an agent job's durable answer and evidence)".into());
@@ -3452,22 +5001,35 @@ impl App {
         for job in &task.jobs {
             let state = match self.s.job_by_dir(&job.directory) {
                 Some(live) => status_label(&live.status),
-                None if job.status_at_attach == "running" =>
-                    "unknown (attached while running; no process evidence after restart)".into(),
+                None if job.status_at_attach == "running" => {
+                    "unknown (attached while running; no process evidence after restart)".into()
+                }
                 None => format!("{} (at attach)", job.status_at_attach),
             };
-            let evidence = job.evidence.iter().map(|item| {
-                let path = Path::new(&item.reference);
-                let name = path.file_name().map_or_else(|| item.reference.clone(), |n| n.to_string_lossy().into_owned());
-                format!("{name} {}", if path.exists() { "present" } else { "missing" })
-            }).collect::<Vec<_>>().join(", ");
-            out.push(format!("    #{} {} · {state} · {evidence} · {}", job.shell_id, job.agent,
-                             usage_line(&self.s.job_usage(&job.directory))));
+            let evidence = job
+                .evidence
+                .iter()
+                .map(|item| {
+                    let path = Path::new(&item.reference);
+                    let name = path
+                        .file_name()
+                        .map_or_else(|| item.reference.clone(), |n| n.to_string_lossy().into_owned());
+                    format!("{name} {}", if path.exists() { "present" } else { "missing" })
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push(format!(
+                "    #{} {} · {state} · {evidence} · {}",
+                job.shell_id,
+                job.agent,
+                usage_line(&self.s.job_usage(&job.directory))
+            ));
         }
         out.push("  Checks (passing does not accept the task):".into());
         out.extend(self.s.check_store()?.progress(task));
         out.push("  Review: none recorded (reviews stay /review until the next change)".into());
-        let mut actions: Vec<String> = Role::ALL.iter()
+        let mut actions: Vec<String> = Role::ALL
+            .iter()
             .filter(|role| task.assignment(**role).is_none())
             .map(|role| format!("choose a {role} assignment (/task assign {role} AGENT)"))
             .collect();
@@ -3497,27 +5059,46 @@ impl App {
         let id = self.s.launch_agent_with_model(agent, false, &expanded, model)?;
         // Ultra: the plans are read while the turn runs (about a second, no model call), so its review can go to
         // a plan with room, and when none has any the owner hears it now, not after the turn.
-        if self.s.tier == Tier::Ultra && self.s.mode != Mode::Read && self.s.undoable() && task != "/compact"
-            && self.revision.as_deref() != Some(task) {
-            let set_up: Vec<(Agent, PathBuf)> = self.agents.iter().filter(|a| self.s.installed(**a))
-                .map(|a| (*a, self.s.program(*a))).collect();
+        if self.s.tier == Tier::Ultra
+            && self.s.mode != Mode::Read
+            && self.s.undoable()
+            && task != "/compact"
+            && self.revision.as_deref() != Some(task)
+        {
+            let set_up: Vec<(Agent, PathBuf)> = self
+                .agents
+                .iter()
+                .filter(|a| self.s.installed(**a))
+                .map(|a| (*a, self.s.program(*a)))
+                .collect();
             let (backend, limits) = (self.s.backend.clone(), self.s.claude_limits.clone());
-            self.quota = Some((id, std::thread::spawn(move || {
-                let read = |adapter| {
-                    let (agent, program) = set_up.iter().find(|(a, _)| a.spec().adapter == adapter)?;
-                    // Claude's own answer is experimental: this session's last rate-limit event stands in, as in /usage
-                    Some(ringo_cli::plan(*agent, program).or_else(|e| match &limits {
-                        Some(info) if adapter == ringo_cli::Adapter::Claude => Ok(ringo_cli::claude_plan_from_event(info)),
-                        _ => Err(e),
-                    }))
-                };
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                reviewer(&backend, read, now)
-            })));
+            self.quota = Some((
+                id,
+                std::thread::spawn(move || {
+                    let read = |adapter| {
+                        let (agent, program) = set_up.iter().find(|(a, _)| a.spec().adapter == adapter)?;
+                        // Claude's own answer is experimental: this session's last rate-limit event stands in, as in /usage
+                        Some(ringo_cli::plan(*agent, program).or_else(|e| match &limits {
+                            Some(info) if adapter == ringo_cli::Adapter::Claude => {
+                                Ok(ringo_cli::claude_plan_from_event(info))
+                            }
+                            _ => Err(e),
+                        }))
+                    };
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    reviewer(&backend, read, now)
+                }),
+            ));
         }
         let (expanded_chars, task_chars) = (expanded.chars().count(), task.chars().count());
         Ok((expanded_chars != task_chars).then(|| {
-            format!("  the handoff adds {} characters to the task:\n{expanded}", expanded_chars - task_chars)
+            format!(
+                "  the handoff adds {} characters to the task:\n{expanded}",
+                expanded_chars - task_chars
+            )
         }))
     }
 
@@ -3532,8 +5113,12 @@ impl App {
         let _ = self.s.kill(id);
         // the stopped agent's lines come back, the other agents' keep waiting for their own turns; ultra's review
         // held every line, so all of them come back when it stops
-        let whose = self.s.job(id).ok().and_then(|j| match j.kind { Kind::Agent { agent, .. } => Some(agent), _ => None });
-        let (back, keep): (VecDeque<_>, VecDeque<_>) = self.queue.drain(..).partition(|(a, ..)| whose.is_none_or(|w| *a == w));
+        let whose = self.s.job(id).ok().and_then(|j| match j.kind {
+            Kind::Agent { agent, .. } => Some(agent),
+            _ => None,
+        });
+        let (back, keep): (VecDeque<_>, VecDeque<_>) =
+            self.queue.drain(..).partition(|(a, ..)| whose.is_none_or(|w| *a == w));
         self.queue = keep;
         let agents: Vec<Agent> = back.iter().map(|(a, ..)| *a).collect();
         let queued: Vec<String> = back.into_iter().map(|(_, _, line)| line).collect();
@@ -3560,11 +5145,18 @@ impl App {
             }
         }
         match self.checking {
-            Some((review, turn, _)) if review == id => self.say(format!("  stopping review #{id}; #{turn}'s change stays as it is")),
-            _ => self.say(format!("  stopping #{id}; what it changed so far stays (/undo takes it back)")),
+            Some((review, turn, _)) if review == id => {
+                self.say(format!("  stopping review #{id}; #{turn}'s change stays as it is"))
+            }
+            _ => self.say(format!(
+                "  stopping #{id}; what it changed so far stays (/undo takes it back)"
+            )),
         }
         for (agent, line) in unsent {
-            self.say(format!("  a line that waited for {} was not sent: {line}", agent.name()));
+            self.say(format!(
+                "  a line that waited for {} was not sent: {line}",
+                agent.name()
+            ));
         }
     }
 
@@ -3576,7 +5168,10 @@ impl App {
         }
         let agent = match cmd {
             Ok(Cmd::Talk(_) | Cmd::Compact(true)) => Some(self.main),
-            Ok(Cmd::Agents(agents, _)) => match agents[..] { [(a, false)] => Some(a), _ => None },
+            Ok(Cmd::Agents(agents, _)) => match agents[..] {
+                [(a, false)] => Some(a),
+                _ => None,
+            },
             _ => None,
         };
         agent.is_some_and(|a| a.spec().read && self.must_wait(a))
@@ -3601,7 +5196,10 @@ impl App {
         self.hist = self.history.len();
         // "/separate @agy …": the switch, then the rest as a line of its own
         let switch = ["/separate", "/together"].into_iter().find_map(|c| {
-            line.trim().strip_prefix(c).filter(|rest| rest.starts_with(char::is_whitespace)).map(|rest| (c, rest.trim()))
+            line.trim()
+                .strip_prefix(c)
+                .filter(|rest| rest.starts_with(char::is_whitespace))
+                .map(|rest| (c, rest.trim()))
         });
         match switch {
             Some((c, rest)) => {
@@ -3639,7 +5237,10 @@ impl App {
                     ringo_cli::images::attach(&ringo_cli::images::path(&source, &self.s.repo), &self.s.dir)?
                 };
                 self.insert(&format!("{marker} "));
-                Some("  image attached; add a message and press Enter to send. Delete its [image:…] marker to remove it".into())
+                Some(
+                    "  image attached; add a message and press Enter to send. Delete its [image:…] marker to remove it"
+                        .into(),
+                )
             }
             Cmd::Help => {
                 let (intro, at) = (self.intro(), self.out.len());
@@ -3654,9 +5255,16 @@ impl App {
             }
             Cmd::Undo => Some(format!("  {}", self.s.undo()?)),
             Cmd::Copy => {
-                let last = self.out.iter().rev().find_map(|o| match o { Out::Reply(text) => Some(text.clone()), _ => None });
+                let last = self.out.iter().rev().find_map(|o| match o {
+                    Out::Reply(text) => Some(text.clone()),
+                    _ => None,
+                });
                 let text = last.ok_or("no answer to copy yet")?;
-                self.note(if copy(&text) { "copied the last answer" } else { "asked the terminal to copy the last answer" });
+                self.note(if copy(&text) {
+                    "copied the last answer"
+                } else {
+                    "asked the terminal to copy the last answer"
+                });
                 None
             }
             Cmd::Export(path) => {
@@ -3704,7 +5312,10 @@ impl App {
                     let _ = std::fs::create_dir_all(parent);
                 }
                 std::fs::write(&dest, md).map_err(|e| format!("could not write {}: {e}", dest.display()))?;
-                Some(format!("  exported conversation to {} (zero model calls)", dest.display()))
+                Some(format!(
+                    "  exported conversation to {} (zero model calls)",
+                    dest.display()
+                ))
             }
             Cmd::Clear => {
                 self.s.forget();
@@ -3714,10 +5325,18 @@ impl App {
                 self.scroll = 0;
                 self.sel = None;
                 // what the agents said to each other went with it: the turn now running is the talk's last
-                let talk = if self.talking.take().is_some() { "; the agents' talk ends with the turn now running" } else { "" };
-                Some(format!("  a new conversation: each agent's next turn starts fresh{talk}"))
+                let talk = if self.talking.take().is_some() {
+                    "; the agents' talk ends with the turn now running"
+                } else {
+                    ""
+                };
+                Some(format!(
+                    "  a new conversation: each agent's next turn starts fresh{talk}"
+                ))
             }
             Cmd::Context => Some(self.s.context_report(&self.agents)),
+            Cmd::Compaction(None) => Some(self.compaction_text()),
+            Cmd::Compaction(Some(choice)) => Some(self.set_compaction(choice)),
             Cmd::Compact(false) => {
                 // Zero-token ground-truth compaction for any agent: resets its native thread so the next turn
                 // starts fresh carrying Ringo's structured handoff record.
@@ -3727,8 +5346,10 @@ impl App {
                 // Explicit `/compact llm`: Claude's own LLM compaction over the resumed session.
                 let agent = self.main;
                 if agent.spec().adapter != ringo_cli::Adapter::Claude {
-                    return Err(format!("{0} has no native LLM /compact; use `/compact` for zero-token handoff compaction",
-                                       agent.name()));
+                    return Err(format!(
+                        "{0} has no native LLM /compact; use `/compact` for zero-token handoff compaction",
+                        agent.name()
+                    ));
                 }
                 if !self.s.has_conversation(agent) {
                     return Err(format!("{} has no conversation here to compact yet", agent.name()));
@@ -3747,20 +5368,33 @@ impl App {
                 true => "  the agents already work separately; /together puts them back in one conversation".into(),
                 false => "  the agents already share one conversation; /separate gives each a task of its own".into(),
             }),
-            Cmd::Separate(true) if self.talking.is_some() =>
-                return Err("the agents are talking, which takes the conversation they share: Esc stops them first".into()),
+            Cmd::Separate(true) if self.talking.is_some() => {
+                return Err(
+                    "the agents are talking, which takes the conversation they share: Esc stops them first".into(),
+                );
+            }
             Cmd::Separate(on) => {
                 self.s.separate = on;
                 Some(match on {
                     true => "  separate: each agent keeps a conversation of its own, and what one does is not told to \
                              the others. They still work side by side, one turn each. /together puts them back in one \
-                             conversation".into(),
+                             conversation"
+                        .into(),
                     false => "  together: one conversation again, with the agents side by side, one turn each. Each \
-                              hears what the others do from now on; what they did separately stays their own".into(),
+                              hears what the others do from now on; what they did separately stays their own"
+                        .into(),
                 })
             }
-            Cmd::Tier(None) => Some(format!("  tier: {} (also: {})", self.s.tier.name(),
-                Tier::ALL.iter().filter(|t| **t != self.s.tier).map(|t| t.name()).collect::<Vec<_>>().join(", "))),
+            Cmd::Tier(None) => Some(format!(
+                "  tier: {} (also: {})",
+                self.s.tier.name(),
+                Tier::ALL
+                    .iter()
+                    .filter(|t| **t != self.s.tier)
+                    .map(|t| t.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
             Cmd::Tier(Some(tier)) => Some(self.set_tier(tier)),
             Cmd::Usage => self.usage(),
             Cmd::Workflow(None) => {
@@ -3786,29 +5420,55 @@ impl App {
                 self.own_agents();
                 None
             }
-            Cmd::Agent(Some(OwnAgent::Add { name, file, base, skills })) => Some(self.add_own_agent(name, file, base, skills)?),
+            Cmd::Agent(Some(OwnAgent::Add {
+                name,
+                file,
+                base,
+                skills,
+            })) => Some(self.add_own_agent(name, file, base, skills)?),
             Cmd::Agent(Some(OwnAgent::Remove(name))) => Some(self.remove_own_agent(&name)?),
             Cmd::Model(None) => {
                 let t = self.theme;
                 self.gap();
-                self.out.push(Out::Line(Line::from(vec![
-                    Span::styled("  who runs on what", t.title.add_modifier(Modifier::BOLD)),
-                    Span::styled(" · /model AGENT NAME changes it · /model AGENT default goes back", t.dim)]), 4));
+                self.out.push(Out::Line(
+                    Line::from(vec![
+                        Span::styled("  who runs on what", t.title.add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            " · /model AGENT NAME changes it · /model AGENT default goes back",
+                            t.dim,
+                        ),
+                    ]),
+                    4,
+                ));
                 let pad = self.agents.iter().map(|a| cols(a.name())).max().unwrap_or(0);
                 for agent in self.agents.clone() {
                     let (runs, how) = match (self.s.models.get(&agent), agent.spec().adapter) {
                         (Some(model), _) => (model.clone(), "your choice"),
-                        (None, ringo_cli::Adapter::Claude) => ("its own default".into(), "takes fable, opus, sonnet, haiku or a model's full name"),
-                        (None, ringo_cli::Adapter::Codex) => ("its own default".into(), "takes a model your plan offers"),
+                        (None, ringo_cli::Adapter::Claude) => (
+                            "its own default".into(),
+                            "takes fable, opus, sonnet, haiku or a model's full name",
+                        ),
+                        (None, ringo_cli::Adapter::Codex) => {
+                            ("its own default".into(), "takes a model your plan offers")
+                        }
                         (None, _) => ("its own".into(), "it takes no model from Ringo"),
                     };
-                    self.out.push(Out::Line(Line::from(vec![
-                        Span::raw("    "), Span::styled(format!("{:<pad$}", agent.name()), self.agent_style(agent)),
-                        Span::raw(format!("  {runs}")), Span::styled(format!("  · {how}"), t.dim)]), 6 + pad));
+                    self.out.push(Out::Line(
+                        Line::from(vec![
+                            Span::raw("    "),
+                            Span::styled(format!("{:<pad$}", agent.name()), self.agent_style(agent)),
+                            Span::raw(format!("  {runs}")),
+                            Span::styled(format!("  · {how}"), t.dim),
+                        ]),
+                        6 + pad,
+                    ));
                 }
                 self.last = 0;
                 // Codex lists what the plan offers (no model call, a fraction of a second); Claude Code has no list
-                let lists = self.agents.iter().copied()
+                let lists = self
+                    .agents
+                    .iter()
+                    .copied()
                     .find(|a| a.spec().adapter == ringo_cli::Adapter::Codex && self.s.installed(*a));
                 match (&mut self.listing, lists) {
                     (Some((.., said)), _) => *said = true, // being read for the list under the input: shown when it is in
@@ -3816,13 +5476,20 @@ impl App {
                     (None, Some(agent)) => {
                         let program = self.s.program(agent);
                         self.asked_models = true;
-                        self.listing = Some((agent, std::thread::spawn(move || ringo_cli::models(agent, &program)), true));
+                        self.listing = Some((
+                            agent,
+                            std::thread::spawn(move || ringo_cli::models(agent, &program)),
+                            true,
+                        ));
                     }
                     (None, None) => {}
                 }
-                Some(format!("  to change one: /model and a space lists what to pick from, or name it (/model opus)\n  \
+                Some(format!(
+                    "  to change one: /model and a space lists what to pick from, or name it (/model opus)\n  \
                               /ask, /review, /design and /research run on {} · /backend SPEC changes it, and SPEC@MODEL names a \
-                              model (claude@opus)", self.s.backend))
+                              model (claude@opus)",
+                    self.s.backend
+                ))
             }
             Cmd::Model(Some((name, model))) if name.is_empty() => {
                 // an agent's name alone: who runs on what
@@ -3834,7 +5501,10 @@ impl App {
             }
             Cmd::Model(Some((name, model))) => {
                 let agent = Agent::from_name(&name).ok_or_else(|| {
-                    format!("no agent {name}: {}", self.agents.iter().map(|a| a.name()).collect::<Vec<_>>().join(", "))
+                    format!(
+                        "no agent {name}: {}",
+                        self.agents.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ")
+                    )
                 })?;
                 if !self.agents.contains(&agent) {
                     return Err(format!("{name} is not set up here; /setup adds it"));
@@ -3853,27 +5523,45 @@ impl App {
                     false => self.s.models.insert(agent, model.clone()),
                 };
                 let again = own && was.is_some() && self.s.start_over(agent);
-                let all: serde_json::Map<String, serde_json::Value> = self.s.models.iter()
-                    .map(|(a, m)| (a.name().to_string(), serde_json::json!(m))).collect();
-                let saved = crate::theme::set_setting("models", all.into()).err()
+                let saved = crate::theme::set_model(&name, (!own).then_some(model.as_str()))
+                    .err()
                     .map_or(" (saved)".to_string(), |e| format!(" (not saved: {e})"));
                 Some(match own {
-                    true => format!("  {name} runs on its own default again from its next turn{saved}{}", match again {
-                        true => ". Its conversation would keep the model it was on, so that turn starts it again from \
+                    true => format!(
+                        "  {name} runs on its own default again from its next turn{saved}{}",
+                        match again {
+                            true =>
+                                ". Its conversation would keep the model it was on, so that turn starts it again from \
                                  Ringo's record of it",
-                        false => "",
-                    }),
-                    false => format!("  {name} runs on {model} from its next turn{saved}. If your plan does not include it, the \
-                                      turn says so when it starts; /model {name} default goes back"),
+                            false => "",
+                        }
+                    ),
+                    false => format!(
+                        "  {name} runs on {model} from its next turn{saved}. If your plan does not include it, the \
+                                      turn says so when it starts; /model {name} default goes back"
+                    ),
                 })
             }
-            Cmd::Mode(None) => Some(format!("  mode: {} (Shift-Tab cycles ask, auto, read)", self.s.mode.name())),
+            Cmd::Mode(None) => Some(format!(
+                "  mode: {} (Shift-Tab cycles ask, auto, read)",
+                self.s.mode.name()
+            )),
             Cmd::Mode(Some(mode)) => Some(self.set_mode(mode)),
             // on, never a toggle: typed with auto already on (a mode is remembered), it would turn auto off unseen
-            Cmd::Auto if self.s.mode == Mode::Auto => Some("  auto mode is already on (/mode ask: back to asking first)".into()),
+            Cmd::Auto if self.s.mode == Mode::Auto => {
+                Some("  auto mode is already on (/mode ask: back to asking first)".into())
+            }
             Cmd::Auto => Some(self.set_mode(Mode::Auto)),
-            Cmd::Theme(None) => Some(format!("  theme: {} (also: {})", self.theme.name,
-                crate::theme::NAMES.iter().filter(|n| **n != self.theme.name).copied().collect::<Vec<_>>().join(", "))),
+            Cmd::Theme(None) => Some(format!(
+                "  theme: {} (also: {})",
+                self.theme.name,
+                crate::theme::NAMES
+                    .iter()
+                    .filter(|n| **n != self.theme.name)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
             Cmd::Theme(Some(name)) => {
                 let depth = crate::theme::depth(|k| std::env::var(k).ok());
                 match Theme::named(&name, depth) {
@@ -3893,14 +5581,16 @@ impl App {
             }
             Cmd::Update(None) => {
                 let agents = match &self.pending {
-                    _ if self.s.hold.is_some() => {
-                        self.s.hold.as_ref().map(|why| format!("  {why}; it reports here when done"))
-                    }
+                    _ if self.s.hold.is_some() => self
+                        .s
+                        .hold
+                        .as_ref()
+                        .map(|why| format!("  {why}; it reports here when done")),
                     None => Some("  the agents' update check is still running; try again in a moment".into()),
                     Some(p) if p.is_empty() => Some("  no agent to update (checked when the shell opened)".into()),
-                    Some(_) if self.s.running() > 0 => {
-                        Some("  wait for the running jobs, or /kill them: an update replaces the agent's program".into())
-                    }
+                    Some(_) if self.s.running() > 0 => Some(
+                        "  wait for the running jobs, or /kill them: an update replaces the agent's program".into(),
+                    ),
                     Some(_) => {
                         self.update = true;
                         None
@@ -3919,14 +5609,21 @@ impl App {
                         None => Some("  checking and updating Ringo to latest release...".into()),
                     }
                 };
-                [ringo_note, agents, pipelines].into_iter().flatten().reduce(|a, b| format!("{a}\n{b}"))
+                [ringo_note, agents, pipelines]
+                    .into_iter()
+                    .flatten()
+                    .reduce(|a, b| format!("{a}\n{b}"))
             }
             Cmd::Doctor => {
                 if self.doctor_job.is_some() {
-                    return Ok(Some("  subscription and environment check is already running...".into()));
+                    return Ok(Some(
+                        "  subscription and environment check is already running...".into(),
+                    ));
                 }
                 let (agents, repo, git) = (self.agents.clone(), self.s.repo.clone(), self.s.git);
-                self.doctor_job = Some(std::thread::spawn(move || crate::doctor::shell_report(&agents, &repo, git)));
+                self.doctor_job = Some(std::thread::spawn(move || {
+                    crate::doctor::shell_report(&agents, &repo, git)
+                }));
                 Some("  checking subscriptions, billing hygiene, and environment...".into())
             }
             Cmd::UpdateCheck => {
@@ -3936,7 +5633,10 @@ impl App {
             }
             Cmd::UpdateStatus => {
                 let state = ringo_cli::state_root().join("engine-versions.json");
-                let auto = crate::theme::settings_all().get("auto_update").and_then(|v| v.as_bool()).unwrap_or(false);
+                let auto = crate::theme::settings_all()
+                    .get("auto_update")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 Some(crate::updates::format_status(&self.agents, &state, false, auto))
             }
             Cmd::Approve if self.releasing.is_some() => Some("  the pipelines' release is still being checked".into()),
@@ -3948,17 +5648,25 @@ impl App {
                 }
             },
             Cmd::Update(Some(on)) => {
-                let saved = crate::theme::set_setting("auto_update", serde_json::json!(on)).err()
+                let saved = crate::theme::set_setting("auto_update", serde_json::json!(on))
+                    .err()
                     .map_or(" (saved)".to_string(), |e| format!(" (not saved: {e})"));
-                Some(format!("  automatic agent updates {} when the shell opens{saved}", if on { "on" } else { "off" }))
+                Some(format!(
+                    "  automatic agent updates {} when the shell opens{saved}",
+                    if on { "on" } else { "off" }
+                ))
             }
-            Cmd::Quit => {
+            Cmd::Quit(false) if self.has_active_work() => {
+                Some("  a job or task check is running; run /quit --force to stop it and leave".into())
+            }
+            Cmd::Quit(_) => {
                 self.quit = true;
                 None
             }
-            Cmd::Restart if self.s.running() > 0 || self.s.check_store().is_ok_and(|c| c.running() > 0) => {
-                Some("  a job or task check is running: restart once it ends; /task check cancel CHECK_ID stops a check".into())
-            }
+            Cmd::Restart if self.has_active_work() => Some(
+                "  a job or task check is running: restart once it ends; /task check cancel CHECK_ID stops a check"
+                    .into(),
+            ),
             Cmd::Restart => {
                 (self.restart, self.quit) = (true, true);
                 None
@@ -3976,7 +5684,12 @@ impl App {
             Cmd::Env(args) => {
                 let state = self.s.state().to_path_buf();
                 let repo = self.s.repo.clone();
-                Some(ringo_cli::workspace::handle_command(&args, &state, &repo, &mut self.s.workspace)?)
+                Some(ringo_cli::workspace::handle_command(
+                    &args,
+                    &state,
+                    &repo,
+                    &mut self.s.workspace,
+                )?)
             }
             Cmd::Dev => {
                 self.s.dev_mode = !self.s.dev_mode;
@@ -3987,6 +5700,7 @@ impl App {
                 })
             }
             Cmd::Backend(spec) => {
+                ringo_cli::rt::harness::backend(&spec).map_err(|e| e.msg)?;
                 self.s.backend = spec;
                 Some(format!("  Ringo pipelines now use --backend {}", self.s.backend))
             }
@@ -3994,13 +5708,25 @@ impl App {
                 let job = self.s.job(id)?;
                 let (who, _) = self.who(job);
                 let log: Vec<String> = job.log.iter().map(|l| format!("  {l}")).collect();
-                let wt = job.worktree.as_ref().map_or(String::new(), |w| format!("; its copy: {}", w.display()));
-                Some(format!("#{id} {who} · {}: its last {} log lines (the whole stream is in {}{wt})\n{}", job.title_full,
-                             log.len(), job.dir.display(), log.join("\n")))
+                let wt = job
+                    .worktree
+                    .as_ref()
+                    .map_or(String::new(), |w| format!("; its copy: {}", w.display()));
+                Some(format!(
+                    "#{id} {who} · {}: its last {} log lines (the whole stream is in {}{wt})\n{}",
+                    job.title_full,
+                    log.len(),
+                    job.dir.display(),
+                    log.join("\n")
+                ))
             }
             Cmd::Kill(id) => {
                 // a turn in this folder: its agent's waiting lines come back to the input, as Esc does
-                if self.s.job(id).is_ok_and(|j| j.running() && matches!(j.kind, Kind::Agent { write: false, .. })) {
+                if self
+                    .s
+                    .job(id)
+                    .is_ok_and(|j| j.running() && matches!(j.kind, Kind::Agent { write: false, .. }))
+                {
                     self.stop(id);
                     return Ok(None);
                 }
@@ -4009,13 +5735,26 @@ impl App {
             }
             Cmd::Diff(id) => {
                 let patch = self.s.diff(id)?;
-                Some(if patch.is_empty() { format!("  #{id} changed nothing") } else { patch })
+                Some(if patch.is_empty() {
+                    format!("  #{id} changed nothing")
+                } else {
+                    patch
+                })
             }
-            Cmd::Apply(id) => Some(format!("  applied #{id} to your files (not committed):\n{}", self.s.apply(id)?)),
-            Cmd::ApplyAllowProtected(id) => Some(format!("  applied #{id} to your files (protected override; not committed):\n{}", self.s.apply_with_override(id, true)?)),
+            Cmd::Apply(id) => Some(format!(
+                "  applied #{id} to your files (not committed):\n{}",
+                self.s.apply(id)?
+            )),
+            Cmd::ApplyAllowProtected(id) => Some(format!(
+                "  applied #{id} to your files (protected override; not committed):\n{}",
+                self.s.apply_with_override(id, true)?
+            )),
             Cmd::Drop(id) => {
                 self.s.drop_worktree(id)?;
-                Some(format!("  removed #{id}'s copy; its logs stay in {}", self.s.job(id)?.dir.display()))
+                Some(format!(
+                    "  removed #{id}'s copy; its logs stay in {}",
+                    self.s.job(id)?.dir.display()
+                ))
             }
             Cmd::ReviewJob(of) => {
                 let backend = self.s.backend.clone();
@@ -4057,14 +5796,20 @@ impl App {
                     return self.talk(agent, prompt, line.to_string());
                 }
                 if agents.len() > 1 && !self.s.git {
-                    return Err("two agents at once each work in their own copy of the folder, which needs a git \
-                                project; here, ask them one at a time".into());
+                    return Err(
+                        "two agents at once each work in their own copy of the folder, which needs a git \
+                                project; here, ask them one at a time"
+                            .into(),
+                    );
                 }
                 let expanded = self.s.expand(&prompt)?;
                 let mut notes = Vec::new();
                 let (expanded_chars, prompt_chars) = (expanded.chars().count(), prompt.chars().count());
                 if expanded_chars != prompt_chars {
-                    notes.push(format!("  the handoff adds {} characters to the task:", expanded_chars - prompt_chars));
+                    notes.push(format!(
+                        "  the handoff adds {} characters to the task:",
+                        expanded_chars - prompt_chars
+                    ));
                     notes.push(expanded.clone());
                 }
                 for (agent, _) in agents {
@@ -4082,7 +5827,10 @@ impl App {
             return Vec::new();
         }
         let before: String = self.input[..self.cursor].iter().collect();
-        if let Some(args) = before.strip_prefix("/model ").filter(|_| self.cursor == self.input.len()) {
+        if let Some(args) = before
+            .strip_prefix("/model ")
+            .filter(|_| self.cursor == self.input.len())
+        {
             return self.model_menu(args);
         }
         let agents: Vec<(&str, bool)> = self.agents.iter().map(|a| (a.name(), a.spec().read)).collect();
@@ -4091,7 +5839,9 @@ impl App {
 
     /// Ctrl-W, Alt-Backspace: the word before the cursor goes, with the spaces after it.
     fn cut_word_back(&mut self) {
-        if self.delete_input_selection() { return; }
+        if self.delete_input_selection() {
+            return;
+        }
         let start = word_start(&self.input, self.cursor);
         self.input.drain(start..self.cursor);
         self.cursor = start;
@@ -4100,7 +5850,10 @@ impl App {
     /// The word before the cursor becomes a menu entry.
     fn complete(&mut self, with: &str) {
         self.input_anchor = None;
-        let start = self.input[..self.cursor].iter().rposition(|c| matches!(c, ' ' | '\n')).map_or(0, |i| i + 1);
+        let start = self.input[..self.cursor]
+            .iter()
+            .rposition(|c| matches!(c, ' ' | '\n'))
+            .map_or(0, |i| i + 1);
         let chars: Vec<char> = with.chars().collect();
         let n = chars.len();
         self.input.splice(start..self.cursor, chars);
@@ -4121,14 +5874,24 @@ impl App {
 
     /// A paste goes into the input as it is, its lines kept; nothing is sent until Enter.
     fn paste(&mut self, text: &str) {
-        if self.input.iter().collect::<String>().trim_start().starts_with("/attach ") {
+        if self
+            .input
+            .iter()
+            .collect::<String>()
+            .trim_start()
+            .starts_with("/attach ")
+        {
             self.insert(&clean(text));
             return;
         }
         let path = ringo_cli::images::path(text, &self.s.repo);
-        if path.is_file() && path.extension().is_some_and(|e| {
-            ["png", "jpg", "jpeg", "gif", "webp"].iter().any(|ext| e.eq_ignore_ascii_case(ext))
-        }) {
+        if path.is_file()
+            && path.extension().is_some_and(|e| {
+                ["png", "jpg", "jpeg", "gif", "webp"]
+                    .iter()
+                    .any(|ext| e.eq_ignore_ascii_case(ext))
+            })
+        {
             match ringo_cli::images::attach(&path, &self.s.dir) {
                 Ok(marker) => self.insert(&format!("{marker} ")),
                 Err(e) => self.say(format!("  {e}")),
@@ -4154,8 +5917,13 @@ impl App {
         let visible = (std::mem::take(&mut self.input), self.cursor);
         // A recalled message is already safe in history. Recover the unsent draft it temporarily replaced.
         self.cleared = Some(if self.hist < self.history.len() {
-            self.draft.take().filter(|(text, _)| !text.is_empty()).unwrap_or(visible)
-        } else { visible });
+            self.draft
+                .take()
+                .filter(|(text, _)| !text.is_empty())
+                .unwrap_or(visible)
+        } else {
+            visible
+        });
         self.cursor = 0;
         self.hist = self.history.len();
         self.draft = None;
@@ -4169,7 +5937,9 @@ impl App {
     }
 
     fn selected_input(&self) -> String {
-        self.input_selection().map(|r| self.input[r].iter().collect()).unwrap_or_default()
+        self.input_selection()
+            .map(|r| self.input[r].iter().collect())
+            .unwrap_or_default()
     }
 
     fn delete_input_selection(&mut self) -> bool {
@@ -4179,17 +5949,28 @@ impl App {
             self.cursor = range.start;
             self.input.drain(range);
             true
-        } else { false }
+        } else {
+            false
+        }
     }
 
     /// A mouse column names a character boundary, never a UTF-8 byte or half a wide character.
     fn input_at(&self, column: u16, row: u16) -> usize {
-        if self.input_view.height == 0 { return self.cursor; }
-        let layout = input_layout(&self.input, self.cursor,
-            (self.input_view.width as usize).saturating_sub(self.input_mark_w));
+        if self.input_view.height == 0 {
+            return self.cursor;
+        }
+        let layout = input_layout(
+            &self.input,
+            self.cursor,
+            (self.input_view.width as usize).saturating_sub(self.input_mark_w),
+        );
         let row = row.clamp(self.input_view.y, self.input_view.bottom().saturating_sub(1));
-        let spot = (self.input_top + row.saturating_sub(self.input_view.y) as usize,
-                    column.saturating_sub(self.input_view.x).saturating_sub(self.input_mark_w as u16) as usize);
+        let spot = (
+            self.input_top + row.saturating_sub(self.input_view.y) as usize,
+            column
+                .saturating_sub(self.input_view.x)
+                .saturating_sub(self.input_mark_w as u16) as usize,
+        );
         layout.positions.iter().rposition(|p| *p <= spot).unwrap_or(0)
     }
 
@@ -4198,8 +5979,13 @@ impl App {
     fn choices(&self, p: &ringo_cli::parse::Permission) -> Vec<(Decision, String)> {
         let mut choices = vec![(Decision::Once, "Yes".to_string())];
         if !self.s.always_asks(p) {
-            choices.push((Decision::Session, format!("Yes, and allow `{}` for the rest of this session",
-                                                     ringo_cli::parse::short(&p.rule, 50))));
+            choices.push((
+                Decision::Session,
+                format!(
+                    "Yes, and allow `{}` for the rest of this session",
+                    ringo_cli::parse::short(&p.rule, 50)
+                ),
+            ));
         }
         choices.push((Decision::Deny, "No, carry on without it (Esc)".into()));
         choices
@@ -4207,7 +5993,9 @@ impl App {
 
     /// Keys while an agent waits for an answer and the input is empty. True when the key was the dialog's.
     fn answer_key(&mut self, k: &KeyEvent) -> bool {
-        let Some((id, p)) = self.s.pending().filter(|_| self.input.is_empty()) else { return false };
+        let Some((id, p)) = self.s.pending().filter(|_| self.input.is_empty()) else {
+            return false;
+        };
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && matches!(k.code, KeyCode::Char('c' | 'd')) {
             return false; // Ctrl-C still quits
@@ -4244,6 +6032,10 @@ impl App {
         true
     }
 
+    fn has_active_work(&self) -> bool {
+        self.s.running() > 0 || self.s.check_store().is_ok_and(|checks| checks.running() > 0)
+    }
+
     fn key(&mut self, k: KeyEvent) {
         if k.kind != KeyEventKind::Press {
             return;
@@ -4266,12 +6058,20 @@ impl App {
         }
         // AltGr is reported as Ctrl+Alt by some Windows terminals. Its printable characters are text, including
         // @ and backslash on international layouts, before any Ctrl/Alt editing shortcuts get a chance to eat them.
-        if ctrl && alt && let KeyCode::Char(c) = k.code {
+        if ctrl
+            && alt
+            && let KeyCode::Char(c) = k.code
+        {
             self.insert(c.encode_utf8(&mut [0; 4]));
             return;
         }
         // Selection keys precede completion/history, so Shift-Up never recalls a different draft.
-        if shift && matches!(k.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End) {
+        if shift
+            && matches!(
+                k.code,
+                KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End
+            )
+        {
             self.input_anchor.get_or_insert(self.cursor);
             self.cursor = match k.code {
                 KeyCode::Left if ctrl || alt => word_start(&self.input, self.cursor),
@@ -4291,8 +6091,14 @@ impl App {
         if ctrl && matches!(k.code, KeyCode::Char('c' | 'x')) && self.input_selection().is_some() {
             let text = self.selected_input();
             let copied = copy(&text);
-            if k.code == KeyCode::Char('x') { self.delete_input_selection(); }
-            self.note(if copied { "copied selected text" } else { "asked the terminal to copy selected text" });
+            if k.code == KeyCode::Char('x') {
+                self.delete_input_selection();
+            }
+            self.note(if copied {
+                "copied selected text"
+            } else {
+                "asked the terminal to copy selected text"
+            });
             return;
         }
         if ctrl && shift && matches!(k.code, KeyCode::Char('a' | 'A')) {
@@ -4309,13 +6115,20 @@ impl App {
         }
         if self.input_selection().is_some() && matches!(k.code, KeyCode::Left | KeyCode::Right) && !(ctrl || alt) {
             let range = self.input_selection().expect("selected input");
-            self.cursor = if k.code == KeyCode::Left { range.start } else { range.end };
+            self.cursor = if k.code == KeyCode::Left {
+                range.start
+            } else {
+                range.end
+            };
             self.input_anchor = None;
             return;
         }
-        if matches!(k.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End | KeyCode::Esc)
-            || ctrl && matches!(k.code, KeyCode::Char('a' | 'e' | 'u' | 'k'))
-            || alt && matches!(k.code, KeyCode::Char('b' | 'f' | 'd')) {
+        if matches!(
+            k.code,
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End | KeyCode::Esc
+        ) || ctrl && matches!(k.code, KeyCode::Char('a' | 'e' | 'u' | 'k'))
+            || alt && matches!(k.code, KeyCode::Char('b' | 'f' | 'd'))
+        {
             self.input_anchor = None;
         }
         if matches!(k.code, KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete) {
@@ -4326,7 +6139,11 @@ impl App {
         let entries = self.menu_entries();
         if !entries.is_empty() {
             let pick = self.pick.min(entries.len() - 1);
-            let word: String = self.input[..self.cursor].iter().rev().take_while(|c| !matches!(c, ' ' | '\n')).collect();
+            let word: String = self.input[..self.cursor]
+                .iter()
+                .rev()
+                .take_while(|c| !matches!(c, ' ' | '\n'))
+                .collect();
             let word: String = word.chars().rev().collect();
             let whole = entries.iter().any(|(to, ..)| *to == word);
             let pasted = burst || event::poll(Duration::ZERO).unwrap_or(false);
@@ -4334,8 +6151,12 @@ impl App {
             match k.code {
                 KeyCode::Up if choosing => return self.pick = (pick + entries.len() - 1) % entries.len(),
                 KeyCode::Down if choosing => return self.pick = (pick + 1) % entries.len(),
-                KeyCode::PageUp if choosing && self.scroll == 0 => return self.pick = pick.saturating_sub(self.menu_page),
-                KeyCode::PageDown if choosing && self.scroll == 0 => return self.pick = (pick + self.menu_page).min(entries.len() - 1),
+                KeyCode::PageUp if choosing && self.scroll == 0 => {
+                    return self.pick = pick.saturating_sub(self.menu_page);
+                }
+                KeyCode::PageDown if choosing && self.scroll == 0 => {
+                    return self.pick = (pick + self.menu_page).min(entries.len() - 1);
+                }
                 KeyCode::Esc => {
                     self.menu_off = true;
                     self.pick = 0;
@@ -4357,12 +6178,10 @@ impl App {
         self.pick = 0;
         let page = (self.view.height as usize).saturating_sub(2).max(1);
         match k.code {
-            KeyCode::Char('v') if ctrl => {
-                match ringo_cli::images::clipboard(&self.s.dir) {
-                    Ok(marker) => self.insert(&format!("{marker} ")),
-                    Err(e) => self.say(format!("  {e}")),
-                }
-            }
+            KeyCode::Char('v') if ctrl => match ringo_cli::images::clipboard(&self.s.dir) {
+                Ok(marker) => self.insert(&format!("{marker} ")),
+                Err(e) => self.say(format!("  {e}")),
+            },
             KeyCode::Char('c' | 'd') if ctrl => {
                 if !self.input.is_empty() {
                     self.clear_input();
@@ -4372,10 +6191,10 @@ impl App {
                     self.quit = true;
                 } else {
                     self.quit_armed = true;
-                    let n = self.s.running();
-                    self.say(match n {
-                        0 => "  Ctrl-C again quits".to_string(),
-                        n => format!("  Ctrl-C again stops {} and quits", if n == 1 { "the job running".into() } else { format!("the {n} jobs running") }),
+                    self.say(if self.has_active_work() {
+                        "  Ctrl-C again stops active jobs and task checks and quits"
+                    } else {
+                        "  Ctrl-C again quits"
                     });
                 }
             }
@@ -4411,13 +6230,17 @@ impl App {
             KeyCode::Char('j') if ctrl => self.insert("\n"),
             // `?` typed on an empty line shows the keys at once, as the hint beside the input says; a `?` that
             // starts a paste (more keys right behind it) is text
-            KeyCode::Char('?') if !alt && self.input.is_empty() && !burst && !event::poll(Duration::ZERO).unwrap_or(false) => {
+            KeyCode::Char('?')
+                if !alt && self.input.is_empty() && !burst && !event::poll(Duration::ZERO).unwrap_or(false) =>
+            {
                 self.scroll = 0;
                 self.show_keys();
             }
             KeyCode::Char(c) if !ctrl => self.insert(c.encode_utf8(&mut [0; 4])),
             KeyCode::Enter if alt || shift => self.insert("\n"),
-            KeyCode::Enter if self.cursor > 0 && self.input[self.cursor - 1] == '\\' => self.input[self.cursor - 1] = '\n',
+            KeyCode::Enter if self.cursor > 0 && self.input[self.cursor - 1] == '\\' => {
+                self.input[self.cursor - 1] = '\n'
+            }
             // An Enter right behind another key, or with more keys queued behind it: a paste in a terminal without
             // bracketed paste. Its lines stay in the input, its last one too, instead of being sent (each a model call).
             KeyCode::Enter if burst || event::poll(Duration::ZERO).unwrap_or(false) => self.insert("\n"),
@@ -4472,7 +6295,10 @@ impl App {
     /// The entry a row of the fitted conversation is in, and which of its rows it is (a row past the end: past the
     /// last entry).
     fn place(&self, mut row: usize) -> (usize, usize) {
-        let entry = self.fitted.iter().position(|rows| row.checked_sub(rows.len()).map(|rest| row = rest).is_none());
+        let entry = self
+            .fitted
+            .iter()
+            .position(|rows| row.checked_sub(rows.len()).map(|rest| row = rest).is_none());
         (entry.unwrap_or(self.fitted.len()), row)
     }
 
@@ -4480,7 +6306,11 @@ impl App {
     /// again, it came out shorter) is its last.
     fn row_of(&self, (entry, row): (usize, usize)) -> usize {
         let before: usize = self.fitted.iter().take(entry).map(Vec::len).sum();
-        before + self.fitted.get(entry).map_or(row, |rows| row.min(rows.len().saturating_sub(1)))
+        before
+            + self
+                .fitted
+                .get(entry)
+                .map_or(row, |rows| row.min(rows.len().saturating_sub(1)))
     }
 
     /// The wheel scrolls the conversation; a drag over it selects its text and copies it when the button comes up.
@@ -4532,8 +6362,16 @@ impl App {
                     self.sel = None; // a click, not a selection
                 } else {
                     let n = text.lines().count();
-                    let what = if n == 1 { "1 line".to_string() } else { format!("{n} lines") };
-                    self.note(if copy(&text) { format!("copied {what}") } else { format!("asked the terminal to copy {what}") });
+                    let what = if n == 1 {
+                        "1 line".to_string()
+                    } else {
+                        format!("{n} lines")
+                    };
+                    self.note(if copy(&text) {
+                        format!("copied {what}")
+                    } else {
+                        format!("asked the terminal to copy {what}")
+                    });
                 }
             }
             _ => return false,
@@ -4550,15 +6388,23 @@ impl App {
 
     /// The selected text: each row's selected columns, its trailing spaces cut.
     fn selected(&self) -> String {
-        let Some((a, b)) = self.selection() else { return String::new() };
-        self.fitted.iter().flatten().enumerate().skip(a.0).take(b.0 - a.0 + 1)
+        let Some((a, b)) = self.selection() else {
+            return String::new();
+        };
+        self.fitted
+            .iter()
+            .flatten()
+            .enumerate()
+            .skip(a.0)
+            .take(b.0 - a.0 + 1)
             .map(|(r, line)| {
                 let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
                 let from = if r == a.0 { a.1 } else { 0 };
                 let to = if r == b.0 { b.1 + 1 } else { usize::MAX };
                 slice_cols(&text, from, to).trim_end().to_string()
             })
-            .collect::<Vec<_>>().join("\n")
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Fits the entries not yet fitted to `width` (every entry after the width changed); the conversation's rows.
@@ -4567,9 +6413,14 @@ impl App {
             let extra = self.out.len() - KEEP;
             self.out.drain(..extra);
             self.fitted.drain(..extra.min(self.fitted.len()));
-            self.streams.retain(|_, s| s.at.checked_sub(extra).map(|n| s.at = n).is_some());
-            self.anchor = self.anchor.and_then(|(entry, row)| Some((entry.checked_sub(extra)?, row)));
-            self.sel = self.sel.and_then(|(a, b)| Some(((a.0.checked_sub(extra)?, a.1, a.2), (b.0.checked_sub(extra)?, b.1, b.2))));
+            self.streams
+                .retain(|_, s| s.at.checked_sub(extra).map(|n| s.at = n).is_some());
+            self.anchor = self
+                .anchor
+                .and_then(|(entry, row)| Some((entry.checked_sub(extra)?, row)));
+            self.sel = self
+                .sel
+                .and_then(|(a, b)| Some(((a.0.checked_sub(extra)?, a.1, a.2), (b.0.checked_sub(extra)?, b.1, b.2))));
         }
         if width != self.fitted_w {
             self.fitted.clear();
@@ -4593,22 +6444,42 @@ impl App {
         let live_rows = self.job_rows(width, (h / 3).max(2));
         let total = self.fit_to(width) + live_rows.len();
         // `scroll` as the last frame left it: no key or wheel moved it since, so the place it kept still holds
-        if self.scroll > 0 && self.scroll == self.scrolled && let Some(at) = self.anchor {
+        if self.scroll > 0
+            && self.scroll == self.scrolled
+            && let Some(at) = self.anchor
+        {
             self.scroll = total.saturating_sub(h + self.row_of(at));
         }
         self.scroll = self.scroll.min(total.saturating_sub(h));
         let top = total.saturating_sub(h + self.scroll);
         self.scrolled = self.scroll;
         self.anchor = (self.scroll > 0).then(|| self.place(top));
-        let shown: Vec<Line<'static>> = self.fitted.iter().flatten().chain(live_rows.iter()).skip(top).take(h).cloned().collect();
+        let shown: Vec<Line<'static>> = self
+            .fitted
+            .iter()
+            .flatten()
+            .chain(live_rows.iter())
+            .skip(top)
+            .take(h)
+            .cloned()
+            .collect();
         f.render_widget(Paragraph::new(shown), area);
         // until the owner says something: where to start, centred a third of the way down, under any notes
-        let splash = if self.spoke { Vec::new() } else { self.splash(panel, h.saturating_sub(total + 1)) };
+        let splash = if self.spoke {
+            Vec::new()
+        } else {
+            self.splash(panel, h.saturating_sub(total + 1))
+        };
         let from = (total + 1).max(h.saturating_sub(splash.len()) / 3);
         if !splash.is_empty() && from + splash.len() <= h && splash.iter().all(|l| l.width() <= area.width as usize) {
             for (i, line) in splash.into_iter().enumerate() {
                 let w = line.width() as u16;
-                let at = Rect { x: area.x + (area.width - w) / 2, y: area.y + (from + i) as u16, width: w, height: 1 };
+                let at = Rect {
+                    x: area.x + (area.width - w) / 2,
+                    y: area.y + (from + i) as u16,
+                    width: w,
+                    height: 1,
+                };
                 f.render_widget(Paragraph::new(line), at);
             }
         }
@@ -4641,19 +6512,40 @@ impl App {
             let (who, who_style) = self.who(job);
             let head = format!(" {} ", self.spinner());
             let id = format!("#{} ", job.id);
-            let calls = match job.calls { 0 => String::new(), 1 => " · 1 call".into(), n => format!(" · {n} calls") };
-            let tokens = match job.tokens_so_far() { 0 => String::new(), n => format!(" · {} tokens", fmt_tokens(n)) };
+            let calls = match job.calls {
+                0 => String::new(),
+                1 => " · 1 call".into(),
+                n => format!(" · {n} calls"),
+            };
+            let tokens = match job.tokens_so_far() {
+                0 => String::new(),
+                n => format!(" · {} tokens", fmt_tokens(n)),
+            };
             let stats = format!(" · {}{tokens}{calls} · ", fmt_age(job.age()));
-            let room = width.saturating_sub(head.chars().count() + id.len() + who.chars().count() + stats.chars().count());
-            let overlaps: Vec<String> = self.s.overlaps(job.id).into_iter()
-                .map(|(other, files)| format!("#{other} {}", files.join(", "))).collect();
-            let warning = if overlaps.is_empty() { String::new() } else {
-                format!("{} ", short(&format!("⚠ same files as {}", overlaps.join("; ")), room / 2))
+            let room =
+                width.saturating_sub(head.chars().count() + id.len() + who.chars().count() + stats.chars().count());
+            let overlaps: Vec<String> = self
+                .s
+                .overlaps(job.id)
+                .into_iter()
+                .map(|(other, files)| format!("#{other} {}", files.join(", ")))
+                .collect();
+            let warning = if overlaps.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "{} ",
+                    short(&format!("⚠ same files as {}", overlaps.join("; ")), room / 2)
+                )
             };
             let detail = short(&job.activity, room.saturating_sub(warning.chars().count()));
             lines.push(Line::from(vec![
-                Span::styled(head, t.running), Span::styled(id, t.dim), Span::styled(who, who_style),
-                Span::styled(stats, t.dim), Span::styled(warning, t.warn), Span::raw(detail),
+                Span::styled(head, t.running),
+                Span::styled(id, t.dim),
+                Span::styled(who, who_style),
+                Span::styled(stats, t.dim),
+                Span::styled(warning, t.warn),
+                Span::raw(detail),
             ]));
             if let Kind::Agent { agent, .. } = job.kind {
                 let (ctx, limit) = self.s.context_fill(agent);
@@ -4665,9 +6557,14 @@ impl App {
                 }
             }
             for sub in job.subs.iter().filter(|s| s.ended.is_none()) {
-                let text = if sub.activity.is_empty() { sub.label.clone() } else { format!("{}: {}", sub.label, sub.activity) };
+                let text = if sub.activity.is_empty() {
+                    sub.label.clone()
+                } else {
+                    format!("{}: {}", sub.label, sub.activity)
+                };
                 lines.push(Line::from(vec![
-                    Span::styled("     └ ", t.dim), Span::styled(format!("{} ", self.spinner()), t.running),
+                    Span::styled("     └ ", t.dim),
+                    Span::styled(format!("{} ", self.spinner()), t.running),
                     Span::styled(short(&text, width.saturating_sub(9)), t.dim),
                 ]));
             }
@@ -4675,7 +6572,10 @@ impl App {
         if lines.len() > max {
             let cut = lines.len() - max + 1;
             lines.truncate(max.saturating_sub(1));
-            lines.push(Line::styled(format!("   … {cut} more rows (/show N prints a job's log)"), t.dim));
+            lines.push(Line::styled(
+                format!("   … {cut} more rows (/show N prints a job's log)"),
+                t.dim,
+            ));
         }
         lines
     }
@@ -4687,17 +6587,27 @@ impl App {
         let panel = width >= PANEL_AT;
         let mut queue: Vec<Line<'static>> = Vec::new();
         if !panel {
-            queue = self.queue.iter().take(3).map(|(agent, task, _)| {
-                let head = format!("   ↳ next for {}: ", agent.name());
-                let text = one_row(&clean(task).replace('\n', " "), w.saturating_sub(cols(&head)));
-                Line::from(vec![Span::styled(head, t.dim), Span::styled(text, t.selected)])
-            }).collect();
+            queue = self
+                .queue
+                .iter()
+                .take(3)
+                .map(|(agent, task, _)| {
+                    let head = format!("   ↳ next for {}: ", agent.name());
+                    let text = one_row(&clean(task).replace('\n', " "), w.saturating_sub(cols(&head)));
+                    Line::from(vec![Span::styled(head, t.dim), Span::styled(text, t.selected)])
+                })
+                .collect();
             if self.queue.len() > 3 {
-                queue.push(Line::styled(format!("   … {} more queued", self.queue.len() - 3), t.dim));
+                queue.push(Line::styled(
+                    format!("   … {} more queued", self.queue.len() - 3),
+                    t.dim,
+                ));
             }
         }
         let ask = self.prompt_lines(w.saturating_sub(2));
-        let ask_h = ask.as_ref().map_or(0, |(_, lines)| (lines.len() as u16 + 1).clamp(2, (height / 2).max(2)));
+        let ask_h = ask
+            .as_ref()
+            .map_or(0, |(_, lines)| (lines.len() as u16 + 1).clamp(2, (height / 2).max(2)));
         let typing = ask.is_none() || !self.input.is_empty();
         let mut mark: Vec<Span<'static>> = match self.target() {
             Some((name, style)) => vec![Span::styled(format!(" {name}"), style), Span::styled(" ❯ ", t.focus)],
@@ -4711,22 +6621,52 @@ impl App {
         let shown = rows.len().min((height / 4).clamp(1, 10) as usize);
         let top = (at.0 + 1).saturating_sub(shown);
         let entries = if typing { self.menu_entries() } else { Vec::new() };
-        let room = ((height / 4).clamp(1, 6) as usize).min((height as usize)
-            .saturating_sub(4 + shown + ask_h as usize + queue.len()));
+        let room = ((height / 4).clamp(1, 6) as usize)
+            .min((height as usize).saturating_sub(4 + shown + ask_h as usize + queue.len()));
         let pick = self.pick.min(entries.len().saturating_sub(1));
         let first = (pick + 1).saturating_sub(room);
-        let label = entries.iter().map(|(_, l, _)| cols(l)).max().unwrap_or(0).min(w.saturating_sub(4) / 2);
-        let menu = entries.iter().enumerate().skip(first).take(room)
+        let label = entries
+            .iter()
+            .map(|(_, l, _)| cols(l))
+            .max()
+            .unwrap_or(0)
+            .min(w.saturating_sub(4) / 2);
+        let menu = entries
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(room)
             .map(|(i, (_, l, what))| {
                 let (mark, style) = if i == pick { ("› ", t.focus) } else { ("  ", t.dim) };
                 let label_text = cut(l, label);
-                let head = cut(&format!(" {mark}{label_text}{} ", " ".repeat(label.saturating_sub(cols(&label_text)))), w);
+                let head = cut(
+                    &format!(
+                        " {mark}{label_text}{} ",
+                        " ".repeat(label.saturating_sub(cols(&label_text)))
+                    ),
+                    w,
+                );
                 let detail = one_row(what, w.saturating_sub(cols(&head)));
-                Line::from(vec![Span::styled(head, style),
-                                Span::styled(detail, if i == pick { t.title } else { t.dim })])
+                Line::from(vec![
+                    Span::styled(head, style),
+                    Span::styled(detail, if i == pick { t.title } else { t.dim }),
+                ])
             })
             .collect();
-        Live { panel, queue, ask, ask_h, typing, rows, at, top, shown, menu, mark, mark_w }
+        Live {
+            panel,
+            queue,
+            ask,
+            ask_h,
+            typing,
+            rows,
+            at,
+            top,
+            shown,
+            menu,
+            mark,
+            mark_w,
+        }
     }
 
     /// The cat's state now: asking beats working beats how the last job ended (for MOOD after it) beats idle.
@@ -4735,7 +6675,13 @@ impl App {
         match self.ended_at {
             _ if self.s.pending().is_some() => ("asking", t.warn),
             _ if self.s.running() > 0 => ("working", t.running),
-            Some((ok, at)) if at.elapsed() < MOOD => if ok { ("done", t.ok) } else { ("failed", t.fail) },
+            Some((ok, at)) if at.elapsed() < MOOD => {
+                if ok {
+                    ("done", t.ok)
+                } else {
+                    ("failed", t.fail)
+                }
+            }
             _ => ("idle", t.title),
         }
     }
@@ -4756,7 +6702,11 @@ impl App {
         let ((_, style), (state, frame)) = (self.mood(), self.look());
         out.push(head("AGENTS"));
         for &agent in &self.agents {
-            let job = self.s.jobs.iter().rev()
+            let job = self
+                .s
+                .jobs
+                .iter()
+                .rev()
                 .find(|j| j.running() && matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent));
             let (dot, what, style) = match job {
                 Some(j) if !j.asks.is_empty() => ("◍", "asking you".to_string(), t.warn),
@@ -4767,14 +6717,24 @@ impl App {
             // a long name gives way to the state
             let name = one_row(agent.name(), width.saturating_sub(2 + 1 + cols(&what)).clamp(4, 12));
             let what = one_row(&what, width.saturating_sub(2 + cols(&name).max(8) + 1));
-            out.push(Line::from(vec![Span::styled(format!("{dot} "), style),
-                                     Span::styled(format!("{name:<8} "), self.agent_style(agent)),
-                                     Span::styled(what, t.dim)]));
+            out.push(Line::from(vec![
+                Span::styled(format!("{dot} "), style),
+                Span::styled(format!("{name:<8} "), self.agent_style(agent)),
+                Span::styled(what, t.dim),
+            ]));
         }
-        for job in self.s.jobs.iter().filter(|j| j.running() && matches!(j.kind, Kind::Ringo { .. })) {
+        for job in self
+            .s
+            .jobs
+            .iter()
+            .filter(|j| j.running() && matches!(j.kind, Kind::Ringo { .. }))
+        {
             let (who, style) = self.who(job);
-            out.push(Line::from(vec![Span::styled("◉ ", t.running), Span::styled(fit(&who), style),
-                                     Span::styled(format!(" {}", fmt_age(job.age())), t.dim)]));
+            out.push(Line::from(vec![
+                Span::styled("◉ ", t.running),
+                Span::styled(fit(&who), style),
+                Span::styled(format!(" {}", fmt_age(job.age())), t.dim),
+            ]));
         }
         // each plan's limits, a gauge a window: "claude 5h ▰▱▱▱▱▱  2%"
         if !self.limits.is_empty() {
@@ -4789,26 +6749,52 @@ impl App {
                         "week" => "wk".into(),
                         n => n.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect(),
                     };
-                    let on = ((w.percent.clamp(0.0, 100.0) / 100.0 * cells as f64).round() as usize).max((w.percent > 0.0) as usize);
+                    let on = ((w.percent.clamp(0.0, 100.0) / 100.0 * cells as f64).round() as usize)
+                        .max((w.percent > 0.0) as usize);
                     out.push(Line::from(vec![
-                        Span::styled(format!("{:<7}", if i == 0 { one_row(agent.name(), 6) } else { String::new() }), self.agent_style(*agent)),
-                        Span::styled(format!("{short:<3}"), t.dim), Span::styled("▰".repeat(on), used_style(w.percent, t)),
-                        Span::styled("▱".repeat(cells - on), t.border), Span::styled(format!(" {:>3.0}%", w.percent), t.dim)]));
+                        Span::styled(
+                            format!(
+                                "{:<7}",
+                                if i == 0 {
+                                    one_row(agent.name(), 6)
+                                } else {
+                                    String::new()
+                                }
+                            ),
+                            self.agent_style(*agent),
+                        ),
+                        Span::styled(format!("{short:<3}"), t.dim),
+                        Span::styled("▰".repeat(on), used_style(w.percent, t)),
+                        Span::styled("▱".repeat(cells - on), t.border),
+                        Span::styled(format!(" {:>3.0}%", w.percent), t.dim),
+                    ]));
                 }
             }
         }
         // the turn in this folder: the running one, else the last
-        let turn = self.s.jobs.iter().rev().find(|j| matches!(j.kind, Kind::Agent { write: false, .. }));
+        let turn = self
+            .s
+            .jobs
+            .iter()
+            .rev()
+            .find(|j| matches!(j.kind, Kind::Agent { write: false, .. }));
         if let Some(job) = turn {
             let (who, style) = self.who(job);
             out.push(Line::default());
             out.push(head(if job.running() { "THIS TURN" } else { "LAST TURN" }));
-            out.push(Line::from(vec![Span::styled(format!("#{} ", job.id), t.dim), Span::styled(who, style),
-                                     Span::styled(format!(" · {}", fmt_age(job.age())), t.dim)]));
+            out.push(Line::from(vec![
+                Span::styled(format!("#{} ", job.id), t.dim),
+                Span::styled(who, style),
+                Span::styled(format!(" · {}", fmt_age(job.age())), t.dim),
+            ]));
             // Show actual context fill (ctx / threshold) in the gauge and split fresh tokens from cheap cache_read
             // underneath, so repeated cached tool-call reads do not look like 100k+ of fresh token burn.
-            let fresh = job.tokens.input + job.tokens.cache_write + job.tokens.output
-                + job.live.input + job.live.cache_write + job.live.output;
+            let fresh = job.tokens.input
+                + job.tokens.cache_write
+                + job.tokens.output
+                + job.live.input
+                + job.live.cache_write
+                + job.live.output;
             let cached = job.tokens.cache_read + job.live.cache_read;
             let (ctx, limit) = match job.kind {
                 Kind::Agent { agent, .. } => self.s.context_fill(agent),
@@ -4816,13 +6802,18 @@ impl App {
             };
             let (cells, warn, label, breakdown) = turn_gauge(fresh, cached, ctx, limit);
             let gauge = format!("{}{}", "▰".repeat(cells), "▱".repeat(8 - cells));
-            out.push(Line::from(vec![Span::styled(gauge, if warn { t.warn } else { t.running }),
-                                     Span::styled(label, t.dim)]));
+            out.push(Line::from(vec![
+                Span::styled(gauge, if warn { t.warn } else { t.running }),
+                Span::styled(label, t.dim),
+            ]));
             if let Some(breakdown) = breakdown {
                 out.push(Line::styled(fit(&breakdown), t.dim));
             }
             if let Kind::Agent { agent, .. } = job.kind
-                && self.s.adaptive_preview(agent).is_some_and(|v| v.action == ringo_cli::context_policy::Action::Fresh)
+                && self
+                    .s
+                    .adaptive_preview(agent)
+                    .is_some_and(|v| v.action == ringo_cli::context_policy::Action::Fresh)
             {
                 out.push(Line::styled(fit("next turn: compact (adaptive)"), t.ok));
             }
@@ -4833,8 +6824,14 @@ impl App {
                 }
             }
         }
-        if let Some(job) = self.s.jobs.iter().rev().find(|j| !j.running() && j.after.is_some() && !j.changed.is_empty())
-            .filter(|j| !j.undone) {
+        if let Some(job) = self
+            .s
+            .jobs
+            .iter()
+            .rev()
+            .find(|j| !j.running() && j.after.is_some() && !j.changed.is_empty())
+            .filter(|j| !j.undone)
+        {
             out.push(Line::default());
             out.push(head("CHANGED"));
             out.extend(job.changed.iter().take(4).map(|f| Line::raw(fit(f))));
@@ -4843,7 +6840,12 @@ impl App {
             }
             out.push(Line::styled(fit("/undo takes it back"), t.dim));
         }
-        let copies: Vec<&ringo_cli::Job> = self.s.jobs.iter().filter(|j| j.worktree.is_some() && !j.applied).collect();
+        let copies: Vec<&ringo_cli::Job> = self
+            .s
+            .jobs
+            .iter()
+            .filter(|j| j.worktree.is_some() && !j.applied)
+            .collect();
         if !copies.is_empty() {
             out.push(Line::default());
             out.push(head("COPIES"));
@@ -4855,20 +6857,32 @@ impl App {
                     Status::Failed(_) => "failed".into(),
                     Status::Cancelled => "stopped".into(),
                 };
-                let name = match job.kind { Kind::Agent { agent, .. } => agent.name(), Kind::Ringo { .. } => "ringo" };
-                out.push(Line::from(vec![Span::styled(format!("#{} {name} ", job.id), t.dim), Span::raw(fit(&what))]));
+                let name = match job.kind {
+                    Kind::Agent { agent, .. } => agent.name(),
+                    Kind::Ringo { .. } => "ringo",
+                };
+                out.push(Line::from(vec![
+                    Span::styled(format!("#{} {name} ", job.id), t.dim),
+                    Span::raw(fit(&what)),
+                ]));
             }
         }
         if !self.queue.is_empty() {
             out.push(Line::default());
             out.push(head("NEXT"));
             for (agent, task, _) in &self.queue {
-                out.push(Line::styled(fit(&format!("↳ {}: {}", agent.name(), clean(task).replace('\n', " "))), t.selected));
+                out.push(Line::styled(
+                    fit(&format!("↳ {}: {}", agent.name(), clean(task).replace('\n', " "))),
+                    t.selected,
+                ));
             }
         }
         // a cat only where it hides nothing below it
         let fits = |cat: &Vec<Line<'static>>| cat.len() + 1 + out.len() <= height;
-        let cat = mascot(state).get(frame).map(|rows| rows.iter().map(|r| Line::styled(fit(r), style)).collect()).filter(fits);
+        let cat = mascot(state)
+            .get(frame)
+            .map(|rows| rows.iter().map(|r| Line::styled(fit(r), style)).collect())
+            .filter(fits);
         if let Some(mut cat) = cat {
             cat.push(Line::default());
             out.splice(0..0, cat);
@@ -4886,23 +6900,38 @@ impl App {
         self.menu_page = live.menu.len().max(1);
         let t = self.theme;
         let w = area.width as usize;
-        let [head, rule, middle, below, base, asked, input, menu] = Layout::vertical([Constraint::Length(1),
-            Constraint::Length(1), Constraint::Min(1),
-            Constraint::Length(live.queue.len() as u16), Constraint::Length(1),
-            Constraint::Length(live.ask_h), Constraint::Length(live.input_h()),
-            Constraint::Length(live.menu.len() as u16)]).areas(area);
+        let [head, rule, middle, below, base, asked, input, menu] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(live.queue.len() as u16),
+            Constraint::Length(1),
+            Constraint::Length(live.ask_h),
+            Constraint::Length(live.input_h()),
+            Constraint::Length(live.menu.len() as u16),
+        ])
+        .areas(area);
         self.input_view = input;
         self.input_top = live.top;
         self.input_mark_w = live.mark_w;
         // the head: the mark and the folder; the mode and the session's tokens at the right
         let (mode, tokens) = (self.s.mode.name(), fmt_tokens(self.s.tokens()));
-        let tier = match self.s.tier { Tier::Standard => String::new(), t => format!("{} · ", t.name()) };
+        let tier = match self.s.tier {
+            Tier::Standard => String::new(),
+            t => format!("{} · ", t.name()),
+        };
         let tier = format!("{}{tier}", if self.s.separate { "separate · " } else { "" });
         // a tier other than standard (and /separate) is the last to go: it changes what each turn costs
-        let right = [format!("{mode} mode · {tier}{tokens} tokens "), format!("{mode} · {tier}{tokens} "),
-                     format!("{} ", tier.trim_end_matches(['·', ' '])), String::new()].into_iter()
-            .filter(|r| r.is_empty() || !r.trim().is_empty())
-            .find(|r| 10 + 8 + cols(r) <= w).unwrap_or_default(); // a narrow head keeps the folder's start
+        let right = [
+            format!("{mode} mode · {tier}{tokens} tokens "),
+            format!("{mode} · {tier}{tokens} "),
+            format!("{} ", tier.trim_end_matches(['·', ' '])),
+            String::new(),
+        ]
+        .into_iter()
+        .filter(|r| r.is_empty() || !r.trim().is_empty())
+        .find(|r| 10 + 8 + cols(r) <= w)
+        .unwrap_or_default(); // a narrow head keeps the folder's start
         let left = one_row(&self.label, w.saturating_sub(12 + cols(&right)));
         // A newer Ringo stays in the head until it is applied: the line that said so scrolls away, and the input's
         // hint gives way to others while a turn runs. Built, /restart applies it; else /update says how to get it.
@@ -4911,19 +6940,44 @@ impl App {
             (None, Some(_)) => "  ↑ update available · /update",
             (None, None) => "",
         };
-        let news = if 10 + cols(&left) + cols(news) + 1 + cols(&right) <= w { news } else { "" };
+        let news = if 10 + cols(&left) + cols(news) + 1 + cols(&right) <= w {
+            news
+        } else {
+            ""
+        };
         let pad = w.saturating_sub(10 + cols(&left) + cols(news) + cols(&right));
-        f.render_widget(Paragraph::new(Line::from(vec![Span::raw(" ▲▲ "), Span::styled("ringo", t.brand),
-            Span::raw("  "), Span::raw(left), Span::styled(news, Style::new().add_modifier(Modifier::BOLD)),
-            Span::raw(" ".repeat(pad)), Span::raw(right)])).style(t.header), head);
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::raw(" ▲▲ "),
+                Span::styled("ringo", t.brand),
+                Span::raw("  "),
+                Span::raw(left),
+                Span::styled(news, Style::new().add_modifier(Modifier::BOLD)),
+                Span::raw(" ".repeat(pad)),
+                Span::raw(right),
+            ]))
+            .style(t.header),
+            head,
+        );
         self.drawn_look = self.look();
         // the conversation, and the side panel beside it behind a bar
         let (view, split) = if live.panel {
-            let [view, bar, side] = Layout::horizontal([Constraint::Min(1), Constraint::Length(1),
-                                                        Constraint::Length(PANEL_W)]).areas(middle);
-            f.render_widget(Paragraph::new(vec![Line::styled("│", t.border); bar.height as usize]), bar);
-            let side = Rect { x: side.x + 1, width: side.width.saturating_sub(1), ..side };
-            f.render_widget(Paragraph::new(self.panel(side.width as usize, side.height as usize)), side);
+            let [view, bar, side] =
+                Layout::horizontal([Constraint::Min(1), Constraint::Length(1), Constraint::Length(PANEL_W)])
+                    .areas(middle);
+            f.render_widget(
+                Paragraph::new(vec![Line::styled("│", t.border); bar.height as usize]),
+                bar,
+            );
+            let side = Rect {
+                x: side.x + 1,
+                width: side.width.saturating_sub(1),
+                ..side
+            };
+            f.render_widget(
+                Paragraph::new(self.panel(side.width as usize, side.height as usize)),
+                side,
+            );
             (view, Some((bar.x - area.x) as usize))
         } else {
             (middle, None)
@@ -4950,11 +7004,17 @@ impl App {
             if shown.len() + tail.len() > room {
                 shown.truncate(room.saturating_sub(tail.len() + 1));
                 let more = what.len() - shown.len();
-                shown.push(Line::styled(format!("… {more} more lines, all of them in the conversation above"), t.warn));
+                shown.push(Line::styled(
+                    format!("… {more} more lines, all of them in the conversation above"),
+                    t.warn,
+                ));
             }
             shown.extend(tail.iter().cloned());
-            let frame = Block::new().borders(Borders::TOP).border_style(t.warn)
-                .title(Span::styled(title.clone(), t.warn.add_modifier(Modifier::BOLD))).padding(Padding::horizontal(1));
+            let frame = Block::new()
+                .borders(Borders::TOP)
+                .border_style(t.warn)
+                .title(Span::styled(title.clone(), t.warn.add_modifier(Modifier::BOLD)))
+                .padding(Padding::horizontal(1));
             f.render_widget(Paragraph::new(shown).block(frame), asked);
         }
         if live.typing {
@@ -4962,39 +7022,80 @@ impl App {
             let hint = match &self.toast {
                 Some((text, at)) if at.elapsed() < TOAST => text.clone(),
                 // Scrolled away from live output, paging keeps moving through the conversation even with a picker.
-                _ if self.scroll > 0 => format!("scrolled up · {} rows below · {}", self.scroll,
-                                               if self.input.is_empty() { "End goes back" } else { "PgDn scrolls" }),
+                _ if self.scroll > 0 => format!(
+                    "scrolled up · {} rows below · {}",
+                    self.scroll,
+                    if self.input.is_empty() {
+                        "End goes back"
+                    } else {
+                        "PgDn scrolls"
+                    }
+                ),
                 _ if self.input_selection().is_some() => "Ctrl-C copy · Ctrl-X cut · Delete removes".into(),
                 _ if !entries.is_empty() => {
                     let position = format!("{}/{}", self.pick.min(entries.len() - 1) + 1, entries.len());
-                    let word: String = self.input[..self.cursor].iter().rev().take_while(|c| !matches!(c, ' ' | '\n'))
-                        .collect::<Vec<_>>().into_iter().rev().collect();
-                    let enter = if entries.iter().any(|(to, ..)| *to == word) { "runs" } else { "picks" };
-                    let hints = [format!("↑↓ {position} · Tab fills · Enter {enter} · Esc closes"),
-                                 format!("↑↓ {position} · Tab fills · Esc closes"), format!("↑↓ {position} · Esc closes")];
-                    hints.into_iter().find(|h| cols(h) + live.mark_w < w).unwrap_or(position)
+                    let word: String = self.input[..self.cursor]
+                        .iter()
+                        .rev()
+                        .take_while(|c| !matches!(c, ' ' | '\n'))
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    let enter = if entries.iter().any(|(to, ..)| *to == word) {
+                        "runs"
+                    } else {
+                        "picks"
+                    };
+                    let hints = [
+                        format!("↑↓ {position} · Tab fills · Enter {enter} · Esc closes"),
+                        format!("↑↓ {position} · Tab fills · Esc closes"),
+                        format!("↑↓ {position} · Esc closes"),
+                    ];
+                    hints
+                        .into_iter()
+                        .find(|h| cols(h) + live.mark_w < w)
+                        .unwrap_or(position)
                 }
-                _ if self.holding().is_some() && !self.input.is_empty() => "Esc clears the line · Esc again stops".into(),
+                _ if self.holding().is_some() && !self.input.is_empty() => {
+                    "Esc clears the line · Esc again stops".into()
+                }
                 _ if live.top > 0 => format!("↑ {} draft rows above · Ctrl-J newline", live.top),
-                _ if self.talking.is_some() => "the agents are talking · a line of yours joins in · Esc stops them".into(),
+                _ if self.talking.is_some() => {
+                    "the agents are talking · a line of yours joins in · Esc stops them".into()
+                }
                 _ if self.s.busy().is_some() => "Esc stops the turn".into(),
                 _ if self.staged.is_some() => "update ready · /restart".into(),
                 _ if self.release.is_some() => "pipelines ready · /update approve".into(),
                 _ => {
-                    let room = w.saturating_sub(live.mark_w + if self.input.is_empty() {
-                        cols("Tell Ringo what you want to do") + 3
-                    } else { cols(&live.rows[0]) + 3 });
-                    ["Shift-Tab mode · Ctrl-J newline · ? keys", "Shift-Tab mode · ? keys"].into_iter()
-                        .find(|h| cols(h) <= room).unwrap_or("? keys").into()
+                    let room = w.saturating_sub(
+                        live.mark_w
+                            + if self.input.is_empty() {
+                                cols("Tell Ringo what you want to do") + 3
+                            } else {
+                                cols(&live.rows[0]) + 3
+                            },
+                    );
+                    ["Shift-Tab mode · Ctrl-J newline · ? keys", "Shift-Tab mode · ? keys"]
+                        .into_iter()
+                        .find(|h| cols(h) <= room)
+                        .unwrap_or("? keys")
+                        .into()
                 }
             };
             let marked = |rest: Span<'static>| {
                 let mut mark = live.mark.clone();
                 if live.top > 0 && live.mark_w >= 3 {
                     let count = format!(" ↑{} ", live.top);
-                    let count = if cols(&count) + 2 <= live.mark_w { count } else { "↑".into() };
-                    mark = vec![Span::styled(format!("{}{count}", " ".repeat(live.mark_w - cols(&count) - 2)), t.dim),
-                                Span::styled("❯ ", t.focus)];
+                    let count = if cols(&count) + 2 <= live.mark_w {
+                        count
+                    } else {
+                        "↑".into()
+                    };
+                    mark = vec![
+                        Span::styled(format!("{}{count}", " ".repeat(live.mark_w - cols(&count) - 2)), t.dim),
+                        Span::styled("❯ ", t.focus),
+                    ];
                 }
                 Line::from([mark, vec![rest]].concat())
             };
@@ -5003,17 +7104,25 @@ impl App {
                 let main = self.main;
                 let ask = if !main.spec().read || !self.must_wait(main) {
                     "Tell Ringo what you want to do"
-                } else if self.s.busy_for(main).is_some_and(|id| self.s.steerable(id)) && !self.queue.iter().any(|(a, ..)| *a == main) {
+                } else if self.s.busy_for(main).is_some_and(|id| self.s.steerable(id))
+                    && !self.queue.iter().any(|(a, ..)| *a == main)
+                {
                     "type more; it goes into this turn as it works"
                 } else {
                     "type what comes next; it waits for this turn"
                 };
                 vec![marked(Span::styled(ask, t.dim))]
             } else {
-                live.rows.iter().enumerate().skip(live.top).take(live.shown).map(|(i, r)| match i {
-                    _ if i == live.top => marked(Span::raw(r.clone())),
-                    _ => Line::from(vec![Span::raw(" ".repeat(live.mark_w)), Span::raw(r.clone())]),
-                }).collect()
+                live.rows
+                    .iter()
+                    .enumerate()
+                    .skip(live.top)
+                    .take(live.shown)
+                    .map(|(i, r)| match i {
+                        _ if i == live.top => marked(Span::raw(r.clone())),
+                        _ => Line::from(vec![Span::raw(" ".repeat(live.mark_w)), Span::raw(r.clone())]),
+                    })
+                    .collect()
             };
             // the hint at the right of the first row where the text leaves room for it; an empty input without the
             // room shows the hint instead of its invitation
@@ -5031,7 +7140,9 @@ impl App {
                 let layout = input_layout(&self.input, self.cursor, w.saturating_sub(live.mark_w));
                 for i in range {
                     let (row, col) = layout.positions[i];
-                    if row < live.top || row >= live.top + live.shown.min(input.height as usize) { continue; }
+                    if row < live.top || row >= live.top + live.shown.min(input.height as usize) {
+                        continue;
+                    }
                     let x = input.x as usize + live.mark_w + col;
                     let y = input.y + (row - live.top) as u16;
                     let width = self.input[i].width().unwrap_or(0).max(1);
@@ -5043,8 +7154,10 @@ impl App {
                 }
             }
             if (live.ask.is_none() || !self.input.is_empty()) && input.width > 0 && input.height > 0 {
-                f.set_cursor_position((input.x + (live.mark_w + live.at.1).min(input.width as usize - 1) as u16,
-                                       input.y + (live.at.0 - live.top).min(input.height as usize - 1) as u16));
+                f.set_cursor_position((
+                    input.x + (live.mark_w + live.at.1).min(input.width as usize - 1) as u16,
+                    input.y + (live.at.0 - live.top).min(input.height as usize - 1) as u16,
+                ));
             }
         }
     }
@@ -5059,7 +7172,8 @@ impl App {
         match line.split_whitespace().next().and_then(|w| w.strip_prefix('@')) {
             None => Some((self.main.name(), self.agent_style(self.main))),
             Some("all") => Some(("all", self.theme.focus)),
-            Some(name) => Agent::from_name(name.trim_end_matches('!')).filter(|a| self.agents.contains(a))
+            Some(name) => Agent::from_name(name.trim_end_matches('!'))
+                .filter(|a| self.agents.contains(a))
                 .map(|a| (a.name(), self.agent_style(a))),
         }
     }
@@ -5079,14 +7193,33 @@ impl App {
             tool if tool.starts_with("mcp__") => "use a connector".into(),
             tool => format!("use {tool}"),
         };
-        let title = format!(" {who} #{id} wants to {wants}{} ", if more > 0 { format!(" · {more} more waiting") } else { String::new() });
-        let mut lines: Vec<Line<'static>> = p.what.lines().flat_map(|l| wrap(&clean(l), width)).map(Line::raw).collect();
+        let title = format!(
+            " {who} #{id} wants to {wants}{} ",
+            if more > 0 {
+                format!(" · {more} more waiting")
+            } else {
+                String::new()
+            }
+        );
+        let mut lines: Vec<Line<'static>> = p
+            .what
+            .lines()
+            .flat_map(|l| wrap(&clean(l), width))
+            .map(Line::raw)
+            .collect();
         lines.push(Line::default());
         if !self.input.is_empty() {
-            lines.push(Line::styled("your line is still in the input: send it, or clear it with Esc, to answer", self.theme.dim));
+            lines.push(Line::styled(
+                "your line is still in the input: send it, or clear it with Esc, to answer",
+                self.theme.dim,
+            ));
         } else {
             for (i, (_, label)) in self.choices(p).into_iter().enumerate() {
-                let (mark, style) = if i == self.choice { ("›", self.theme.focus) } else { (" ", self.theme.dim) };
+                let (mark, style) = if i == self.choice {
+                    ("›", self.theme.focus)
+                } else {
+                    (" ", self.theme.dim)
+                };
                 lines.push(Line::styled(format!("{mark} {}. {label}", i + 1), style));
             }
         }
@@ -5097,11 +7230,29 @@ impl App {
     fn save(&self) -> Option<PathBuf> {
         use sha2::{Digest, Sha256};
         // a reply still being written goes in whole: what the screen keeps back for now (see `steady`) was received
-        let whole: std::collections::HashMap<usize, Out> = self.streams.values()
-            .map(|s| (s.at, Out::Reply(closed(clean(&s.raw))))).collect();
-        let entries: Vec<&Out> = self.out.iter().enumerate().map(|(i, o)| whole.get(&i).unwrap_or(o)).collect();
-        let text: Vec<String> = entries.iter().flat_map(|o| o.rows(100, &self.theme))
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>().trim_end().to_string()).collect();
+        let whole: std::collections::HashMap<usize, Out> = self
+            .streams
+            .values()
+            .map(|s| (s.at, Out::Reply(closed(clean(&s.raw)))))
+            .collect();
+        let entries: Vec<&Out> = self
+            .out
+            .iter()
+            .enumerate()
+            .map(|(i, o)| whole.get(&i).unwrap_or(o))
+            .collect();
+        let text: Vec<String> = entries
+            .iter()
+            .flat_map(|o| o.rows(100, &self.theme))
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
         let text = text.join("\n") + "\n";
         let path = self.s.dir.join("conversation.txt");
         // Keep the readable export for older versions. The sidecar retains Markdown and layout, and is bound to
@@ -5110,7 +7261,8 @@ impl App {
         let snapshot = serde_json::json!({"version": 1, "text_sha256": format!("{:x}", Sha256::digest(text.as_bytes())),
                                           "entries": entries});
         let part = path.with_extension("json.part");
-        let saved = std::fs::write(&part, snapshot.to_string()).and_then(|_| std::fs::rename(&part, path.with_extension("json")));
+        let saved = std::fs::write(&part, snapshot.to_string())
+            .and_then(|_| std::fs::rename(&part, path.with_extension("json")));
         if saved.is_err() {
             let _ = std::fs::remove_file(&part);
             let _ = std::fs::remove_file(path.with_extension("json"));
@@ -5122,15 +7274,23 @@ impl App {
     fn restore_conversation(&mut self, path: &Path) {
         use sha2::{Digest, Sha256};
         let text = std::fs::read_to_string(path).unwrap_or_default();
-        let snapshot = std::fs::read(path.with_extension("json")).ok()
+        let snapshot = std::fs::read(path.with_extension("json"))
+            .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-        let entries = snapshot.filter(|s| s["version"] == 1
-            && s["text_sha256"].as_str() == Some(&format!("{:x}", Sha256::digest(text.as_bytes()))))
+        let entries = snapshot
+            .filter(|s| {
+                s["version"] == 1
+                    && s["text_sha256"].as_str() == Some(&format!("{:x}", Sha256::digest(text.as_bytes())))
+            })
             .and_then(|s| serde_json::from_value::<Vec<Out>>(s["entries"].clone()).ok());
         self.out = entries.unwrap_or_else(|| text.lines().map(Out::text).collect());
         self.out = legacy::recover(std::mem::take(&mut self.out), path, &self.s.repo, &self.theme);
         if self.theme.name == "mono" {
-            let plain = |s: &mut Style| { s.fg = None; s.bg = None; s.underline_color = None; };
+            let plain = |s: &mut Style| {
+                s.fg = None;
+                s.bg = None;
+                s.underline_color = None;
+            };
             for entry in &mut self.out {
                 match entry {
                     Out::Line(line, _) => {
@@ -5153,13 +7313,23 @@ fn pick(session: &Session) -> Option<PathBuf> {
     let root = session.dir.parent().and_then(Path::parent).unwrap_or(&session.dir);
     let kept: Vec<ringo_cli::Kept> = ringo_cli::kept(root, &session.repo).into_iter().take(10).collect();
     if kept.is_empty() {
-        eprintln!("ringo: no conversation to go on with in {}; run ringo to start one", session.repo.display());
+        eprintln!(
+            "ringo: no conversation to go on with in {}; run ringo to start one",
+            session.repo.display()
+        );
         return None;
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     println!("Conversations in {}, newest first:", session.repo.display());
     for (n, k) in kept.iter().enumerate() {
-        println!("  {}. {} ago · {}", n + 1, fmt_ago(now.saturating_sub(k.saved)), k.about);
+        println!(
+            "  {}. {} ago · {}",
+            n + 1,
+            fmt_ago(now.saturating_sub(k.saved)),
+            k.about
+        );
     }
     print!("Go on with which (Enter for 1, q to cancel)? ");
     let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -5167,7 +7337,11 @@ fn pick(session: &Session) -> Option<PathBuf> {
     std::io::stdin().read_line(&mut line).ok()?;
     match line.trim() {
         "" => Some(kept[0].path.clone()),
-        n => n.parse::<usize>().ok().and_then(|n| kept.get(n.checked_sub(1)?)).map(|k| k.path.clone()),
+        n => n
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| kept.get(n.checked_sub(1)?))
+            .map(|k| k.path.clone()),
     }
 }
 
@@ -5194,10 +7368,18 @@ pub enum Start {
 
 /// The shell.
 pub fn run(start: Start) -> ExitCode {
-    let exe = std::env::current_exe().map(|e| std::fs::canonicalize(&e).unwrap_or(e)).unwrap_or_default();
+    let exe = std::env::current_exe()
+        .map(|e| std::fs::canonicalize(&e).unwrap_or(e))
+        .unwrap_or_default();
     let agents = match ringo_cli::configured_agents() {
         Some(agents) if !agents.is_empty() => agents,
-        _ => crate::setup::run(), // the first start: connect at least one agent
+        _ => match crate::setup::run() {
+            Ok(result) => result.or_else(ringo_cli::configured_agents).unwrap_or_default(),
+            Err(e) => {
+                eprintln!("ringo setup: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
     };
     if agents.is_empty() {
         eprintln!("ringo: no agent is set up yet; run ringo again once one is installed");
@@ -5226,16 +7408,34 @@ pub fn run(start: Start) -> ExitCode {
             }
         },
     };
-    let name = session.repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let label = match &session.branch { Some(b) => format!("{name} ({b})"), None => name };
+    let name = session
+        .repo
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let label = match &session.branch {
+        Some(b) => format!("{name} ({b})"),
+        None => name,
+    };
     let saved = crate::theme::settings_all(); // read once, for the theme, the mode and auto updates
     let mut app = App::new(session, agents, label, Theme::load_from(&saved), load_history());
     if let Some(mode) = saved.get("mode").and_then(|v| v.as_str().and_then(Mode::from_name)) {
         app.s.mode = mode;
     }
+    // The compaction rule chosen with /compaction, unless RINGO_CONTEXT names one for this shell.
+    if std::env::var("RINGO_CONTEXT").ok().is_none_or(|v| v.trim().is_empty())
+        && let Some(choice) = saved["compaction"]
+            .as_str()
+            .and_then(|text| ringo_cli::context_policy::Compaction::parse(text).ok())
+    {
+        app.s.set_compaction(choice);
+    }
     // the model each agent runs on, where the owner chose one (/model)
     for (name, model) in saved.get("models").and_then(|v| v.as_object()).into_iter().flatten() {
-        if let (Some(agent), Some(model)) = (Agent::from_name(name), model.as_str().filter(|m| ringo_cli::valid_model(m))) {
+        if let (Some(agent), Some(model)) = (
+            Agent::from_name(name),
+            model.as_str().filter(|m| ringo_cli::valid_model(m)),
+        ) {
             app.s.models.insert(agent, model.to_string());
         }
     }
@@ -5245,7 +7445,9 @@ pub fn run(start: Start) -> ExitCode {
     match resume.as_ref().and_then(|(path, _)| app.s.go_on(path)) {
         Some(before) => {
             if let Some(why) = app.s.selected_task_error.take() {
-                app.say(format!("  the resumed task was not selected: {why}; ordinary conversation resume is unaffected"));
+                app.say(format!(
+                    "  the resumed task was not selected: {why}; ordinary conversation resume is unaffected"
+                ));
             }
             if let Some(path) = before["conversation"].as_str() {
                 app.restore_conversation(Path::new(path));
@@ -5259,7 +7461,10 @@ pub fn run(start: Start) -> ExitCode {
         None => {
             app.welcome();
             if let Some((path, _)) = &resume {
-                app.say(format!("  {} could not be read, so this is a new conversation", path.display()));
+                app.say(format!(
+                    "  {} could not be read, so this is a new conversation",
+                    path.display()
+                ));
             }
         }
     }
@@ -5275,9 +7480,10 @@ pub fn run(start: Start) -> ExitCode {
     });
     // Ringo's own update: when the shell opens, then hourly, one at a time
     let (updated, update_news) = std::sync::mpsc::channel();
-    let update_ringo = |tx: std::sync::mpsc::Sender<Option<(String, PathBuf)>>, exe: PathBuf| {
+    // (the outcome, and whether the owner asked for it: a background check that could not finish says nothing)
+    let update_ringo = |tx: std::sync::mpsc::Sender<(crate::updates::Outcome, bool)>, exe: PathBuf| {
         std::thread::spawn(move || {
-            let _ = tx.send(crate::updates::update_ringo(&exe));
+            let _ = tx.send((crate::updates::update_ringo(&exe), false));
         });
     };
     update_ringo(updated.clone(), exe.clone());
@@ -5310,7 +7516,18 @@ pub fn run(start: Start) -> ExitCode {
         // Job events arrive on a channel, not as terminal input, so the poll timeout is how late one is shown: 25 ms
         // while jobs run (a pump is a few microseconds; redraws still happen only when something changed). Every event
         // already queued is taken before the next redraw.
-        let wait = if !app.streams.is_empty() { 16 } else if app.s.running() > 0 || app.toast.is_some() || !app.plans.is_empty() || app.listing.is_some() || app.doctor_job.is_some() { 25 } else { 250 };
+        let wait = if !app.streams.is_empty() {
+            16
+        } else if app.s.running() > 0
+            || app.toast.is_some()
+            || !app.plans.is_empty()
+            || app.listing.is_some()
+            || app.doctor_job.is_some()
+        {
+            25
+        } else {
+            250
+        };
         if event::poll(Duration::from_millis(wait)).unwrap_or(false) {
             loop {
                 match event::read() {
@@ -5328,8 +7545,12 @@ pub fn run(start: Start) -> ExitCode {
                     _ => {}
                 }
                 // ENDED: told to end from outside, the shell takes no more keys
-                if app.quit || app.setup || app.update || ENDED.load(Ordering::SeqCst)
-                    || !event::poll(Duration::ZERO).unwrap_or(false) {
+                if app.quit
+                    || app.setup
+                    || app.update
+                    || ENDED.load(Ordering::SeqCst)
+                    || !event::poll(Duration::ZERO).unwrap_or(false)
+                {
                     break;
                 }
             }
@@ -5337,7 +7558,10 @@ pub fn run(start: Start) -> ExitCode {
         if app.setup {
             close(&mut terminal); // the agents' own sign-in runs in the plain terminal
             end_signals(false);
-            app.agents = crate::setup::run();
+            let setup = crate::setup::run();
+            if let Some(agents) = ringo_cli::configured_agents() {
+                app.agents = agents;
+            }
             end_signals(true);
             match open() {
                 Ok(t) => terminal = t,
@@ -5345,8 +7569,14 @@ pub fn run(start: Start) -> ExitCode {
             }
             app.setup = false;
             dirty = true;
-            let names: Vec<&str> = app.agents.iter().map(|a| a.name()).collect();
-            app.say(format!("  agents set up: {}", names.join(", ")));
+            match setup {
+                Err(e) => app.say(format!("  setup failed: {e}")),
+                Ok(None) => app.say("  setup cancelled"),
+                Ok(Some(_)) => {
+                    let names: Vec<&str> = app.agents.iter().map(|a| a.name()).collect();
+                    app.say(format!("  agents set up: {}", names.join(", ")));
+                }
+            }
         }
         dirty |= app.s.pump();
         // A line a turn ended before taking in goes next, ahead of the lines typed after it; one for a turn you
@@ -5354,7 +7584,13 @@ pub fn run(start: Start) -> ExitCode {
         for (id, agent, text) in std::mem::take(&mut app.s.returned).into_iter().rev() {
             if app.s.stopped(id) {
                 let rest: String = app.input.iter().collect();
-                app.input = if rest.is_empty() { text } else { format!("{text}\n{rest}") }.chars().collect();
+                app.input = if rest.is_empty() {
+                    text
+                } else {
+                    format!("{text}\n{rest}")
+                }
+                .chars()
+                .collect();
                 app.cursor = app.input.len();
             } else {
                 app.queue.push_front((agent, text.clone(), text));
@@ -5386,18 +7622,24 @@ pub fn run(start: Start) -> ExitCode {
             dirty = true;
             if applied {
                 app.s.hold = None;
-            } else if auto && app.s.running() == 0 && pending.iter().any(|u| u.unattended) {
+            } else if auto && app.s.running() == 0 && pending.iter().any(|u| u.unattended_command.is_some()) {
                 // Updates start only with no job running, and no job starts until they finish.
-                let names: Vec<&str> = pending.iter().filter(|u| u.unattended).map(|u| u.agent.name()).collect();
+                let names: Vec<&str> = pending
+                    .iter()
+                    .filter(|u| u.unattended_command.is_some())
+                    .map(|u| u.agent.name())
+                    .collect();
                 app.s.hold = Some(format!("updating {}", names.join(", ")));
-                app.say(format!("  updating {}; jobs wait until it finishes (/update auto off: not next time)",
-                                names.join(", ")));
+                app.say(format!(
+                    "  updating {}; jobs wait until it finishes (/update auto off: not next time)",
+                    names.join(", ")
+                ));
                 let (done, state) = (notes.clone(), ringo_cli::state_root().join("engine-versions.json"));
                 std::thread::spawn(move || {
                     let _ = done.send((true, crate::updates::apply_unattended(pending, &state)));
                 });
                 continue;
-            } else if auto && pending.iter().any(|u| u.unattended) {
+            } else if auto && pending.iter().any(|u| u.unattended_command.is_some()) {
                 app.say("  jobs were already running, so the automatic update waits: /update when they finish");
             }
             app.pending = Some(pending);
@@ -5436,17 +7678,26 @@ pub fn run(start: Start) -> ExitCode {
             (updating, updated_at) = (true, Instant::now());
             let (tx, exe) = (updated.clone(), exe.clone());
             std::thread::spawn(move || {
-                let res = crate::updates::update_ringo_explicit(&exe)
-                    .or_else(|| Some(("  Ringo is already up to date.".into(), PathBuf::new())));
-                let _ = tx.send(res);
+                let _ = tx.send((crate::updates::update_ringo_explicit(&exe), true));
             });
         }
-        if let Ok(news) = update_news.try_recv() {
+        if let Ok((news, asked)) = update_news.try_recv() {
+            use crate::updates::Outcome;
             updating = false;
-            if let Some((line, bin)) = news.filter(|(l, _)| app.updated.as_ref() != Some(l)) {
+            let (line, bin) = match news {
+                Outcome::Staged(line, bin) => (Some(line), Some(bin).filter(|b| b.is_file())),
+                Outcome::Available(line) => (Some(line), None),
+                Outcome::Unavailable => (None, None),
+                Outcome::Failed(line) => (asked.then_some(line), None),
+                Outcome::Current => (asked.then(|| "  Ringo is up to date.".to_string()), None),
+            };
+            // the shell shows a line once, unless the owner asked again
+            if let Some(line) = line.filter(|l| asked || app.updated.as_ref() != Some(l)) {
                 app.say(&line);
+                if bin.is_some() || app.staged.is_none() {
+                    app.staged = bin;
+                }
                 app.updated = Some(line);
-                app.staged = Some(bin).filter(|b| b.is_file());
                 dirty = true;
             }
         }
@@ -5483,7 +7734,10 @@ pub fn run(start: Start) -> ExitCode {
         let _ = writeln!(std::io::stderr(), "ringo: the update was not installed: {e}");
     }
     if app.restart {
-        let next = match (&installed, &app.staged) { (Some(Err(_)), Some(bin)) => bin.clone(), _ => exe.clone() };
+        let next = match (&installed, &app.staged) {
+            (Some(Err(_)), Some(bin)) => bin.clone(),
+            _ => exe.clone(),
+        };
         return match kept {
             Some(kept) => restart(&next, &kept),
             None => {
@@ -5492,9 +7746,19 @@ pub fn run(start: Start) -> ExitCode {
             }
         };
     }
-    let resume = if kept.is_some() { "; ringo --resume goes on with it" } else { "" };
-    let saved = saved.map_or(String::new(), |p| format!("; the conversation is saved in {}{resume}", p.display()));
-    let _ = writeln!(stdout(), "ringo: {} tokens this session{saved}", fmt_tokens(app.s.tokens()));
+    let resume = if kept.is_some() {
+        "; ringo --resume goes on with it"
+    } else {
+        ""
+    };
+    let saved = saved.map_or(String::new(), |p| {
+        format!("; the conversation is saved in {}{resume}", p.display())
+    });
+    let _ = writeln!(
+        stdout(),
+        "ringo: {} tokens this session{saved}",
+        fmt_tokens(app.s.tokens())
+    );
     ExitCode::SUCCESS
 }
 
@@ -5502,7 +7766,7 @@ pub fn run(start: Start) -> ExitCode {
 /// each had yet to be told and this one's text, so an update applies without the conversation starting over.
 fn restart(exe: &Path, kept: &Path) -> ExitCode {
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--resume").arg(kept);
+    cmd.arg("--restart-from").arg(kept);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -5531,19 +7795,36 @@ mod tests {
             assert_eq!(clipboard_tools(true, false)[0][0], "pbcopy");
         } else if cfg!(windows) {
             assert!(has(clipboard_tools(false, true), "clip"));
-            assert!(!has(clipboard_tools(false, false), "clip"), "clip garbles non-ASCII text, so it gets none");
+            assert!(
+                !has(clipboard_tools(false, false), "clip"),
+                "clip garbles non-ASCII text, so it gets none"
+            );
         } else {
-            assert!(has(clipboard_tools(true, true), "clip.exe"), "WSL reaches Windows' clip through its PATH");
-            assert!(!has(clipboard_tools(true, false), "clip.exe"), "clip.exe garbles non-ASCII text, so it gets none");
-            assert!(!has(clipboard_tools(false, true), "clip.exe"), "outside WSL, Windows' tools are not on PATH");
+            assert!(
+                has(clipboard_tools(true, true), "clip.exe"),
+                "WSL reaches Windows' clip through its PATH"
+            );
+            assert!(
+                !has(clipboard_tools(true, false), "clip.exe"),
+                "clip.exe garbles non-ASCII text, so it gets none"
+            );
+            assert!(
+                !has(clipboard_tools(false, true), "clip.exe"),
+                "outside WSL, Windows' tools are not on PATH"
+            );
         }
     }
 
     #[test]
     fn a_code_block_writes_windows_line_endings_as_lines() {
         let theme = Theme::named("mono", crate::theme::Depth::Mono).unwrap();
-        let rows = |text: &str| markdown(text, 80, &theme).iter().filter(|l| l.width() > 0)
-            .map(|l| l.to_string()).collect::<Vec<_>>();
+        let rows = |text: &str| {
+            markdown(text, 80, &theme)
+                .iter()
+                .filter(|l| l.width() > 0)
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+        };
         let rows = rows("```\r\nfirst\r\nsecond\n```");
         assert_eq!(rows.len(), 2);
         assert!(!rows[0].contains('\r') && rows[0].contains("first"));
@@ -5556,7 +7837,10 @@ mod tests {
         end_signals(true);
         // SAFETY: raises signals this process now handles; unhandled, either would end the test run here.
         unsafe { libc::raise(libc::SIGTERM) };
-        assert!(ENDED.swap(false, Ordering::SeqCst), "kill: the loop sees it and ends as /quit does");
+        assert!(
+            ENDED.swap(false, Ordering::SeqCst),
+            "kill: the loop sees it and ends as /quit does"
+        );
         unsafe { libc::raise(libc::SIGHUP) };
         assert!(ENDED.swap(false, Ordering::SeqCst), "and so for the terminal closing");
         end_signals(false);
@@ -5570,9 +7854,17 @@ mod tests {
         assert_eq!(c("a **b** and `c`"), "a **b** and `c`", "closed marks stay as they are");
         assert_eq!(c("`2 ** 3` is"), "`2 ** 3` is", "a code span's stars are not bold");
         assert_eq!(c("**a `2 ** 3` b"), "**a `2 ** 3` b**");
-        assert_eq!(c("text **"), "text ", "nothing after the mark yet: left out (`****` would be a rule)");
+        assert_eq!(
+            c("text **"),
+            "text ",
+            "nothing after the mark yet: left out (`****` would be a rule)"
+        );
         assert_eq!(c("Python's built-in `"), "Python's built-in ");
-        assert_eq!(c("```py\nx = 2 ** 3 `"), "```py\nx = 2 ** 3 `", "inside a code block nothing is closed");
+        assert_eq!(
+            c("```py\nx = 2 ** 3 `"),
+            "```py\nx = 2 ** 3 `",
+            "inside a code block nothing is closed"
+        );
         assert_eq!(c("```py\nx = 1\n```\nnow **this"), "```py\nx = 1\n```\nnow **this**");
         assert_eq!(c("**bold**\n"), "**bold**\n");
     }
@@ -5585,11 +7877,16 @@ mod tests {
         let all = [Codex, Claude, Grok];
         let parse = |line: &str, _: Agent| super::parse(line, &all);
         assert_eq!(parse("why is it slow?", Codex), Ok(Cmd::Talk("why is it slow?".into())));
-        assert_eq!(parse("/ask why is it slow?", Codex), Ok(Cmd::Ask("why is it slow?".into())));
+        assert_eq!(
+            parse("/ask why is it slow?", Codex),
+            Ok(Cmd::Ask("why is it slow?".into()))
+        );
         assert!(parse("/ask", Codex).is_err());
         assert_eq!(parse("?", Codex), Ok(Cmd::Keys));
-        assert_eq!((parse("/undo", Codex), parse("/copy", Codex), parse("/clear", Codex)),
-                   (Ok(Cmd::Undo), Ok(Cmd::Copy), Ok(Cmd::Clear)));
+        assert_eq!(
+            (parse("/undo", Codex), parse("/copy", Codex), parse("/clear", Codex)),
+            (Ok(Cmd::Undo), Ok(Cmd::Copy), Ok(Cmd::Clear))
+        );
         assert!(parse("   ", Codex).is_err());
         assert_eq!(parse("/update", Codex), Ok(Cmd::Update(None)));
         assert_eq!(parse("/update check", Codex), Ok(Cmd::UpdateCheck));
@@ -5603,29 +7900,58 @@ mod tests {
         assert_eq!(parse("/status", Codex), Ok(Cmd::Doctor));
         assert!(parse("/doctor extra", Codex).is_err());
         assert_eq!(parse("/export", Codex), Ok(Cmd::Export(None)));
-        assert_eq!(parse("/export notes.md", Codex), Ok(Cmd::Export(Some("notes.md".into()))));
+        assert_eq!(
+            parse("/export notes.md", Codex),
+            Ok(Cmd::Export(Some("notes.md".into())))
+        );
         assert!(parse("/updtae", Codex).unwrap_err().contains("did you mean /update?"));
-        assert_eq!(parse("@codex why is it slow?", Codex), Ok(Cmd::Agents(vec![(Codex, false)], "why is it slow?".into())));
-        assert_eq!(parse("@claude! fix it", Codex), Ok(Cmd::Agents(vec![(Claude, true)], "fix it".into())));
-        assert_eq!(parse("@codex @claude! do x", Grok), Ok(Cmd::Agents(vec![(Codex, false), (Claude, true)], "do x".into())));
-        assert_eq!(parse("@all compare", Codex),
-                   Ok(Cmd::Agents(vec![(Codex, true), (Claude, true), (Grok, true)], "compare".into())),
-                   "every agent, each in its own copy");
+        assert_eq!(
+            parse("@codex why is it slow?", Codex),
+            Ok(Cmd::Agents(vec![(Codex, false)], "why is it slow?".into()))
+        );
+        assert_eq!(
+            parse("@claude! fix it", Codex),
+            Ok(Cmd::Agents(vec![(Claude, true)], "fix it".into()))
+        );
+        assert_eq!(
+            parse("@codex @claude! do x", Grok),
+            Ok(Cmd::Agents(vec![(Codex, false), (Claude, true)], "do x".into()))
+        );
+        assert_eq!(
+            parse("@all compare", Codex),
+            Ok(Cmd::Agents(
+                vec![(Codex, true), (Claude, true), (Grok, true)],
+                "compare".into()
+            )),
+            "every agent, each in its own copy"
+        );
         assert_eq!(parse("@all! compare", Codex), parse("@all compare", Codex));
         assert!(parse("@nobody x", Codex).unwrap_err().contains("agy"));
         // an agent alone: plain lines go to it; one not set up, one in its own copy, or two, say what to do
         assert_eq!(parse("@codex", Codex), Ok(Cmd::Switch(Codex)));
-        assert_eq!(parse("@agy", Codex), Err("agy is not set up here; /setup adds it".into()));
+        assert_eq!(
+            parse("@agy", Codex),
+            Err("agy is not set up here; /setup adds it".into())
+        );
         assert!(parse("@claude!", Codex).is_err() && parse("@codex @claude", Codex).is_err());
         assert_eq!(parse("/review #3", Codex), Ok(Cmd::ReviewJob(3)));
-        assert_eq!(parse("/review main", Codex), Ok(Cmd::ReviewRepo("main".into(), "HEAD".into())));
+        assert_eq!(
+            parse("/review main", Codex),
+            Ok(Cmd::ReviewRepo("main".into(), "HEAD".into()))
+        );
         assert_eq!(parse("/apply 2", Codex), Ok(Cmd::Apply(2)));
-        assert_eq!(parse("/apply 2 --allow-protected", Codex), Ok(Cmd::ApplyAllowProtected(2)));
+        assert_eq!(
+            parse("/apply 2 --allow-protected", Codex),
+            Ok(Cmd::ApplyAllowProtected(2))
+        );
         assert_eq!(parse("/env", Codex), Ok(Cmd::Env(String::new())));
         assert_eq!(parse("/env use staging", Codex), Ok(Cmd::Env("use staging".into())));
         assert_eq!(parse("/workspace local", Codex), Ok(Cmd::Env("local".into())));
         assert_eq!(parse("/dev", Codex), Ok(Cmd::Dev));
-        assert_eq!(parse("/design a cache for X", Codex), Ok(Cmd::Design("a cache for X".into())));
+        assert_eq!(
+            parse("/design a cache for X", Codex),
+            Ok(Cmd::Design("a cache for X".into()))
+        );
         assert!(parse("/frobnicate", Codex).is_err());
         assert_eq!(parse("/mode", Codex), Ok(Cmd::Mode(None)));
         assert_eq!(parse("/mode auto", Codex), Ok(Cmd::Mode(Some(Mode::Auto))));
@@ -5635,7 +7961,10 @@ mod tests {
         for manual in ["/usrman", "/instructions", "/manual", "/help", "/?"] {
             assert_eq!(parse(manual, Codex), Ok(Cmd::Help), "{manual}");
         }
-        assert_eq!(parse("line one\nline two", Codex), Ok(Cmd::Talk("line one\nline two".into())));
+        assert_eq!(
+            parse("line one\nline two", Codex),
+            Ok(Cmd::Talk("line one\nline two".into()))
+        );
     }
 
     #[test]
@@ -5647,13 +7976,28 @@ mod tests {
     fn the_input_wraps_and_the_cursor_follows() {
         let chars = |s: &str| s.chars().collect::<Vec<_>>();
         assert_eq!(input_rows(&chars(""), 0, 10), (vec![String::new()], (0, 0)));
-        assert_eq!(input_rows(&chars("abcdef"), 6, 4), (vec!["abcd".into(), "ef".into()], (1, 2)));
-        assert_eq!(input_rows(&chars("abcd"), 4, 4), (vec!["abcd".into(), String::new()], (1, 0)));
-        assert_eq!(input_rows(&chars("abcde"), 4, 4), (vec!["abcd".into(), "e".into()], (1, 0)));
-        assert_eq!(input_rows(&chars("ab\ncd"), 3, 10), (vec!["ab".into(), "cd".into()], (1, 0)));
+        assert_eq!(
+            input_rows(&chars("abcdef"), 6, 4),
+            (vec!["abcd".into(), "ef".into()], (1, 2))
+        );
+        assert_eq!(
+            input_rows(&chars("abcd"), 4, 4),
+            (vec!["abcd".into(), String::new()], (1, 0))
+        );
+        assert_eq!(
+            input_rows(&chars("abcde"), 4, 4),
+            (vec!["abcd".into(), "e".into()], (1, 0))
+        );
+        assert_eq!(
+            input_rows(&chars("ab\ncd"), 3, 10),
+            (vec!["ab".into(), "cd".into()], (1, 0))
+        );
         assert_eq!(input_rows(&chars("ab\ncd"), 2, 10).1, (0, 2));
         // a wide character takes two columns and never splits across rows
-        assert_eq!(input_rows(&chars("a漢字"), 3, 4), (vec!["a漢".into(), "字".into()], (1, 2)));
+        assert_eq!(
+            input_rows(&chars("a漢字"), 3, 4),
+            (vec!["a漢".into(), "字".into()], (1, 2))
+        );
     }
 
     #[test]
@@ -5679,13 +8023,24 @@ mod tests {
         std::fs::remove_file(&source).unwrap();
         assert!(ringo_cli::images::content(ringo_cli::Adapter::Codex, &draft, &draft).is_ok());
         a.paste("explain this\nsecond line");
-        assert!(a.input.iter().collect::<String>().ends_with("explain this\nsecond line"));
+        assert!(
+            a.input
+                .iter()
+                .collect::<String>()
+                .ends_with("explain this\nsecond line")
+        );
         a.input = "/attach ".chars().collect();
         a.cursor = a.input.len();
         a.paste("'/tmp/a screenshot.png'");
         assert_eq!(a.input.iter().collect::<String>(), "/attach '/tmp/a screenshot.png'");
-        assert_eq!(parse("/attach '/tmp/my shot.png'", &a.agents), Ok(Cmd::Attach("'/tmp/my shot.png'".into())));
-        assert_eq!(parse("/attach clipboard", &a.agents), Ok(Cmd::Attach("clipboard".into())));
+        assert_eq!(
+            parse("/attach '/tmp/my shot.png'", &a.agents),
+            Ok(Cmd::Attach("'/tmp/my shot.png'".into()))
+        );
+        assert_eq!(
+            parse("/attach clipboard", &a.agents),
+            Ok(Cmd::Attach("clipboard".into()))
+        );
     }
 
     #[test]
@@ -5694,13 +8049,33 @@ mod tests {
         for d in ["code/bot/.git", "code/bot/src", "code/other/.git", "notes"] {
             std::fs::create_dir_all(top.join(d)).unwrap();
         }
-        let set = |files: &[&str]| files.iter().map(|f| f.to_string()).collect::<std::collections::BTreeSet<String>>();
-        assert_eq!(one_project(&top, &set(&["code/bot/src/a.rs", "code/bot/README.md"])), Some(top.join("code/bot")));
-        assert_eq!(one_project(&top, &set(&["code/bot/a.rs", "code/other/b.rs"])), None, "two projects");
-        assert_eq!(one_project(&top, &set(&["code/bot/a.rs", "notes/c.md"])), None, "one file in no project");
+        let set = |files: &[&str]| {
+            files
+                .iter()
+                .map(|f| f.to_string())
+                .collect::<std::collections::BTreeSet<String>>()
+        };
+        assert_eq!(
+            one_project(&top, &set(&["code/bot/src/a.rs", "code/bot/README.md"])),
+            Some(top.join("code/bot"))
+        );
+        assert_eq!(
+            one_project(&top, &set(&["code/bot/a.rs", "code/other/b.rs"])),
+            None,
+            "two projects"
+        );
+        assert_eq!(
+            one_project(&top, &set(&["code/bot/a.rs", "notes/c.md"])),
+            None,
+            "one file in no project"
+        );
         assert_eq!(one_project(&top, &set(&[])), None, "no edits");
         std::fs::create_dir_all(top.join(".git")).unwrap();
-        assert_eq!(one_project(&top, &set(&["notes/c.md"])), None, "the home folder's own repository is not a project");
+        assert_eq!(
+            one_project(&top, &set(&["notes/c.md"])),
+            None,
+            "the home folder's own repository is not a project"
+        );
         let _ = std::fs::remove_dir_all(&top);
     }
 
@@ -5711,20 +8086,30 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
         let s = Session::with_state_home(&cwd, &state, &dir).unwrap();
         let agents = agents.iter().map(|n| Agent::from_name(n).unwrap()).collect();
-        App::new(s, agents, "folder".into(), Theme::named("mono", crate::theme::Depth::Mono).unwrap(), Vec::new())
+        App::new(
+            s,
+            agents,
+            "folder".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        )
     }
 
     fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
         let b = terminal.backend().buffer();
-        b.content.chunks(b.area.width as usize)
-            .map(|r| r.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_string()).collect()
+        b.content
+            .chunks(b.area.width as usize)
+            .map(|r| r.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_string())
+            .collect()
     }
 
     /// An App whose last key was long ago, so the next one is typed, not part of a paste.
     fn idle(mut a: App) -> App {
-        a.last_key = Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now);
+        a.last_key = Instant::now()
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or_else(Instant::now);
         a
     }
 
@@ -5738,14 +8123,25 @@ mod tests {
             a.spoke = true;
             a.reply(&"word ".repeat(300));
             let rows = screen(&mut a, width, 30);
-            let text: Vec<Vec<char>> = rows.iter().filter(|r| r.contains("word word")).map(|r| r.chars().collect()).collect();
+            let text: Vec<Vec<char>> = rows
+                .iter()
+                .filter(|r| r.contains("word word"))
+                .map(|r| r.chars().collect())
+                .collect();
             assert!(text.len() > 5, "{rows:#?}");
             for row in &text {
-                assert!(row.iter().take(end).skip(last + 1).all(|c| *c == ' '), "width {width}: text past column {last}: {:?}",
-                        row.iter().collect::<String>());
+                assert!(
+                    row.iter().take(end).skip(last + 1).all(|c| *c == ' '),
+                    "width {width}: text past column {last}: {:?}",
+                    row.iter().collect::<String>()
+                );
             }
             // and the room is used: some row ends within a word's length of the last column
-            let widest = text.iter().map(|r| r.iter().take(end).rposition(|c| *c != ' ').unwrap_or(0)).max().unwrap();
+            let widest = text
+                .iter()
+                .map(|r| r.iter().take(end).rposition(|c| *c != ' ').unwrap_or(0))
+                .max()
+                .unwrap();
             assert!(widest + 5 >= last, "width {width}: rows end by column {widest}");
         }
     }
@@ -5755,7 +8151,11 @@ mod tests {
         let mut a = idle(app(&["claude"]));
         a.key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT));
         assert!(a.input.is_empty(), "the ? is not left in the input");
-        assert!(a.out.iter().any(|o| matches!(o, Out::Reply(t) if t.starts_with("## Keys"))));
+        assert!(
+            a.out
+                .iter()
+                .any(|o| matches!(o, Out::Reply(t) if t.starts_with("## Keys")))
+        );
         let shown = a.out.len();
         for c in "why?".chars() {
             a.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
@@ -5772,17 +8172,35 @@ mod tests {
         a.input = "/help".chars().collect();
         a.submit();
         let rows = screen(&mut a, 120, 30);
-        let first = rows.iter().skip(2).map(|r| r.split('│').next().unwrap_or("")).find(|r| !r.trim().is_empty()).unwrap_or_default().to_string();
-        assert!(first.trim_start().starts_with("Ringo in "), "the guide's first line at the top, not its last: {rows:#?}");
+        let first = rows
+            .iter()
+            .skip(2)
+            .map(|r| r.split('│').next().unwrap_or(""))
+            .find(|r| !r.trim().is_empty())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            first.trim_start().starts_with("Ringo in "),
+            "the guide's first line at the top, not its last: {rows:#?}"
+        );
         assert!(rows.iter().any(|r| r.contains("scrolled up")), "{rows:#?}");
         a.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
         let rows = screen(&mut a, 120, 30);
-        assert!(!rows.iter().any(|r| r.trim_start().starts_with("Ringo in ")) && !rows.iter().any(|r| r.contains("scrolled up")),
-                "End goes back to the latest: {rows:#?}");
+        assert!(
+            !rows.iter().any(|r| r.trim_start().starts_with("Ringo in "))
+                && !rows.iter().any(|r| r.contains("scrolled up")),
+            "End goes back to the latest: {rows:#?}"
+        );
         let mut a = idle(a); // typed a moment later, not right behind End as a paste's keys come
         a.key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         let rows = screen(&mut a, 120, 30);
-        let first = rows.iter().skip(2).map(|r| r.split('│').next().unwrap_or("")).find(|r| !r.trim().is_empty()).unwrap_or_default().to_string();
+        let first = rows
+            .iter()
+            .skip(2)
+            .map(|r| r.split('│').next().unwrap_or(""))
+            .find(|r| !r.trim().is_empty())
+            .unwrap_or_default()
+            .to_string();
         assert!(first.contains("Keys"), "{rows:#?}");
     }
 
@@ -5803,21 +8221,44 @@ mod tests {
         let mut a = app(&["codex", "claude"]);
         a.theme = Theme::named("siamese", crate::theme::Depth::TrueColor).unwrap();
         a.echo("Keep my earlier message readable, including 漢字 and a long line that must wrap in a narrow terminal.");
-        a.out.push(Out::Line(Line::from(vec![Span::styled(" claude ", a.theme.claude.add_modifier(Modifier::REVERSED)),
-                                            Span::styled(" #1", a.theme.dim)]), 0));
+        a.out.push(Out::Line(
+            Line::from(vec![
+                Span::styled(" claude ", a.theme.claude.add_modifier(Modifier::REVERSED)),
+                Span::styled(" #1", a.theme.dim),
+            ]),
+            0,
+        ));
         a.reply("**Ready.** Keep `code` and [the link](https://example.com).\n\n| Task | State |\n|---|---|\n| restart | fixed |\n\n- One long list item that wraps when the terminal narrows.");
         a.out.push(Out::Step("Edit main.rs · +1 −1\n- old\n+ new".into()));
         a.out.push(Out::Looked([2, 1, 0]));
-        a.out.push(Out::Meter { label: "tokens".into(), pad: 8, percent: 25.0, value: "25%".into(),
-                                note: "used".into(), fill: Some(a.theme.ok) });
+        a.out.push(Out::Meter {
+            label: "tokens".into(),
+            pad: 8,
+            percent: 25.0,
+            value: "25%".into(),
+            note: "used".into(),
+            fill: Some(a.theme.ok),
+        });
         let path = a.save().unwrap();
         let mut next = app(&["codex", "claude"]);
         next.theme = a.theme;
         next.restore_conversation(&path);
-        assert!(next.spoke, "a resumed conversation does not show the new-conversation splash");
+        assert!(
+            next.spoke,
+            "a resumed conversation does not show the new-conversation splash"
+        );
         for width in [30, 80, 140] {
-            let rows = |app: &App| app.out.iter().flat_map(|o| o.rows(width, &app.theme)).collect::<Vec<_>>();
-            assert_eq!(rows(&a), rows(&next), "text, colour, emphasis and layout at {width} columns");
+            let rows = |app: &App| {
+                app.out
+                    .iter()
+                    .flat_map(|o| o.rows(width, &app.theme))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                rows(&a),
+                rows(&next),
+                "text, colour, emphasis and layout at {width} columns"
+            );
         }
         next.reply("A reply after restart stays **formatted** too.");
         let again_path = next.save().unwrap();
@@ -5825,7 +8266,10 @@ mod tests {
         again.theme = a.theme;
         again.restore_conversation(&again_path);
         assert!(matches!(&again.out[3], Out::Reply(s) if s.contains("**Ready.**")));
-        assert_eq!(serde_json::to_value(&next.out).unwrap(), serde_json::to_value(&again.out).unwrap());
+        assert_eq!(
+            serde_json::to_value(&next.out).unwrap(),
+            serde_json::to_value(&again.out).unwrap()
+        );
         // NO_COLOR/mono remains authoritative over saved line colours.
         again.theme = Theme::mono();
         again.restore_conversation(&again_path);
@@ -5842,8 +8286,10 @@ mod tests {
         let path = a.save().unwrap();
         std::fs::write(&path, "legacy conversation\n  a second line\n").unwrap();
         a.restore_conversation(&path);
-        assert_eq!(plain(&a.out.iter().flat_map(|o| o.rows(80, &a.theme)).collect::<Vec<_>>()),
-                   ["legacy conversation", "  a second line"]);
+        assert_eq!(
+            plain(&a.out.iter().flat_map(|o| o.rows(80, &a.theme)).collect::<Vec<_>>()),
+            ["legacy conversation", "  a second line"]
+        );
         std::fs::write(path.with_extension("json"), "partial JSON").unwrap();
         a.restore_conversation(&path);
         assert_eq!(a.out.len(), 2);
@@ -5861,7 +8307,10 @@ mod tests {
         assert_eq!(a.selected_input(), "three");
         a.insert("four");
         assert_eq!(a.input.iter().collect::<String>(), "one 漢字\nfour");
-        a.key(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL | KeyModifiers::SHIFT));
+        a.key(KeyEvent::new(
+            KeyCode::Home,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
         assert_eq!(a.selected_input(), "one 漢字\nfour");
         a.key(KeyEvent::from(KeyCode::Delete));
         assert!(a.input.is_empty());
@@ -5889,16 +8338,28 @@ mod tests {
         screen(&mut a, 32, 16);
         let x = a.input_view.x + a.input_mark_w as u16;
         let y = a.input_view.y;
-        let mouse = |kind, column, row| MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE };
+        let mouse = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
         a.mouse(mouse(MouseEventKind::Down(MouseButton::Left), x + 1, y));
         a.mouse(mouse(MouseEventKind::Drag(MouseButton::Left), x + 3, y + 1));
         a.mouse(mouse(MouseEventKind::Up(MouseButton::Left), x + 3, y + 1));
         assert_eq!(a.selected_input(), "漢🙂b\nsec");
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(32, 16)).unwrap();
         terminal.draw(|f| a.draw(f)).unwrap();
-        assert!(terminal.backend().buffer()[(x + 1, y)].modifier.contains(Modifier::REVERSED));
+        assert!(
+            terminal.backend().buffer()[(x + 1, y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
         a.paste("replacement");
-        assert_eq!(a.input.iter().collect::<String>(), "areplacementond line with enough words to wrap around the narrow terminal");
+        assert_eq!(
+            a.input.iter().collect::<String>(),
+            "areplacementond line with enough words to wrap around the narrow terminal"
+        );
         a.cursor = a.input.len();
         screen(&mut a, 32, 16);
         assert_eq!(a.input_at(u16::MAX, a.input_view.bottom() - 1), a.input.len());
@@ -5913,13 +8374,23 @@ mod tests {
         let mut a = app(&["codex", "claude"]);
         a.theme = Theme::named("siamese", crate::theme::Depth::TrueColor).unwrap();
         a.echo("Keep the conversation easy to read after restart.");
-        a.out.push(Out::Line(Line::from(Span::styled(" claude  #1", a.theme.claude.add_modifier(Modifier::REVERSED))), 0));
+        a.out.push(Out::Line(
+            Line::from(Span::styled(
+                " claude  #1",
+                a.theme.claude.add_modifier(Modifier::REVERSED),
+            )),
+            0,
+        ));
         a.reply("**Restart keeps the formatting.**\n\n- Speaker colors and `inline code` survive.\n- Long replies reflow when the terminal width changes.\n\n| Check | Result |\n|---|---|\n| Earlier conversation | Preserved |\n| New replies | Styled normally |");
-        a.out.push(Out::Step("Edit main.rs · +1 −1\n- plain history\n+ styled history".into()));
+        a.out.push(Out::Step(
+            "Edit main.rs · +1 −1\n- plain history\n+ styled history".into(),
+        ));
         a.spoke = true;
         let saved = a.save().unwrap();
         for name in ["before-restart", "after-restart", "input-selection"] {
-            if name == "after-restart" { a.restore_conversation(&saved); }
+            if name == "after-restart" {
+                a.restore_conversation(&saved);
+            }
             if name == "input-selection" {
                 a.insert("Please copy or replace just this part of my draft.");
                 a.input_anchor = Some(7);
@@ -5927,12 +8398,24 @@ mod tests {
             }
             let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 28)).unwrap();
             terminal.draw(|f| a.draw(f)).unwrap();
-            let cells: Vec<_> = terminal.backend().buffer().content.iter().map(|c| serde_json::json!({
-                "text": c.symbol(), "fg": format!("{:?}", c.fg), "bg": format!("{:?}", c.bg),
-                "bold": c.modifier.contains(Modifier::BOLD), "reverse": c.modifier.contains(Modifier::REVERSED),
-                "dim": c.modifier.contains(Modifier::DIM)
-            })).collect();
-            std::fs::write(dir.join(format!("{name}.json")), serde_json::json!({"width":100,"height":28,"cells":cells}).to_string()).unwrap();
+            let cells: Vec<_> = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "text": c.symbol(), "fg": format!("{:?}", c.fg), "bg": format!("{:?}", c.bg),
+                        "bold": c.modifier.contains(Modifier::BOLD), "reverse": c.modifier.contains(Modifier::REVERSED),
+                        "dim": c.modifier.contains(Modifier::DIM)
+                    })
+                })
+                .collect();
+            std::fs::write(
+                dir.join(format!("{name}.json")),
+                serde_json::json!({"width":100,"height":28,"cells":cells}).to_string(),
+            )
+            .unwrap();
         }
     }
 
@@ -5942,27 +8425,60 @@ mod tests {
         assert_eq!(a.main.name(), "claude", "claude takes code when it is set up");
         a.welcome();
         let rows = screen(&mut a, 80, 24);
-        assert!(rows[0].starts_with(" ▲▲ ringo  folder") && rows[0].ends_with("ask mode · 0 tokens"), "{rows:#?}");
-        assert!(rows[1].chars().all(|c| c == '─') && rows[22].chars().all(|c| c == '─'), "no side panel at 80: {rows:#?}");
+        assert!(
+            rows[0].starts_with(" ▲▲ ringo  folder") && rows[0].ends_with("ask mode · 0 tokens"),
+            "{rows:#?}"
+        );
+        assert!(
+            rows[1].chars().all(|c| c == '─') && rows[22].chars().all(|c| c == '─'),
+            "no side panel at 80: {rows:#?}"
+        );
         // an empty conversation: nothing at the top, the cat and where to start in the middle (no side panel at 80)
-        assert!(a.out.is_empty() && rows[2].is_empty(), "the opening lines are in /usrman now: {rows:#?}");
-        let middle = rows.iter().position(|r| r.trim() == "▲▲ ringo").expect("the name in the middle");
-        assert!(rows[middle - 2].trim() == "( •.• )" && rows[middle + 2].trim() == "Tell Ringo what you want done, in your own words."
-                && rows[middle + 3].trim() == "/usrman how it works · / commands · ? keys", "{rows:#?}");
+        assert!(
+            a.out.is_empty() && rows[2].is_empty(),
+            "the opening lines are in /usrman now: {rows:#?}"
+        );
+        let middle = rows
+            .iter()
+            .position(|r| r.trim() == "▲▲ ringo")
+            .expect("the name in the middle");
+        assert!(
+            rows[middle - 2].trim() == "( •.• )"
+                && rows[middle + 2].trim() == "Tell Ringo what you want done, in your own words."
+                && rows[middle + 3].trim() == "/usrman how it works · / commands · ? keys",
+            "{rows:#?}"
+        );
         let at = rows[middle].find('▲').unwrap();
         assert!((at as i32 - (80 - 8) / 2).abs() <= 1, "centred: {rows:#?}");
-        assert!(a.intro().contains("/undo takes back its last change"), "outside git too, in Ringo's own store");
-        assert!(rows[23].starts_with(" claude ❯ Tell Ringo what you want to do") && rows[23].ends_with("Shift-Tab mode · ? keys"),
-                "{rows:#?}");
+        assert!(
+            a.intro().contains("/undo takes back its last change"),
+            "outside git too, in Ringo's own store"
+        );
+        assert!(
+            rows[23].starts_with(" claude ❯ Tell Ringo what you want to do")
+                && rows[23].ends_with("Shift-Tab mode · ? keys"),
+            "{rows:#?}"
+        );
         a.echo("hello");
-        assert!(!screen(&mut a, 80, 24).iter().any(|r| r.contains("/usrman how it works")), "it goes once you speak");
+        assert!(
+            !screen(&mut a, 80, 24)
+                .iter()
+                .any(|r| r.contains("/usrman how it works")),
+            "it goes once you speak"
+        );
         assert!(screen(&mut a, 80, 24)[2].starts_with(" you  hello"));
         let narrow = screen(&mut a, 30, 24);
         for row in &narrow {
             assert!(cols(row) <= 30, "{row:?}");
         }
-        assert!(narrow[0].contains("ringo") && !narrow[0].contains("mode"), "a narrow head drops its right end: {narrow:#?}");
-        assert_eq!(first_choice(&[Agent::from_name("grok").unwrap(), Agent::from_name("codex").unwrap()]).name(), "codex");
+        assert!(
+            narrow[0].contains("ringo") && !narrow[0].contains("mode"),
+            "a narrow head drops its right end: {narrow:#?}"
+        );
+        assert_eq!(
+            first_choice(&[Agent::from_name("grok").unwrap(), Agent::from_name("codex").unwrap()]).name(),
+            "codex"
+        );
     }
 
     #[test]
@@ -5974,10 +8490,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ringo-tui-home-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let s = Session::with_state_home(&dir, &dir.join("state"), &dir).unwrap();
-        let mut h = App::new(s, vec![Agent::from_name("claude").unwrap()], "~".into(),
-                             Theme::named("mono", crate::theme::Depth::Mono).unwrap(), Vec::new());
+        let mut h = App::new(
+            s,
+            vec![Agent::from_name("claude").unwrap()],
+            "~".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
         h.welcome();
-        assert!(h.s.at_home && said(&h).contains("open in your home folder") && said(&h).contains("cd into the project"));
+        assert!(
+            h.s.at_home && said(&h).contains("open in your home folder") && said(&h).contains("cd into the project")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5986,36 +8509,91 @@ mod tests {
         let mut a = app(&["codex", "claude"]);
         a.welcome();
         let rows = screen(&mut a, 120, 30);
-        let split = rows[1].chars().position(|c| c == '┬').expect("the rule meets the panel's bar");
+        let split = rows[1]
+            .chars()
+            .position(|c| c == '┬')
+            .expect("the rule meets the panel's bar");
         assert_eq!(split, 120 - PANEL_W as usize - 1);
         assert_eq!(rows[28].chars().position(|c| c == '┴'), Some(split));
-        let side: Vec<String> = rows[2..28].iter().map(|r| r.chars().skip(split + 2).collect()).collect();
-        assert_eq!(side[0..3], mascot("idle")[0].iter().map(|r| r.to_string()).collect::<Vec<_>>()[..], "{side:#?}");
+        let side: Vec<String> = rows[2..28]
+            .iter()
+            .map(|r| r.chars().skip(split + 2).collect())
+            .collect();
+        assert_eq!(
+            side[0..3],
+            mascot("idle")[0].iter().map(|r| r.to_string()).collect::<Vec<_>>()[..],
+            "{side:#?}"
+        );
         assert!(side.contains(&"AGENTS".to_string()), "{side:#?}");
-        assert!(side.iter().any(|r| r.starts_with("○ claude") && r.contains("talking to you")), "{side:#?}");
-        assert!(side.iter().any(|r| r.starts_with("○ codex") && r.ends_with("idle")), "{side:#?}");
-        assert!(rows[2..28].iter().all(|r| r.chars().nth(split) == Some('│')), "the bar runs the panel's height");
-        let long = a.panel(31, 30).into_iter().find(|l| l.spans.len() == 3 && l.spans[1].content.contains("claude")).unwrap();
+        assert!(
+            side.iter()
+                .any(|r| r.starts_with("○ claude") && r.contains("talking to you")),
+            "{side:#?}"
+        );
+        assert!(
+            side.iter().any(|r| r.starts_with("○ codex") && r.ends_with("idle")),
+            "{side:#?}"
+        );
+        assert!(
+            rows[2..28].iter().all(|r| r.chars().nth(split) == Some('│')),
+            "the bar runs the panel's height"
+        );
+        let long = a
+            .panel(31, 30)
+            .into_iter()
+            .find(|l| l.spans.len() == 3 && l.spans[1].content.contains("claude"))
+            .unwrap();
         assert!(plain(&[long])[0].ends_with("talking to you"), "the state stays whole");
         // each plan's limits as last read, a gauge a window, the agent named once; the middle has no second cat
         let claude = Agent::from_name("claude").unwrap();
-        a.limits = vec![(claude, ringo_cli::Plan { name: "max".into(), windows: vec![
-            ringo_cli::Window { name: "5 hours".into(), percent: 50.0, resets: None },
-            ringo_cli::Window { name: "weekly scoped".into(), percent: 100.0, resets: None }], notes: Vec::new() })];
+        a.limits = vec![(
+            claude,
+            ringo_cli::Plan {
+                name: "max".into(),
+                windows: vec![
+                    ringo_cli::Window {
+                        name: "5 hours".into(),
+                        percent: 50.0,
+                        resets: None,
+                    },
+                    ringo_cli::Window {
+                        name: "weekly scoped".into(),
+                        percent: 100.0,
+                        resets: None,
+                    },
+                ],
+                notes: Vec::new(),
+            },
+        )];
         let side = plain(&a.panel(31, 40));
         let at = side.iter().position(|r| r == "LIMITS").expect("a limits section");
-        assert_eq!(side[at + 1], format!("claude 5h {}{}  50%", "▰".repeat(6), "▱".repeat(6)));
+        assert_eq!(
+            side[at + 1],
+            format!("claude 5h {}{}  50%", "▰".repeat(6), "▱".repeat(6))
+        );
         assert_eq!(side[at + 2], format!("       ws {} 100%", "▰".repeat(12)));
         let rows = screen(&mut a, 120, 30);
-        assert!(rows.iter().filter(|r| r.contains("( •.• )")).count() == 1 && rows.iter().any(|r| r.contains("▲▲ ringo  ")
-                || r.trim_start().starts_with("▲▲ ringo")), "{rows:#?}");
+        assert!(
+            rows.iter().filter(|r| r.contains("( •.• )")).count() == 1
+                && rows
+                    .iter()
+                    .any(|r| r.contains("▲▲ ringo  ") || r.trim_start().starts_with("▲▲ ringo")),
+            "{rows:#?}"
+        );
     }
 
     #[test]
     fn the_turn_gauge_tells_each_number_once() {
         // measured: the context against the threshold, fresh and cached under it
-        assert_eq!(turn_gauge(3_000, 40_000, 32_000, 64_000),
-                   (4, false, " 32.0k/64.0k ctx".into(), Some("3.0k new · 40.0k cached".into())));
+        assert_eq!(
+            turn_gauge(3_000, 40_000, 32_000, 64_000),
+            (
+                4,
+                false,
+                " 32.0k/64.0k ctx".into(),
+                Some("3.0k new · 40.0k cached".into())
+            )
+        );
         assert_eq!(turn_gauge(3_000, 0, 60_000, 64_000).3.as_deref(), Some("3.0k new"));
         assert!(turn_gauge(0, 0, 60_000, 64_000).1, "past 85% it warns");
         // a restored count past any real one fills the gauge and warns, without overflowing
@@ -6037,14 +8615,23 @@ mod tests {
         assert!(has(&tall, ears) && has(&tall, "agy"), "{tall:#?}");
         // the status under the cat: AGENTS and a row each
         let status = tall.len() - tall.iter().position(|r| r == "AGENTS").expect("the agents");
-        assert!(has(&plain(&a.panel(31, cat.len() + 1 + status)), ears), "room for the cat, its gap and the status");
+        assert!(
+            has(&plain(&a.panel(31, cat.len() + 1 + status)), ears),
+            "room for the cat, its gap and the status"
+        );
         let short = plain(&a.panel(31, cat.len() + status));
-        assert!(!has(&short, ears) && has(&short, "agy") && !has(&short, "…"), "{short:#?}");
+        assert!(
+            !has(&short, ears) && has(&short, "agy") && !has(&short, "…"),
+            "{short:#?}"
+        );
         assert_eq!(short[0], "AGENTS", "no room for the cat: the status alone");
         let words = a.splash(false, 0).len();
         assert!(has(&plain(&a.splash(false, cat.len() + words)), ears));
         let small = plain(&a.splash(false, cat.len() + words - 1));
-        assert!(small.len() == words && !has(&small, ears) && has(&small, "in your own words"), "{small:?}");
+        assert!(
+            small.len() == words && !has(&small, ears) && has(&small, "in your own words"),
+            "{small:?}"
+        );
     }
 
     #[test]
@@ -6055,10 +8642,17 @@ mod tests {
             assert!(!frames.is_empty(), "{state}");
             for frame in frames {
                 assert_eq!(frame.len(), rows, "{state}: every frame has the same rows");
-                assert!(frame.iter().all(|r| cols(r) <= PANEL_W as usize - 4), "{state}: {frame:?}");
+                assert!(
+                    frame.iter().all(|r| cols(r) <= PANEL_W as usize - 4),
+                    "{state}: {frame:?}"
+                );
             }
         }
-        assert_eq!(mascot("nonesuch"), mascot("idle"), "a state the art does not draw shows idle");
+        assert_eq!(
+            mascot("nonesuch"),
+            mascot("idle"),
+            "a state the art does not draw shows idle"
+        );
         assert!(mascot("working").len() > 1, "the working cat moves");
     }
 
@@ -6066,12 +8660,30 @@ mod tests {
     fn a_step_says_how_it_went() {
         let theme = Theme::named("mono", crate::theme::Depth::Mono).unwrap();
         let row = |text: &str, width: usize| plain(&[step_row(text, width, &theme)])[0].clone();
-        assert_eq!(row("Read a.rs · 2 lines", 40), format!("  ✓ read a.rs{}2 lines", " ".repeat(36 - 9 - 7)));
-        assert_eq!(cols(&row("Read a.rs · 2 lines", 200)), 68, "results line up at 64 columns on a wide pane");
-        assert!(row("✗ $ make test · exit 2", 40).starts_with("  ✗ run make test") && row("✗ $ make test · exit 2", 40).ends_with("exit 2"));
+        assert_eq!(
+            row("Read a.rs · 2 lines", 40),
+            format!("  ✓ read a.rs{}2 lines", " ".repeat(36 - 9 - 7))
+        );
+        assert_eq!(
+            cols(&row("Read a.rs · 2 lines", 200)),
+            68,
+            "results line up at 64 columns on a wide pane"
+        );
+        assert!(
+            row("✗ $ make test · exit 2", 40).starts_with("  ✗ run make test")
+                && row("✗ $ make test · exit 2", 40).ends_with("exit 2")
+        );
         assert_eq!(row("◌ Edit a.rs", 40), "  ◌ edit a.rs");
-        assert_eq!(row("· view_file a.rs", 40), "  · view_file a.rs", "only started: no claim about the outcome");
-        assert_eq!(cols(&row(&format!("Grep {} · Found 3 files", "x".repeat(80)), 30)), 30, "a long step keeps to one row");
+        assert_eq!(
+            row("· view_file a.rs", 40),
+            "  · view_file a.rs",
+            "only started: no claim about the outcome"
+        );
+        assert_eq!(
+            cols(&row(&format!("Grep {} · Found 3 files", "x".repeat(80)), 30)),
+            30,
+            "a long step keeps to one row"
+        );
     }
 
     #[cfg(unix)]
@@ -6084,8 +8696,15 @@ mod tests {
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         a.s.programs.insert(a.main, fake);
         a.talk(a.main, "hi".into(), "hi".into()).unwrap();
-        let replies = |a: &App| a.out.iter().filter_map(|o| match o { Out::Reply(t) => Some(t.clone()), _ => None })
-            .collect::<Vec<_>>();
+        let replies = |a: &App| {
+            a.out
+                .iter()
+                .filter_map(|o| match o {
+                    Out::Reply(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
         // time passing with no new piece
         let pause = |a: &mut App, by: Duration| {
             let s = a.streams.get_mut(&1).unwrap();
@@ -6097,29 +8716,54 @@ mod tests {
         assert_eq!(replies(&a), [""], "the word being written waits for its end");
         a.s.jobs[0].fresh = vec![Said::Partial(", wor".into())];
         a.feed();
-        assert!(screen(&mut a, 60, 12).iter().any(|r| r.trim() == "Hello,"), "and shows once it has ended");
+        assert!(
+            screen(&mut a, 60, 12).iter().any(|r| r.trim() == "Hello,"),
+            "and shows once it has ended"
+        );
         assert!(pause(&mut a, WORD_HOLD), "a pause shows what was kept back");
         assert!(screen(&mut a, 60, 12).iter().any(|r| r.trim() == "Hello, wor"));
         assert!(!a.settle(), "and then there is nothing left to show");
         a.s.jobs[0].fresh = vec![Said::Partial("l".into())];
         a.feed();
-        assert_eq!(replies(&a), ["Hello, worl"], "what has shown is not taken back when its word goes on");
+        assert_eq!(
+            replies(&a),
+            ["Hello, worl"],
+            "what has shown is not taken back when its word goes on"
+        );
         a.s.jobs[0].fresh = vec![Said::Partial("d\r".into()), Said::Partial("\nmore".into())];
         a.feed();
-        assert_eq!(replies(&a), ["Hello, world\n"], "a line end split across pieces stays one");
+        assert_eq!(
+            replies(&a),
+            ["Hello, world\n"],
+            "a line end split across pieces stays one"
+        );
         a.s.jobs[0].fresh = vec![Said::Step("Read a.rs · 2 lines".into())];
         a.feed();
-        assert_eq!(replies(&a), ["Hello, world\nmore"], "a step means the pieces have stopped: nothing waits behind it");
-        a.s.jobs[0].fresh = vec![Said::Reply("Hello, world.".into()), Said::Step("Read a.rs · 2 lines".into()),
-                                 Said::Partial("Next".into())];
+        assert_eq!(
+            replies(&a),
+            ["Hello, world\nmore"],
+            "a step means the pieces have stopped: nothing waits behind it"
+        );
+        a.s.jobs[0].fresh = vec![
+            Said::Reply("Hello, world.".into()),
+            Said::Step("Read a.rs · 2 lines".into()),
+            Said::Partial("Next".into()),
+        ];
         a.feed();
-        assert_eq!(replies(&a), ["Hello, world.", ""], "the whole reply replaces its pieces; the next block opens anew");
+        assert_eq!(
+            replies(&a),
+            ["Hello, world.", ""],
+            "the whole reply replaces its pieces; the next block opens anew"
+        );
         // kept back on screen, it was still received: the saved conversation has it, and a table as far as it got
         a.s.jobs[0].fresh = vec![Said::Partial(" up:\n\n| Name | Size |\n|---|---|\n| alpha | 1".into())];
         a.feed();
         assert_eq!(replies(&a)[1], "Next up:\n\n*a table is being written…*");
         let saved = std::fs::read_to_string(a.save().unwrap()).unwrap();
-        assert!(saved.contains("Next up:") && saved.contains("alpha") && !saved.contains("is being written"), "{saved}");
+        assert!(
+            saved.contains("Next up:") && saved.contains("alpha") && !saved.contains("is being written"),
+            "{saved}"
+        );
         // a turn that ends mid-reply shows all it wrote
         a.s.kill(1).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -6128,7 +8772,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         a.feed();
-        assert_eq!(replies(&a), ["Hello, world.", "Next up:\n\n| Name | Size |\n|---|---|\n| alpha | 1"]);
+        assert_eq!(
+            replies(&a),
+            ["Hello, world.", "Next up:\n\n| Name | Size |\n|---|---|\n| alpha | 1"]
+        );
         a.s.shutdown();
     }
 
@@ -6138,7 +8785,11 @@ mod tests {
     fn talker(name: &str, replies: &[&str]) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!("ringo-tui-talker-{}-{name}", std::process::id()));
-        let cases: Vec<String> = replies.iter().enumerate().map(|(i, r)| format!("{}) reply='{r}';;", i + 1)).collect();
+        let cases: Vec<String> = replies
+            .iter()
+            .enumerate()
+            .map(|(i, r)| format!("{}) reply='{r}';;", i + 1))
+            .collect();
         let script = r##"#!/bin/sh
 [ "$1" = --version ] && exit 0
 n=$(($(cat "$0.n" 2>/dev/null || echo 0) + 1)); echo $n > "$0.n"
@@ -6160,7 +8811,10 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
     #[cfg(unix)]
     fn sent(talker: &Path, n: usize) -> String {
         let line = std::fs::read_to_string(format!("{}.in.{n}", talker.display())).unwrap();
-        serde_json::from_str::<serde_json::Value>(&line).unwrap()["message"]["content"].as_str().unwrap().to_string()
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()["message"]["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
     /// Runs the shell's loop until the agents' talk is over; `each` sees the app once a pass.
@@ -6181,27 +8835,59 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
     fn the_agents_talk_a_topic_over_among_themselves() {
         let mut a = app(&["claude", "codex", "grok"]);
         let (claude, codex) = (Agent::from_name("claude").unwrap(), Agent::from_name("codex").unwrap());
-        assert_eq!((parse("/discuss", &[claude]), parse("/discuss split the parser?", &[claude]), parse("/talk @codex @claude why", &[claude])),
-                   (Ok(Cmd::Discuss(vec![], String::new())), Ok(Cmd::Discuss(vec![], "split the parser?".into())),
-                    Ok(Cmd::Discuss(vec![codex, claude], "why".into()))));
-        assert!(parse("/discuss @nobody x", &[claude]).unwrap_err().contains("no agent nobody"));
+        assert_eq!(
+            (
+                parse("/discuss", &[claude]),
+                parse("/discuss split the parser?", &[claude]),
+                parse("/talk @codex @claude why", &[claude])
+            ),
+            (
+                Ok(Cmd::Discuss(vec![], String::new())),
+                Ok(Cmd::Discuss(vec![], "split the parser?".into())),
+                Ok(Cmd::Discuss(vec![codex, claude], "why".into()))
+            )
+        );
+        assert!(
+            parse("/discuss @nobody x", &[claude])
+                .unwrap_err()
+                .contains("no agent nobody")
+        );
         // a specialist of the owner's takes part as any agent does; both stand-ins speak Claude Code's protocol
         let file = a.s.home.join("reviewer.md");
         std::fs::write(&file, "You review plans.\n").unwrap();
         let entry = serde_json::json!({"name": "talk-reviewer", "adapter": "claude", "program": "claude", "read": true, "instructions": file});
         let reviewer = Agent::register(ringo_cli::Spec::from_json(&entry, true).unwrap()).unwrap();
         // refused: nothing to talk over yet, one agent, an agent that only works in its own copy, /separate
-        assert!(a.discuss(vec![], String::new()).unwrap_err().contains("say what they should talk over"));
-        assert!(a.discuss(vec![claude], "x".into()).unwrap_err().contains("there is only claude"));
-        assert!(a.discuss(vec![claude, Agent::from_name("grok").unwrap()], "x".into()).unwrap_err().contains("works only in its own copy"));
-        assert!(a.discuss(vec![claude, reviewer], "x".into()).unwrap_err().contains("talk-reviewer is not set up here"));
+        assert!(
+            a.discuss(vec![], String::new())
+                .unwrap_err()
+                .contains("say what they should talk over")
+        );
+        assert!(
+            a.discuss(vec![claude], "x".into())
+                .unwrap_err()
+                .contains("there is only claude")
+        );
+        assert!(
+            a.discuss(vec![claude, Agent::from_name("grok").unwrap()], "x".into())
+                .unwrap_err()
+                .contains("works only in its own copy")
+        );
+        assert!(
+            a.discuss(vec![claude, reviewer], "x".into())
+                .unwrap_err()
+                .contains("talk-reviewer is not set up here")
+        );
         a.agents = vec![claude, reviewer];
         a.s.separate = true;
         assert!(a.discuss(vec![], "x".into()).unwrap_err().contains("/together first"));
         a.s.separate = false;
 
         // neither runs out of things to say: each speaks TALK_ROUNDS times, and that is all
-        let (one, two) = (talker("one", &["Split the parser first."]), talker("two", &["The lexer first, I think."]));
+        let (one, two) = (
+            talker("one", &["Split the parser first."]),
+            talker("two", &["The lexer first, I think."]),
+        );
         a.s.programs.insert(claude, one.clone());
         a.s.programs.insert(reviewer, two.clone());
         a.s.mode = Mode::Auto;
@@ -6210,32 +8896,91 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         assert_eq!(a.s.mode, Mode::Auto, "the session's mode is its own");
         assert_eq!(a.s.peers, a.agents, "and a turn already running keeps whom it may ask");
         let rows = screen(&mut a, 180, 30).join("\n");
-        assert!(rows.contains("claude and talk-reviewer talk it over, one at a time, looking but not touching · at most 2 turns each"), "{rows}");
-        assert!(rows.contains("the agents are talking · a line of yours joins in · Esc stops them"), "{rows}");
+        assert!(
+            rows.contains(
+                "claude and talk-reviewer talk it over, one at a time, looking but not touching · at most 2 turns each"
+            ),
+            "{rows}"
+        );
+        assert!(
+            rows.contains("the agents are talking · a line of yours joins in · Esc stops them"),
+            "{rows}"
+        );
         assert!(a.discuss(vec![], "y".into()).unwrap_err().contains("talking already"));
         // while they talk: the conversation they share stays shared, and no one in the talk is taken away
-        assert!(a.run(Cmd::Separate(true), "").unwrap_err().contains("the agents are talking") && !a.s.separate);
-        assert!(a.run(Cmd::Agent(Some(OwnAgent::Remove("talk-reviewer".into()))), "").unwrap_err().contains("is in the talk under way"));
+        assert!(
+            a.run(Cmd::Separate(true), "")
+                .unwrap_err()
+                .contains("the agents are talking")
+                && !a.s.separate
+        );
+        assert!(
+            a.run(Cmd::Agent(Some(OwnAgent::Remove("talk-reviewer".into()))), "")
+                .unwrap_err()
+                .contains("is in the talk under way")
+        );
         until_talked(&mut a, |_| {});
-        assert_eq!(a.s.jobs.len(), 2 * TALK_ROUNDS, "two agents, TALK_ROUNDS turns each, and not one more");
-        assert!(a.s.jobs.iter().all(|j| j.talk && !j.can_ask && j.status == Status::Done), "in a talk no turn asks on the side");
-        let kinds: Vec<Agent> = a.s.jobs.iter().filter_map(|j| match j.kind { Kind::Agent { agent, .. } => Some(agent), _ => None }).collect();
-        assert_eq!(kinds, [claude, reviewer, claude, reviewer], "in turn, the one the owner talks to first");
+        assert_eq!(
+            a.s.jobs.len(),
+            2 * TALK_ROUNDS,
+            "two agents, TALK_ROUNDS turns each, and not one more"
+        );
+        assert!(
+            a.s.jobs
+                .iter()
+                .all(|j| j.talk && !j.can_ask && j.status == Status::Done),
+            "in a talk no turn asks on the side"
+        );
+        let kinds: Vec<Agent> =
+            a.s.jobs
+                .iter()
+                .filter_map(|j| match j.kind {
+                    Kind::Agent { agent, .. } => Some(agent),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(
+            kinds,
+            [claude, reviewer, claude, reviewer],
+            "in turn, the one the owner talks to first"
+        );
         // the topic once; each hears what the other said, whole, and is asked to answer it
         assert!(sent(&one, 1).starts_with("I want you and talk-reviewer to talk this over; I am reading along: should we split the parser?\n\nYour reply is shown to them"));
         let (second, third) = (sent(&two, 1), sent(&one, 2));
-        assert!(second.contains("claude: Split the parser first.") && second.contains("should we split the parser?")
-                && second.contains("Go on with the talk: answer what claude said above."), "{second}");
-        assert!(third.contains("talk-reviewer: The lexer first, I think.") && !third.contains("should we split the parser?")
-                && third.contains("If you have nothing to add, reply with the one word AGREED."), "{third}");
+        assert!(
+            second.contains("claude: Split the parser first.")
+                && second.contains("should we split the parser?")
+                && second.contains("Go on with the talk: answer what claude said above."),
+            "{second}"
+        );
+        assert!(
+            third.contains("talk-reviewer: The lexer first, I think.")
+                && !third.contains("should we split the parser?")
+                && third.contains("If you have nothing to add, reply with the one word AGREED."),
+            "{third}"
+        );
         // a talk looks and does not touch, whatever the mode
         let argv = std::fs::read_to_string(format!("{}.argv", one.display())).unwrap();
-        assert!(argv.contains("--permission-prompts\nnone") && argv.lines().any(|l| l == "Edit"), "{argv}");
+        assert!(
+            argv.contains("--permission-prompts\nnone") && argv.lines().any(|l| l == "Edit"),
+            "{argv}"
+        );
         let rows = screen(&mut a, 180, 40);
         let text = rows.join("\n");
-        assert!(text.contains("the talk is over: each has spoken twice · 4 turns") && text.contains("/discuss goes on with it"), "{text}");
-        assert!(!text.contains("✓ done") && !text.contains("told claude"), "a talk's turns have no rows of their own: {text}");
-        assert_eq!(rows.iter().filter(|r| r.contains("The lexer first, I think.")).count(), 2, "{text}");
+        assert!(
+            text.contains("the talk is over: each has spoken twice · 4 turns")
+                && text.contains("/discuss goes on with it"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("✓ done") && !text.contains("told claude"),
+            "a talk's turns have no rows of their own: {text}"
+        );
+        assert_eq!(
+            rows.iter().filter(|r| r.contains("The lexer first, I think.")).count(),
+            2,
+            "{text}"
+        );
         if std::env::var_os("RINGO_MEASURE_SHOW").is_some() {
             eprintln!("{}", screen(&mut a, 100, 30).join("\n"));
         }
@@ -6248,8 +8993,15 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         a.send("/discuss");
         until_talked(&mut a, |_| {});
         assert_eq!(a.s.jobs.len(), 2 * TALK_ROUNDS + 1, "one agreed of two: over");
-        assert!(sent(&one, 1).contains("I want you and talk-reviewer to talk the last turn above over") && sent(&one, 1).contains("do not try to reach them"));
-        assert!(screen(&mut a, 180, 40).join("\n").contains("the talk is over: no one has more to add · 1 turn ·"));
+        assert!(
+            sent(&one, 1).contains("I want you and talk-reviewer to talk the last turn above over")
+                && sent(&one, 1).contains("do not try to reach them")
+        );
+        assert!(
+            screen(&mut a, 180, 40)
+                .join("\n")
+                .contains("the talk is over: no one has more to add · 1 turn ·")
+        );
 
         // a line of the owner's joins in: the next one hears it, and each may answer once more
         let (one, two) = (talker("one", &["One thing more."]), talker("two", &["And another."]));
@@ -6262,25 +9014,49 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             if !joined && a.talking.as_ref().is_some_and(|t| t.jobs.len() == 2 * TALK_ROUNDS) {
                 joined = true;
                 a.send("keep the old tests");
-                assert!(a.queue.is_empty(), "it joins the talk, and does not wait for a turn of its own");
+                assert!(
+                    a.queue.is_empty(),
+                    "it joins the talk, and does not wait for a turn of its own"
+                );
             }
         });
-        assert_eq!(a.s.jobs.len() - before, 2 * TALK_ROUNDS + 2, "the owner's line adds one round, and only one");
+        assert_eq!(
+            a.s.jobs.len() - before,
+            2 * TALK_ROUNDS + 2,
+            "the owner's line adds one round, and only one"
+        );
         let heard = sent(&one, 3);
-        assert!(heard.contains("I add: keep the old tests") && heard.contains("answer what talk-reviewer said above, and what I add"), "{heard}");
-        assert!(screen(&mut a, 180, 60).join("\n").contains("↳ claude hears this next, and the talk goes on"));
+        assert!(
+            heard.contains("I add: keep the old tests")
+                && heard.contains("answer what talk-reviewer said above, and what I add"),
+            "{heard}"
+        );
+        assert!(
+            screen(&mut a, 180, 60)
+                .join("\n")
+                .contains("↳ claude hears this next, and the talk goes on")
+        );
 
         // stopped: Esc ends the turn and the talk with it
         a.send("/discuss once more");
         let id = a.holding().unwrap();
         a.stop(id);
         until_talked(&mut a, |_| {});
-        assert!(screen(&mut a, 180, 60).join("\n").contains("the talk is over: stopped · 1 turn"));
+        assert!(
+            screen(&mut a, 180, 60)
+                .join("\n")
+                .contains("the talk is over: stopped · 1 turn")
+        );
         assert!(agreed(" Agreed.\n") && agreed("AGREED") && !agreed("AGREED, but the lexer worries me") && !agreed(""));
         // /clear takes the conversation they talked in: the turn now running is the talk's last
         let before = a.s.jobs.len();
         a.send("/discuss and again");
-        assert!(a.run(Cmd::Clear, "").unwrap().unwrap().ends_with("the agents' talk ends with the turn now running"));
+        assert!(
+            a.run(Cmd::Clear, "")
+                .unwrap()
+                .unwrap()
+                .ends_with("the agents' talk ends with the turn now running")
+        );
         assert!(a.talking.is_none());
         let deadline = Instant::now() + Duration::from_secs(20);
         while a.s.running() > 0 && Instant::now() < deadline {
@@ -6288,7 +9064,11 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             a.feed();
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!((a.s.running(), a.s.jobs.len() - before), (0, 1), "no one answers a talk that was cleared away");
+        assert_eq!(
+            (a.s.running(), a.s.jobs.len() - before),
+            (0, 1),
+            "no one answers a talk that was cleared away"
+        );
     }
 
     #[test]
@@ -6296,36 +9076,86 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         let mut a = app(&["codex", "claude", "agy"]);
         let (codex, claude) = (Agent::from_name("codex").unwrap(), Agent::from_name("claude").unwrap());
         let add = |name: &str, file: Option<&str>, base: Option<&str>, skills: bool| {
-            Cmd::Agent(Some(OwnAgent::Add { name: name.into(), file: file.map(String::from), base: base.map(String::from), skills }))
+            Cmd::Agent(Some(OwnAgent::Add {
+                name: name.into(),
+                file: file.map(String::from),
+                base: base.map(String::from),
+                skills,
+            }))
         };
-        assert_eq!((parse("/agent", &[claude]), parse("/agent add @billing notes.md", &[claude]), parse("/agent add billing codex notes.md skills", &[claude]),
-                    parse("/agent remove billing", &[claude])),
-                   (Ok(Cmd::Agent(None)), Ok(add("billing", Some("notes.md"), None, false)), Ok(add("billing", Some("notes.md"), Some("codex"), true)),
-                    Ok(Cmd::Agent(Some(OwnAgent::Remove("billing".into()))))));
-        assert!(parse("/agent add", &[claude]).is_err() && parse("/agent add billing a.md b.md", &[claude]).is_err()
-                && parse("/agent drop billing", &[claude]).is_err());
+        assert_eq!(
+            (
+                parse("/agent", &[claude]),
+                parse("/agent add @billing notes.md", &[claude]),
+                parse("/agent add billing codex notes.md skills", &[claude]),
+                parse("/agent remove billing", &[claude])
+            ),
+            (
+                Ok(Cmd::Agent(None)),
+                Ok(add("billing", Some("notes.md"), None, false)),
+                Ok(add("billing", Some("notes.md"), Some("codex"), true)),
+                Ok(Cmd::Agent(Some(OwnAgent::Remove("billing".into()))))
+            )
+        );
+        assert!(
+            parse("/agent add", &[claude]).is_err()
+                && parse("/agent add billing a.md b.md", &[claude]).is_err()
+                && parse("/agent drop billing", &[claude]).is_err()
+        );
         // nothing of the owner's yet: how to make one, and the agents they made for Claude Code, found by name
         let made = a.s.home.join(".claude/agents");
         std::fs::create_dir_all(&made).unwrap();
-        std::fs::write(made.join("shop-billing.md"), "---\nname: shop-billing\n---\nCafé 漢字.\n").unwrap();
+        std::fs::write(
+            made.join("shop-billing.md"),
+            "---\nname: shop-billing\n---\nCafé 漢字.\n",
+        )
+        .unwrap();
         a.run(Cmd::Agent(None), "").unwrap();
         let rows = screen(&mut a, 100, 16).join("\n");
-        assert!(rows.contains("none yet. A specialist is a file of instructions") && rows.contains("/agent add shop-billing"), "{rows}");
+        assert!(
+            rows.contains("none yet. A specialist is a file of instructions")
+                && rows.contains("/agent add shop-billing"),
+            "{rows}"
+        );
         // refused: a name that is taken or no name, a base that cannot carry instructions, skills off Claude, no file
-        for (cmd, why) in [(add("claude", None, None, false), "one of Ringo's own agents"), (add("a b", None, None, false), "cannot be an agent's name"),
-                           (add("billing", Some("shop-billing"), Some("agy"), false), "agy is not one"),
-                           (add("billing", Some("shop-billing"), Some("codex"), true), "skills are Claude Code's"),
-                           (add("billing", None, None, false), "no instructions file `billing`")] {
+        for (cmd, why) in [
+            (add("claude", None, None, false), "one of Ringo's own agents"),
+            (add("a b", None, None, false), "cannot be an agent's name"),
+            (
+                add("billing", Some("shop-billing"), Some("agy"), false),
+                "agy is not one",
+            ),
+            (
+                add("billing", Some("shop-billing"), Some("codex"), true),
+                "skills are Claude Code's",
+            ),
+            (add("billing", None, None, false), "no instructions file `billing`"),
+        ] {
             assert!(a.run(cmd, "").unwrap_err().contains(why), "{why}");
         }
         // made: on claude unless another is named, from the Claude Code agent of that name
         let said = a.run(add("shop-billing", None, None, false), "").unwrap().unwrap();
-        assert!(said.starts_with("  shop-billing is an agent here now: claude with ") && said.contains("(8 characters, about 3 tokens more"), "{said}");
+        assert!(
+            said.starts_with("  shop-billing is an agent here now: claude with ")
+                && said.contains("(8 characters, about 3 tokens more"),
+            "{said}"
+        );
         let own = Agent::from_name("shop-billing").unwrap();
-        assert_eq!((a.agents.last(), own.spec().adapter, own.spec().read, own.spec().skills), (Some(&own), ringo_cli::Adapter::Claude, true, false));
-        assert_eq!(parse("@shop-billing why is the invoice late?", &a.agents), Ok(Cmd::Agents(vec![(own, false)], "why is the invoice late?".into())));
-        let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(a.s.state().join("agents.json")).unwrap()).unwrap();
-        assert_eq!((kept["agents"][3].as_str(), kept["custom"][0]["name"].as_str()), (Some("shop-billing"), Some("shop-billing")), "kept for the next start");
+        assert_eq!(
+            (a.agents.last(), own.spec().adapter, own.spec().read, own.spec().skills),
+            (Some(&own), ringo_cli::Adapter::Claude, true, false)
+        );
+        assert_eq!(
+            parse("@shop-billing why is the invoice late?", &a.agents),
+            Ok(Cmd::Agents(vec![(own, false)], "why is the invoice late?".into()))
+        );
+        let kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(a.s.state().join("agents.json")).unwrap()).unwrap();
+        assert_eq!(
+            (kept["agents"][3].as_str(), kept["custom"][0]["name"].as_str()),
+            (Some("shop-billing"), Some("shop-billing")),
+            "kept for the next start"
+        );
         // it runs on its agent's plan: one read, one gauge
         a.s.programs.insert(claude, std::env::current_exe().unwrap());
         a.s.programs.insert(codex, std::env::current_exe().unwrap());
@@ -6336,18 +9166,39 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         // Check this listing, not the earlier suggestion still in the scrollback. Temporary paths vary by OS
         // and can wrap between the character count and its label, so compare the wrapped text as words.
         for width in [60, 87, 120] {
-            let rows = a.out[listing_start..].iter().flat_map(|entry| entry.rows(width, &a.theme))
-                .map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
+            let rows = a.out[listing_start..]
+                .iter()
+                .flat_map(|entry| entry.rows(width, &a.theme))
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
             let words = rows.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(words.contains("shop-billing on claude · ") && words.contains("8 characters, about 3 tokens")
-                    && !words.contains("/agent add shop-billing"), "width {width}: {rows}");
+            assert!(
+                words.contains("shop-billing on claude · ")
+                    && words.contains("8 characters, about 3 tokens")
+                    && !words.contains("/agent add shop-billing"),
+                "width {width}: {rows}"
+            );
         }
         // the same name again, and taken away: its file stays
-        assert!(a.run(add("shop-billing", None, None, false), "").unwrap_err().contains("you already have an agent called shop-billing"));
+        assert!(
+            a.run(add("shop-billing", None, None, false), "")
+                .unwrap_err()
+                .contains("you already have an agent called shop-billing")
+        );
         a.main = own;
-        assert!(a.run(Cmd::Agent(Some(OwnAgent::Remove("shop-billing".into()))), "").unwrap().unwrap().contains("its instructions file is untouched"));
+        assert!(
+            a.run(Cmd::Agent(Some(OwnAgent::Remove("shop-billing".into()))), "")
+                .unwrap()
+                .unwrap()
+                .contains("its instructions file is untouched")
+        );
         assert!(!a.agents.contains(&own) && a.main == codex && made.join("shop-billing.md").is_file());
-        assert!(a.run(Cmd::Agent(Some(OwnAgent::Remove("claude".into()))), "").unwrap_err().contains("not an agent of your own"));
+        assert!(
+            a.run(Cmd::Agent(Some(OwnAgent::Remove("claude".into()))), "")
+                .unwrap_err()
+                .contains("not an agent of your own")
+        );
     }
 
     /// The list under the input for what has been typed, as (completes to, what it says).
@@ -6359,19 +9210,49 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
 
     #[test]
     fn a_model_is_picked_from_a_list_or_named_alone() {
-        let own = |pairs: &[(&str, &str)]| -> Vec<(String, String)> { pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() };
+        let own = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+        };
         // one agent takes a model: its models at once, the one it runs on marked
         let mut a = app(&["claude", "agy", "grok"]);
         let claude = Agent::from_name("claude").unwrap();
-        assert_eq!(listed_for(&mut a, "/model "), own(&[("default", "← now · its own default"), ("fable", ""), ("opus", ""), ("sonnet", ""), ("haiku", "")]));
+        assert_eq!(
+            listed_for(&mut a, "/model "),
+            own(&[
+                ("default", "← now · its own default"),
+                ("fable", ""),
+                ("opus", ""),
+                ("sonnet", ""),
+                ("haiku", "")
+            ])
+        );
         assert_eq!(listed_for(&mut a, "/model s"), own(&[("sonnet", "")]));
-        assert!(listed_for(&mut a, "/model").iter().any(|(to, _)| to == "/model"), "without the space, the commands still");
+        assert!(
+            listed_for(&mut a, "/model").iter().any(|(to, _)| to == "/model"),
+            "without the space, the commands still"
+        );
         // its name typed opens its list, though no other agent takes a model
-        assert_eq!(listed_for(&mut a, "/model claude"), own(&[("claude ", "runs on its own default · pick its model")]));
+        assert_eq!(
+            listed_for(&mut a, "/model claude"),
+            own(&[("claude ", "runs on its own default · pick its model")])
+        );
         a.last_key = Instant::now() - Duration::from_secs(1);
         a.key(KeyEvent::from(KeyCode::Enter));
-        assert_eq!(a.input.iter().collect::<String>(), "/model claude ", "Enter opens its list, nothing is sent");
-        assert_eq!(listed_for(&mut a, "/model claude "), own(&[("default", "← now · its own default"), ("fable", ""), ("opus", ""), ("sonnet", ""), ("haiku", "")]));
+        assert_eq!(
+            a.input.iter().collect::<String>(),
+            "/model claude ",
+            "Enter opens its list, nothing is sent"
+        );
+        assert_eq!(
+            listed_for(&mut a, "/model claude "),
+            own(&[
+                ("default", "← now · its own default"),
+                ("fable", ""),
+                ("opus", ""),
+                ("sonnet", ""),
+                ("haiku", "")
+            ])
+        );
         // Enter on a pick sends it: no second Enter, no agent to name
         listed_for(&mut a, "/model ");
         a.last_key = Instant::now() - Duration::from_secs(1);
@@ -6379,40 +9260,117 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         a.key(KeyEvent::from(KeyCode::Down));
         a.last_key = Instant::now() - Duration::from_secs(1);
         a.key(KeyEvent::from(KeyCode::Enter));
-        assert_eq!((a.s.models.get(&claude).map(String::as_str), a.input.is_empty()), (Some("opus"), true));
+        assert_eq!(
+            (a.s.models.get(&claude).map(String::as_str), a.input.is_empty()),
+            (Some("opus"), true)
+        );
         assert_eq!(listed_for(&mut a, "/model o"), own(&[("opus", "← now")]));
         // named alone, by hand: the agent it belongs to; an agent's name alone shows who runs on what
-        assert!(a.run(parse("/model sonnet", &[claude]).unwrap(), "").unwrap().unwrap().starts_with("  claude runs on sonnet from its next turn"));
-        assert!(a.run(parse("/model claude", &[claude]).unwrap(), "").unwrap().unwrap().contains("to change one: /model and a space lists what to pick from"));
-        assert!(a.run(parse("/model gpt-6-luna", &[claude]).unwrap(), "").unwrap_err().contains("is a model for codex, which is not set up here"));
-        assert!(a.run(parse("/model default", &[claude]).unwrap(), "").unwrap().unwrap().starts_with("  claude runs on its own default again"));
-        assert_eq!(a.model_owner("some-new-model"), Ok(claude), "a name Ringo cannot place is for the agent you talk to");
+        assert!(
+            a.run(parse("/model sonnet", &[claude]).unwrap(), "")
+                .unwrap()
+                .unwrap()
+                .starts_with("  claude runs on sonnet from its next turn")
+        );
+        assert!(
+            a.run(parse("/model claude", &[claude]).unwrap(), "")
+                .unwrap()
+                .unwrap()
+                .contains("to change one: /model and a space lists what to pick from")
+        );
+        assert!(
+            a.run(parse("/model gpt-6-luna", &[claude]).unwrap(), "")
+                .unwrap_err()
+                .contains("is a model for codex, which is not set up here")
+        );
+        assert!(
+            a.run(parse("/model default", &[claude]).unwrap(), "")
+                .unwrap()
+                .unwrap()
+                .starts_with("  claude runs on its own default again")
+        );
+        assert_eq!(
+            a.model_owner("some-new-model"),
+            Ok(claude),
+            "a name Ringo cannot place is for the agent you talk to"
+        );
 
         // two agents take one: whose first, then which; a model's first letters find it under either
         let mut a = app(&["codex", "claude", "grok"]);
         let codex = Agent::from_name("codex").unwrap();
-        a.offered = vec![ringo_cli::Model { name: "gpt-big".into(), what: "the large one".into(), default: true },
-                         ringo_cli::Model { name: "gpt-small".into(), what: "the quick one".into(), default: false }];
-        assert_eq!(listed_for(&mut a, "/model "), own(&[("codex ", "runs on its own default · pick its model"), ("claude ", "runs on its own default · pick its model")]));
-        assert_eq!(listed_for(&mut a, "/model c"), own(&[("codex ", "runs on its own default · pick its model"), ("claude ", "runs on its own default · pick its model")]));
-        assert_eq!(listed_for(&mut a, "/model codex "), own(&[("default", "← now · its own default"), ("gpt-big", "its default · the large one"), ("gpt-small", "the quick one")]));
+        a.offered = vec![
+            ringo_cli::Model {
+                name: "gpt-big".into(),
+                what: "the large one".into(),
+                default: true,
+            },
+            ringo_cli::Model {
+                name: "gpt-small".into(),
+                what: "the quick one".into(),
+                default: false,
+            },
+        ];
+        assert_eq!(
+            listed_for(&mut a, "/model "),
+            own(&[
+                ("codex ", "runs on its own default · pick its model"),
+                ("claude ", "runs on its own default · pick its model")
+            ])
+        );
+        assert_eq!(
+            listed_for(&mut a, "/model c"),
+            own(&[
+                ("codex ", "runs on its own default · pick its model"),
+                ("claude ", "runs on its own default · pick its model")
+            ])
+        );
+        assert_eq!(
+            listed_for(&mut a, "/model codex "),
+            own(&[
+                ("default", "← now · its own default"),
+                ("gpt-big", "its default · the large one"),
+                ("gpt-small", "the quick one")
+            ])
+        );
         assert_eq!(listed_for(&mut a, "/model claude s"), own(&[("sonnet", "")]));
-        assert_eq!(listed_for(&mut a, "/model gpt-s"), own(&[("gpt-small", "codex · the quick one")]));
+        assert_eq!(
+            listed_for(&mut a, "/model gpt-s"),
+            own(&[("gpt-small", "codex · the quick one")])
+        );
         assert_eq!(listed_for(&mut a, "/model o"), own(&[("opus", "claude")]));
-        assert!(listed_for(&mut a, "/model grok ").is_empty() && listed_for(&mut a, "/model codex gpt-big x").is_empty());
+        assert!(
+            listed_for(&mut a, "/model grok ").is_empty() && listed_for(&mut a, "/model codex gpt-big x").is_empty()
+        );
         a.main = codex;
-        assert_eq!((a.model_owner("opus"), a.model_owner("gpt-small"), a.model_owner("default")), (Ok(claude), Ok(codex), Ok(codex)),
-                   "a model goes to the agent it belongs to, whoever the owner talks to; default to the one they talk to");
+        assert_eq!(
+            (
+                a.model_owner("opus"),
+                a.model_owner("gpt-small"),
+                a.model_owner("default")
+            ),
+            (Ok(claude), Ok(codex), Ok(codex)),
+            "a model goes to the agent it belongs to, whoever the owner talks to; default to the one they talk to"
+        );
         a.main = Agent::from_name("grok").unwrap();
-        assert!(a.model_owner("some-new-model").unwrap_err().contains("whose model is some-new-model? /model AGENT some-new-model"));
+        assert!(
+            a.model_owner("some-new-model")
+                .unwrap_err()
+                .contains("whose model is some-new-model? /model AGENT some-new-model")
+        );
         // /model shows the list it has, without reading it again; one being read for the pick-list is shown when it is in
         a.main = codex;
         a.s.programs.insert(codex, std::env::current_exe().unwrap());
         a.run(Cmd::Model(None), "").unwrap();
-        assert!(a.listing.is_none() && screen(&mut a, 120, 24).join("\n").contains("gpt-small  the quick one"), "said from what was read");
+        assert!(
+            a.listing.is_none() && screen(&mut a, 120, 24).join("\n").contains("gpt-small  the quick one"),
+            "said from what was read"
+        );
         a.listing = Some((codex, std::thread::spawn(|| Ok(Vec::new())), false));
         a.run(Cmd::Model(None), "").unwrap();
-        assert!(a.listing.as_ref().is_some_and(|(.., said)| *said), "the read under way is the one shown");
+        assert!(
+            a.listing.as_ref().is_some_and(|(.., said)| *said),
+            "the read under way is the one shown"
+        );
         a.listing = None;
         a.s.programs.remove(&codex);
         a.main = Agent::from_name("grok").unwrap();
@@ -6426,29 +9384,127 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
     }
 
     #[test]
+    fn compaction_offers_claudes_windows_beside_adaptive_and_is_saved() {
+        use ringo_cli::context_policy::{Compaction, Mode};
+        let all = [Agent::from_name("claude").unwrap()];
+        assert_eq!(parse("/compaction", &all), Ok(Cmd::Compaction(None)));
+        assert_eq!(
+            parse("/compaction 1m", &all),
+            Ok(Cmd::Compaction(Some(Compaction::Window(1_000_000))))
+        );
+        assert_eq!(
+            parse("/compaction adaptive", &all),
+            Ok(Cmd::Compaction(Some(Compaction::Adaptive)))
+        );
+        assert!(
+            parse("/compaction 2m", &all)
+                .unwrap_err()
+                .contains("200k, 400k, 600k, 800k, 1m")
+        );
+        assert!(parse("/compaction 400k now", &all).is_err());
+        // /compact is its own command still
+        assert_eq!(parse("/compact", &all), Ok(Cmd::Compact(false)));
+
+        let mut a = app(&["claude"]);
+        a.s.context_mode = Mode::Adaptive; // whatever RINGO_CONTEXT the test runs under
+        let shown = a.run(Cmd::Compaction(None), "/compaction").unwrap().unwrap();
+        assert!(
+            shown.contains("adaptive: Ringo's cost model") && shown.contains("also: 200k, 400k, 600k, 800k, 1m, off"),
+            "{shown}"
+        );
+        let said = a
+            .run(Cmd::Compaction(Some(Compaction::Window(400_000))), "/compaction 400k")
+            .unwrap()
+            .unwrap();
+        assert!(
+            said.contains("400k window: a conversation past 320k tokens starts fresh"),
+            "{said}"
+        );
+        assert_eq!(
+            (a.s.context_mode, a.s.compaction_window, a.s.handoff_at),
+            (Mode::Static, Some(400_000), 320_000)
+        );
+        assert_eq!(crate::theme::settings_all()["compaction"], "400k");
+        assert!(
+            a.run(Cmd::Context, "/context")
+                .unwrap()
+                .unwrap()
+                .contains("400k window")
+        );
+        a.run(Cmd::Compaction(Some(Compaction::Adaptive)), "/compaction adaptive")
+            .unwrap();
+        assert_eq!(
+            (a.s.context_mode, a.s.compaction_window, a.s.handoff_at),
+            (Mode::Adaptive, None, ringo_cli::HANDOFF_AT)
+        );
+        assert_eq!(crate::theme::settings_all()["compaction"], "adaptive");
+    }
+
+    #[test]
     fn each_agent_runs_on_the_model_its_owner_chose() {
         let mut a = app(&["claude", "agy"]);
         let claude = Agent::from_name("claude").unwrap();
-        assert_eq!((parse("/model", &[claude]), parse("/model claude opus", &[claude]), parse("/model @claude default", &[claude])),
-                   (Ok(Cmd::Model(None)), Ok(Cmd::Model(Some(("claude".into(), "opus".into())))),
-                    Ok(Cmd::Model(Some(("claude".into(), "default".into()))))));
-        assert_eq!(parse("/model opus", &[claude]), Ok(Cmd::Model(Some((String::new(), "opus".into())))), "whose it is comes later");
+        assert_eq!(
+            (
+                parse("/model", &[claude]),
+                parse("/model claude opus", &[claude]),
+                parse("/model @claude default", &[claude])
+            ),
+            (
+                Ok(Cmd::Model(None)),
+                Ok(Cmd::Model(Some(("claude".into(), "opus".into())))),
+                Ok(Cmd::Model(Some(("claude".into(), "default".into()))))
+            )
+        );
+        assert_eq!(
+            parse("/model opus", &[claude]),
+            Ok(Cmd::Model(Some((String::new(), "opus".into())))),
+            "whose it is comes later"
+        );
         assert!(parse("/model claude a b", &[claude]).is_err());
         let set = |a: &mut App, agent: &str, model: &str| a.run(Cmd::Model(Some((agent.into(), model.into()))), "");
-        assert!(set(&mut a, "claude", "opus").unwrap().unwrap().starts_with("  claude runs on opus from its next turn (saved)"));
+        assert!(
+            set(&mut a, "claude", "opus")
+                .unwrap()
+                .unwrap()
+                .starts_with("  claude runs on opus from its next turn (saved)")
+        );
         assert_eq!(a.s.models.get(&claude).map(String::as_str), Some("opus"));
-        assert_eq!(crate::theme::settings_all()["models"]["claude"], "opus", "remembered for the next start");
+        assert_eq!(
+            crate::theme::settings_all()["models"]["claude"],
+            "opus",
+            "remembered for the next start"
+        );
         // an agent that takes none, one not set up, a name that is not one, and a model that is not one word
         assert!(set(&mut a, "agy", "x").unwrap_err().contains("chooses its own model"));
         assert!(set(&mut a, "codex", "x").unwrap_err().contains("not set up here"));
-        assert!(set(&mut a, "nobody", "x").unwrap_err().contains("no agent nobody: claude, agy"));
+        assert!(
+            set(&mut a, "nobody", "x")
+                .unwrap_err()
+                .contains("no agent nobody: claude, agy")
+        );
         assert!(set(&mut a, "claude", "--bare").unwrap_err().contains("one word") && a.s.models[&claude] == "opus");
         // /model shows who runs on what, and the settings line names the choice
-        assert!(a.run(Cmd::Model(None), "").unwrap().unwrap().contains("/ask, /review, /design and /research run on codex-chatgpt"));
+        assert!(
+            a.run(Cmd::Model(None), "")
+                .unwrap()
+                .unwrap()
+                .contains("/ask, /review, /design and /research run on codex-chatgpt")
+        );
         let rows = screen(&mut a, 90, 16);
-        assert!(rows.iter().any(|r| r.trim() == "claude  opus  · your choice"), "{rows:#?}");
-        assert!(rows.iter().any(|r| r.trim() == "agy     its own  · it takes no model from Ringo"), "{rows:#?}");
-        assert!(a.listing.is_none() && a.settings().contains("models claude opus (/model)"), "no codex here to ask for its list");
+        assert!(
+            rows.iter().any(|r| r.trim() == "claude  opus  · your choice"),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.trim() == "agy     its own  · it takes no model from Ringo"),
+            "{rows:#?}"
+        );
+        assert!(
+            a.listing.is_none() && a.settings().contains("models claude opus (/model)"),
+            "no codex here to ask for its list"
+        );
         // a turn that fails on a chosen model says where the choice came from
         let job = std::env::temp_dir().join(format!("ringo-tui-fake-model-{}", std::process::id()));
         std::fs::write(&job, "#!/bin/sh\nexit 3\n").unwrap();
@@ -6466,9 +9522,18 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             }
             a.feed();
             let rows = screen(&mut a, 110, 30);
-            assert!(rows.iter().any(|r| r.contains("it ran on opus, your choice for claude: /model claude default goes back")), "{rows:#?}");
+            assert!(
+                rows.iter()
+                    .any(|r| r.contains("it ran on opus, your choice for claude: /model claude default goes back")),
+                "{rows:#?}"
+            );
         }
-        assert!(set(&mut a, "claude", "default").unwrap().unwrap().contains("claude runs on its own default again"));
+        assert!(
+            set(&mut a, "claude", "default")
+                .unwrap()
+                .unwrap()
+                .contains("claude runs on its own default again")
+        );
         assert!(a.s.models.is_empty() && crate::theme::settings_all()["models"].get("claude").is_none());
         assert!(a.settings().contains("models each agent's own (/model)"));
         a.s.shutdown();
@@ -6482,12 +9547,23 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         // one this build cannot apply by itself: the head points to /update, which says how to get it
         a.updated = Some("  Ringo 1a2b3c4 is out (2 new changes). This build does not update itself".into());
         assert!(screen(&mut a, 100, 10)[0].contains("folder  ↑ update available · /update"));
-        assert!(a.run(Cmd::Update(None), "/update").unwrap().unwrap().starts_with("  Ringo 1a2b3c4 is out (2 new changes)"));
+        assert!(
+            a.run(Cmd::Update(None), "/update")
+                .unwrap()
+                .unwrap()
+                .starts_with("  Ringo 1a2b3c4 is out (2 new changes)")
+        );
         // built and waiting: /restart applies it, and the head says so while a turn's hint has the input's corner
         a.staged = Some(PathBuf::from("ringo"));
         let rows = screen(&mut a, 100, 10);
-        assert!(rows[0].contains("folder  ↑ update ready · /restart") && rows[0].ends_with("ask mode · 0 tokens"), "{rows:#?}");
-        assert!(!screen(&mut a, 40, 10)[0].contains("update"), "a narrow head keeps the folder and the mode");
+        assert!(
+            rows[0].contains("folder  ↑ update ready · /restart") && rows[0].ends_with("ask mode · 0 tokens"),
+            "{rows:#?}"
+        );
+        assert!(
+            !screen(&mut a, 40, 10)[0].contains("update"),
+            "a narrow head keeps the folder and the mode"
+        );
     }
 
     #[test]
@@ -6496,26 +9572,71 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         let show = |text: &str| steady(text, now, 0).0;
         // the word being written waits for its end; a pause lets it through, and so does having shown already
         assert_eq!(show("The quick bro"), "The quick ");
-        assert_eq!(steady("The quick bro", WORD_HOLD, 0), ("The quick bro".into(), 13, None));
-        assert_eq!(steady("The quick bro", now, 11).0, "The quick bro", "what has shown stays");
-        assert_eq!(show("\u{6f22}\u{5b57}"), "\u{6f22}\u{5b57}", "wide characters have no spaces to wait for");
+        assert_eq!(
+            steady("The quick bro", WORD_HOLD, 0),
+            ("The quick bro".into(), 13, None)
+        );
+        assert_eq!(
+            steady("The quick bro", now, 11).0,
+            "The quick bro",
+            "what has shown stays"
+        );
+        assert_eq!(
+            show("\u{6f22}\u{5b57}"),
+            "\u{6f22}\u{5b57}",
+            "wide characters have no spaces to wait for"
+        );
         let long = format!("see {}", "x".repeat(HELD_WORD + 1));
         assert_eq!(show(&long), long, "a path or a URL shows as it grows");
         // a link shows once it is whole; a box, or a bracket in code, is no link
-        assert_eq!((show("see [the "), show("see [the guide](GUIDE.md")), ("see ".into(), "see ".into()));
+        assert_eq!(
+            (show("see [the "), show("see [the guide](GUIDE.md")),
+            ("see ".into(), "see ".into())
+        );
         assert_eq!(show("see [the guide](GUIDE.md) for "), "see [the guide](GUIDE.md) for ");
-        assert_eq!((show("- [x] done "), show("use `a[i ")), ("- [x] done ".into(), "use `a[i` ".into()));
+        assert_eq!(
+            (show("- [x] done "), show("use `a[i ")),
+            ("- [x] done ".into(), "use `a[i` ".into())
+        );
         let open = format!("the range [0, {} ", "9".repeat(HELD_LINK));
-        assert_eq!(show(&open), open, "a bracket that closes nothing does not hold the line back for long");
+        assert_eq!(
+            show(&open),
+            open,
+            "a bracket that closes nothing does not hold the line back for long"
+        );
         // a table shows once a line that is not one of its rows comes; until then one line counts its rows
         let table = "Sizes:\n\n| Name | Size |\n|---|---|\n| a | 1 |\n| b";
-        assert_eq!(steady(table, now, 0), ("Sizes:\n\n*a table is being written · 1 row so far…*".into(), 8, Some(TABLE_HOLD)));
+        assert_eq!(
+            steady(table, now, 0),
+            (
+                "Sizes:\n\n*a table is being written · 1 row so far…*".into(),
+                8,
+                Some(TABLE_HOLD)
+            )
+        );
         assert_eq!(show("| Name"), "*a table is being written…*");
-        assert_eq!(show(&format!("{table} | 2 |\n")), "Sizes:\n\n*a table is being written · 2 rows so far…*");
-        assert_eq!(show(&format!("{table} | 2 |\n\nDone. ")), format!("{table} | 2 |\n\nDone. "));
-        assert_eq!(steady(table, TABLE_HOLD, 0).0, table, "a long pause shows it as far as it is");
-        assert!(steady(table, now, 9).0.starts_with("Sizes:\n\n| Name"), "and once it shows, it stays");
-        assert_eq!(show("```\n| a | b"), "```\n| a | ", "in a code block a bar is only a bar");
+        assert_eq!(
+            show(&format!("{table} | 2 |\n")),
+            "Sizes:\n\n*a table is being written · 2 rows so far…*"
+        );
+        assert_eq!(
+            show(&format!("{table} | 2 |\n\nDone. ")),
+            format!("{table} | 2 |\n\nDone. ")
+        );
+        assert_eq!(
+            steady(table, TABLE_HOLD, 0).0,
+            table,
+            "a long pause shows it as far as it is"
+        );
+        assert!(
+            steady(table, now, 9).0.starts_with("Sizes:\n\n| Name"),
+            "and once it shows, it stays"
+        );
+        assert_eq!(
+            show("```\n| a | b"),
+            "```\n| a | ",
+            "in a code block a bar is only a bar"
+        );
     }
 
     /// An agent's reply with what replies have: emphasis, code, a link, a list, a table and a code block.
@@ -6545,14 +9666,29 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
                 floor = floor.max(kept);
                 let cur = plain(&markdown(&shown, width, &theme));
                 if let Some(last) = prev.len().checked_sub(1) {
-                    assert_eq!(cur.get(..last), Some(&prev[..last]), "{width} columns: a row above the one being written changed");
-                    assert!(prev[last].contains("a table is being written") || cur[last].starts_with(prev[last].as_str()),
-                            "{width} columns: the row being written took text back: {:?} became {:?}", prev[last], cur[last]);
+                    assert_eq!(
+                        cur.get(..last),
+                        Some(&prev[..last]),
+                        "{width} columns: a row above the one being written changed"
+                    );
+                    assert!(
+                        prev[last].contains("a table is being written") || cur[last].starts_with(prev[last].as_str()),
+                        "{width} columns: the row being written took text back: {:?} became {:?}",
+                        prev[last],
+                        cur[last]
+                    );
                 }
                 prev = cur;
             }
-            assert_eq!(plain(&markdown(&steady(&text, WORD_HOLD.max(TABLE_HOLD), floor).0, width, &theme)),
-                       plain(&markdown(SAMPLE_REPLY, width, &theme)), "and it ends as the whole reply reads");
+            assert_eq!(
+                plain(&markdown(
+                    &steady(&text, WORD_HOLD.max(TABLE_HOLD), floor).0,
+                    width,
+                    &theme
+                )),
+                plain(&markdown(SAMPLE_REPLY, width, &theme)),
+                "and it ends as the whole reply reads"
+            );
         }
     }
 
@@ -6573,26 +9709,40 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         a.say("line 30");
         let after = screen(&mut a, 60, 10);
         assert_eq!(after[2..8], before[2..8], "what was being read has not moved");
-        assert!(after[9].contains("scrolled up · 5 rows below"), "and the count says a line arrived: {after:#?}");
+        assert!(
+            after[9].contains("scrolled up · 5 rows below"),
+            "and the count says a line arrived: {after:#?}"
+        );
         // text selected there stays selected while the reply above grows again
         let (from, to) = (a.place(a.top + 4), a.place(a.top + 5));
         a.sel = Some(((from.0, from.1, 2), (to.0, to.1, 5)));
         assert_eq!(a.selected(), "ne 24\nline 2");
         a.out[0] = Out::Reply("first\n\nsecond\n\nthird\n\nfourth".into());
         a.fitted.clear();
-        assert_eq!((screen(&mut a, 60, 10)[2..8].to_vec(), a.selected()), (before[2..8].to_vec(), "ne 24\nline 2".to_string()));
+        assert_eq!(
+            (screen(&mut a, 60, 10)[2..8].to_vec(), a.selected()),
+            (before[2..8].to_vec(), "ne 24\nline 2".to_string())
+        );
         a.sel = None;
         a.key(KeyEvent::from(KeyCode::PageUp));
         assert_eq!(screen(&mut a, 60, 10)[7], "line 21", "and PgUp still moves from there");
         a.key(KeyEvent::from(KeyCode::End));
-        assert_eq!(screen(&mut a, 60, 10)[7], "line 30", "End, with nothing typed, goes back to the end");
+        assert_eq!(
+            screen(&mut a, 60, 10)[7],
+            "line 30",
+            "End, with nothing typed, goes back to the end"
+        );
         a.key(KeyEvent::from(KeyCode::Home));
         a.key(KeyEvent::from(KeyCode::PageUp)); // past the start is the start
         assert_eq!(screen(&mut a, 60, 10)[2].trim(), "first", "and Home to the start");
         a.input = "x".chars().collect();
         a.cursor = 1;
         a.key(KeyEvent::from(KeyCode::Home));
-        assert_eq!((a.cursor, screen(&mut a, 60, 10)[2].trim().to_string()), (0, "first".to_string()), "typed, Home is the line's");
+        assert_eq!(
+            (a.cursor, screen(&mut a, 60, 10)[2].trim().to_string()),
+            (0, "first".to_string()),
+            "typed, Home is the line's"
+        );
     }
 
     #[cfg(unix)]
@@ -6606,37 +9756,84 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         a.s.programs.insert(a.main, fake);
         a.talk(a.main, "hi".into(), "hi".into()).unwrap();
-        a.s.jobs[0].fresh = vec![Said::Looked("read", "Read a.rs".into()), Said::Looked("search", "Grep x".into()),
-                                 Said::Looked("read", "Read b.rs".into()),
-                                 Said::Step("Edit a.rs · +1 −1\n- let x = 1;\n+ let x = 2;".into()),
-                                 Said::Looked("list", "LS src".into())];
+        a.s.jobs[0].fresh = vec![
+            Said::Looked("read", "Read a.rs".into()),
+            Said::Looked("search", "Grep x".into()),
+            Said::Looked("read", "Read b.rs".into()),
+            Said::Step("Edit a.rs · +1 −1\n- let x = 1;\n+ let x = 2;".into()),
+            Said::Looked("list", "LS src".into()),
+        ];
         a.feed();
         let rows = screen(&mut a, 70, 16);
-        let at = |text: &str| rows.iter().position(|r| r.trim_start().starts_with(text)).unwrap_or_else(|| panic!("{text}: {rows:#?}"));
-        let (looked, edit, gone, came, again) = (at("✓ read 2 files, searched 1 time"), at("✓ edit a.rs"), at("- let x = 1;"),
-                                                 at("+ let x = 2;"), at("✓ listed 1 folder"));
-        assert!(looked < edit && edit + 1 == gone && gone + 1 == came && came < again, "{rows:#?}");
+        let at = |text: &str| {
+            rows.iter()
+                .position(|r| r.trim_start().starts_with(text))
+                .unwrap_or_else(|| panic!("{text}: {rows:#?}"))
+        };
+        let (looked, edit, gone, came, again) = (
+            at("✓ read 2 files, searched 1 time"),
+            at("✓ edit a.rs"),
+            at("- let x = 1;"),
+            at("+ let x = 2;"),
+            at("✓ listed 1 folder"),
+        );
+        assert!(
+            looked < edit && edit + 1 == gone && gone + 1 == came && came < again,
+            "{rows:#?}"
+        );
         assert!(rows[edit].ends_with("+1 −1"), "{rows:#?}");
         // removed lines in the failure colour, added ones in the success colour
         let colour = |row: usize, text: &str| {
             let fitted = a.out.iter().flat_map(|o| o.rows(70, &a.theme)).collect::<Vec<_>>();
-            fitted.into_iter().find(|l| l.to_string().contains(text)).map(|l| l.spans[0].style).unwrap_or_default()
-                .fg.unwrap_or_else(|| panic!("row {row} has no colour"))
+            fitted
+                .into_iter()
+                .find(|l| l.to_string().contains(text))
+                .map(|l| l.spans[0].style)
+                .unwrap_or_default()
+                .fg
+                .unwrap_or_else(|| panic!("row {row} has no colour"))
         };
-        assert_eq!((colour(gone, "let x = 1"), colour(came, "let x = 2")), (a.theme.fail.fg.unwrap(), a.theme.ok.fg.unwrap()));
+        assert_eq!(
+            (colour(gone, "let x = 1"), colour(came, "let x = 2")),
+            (a.theme.fail.fg.unwrap(), a.theme.ok.fg.unwrap())
+        );
         a.s.shutdown();
     }
 
     #[test]
     fn a_queued_compaction_checks_its_conversation_again() {
         let mut a = app(&["claude"]);
-        assert!(a.run(Cmd::Compact(false), "/compact").unwrap_err().contains("no conversation"));
-        assert!(a.run(Cmd::Compact(true), "/compact llm").unwrap_err().contains("no conversation"));
-        assert!(a.turn(a.main, "/compact").unwrap_err().contains("no conversation"), "nor when it comes off the queue");
+        assert!(
+            a.run(Cmd::Compact(false), "/compact")
+                .unwrap_err()
+                .contains("no conversation")
+        );
+        assert!(
+            a.run(Cmd::Compact(true), "/compact llm")
+                .unwrap_err()
+                .contains("no conversation")
+        );
+        assert!(
+            a.turn(a.main, "/compact").unwrap_err().contains("no conversation"),
+            "nor when it comes off the queue"
+        );
         let mut b = app(&["codex"]);
-        assert!(b.run(Cmd::Compact(false), "/compact").unwrap_err().contains("no conversation"));
-        assert!(b.run(Cmd::Compact(true), "/compact llm").unwrap_err().contains("zero-token handoff"));
-        assert!(b.run(Cmd::Context, "/context").unwrap().unwrap().contains("Context & compaction policy"));
+        assert!(
+            b.run(Cmd::Compact(false), "/compact")
+                .unwrap_err()
+                .contains("no conversation")
+        );
+        assert!(
+            b.run(Cmd::Compact(true), "/compact llm")
+                .unwrap_err()
+                .contains("zero-token handoff")
+        );
+        assert!(
+            b.run(Cmd::Context, "/context")
+                .unwrap()
+                .unwrap()
+                .contains("Context & compaction policy")
+        );
     }
 
     /// A fake Claude's answer to Ringo's plan read (`get_usage`): the 5-hour limit at the percent in `$0.pct`, else 20.
@@ -6650,27 +9847,76 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
     fn the_review_goes_to_a_plan_with_room() {
         use ringo_cli::Adapter::Codex;
         use ringo_cli::{Plan, Window};
-        let plan = |percent: f64, resets: Option<u64>| Some(Ok(Plan { name: "plus".into(), windows: vec![
-            Window { name: "week".into(), percent: 40.0, resets: Some(2_000_000) },
-            Window { name: "5 hours".into(), percent, resets }], notes: vec![] }));
+        let plan = |percent: f64, resets: Option<u64>| {
+            Some(Ok(Plan {
+                name: "plus".into(),
+                windows: vec![
+                    Window {
+                        name: "week".into(),
+                        percent: 40.0,
+                        resets: Some(2_000_000),
+                    },
+                    Window {
+                        name: "5 hours".into(),
+                        percent,
+                        resets,
+                    },
+                ],
+                notes: vec![],
+            }))
+        };
         let now = 1_000_000;
         let (room, out) = (plan(55.0, Some(now + 60)), plan(100.0, Some(now + 2 * 3600 + 600)));
         let pick = |backend: &str, codex: &Option<Result<Plan, String>>, claude: &Option<Result<Plan, String>>| {
-            reviewer(backend, |a| if a == Codex { codex.clone() } else { claude.clone() }, now)
+            reviewer(
+                backend,
+                |a| if a == Codex { codex.clone() } else { claude.clone() },
+                now,
+            )
         };
-        assert_eq!(pick("codex-chatgpt", &room, &None), Ok(("codex-chatgpt".into(), String::new())));
-        assert_eq!(pick("codex-chatgpt", &out, &room),
-                   Ok(("claude".into(), "Codex is out (5 hours 100% used, starts over in 2 h 10 min)".into())));
-        assert_eq!(pick("claude", &room, &out).unwrap().0, "codex-chatgpt", "either way round");
-        assert_eq!(pick("codex-chatgpt", &None, &room), Ok(("claude".into(), "Codex is not set up".into())));
-        assert_eq!(pick("codex-chatgpt", &out, &None),
-                   Err("Codex is out (5 hours 100% used, starts over in 2 h 10 min) and Claude is not set up".into()));
-        assert!(pick("codex-chatgpt", &out, &out).unwrap_err().contains("and Claude is out (5 hours 100% used"));
+        assert_eq!(
+            pick("codex-chatgpt", &room, &None),
+            Ok(("codex-chatgpt".into(), String::new()))
+        );
+        assert_eq!(
+            pick("codex-chatgpt", &out, &room),
+            Ok((
+                "claude".into(),
+                "Codex is out (5 hours 100% used, starts over in 2 h 10 min)".into()
+            ))
+        );
+        assert_eq!(
+            pick("claude", &room, &out).unwrap().0,
+            "codex-chatgpt",
+            "either way round"
+        );
+        assert_eq!(
+            pick("codex-chatgpt", &None, &room),
+            Ok(("claude".into(), "Codex is not set up".into()))
+        );
+        assert_eq!(
+            pick("codex-chatgpt", &out, &None),
+            Err("Codex is out (5 hours 100% used, starts over in 2 h 10 min) and Claude is not set up".into())
+        );
+        assert!(
+            pick("codex-chatgpt", &out, &out)
+                .unwrap_err()
+                .contains("and Claude is out (5 hours 100% used")
+        );
         // a plan that could not be read counts as having room, and a used-up limit whose time has passed is over
-        assert_eq!(pick("codex-chatgpt", &Some(Err("no answer".into())), &out).unwrap().0, "codex-chatgpt");
-        assert_eq!(pick("codex-chatgpt", &plan(100.0, Some(now - 5)), &out).unwrap().0, "codex-chatgpt");
+        assert_eq!(
+            pick("codex-chatgpt", &Some(Err("no answer".into())), &out).unwrap().0,
+            "codex-chatgpt"
+        );
+        assert_eq!(
+            pick("codex-chatgpt", &plan(100.0, Some(now - 5)), &out).unwrap().0,
+            "codex-chatgpt"
+        );
         // the owner's own backend command is used as it is: no plan is read
-        assert_eq!(reviewer("my-review-cmd", |_| unreachable!(), now), Ok(("my-review-cmd".into(), String::new())));
+        assert_eq!(
+            reviewer("my-review-cmd", |_| unreachable!(), now),
+            Ok(("my-review-cmd".into(), String::new()))
+        );
     }
 
     #[cfg(unix)]
@@ -6689,19 +9935,36 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         };
         // a Claude whose turns wait while `claude.hold` is there, then add a line; a Codex whose 5 hours are used up;
         // a review that finds nothing
-        let claude = script("claude", &format!("{CLAUDE_PLAN}while [ -f \"$0.hold\" ]; do sleep 0.05; done\n\
+        let claude = script(
+            "claude",
+            &format!(
+                "{CLAUDE_PLAN}while [ -f \"$0.hold\" ]; do sleep 0.05; done\n\
             head -n 1 > /dev/null\necho more >> a.txt\n\
             echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-n\",\"apiKeySource\":\"none\"}}'\n\
-            echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n"));
-        let codex = script("codex", "#!/bin/sh\nread a; read b; read c\necho '{\"id\":1,\"result\":{}}'\n\
+            echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n"
+            ),
+        );
+        let codex = script(
+            "codex",
+            "#!/bin/sh\nread a; read b; read c\necho '{\"id\":1,\"result\":{}}'\n\
             echo '{\"id\":2,\"result\":{\"rateLimits\":{\"planType\":\"plus\",\"primary\":{\"usedPercent\":100,\
-            \"windowDurationMins\":300,\"resetsAt\":4102444800}}}}'\n");
-        let review = script("ringo", "#!/bin/sh\necho \"$@\" >> \"$0.runs\"\n\
-            while [ $# -gt 0 ]; do [ \"$1\" = --out ] && out=$2; shift; done\necho 'No defects found.' > \"$out\"\n");
+            \"windowDurationMins\":300,\"resetsAt\":4102444800}}}}'\n",
+        );
+        let review = script(
+            "ringo",
+            "#!/bin/sh\necho \"$@\" >> \"$0.runs\"\n\
+            while [ $# -gt 0 ]; do [ \"$1\" = --out ] && out=$2; shift; done\necho 'No defects found.' > \"$out\"\n",
+        );
         let s = Session::with_state(&class, &state).unwrap();
         assert!(!s.git && s.undoable());
         let (c, x) = (Agent::from_name("claude").unwrap(), Agent::from_name("codex").unwrap());
-        let mut a = App::new(s, vec![c, x], "CSC138".into(), Theme::named("mono", crate::theme::Depth::Mono).unwrap(), Vec::new());
+        let mut a = App::new(
+            s,
+            vec![c, x],
+            "CSC138".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
         a.s.programs.insert(c, claude.clone());
         a.s.programs.insert(x, codex);
         a.s.pipeline = Some(vec![review.clone().into()]);
@@ -6710,7 +9973,8 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             std::fs::write(claude.with_extension("hold"), "").unwrap();
             assert_eq!(a.talk(c, task.into(), task.into()), Ok(None));
             let deadline = Instant::now() + Duration::from_secs(20);
-            while a.reviewer.is_none() { // the plans are read while the turn runs
+            while a.reviewer.is_none() {
+                // the plans are read while the turn runs
                 assert!(Instant::now() < deadline, "the plan read did not answer");
                 a.quota_done();
                 std::thread::sleep(Duration::from_millis(20));
@@ -6718,7 +9982,11 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             let (id, answer) = a.reviewer.clone().unwrap();
             std::fs::remove_file(claude.with_extension("hold")).unwrap();
             while a.ended.get(id - 1) != Some(&true) || a.s.running() > 0 || a.checking.is_some() {
-                assert!(Instant::now() < deadline, "the turn did not finish: {} jobs", a.s.jobs.len());
+                assert!(
+                    Instant::now() < deadline,
+                    "the turn did not finish: {} jobs",
+                    a.s.jobs.len()
+                );
                 a.s.pump();
                 a.quota_done();
                 a.feed();
@@ -6729,22 +9997,51 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         };
         // Codex is out: the review goes to Claude, and reads the change from Ringo's own store
         let (backend, why) = turn(&mut a, "add a line").unwrap();
-        assert!(backend == "claude" && why.starts_with("Codex is out (5 hours 100% used, starts over in "), "{why}");
+        assert!(
+            backend == "claude" && why.starts_with("Codex is out (5 hours 100% used, starts over in "),
+            "{why}"
+        );
         assert_eq!(a.s.jobs.len(), 2);
         let runs = std::fs::read_to_string(review.with_extension("runs")).unwrap();
-        let arg = |name: &str| runs.split_whitespace().skip_while(|w| *w != name).nth(1).unwrap().to_string();
-        assert!(arg("--backend") == "claude" && Path::new(&arg("--repo")).starts_with(state.canonicalize().unwrap()), "{runs}");
+        let arg = |name: &str| {
+            runs.split_whitespace()
+                .skip_while(|w| *w != name)
+                .nth(1)
+                .unwrap()
+                .to_string()
+        };
+        assert!(
+            arg("--backend") == "claude" && Path::new(&arg("--repo")).starts_with(state.canonicalize().unwrap()),
+            "{runs}"
+        );
         let said: String = a.out.iter().map(|o| format!("{o:?}")).collect();
-        assert!(said.contains("Ringo reviews #1's change as #2 on claude, since Codex is out") && said.contains("found no defects"), "{said}");
+        assert!(
+            said.contains("Ringo reviews #1's change as #2 on claude, since Codex is out")
+                && said.contains("found no defects"),
+            "{said}"
+        );
         assert!(!said.contains("needs a git project"), "{said}");
         // both are out: the owner hears it while the turn runs, and no review follows
         std::fs::write(claude.with_extension("pct"), "100").unwrap();
         let why = turn(&mut a, "add another").unwrap_err();
-        assert!(why.starts_with("Codex is out") && why.contains(" and Claude is out (5 hours 100% used"), "{why}");
+        assert!(
+            why.starts_with("Codex is out") && why.contains(" and Claude is out (5 hours 100% used"),
+            "{why}"
+        );
         assert_eq!(a.s.jobs.len(), 3, "no review job");
         let said: String = a.out.iter().map(|o| format!("{o:?}")).collect();
-        assert!(said.contains("so #3's change will not be reviewed (Esc stops the turn)") && said.contains("no review of #3"), "{said}");
-        assert_eq!(std::fs::read_to_string(review.with_extension("runs")).unwrap().lines().count(), 1);
+        assert!(
+            said.contains("so #3's change will not be reviewed (Esc stops the turn)")
+                && said.contains("no review of #3"),
+            "{said}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(review.with_extension("runs"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6757,9 +10054,13 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let dir = std::env::temp_dir().join(format!("ringo-side-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let fake = dir.join("agy");
-        std::fs::write(&fake, "#!/bin/sh\ncat > \"$0.stdin\"\n[ -e \"$0.hold\" ] && sleep 2\n\
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\ncat > \"$0.stdin\"\n[ -e \"$0.hold\" ] && sleep 2\n\
             echo '{\"event\":\"init\",\"conversation_id\":\"c-s\",\"init\":{}}'\n\
-            echo '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ok\",\"usage\":{}}}'\n").unwrap();
+            echo '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ok\",\"usage\":{}}}'\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         a.s.programs.insert(agy, fake.clone());
         let finish = |a: &mut App| {
@@ -6779,8 +10080,10 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         send(&mut a, "/separate @agy hello there");
         assert!(a.s.separate);
         finish(&mut a);
-        assert_eq!(std::fs::read_to_string(fake.with_extension("stdin")).unwrap(),
-                   "{\"event\":\"user\",\"message\":{\"content\":\"hello there\"}}\n");
+        assert_eq!(
+            std::fs::read_to_string(fake.with_extension("stdin")).unwrap(),
+            "{\"event\":\"user\",\"message\":{\"content\":\"hello there\"}}\n"
+        );
         // together again: a turn of agy's holds agy's next line, and no other agent's
         send(&mut a, "/together");
         assert!(!a.s.separate);
@@ -6823,8 +10126,18 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         // the prompt names who the line goes to: the agent plain lines go to, the one an @ names, no one for a command
         assert_eq!(a.main, claude);
         assert_eq!(target(&mut a, "fix it"), Some("claude"));
-        assert_eq!((target(&mut a, "@agy fix it"), target(&mut a, "@all x")), (Some("agy"), Some("all")));
-        assert_eq!((target(&mut a, "@ag"), target(&mut a, "/help"), target(&mut a, "@codex x")), (None, None, None));
+        assert_eq!(
+            (target(&mut a, "@agy fix it"), target(&mut a, "@all x")),
+            (Some("agy"), Some("all"))
+        );
+        assert_eq!(
+            (
+                target(&mut a, "@ag"),
+                target(&mut a, "/help"),
+                target(&mut a, "@codex x")
+            ),
+            (None, None, None)
+        );
         a.input.clear();
         assert!(screen(&mut a, 80, 24)[23].starts_with(" claude ❯ "));
         // agy's words came last (a turn the owner started earlier, working beside claude's): the next line is for agy
@@ -6846,9 +10159,15 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         // the empty input says what a line does now, by talk's rules: claude's turn at work takes it, unless a line
         // already waits for claude
         let bin = dir.join("claude");
-        std::fs::write(&bin, format!("{CLAUDE_PLAN}while [ -f \"$0.hold\" ]; do sleep 0.05; done\nhead -n 1 > /dev/null\n\
+        std::fs::write(
+            &bin,
+            format!(
+                "{CLAUDE_PLAN}while [ -f \"$0.hold\" ]; do sleep 0.05; done\nhead -n 1 > /dev/null\n\
             echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-f\",\"apiKeySource\":\"none\"}}'\n\
-            echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n")).unwrap();
+            echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n"
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(dir.join("claude.hold"), "").unwrap();
         a.s.programs.insert(claude, bin);
@@ -6861,23 +10180,38 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         // stopped, the turn's waiting line comes back for claude, though agy is the one plain lines went to since
         a.main = agy;
         a.stop(id);
-        assert_eq!((a.main, a.input.iter().collect::<String>()), (claude, "next".to_string()));
+        assert_eq!(
+            (a.main, a.input.iter().collect::<String>()),
+            (claude, "next".to_string())
+        );
         // a plain line being typed for that agent stays, and the waiting line comes back above it (it was dropped)
         a.input = "half typed".chars().collect();
         a.cursor = 4;
         a.queue.push_back((claude, "later".into(), "later".into()));
         a.stop(id);
-        assert_eq!((a.main, a.input.iter().collect::<String>(), a.cursor), (claude, "later\nhalf typed".to_string(), 10));
+        assert_eq!(
+            (a.main, a.input.iter().collect::<String>(), a.cursor),
+            (claude, "later\nhalf typed".to_string(), 10)
+        );
         // typed for another agent, by the prompt or by name, the line is left as it is: joined to it, claude's line
         // would go to that agent. The waiting line is shown, not sent and not lost from sight.
         for (main, typed) in [(agy, "half typed"), (claude, "@agy look")] {
             a.main = main;
             a.input = typed.chars().collect();
-            a.queue.push_back((claude, format!("for claude, not {typed}"), format!("for claude, not {typed}")));
+            a.queue.push_back((
+                claude,
+                format!("for claude, not {typed}"),
+                format!("for claude, not {typed}"),
+            ));
             a.stop(id);
             assert_eq!((a.main, a.input.iter().collect::<String>()), (main, typed.to_string()));
             let said: String = a.out.iter().map(|o| format!("{o:?}")).collect();
-            assert!(said.contains(&format!("a line that waited for claude was not sent: for claude, not {typed}")), "{said}");
+            assert!(
+                said.contains(&format!(
+                    "a line that waited for claude was not sent: for claude, not {typed}"
+                )),
+                "{said}"
+            );
         }
         assert!(a.queue.is_empty());
         let _ = std::fs::remove_file(dir.join("claude.hold"));
@@ -6892,7 +10226,17 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let dir = std::env::temp_dir().join(format!("ringo-ultra-{}", std::process::id()));
         let (repo, state) = (dir.join("repo"), dir.join("state"));
         std::fs::create_dir_all(&repo).unwrap();
-        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            )
+        };
         git(&["init", "-q"]);
         std::fs::write(repo.join("a.txt"), "one\n").unwrap();
         git(&["add", "."]);
@@ -6904,21 +10248,43 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             path
         };
         // a Claude that appends a line to a.txt each turn, keeping each prompt; a review pipeline with one finding
-        let claude = script("claude", &format!("{CLAUDE_PLAN}head -n 1 >> \"$0.prompts\"\necho more >> a.txt\n\
+        let claude = script(
+            "claude",
+            &format!(
+                "{CLAUDE_PLAN}head -n 1 >> \"$0.prompts\"\necho more >> a.txt\n\
             echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-u\",\"apiKeySource\":\"none\"}}'\n\
-            echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n"));
-        let review = script("ringo", "#!/bin/sh\necho \"$@\" >> \"$0.runs\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = --out ] && out=$2; shift; done\n\
-            printf 'What this change does: adds a line.\\n\\n### 1. The new line is wrong (`a.txt:2`)\\n- Problem: it says more.\\n' > \"$out\"\n");
+            echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n"
+            ),
+        );
+        let review = script(
+            "ringo",
+            "#!/bin/sh\necho \"$@\" >> \"$0.runs\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = --out ] && out=$2; shift; done\n\
+            printf 'What this change does: adds a line.\\n\\n### 1. The new line is wrong (`a.txt:2`)\\n- Problem: it says more.\\n' > \"$out\"\n",
+        );
         let s = Session::with_state(&repo, &state).unwrap();
-        let mut a = App::new(s, vec![Agent::from_name("claude").unwrap()], "repo".into(),
-                             Theme::named("mono", crate::theme::Depth::Mono).unwrap(), Vec::new());
+        let mut a = App::new(
+            s,
+            vec![Agent::from_name("claude").unwrap()],
+            "repo".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
         a.s.programs.insert(a.main, claude.clone());
         a.s.pipeline = Some(vec![review.clone().into()]);
-        assert!(a.run(Cmd::Tier(Some(Tier::Ultra)), "/tier ultra").unwrap().unwrap().contains("one turn to fix"));
+        assert!(
+            a.run(Cmd::Tier(Some(Tier::Ultra)), "/tier ultra")
+                .unwrap()
+                .unwrap()
+                .contains("one turn to fix")
+        );
         assert_eq!(a.talk(a.main, "add a line".into(), "add a line".into()), Ok(None));
         let deadline = Instant::now() + Duration::from_secs(20);
         while a.s.jobs.len() < 3 || a.s.running() > 0 || !a.queue.is_empty() {
-            assert!(Instant::now() < deadline, "the chain did not finish: {} jobs", a.s.jobs.len());
+            assert!(
+                Instant::now() < deadline,
+                "the chain did not finish: {} jobs",
+                a.s.jobs.len()
+            );
             a.s.pump();
             a.feed();
             if a.checking.is_some() {
@@ -6932,14 +10298,32 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         a.feed();
         a.dispatch();
         // the turn, its review, the one revision: nothing after it, though the revision changed the file too
-        assert_eq!(a.s.jobs.len(), 3, "{:?}", a.s.jobs.iter().map(|j| j.title.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            a.s.jobs.len(),
+            3,
+            "{:?}",
+            a.s.jobs.iter().map(|j| j.title.clone()).collect::<Vec<_>>()
+        );
         assert!(matches!(a.s.jobs[1].kind, Kind::Ringo { .. }) && !a.s.jobs[2].changed.is_empty());
         let prompts = std::fs::read_to_string(claude.with_extension("prompts")).unwrap();
-        assert!(prompts.lines().nth(1).unwrap().contains("The new line is wrong"), "the revision gets the review: {prompts}");
-        assert_eq!(std::fs::read_to_string(review.with_extension("runs")).unwrap().lines().count(), 1, "one review");
+        assert!(
+            prompts.lines().nth(1).unwrap().contains("The new line is wrong"),
+            "the revision gets the review: {prompts}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(review.with_extension("runs"))
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "one review"
+        );
         assert!(a.checking.is_none() && a.revision.is_none());
         let said: String = a.out.iter().map(|o| format!("{o:?}")).collect();
-        assert!(said.contains("Ringo reviews #1") && said.contains("one turn to fix what review #2 found"), "{said}");
+        assert!(
+            said.contains("Ringo reviews #1") && said.contains("one turn to fix what review #2 found"),
+            "{said}"
+        );
         // a turn keeps the tier it started in: ultra chosen while a standard turn runs brings no review of it
         a.run(Cmd::Tier(Some(Tier::Standard)), "/tier standard").unwrap();
         a.talk(a.main, "once more".into(), "once more".into()).unwrap();
@@ -6950,8 +10334,15 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         }
         a.feed();
         a.dispatch();
-        assert_eq!((a.s.jobs.len(), a.checking), (4, None), "no review of a turn started in standard");
-        assert!(!said.contains("Ringo's review #2 of your change"), "the revision is not shown as a line typed: {said}");
+        assert_eq!(
+            (a.s.jobs.len(), a.checking),
+            (4, None),
+            "no review of a turn started in standard"
+        );
+        assert!(
+            !said.contains("Ringo's review #2 of your change"),
+            "the revision is not shown as a line typed: {said}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6965,10 +10356,16 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let mut a = app(&["grok"]); // no agent with a plan to ask: /usage answers at once
         a.s.tier = Tier::Deep;
         let rows = screen(&mut a, 80, 10);
-        assert!(rows[0].ends_with("ask mode · deep · 0 tokens"), "the head names a tier other than standard: {rows:#?}");
+        assert!(
+            rows[0].ends_with("ask mode · deep · 0 tokens"),
+            "the head names a tier other than standard: {rows:#?}"
+        );
         a.s.tier = Tier::Ultra;
         let narrow = screen(&mut a, 32, 10);
-        assert!(narrow[0].ends_with("ultra"), "a costly tier is the last thing the head drops: {narrow:#?}");
+        assert!(
+            narrow[0].ends_with("ultra"),
+            "a costly tier is the last thing the head drops: {narrow:#?}"
+        );
         // Esc stops ultra's review as it would a turn, and gives the waiting lines back
         a.checking = Some((7, 6, a.main));
         a.queue.push_back((a.main, "next".into(), "next".into()));
@@ -6980,24 +10377,71 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         a.cursor = 0;
         assert_eq!(a.run(Cmd::Usage, "/usage"), Ok(None));
         let said: String = a.out.iter().map(|o| format!("{o:?}")).collect();
-        assert!(said.contains("this session 0") && said.contains("last 24 hours"), "{said}");
+        assert!(
+            said.contains("this session 0") && said.contains("last 24 hours"),
+            "{said}"
+        );
         // a plan is its agent's name and plan, then a gauge a limit: 34% of 24 cells is 8, in the calm colour
         let t = Theme::named("siamese", crate::theme::Depth::TrueColor).unwrap();
-        let plan = ringo_cli::Plan { name: "plus".into(), windows: vec![ringo_cli::Window {
-            name: "week".into(), percent: 34.0, resets: None }], notes: vec!["2 full resets left".into()] };
-        let rows: Vec<Line> = plan_rows("codex", t.codex, &plan, &t).iter().flat_map(|o| o.rows(80, &t)).collect();
-        let text: Vec<String> = rows.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        let plan = ringo_cli::Plan {
+            name: "plus".into(),
+            windows: vec![ringo_cli::Window {
+                name: "week".into(),
+                percent: 34.0,
+                resets: None,
+            }],
+            notes: vec!["2 full resets left".into()],
+        };
+        let rows: Vec<Line> = plan_rows("codex", t.codex, &plan, &t)
+            .iter()
+            .flat_map(|o| o.rows(80, &t))
+            .collect();
+        let text: Vec<String> = rows
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
         assert_eq!(text[0], "  codex · plus plan · 2 full resets left");
-        assert_eq!(text[1].trim_end(), format!("    week          {}{}  34%", "▰".repeat(8), "▱".repeat(16)));
+        assert_eq!(
+            text[1].trim_end(),
+            format!("    week          {}{}  34%", "▰".repeat(8), "▱".repeat(16))
+        );
         assert_eq!(rows[1].spans[1].style, t.ok);
-        let full = Out::Meter { label: "5 hours".into(), pad: 7, percent: 96.0, value: "96%".into(), note: String::new(), fill: None };
-        assert_eq!(full.rows(80, &t)[0].spans[1].style, t.fail, "nearly used up: the failure colour");
-        let some = Out::Meter { label: "x".into(), pad: 1, percent: 0.4, value: "0%".into(), note: String::new(), fill: None };
-        assert_eq!(some.rows(80, &t)[0].spans[1].content, "▰", "a little used is not nothing");
+        let full = Out::Meter {
+            label: "5 hours".into(),
+            pad: 7,
+            percent: 96.0,
+            value: "96%".into(),
+            note: String::new(),
+            fill: None,
+        };
+        assert_eq!(
+            full.rows(80, &t)[0].spans[1].style,
+            t.fail,
+            "nearly used up: the failure colour"
+        );
+        let some = Out::Meter {
+            label: "x".into(),
+            pad: 1,
+            percent: 0.4,
+            value: "0%".into(),
+            note: String::new(),
+            fill: None,
+        };
+        assert_eq!(
+            some.rows(80, &t)[0].spans[1].content,
+            "▰",
+            "a little used is not nothing"
+        );
         for w in [20, 40, 120] {
-            assert!(full.rows(w, &t).iter().all(|l| l.width() <= w), "a gauge fits its width ({w})");
+            assert!(
+                full.rows(w, &t).iter().all(|l| l.width() <= w),
+                "a gauge fits its width ({w})"
+            );
         }
-        assert_eq!((fmt_until(90), fmt_until(3 * 3600 + 120), fmt_until(2 * 86_400 + 7200)), ("2 min".into(), "3 h 2 min".into(), "2 d 2 h".into()));
+        assert_eq!(
+            (fmt_until(90), fmt_until(3 * 3600 + 120), fmt_until(2 * 86_400 + 7200)),
+            ("2 min".into(), "3 h 2 min".into(), "2 d 2 h".into())
+        );
     }
 
     #[cfg(unix)]
@@ -7006,10 +10450,21 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         use std::os::unix::fs::PermissionsExt;
         let mut a = app(&["claude", "codex"]);
         let (claude, codex) = (Agent::from_name("claude").unwrap(), Agent::from_name("codex").unwrap());
-        assert_eq!((parse("/separate", &[claude]), parse("/together", &[claude])), (Ok(Cmd::Separate(true)), Ok(Cmd::Separate(false))));
+        assert_eq!(
+            (parse("/separate", &[claude]), parse("/together", &[claude])),
+            (Ok(Cmd::Separate(true)), Ok(Cmd::Separate(false)))
+        );
         // what follows a command that takes nothing is refused, never dropped (the input splits off a switch's rest)
-        for line in ["/separate @agy go", "/undo now", "/clear all of it", "/compact focus on x"] {
-            assert!(parse(line, &[claude]).unwrap_err().contains("takes nothing after it"), "{line}");
+        for line in [
+            "/separate @agy go",
+            "/undo now",
+            "/clear all of it",
+            "/compact focus on x",
+        ] {
+            assert!(
+                parse(line, &[claude]).unwrap_err().contains("takes nothing after it"),
+                "{line}"
+            );
         }
         let fake = std::env::temp_dir().join(format!("ringo-tui-fake-both-{}", std::process::id()));
         std::fs::write(&fake, "#!/bin/sh\nsleep 5\n").unwrap();
@@ -7019,18 +10474,34 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert!(a.talk(claude, "fix it".into(), "fix it".into()).is_ok());
         assert_eq!(a.talk(codex, "docs".into(), "@codex docs".into()), Ok(None));
         assert_eq!(a.s.running(), 2, "together too, codex starts beside claude");
-        assert!(a.run(Cmd::Separate(true), "/separate").unwrap().unwrap().contains("separate:"));
+        assert!(
+            a.run(Cmd::Separate(true), "/separate")
+                .unwrap()
+                .unwrap()
+                .contains("separate:")
+        );
         // a line for claude goes into claude's running turn; codex's has not started one it can take a line in yet
-        assert_eq!(a.talk(claude, "more".into(), "more".into()), Ok(Some("  ↳ #1 takes this as it works".into())));
+        assert_eq!(
+            a.talk(claude, "more".into(), "more".into()),
+            Ok(Some("  ↳ #1 takes this as it works".into()))
+        );
         assert_eq!(a.s.jobs[0].steered, ["more"]);
         assert_eq!(a.talk(codex, "and".into(), "@codex and".into()), Ok(None));
         assert!(!a.dispatch(), "both are busy");
-        assert!(screen(&mut a, 80, 12)[0].ends_with("ask mode · separate · 0 tokens"), "the head says so");
+        assert!(
+            screen(&mut a, 80, 12)[0].ends_with("ask mode · separate · 0 tokens"),
+            "the head says so"
+        );
         // Esc stops the latest turn (codex's); only codex's waiting line comes back to the input
         a.key(KeyEvent::from(KeyCode::Esc));
         assert_eq!(a.input.iter().collect::<String>(), "@codex and");
         assert!(a.queue.is_empty());
-        assert!(a.run(Cmd::Separate(true), "/separate").unwrap().unwrap().contains("already"));
+        assert!(
+            a.run(Cmd::Separate(true), "/separate")
+                .unwrap()
+                .unwrap()
+                .contains("already")
+        );
         a.s.shutdown();
     }
 
@@ -7040,11 +10511,20 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         a.s.max_jobs = 0; // every job slot taken
         assert_eq!(a.talk(a.main, "fix it".into(), "fix it".into()), Ok(None));
         assert_eq!(a.queue.len(), 1, "it waits instead of being refused");
-        assert!(a.waits(&Ok(Cmd::Talk("and this".into()))), "and the next line shows when it starts, not now");
+        assert!(
+            a.waits(&Ok(Cmd::Talk("and this".into()))),
+            "and the next line shows when it starts, not now"
+        );
         let rows = screen(&mut a, 60, 12);
-        assert!(rows.iter().any(|r| r.contains("↳ next for claude: fix it")), "{rows:#?}");
+        assert!(
+            rows.iter().any(|r| r.contains("↳ next for claude: fix it")),
+            "{rows:#?}"
+        );
         let wide = screen(&mut a, 120, 30);
-        assert!(wide.iter().any(|r| r.contains("↳ claude: fix it")), "the side panel names it too: {wide:#?}");
+        assert!(
+            wide.iter().any(|r| r.contains("↳ claude: fix it")),
+            "the side panel names it too: {wide:#?}"
+        );
         // /auto turns auto on and never off: typed with auto on (remembered from last time) it says so and stays
         a.s.mode = Mode::Auto;
         assert!(a.run(Cmd::Auto, "/auto").unwrap().unwrap().contains("already on"));
@@ -7059,13 +10539,20 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         }
         // 10 rows: the head and its rule, six of conversation (rows 2 to 7), a rule, the input
         let rows = screen(&mut a, 30, 10);
-        assert_eq!(rows[7], "line 29", "the end shows, above the rule and the input: {rows:#?}");
+        assert_eq!(
+            rows[7], "line 29",
+            "the end shows, above the rule and the input: {rows:#?}"
+        );
         a.key(KeyEvent::from(KeyCode::PageUp));
         let up = screen(&mut a, 30, 10);
         assert_eq!(up[7], "line 25", "PgUp goes back a screen less two rows: {up:#?}");
         assert!(up[9].contains("scrolled up"), "{up:#?}");
         a.say("line 30");
-        assert_eq!(screen(&mut a, 30, 10)[7], "line 25", "new lines below keep what shows still");
+        assert_eq!(
+            screen(&mut a, 30, 10)[7],
+            "line 25",
+            "new lines below keep what shows still"
+        );
         a.key(KeyEvent::from(KeyCode::Char('x')));
         assert_eq!(screen(&mut a, 30, 10)[7], "line 30", "typing goes back to the end");
         // a drag from "ne 29" through "line 3" (screen rows 6 and 7) selects just that text
@@ -7074,8 +10561,15 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert_eq!(a.selected(), "ne 29\nline 3");
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(30, 10)).unwrap();
         terminal.draw(|f| a.draw(f)).unwrap();
-        let cell = |x: u16, y: u16| terminal.backend().buffer()[(x, y)].modifier.contains(Modifier::REVERSED);
-        assert!(cell(2, 6) && !cell(1, 6) && cell(5, 7) && !cell(6, 7), "the selection shows reversed");
+        let cell = |x: u16, y: u16| {
+            terminal.backend().buffer()[(x, y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        };
+        assert!(
+            cell(2, 6) && !cell(1, 6) && cell(5, 7) && !cell(6, 7),
+            "the selection shows reversed"
+        );
     }
 
     #[test]
@@ -7084,12 +10578,25 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         a.say("\u{2705} ok");
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(8, 5)).unwrap();
         terminal.draw(|f| a.draw(f)).unwrap();
-        let row: Vec<&str> = terminal.backend().buffer().content[16..21].iter().map(|c| c.symbol()).collect(); // row 2
+        let row: Vec<&str> = terminal.backend().buffer().content[16..21]
+            .iter()
+            .map(|c| c.symbol())
+            .collect(); // row 2
         assert_eq!(row, ["\u{2705}", " ", " ", "o", "k"]);
     }
 
     fn plain(lines: &[Line]) -> Vec<String> {
-        lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>().trim_end().to_string()).collect()
+        lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
     }
 
     #[test]
@@ -7098,58 +10605,132 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let parse = |line: &str| super::parse(line, &[claude]);
         assert_eq!(parse("/task"), Ok(Cmd::Task(TaskCmd::List)));
         assert_eq!(parse("/task list"), Ok(Cmd::Task(TaskCmd::List)));
-        assert_eq!(parse("/task create Ship Phase 1"), Ok(Cmd::Task(TaskCmd::Create("Ship Phase 1".into()))));
+        assert_eq!(
+            parse("/task create Ship Phase 1"),
+            Ok(Cmd::Task(TaskCmd::Create("Ship Phase 1".into())))
+        );
         assert_eq!(parse("/task inspect"), Ok(Cmd::Task(TaskCmd::Inspect(None))));
-        assert_eq!(parse("/task inspect t-abc"), Ok(Cmd::Task(TaskCmd::Inspect(Some("t-abc".into())))));
-        assert_eq!(parse("/task select t-abc"), Ok(Cmd::Task(TaskCmd::Select("t-abc".into()))));
+        assert_eq!(
+            parse("/task inspect t-abc"),
+            Ok(Cmd::Task(TaskCmd::Inspect(Some("t-abc".into()))))
+        );
+        assert_eq!(
+            parse("/task select t-abc"),
+            Ok(Cmd::Task(TaskCmd::Select("t-abc".into())))
+        );
         assert_eq!(parse("/task resume"), Ok(Cmd::Task(TaskCmd::Resume(None))));
-        assert_eq!(parse("/task resume t-abc"), Ok(Cmd::Task(TaskCmd::Resume(Some("t-abc".into())))));
+        assert_eq!(
+            parse("/task resume t-abc"),
+            Ok(Cmd::Task(TaskCmd::Resume(Some("t-abc".into()))))
+        );
         assert_eq!(parse("/task attach #2"), Ok(Cmd::Task(TaskCmd::Attach(2))));
-        assert_eq!(parse("/task update objective Keep the API stable"),
-                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::Objective("Keep the API stable".into())))));
-        assert_eq!(parse("/task update next Add narrow tests"),
-                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::NextAction("Add narrow tests".into())))));
-        assert_eq!(parse("/task update constraint add Do not break auth"),
-                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddConstraint("Do not break auth".into())))));
-        assert_eq!(parse("/task update constraint add Keep  double\tspacing"),
-                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddConstraint("Keep  double\tspacing".into())))));
-        assert_eq!(parse("/task update issue add Keep  spacing"),
-                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddIssue("Keep  spacing".into())))));
-        assert_eq!(parse("/task update decision propose Keep  spacing"),
-                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddDecision {
-                       text: "Keep  spacing".into(), status: DecisionStatus::Proposed,
-                   }))));
-        assert_eq!(parse("/task update constraint remove 2"),
-                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::RemoveConstraint(2)))));
-        assert_eq!(parse("/task update constraint replace 2 Use port  9090 🌍"),
-                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::ReplaceConstraint { index: 2, text: "Use port  9090 🌍".into() }))));
-        for bad in ["/task update constraint replace 2", "/task update constraint replace two Use 9090",
-                    "/task update constraint replace", "/task update constraint replace -1 x"] {
+        assert_eq!(
+            parse("/task update objective Keep the API stable"),
+            Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::Objective(
+                "Keep the API stable".into()
+            ))))
+        );
+        assert_eq!(
+            parse("/task update next Add narrow tests"),
+            Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::NextAction(
+                "Add narrow tests".into()
+            ))))
+        );
+        assert_eq!(
+            parse("/task update constraint add Do not break auth"),
+            Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddConstraint(
+                "Do not break auth".into()
+            ))))
+        );
+        assert_eq!(
+            parse("/task update constraint add Keep  double\tspacing"),
+            Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddConstraint(
+                "Keep  double\tspacing".into()
+            ))))
+        );
+        assert_eq!(
+            parse("/task update issue add Keep  spacing"),
+            Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddIssue("Keep  spacing".into()))))
+        );
+        assert_eq!(
+            parse("/task update decision propose Keep  spacing"),
+            Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddDecision {
+                text: "Keep  spacing".into(),
+                status: DecisionStatus::Proposed,
+            })))
+        );
+        assert_eq!(
+            parse("/task update constraint remove 2"),
+            Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::RemoveConstraint(2))))
+        );
+        assert_eq!(
+            parse("/task update constraint replace 2 Use port  9090 🌍"),
+            Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::ReplaceConstraint {
+                index: 2,
+                text: "Use port  9090 🌍".into()
+            })))
+        );
+        for bad in [
+            "/task update constraint replace 2",
+            "/task update constraint replace two Use 9090",
+            "/task update constraint replace",
+            "/task update constraint replace -1 x",
+        ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
-        assert_eq!(parse("/task update decision accept Use the shared parser"),
-                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddDecision {
-                       text: "Use the shared parser".into(), status: DecisionStatus::Accepted,
-                   }))));
-        assert_eq!(parse("/task update decision reject Rewrite  everything"),
-                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddDecision {
-                       text: "Rewrite  everything".into(), status: DecisionStatus::Rejected,
-                   }))));
-        assert_eq!(parse("/task update decision retract 2 paths  are unstable"),
-                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::RetractDecision {
-                       index: 2, reason: Some("paths  are unstable".into()),
-                   }))));
-        assert_eq!(parse("/task update decision retract 3"),
-                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::RetractDecision { index: 3, reason: None }))));
-        assert_eq!(parse("/task update issue add Owner must choose a scope"),
-                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddIssue("Owner must choose a scope".into())))));
-        assert_eq!(parse("/task update artifact add src/main.rs tree:abc"),
-                   Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddArtifact(ArtifactRef {
-                       reference: "src/main.rs".into(), identity: Some("tree:abc".into()),
-                   })))));
-        for line in ["/task create", "/task select", "/task select a b", "/task attach", "/task attach #x",
-                     "/task update", "/task update constraint", "/task update decision maybe x",
-                     "/task inspect a b", "/task yolo"] {
+        assert_eq!(
+            parse("/task update decision accept Use the shared parser"),
+            Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddDecision {
+                text: "Use the shared parser".into(),
+                status: DecisionStatus::Accepted,
+            })))
+        );
+        assert_eq!(
+            parse("/task update decision reject Rewrite  everything"),
+            Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddDecision {
+                text: "Rewrite  everything".into(),
+                status: DecisionStatus::Rejected,
+            })))
+        );
+        assert_eq!(
+            parse("/task update decision retract 2 paths  are unstable"),
+            Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::RetractDecision {
+                index: 2,
+                reason: Some("paths  are unstable".into()),
+            })))
+        );
+        assert_eq!(
+            parse("/task update decision retract 3"),
+            Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::RetractDecision {
+                index: 3,
+                reason: None
+            })))
+        );
+        assert_eq!(
+            parse("/task update issue add Owner must choose a scope"),
+            Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddIssue(
+                "Owner must choose a scope".into()
+            ))))
+        );
+        assert_eq!(
+            parse("/task update artifact add src/main.rs tree:abc"),
+            Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::AddArtifact(ArtifactRef {
+                reference: "src/main.rs".into(),
+                identity: Some("tree:abc".into()),
+            }))))
+        );
+        for line in [
+            "/task create",
+            "/task select",
+            "/task select a b",
+            "/task attach",
+            "/task attach #x",
+            "/task update",
+            "/task update constraint",
+            "/task update decision maybe x",
+            "/task inspect a b",
+            "/task yolo",
+        ] {
             assert!(parse(line).is_err(), "{line}");
         }
     }
@@ -7163,8 +10744,13 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let (cwd, state) = (dir.join("folder"), dir.join("state"));
         std::fs::create_dir_all(&cwd).unwrap();
         let s = Session::with_state_home(&cwd, &state, &dir).unwrap();
-        App::new(s, vec![Agent::from_name("claude").unwrap()], "folder".into(),
-                 Theme::named("mono", crate::theme::Depth::Mono).unwrap(), Vec::new())
+        App::new(
+            s,
+            vec![Agent::from_name("claude").unwrap()],
+            "folder".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        )
     }
 
     #[test]
@@ -7193,7 +10779,9 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
 
         // A plain line is ordinary chat: it neither creates nor selects a task.
         let mut chat = task_app("chat", true);
-        chat.s.programs.insert(Agent::from_name("claude").unwrap(), "/bin/false".into());
+        chat.s
+            .programs
+            .insert(Agent::from_name("claude").unwrap(), "/bin/false".into());
         chat.send("hello");
         assert!(chat.s.selected_task.is_none());
         assert!(chat.s.task_store().unwrap().list().unwrap().is_empty());
@@ -7202,20 +10790,46 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
     #[test]
     fn check_commands_preserve_shell_text_and_refuse_unavailable_launches() {
         let claude = Agent::from_name("claude").unwrap();
-        assert_eq!(super::parse("/task check run   test-id  10  printf 'a  b' | cat", &[claude]),
-            Ok(Cmd::Task(TaskCmd::CheckRun { request: "test-id".into(), seconds: 10,
-                                            command: "printf 'a  b' | cat".into() })));
+        assert_eq!(
+            super::parse("/task check run   test-id  10  printf 'a  b' | cat", &[claude]),
+            Ok(Cmd::Task(TaskCmd::CheckRun {
+                request: "test-id".into(),
+                seconds: 10,
+                command: "printf 'a  b' | cat".into()
+            }))
+        );
         let id = format!("c-{}", "a".repeat(64));
-        assert_eq!(super::parse(&format!("/task check cancel {id}"), &[claude]),
-                   Ok(Cmd::Task(TaskCmd::CheckCancel(id))));
-        for command in ["/task check", "/task check run id 10", "/task check run id xx true",
-                        "/task check cancel bad", "/task check cancel bad extra"] {
+        assert_eq!(
+            super::parse(&format!("/task check cancel {id}"), &[claude]),
+            Ok(Cmd::Task(TaskCmd::CheckCancel(id)))
+        );
+        for command in [
+            "/task check",
+            "/task check run id 10",
+            "/task check run id xx true",
+            "/task check cancel bad",
+            "/task check cancel bad extra",
+        ] {
             assert!(super::parse(command, &[claude]).is_err());
         }
         let mut a = task_app("check-refusal", true);
-        assert!(a.task(TaskCmd::CheckRun { request: "none".into(), seconds: 1, command: "true".into() }).is_err());
+        assert!(
+            a.task(TaskCmd::CheckRun {
+                request: "none".into(),
+                seconds: 1,
+                command: "true".into()
+            })
+            .is_err()
+        );
         a.send("/task create Verify");
-        assert!(a.task(TaskCmd::CheckRun { request: "nongit".into(), seconds: 1, command: "true".into() }).is_err());
+        assert!(
+            a.task(TaskCmd::CheckRun {
+                request: "nongit".into(),
+                seconds: 1,
+                command: "true".into()
+            })
+            .is_err()
+        );
         assert!(a.s.jobs.is_empty(), "checks never start a model job");
     }
 
@@ -7225,19 +10839,64 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let first = task_app("check-restart", true);
         let repo = first.s.repo.clone();
         drop(first);
-        for args in [vec!["init", "-q"], vec!["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                                              "commit", "--allow-empty", "-qm", "initial"]] {
-            assert!(std::process::Command::new("git").args(args).current_dir(&repo).status().unwrap().success());
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "initial",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         let mut a = task_app("check-restart", false);
         a.task(TaskCmd::Create("Verify".into())).unwrap();
-        a.task(TaskCmd::CheckRun { request: "restart".into(), seconds: 5, command: "sleep 0.2; printf checked".into() }).unwrap();
-        assert!(a.run(Cmd::Restart, "/restart").unwrap().unwrap().contains("check is running"));
+        a.task(TaskCmd::CheckRun {
+            request: "restart".into(),
+            seconds: 5,
+            command: "sleep 0.2; printf checked".into(),
+        })
+        .unwrap();
+        assert!(
+            a.run(Cmd::Restart, "/restart")
+                .unwrap()
+                .unwrap()
+                .contains("check is running")
+        );
         assert!(!a.restart && !a.quit);
+        let confirmation = a.run(parse("/quit", &[]).unwrap(), "/quit").unwrap().unwrap();
+        assert!(confirmation.contains("/quit --force") && !a.quit);
+        assert!(parse("/quit --force extra", &[]).is_err());
+        assert!(
+            a.run(parse("/quit --force", &[]).unwrap(), "/quit --force")
+                .unwrap()
+                .is_none()
+        );
+        assert!(a.quit);
         let task = a.s.selected_task().unwrap().unwrap();
         let id = task.artifacts[0].reference.strip_prefix("check:").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while a.s.check_store().unwrap().load(&task, id).unwrap().finished_unix.is_none() {
+        while a
+            .s
+            .check_store()
+            .unwrap()
+            .load(&task, id)
+            .unwrap()
+            .finished_unix
+            .is_none()
+        {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -7256,16 +10915,41 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert_eq!(parse("/task start"), Ok(Cmd::Task(TaskCmd::Start)));
         assert_eq!(parse("/task progress"), Ok(Cmd::Task(TaskCmd::Progress)));
         assert_eq!(parse("/task capabilities"), Ok(Cmd::Task(TaskCmd::Capabilities(None))));
-        assert_eq!(parse("/task capabilities claude"), Ok(Cmd::Task(TaskCmd::Capabilities(Some("claude".into())))));
-        assert_eq!(parse("/task assign worker claude"),
-                   Ok(Cmd::Task(TaskCmd::Assign { role: Role::Worker, agent: "claude".into(), model: None })));
-        assert_eq!(parse("/task assign reviewer claude opus"),
-                   Ok(Cmd::Task(TaskCmd::Assign { role: Role::Reviewer, agent: "claude".into(),
-                                                  model: Some("opus".into()) })));
-        assert_eq!(parse("/task unassign design"), Ok(Cmd::Task(TaskCmd::Unassign(Role::Design))));
-        for line in ["/task assign", "/task assign worker", "/task assign planner claude",
-                     "/task assign worker claude a b", "/task unassign", "/task unassign planner",
-                     "/task start now", "/task progress now", "/task capabilities a b"] {
+        assert_eq!(
+            parse("/task capabilities claude"),
+            Ok(Cmd::Task(TaskCmd::Capabilities(Some("claude".into()))))
+        );
+        assert_eq!(
+            parse("/task assign worker claude"),
+            Ok(Cmd::Task(TaskCmd::Assign {
+                role: Role::Worker,
+                agent: "claude".into(),
+                model: None
+            }))
+        );
+        assert_eq!(
+            parse("/task assign reviewer claude opus"),
+            Ok(Cmd::Task(TaskCmd::Assign {
+                role: Role::Reviewer,
+                agent: "claude".into(),
+                model: Some("opus".into())
+            }))
+        );
+        assert_eq!(
+            parse("/task unassign design"),
+            Ok(Cmd::Task(TaskCmd::Unassign(Role::Design)))
+        );
+        for line in [
+            "/task assign",
+            "/task assign worker",
+            "/task assign planner claude",
+            "/task assign worker claude a b",
+            "/task unassign",
+            "/task unassign planner",
+            "/task start now",
+            "/task progress now",
+            "/task capabilities a b",
+        ] {
             assert!(parse(line).is_err(), "{line}");
         }
 
@@ -7278,9 +10962,17 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert!(task.assignment(Role::Reviewer).is_none(), "one role changes at a time");
         let stored = task.revision;
         a.send("/task assign worker nosuch opus");
-        assert_eq!(a.s.task_store().unwrap().load(&id).unwrap().revision, stored, "an unknown agent changes nothing");
+        assert_eq!(
+            a.s.task_store().unwrap().load(&id).unwrap().revision,
+            stored,
+            "an unknown agent changes nothing"
+        );
         a.send("/task assign worker claude bad!");
-        assert_eq!(a.s.task_store().unwrap().load(&id).unwrap().revision, stored, "an invalid model changes nothing");
+        assert_eq!(
+            a.s.task_store().unwrap().load(&id).unwrap().revision,
+            stored,
+            "an invalid model changes nothing"
+        );
         a.send("/task unassign worker");
         assert!(a.s.selected_task().unwrap().unwrap().assignment(Role::Worker).is_none());
         a.send("/task assign design claude sonnet");
@@ -7293,9 +10985,14 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert_eq!(task.id, id);
         assert_eq!(task.assignment(Role::Design).unwrap().model.as_deref(), Some("sonnet"));
         assert!(task.assignment(Role::Worker).is_none());
-        let view = next.run(Cmd::Task(TaskCmd::Progress), "/task progress").unwrap().unwrap();
-        assert!(view.contains("worker: unassigned") && view.contains("design: claude/sonnet (task assignment)"),
-                "{view}");
+        let view = next
+            .run(Cmd::Task(TaskCmd::Progress), "/task progress")
+            .unwrap()
+            .unwrap();
+        assert!(
+            view.contains("worker: unassigned") && view.contains("design: claude/sonnet (task assignment)"),
+            "{view}"
+        );
     }
 
     /// A fake Claude CLI: it answers `auth status --json` with `auth`, records a turn's arguments and input, and
@@ -7306,13 +11003,16 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let text = [
             "#!/bin/sh\n",
             "case \"$*\" in\n",
-            "  *\"auth status\"*) printf '%s\\n' '", auth, "'; exit 0;;\n",
+            "  *\"auth status\"*) printf '%s\\n' '",
+            auth,
+            "'; exit 0;;\n",
             "esac\n",
             "echo \"$@\" >> \"$0.args\"\n",
             "head -n 1 > \"$0.stdin\"\n",
             "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-task\",\"apiKeySource\":\"none\"}'\n",
             "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}'\n",
-        ].concat();
+        ]
+        .concat();
         let pending = path.with_extension("pending");
         std::fs::write(&pending, text).unwrap();
         std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -7334,10 +11034,16 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         a.s.programs.insert(claude, script.clone());
         a.send("/task assign worker claude opus");
         let error = a.run(Cmd::Task(TaskCmd::Start), "/task start").unwrap_err();
-        assert!(error.contains("unavailable") && error.contains("No model call was started"), "{error}");
+        assert!(
+            error.contains("unavailable") && error.contains("No model call was started"),
+            "{error}"
+        );
         assert!(a.s.jobs.is_empty(), "an unavailable worker starts no call");
 
-        fake_claude(&script, r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}"#);
+        fake_claude(
+            &script,
+            r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}"#,
+        );
         a.capability_probes.borrow_mut().clear();
         let deadline = Instant::now() + Duration::from_secs(5);
         while a.capability(claude).readiness.problem().is_some() {
@@ -7350,7 +11056,11 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         a.agents.push(codex);
         a.s.programs.insert(codex, script.clone());
         a.queue.push_back((claude, "queued".into(), "queued".into()));
-        assert!(a.run(Cmd::Task(TaskCmd::Start), "/task start").unwrap_err().contains("must wait"));
+        assert!(
+            a.run(Cmd::Task(TaskCmd::Start), "/task start")
+                .unwrap_err()
+                .contains("must wait")
+        );
         a.queue.clear();
         a.send("/task update next  Add narrow tests  ");
         let said = a.run(Cmd::Task(TaskCmd::Start), "/task start").unwrap().unwrap();
@@ -7367,9 +11077,16 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         a.feed();
         assert_eq!((a.s.jobs.len(), a.s.jobs[0].status.clone()), (1, Status::Done));
         assert!(a.checking.is_none(), "no check or review follows the start");
-        assert!(a.s.threads().is_empty(), "restart must not retain the task model conversation");
+        assert!(
+            a.s.threads().is_empty(),
+            "restart must not retain the task model conversation"
+        );
         let args = std::fs::read_to_string(script.with_extension("args")).unwrap();
-        assert_eq!(args.lines().count(), 1, "one model call, with the assignment's model: {args}");
+        assert_eq!(
+            args.lines().count(),
+            1,
+            "one model call, with the assignment's model: {args}"
+        );
         assert!(args.contains("--model opus"), "{args}");
         let stdin = std::fs::read_to_string(script.with_extension("stdin")).unwrap();
         assert!(stdin.contains("Add narrow tests"), "{stdin}");
@@ -7378,10 +11095,16 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         a.send("/task attach #1");
         let view = a.run(Cmd::Task(TaskCmd::Progress), "/task progress").unwrap().unwrap();
         assert!(view.contains("worker: claude/opus (task assignment)"), "{view}");
-        assert!(view.contains("Checks (passing does not accept the task)") && view.contains("Review: none recorded"), "{view}");
+        assert!(
+            view.contains("Checks (passing does not accept the task)") && view.contains("Review: none recorded"),
+            "{view}"
+        );
         assert!(view.contains("usage unknown (not zero: counts unavailable)"), "{view}");
         assert!(view.contains("Owner action: choose a reviewer assignment"), "{view}");
-        let text = std::fs::read_to_string(&script).unwrap().replace("\"result\":\"done\"", "\"result\":\"done\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}");
+        let text = std::fs::read_to_string(&script).unwrap().replace(
+            "\"result\":\"done\"",
+            "\"result\":\"done\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}",
+        );
         let pending = script.with_extension("pending");
         std::fs::copy(&script, &pending).unwrap();
         std::fs::write(&pending, text).unwrap();
@@ -7394,9 +11117,15 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         }
         let args = std::fs::read_to_string(script.with_extension("args")).unwrap();
         let ordinary = args.lines().last().unwrap();
-        assert!(!ordinary.contains("--resume") && !ordinary.contains("--model"), "{ordinary}");
+        assert!(
+            !ordinary.contains("--resume") && !ordinary.contains("--model"),
+            "{ordinary}"
+        );
         let usage = a.s.job_usage(&a.s.jobs[next - 1].dir);
-        assert!(usage.recorded && !usage.unknown && usage.tokens.total() == 0, "{usage:?}");
+        assert!(
+            usage.recorded && !usage.unknown && usage.tokens.total() == 0,
+            "{usage:?}"
+        );
         let _ = std::fs::remove_file(&script);
         let _ = std::fs::remove_file(script.with_extension("args"));
         let _ = std::fs::remove_file(script.with_extension("stdin"));
@@ -7422,7 +11151,16 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let grok = Agent::from_name("grok").unwrap();
         a.agents.push(grok);
         let before = a.s.selected_task().unwrap().unwrap().revision;
-        let error = a.run(Cmd::Task(TaskCmd::Assign { role: Role::Reviewer, agent: "grok".into(), model: None }), "").unwrap_err();
+        let error = a
+            .run(
+                Cmd::Task(TaskCmd::Assign {
+                    role: Role::Reviewer,
+                    agent: "grok".into(),
+                    model: None,
+                }),
+                "",
+            )
+            .unwrap_err();
         assert!(error.contains("does not support"), "{error}");
         assert_eq!(a.s.selected_task().unwrap().unwrap().revision, before);
         let _ = std::fs::remove_file(script);
@@ -7441,7 +11179,10 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert!(usage_line(&a.s.job_usage(&dir)).contains("unknown"));
         assert!(record("\"input\":1").unknown, "missing counts cannot become zero");
         let counts = "\"input\":1,\"output\":2,\"cache_read\":3,\"cache_write\":4";
-        assert_eq!(usage_line(&record(counts)), "usage 10 tokens (subscription cost unknown)");
+        assert_eq!(
+            usage_line(&record(counts)),
+            "usage 10 tokens (subscription cost unknown)"
+        );
         assert!(usage_line(&record(&format!("{counts},\"uncounted_calls\":1"))).contains("partial"));
     }
 
@@ -7455,29 +11196,60 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let (cwd, state) = (dir.join("folder"), dir.join("state"));
         std::fs::create_dir_all(&cwd).unwrap();
         let s = Session::with_state_home(&cwd, &state, &dir).unwrap();
-        let mut other = App::new(s, vec![Agent::from_name("claude").unwrap()], "elsewhere".into(),
-                                 Theme::named("mono", crate::theme::Depth::Mono).unwrap(), Vec::new());
+        let mut other = App::new(
+            s,
+            vec![Agent::from_name("claude").unwrap()],
+            "elsewhere".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
         other.s.go_on(&path).unwrap();
         assert!(other.s.selected_task.is_none(), "a task is bound to its repository");
-        assert!(other.s.selected_task_error.as_deref().unwrap_or_default().contains("no task"));
+        assert!(
+            other
+                .s
+                .selected_task_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("no task")
+        );
         assert!(other.s.jobs.is_empty(), "ordinary conversation resume is unaffected");
     }
 
     #[test]
     fn a_long_line_wraps_at_words_under_its_own_text() {
         let dim = Style::new().add_modifier(ratatui::style::Modifier::DIM);
-        let rows = fit(&Line::from(vec![Span::raw("  • "), Span::styled("alpha beta gamma", dim)]), 12, 4);
+        let rows = fit(
+            &Line::from(vec![Span::raw("  • "), Span::styled("alpha beta gamma", dim)]),
+            12,
+            4,
+        );
         assert_eq!(plain(&rows), ["  • alpha", "    beta", "    gamma"]);
-        assert!(rows[1].spans.iter().any(|s| s.content == "beta" && s.style == dim), "styles survive the wrap");
-        assert_eq!(plain(&fit(&Line::raw("abcdefghij"), 4, 0)), ["abcd", "efgh", "ij"], "a word longer than a row is cut");
-        assert_eq!(plain(&fit(&Line::raw("\u{26A0}\u{FE0F} x"), 10, 0)), ["\u{26A0} x"], "no emoji presentation selector");
+        assert!(
+            rows[1].spans.iter().any(|s| s.content == "beta" && s.style == dim),
+            "styles survive the wrap"
+        );
+        assert_eq!(
+            plain(&fit(&Line::raw("abcdefghij"), 4, 0)),
+            ["abcd", "efgh", "ij"],
+            "a word longer than a row is cut"
+        );
+        assert_eq!(
+            plain(&fit(&Line::raw("\u{26A0}\u{FE0F} x"), 10, 0)),
+            ["\u{26A0} x"],
+            "no emoji presentation selector"
+        );
     }
 
     #[test]
     fn the_manual_covers_every_command_and_fits_the_terminal() {
-        for (command, _) in COMMANDS {
+        for entry in COMMANDS {
+            let command = entry.usage;
             let head = command.split(' ').next().unwrap();
-            assert!(MANUAL.contains(&format!("`{head}")), "the manual does not explain {head}");
+            assert!(
+                MANUAL.contains(&format!("`{head}")),
+                "the manual does not explain {head}"
+            );
         }
         let theme = Theme::named("mono", crate::theme::Depth::Mono).unwrap();
         for width in [50, 80, 120] {
@@ -7494,21 +11266,69 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let theme = Theme::named("mono", crate::theme::Depth::Mono).unwrap();
         let md = |text: &str, width: usize| plain(&markdown(text, width, &theme));
         let text = "# Title\n\nSome **bold** and `code`.\n\n- one item that wraps around\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
-        assert_eq!(md(text, 20), ["Title", "", "Some bold and code.", "", "• one item that", "  wraps around", "• two", "",
-                                  "a  b", "────", "1  2"]);
+        assert_eq!(
+            md(text, 20),
+            [
+                "Title",
+                "",
+                "Some bold and code.",
+                "",
+                "• one item that",
+                "  wraps around",
+                "• two",
+                "",
+                "a  b",
+                "────",
+                "1  2"
+            ]
+        );
         // a table too wide for the terminal: a block per row, each cell under its column's name
         let wide = "| name | status |\n|---|---|\n| LangGraph | yes it is there |\n";
         assert_eq!(md(wide, 20), ["• LangGraph", "  status: yes it is", "  there"]);
-        assert_eq!(md(wide, 40), ["name       status", "──────────────────────────", "LangGraph  yes it is there"]);
-        assert_eq!(md(wide, 24), ["name       status", &"─".repeat(24), "LangGraph  yes it is", "           there"],
-                   "when the first column takes half the row or less, the last one wraps under itself");
+        assert_eq!(
+            md(wide, 40),
+            [
+                "name       status",
+                "──────────────────────────",
+                "LangGraph  yes it is there"
+            ]
+        );
+        assert_eq!(
+            md(wide, 24),
+            [
+                "name       status",
+                &"─".repeat(24),
+                "LangGraph  yes it is",
+                "           there"
+            ],
+            "when the first column takes half the row or less, the last one wraps under itself"
+        );
         assert_eq!(md("```\nlet x = 1;\n```", 20), ["│ let x = 1;"]);
-        assert_eq!(md("```\nlet x = 1 + 2;\n```", 10), ["│ let x =", "  1 + 2;"], "wrapped code stays in its block");
-        assert_eq!(md("```rust\nlet x = 1;\n```", 20), ["╭─ rust", "│ let x = 1;"], "fenced code shows its language");
-        assert_eq!(md("- [x] done\n- [ ] todo", 20), ["• ☑ done", "• ☐ todo"], "task list checkboxes render cleanly");
-        assert_eq!(md("> aaa bbb ccc", 8), ["│ aaa", "│ bbb", "│ ccc"], "a quote's wrapped rows keep its bar");
+        assert_eq!(
+            md("```\nlet x = 1 + 2;\n```", 10),
+            ["│ let x =", "  1 + 2;"],
+            "wrapped code stays in its block"
+        );
+        assert_eq!(
+            md("```rust\nlet x = 1;\n```", 20),
+            ["╭─ rust", "│ let x = 1;"],
+            "fenced code shows its language"
+        );
+        assert_eq!(
+            md("- [x] done\n- [ ] todo", 20),
+            ["• ☑ done", "• ☐ todo"],
+            "task list checkboxes render cleanly"
+        );
+        assert_eq!(
+            md("> aaa bbb ccc", 8),
+            ["│ aaa", "│ bbb", "│ ccc"],
+            "a quote's wrapped rows keep its bar"
+        );
         assert_eq!(md("1. a\n2. b\n   - c", 20), ["1. a", "2. b", "   • c"]);
-        assert_eq!(md("see [the docs](https://x.dev) and [a.rs](src/a.rs)", 60), ["see the docs (https://x.dev) and a.rs"]);
+        assert_eq!(
+            md("see [the docs](https://x.dev) and [a.rs](src/a.rs)", 60),
+            ["see the docs (https://x.dev) and a.rs"]
+        );
         assert_eq!(fmt_ttft(Duration::from_millis(420)), "420ms");
         assert_eq!(fmt_ttft(Duration::from_millis(1450)), "1.4s");
     }
@@ -7517,7 +11337,11 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
     fn the_line_editing_keys_find_words_and_lines() {
         let text: Vec<char> = "fix  the bug\nin parse.rs".chars().collect();
         assert_eq!(word_start(&text, 12), 9, "back over the word the cursor ends");
-        assert_eq!(word_start(&text, 5), 0, "spaces before the cursor go with the word before them");
+        assert_eq!(
+            word_start(&text, 5),
+            0,
+            "spaces before the cursor go with the word before them"
+        );
         assert_eq!(word_start(&text, 0), 0);
         assert_eq!(word_end(&text, 3), 8, "on over spaces, then the word");
         assert_eq!(word_end(&text, 20), text.len());
@@ -7529,11 +11353,21 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
     #[test]
     fn a_step_stays_on_one_row_and_keeps_what_came_of_it() {
         assert_eq!(one_row("Read a.rs · 2 lines", 40), "Read a.rs · 2 lines");
-        assert_eq!(one_row("Grep langgraph|deepagents|langchain in exovra-platform · 2 lines", 30),
-                   "Grep langgraph|deep… · 2 lines", "exactly 30 columns");
-        assert_eq!(one_row("$ cargo test --workspace --all-features", 20), "$ cargo test --work…");
+        assert_eq!(
+            one_row("Grep langgraph|deepagents|langchain in exovra-platform · 2 lines", 30),
+            "Grep langgraph|deep… · 2 lines",
+            "exactly 30 columns"
+        );
+        assert_eq!(
+            one_row("$ cargo test --workspace --all-features", 20),
+            "$ cargo test --work…"
+        );
         let long_result = format!("$ make · {}", "x".repeat(30));
-        assert_eq!(cols(&one_row(&long_result, 20)), 20, "a result too long to keep whole is cut with the rest");
+        assert_eq!(
+            cols(&one_row(&long_result, 20)),
+            20,
+            "a result too long to keep whole is cut with the rest"
+        );
     }
 
     #[test]
@@ -7541,8 +11375,16 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let agents = [("claude", true), ("grok", false)];
         let to = |before: &str| menu(before, &agents).into_iter().map(|(to, ..)| to).collect::<Vec<_>>();
         assert_eq!(to("/re"), ["/review ", "/review ", "/research ", "/restart"]);
-        assert_eq!(to("/he"), ["/help"], "a command that takes nothing more completes without a space");
-        assert_eq!(to("@"), ["@claude ", "@claude! ", "@grok! ", "@all "], "grok works only in its own copy");
+        assert_eq!(
+            to("/he"),
+            ["/help"],
+            "a command that takes nothing more completes without a space"
+        );
+        assert_eq!(
+            to("@"),
+            ["@claude ", "@claude! ", "@grok! ", "@all "],
+            "grok works only in its own copy"
+        );
         assert_eq!(to("fix it @cl"), ["@claude ", "@claude! "]);
         assert!(to("a /re").is_empty(), "a command only as the line's first word");
         assert!(to("ping @someone").is_empty() && to("plain words").is_empty());
@@ -7560,7 +11402,10 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         a.key(KeyEvent::from(KeyCode::Down));
         assert_eq!(a.input.iter().collect::<String>(), "unfinished 漢字\nsecond line");
         assert_eq!(a.cursor, 4, "return to the exact editing position");
-        for key in [KeyEvent::from(KeyCode::Esc), KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)] {
+        for key in [
+            KeyEvent::from(KeyCode::Esc),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
             a.key(key);
             assert!(a.input.is_empty());
             a.key(KeyEvent::from(KeyCode::Up));
@@ -7571,13 +11416,19 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert_eq!(a.input.iter().collect::<String>(), "an earlier message");
         a.key(KeyEvent::from(KeyCode::Esc));
         a.key(KeyEvent::from(KeyCode::Up));
-        assert_eq!(a.input.iter().collect::<String>(), "unfinished 漢字\nsecond line",
-                   "clearing a recalled entry recovers the original unsent draft");
+        assert_eq!(
+            a.input.iter().collect::<String>(),
+            "unfinished 漢字\nsecond line",
+            "clearing a recalled entry recovers the original unsent draft"
+        );
         assert_eq!(a.cursor, 4);
         a.clear_input();
         a.insert("/help");
         a.submit();
-        assert!(a.cleared.is_none() && a.draft.is_none(), "a sent line finishes draft recovery");
+        assert!(
+            a.cleared.is_none() && a.draft.is_none(),
+            "a sent line finishes draft recovery"
+        );
     }
 
     #[test]
@@ -7600,7 +11451,10 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
     fn windows_altgr_and_shift_tab_work_while_the_picker_is_open() {
         let mut a = app(&["claude"]);
         for c in ['@', '\\', '{', '[', 'c', 'd'] {
-            a.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL | KeyModifiers::ALT));
+            a.key(KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ));
         }
         assert_eq!(a.input.iter().collect::<String>(), "@\\{[cd");
         let mut release = KeyEvent::from(KeyCode::Char('x'));
@@ -7637,10 +11491,16 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         }
         a.scroll = 5;
         let rows = screen(&mut a, 80, 24);
-        assert!(rows.iter().any(|r| r.contains("rows below") && r.contains("PgDn scrolls")));
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("rows below") && r.contains("PgDn scrolls"))
+        );
         let before = a.scroll;
         a.key(KeyEvent::from(KeyCode::PageUp));
-        assert!(a.scroll > before, "when scrolled up, page keys move through the conversation");
+        assert!(
+            a.scroll > before,
+            "when scrolled up, page keys move through the conversation"
+        );
         a.scroll = 0;
         a.input = "/clear".chars().collect();
         a.cursor = a.input.len();
@@ -7650,13 +11510,19 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
                 a.input = input.chars().collect();
                 a.cursor = a.input.len();
                 let live = a.live(w, h);
-                assert!(live.menu.iter().all(|r| r.width() <= w as usize), "menu exceeds {w} columns");
+                assert!(
+                    live.menu.iter().all(|r| r.width() <= w as usize),
+                    "menu exceeds {w} columns"
+                );
                 let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
                 terminal.draw(|f| a.draw(f)).unwrap();
                 let at = terminal.get_cursor_position().unwrap();
                 assert!(at.x < w && at.y < h, "cursor outside {w}x{h}: {at:?}");
                 if h >= 5 {
-                    assert!(screen(&mut a, w, h).iter().any(|r| r.contains('❯')), "input lost at {w}x{h}");
+                    assert!(
+                        screen(&mut a, w, h).iter().any(|r| r.contains('❯')),
+                        "input lost at {w}x{h}"
+                    );
                 }
             }
         }
@@ -7688,13 +11554,25 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             }
             let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
             terminal.draw(|f| a.draw(f)).unwrap();
-            let cells: Vec<_> = terminal.backend().buffer().content.iter().map(|c| serde_json::json!({
-                "text": c.symbol(), "fg": format!("{:?}", c.fg), "bg": format!("{:?}", c.bg),
-                "bold": c.modifier.contains(Modifier::BOLD), "reverse": c.modifier.contains(Modifier::REVERSED),
-                "dim": c.modifier.contains(Modifier::DIM)
-            })).collect();
+            let cells: Vec<_> = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "text": c.symbol(), "fg": format!("{:?}", c.fg), "bg": format!("{:?}", c.bg),
+                        "bold": c.modifier.contains(Modifier::BOLD), "reverse": c.modifier.contains(Modifier::REVERSED),
+                        "dim": c.modifier.contains(Modifier::DIM)
+                    })
+                })
+                .collect();
             let value = serde_json::json!({"width":w,"height":h,"theme":theme,"cells":cells});
-            std::fs::write(dir.join(format!("{name}.json")), serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+            std::fs::write(
+                dir.join(format!("{name}.json")),
+                serde_json::to_vec_pretty(&value).unwrap(),
+            )
+            .unwrap();
         }
     }
 
@@ -7702,12 +11580,21 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
     fn permission_wrapping_preserves_quoted_values_and_whitespace() {
         let command = r"Bash printf '%s\n' 'one    two'";
         assert_eq!(wrap(command, 25), vec![r"Bash printf '%s\n' 'one  ", "  two'"]);
-        for text in [command, "    ", "  leading and trailing   ", "Python print('one    two')", "漢 a\u{301}  字"] {
+        for text in [
+            command,
+            "    ",
+            "  leading and trailing   ",
+            "Python print('one    two')",
+            "漢 a\u{301}  字",
+        ] {
             for width in 1..40 {
                 let rows = wrap(text, width);
                 assert_eq!(rows.concat(), text, "permission text changed at width {width}");
-                assert!(rows.iter().all(|row| row.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>() <= width.max(2)),
-                        "permission row exceeds width {width}: {rows:?}");
+                assert!(
+                    rows.iter()
+                        .all(|row| row.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>() <= width.max(2)),
+                    "permission row exceeds width {width}: {rows:?}"
+                );
             }
         }
     }
@@ -7716,23 +11603,62 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
     fn formats() {
         assert_eq!(fmt_tokens(870), "870");
         assert_eq!(fmt_tokens(12_400), "12.4k");
-        assert_eq!(fmt_tokens(999_500), "999.5k", "keep the displayed decimal precision below a million");
+        assert_eq!(
+            fmt_tokens(999_500),
+            "999.5k",
+            "keep the displayed decimal precision below a million"
+        );
         assert_eq!(fmt_tokens(999_949), "999.9k");
-        assert_eq!(fmt_tokens(999_950), "1.00M", "promote only when the display would round to 1000.0k");
+        assert_eq!(
+            fmt_tokens(999_950),
+            "1.00M",
+            "promote only when the display would round to 1000.0k"
+        );
         assert_eq!(fmt_tokens(999_999), "1.00M");
         assert_eq!(fmt_tokens(1_000_000), "1.00M");
         assert_eq!(fmt_tokens(1_250_000), "1.25M");
         assert_eq!(fmt_age(Duration::from_secs(75)), "1:15");
-        assert_eq!(wrap("abcdef", 4), vec!["abcd", "ef"], "no space to break at: cut where the row is full");
-        assert_eq!(wrap("run cargo test now", 8), vec!["run ", "cargo ", "test now"], "break after the last space that fits");
-        assert_eq!(wrap("a漢字b", 3), vec!["a漢", "字b"], "a wide character counts its two columns");
-        assert_eq!(wrap("a\u{301}漢字b", 3), vec!["a\u{301}漢", "字b"], "combining marks stay with their base");
+        assert_eq!(
+            wrap("abcdef", 4),
+            vec!["abcd", "ef"],
+            "no space to break at: cut where the row is full"
+        );
+        assert_eq!(
+            wrap("run cargo test now", 8),
+            vec!["run ", "cargo ", "test now"],
+            "break after the last space that fits"
+        );
+        assert_eq!(
+            wrap("a漢字b", 3),
+            vec!["a漢", "字b"],
+            "a wide character counts its two columns"
+        );
+        assert_eq!(
+            wrap("a\u{301}漢字b", 3),
+            vec!["a\u{301}漢", "字b"],
+            "combining marks stay with their base"
+        );
         assert_eq!(wrap("abc", 0), vec!["a", "b", "c"], "zero-width layouts still advance");
-        assert_eq!(wrap("漢字", 1), vec!["漢", "字"], "a character wider than the row is retained");
-        assert_eq!(wrap("漢\u{301}字", 1), vec!["漢\u{301}", "字"], "an overwide base retains its combining mark");
+        assert_eq!(
+            wrap("漢字", 1),
+            vec!["漢", "字"],
+            "a character wider than the row is retained"
+        );
+        assert_eq!(
+            wrap("漢\u{301}字", 1),
+            vec!["漢\u{301}", "字"],
+            "an overwide base retains its combining mark"
+        );
         assert_eq!(wrap("", 4), vec![""], "an empty line is a row");
-        assert_eq!([base64(b"hi"), base64(b"hey"), base64(b"heya")], ["aGk=", "aGV5", "aGV5YQ=="]);
-        assert_eq!(slice_cols("a漢字b", 1, 3), "漢", "a wide character counts where it starts");
+        assert_eq!(
+            [base64(b"hi"), base64(b"hey"), base64(b"heya")],
+            ["aGk=", "aGV5", "aGV5YQ=="]
+        );
+        assert_eq!(
+            slice_cols("a漢字b", 1, 3),
+            "漢",
+            "a wide character counts where it starts"
+        );
     }
 
     /// Pieces of 4 to 24 characters, as an agent's text deltas come (the same pieces every run).
@@ -7772,17 +11698,26 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             let late = us[n - n / 10 - 1..].iter().sum::<u128>() / (n / 10 + 1) as u128;
             let total: u128 = us.iter().sum();
             us.sort();
-            println!("{name:<44} frames {n:>5} · mean {:>6} µs · p95 {:>6} µs · max {:>6} µs · last tenth {late:>6} µs · \
-                      total {:>5} ms{extra}", total / n as u128, us[n * 95 / 100], us[n - 1], total / 1000);
+            println!(
+                "{name:<44} frames {n:>5} · mean {:>6} µs · p95 {:>6} µs · max {:>6} µs · last tenth {late:>6} µs · \
+                      total {:>5} ms{extra}",
+                total / n as u128,
+                us[n * 95 / 100],
+                us[n - 1],
+                total / 1000
+            );
         };
         let short: String = MANUAL.chars().take(3000).collect();
-        for (name, text, w, h) in [("a 3,000-character reply at 80x24", short.as_str(), 80, 24),
-                                   ("a 3,000-character reply at 120x40", short.as_str(), 120, 40),
-                                   ("the 14.8k guide as a reply at 120x40", MANUAL, 120, 40),
-                                   ("the 56k shell page as a reply at 120x40", SHELL_DOC, 120, 40)] {
+        for (name, text, w, h) in [
+            ("a 3,000-character reply at 80x24", short.as_str(), 80, 24),
+            ("a 3,000-character reply at 120x40", short.as_str(), 120, 40),
+            ("the 14.8k guide as a reply at 120x40", MANUAL, 120, 40),
+            ("the 56k shell page as a reply at 120x40", SHELL_DOC, 120, 40),
+        ] {
             let mut a = start(&fake);
             let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
-            let (mut us, mut prev, mut above, mut back): (Vec<u128>, Vec<String>, usize, usize) = (Vec::new(), Vec::new(), 0, 0);
+            let (mut us, mut prev, mut above, mut back): (Vec<u128>, Vec<String>, usize, usize) =
+                (Vec::new(), Vec::new(), 0, 0);
             for piece in pieces(text) {
                 a.s.jobs[0].fresh = vec![Said::Partial(piece)];
                 let at = Instant::now();
@@ -7795,10 +11730,16 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
                     if let Some(i) = (0..last).find(|&i| cur.get(i) != Some(&prev[i])) {
                         above += 1; // a row above the one being written changed
                         if show {
-                            println!("  above, {} rows up: {:?}\n      became {:?}", last - i, prev[i], cur.get(i));
+                            println!(
+                                "  above, {} rows up: {:?}\n      became {:?}",
+                                last - i,
+                                prev[i],
+                                cur.get(i)
+                            );
                         }
                     } else if !prev[last].contains("a table is being written")
-                        && !cur.get(last).is_some_and(|row| row.starts_with(prev[last].as_str())) {
+                        && !cur.get(last).is_some_and(|row| row.starts_with(prev[last].as_str()))
+                    {
                         back += 1; // the row being written took text back
                         if show {
                             println!("  back: {:?}\n      became {:?}", prev[last], cur.get(last));
@@ -7807,7 +11748,11 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
                 }
                 prev = cur;
             }
-            stats(name, us, format!(" · rows above rewritten in {above} frames, the last row took text back in {back}"));
+            stats(
+                name,
+                us,
+                format!(" · rows above rewritten in {above} frames, the last row took text back in {back}"),
+            );
             a.s.shutdown();
         }
         // two agents side by side: claude's reply opened first and still grows, with codex's steps and reply under it
@@ -7816,8 +11761,12 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
         a.s.jobs[0].fresh = vec![Said::Partial("Starting. ".into())];
         a.feed();
-        a.s.jobs[1].fresh = (0..300).map(|i| Said::Step(format!("Edit src/file{i}.rs · 2 lines\n- old\n+ new"))).collect();
-        a.s.jobs[1].fresh.push(Said::Partial(MANUAL.chars().take(6000).collect()));
+        a.s.jobs[1].fresh = (0..300)
+            .map(|i| Said::Step(format!("Edit src/file{i}.rs · 2 lines\n- old\n+ new")))
+            .collect();
+        a.s.jobs[1]
+            .fresh
+            .push(Said::Partial(MANUAL.chars().take(6000).collect()));
         a.feed();
         let mut us = Vec::new();
         for piece in pieces(&short) {
@@ -7833,19 +11782,27 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let mut a = start(&fake);
         for i in 0..300 {
             a.echo(&format!("request {i}"));
-            a.out.extend((0..10).map(|k| Out::Step(format!("Read src/file{k}.rs · 40 lines"))));
+            a.out
+                .extend((0..10).map(|k| Out::Step(format!("Read src/file{k}.rs · 40 lines"))));
             a.reply(&short);
         }
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
         terminal.draw(|f| a.draw(f)).unwrap();
         let at = Instant::now();
         a.save();
-        println!("{:<44} {} µs for {} entries", "saving a 300-turn conversation", at.elapsed().as_micros(), a.out.len());
-        let us = (0..200).map(|_| {
-            let at = Instant::now();
-            terminal.draw(|f| a.draw(f)).unwrap();
-            at.elapsed().as_micros()
-        }).collect();
+        println!(
+            "{:<44} {} µs for {} entries",
+            "saving a 300-turn conversation",
+            at.elapsed().as_micros(),
+            a.out.len()
+        );
+        let us = (0..200)
+            .map(|_| {
+                let at = Instant::now();
+                terminal.draw(|f| a.draw(f)).unwrap();
+                at.elapsed().as_micros()
+            })
+            .collect();
         stats("a frame of it with nothing new", us, String::new());
         a.s.shutdown();
         let _ = std::fs::remove_file(&fake);
@@ -7856,16 +11813,100 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let theme = Theme::named("siamese", crate::theme::Depth::TrueColor).unwrap();
         let pad = "A paragraph that is long enough to put the next block past the cached prefix's floor. ".repeat(8);
         // blocks that run across a blank line: a split there would render their rest as something else
-        for block in ["~~~\ncode line\n\n# still code\n~~~", "````\n```\nnot the end\n\n# still code\n````",
-                      "<pre>\nline\n\n# still pre\n</pre>", "- item\n\n  its second paragraph\n\n- next item",
-                      "> a quote\n\n> and more of it", "| a | b |\n|---|---|\n| 1 | 2 |"] {
+        for block in [
+            "~~~\ncode line\n\n# still code\n~~~",
+            "````\n```\nnot the end\n\n# still code\n````",
+            "<pre>\nline\n\n# still pre\n</pre>",
+            "- item\n\n  its second paragraph\n\n- next item",
+            "> a quote\n\n> and more of it",
+            "| a | b |\n|---|---|\n| 1 | 2 |",
+        ] {
             let text = format!("{pad}\n\n{block}\n\n{pad}\n\nThe end.");
             assert!(safe_markdown_split(&text).is_some(), "the cache is used: {block:?}");
             for width in [40, 100] {
-                assert_eq!(markdown_cached(&text, width, &theme), markdown(&text, width, &theme), "{block:?} at {width}");
+                assert_eq!(
+                    markdown_cached(&text, width, &theme),
+                    markdown(&text, width, &theme),
+                    "{block:?} at {width}"
+                );
             }
         }
         let inside = format!("{pad}\n\n~~~\n{pad}\n\n{pad}\n~~~\n");
-        assert_eq!(safe_markdown_split(&inside), Some(pad.len() + 2), "at the fence's start, never inside it");
+        assert_eq!(
+            safe_markdown_split(&inside),
+            Some(pad.len() + 2),
+            "at the fence's start, never inside it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_poisoned_resumed_turn_auto_retries_once_on_a_fresh_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ringo-tui-retry-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (repo, state) = (dir.join("repo"), dir.join("state"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let claude = dir.join("claude");
+        std::fs::write(
+            &claude,
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+             head -n 1 > /dev/null\n\
+             if grep -qx -- --resume \"$0.argv\"; then\n\
+               echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-bad\",\"apiKeySource\":\"none\"}'\n\
+               echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"model_usage_since_last_result\":{}}'\n\
+               exit 0\n\
+             fi\n\
+             echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-good\",\"apiKeySource\":\"none\"}'\n\
+             echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"recovered fresh\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let s = Session::with_state(&repo, &state).unwrap();
+        let mut a = App::new(
+            s,
+            vec![Agent::from_name("claude").unwrap()],
+            "repo".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
+        a.s.programs.insert(a.main, claude);
+
+        // Turn 1: establishes session.
+        assert_eq!(a.talk(a.main, "hello".into(), "hello".into()), Ok(None));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while a.s.running() > 0 {
+            assert!(Instant::now() < deadline, "turn 1 did not finish");
+            a.s.pump();
+            a.feed();
+            a.dispatch();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(a.s.jobs.len(), 1);
+        assert_eq!(a.s.jobs[0].status, Status::Done);
+
+        // Turn 2: resumes poisoned session -> fails with `no final reply` -> auto-retries as turn 3 fresh.
+        assert_eq!(a.talk(a.main, "follow up".into(), "follow up".into()), Ok(None));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while a.s.jobs.len() < 3 || a.s.running() > 0 || !a.queue.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "auto-retry did not complete: {} jobs",
+                a.s.jobs.len()
+            );
+            a.s.pump();
+            a.feed();
+            a.dispatch();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(a.s.jobs.len(), 3);
+        assert_eq!(a.s.jobs[1].status, Status::Failed("no final reply".into()));
+        assert!(a.s.jobs[1].retry_fresh);
+        assert_eq!(a.s.jobs[2].status, Status::Done);
+        assert_eq!(a.s.jobs[2].reply(), "recovered fresh");
+        assert!(a.auto_retry.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

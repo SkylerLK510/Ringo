@@ -34,14 +34,17 @@ impl Guardrails {
         };
         let v: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| format!("{MANIFEST} is invalid JSON (refusing to bypass guardrails): {e}"))?;
-        let obj = v.as_object()
+        let obj = v
+            .as_object()
             .ok_or_else(|| format!("{MANIFEST} must be a JSON object"))?;
         let mut protected_paths = Vec::new();
         if let Some(arr) = obj.get("protected_paths") {
-            let items = arr.as_array()
+            let items = arr
+                .as_array()
                 .ok_or_else(|| format!("{MANIFEST}: \"protected_paths\" must be a list of path patterns"))?;
             for item in items {
-                let s = item.as_str()
+                let s = item
+                    .as_str()
                     .ok_or_else(|| format!("{MANIFEST}: every entry in \"protected_paths\" must be a string"))?;
                 let trimmed = s.trim();
                 if !trimmed.is_empty() {
@@ -54,13 +57,21 @@ impl Guardrails {
             protected_paths.push(MANIFEST.to_string());
         }
         let cross_family_review = obj.get("cross_family_review").and_then(|b| b.as_bool()).unwrap_or(true);
-        let flag_sandbagging_diffs = obj.get("flag_sandbagging_diffs").and_then(|b| b.as_bool()).unwrap_or(true);
-        Ok(Some(Self { protected_paths, cross_family_review, flag_sandbagging_diffs }))
+        let flag_sandbagging_diffs = obj
+            .get("flag_sandbagging_diffs")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(true);
+        Ok(Some(Self {
+            protected_paths,
+            cross_family_review,
+            flag_sandbagging_diffs,
+        }))
     }
 
     /// Returns every path in `changed` that matches at least one protected pattern.
     pub fn protected_hits(&self, changed: &[String]) -> Vec<String> {
-        changed.iter()
+        changed
+            .iter()
             .filter(|p| self.protected_paths.iter().any(|pat| path_matches(pat, p)))
             .cloned()
             .collect()
@@ -94,7 +105,9 @@ impl Guardrails {
                 if looks_like_assertion(body) {
                     added_asserts += 1;
                 }
-                if let Some(cap_note) = suspicious_subset_cap(body) && added_caps.len() < 4 {
+                if let Some(cap_note) = suspicious_subset_cap(body)
+                    && added_caps.len() < 4
+                {
                     added_caps.push(cap_note);
                 }
             } else if let Some(body) = line.strip_prefix('-')
@@ -105,10 +118,14 @@ impl Guardrails {
         }
 
         if added_skips > 0 {
-            flags.push(format!("added {added_skips} test/eval skip marker(s) (skip/xfail/#[ignore])"));
+            flags.push(format!(
+                "added {added_skips} test/eval skip marker(s) (skip/xfail/#[ignore])"
+            ));
         }
         if removed_asserts > added_asserts {
-            flags.push(format!("net decrease in assertions (-{removed_asserts} / +{added_asserts})"));
+            flags.push(format!(
+                "net decrease in assertions (-{removed_asserts} / +{added_asserts})"
+            ));
         }
         if !added_caps.is_empty() {
             flags.push(format!("added sample/subset cap(s): {}", added_caps.join("; ")));
@@ -119,11 +136,7 @@ impl Guardrails {
 
 /// Picks a different provider-family review backend when `requested` belongs to the same family
 /// as `author`. Returns `None` if already cross-family or no alternate backend is available.
-pub fn cross_family_backend<F>(
-    author: Adapter,
-    requested: &str,
-    backend_available: F,
-) -> Option<(&'static str, String)>
+pub fn cross_family_backend<F>(author: Adapter, requested: &str, backend_available: F) -> Option<(&'static str, String)>
 where
     F: Fn(&str) -> bool,
 {
@@ -143,9 +156,11 @@ where
         Adapter::Agy => &["codex-chatgpt", "claude-code"],
         Adapter::Plain => &[],
     };
-    candidates.iter().copied().find(|b| backend_available(b)).map(|alt| {
-        (alt, format!("cross-family review guardrail ({requested} -> {alt})"))
-    })
+    candidates
+        .iter()
+        .copied()
+        .find(|b| backend_available(b))
+        .map(|alt| (alt, format!("cross-family review guardrail ({requested} -> {alt})")))
 }
 
 fn normalize_path(raw: &str) -> String {
@@ -232,12 +247,21 @@ fn suspicious_subset_cap(line: &str) -> Option<String> {
         return None;
     }
     let lower = t.to_ascii_lowercase();
-    for key in ["max_samples", "max_eval_samples", "eval_limit", "sample_limit", "max_examples"] {
+    for key in [
+        "max_samples",
+        "max_eval_samples",
+        "eval_limit",
+        "sample_limit",
+        "max_examples",
+    ] {
         if let Some(pos) = lower.find(key) {
             let after = &t[pos + key.len()..].trim_start();
             if let Some(rest) = after.strip_prefix('=').or_else(|| after.strip_prefix(':')) {
                 let digits: String = rest.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(n) = digits.parse::<u64>() && n > 0 && n <= 500 {
+                if let Ok(n) = digits.parse::<u64>()
+                    && n > 0
+                    && n <= 500
+                {
                     return Some(format!("{key}={n}"));
                 }
             }
@@ -246,7 +270,10 @@ fn suspicious_subset_cap(line: &str) -> Option<String> {
     if let Some(pos) = lower.find(".head(") {
         let rest = &t[pos + 6..];
         let digits: String = rest.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(n) = digits.parse::<u64>() && n > 0 && n <= 500 {
+        if let Ok(n) = digits.parse::<u64>()
+            && n > 0
+            && n <= 500
+        {
             return Some(format!(".head({n})"));
         }
     }
@@ -293,7 +320,11 @@ mod tests {
 
     #[test]
     fn static_diff_scanner_flags_skips_dropped_assertions_and_small_caps() {
-        let g = Guardrails { protected_paths: vec![], cross_family_review: true, flag_sandbagging_diffs: true };
+        let g = Guardrails {
+            protected_paths: vec![],
+            cross_family_review: true,
+            flag_sandbagging_diffs: true,
+        };
         let clean = "@@ -1,3 +1,4 @@\n+def train():\n+    assert score > 0.9\n";
         assert!(g.check_diff_sandbagging(clean).is_empty());
 
@@ -317,8 +348,14 @@ mod tests {
     fn cross_family_review_switches_only_when_same_family_and_alternate_exists() {
         let all = |_: &str| true;
         let none = |_: &str| false;
-        assert_eq!(cross_family_backend(Adapter::Claude, "claude-code", all).map(|x| x.0), Some("codex-chatgpt"));
-        assert_eq!(cross_family_backend(Adapter::Codex, "codex-chatgpt", all).map(|x| x.0), Some("claude-code"));
+        assert_eq!(
+            cross_family_backend(Adapter::Claude, "claude-code", all).map(|x| x.0),
+            Some("codex-chatgpt")
+        );
+        assert_eq!(
+            cross_family_backend(Adapter::Codex, "codex-chatgpt", all).map(|x| x.0),
+            Some("claude-code")
+        );
         assert_eq!(cross_family_backend(Adapter::Claude, "codex-chatgpt", all), None);
         assert_eq!(cross_family_backend(Adapter::Codex, "claude-code", all), None);
         assert_eq!(cross_family_backend(Adapter::Claude, "claude-code", none), None);

@@ -1,7 +1,7 @@
 //! Offline differential coverage for whole-task accounting. Fixtures include paid failures, duplicates,
 //! unsettled usage, aggregate scopes, malformed counters, and counts beyond signed 64-bit integers.
 use ringo_cli::rt::{py::Num, pyjson, taskreport};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -34,7 +34,9 @@ fn fixtures() -> Vec<Value> {
     for status in ["ok", "error", "malformed", "fatal", "started", "admission_refused"] {
         for usage in [
             json!({"input":100,"cache_write":5,"cache_read":50,"output":10}),
-            json!({"input":5}), json!({}), json!({"input":-1,"output":true}),
+            json!({"input":5}),
+            json!({}),
+            json!({"input":-1,"output":true}),
             json!({"input":1.5,"cache_read":"10","output":3}),
             json!({"input":null,"output":0,"context_tokens":500}),
         ] {
@@ -49,7 +51,10 @@ fn fixtures() -> Vec<Value> {
 fn reports_match_python_on_accounting_edge_cases() {
     let cases = fixtures();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let mut child = Command::new(ringo_cli::python()).args(["-c", r#"
+    let mut child = Command::new(ringo_cli::python())
+        .args([
+            "-c",
+            r#"
 import json, sys
 sys.path.insert(0, sys.argv[1])
 import taskreport
@@ -60,8 +65,18 @@ for line in sys.stdin:
     except Exception as exc:
         result = {'err': [type(exc).__name__, str(exc)]}
     print(json.dumps(result), flush=True)
-"#]).arg(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let input = cases.iter().map(|v| format!("{}\n", pyjson::dumps(v))).collect::<String>();
+"#,
+        ])
+        .arg(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = cases
+        .iter()
+        .map(|v| format!("{}\n", pyjson::dumps(v)))
+        .collect::<String>();
     let mut stdin = child.stdin.take().unwrap();
     let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
     let output = child.wait_with_output().unwrap();
@@ -72,13 +87,24 @@ for line in sys.stdin:
     assert_eq!(lines.len(), cases.len());
     for (i, (case, expected)) in cases.iter().zip(lines).enumerate() {
         let result = taskreport::build(
-            case["records"].as_array().unwrap(), case.get("summary").and_then(Value::as_object),
-            case.get("blockers").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]),
-            case.get("final_state").and_then(Value::as_str).unwrap_or("unknown"), None,
-            case.get("max_tokens").and_then(Num::from_value), case.get("overshoot_calls").and_then(Value::as_i64),
-            None, None, None,
+            case["records"].as_array().unwrap(),
+            case.get("summary").and_then(Value::as_object),
+            case.get("blockers")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            case.get("final_state").and_then(Value::as_str).unwrap_or("unknown"),
+            None,
+            case.get("max_tokens").and_then(Num::from_value),
+            case.get("overshoot_calls").and_then(Value::as_i64),
+            None,
+            None,
+            None,
         );
-        let actual = match result { Ok(v) => json!({"ok":v}), Err(e) => json!({"err":[e.exc.name(), e.msg]}) };
+        let actual = match result {
+            Ok(v) => json!({"ok":v}),
+            Err(e) => json!({"err":[e.exc.name(), e.msg]}),
+        };
         assert_eq!(pyjson::dumps(&actual), expected, "fixture {i}: {}", pyjson::dumps(case));
     }
 }

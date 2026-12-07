@@ -30,7 +30,10 @@ pub fn split(s: &str) -> Vec<&str> {
 }
 
 fn line_break(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}')
+    matches!(
+        c,
+        '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
 /// `str.splitlines(keepends)`: every Python line boundary, `\r\n` as one.
@@ -44,10 +47,11 @@ pub fn splitlines(s: &str, keepends: bool) -> Vec<&str> {
         }
         let mut end = i + c.len_utf8();
         if c == '\r'
-            && let Some(&(j, '\n')) = it.peek() {
-                it.next();
-                end = j + 1;
-            }
+            && let Some(&(j, '\n')) = it.peek()
+        {
+            it.next();
+            end = j + 1;
+        }
         out.push(if keepends { &s[start..end] } else { &s[start..i] });
         start = end;
     }
@@ -89,7 +93,11 @@ pub fn slice(s: &str, a: usize, b: usize) -> &str {
 
 /// Python's `repr(str)` exactly: its quote choice, escapes, and `str.isprintable()` from Python's Unicode data.
 pub fn repr(s: &str) -> String {
-    let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
     let mut out = String::with_capacity(s.len() + 2);
     out.push(quote);
     for c in s.chars() {
@@ -125,7 +133,10 @@ fn table(src: &str) -> Vec<(u32, u32)> {
     src.split_ascii_whitespace()
         .map(|r| {
             let (a, b) = r.split_once('-').unwrap_or((r, r));
-            (u32::from_str_radix(a, 16).expect("hex"), u32::from_str_radix(b, 16).expect("hex"))
+            (
+                u32::from_str_radix(a, 16).expect("hex"),
+                u32::from_str_radix(b, 16).expect("hex"),
+            )
         })
         .collect()
 }
@@ -153,7 +164,15 @@ static UPPER_T: LazyLock<Vec<(u32, u32)>> = LazyLock::new(|| table(UPPER_TABLE))
 /// `str.upper()`: Rust's full case mapping, applied only to the code points Python's Unicode data maps (std may
 /// follow a newer Unicode version, which cases letters Python leaves as they are).
 pub fn upper(s: &str) -> String {
-    s.chars().flat_map(|c| if find(&UPPER_T, c).is_some() { c.to_uppercase().collect::<Vec<_>>() } else { vec![c] }).collect()
+    s.chars()
+        .flat_map(|c| {
+            if find(&UPPER_T, c).is_some() {
+                c.to_uppercase().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
 }
 
 /// re's `\w` for str patterns: `str.isalnum()` or `_`.
@@ -208,7 +227,11 @@ pub fn truthy(v: &Value) -> bool {
         Value::Bool(b) => *b,
         Value::Number(n) => {
             let t = n.as_str();
-            if is_float_text(t) { t.parse::<f64>() != Ok(0.0) } else { t.bytes().any(|b| b.is_ascii_digit() && b != b'0') }
+            if is_float_text(t) {
+                t.parse::<f64>() != Ok(0.0)
+            } else {
+                t.bytes().any(|b| b.is_ascii_digit() && b != b'0')
+            }
         }
         Value::String(s) => !s.is_empty(),
         Value::Array(a) => !a.is_empty(),
@@ -351,7 +374,11 @@ impl Num {
     pub fn from_value(v: &Value) -> Option<Num> {
         let Value::Number(n) = v else { return None };
         let s = n.as_str();
-        if is_float_text(s) { s.parse().ok().map(Num::Float) } else { s.parse().ok().map(Num::Int) }
+        if is_float_text(s) {
+            s.parse().ok().map(Num::Float)
+        } else {
+            s.parse().ok().map(Num::Int)
+        }
     }
 
     /// The JSON value json.dumps writes for it (an infinity as Infinity; NaN has no JSON value here: null).
@@ -405,7 +432,11 @@ impl Num {
 
     /// Python's `min(self, other)`: other only when it is smaller, so an int stays an int.
     pub fn min(self, other: Num) -> Num {
-        if other.py_cmp(self) == Some(Ordering::Less) { other } else { self }
+        if other.py_cmp(self) == Some(Ordering::Less) {
+            other
+        } else {
+            self
+        }
     }
 
     /// `k * self` (an int past 128 bits saturates).
@@ -497,7 +528,11 @@ pub fn float(text: &str) -> Result<f64> {
     if !ok || !t.is_ascii() {
         return Err(bad());
     }
-    t.chars().filter(|&c| c != '_').collect::<String>().parse().map_err(|_| bad())
+    t.chars()
+        .filter(|&c| c != '_')
+        .collect::<String>()
+        .parse()
+        .map_err(|_| bad())
 }
 
 /// `round(x, ndigits)` for a float: correctly rounded, ties to even.
@@ -523,9 +558,15 @@ pub fn decode_utf8(bytes: Vec<u8>) -> Result<String> {
         Error::new(
             Exc::UnicodeDecode,
             if end == start + 1 {
-                format!("'utf-8' codec can't decode byte 0x{:02x} in position {start}: {reason}", b[start])
+                format!(
+                    "'utf-8' codec can't decode byte 0x{:02x} in position {start}: {reason}",
+                    b[start]
+                )
             } else {
-                format!("'utf-8' codec can't decode bytes in position {start}-{}: {reason}", end - 1)
+                format!(
+                    "'utf-8' codec can't decode bytes in position {start}-{}: {reason}",
+                    end - 1
+                )
             },
         )
     })
@@ -533,12 +574,15 @@ pub fn decode_utf8(bytes: Vec<u8>) -> Result<String> {
 
 /// Text read in Python's universal-newlines mode: `\r\n` and `\r` become `\n`.
 pub fn universal_newlines(text: String) -> String {
-    if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text }
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Paths and files, POSIX: pathlib, os.path, os.replace and tempfile, with Python's normalisation and error texts
-
 
 /// A path's bytes.
 #[cfg(unix)]
@@ -573,7 +617,10 @@ pub fn pure_path(p: &[u8]) -> Vec<u8> {
     } else {
         b""
     };
-    let parts: Vec<&[u8]> = p.split(|&c| c == b'/').filter(|x| !x.is_empty() && *x != b".").collect();
+    let parts: Vec<&[u8]> = p
+        .split(|&c| c == b'/')
+        .filter(|x| !x.is_empty() && *x != b".")
+        .collect();
     let mut out = root.to_vec();
     out.extend(parts.join(&b'/'));
     if out.is_empty() {
@@ -615,7 +662,11 @@ pub fn path_name(p: &str) -> &str {
 
 /// `os.path.normpath` (lexical: `..` removes the part before it).
 pub fn normpath(p: &[u8]) -> Vec<u8> {
-    let initial = if p.starts_with(b"//") && !p.starts_with(b"///") { 2 } else { usize::from(p.starts_with(b"/")) };
+    let initial = if p.starts_with(b"//") && !p.starts_with(b"///") {
+        2
+    } else {
+        usize::from(p.starts_with(b"/"))
+    };
     let mut comps: Vec<&[u8]> = Vec::new();
     for comp in p.split(|&c| c == b'/') {
         if comp.is_empty() || comp == b"." {
@@ -653,10 +704,15 @@ pub fn abspath(p: &Path) -> Result<PathBuf> {
 #[cfg(unix)]
 pub fn realpath(p: &Path) -> Result<PathBuf> {
     let filename = bytes_of(p);
-    let split = |b: &[u8]| -> Vec<Option<Vec<u8>>> { b.split(|c| *c == b'/').rev().map(|p| Some(p.to_vec())).collect() };
+    let split =
+        |b: &[u8]| -> Vec<Option<Vec<u8>>> { b.split(|c| *c == b'/').rev().map(|p| Some(p.to_vec())).collect() };
     let mut rest = split(filename);
     let mut part_count = rest.len();
-    let mut path: Vec<u8> = if filename.starts_with(b"/") { b"/".to_vec() } else { bytes_of(&std::env::current_dir()?).to_vec() };
+    let mut path: Vec<u8> = if filename.starts_with(b"/") {
+        b"/".to_vec()
+    } else {
+        bytes_of(&std::env::current_dir()?).to_vec()
+    };
     let mut seen: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>> = std::collections::HashMap::new();
     while part_count > 0 {
         let Some(entry) = rest.pop() else { break };
@@ -757,7 +813,12 @@ pub fn mkdir(_: &Path, _mode: u32, _parents: bool, _exist_ok: bool) -> Result<()
 /// `os.replace(src, dst)` (and `Path.rename`): its OSError names both paths ("...: 'a' -> 'b'").
 pub fn replace(src: &Path, dst: &Path) -> Result<()> {
     std::fs::rename(src, dst).map_err(|e| {
-        Error::os(format!("{}: {} -> {}", os_error(&e, None), repr(&src.to_string_lossy()), repr(&dst.to_string_lossy())))
+        Error::os(format!(
+            "{}: {} -> {}",
+            os_error(&e, None),
+            repr(&src.to_string_lossy()),
+            repr(&dst.to_string_lossy())
+        ))
     })
 }
 
@@ -817,12 +878,20 @@ pub fn gettempdir() -> Result<PathBuf> {
     if let Some(dir) = DIR.get() {
         return Ok(dir.clone());
     }
-    let mut dirs: Vec<PathBuf> =
-        ["TMPDIR", "TEMP", "TMP"].iter().filter_map(std::env::var_os).filter(|v| !v.is_empty()).map(PathBuf::from).collect();
+    let mut dirs: Vec<PathBuf> = ["TMPDIR", "TEMP", "TMP"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .collect();
     dirs.extend(["/tmp", "/var/tmp", "/usr/tmp"].map(PathBuf::from));
     dirs.push(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     for dir in &dirs {
-        let dir = if dir.as_os_str() == "." { dir.clone() } else { abspath(dir)? };
+        let dir = if dir.as_os_str() == "." {
+            dir.clone()
+        } else {
+            abspath(dir)?
+        };
         for _ in 0..100 {
             let name = dir.join(candidate_name());
             let opened = std::fs::OpenOptions::new()
@@ -847,8 +916,14 @@ pub fn gettempdir() -> Result<PathBuf> {
             }
         }
     }
-    let list = dirs.iter().map(|d| repr(&d.to_string_lossy())).collect::<Vec<_>>().join(", ");
-    Err(Error::os(format!("[Errno 2] No usable temporary directory found in [{list}]")))
+    let list = dirs
+        .iter()
+        .map(|d| repr(&d.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(Error::os(format!(
+        "[Errno 2] No usable temporary directory found in [{list}]"
+    )))
 }
 
 /// `tempfile.mkdtemp(prefix=prefix)`: a new folder, mode 0700, in gettempdir.
@@ -879,8 +954,13 @@ pub fn mkstemp(prefix: &str, dir: &Path) -> Result<(std::fs::File, PathBuf)> {
     let dir = abspath(dir)?;
     for _ in 0..10_000 {
         let path = dir.join(format!("{prefix}{}", candidate_name()));
-        let opened =
-            std::fs::OpenOptions::new().read(true).write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).mode(0o600).open(&path);
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&path);
         match opened {
             Ok(f) => return Ok((f, path)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -908,7 +988,9 @@ pub fn rmtree(path: &Path) -> Result<()> {
     // changes modes (never through a symlink), and the removal itself is std's symlink-safe one.
     let mut stack = vec![path.to_path_buf()];
     while let Some(p) = stack.pop() {
-        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -930,7 +1012,9 @@ pub fn rmtree(path: &Path) -> Result<()> {
 /// itself if the path became one meanwhile (lchflags, lchmod); elsewhere Python checks, then follows, and so does this.
 #[cfg(unix)]
 fn reset_perms(p: &Path) {
-    let Ok(c) = std::ffi::CString::new(bytes_of(p)) else { return };
+    let Ok(c) = std::ffi::CString::new(bytes_of(p)) else {
+        return;
+    };
     // SAFETY: c is a valid NUL-terminated path for each call.
     unsafe {
         #[cfg(target_os = "macos")]
@@ -964,13 +1048,15 @@ fn strerror(code: i32) -> String {
         }
     }
     let text = std::io::Error::from_raw_os_error(code).to_string();
-    text.strip_suffix(&format!(" (os error {code})")).unwrap_or(&text).to_string()
+    text.strip_suffix(&format!(" (os error {code})"))
+        .unwrap_or(&text)
+        .to_string()
 }
 
 /// textwrap.TextWrapper(width, initial_indent, subsequent_indent).wrap(text) for text whose whitespace argparse
 /// has already collapsed to single spaces (break_long_words and break_on_hyphens on, as by default).
 pub mod textwrap {
-    use super::{is_word, decimal_digit, strip};
+    use super::{decimal_digit, is_word, strip};
 
     fn ws(c: char) -> bool {
         matches!(c, '\t' | '\n' | '\x0b' | '\x0c' | '\r' | ' ')
@@ -1018,7 +1104,8 @@ pub mod textwrap {
                 let mut e = p + 1;
                 loop {
                     let hyphen = at(e) == Some('-')
-                        && ((e >= 2 && lt(e - 2) && lt(e - 1)) || (e >= 3 && lt(e - 3) && at(e - 2) == Some('-') && lt(e - 1)))
+                        && ((e >= 2 && lt(e - 2) && lt(e - 1))
+                            || (e >= 3 && lt(e - 3) && at(e - 2) == Some('-') && lt(e - 1)))
                         && lt(e + 1)
                         && (lt(e + 2) || (at(e + 2) == Some('-') && lt(e + 3)));
                     if hyphen {
@@ -1051,7 +1138,11 @@ pub mod textwrap {
         while !chunks.is_empty() {
             let mut cur: Vec<String> = Vec::new();
             let mut cur_len: i64 = 0;
-            let indent = if lines.is_empty() { initial_indent } else { subsequent_indent };
+            let indent = if lines.is_empty() {
+                initial_indent
+            } else {
+                subsequent_indent
+            };
             let width = width - len(indent) as i64;
             if blank(chunks.last().expect("a chunk")) && !lines.is_empty() {
                 chunks.pop();
@@ -1302,7 +1393,16 @@ mod tests {
 
     #[test]
     fn round_is_pythons_round() {
-        for (x, want) in [(0.25, 0.2), (0.35, 0.3), (0.05, 0.1), (1.15, 1.1), (2.5, 2.5), (12.34, 12.3), (0.0, 0.0), (9.96, 10.0)] {
+        for (x, want) in [
+            (0.25, 0.2),
+            (0.35, 0.3),
+            (0.05, 0.1),
+            (1.15, 1.1),
+            (2.5, 2.5),
+            (12.34, 12.3),
+            (0.0, 0.0),
+            (9.96, 10.0),
+        ] {
             assert_eq!(round(x, 1), want, "{x}");
         }
         assert_eq!(round(0.0078125, 6), 0.007812);
@@ -1310,15 +1410,29 @@ mod tests {
 
     #[test]
     fn paths_normalise_as_pathlib_and_posixpath() {
-        for (raw, want) in [("a//b/./c/", "a/b/c"), ("//a", "//a"), ("///a", "/a"), ("", "."), ("./", "."), ("/", "/"), ("//", "//"),
-                            ("//a/./b/", "//a/b"), ("a/../b", "a/../b")] {
+        for (raw, want) in [
+            ("a//b/./c/", "a/b/c"),
+            ("//a", "//a"),
+            ("///a", "/a"),
+            ("", "."),
+            ("./", "."),
+            ("/", "/"),
+            ("//", "//"),
+            ("//a/./b/", "//a/b"),
+            ("a/../b", "a/../b"),
+        ] {
             assert_eq!(bytes_of(&path(Path::new(raw))), want.as_bytes(), "{raw}");
         }
         assert_eq!(normpath(b"/a/../../b/./c/.."), b"/b");
         assert_eq!(normpath(b"../a/.."), b"..");
         #[cfg(unix)]
         assert_eq!(bytes_of(&join(Path::new("."), "auth.json")), b"auth.json");
-        for (p, want) in [("auth.json", "."), ("/auth.json", "/"), ("//auth.json", "//"), ("a/b", "a")] {
+        for (p, want) in [
+            ("auth.json", "."),
+            ("/auth.json", "/"),
+            ("//auth.json", "//"),
+            ("a/b", "a"),
+        ] {
             assert_eq!(bytes_of(&parent(Path::new(p))), want.as_bytes(), "{p}");
         }
         assert_eq!(path_name("/usr/bin/"), "bin");

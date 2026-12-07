@@ -26,11 +26,7 @@ const STRIPPED_EXACT: &[&str] = &[
 pub fn overridden_env_vars<'a>(vars: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut found: Vec<String> = vars
         .into_iter()
-        .filter(|k| {
-            k.ends_with("API_KEY")
-                || k.ends_with("AUTH_TOKEN")
-                || STRIPPED_EXACT.contains(k)
-        })
+        .filter(|k| k.ends_with("API_KEY") || k.ends_with("AUTH_TOKEN") || STRIPPED_EXACT.contains(k))
         .map(str::to_string)
         .collect();
     found.sort();
@@ -50,11 +46,7 @@ pub fn parse_python_version(text: &str) -> Option<(u32, u32, u32)> {
 fn python_info() -> (String, Option<(u32, u32, u32)>) {
     let bin = ringo_cli::python();
     let label = bin.to_string_lossy().into_owned();
-    let out = Command::new(&bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .ok();
+    let out = Command::new(&bin).arg("--version").stdin(Stdio::null()).output().ok();
     let version = out.and_then(|o| {
         let combined = format!(
             "{} {}",
@@ -73,6 +65,7 @@ pub struct SubscriptionCheck {
     pub configured: bool,
     pub installed: bool,
     pub version: Option<String>,
+    pub compatibility: crate::updates::Compatibility,
     pub signed_in: Option<bool>,
     pub sign_in_detail: String,
     pub fix: Option<String>,
@@ -110,6 +103,7 @@ fn probe_one(agent: Agent, configured: bool, include_limits: bool) -> Subscripti
             configured,
             installed: false,
             version: None,
+            compatibility: crate::updates::compatibility(agent, None),
             signed_in: Some(false),
             sign_in_detail: "not installed".into(),
             fix: fix_for(agent, false, &SignIn::Unknown),
@@ -124,34 +118,33 @@ fn probe_one(agent: Agent, configured: bool, include_limits: bool) -> Subscripti
         SignIn::Unknown => (None, "status probe unsupported".into()),
     };
     let fix = fix_for(agent, true, &sign_in);
-    let plan_summary = if include_limits
-        && signed_in == Some(true)
-        && matches!(spec.adapter, Adapter::Claude | Adapter::Codex)
-    {
-        match ringo_cli::plan(agent, &program) {
-            Ok(plan) if !plan.windows.is_empty() => {
-                let parts: Vec<String> = plan
-                    .windows
-                    .iter()
-                    .map(|w| format!("{} {:.0}%", w.name, w.percent))
-                    .collect();
-                let prefix = if plan.name.is_empty() {
-                    String::new()
-                } else {
-                    format!("{} · ", plan.name)
-                };
-                Some(format!("{prefix}{}", parts.join(", ")))
+    let plan_summary =
+        if include_limits && signed_in == Some(true) && matches!(spec.adapter, Adapter::Claude | Adapter::Codex) {
+            match ringo_cli::plan(agent, &program) {
+                Ok(plan) if !plan.windows.is_empty() => {
+                    let parts: Vec<String> = plan
+                        .windows
+                        .iter()
+                        .map(|w| format!("{} {:.0}%", w.name, w.percent))
+                        .collect();
+                    let prefix = if plan.name.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} · ", plan.name)
+                    };
+                    Some(format!("{prefix}{}", parts.join(", ")))
+                }
+                _ => None,
             }
-            _ => None,
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     SubscriptionCheck {
         name: spec.name.clone(),
         company: spec.company.clone(),
         configured,
         installed: true,
+        compatibility: crate::updates::compatibility(agent, version.as_deref()),
         version,
         signed_in,
         sign_in_detail,
@@ -173,14 +166,9 @@ pub fn probe_subscriptions(configured: &[Agent], include_limits: bool) -> Vec<Su
     }
     let handles: Vec<_> = targets
         .into_iter()
-        .map(|(agent, is_cfg)| {
-            std::thread::spawn(move || probe_one(agent, is_cfg, include_limits))
-        })
+        .map(|(agent, is_cfg)| std::thread::spawn(move || probe_one(agent, is_cfg, include_limits)))
         .collect();
-    handles
-        .into_iter()
-        .filter_map(|h| h.join().ok())
-        .collect()
+    handles.into_iter().filter_map(|h| h.join().ok()).collect()
 }
 
 /// Whether `needle` is in `text` as a word of its own: "429" in "HTTP 429", not in "pid 14290".
@@ -197,8 +185,17 @@ fn has_word(text: &str, needle: &str) -> bool {
 pub fn failure_hint(agent: Agent, reason: &str, configured: &[Agent]) -> Option<String> {
     let lower = reason.to_ascii_lowercase();
     let any = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
-    if any(&["rate limit", "rate_limit", "usage limit", "quota", "too many requests", "limit reached", "overloaded", "capacity"])
-        || has_word(&lower, "429") {
+    if any(&[
+        "rate limit",
+        "rate_limit",
+        "usage limit",
+        "quota",
+        "too many requests",
+        "limit reached",
+        "overloaded",
+        "capacity",
+    ]) || has_word(&lower, "429")
+    {
         let others: Vec<String> = configured
             .iter()
             .filter(|a| **a != agent && a.spec().read)
@@ -214,8 +211,17 @@ pub fn failure_hint(agent: Agent, reason: &str, configured: &[Agent]) -> Option<
         };
         return Some(format!("{} hit a usage/rate limit — {switch}", agent.name()));
     }
-    if any(&["not logged in", "not signed in", "unauthorized", "authentication", "auth_error", "token expired",
-             "login required", "api key"]) || has_word(&lower, "401") {
+    if any(&[
+        "not logged in",
+        "not signed in",
+        "unauthorized",
+        "authentication",
+        "auth_error",
+        "token expired",
+        "login required",
+        "api key",
+    ]) || has_word(&lower, "401")
+    {
         let cmd = match agent.spec().adapter {
             Adapter::Codex => "codex login",
             Adapter::Claude => "claude auth login",
@@ -226,8 +232,18 @@ pub fn failure_hint(agent: Agent, reason: &str, configured: &[Agent]) -> Option<
             agent.name()
         ));
     }
-    if any(&["econnrefused", "enotfound", "etimedout", "econnreset", "eai_again", "getaddrinfo", "connection refused",
-             "could not resolve host", "network is unreachable", "dns error"]) {
+    if any(&[
+        "econnrefused",
+        "enotfound",
+        "etimedout",
+        "econnreset",
+        "eai_again",
+        "getaddrinfo",
+        "connection refused",
+        "could not resolve host",
+        "network is unreachable",
+        "dns error",
+    ]) {
         return Some(format!(
             "{} could not reach its service — check your network (and any VPN or proxy), then send the line again",
             agent.name()
@@ -236,9 +252,41 @@ pub fn failure_hint(agent: Agent, reason: &str, configured: &[Agent]) -> Option<
     None
 }
 
+fn runtime_commit(home: &Path) -> Option<String> {
+    let commit = if home.join(".git").exists() {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(home)
+            .args(["rev-parse", "HEAD"])
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())?;
+        String::from_utf8(out.stdout).ok()?
+    } else {
+        std::fs::read_to_string(home.join(".ringo-commit")).ok()?
+    };
+    let commit = commit.trim();
+    (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then(|| commit.to_string())
+}
+
+fn compatibility_line(check: &SubscriptionCheck) -> String {
+    let tested = check.compatibility.tested_versions;
+    let list = if tested.is_empty() {
+        "none recorded".into()
+    } else {
+        tested.join(", ")
+    };
+    format!(
+        "compatibility: {} (tested versions: {list})",
+        check.compatibility.status
+    )
+}
+
 /// Concise multi-line report for `/doctor` and `/status` inside the TUI shell (zero model calls).
 pub fn shell_report(configured: &[Agent], repo: &Path, git: bool) -> String {
     let checks = probe_subscriptions(configured, false);
+    let (home, source) = ringo_cli::runtime_home();
     let env_keys: Vec<String> = std::env::vars_os()
         .map(|(k, _)| k.to_string_lossy().into_owned())
         .collect();
@@ -246,10 +294,23 @@ pub fn shell_report(configured: &[Agent], repo: &Path, git: bool) -> String {
     let (py_bin, py_ver) = python_info();
     let commit = &ringo_cli::COMMIT[..ringo_cli::COMMIT.len().min(7)];
     let ver = env!("CARGO_PKG_VERSION");
-    let commit_tag = if commit.is_empty() { String::new() } else { format!(" ({commit})") };
+    let commit_tag = if commit.is_empty() {
+        String::new()
+    } else {
+        format!(" ({commit})")
+    };
 
     let mut out = Vec::new();
-    out.push(format!("  Ringo {ver}{commit_tag} · repo {} ({})", repo.display(), if git { "git + /undo" } else { "no git" }));
+    out.push(format!(
+        "  Ringo {ver}{commit_tag} · repo {} ({})",
+        repo.display(),
+        if git { "git + /undo" } else { "no git" }
+    ));
+    out.push(format!(
+        "  Runtime  {} ({source}, commit {})",
+        home.display(),
+        runtime_commit(&home).as_deref().unwrap_or("unknown")
+    ));
     match py_ver {
         Some((maj, min, pat)) if (maj, min) >= (3, 11) => {
             out.push(format!("  Python    ✓ {py_bin} ({maj}.{min}.{pat})"));
@@ -260,7 +321,9 @@ pub fn shell_report(configured: &[Agent], repo: &Path, git: bool) -> String {
             ));
         }
         None => {
-            out.push(format!("  Python    ⚠ {py_bin} not found — pipelines need Python 3.11+"));
+            out.push(format!(
+                "  Python    ⚠ {py_bin} not found — pipelines need Python 3.11+"
+            ));
         }
     }
     if overrides.is_empty() {
@@ -281,7 +344,11 @@ pub fn shell_report(configured: &[Agent], repo: &Path, git: bool) -> String {
         };
         let ver_str = c.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
         let tag = if c.configured { "" } else { " [detected, not in /setup]" };
-        out.push(format!("    {mark} {:<pad$}{ver_str}  {}{tag}", c.name, c.sign_in_detail));
+        out.push(format!(
+            "    {mark} {:<pad$}{ver_str}  {}{tag}",
+            c.name, c.sign_in_detail
+        ));
+        out.push(format!("      {}", compatibility_line(c)));
         if let Some(fix) = &c.fix {
             out.push(format!("      fix: {fix}"));
         }
@@ -319,6 +386,8 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
     }
     let configured = ringo_cli::configured_agents().unwrap_or_default();
     let checks = probe_subscriptions(&configured, include_limits);
+    let (home, home_source) = ringo_cli::runtime_home();
+    let home_commit = runtime_commit(&home);
     let env_keys: Vec<String> = std::env::vars_os()
         .map(|(k, _)| k.to_string_lossy().into_owned())
         .collect();
@@ -330,7 +399,9 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
         .get("auto_update")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let has_problem = checks.iter().any(|c| c.configured && (!c.installed || c.signed_in == Some(false)));
+    let has_problem = checks
+        .iter()
+        .any(|c| c.configured && (!c.installed || c.signed_in == Some(false)));
     let all_ok = !has_problem && py_ok;
 
     if json_out {
@@ -338,7 +409,9 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
             "ringo": {
                 "version": env!("CARGO_PKG_VERSION"),
                 "commit": commit,
-                "home": ringo_cli::ringo_home().display().to_string(),
+                "home": home.display().to_string(),
+                "home_source": home_source,
+                "home_commit": home_commit,
                 "auto_update": auto_update,
                 "releases_active": crate::updates::releases_on(),
             },
@@ -359,16 +432,34 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
     }
 
     let t = Theme::load();
-    let commit_tag = if commit.is_empty() { String::new() } else { format!(" ({commit})") };
+    let commit_tag = if commit.is_empty() {
+        String::new()
+    } else {
+        format!(" ({commit})")
+    };
     println!(
         "{}",
         t.paint(
             t.title,
-            &format!("Ringo {} {commit_tag} — Subscription & CLI Health", env!("CARGO_PKG_VERSION"))
+            &format!(
+                "Ringo {} {commit_tag} — Subscription & CLI Health",
+                env!("CARGO_PKG_VERSION")
+            )
         )
     );
-    println!("  Home:       {}", ringo_cli::ringo_home().display());
-    println!("  Auto-update: {}", if auto_update { "on (agent package managers)" } else { "off (`ringo update --auto on` to enable)" });
+    println!(
+        "  Runtime:    {} ({home_source}, commit {})",
+        home.display(),
+        home_commit.as_deref().unwrap_or("unknown")
+    );
+    println!(
+        "  Auto-update: {}",
+        if auto_update {
+            "on (tested, version-pinned agent updates)"
+        } else {
+            "off (`ringo update --auto on` to enable)"
+        }
+    );
     match py_ver {
         Some((maj, min, pat)) if py_ok => {
             println!("  Python:     {} {py_bin} ({maj}.{min}.{pat})", t.paint(t.ok, "✓"));
@@ -401,7 +492,10 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
 
     println!("\nConnected Subscriptions:");
     if checks.is_empty() {
-        println!("  {} No agents configured yet. Run `ringo setup` to connect Claude Code or Codex.", t.paint(t.warn, "⚠"));
+        println!(
+            "  {} No agents configured yet. Run `ringo setup` to connect Claude Code or Codex.",
+            t.paint(t.warn, "⚠")
+        );
     } else {
         let pad = checks.iter().map(|c| c.name.len()).max().unwrap_or(6).max(6);
         for c in &checks {
@@ -411,8 +505,13 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
                 _ => t.paint(t.fail, "✗"),
             };
             let ver = c.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
-            let tag = if c.configured { "" } else { " (detected, not yet in `ringo setup`)" };
+            let tag = if c.configured {
+                ""
+            } else {
+                " (detected, not yet in `ringo setup`)"
+            };
             println!("  {mark} {:<pad$}{ver}  {}{tag}", c.name, c.sign_in_detail);
+            println!("      {}", compatibility_line(c));
             if let Some(plan) = &c.plan_summary {
                 println!("      plan: {plan}");
             }
@@ -456,6 +555,17 @@ mod tests {
     }
 
     #[test]
+    fn runtime_commit_reads_the_bundle_identity() {
+        let dir = std::env::temp_dir().join(ringo_cli::task::request_id());
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(runtime_commit(&dir), None);
+        let id = "0123456789abcdef".repeat(2) + "01234567";
+        std::fs::write(dir.join(".ringo-commit"), format!("{id}\n")).unwrap();
+        assert_eq!(runtime_commit(&dir), Some(id));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn parses_python_versions() {
         assert_eq!(parse_python_version("Python 3.14.7\n"), Some((3, 14, 7)));
         assert_eq!(parse_python_version("Python 3.9.6"), Some((3, 9, 6)));
@@ -475,7 +585,10 @@ mod tests {
         assert!(auth.contains("codex login") && auth.contains("/doctor"), "{auth}");
 
         assert!(failure_hint(claude, "syntax error in user code", &both).is_none());
-        assert!(!rl.contains("hint:") && !auth.contains("hint:"), "the shell adds the label: {rl} / {auth}");
+        assert!(
+            !rl.contains("hint:") && !auth.contains("hint:"),
+            "the shell adds the label: {rl} / {auth}"
+        );
         // a number inside another is not a status code
         assert!(failure_hint(claude, "exit 1: worker pid 14290 crashed", &both).is_none());
         assert!(failure_hint(claude, "exit 1: line 4011 is bad", &both).is_none());
