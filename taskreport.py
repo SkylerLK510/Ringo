@@ -229,7 +229,6 @@ def build(records, summary=None, blockers=(), final_state='unknown', trace=None,
     for row in rows:
         by_status.setdefault(row['status'], []).append(row)
     statuses = {status: _ledger(group)[0] for status, group in sorted(by_status.items())}
-    paid_rows = [row for row in rows if row['status'] in PAID]
 
     def _has_tokens(rec):
         usage = rec.get('usage')

@@ -47,6 +47,21 @@ checkout, set `RINGO_HOME` to its new absolute path.
 - **Build failure:** update to stable Rust, check that Cargo and git are on your
   `PATH`, and include the compiler error when [reporting a problem](https://github.com/SkylerLK510/Ringo/issues/new/choose).
 
+## Use a prebuilt binary
+
+On macOS (Apple silicon) or Linux (x86-64), the installer in the
+[project README](../README.md#quick-start) is the simplest route. It downloads the
+latest release, verifies its SHA-256, puts `ringo` in `~/.local/bin` and its runtime
+in `~/.local/share/ringo`, and that copy keeps itself up to date.
+
+To install by hand (for example on Windows), download your platform's archive from
+the [latest GitHub release](https://github.com/SkylerLK510/Ringo/releases/tag/latest)
+and verify its SHA-256 against the release's `SHA256SUMS.txt`. Extract the whole
+archive, not just the binary: it also holds the prompts, plans and Python runtime,
+and a prebuilt `ringo` finds them beside itself, so no source checkout or `RINGO_HOME`
+is needed. Install Python and sign in to an agent as described above. This route
+skips the Rust build. `ringo --version` shows which release commit you have.
+
 ## Use the Python CLI
 
 The Python runtime uses only the standard library. You need:

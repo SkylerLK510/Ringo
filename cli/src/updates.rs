@@ -3,8 +3,9 @@
 //! this terminal; with `/update auto on` the shell runs package-manager updates (Homebrew, npm, `claude update`) by
 //! itself when it opens. No model call is made. RINGO_NO_UPDATE_CHECK=1 turns the release lookup off.
 //!
-//! Ringo updates itself too (`update_ringo`): the published release is staged in the background for this
-//! binary is, and the shell says `/restart` applies it.
+//! Ringo also stages its own updates (`update_ringo`). It prefers a SHA-256-verified prebuilt release archive and
+//! falls back to building that release's commit in an isolated worktree. In the shell, `/restart` applies the
+//! staged update.
 
 use ringo_cli::Agent;
 use sha2::{Digest, Sha256};
