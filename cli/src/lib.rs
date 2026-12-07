@@ -14,6 +14,7 @@ pub mod gateway;
 pub mod guardrails;
 pub mod imports;
 pub mod limits;
+pub mod mcp;
 pub mod parse;
 pub mod routing;
 pub mod rt;
@@ -43,6 +44,14 @@ const LOG_LINES: usize = 2000; // per job in memory; the full stream is on disk
 /// Fallback between-turn handoff ceiling when an agent's fixed base is not yet measured (see `Session::handoff`).
 /// Set high enough (160k) not to prematurely dumb down 200k-1M frontier models; adaptive + idle compaction runs by default.
 pub const HANDOFF_AT: u64 = 160_000;
+/// Claude `--allowedTools` names for the built-in polylogue peer bridge (server id has a hyphen).
+const POLYLOGUE_ALLOWED_TOOLS: &[&str] = &[
+    "mcp__deepiri-polylogue__polylogue_turn_aware",
+    "mcp__deepiri-polylogue__polylogue_bridge_send",
+    "mcp__deepiri-polylogue__polylogue_peers",
+    "mcp__deepiri-polylogue__polylogue_bridge_inbox",
+    "mcp__deepiri-polylogue__polylogue_sync_pack",
+];
 /// The last line of a raw `events.jsonl` that reached `framing::MAX_EVENTS_LOG`: nothing after it was logged.
 const EVENTS_LOG_MARKER: &str = r#"{"ringo":"events.jsonl reached its size cap; later events were not logged"}"#;
 
@@ -1151,6 +1160,8 @@ pub struct Session {
     configured_mcps: Vec<String>,
     /// Whether Resume or Fresh decisions are observed (`decision_ledger`); off only for a matched check without them.
     pub observe_decisions: bool,
+    /// MCP servers loaded for this session (project / Cursor / Ringo configs + built-in polylogue when present).
+    pub mcp: mcp::Manager,
 }
 
 /// `RINGO_PROMPT_MAX_BYTES`: unset or empty is no ceiling; a positive whole number of bytes is the ceiling; anything
@@ -1541,7 +1552,6 @@ pub fn runtime_dir_in(home: &Path) -> PathBuf {
         home
     }
 }
-
 
 /// The commit this binary was built from; empty for a build outside git.
 pub const COMMIT: &str = env!("RINGO_COMMIT");
@@ -1946,6 +1956,13 @@ impl Session {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".codex"));
         let configured_mcps = base_prompt::discover_configured_mcps(&home, &codex_home, &repo);
+        let ringo_checkout = ringo_home();
+        let mcp = if cfg!(test) {
+            // Unit tests stay offline and do not spawn MCP servers from the owner's machine.
+            mcp::Manager::empty(&repo)
+        } else {
+            mcp::Manager::load(&repo, &home, &resolved(root), &ringo_checkout)
+        };
         Ok(Session {
             repo,
             git: project.is_some(),
@@ -1966,7 +1983,7 @@ impl Session {
             backend: "codex-chatgpt".into(),
             models: HashMap::new(),
             thread_models: HashMap::new(),
-            ringo_home: ringo_home(),
+            ringo_home: ringo_checkout,
             pipeline: None,
             programs,
             hold: None,
@@ -2021,6 +2038,7 @@ impl Session {
             last_base_parts: HashMap::new(),
             configured_mcps,
             observe_decisions: true,
+            mcp,
         })
     }
 
@@ -2697,6 +2715,42 @@ impl Session {
             .collect()
     }
 
+    /// Claude `--mcp-config` blob: optional ask-server plus deepiri-polylogue when configured.
+    fn peer_mcp_config(&self, agent: Agent, others: &[Agent], can_ask: bool, dir: &Path) -> serde_json::Value {
+        let mut servers = serde_json::Map::new();
+        if can_ask {
+            let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
+            args.extend(others.iter().map(|a| a.name().to_string()));
+            servers.insert("ringo".into(), serde_json::json!({"command": self.asker, "args": args}));
+        }
+        if let Some(cfg) = self.mcp.launch_for_agent(mcp::POLYLOGUE_SERVER, agent.name()) {
+            let mut entry = serde_json::json!({
+                "command": cfg.command,
+                "args": cfg.args,
+            });
+            if !cfg.env.is_empty() {
+                entry["env"] = serde_json::json!(cfg.env);
+            }
+            servers.insert(mcp::POLYLOGUE_SERVER.into(), entry);
+        }
+        serde_json::json!({ "mcpServers": servers })
+    }
+
+    /// `/mcp` listing for the shell.
+    pub fn mcp_status(&self) -> String {
+        self.mcp.status_text()
+    }
+
+    /// `/mcp connect NAME`: owner approval + start with request timeouts.
+    pub fn mcp_connect(&self, name: &str) -> Result<String, String> {
+        self.mcp.approve_and_connect(name.trim())
+    }
+
+    /// `/message @agent TEXT` via polylogue bridge.
+    pub fn mcp_message(&self, from: Agent, to: &str, text: &str) -> Result<String, String> {
+        self.mcp.bridge_send(from.name(), to, text)
+    }
+
     /// Starts what the running turns have asked of other agents since the last look (`serve_asks` wrote each ask
     /// into its turn's folder). The agent asked takes a turn of its own, in read mode whatever the session's and
     /// without the means to ask in its turn; its reply is the answer (`end_with`). An ask that cannot be served is
@@ -3308,6 +3362,8 @@ impl Session {
         if !ws_in_prefix && let Some(ctx) = &ws_ctx {
             sent.push_str(ctx);
         }
+        // Peer journals / inbox are NOT auto-injected into every turn (keeps context small).
+        // Agents reach peers on demand via MCP tools after `/mcp connect`, or the owner uses `/message`.
         if prompt.trim() != "/compact" && !self.turn_policy.instruction.is_empty() {
             sent = format!("{}\n\n{sent}", self.turn_policy.instruction);
         }
