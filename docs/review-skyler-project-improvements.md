@@ -12,7 +12,7 @@
 
 Ringo’s **Rust shell + Python parity runtime** is production-minded on security and testing culture, but **layout, naming, and integration seams** lag the feature velocity of December merges. The highest-leverage follow-ups are:
 
-1. **Land layout + MCP peer plane** (#129 + split PRs) instead of leaving #121–#124 closed without equivalent behavior on `main`.
+1. **Land layout + agent↔agent messaging** (#129 + split PRs) instead of leaving #121–#124 closed without equivalent behavior on `main`. **Polylogue as a vendor is optional; peer messaging (MCP or equivalent) is not.**
 2. **Fix the Rust gate compile gap** (`cargo test --tests` vs fmt/clippy) so parity tests cannot silently rot.
 3. **Accept forward fixes #131–#133** for regressions introduced across #125–#127.
 4. **Treat `examples/` and `local_worker/` as product surface**, not accidental folders.
