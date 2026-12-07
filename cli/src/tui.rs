@@ -5451,7 +5451,9 @@ impl App {
                     }
                     None => self.main,
                 };
-                let wf = crate::workflows::find(&self.s.repo, &self.s.home, &name)?;
+                let wf = crate::workflows::find(&self.s.repo, &self.s.home, &name).ok_or_else(|| {
+                    format!("no workflow '{name}' found; run /use to list discovered Claude and Codex workflows")
+                })?;
                 let prompt = crate::workflows::render_prompt(&wf, &task)?;
                 return self.talk(agent, prompt, line.to_string());
             }
