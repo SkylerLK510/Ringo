@@ -1664,7 +1664,13 @@ impl Parser {
     fn agy(&mut self, e: &Value) -> Vec<Note> {
         let mut notes = Vec::new();
         match s(e, "event") {
-            "init" => notes.push(Note::Session(s(e, "conversation_id").to_string())),
+            "init" => {
+                notes.push(Note::Session(s(e, "conversation_id").to_string()));
+                let model = s(e, "model");
+                if !model.is_empty() {
+                    notes.push(Note::Model(model.to_string()));
+                }
+            }
             "step_update" => {
                 let step = e.get("step_update").unwrap_or(&NULL);
                 let (state, tool) = (s(step, "state"), s(step, "tool_name"));
@@ -1699,6 +1705,16 @@ impl Parser {
                             .unwrap_or("");
                         notes.push(Note::Step(format!("{FAILED}{tool} refused: {}", short(why, 160))));
                     }
+                    ("thought" | "thinking" | "reasoning", "ACTIVE") => {
+                        let thought = ["text_delta", "thinking", "thought", "text"]
+                            .iter()
+                            .find_map(|k| step.get(*k).and_then(Value::as_str).filter(|t| !t.trim().is_empty()));
+                        let text = match thought {
+                            Some(t) => format!("thinking: {}", short(t.trim(), 70)),
+                            None => "thinking".into(),
+                        };
+                        notes.push(Note::Activity { node: None, text });
+                    }
                     ("agent_response", "ACTIVE") => {
                         notes.push(Note::Activity {
                             node: None,
@@ -1710,12 +1726,17 @@ impl Parser {
                     }
                     ("agent_response", "DONE") => {
                         // A model call's own count, as agy reports it per step (the other adapters report theirs
-                        // live too): the running turn's total for the live row, and the call. Without it a running
-                        // agy turn showed no count at all until it ended. Summed, the calls are the turn's own
-                        // total: in 24 real agy turns (2026-11-14) they matched the final result on a fresh
-                        // conversation, and what it added on a resumed one.
+                        // live too): the running turn's total for the live row, the call, and the call's context
+                        // size (input + cache_read) so the context gauge, fixed-base measurement and adaptive
+                        // compaction work for agy turns too.
                         if let Some(usage) = step.get("usage") {
-                            self.total.add(agy_tokens(usage));
+                            let step_tokens = agy_tokens(usage);
+                            let ctx = step_tokens.input + step_tokens.cache_read;
+                            if ctx > 0 {
+                                notes.push(Note::Context(ctx));
+                                notes.push(Note::CallInput(ctx));
+                            }
+                            self.total.add(step_tokens);
                             notes.push(Note::Call);
                             notes.push(Note::Live(self.total));
                         }
@@ -1726,6 +1747,10 @@ impl Parser {
             "result" => {
                 self.completed += 1;
                 let r = e.get("result").unwrap_or(&NULL);
+                let model = s(r, "model");
+                if !model.is_empty() {
+                    notes.push(Note::Model(model.to_string()));
+                }
                 let usage = r.get("usage").unwrap_or(&NULL);
                 if ["input_tokens", "output_tokens"]
                     .iter()
@@ -1856,7 +1881,12 @@ pub fn is_unresumable_session_error(text: &str) -> bool {
     {
         return true;
     }
-    if lower.contains("thread/resume failed") || lower.contains("no rollout") {
+    if lower.contains("thread/resume failed")
+        || lower.contains("no rollout")
+        || lower.contains("conversation not found")
+        || lower.contains("invalid conversation")
+        || lower.contains("unknown conversation")
+    {
         return true;
     }
     false
@@ -2774,6 +2804,25 @@ mod tests {
         r#"{"event":"step_update","step_update":{"conversation_id":"bb23","step_index":9,"state":"ACTIVE","step_type":"agent_response","text_delta":"Fixed"}}"#,
         r#"{"event":"result","result":{"conversation_id":"bb23","status":"SUCCESS","response":"Fixed calc.py.","duration_seconds":12.1,"num_turns":1,"usage":{"input_tokens":37365,"output_tokens":827,"thinking_tokens":481,"cache_read_tokens":0,"total_tokens":38192}}}"#,
     ];
+
+    #[test]
+    fn agy_init_and_result_report_model_when_present() {
+        let init = r#"{"event":"init","conversation_id":"bb23","model":"gemini-4-neon"}"#;
+        let thought = r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"thought","text_delta":"Checking routing logic"}}"#;
+        let step_done = r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","usage":{"input_tokens":4000,"cache_read_tokens":2000,"output_tokens":100}}}"#;
+        let result = r#"{"event":"result","result":{"conversation_id":"bb23","model":"gemini-4-neon-high","status":"SUCCESS","response":"ok","usage":{"input_tokens":4000,"cache_read_tokens":2000,"output_tokens":100}}}"#;
+        let (p, notes) = run(Style::Agy, &[init, thought, step_done, result]);
+        assert_eq!(p.finish(), Ok(()));
+        assert!(notes.contains(&Note::Model("gemini-4-neon".into())));
+        assert!(notes.contains(&Note::Model("gemini-4-neon-high".into())));
+        assert!(notes.contains(&Note::Activity {
+            node: None,
+            text: "thinking: Checking routing logic".into()
+        }));
+        assert!(notes.contains(&Note::Context(6000)));
+        assert!(notes.contains(&Note::CallInput(6000)));
+        assert!(is_unresumable_session_error("agy ended with ERROR: conversation not found"));
+    }
 
     #[test]
     fn agy_turn() {

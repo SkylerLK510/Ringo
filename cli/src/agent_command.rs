@@ -615,10 +615,23 @@ impl Session {
                 if !edits {
                     cmd.arg("--add-dir").arg(dir);
                 }
-                // agy's default model has low, medium and high only: given xhigh, every turn failed at once (agy
-                // 1.4.12, gemini-3.8-flash; still true on 1.5.8). ceiling: a model of agy's that has xhigh still gets high.
-                if let Some(effort) = self.tier.effort() {
-                    cmd.args(["--effort", if effort == "xhigh" { "high" } else { effort }]);
+                let resolved_model = chosen_model.map(resolve_agy_model);
+                if let Some(model) = resolved_model {
+                    cmd.args(["--model", model]);
+                }
+                // agy's older default model (gemini-3.8-flash) has low, medium and high only: given xhigh, every
+                // turn failed at once (agy 1.4.12 / 1.5.8). Gemini 4 models (gemini-4-neon, gemini-4-carbon, etc.)
+                // support xhigh, while model IDs that already carry an effort suffix (-low/-medium/-high/-xhigh)
+                // select effort on their own and skip --effort.
+                if let Some(effort) = self.tier.effort()
+                    && !resolved_model.is_some_and(agy_model_has_effort)
+                {
+                    let effort = if effort == "xhigh" && !agy_supports_xhigh(resolved_model) {
+                        "high"
+                    } else {
+                        effort
+                    };
+                    cmd.args(["--effort", effort]);
                 }
                 if let Some(conversation) = resume {
                     cmd.args(["--conversation", conversation]);

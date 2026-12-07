@@ -743,6 +743,16 @@ fn listed(names: &[&str]) -> String {
 
 /// The names Claude Code takes for its models whatever the plan (its `--model` aliases); it has no list to read.
 const CLAUDE_MODELS: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
+/// Gemini 4 and Antigravity model IDs `agy --model` takes (fallback list when `agy models` has not been read yet).
+const AGY_MODELS: [(&str, &str); 5] = [
+    ("gemini-4-neon", "Gemini 4 Neon · balanced frontier reasoning (supports xhigh)"),
+    ("gemini-4-carbon", "Gemini 4 Carbon · deepest long-horizon reasoning (supports xhigh)"),
+    ("gemini-4-hydrogen", "Gemini 4 Hydrogen · fast everyday execution"),
+    ("gemini-4-argon", "Gemini 4 Argon · earlier Gemini 4 tier"),
+    ("gemini-3.8-flash", "Gemini 3.8 Flash · previous generation"),
+];
+/// Shorthand Gemini 4 aliases Ringo resolves to `gemini-4-*` for `agy --model`.
+const AGY_ALIASES: [&str; 4] = ["neon", "carbon", "hydrogen", "argon"];
 
 /// An agent's list of models being read (/model), off the shell's own thread.
 type Listing = std::thread::JoinHandle<Result<Vec<ringo_cli::Model>, String>>;
@@ -2673,8 +2683,12 @@ struct App {
     plans: Vec<(bool, std::thread::JoinHandle<PlanRead>)>,
     /// /model's read of the models an agent's plan offers, under way (see `ringo_cli::models`).
     listing: Option<(Agent, Listing, bool)>,
+    /// Background `agy models` read so Antigravity's live plan catalog loads alongside Codex's.
+    agy_listing: Option<(Agent, Listing, bool)>,
     /// The models Codex's plan offers, as last read: /model's list to pick from. `asked`: read once for that list.
     offered: Vec<ringo_cli::Model>,
+    /// The models Antigravity (`agy models`) offers, when read.
+    agy_offered: Vec<ringo_cli::Model>,
     asked_models: bool,
     /// Each plan's limits as last read, and when the last read began (None: never, as in tests).
     limits: Vec<(Agent, ringo_cli::Plan)>,
@@ -2839,7 +2853,9 @@ impl App {
             doctor_job: None,
             plans: Vec::new(),
             listing: None,
+            agy_listing: None,
             offered: Vec::new(),
+            agy_offered: Vec::new(),
             asked_models: false,
             limits: Vec::new(),
             limits_at: None,
@@ -4417,29 +4433,42 @@ impl App {
         self.plans.is_empty()
     }
 
-    /// The models an agent's turns can be given, for /model's list: Claude Code's aliases, or what Codex's plan
-    /// offered when last read, each with what to say of it; `default` first.
+    /// The models an agent's turns can be given, for /model's list: Claude Code's aliases, Antigravity's Gemini 4
+    /// roster (or what `agy models` returned), or what Codex's plan offered when last read, each with what to say of
+    /// it; `default` first.
     fn models_of(&self, agent: Agent) -> Vec<(String, String)> {
-        let mut models: Vec<(String, String)> = match agent.spec().adapter {
-            ringo_cli::Adapter::Claude => CLAUDE_MODELS.iter().map(|m| (m.to_string(), String::new())).collect(),
-            _ => self
-                .offered
-                .iter()
+        let fmt_offered = |list: &[ringo_cli::Model]| -> Vec<(String, String)> {
+            list.iter()
                 .map(|m| {
                     (
                         m.name.clone(),
-                        match m.default {
-                            true => format!("its default · {}", m.what),
-                            false => m.what.clone(),
+                        match (m.default, m.what.is_empty()) {
+                            (true, true) => "its default".into(),
+                            (true, false) => format!("its default · {}", m.what),
+                            (false, _) => m.what.clone(),
                         },
                     )
                 })
+                .collect()
+        };
+        let mut models: Vec<(String, String)> = match agent.spec().adapter {
+            ringo_cli::Adapter::Claude => CLAUDE_MODELS.iter().map(|m| (m.to_string(), String::new())).collect(),
+            ringo_cli::Adapter::Agy if !self.agy_offered.is_empty() => fmt_offered(&self.agy_offered),
+            ringo_cli::Adapter::Agy => AGY_MODELS
+                .iter()
+                .map(|(m, what)| ((*m).to_string(), (*what).to_string()))
                 .collect(),
+            _ => fmt_offered(&self.offered),
         };
         models.insert(0, ("default".into(), "its own default".into()));
         let now = self.s.models.get(&agent).map_or("default", String::as_str);
+        let resolved_now = if agent.spec().adapter == ringo_cli::Adapter::Agy {
+            ringo_cli::resolve_agy_model(now)
+        } else {
+            now
+        };
         for (name, what) in &mut models {
-            if name == now {
+            if name == now || name == resolved_now {
                 *what = if what.is_empty() {
                     "← now".into()
                 } else {
@@ -4450,10 +4479,11 @@ impl App {
         models
     }
 
-    /// The agent a model named alone is for (`/model opus`): the one it belongs to by its name, the agent the owner
-    /// talks to before any other; `default`, or a name Ringo cannot place, is for the agent the owner talks to.
+    /// The agent a model named alone is for (`/model opus`, `/model neon`): the one it belongs to by its name, the
+    /// agent the owner talks to before any other; `default`, or a name Ringo cannot place, is for the agent the
+    /// owner talks to.
     fn model_owner(&self, model: &str) -> Result<Agent, String> {
-        use ringo_cli::Adapter::{Claude, Codex};
+        use ringo_cli::Adapter::{Agy, Claude, Codex};
         let takers: Vec<Agent> = self
             .agents
             .iter()
@@ -4467,6 +4497,13 @@ impl App {
         };
         let kind = match model {
             m if CLAUDE_MODELS.contains(&m) || m.starts_with("claude") => Some(Claude),
+            m if AGY_ALIASES.contains(&m)
+                || m.starts_with("gemini-")
+                || AGY_MODELS.iter().any(|(name, _)| *name == m)
+                || self.agy_offered.iter().any(|o| o.name == m) =>
+            {
+                Some(Agy)
+            }
             m if self.offered.iter().any(|o| o.name == m) || m.starts_with("gpt") || m.starts_with("codex") => {
                 Some(Codex)
             }
@@ -4476,7 +4513,12 @@ impl App {
             (_, []) => Err("no agent set up here takes a model from Ringo".into()),
             (Some(adapter), _) => first(adapter).ok_or(format!(
                 "{model} is a model for {}, which is not set up here; /setup adds it",
-                if adapter == Claude { "claude" } else { "codex" }
+                match adapter {
+                    Claude => "claude",
+                    Codex => "codex",
+                    Agy => "agy",
+                    _ => "its agent",
+                }
             )),
             (None, _) if takers.contains(&self.main) => Ok(self.main),
             (None, [only]) => Ok(*only),
@@ -4544,7 +4586,7 @@ impl App {
         entries
     }
 
-    /// Reads what Codex's plan offers, once and unseen, when /model is being typed: its list needs the names.
+    /// Reads what Codex's and Antigravity's plans offer, once and unseen, when /model is being typed.
     fn want_models(&mut self) {
         if self.asked_models || self.listing.is_some() || !self.input.starts_with(&['/', 'm', 'o', 'd', 'e', 'l']) {
             return;
@@ -4554,6 +4596,11 @@ impl App {
             .iter()
             .copied()
             .find(|a| a.spec().adapter == ringo_cli::Adapter::Codex && self.s.installed(*a));
+        let agy = self
+            .agents
+            .iter()
+            .copied()
+            .find(|a| a.spec().adapter == ringo_cli::Adapter::Agy && self.s.installed(*a));
         self.asked_models = true;
         if let Some(agent) = codex {
             let program = self.s.program(agent);
@@ -4563,23 +4610,46 @@ impl App {
                 false,
             ));
         }
+        if let Some(agent) = agy
+            && self.agy_listing.is_none()
+        {
+            let program = self.s.program(agent);
+            self.agy_listing = Some((
+                agent,
+                std::thread::spawn(move || ringo_cli::models(agent, &program)),
+                false,
+            ));
+        }
     }
 
     /// /model's list of an agent's models, once it has answered.
     fn models_done(&mut self) -> bool {
-        let Some((agent, read, said)) = self.listing.take_if(|(_, read, _)| read.is_finished()) else {
-            return false;
-        };
-        let read = read.join().unwrap_or_else(|_| Err("the read stopped".into()));
-        if let Ok(models) = &read
-            && !models.is_empty()
-        {
-            self.offered = models.clone();
+        let mut changed = false;
+        if let Some((agent, read, said)) = self.listing.take_if(|(_, read, _)| read.is_finished()) {
+            let read = read.join().unwrap_or_else(|_| Err("the read stopped".into()));
+            if let Ok(models) = &read
+                && !models.is_empty()
+            {
+                self.offered = models.clone();
+            }
+            if said {
+                self.say_models(agent, read);
+            }
+            changed = true;
         }
-        if said {
-            self.say_models(agent, read); // else it was read for the list under the input, which shows it
+        if let Some((agent, read, said)) = self.agy_listing.take_if(|(_, read, _)| read.is_finished()) {
+            let read = read.join().unwrap_or_else(|_| Err("the read stopped".into()));
+            if let Ok(models) = &read
+                && !models.is_empty()
+            {
+                self.agy_offered = models.clone();
+            }
+            if said {
+                self.say_models(agent, read);
+            }
+            changed = true;
         }
-        true
+        changed
     }
 
     /// The models an agent's plan offers, into the conversation (/model).
@@ -5444,6 +5514,10 @@ impl App {
                         (None, ringo_cli::Adapter::Codex) => {
                             ("its own default".into(), "takes a model your plan offers")
                         }
+                        (None, ringo_cli::Adapter::Agy) => (
+                            "its own default".into(),
+                            "takes neon, gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen or a model from agy models",
+                        ),
                         (None, _) => ("its own".into(), "it takes no model from Ringo"),
                     };
                     self.out.push(Out::Line(
@@ -5457,7 +5531,7 @@ impl App {
                     ));
                 }
                 self.last = 0;
-                // Codex lists what the plan offers (no model call, a fraction of a second); Claude Code has no list
+                // Codex and Antigravity list what the plan offers (no model call); Claude Code has no list
                 let lists = self
                     .agents
                     .iter()
@@ -5470,6 +5544,26 @@ impl App {
                         let program = self.s.program(agent);
                         self.asked_models = true;
                         self.listing = Some((
+                            agent,
+                            std::thread::spawn(move || ringo_cli::models(agent, &program)),
+                            true,
+                        ));
+                    }
+                    (None, None) => {}
+                }
+                let agy_lists = self
+                    .agents
+                    .iter()
+                    .copied()
+                    .find(|a| a.spec().adapter == ringo_cli::Adapter::Agy && self.s.installed(*a));
+                match (&mut self.agy_listing, agy_lists) {
+                    (Some((.., said)), _) => *said = true,
+                    (None, Some(agent)) if !self.agy_offered.is_empty() => {
+                        self.say_models(agent, Ok(self.agy_offered.clone()))
+                    }
+                    (None, Some(agent)) => {
+                        let program = self.s.program(agent);
+                        self.agy_listing = Some((
                             agent,
                             std::thread::spawn(move || ringo_cli::models(agent, &program)),
                             true,
@@ -9207,7 +9301,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
         };
         // one agent takes a model: its models at once, the one it runs on marked
-        let mut a = app(&["claude", "agy", "grok"]);
+        let mut a = app(&["claude", "grok"]);
         let claude = Agent::from_name("claude").unwrap();
         assert_eq!(
             listed_for(&mut a, "/model "),
@@ -9434,8 +9528,43 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
     }
 
     #[test]
+    fn agy_neon_models_are_offered_and_owned_by_agy() {
+        let mut a = app(&["claude", "codex", "agy", "grok"]);
+        let claude = Agent::from_name("claude").unwrap();
+        let agy = Agent::from_name("agy").unwrap();
+        a.main = claude;
+
+        // Shorthand `neon` and full `gemini-4-neon` / `gemini-4-carbon` route to `agy` even when talking to Claude.
+        assert_eq!(a.model_owner("neon"), Ok(agy));
+        assert_eq!(a.model_owner("gemini-4-neon"), Ok(agy));
+        assert_eq!(a.model_owner("gemini-4-carbon"), Ok(agy));
+        assert_eq!(a.model_owner("gemini-4-hydrogen"), Ok(agy));
+
+        // `/model agy ` lists the Gemini 4 Neon roster by default.
+        let menu = listed_for(&mut a, "/model agy ");
+        assert!(menu.iter().any(|(m, _)| m == "gemini-4-neon"), "{menu:?}");
+        assert!(menu.iter().any(|(m, _)| m == "gemini-4-carbon"), "{menu:?}");
+        assert!(menu.iter().any(|(m, _)| m == "gemini-4-hydrogen"), "{menu:?}");
+
+        // `/model neon` sets agy's model and marks `gemini-4-neon` as active in the menu.
+        let msg = a
+            .run(Cmd::Model(Some((String::new(), "neon".into()))), "/model neon")
+            .unwrap()
+            .unwrap();
+        assert!(msg.starts_with("  agy runs on neon from its next turn"), "{msg}");
+        assert_eq!(a.s.models.get(&agy).map(String::as_str), Some("neon"));
+        let menu_after = listed_for(&mut a, "/model agy ");
+        assert!(
+            menu_after
+                .iter()
+                .any(|(m, what)| m == "gemini-4-neon" && what.starts_with("← now")),
+            "{menu_after:?}"
+        );
+    }
+
+    #[test]
     fn each_agent_runs_on_the_model_its_owner_chose() {
-        let mut a = app(&["claude", "agy"]);
+        let mut a = app(&["claude", "grok"]);
         let claude = Agent::from_name("claude").unwrap();
         assert_eq!(
             (
@@ -9469,12 +9598,12 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             "remembered for the next start"
         );
         // an agent that takes none, one not set up, a name that is not one, and a model that is not one word
-        assert!(set(&mut a, "agy", "x").unwrap_err().contains("chooses its own model"));
+        assert!(set(&mut a, "grok", "x").unwrap_err().contains("chooses its own model"));
         assert!(set(&mut a, "codex", "x").unwrap_err().contains("not set up here"));
         assert!(
             set(&mut a, "nobody", "x")
                 .unwrap_err()
-                .contains("no agent nobody: claude, agy")
+                .contains("no agent nobody: claude, grok")
         );
         assert!(set(&mut a, "claude", "--bare").unwrap_err().contains("one word") && a.s.models[&claude] == "opus");
         // /model shows who runs on what, and the settings line names the choice
@@ -9491,7 +9620,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         );
         assert!(
             rows.iter()
-                .any(|r| r.trim() == "agy     its own  · it takes no model from Ringo"),
+                .any(|r| r.trim() == "grok    its own  · it takes no model from Ringo"),
             "{rows:#?}"
         );
         assert!(

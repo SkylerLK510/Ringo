@@ -6576,3 +6576,121 @@ fn an_unresumable_tool_use_or_prompt_too_long_error_resets_resumed_session() {
         assert!(!resumed, "{name}: next turn must start fresh");
     }
 }
+
+#[test]
+fn agy_passes_model_and_allows_xhigh_on_gemini_4_neon() {
+    let r = repo("agy-neon");
+    let agy = fake(
+        &root(),
+        "agy-neon",
+        "printf '%s\\n' \"$@\" > \"$0.argv\"\n\
+         cat > \"$0.stdin\"\n\
+         echo '{\"event\":\"init\",\"conversation_id\":\"c-neon\",\"model\":\"gemini-4-neon\"}'\n\
+         echo '{\"event\":\"result\",\"result\":{\"conversation_id\":\"c-neon\",\"status\":\"SUCCESS\",\"response\":\"ok\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}'\n",
+    );
+    let mut s = session(&r, agent("agy"), &agy);
+    s.tier = ringo_cli::Tier::Deep;
+
+    // Shorthand `neon` resolves to `gemini-4-neon` and keeps `xhigh` effort.
+    s.models.insert(agent("agy"), "neon".into());
+    let id = s.launch_agent(agent("agy"), false, "hi").unwrap();
+    assert_eq!(wait(&mut s, id), Status::Done);
+    let argv: Vec<String> = fs::read_to_string(format!("{}.argv", agy.display()))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(
+        argv.windows(2).any(|w| w == ["--model", "gemini-4-neon"]),
+        "expected --model gemini-4-neon in {argv:?}"
+    );
+    assert!(
+        argv.windows(2).any(|w| w == ["--effort", "xhigh"]),
+        "expected --effort xhigh for Gemini 4 Neon in {argv:?}"
+    );
+    assert_eq!(s.job(id).unwrap().model.as_deref(), Some("gemini-4-neon"));
+
+    // An explicit effort-suffixed model ID skips --effort to avoid conflicting flags.
+    s.models.insert(agent("agy"), "gemini-4-neon-xhigh".into());
+    let id2 = s.launch_agent(agent("agy"), false, "hi again").unwrap();
+    assert_eq!(wait(&mut s, id2), Status::Done);
+    let argv2: Vec<String> = fs::read_to_string(format!("{}.argv", agy.display()))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(
+        argv2.windows(2).any(|w| w == ["--model", "gemini-4-neon-xhigh"]),
+        "expected --model gemini-4-neon-xhigh in {argv2:?}"
+    );
+    assert!(
+        !argv2.iter().any(|a| a == "--effort"),
+        "suffixed model ID should not pass --effort in {argv2:?}"
+    );
+
+    // Explicit `gemini-3.8-flash` still clamps `xhigh` to `high`.
+    s.models.insert(agent("agy"), "gemini-3.8-flash".into());
+    let id3 = s.launch_agent(agent("agy"), false, "flash").unwrap();
+    assert_eq!(wait(&mut s, id3), Status::Done);
+    let argv3: Vec<String> = fs::read_to_string(format!("{}.argv", agy.display()))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(
+        argv3.windows(2).any(|w| w == ["--model", "gemini-3.8-flash"])
+            && argv3.windows(2).any(|w| w == ["--effort", "high"]),
+        "expected gemini-3.8-flash clamped to high in {argv3:?}"
+    );
+}
+
+#[test]
+fn agy_models_parser_reads_text_and_json_output() {
+    let text = "Available models:\n\
+                gemini-4-neon-high   Gemini 4 Neon (High) (default)\n\
+                gemini-4-neon-xhigh  Gemini 4 Neon (Extra High)\n\
+                gemini-4-carbon      Gemini 4 Carbon\n";
+    let parsed = ringo_cli::agy_models(text);
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].name, "gemini-4-neon-high");
+    assert!(parsed[0].default);
+    assert_eq!(parsed[0].what, "Gemini 4 Neon (High)");
+    assert_eq!(parsed[1].name, "gemini-4-neon-xhigh");
+    assert!(!parsed[1].default);
+
+    let json = r#"{"models":[{"id":"gemini-4-neon","description":"Gemini 4 Neon","default":true}]}"#;
+    let parsed_json = ringo_cli::agy_models(json);
+    assert_eq!(parsed_json.len(), 1);
+    assert_eq!(parsed_json[0].name, "gemini-4-neon");
+    assert!(parsed_json[0].default);
+}
+
+#[test]
+fn agy_subscription_check_rejects_api_key_and_gcp_billing_overrides() {
+    let dir = root().join("agy-settings");
+    fs::create_dir_all(&dir).unwrap();
+
+    let missing = dir.join("missing.json");
+    assert_eq!(ringo_cli::agy_subscription_check(&missing), ringo_cli::SignIn::Unknown);
+
+    let api_key = dir.join("api_key.json");
+    fs::write(&api_key, r#"{"modelProvider":"gemini"}"#).unwrap();
+    assert!(matches!(
+        ringo_cli::agy_subscription_check(&api_key),
+        ringo_cli::SignIn::No(msg) if msg.contains("GEMINI_API_KEY")
+    ));
+
+    let auth_key = dir.join("auth_key.json");
+    fs::write(&auth_key, r#"{"auth":{"type":"gemini-api-key"}}"#).unwrap();
+    assert!(matches!(
+        ringo_cli::agy_subscription_check(&auth_key),
+        ringo_cli::SignIn::No(msg) if msg.contains("subscription")
+    ));
+
+    let oauth = dir.join("oauth.json");
+    fs::write(&oauth, r#"{"auth":{"type":"oauth-personal"}}"#).unwrap();
+    assert_eq!(
+        ringo_cli::agy_subscription_check(&oauth),
+        ringo_cli::SignIn::Yes("Google AI subscription".into())
+    );
+}

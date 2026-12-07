@@ -19,6 +19,10 @@ const STRIPPED_EXACT: &[&str] = &[
     "OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
     "TYPESAFE_API_KEY",
 ];
 
@@ -86,6 +90,7 @@ fn fix_for(agent: Agent, installed: bool, sign_in: &SignIn) -> Option<String> {
         return Some(match spec.adapter {
             Adapter::Codex => "codex login  (or run `ringo setup` / `/setup`)".into(),
             Adapter::Claude => "claude auth login  (or run `ringo setup` / `/setup`)".into(),
+            Adapter::Agy => "remove `modelProvider` from ~/.gemini/antigravity-cli/settings.json and run `agy` to sign in with your Google AI subscription".into(),
             _ => format!("sign in to {} and run `ringo setup`", spec.name),
         });
     }
@@ -211,6 +216,18 @@ pub fn failure_hint(agent: Agent, reason: &str, configured: &[Agent]) -> Option<
         };
         return Some(format!("{} hit a usage/rate limit — {switch}", agent.name()));
     }
+    if agent.spec().adapter == Adapter::Agy
+        && any(&["gemini_api_key", "modelprovider is gemini", "api key is not set"])
+    {
+        return Some(
+            "Ringo strips GEMINI_API_KEY to stay on subscription billing — remove `modelProvider` from ~/.gemini/antigravity-cli/settings.json and sign in to `agy` with your Google AI subscription".into(),
+        );
+    }
+    if agent.spec().adapter == Adapter::Agy && any(&["invalid model", "model not found", "unknown model"]) {
+        return Some(
+            "run `agy models` to see the models available on your Google AI subscription (update `agy` if Gemini 4 Neon is missing), or `/model agy default` to reset".into(),
+        );
+    }
     if any(&[
         "not logged in",
         "not signed in",
@@ -225,6 +242,7 @@ pub fn failure_hint(agent: Agent, reason: &str, configured: &[Agent]) -> Option<
         let cmd = match agent.spec().adapter {
             Adapter::Codex => "codex login",
             Adapter::Claude => "claude auth login",
+            Adapter::Agy => "agy",
             _ => "/setup",
         };
         return Some(format!(

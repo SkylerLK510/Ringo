@@ -1765,6 +1765,10 @@ fn agent_env(cmd: &mut Command) {
                 "ANTHROPIC_BASE_URL",
                 "OPENAI_IDENTITY_TOKEN_FILE",
                 "OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "GOOGLE_GENAI_USE_VERTEXAI",
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_CLOUD_LOCATION",
             ]
             .contains(&k.as_ref())
         {
@@ -2500,7 +2504,7 @@ impl Session {
         if self.context_mode != context_policy::Mode::Adaptive || !self.has_conversation(agent) {
             return None;
         }
-        if !matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude) {
+        if !matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude | Adapter::Agy) {
             return None;
         }
         let fills = self.context.get(&agent).copied().unwrap_or(0);
@@ -5363,12 +5367,45 @@ pub enum SignIn {
 
 /// Whether the agent is signed in the way Ringo runs it: a subscription login, with API keys removed from the
 /// environment. Reads the agent's own status command; no model call is made.
+/// Checks Antigravity's settings file (`~/.gemini/antigravity-cli/settings.json`) to make sure `agy` is not
+/// configured to bypass Google AI subscription sign-in for pay-per-token API key or GCP billing.
+pub fn agy_subscription_check(settings_path: &Path) -> SignIn {
+    let Ok(bytes) = fs::read(settings_path) else {
+        return SignIn::Unknown;
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return SignIn::Unknown;
+    };
+    if v.get("modelProvider")
+        .and_then(|m| m.as_str())
+        .is_some_and(|m| m.eq_ignore_ascii_case("gemini"))
+    {
+        return SignIn::No(
+            "configured for GEMINI_API_KEY (modelProvider=gemini) in ~/.gemini/antigravity-cli/settings.json; Ringo stays on subscription usage".into(),
+        );
+    }
+    match v.pointer("/auth/type").and_then(|t| t.as_str()) {
+        Some("gemini-api-key") => SignIn::No(
+            "configured for gemini-api-key in ~/.gemini/antigravity-cli/settings.json; Ringo stays on subscription usage".into(),
+        ),
+        Some("oauth-business") => SignIn::No(
+            "configured for GCP/business auth in ~/.gemini/antigravity-cli/settings.json; switch to personal Google AI subscription".into(),
+        ),
+        Some("oauth-personal") => SignIn::Yes("Google AI subscription".into()),
+        _ => SignIn::Unknown,
+    }
+}
+
 pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
     let adapter = agent.spec().adapter;
     let args: &[&str] = match adapter {
         Adapter::Codex => &["login", "status"],
         Adapter::Claude => &["auth", "status", "--json"],
-        Adapter::Agy | Adapter::Plain => return SignIn::Unknown,
+        Adapter::Agy => {
+            let settings = home_path("~/.gemini/antigravity-cli/settings.json");
+            return agy_subscription_check(&settings);
+        }
+        Adapter::Plain => return SignIn::Unknown,
     };
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null());
@@ -5691,10 +5728,39 @@ pub struct Model {
     pub default: bool,
 }
 
-/// Whether an agent's turns can be given a model (`Session::models`): Claude Code and Codex take one; agy and a
-/// plain agent choose their own.
+/// Whether an agent's turns can be given a model (`Session::models`): Claude Code, Codex and Antigravity (`agy`)
+/// take one; a plain agent chooses its own.
 pub fn takes_model(agent: Agent) -> bool {
-    matches!(agent.spec().adapter, Adapter::Claude | Adapter::Codex)
+    matches!(agent.spec().adapter, Adapter::Claude | Adapter::Codex | Adapter::Agy)
+}
+
+/// Resolves Ringo's shorthand Gemini 4 names (`neon`, `carbon`, `hydrogen`, `argon`) to their `agy --model` IDs;
+/// every other model name is passed through unchanged.
+pub fn resolve_agy_model(model: &str) -> &str {
+    match model {
+        "neon" => "gemini-4-neon",
+        "carbon" => "gemini-4-carbon",
+        "hydrogen" => "gemini-4-hydrogen",
+        "argon" => "gemini-4-argon",
+        other => other,
+    }
+}
+
+/// Whether an `agy` model ID already encodes an explicit reasoning effort suffix (`-low`, `-medium`, `-high`, `-xhigh`).
+pub fn agy_model_has_effort(model: &str) -> bool {
+    ["-low", "-medium", "-high", "-xhigh"]
+        .iter()
+        .any(|suffix| model.ends_with(suffix))
+}
+
+/// Whether an `agy` model accepts `--effort xhigh` (Gemini 4 models do; `agy`'s older `gemini-3.8-flash` default
+/// tops out at `high`).
+pub fn agy_supports_xhigh(model: Option<&str>) -> bool {
+    let Some(model) = model else {
+        return false;
+    };
+    let resolved = resolve_agy_model(model);
+    resolved.starts_with("gemini-4-")
 }
 
 /// A model's name as it can go to an agent's program: one word of letters, digits and `. _ - : / [ ]`.
@@ -5706,34 +5772,152 @@ pub fn valid_model(name: &str) -> bool {
 }
 
 /// The models an agent's plan offers, asked of the agent with no model call. Codex's app-server lists them
-/// (`model/list`, about 0.3 s); Claude Code has no such list, so its models are named by alias or full name.
+/// (`model/list`, about 0.3 s) and Antigravity lists them with `agy models`; Claude Code has no such list, so its
+/// models are named by alias or full name.
 pub fn models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
-    if agent.spec().adapter != Adapter::Codex {
-        return Err("has no list of its models to read".into());
+    match agent.spec().adapter {
+        Adapter::Codex => {
+            let mut cmd = Command::new(program);
+            cmd.args([
+                "app-server",
+                "-c",
+                "forced_login_method=\"chatgpt\"",
+                "-c",
+                "model_provider=\"openai\"",
+                "-c",
+                "analytics.enabled=false",
+            ]);
+            let hello = serde_json::json!({"id": 1, "method": "initialize",
+                                           "params": {"clientInfo": {"name": "ringo", "version": env!("CARGO_PKG_VERSION")}}});
+            let ask = serde_json::json!({"id": 2, "method": "model/list", "params": {}});
+            let v = ask_once(
+                cmd,
+                &[hello, serde_json::json!({"method": "initialized"}), ask],
+                |v| v["id"] == 2,
+                Duration::from_secs(15),
+            )?;
+            if let Some(e) = v.get("error") {
+                return Err(parse::short(e["message"].as_str().unwrap_or("an error"), 120));
+            }
+            Ok(codex_models(&v["result"]))
+        }
+        Adapter::Agy => {
+            let mut cmd = Command::new(program);
+            cmd.arg("models")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            agent_env(&mut cmd);
+            let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", program.display()))?;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                    Ok(None) => {
+                        let _ = (child.kill(), child.wait());
+                        return Err("`agy models` timed out".into());
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            };
+            let mut out = String::new();
+            if let Some(mut stdout) = child.stdout.take() {
+                let _ = stdout.read_to_string(&mut out);
+            }
+            let mut err = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err);
+            }
+            if !status.success() {
+                return Err(exit_reason(&status, &err));
+            }
+            Ok(agy_models(&out))
+        }
+        _ => Err("has no list of its models to read".into()),
     }
-    let mut cmd = Command::new(program);
-    cmd.args([
-        "app-server",
-        "-c",
-        "forced_login_method=\"chatgpt\"",
-        "-c",
-        "model_provider=\"openai\"",
-        "-c",
-        "analytics.enabled=false",
-    ]);
-    let hello = serde_json::json!({"id": 1, "method": "initialize",
-                                   "params": {"clientInfo": {"name": "ringo", "version": env!("CARGO_PKG_VERSION")}}});
-    let ask = serde_json::json!({"id": 2, "method": "model/list", "params": {}});
-    let v = ask_once(
-        cmd,
-        &[hello, serde_json::json!({"method": "initialized"}), ask],
-        |v| v["id"] == 2,
-        Duration::from_secs(15),
-    )?;
-    if let Some(e) = v.get("error") {
-        return Err(parse::short(e["message"].as_str().unwrap_or("an error"), 120));
+}
+
+/// Parses `agy models` output (either JSON or line-oriented text) into Ringo's `Model` list.
+pub fn agy_models(output: &str) -> Vec<Model> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
     }
-    Ok(codex_models(&v["result"]))
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let items = v
+            .as_array()
+            .or_else(|| v.get("models").and_then(|m| m.as_array()))
+            .or_else(|| v.get("data").and_then(|m| m.as_array()));
+        if let Some(items) = items {
+            let parsed: Vec<Model> = items
+                .iter()
+                .filter_map(|m| {
+                    if let Some(name) = m.as_str().filter(|n| valid_model(n)) {
+                        return Some(Model {
+                            name: name.to_string(),
+                            what: String::new(),
+                            default: false,
+                        });
+                    }
+                    let name = m["id"]
+                        .as_str()
+                        .or(m["model"].as_str())
+                        .or(m["name"].as_str())
+                        .filter(|n| valid_model(n))?;
+                    Some(Model {
+                        name: name.to_string(),
+                        what: m["description"]
+                            .as_str()
+                            .or(m["display_name"].as_str())
+                            .or(m["label"].as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        default: m["default"] == true || m["isDefault"] == true || m["is_default"] == true,
+                    })
+                })
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in trimmed.lines() {
+        let line = raw
+            .trim()
+            .trim_start_matches(['*', '-', '•', '▸', '→'])
+            .trim();
+        if line.is_empty() || line.starts_with("Available") || line.starts_with("Models") || line.starts_with("NAME") {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else { continue };
+        let name = first.trim_end_matches([',', ':']);
+        if !valid_model(name) || !(name.contains('-') || name.contains('/') || name.contains('.')) {
+            continue;
+        }
+        if !seen.insert(name.to_string()) {
+            continue;
+        }
+        let rest = line[first.len()..].trim();
+        let lower = rest.to_ascii_lowercase();
+        let default = lower.contains("(default)") || lower.contains("[default]") || lower.contains("default");
+        let what = rest
+            .replace("(default)", "")
+            .replace("[default]", "")
+            .trim()
+            .trim_start_matches(['-', '·', ':'])
+            .trim()
+            .to_string();
+        models.push(Model {
+            name: name.to_string(),
+            what,
+            default,
+        });
+    }
+    models
 }
 
 /// Codex's `model/list` answer (codex-cli 0.167.0): the models it shows, the default first as it sends them.
