@@ -1027,7 +1027,10 @@ fn repair_runtime(
         return Outcome::Current;
     }
     let Some(asset) = target.and_then(|t| manifest.assets.get(t)) else {
-        return Outcome::Current;
+        let triple = target.unwrap_or("unknown-target");
+        return Outcome::Failed(format!(
+            "runtime incomplete (no ringo.py) and no prebuilt for {triple}; reinstall with install.sh"
+        ));
     };
     match stage_prebuilt(manifest, asset, base_url, install, "") {
         Outcome::Staged(..) => Outcome::Current, // the same binary: nothing to restart into
