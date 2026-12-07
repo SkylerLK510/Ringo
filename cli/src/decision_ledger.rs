@@ -11,7 +11,7 @@
 //! what the provider showed. `outcome` is how the process ended, not the quality of a reply or a completed task.
 
 use super::context_policy::{self, Action, Mode, Signals, Verdict};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -24,7 +24,6 @@ const METADATA_BYTES: usize = 256;
 fn metadata(value: Option<&str>) -> Option<&str> {
     value.filter(|v| !v.is_empty() && v.len() <= METADATA_BYTES && !v.chars().any(char::is_control))
 }
-
 
 /// A local job-folder identity, not a provider id. Copying a journal into another job cannot rebind it.
 fn id_for(dir: &Path) -> String {
@@ -131,7 +130,16 @@ impl Observation {
         });
         let file = dir.join(FILE);
         append(&file, &row);
-        Observation { id, file, prior, selected: plan.selected, requested: None, delivered: false, task: None, closed: false }
+        Observation {
+            id,
+            file,
+            prior,
+            selected: plan.selected,
+            requested: None,
+            delivered: false,
+            task: None,
+            closed: false,
+        }
     }
 
     /// Writes the final row, once.
@@ -139,13 +147,22 @@ impl Observation {
         if std::mem::replace(&mut self.closed, true) {
             return;
         }
-        let observed = end.thread.filter(|_| self.delivered)
-            .map(|thread| if thread == self.prior { Action::Resume } else { Action::Fresh });
+        let observed = end.thread.filter(|_| self.delivered).map(|thread| {
+            if thread == self.prior {
+                Action::Resume
+            } else {
+                Action::Fresh
+            }
+        });
         let model = metadata(end.model);
         let cli_version = metadata(end.cli_version);
-        let omitted: Vec<&str> = [("model", end.model.is_some() && model.is_none()),
-                                 ("cli_version", end.cli_version.is_some() && cli_version.is_none())]
-            .into_iter().filter_map(|(name, skip)| skip.then_some(name)).collect();
+        let omitted: Vec<&str> = [
+            ("model", end.model.is_some() && model.is_none()),
+            ("cli_version", end.cli_version.is_some() && cli_version.is_none()),
+        ]
+        .into_iter()
+        .filter_map(|(name, skip)| skip.then_some(name))
+        .collect();
         let row = json!({
             "schema": SCHEMA, "event": "final", "decision_id": self.id,
             "outcome": if end.started { end.status } else { "never_dispatched" },
@@ -210,9 +227,16 @@ fn is_action(v: &Value) -> bool {
 fn planned_is_valid(row: &Value) -> bool {
     let proposal = &row["proposal"];
     matches!(row["mode"].as_str(), Some("static" | "adaptive" | "off"))
-        && matches!(row["control"].as_str(), Some("pinned" | "off" | "size_only" | "static" | "adaptive"))
-        && row["agent"].is_string() && row["policy_revision"].is_u64() && row["repo_scope"].is_string()
-        && row["eligible"].is_boolean() && is_action(&row["selected"]) && row["signals"]["threshold"].is_u64()
+        && matches!(
+            row["control"].as_str(),
+            Some("pinned" | "off" | "size_only" | "static" | "adaptive")
+        )
+        && row["agent"].is_string()
+        && row["policy_revision"].is_u64()
+        && row["repo_scope"].is_string()
+        && row["eligible"].is_boolean()
+        && is_action(&row["selected"])
+        && row["signals"]["threshold"].is_u64()
         && (proposal.is_null() || is_action(&proposal["action"]) && proposal["shadow"].is_boolean())
 }
 
@@ -223,8 +247,10 @@ fn final_is_valid(row: &Value) -> bool {
         _ => Value::Null,
     };
     let (requested, observed, task) = (row.get("requested"), row.get("observed"), row.get("task"));
-    matches!(row["outcome"].as_str(), Some("done" | "failed" | "cancelled" | "never_dispatched"))
-        && matches!(row["process"].as_str(), Some("done" | "failed" | "cancelled"))
+    matches!(
+        row["outcome"].as_str(),
+        Some("done" | "failed" | "cancelled" | "never_dispatched")
+    ) && matches!(row["process"].as_str(), Some("done" | "failed" | "cancelled"))
         && (row["outcome"] == row["process"] || row["outcome"] == "never_dispatched")
         && is_action(&row["selected"])
         && requested.is_some_and(|v| v.is_null() || is_action(v))
@@ -233,9 +259,13 @@ fn final_is_valid(row: &Value) -> bool {
         && (row["outcome"] != "never_dispatched" || row["delivered"] == false && row["conversation"] == "unknown")
         && matches!(row["conversation"].as_str(), Some("unknown" | "same" | "different"))
         && matches!(row["usage"]["row"].as_str(), Some("none" | "written" | "write_failed"))
-        && matches!(row["usage"]["counts"].as_str(), Some("reported" | "partial" | "unknown"))
-        && ["model", "cli_version"].iter().all(|key| row[*key].is_null()
-            || row[*key].as_str().is_some_and(|s| metadata(Some(s)) == Some(s)))
+        && matches!(
+            row["usage"]["counts"].as_str(),
+            Some("reported" | "partial" | "unknown")
+        )
+        && ["model", "cli_version"]
+            .iter()
+            .all(|key| row[*key].is_null() || row[*key].as_str().is_some_and(|s| metadata(Some(s)) == Some(s)))
         && row["native_compactions"].is_u64()
         && task.is_some_and(|t| t.is_null() || t["id"].is_string() && t["revision"].is_u64())
 }
@@ -251,15 +281,26 @@ pub fn read(dir: &Path) -> Vec<Joined> {
     let expected_id = id_for(dir);
     let mut joined: Vec<Joined> = Vec::new();
     let mut ambiguous: Vec<Value> = Vec::new();
-    for row in bytes.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice::<Value>(line).ok()) {
+    for row in bytes
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+    {
         if row["schema"] != SCHEMA || row["decision_id"].as_str() != Some(expected_id.as_str()) {
             continue;
         }
-        let known = joined.iter_mut().find(|j| j.planned["decision_id"] == row["decision_id"]);
+        let known = joined
+            .iter_mut()
+            .find(|j| j.planned["decision_id"] == row["decision_id"]);
         match (row["event"].as_str(), known) {
-            (Some("planned"), None) if planned_is_valid(&row) => joined.push(Joined { planned: row, end: None }),
-            (Some("final"), Some(j)) if j.end.is_none() && final_is_valid(&row)
-                && j.planned["selected"] == row["selected"] => j.end = Some(row),
+            (Some("planned"), None) if planned_is_valid(&row) => joined.push(Joined {
+                planned: row,
+                end: None,
+            }),
+            (Some("final"), Some(j))
+                if j.end.is_none() && final_is_valid(&row) && j.planned["selected"] == row["selected"] =>
+            {
+                j.end = Some(row)
+            }
             (Some("final"), Some(j)) if j.end.is_none() && !final_is_valid(&row) => {}
             (Some("planned"), Some(_)) | (Some("final"), _) => ambiguous.push(row["decision_id"].clone()),
             _ => {}
@@ -281,14 +322,37 @@ mod tests {
     }
 
     fn plan() -> Plan {
-        Plan { repo_scope: "scope".into(), agent: "codex", mode: Mode::Off, control: "off", eligible: true, proposal: None, proposal_fits: None,
-               selected: Action::Resume, refused: None, threshold: 150_000, context_fill: None, base: None, signals: None,
-               record_estimate: None, record_bytes: None, previous: false }
+        Plan {
+            repo_scope: "scope".into(),
+            agent: "codex",
+            mode: Mode::Off,
+            control: "off",
+            eligible: true,
+            proposal: None,
+            proposal_fits: None,
+            selected: Action::Resume,
+            refused: None,
+            threshold: 150_000,
+            context_fill: None,
+            base: None,
+            signals: None,
+            record_estimate: None,
+            record_bytes: None,
+            previous: false,
+        }
     }
 
     fn end() -> End<'static> {
-        End { status: "done", started: true, thread: None, usage_row: None, counts: "unknown", model: None,
-              cli_version: None, compactions: 0 }
+        End {
+            status: "done",
+            started: true,
+            thread: None,
+            usage_row: None,
+            counts: "unknown",
+            model: None,
+            cli_version: None,
+            compactions: 0,
+        }
     }
 
     #[test]
@@ -299,33 +363,81 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].end, None);
         let p = &rows[0].planned;
-        assert_eq!((p["policy_revision"].as_u64(), p["repo_scope"].as_str()), (Some(context_policy::REVISION), Some("scope")));
-        assert_eq!((p["schema"].as_u64(), p["mode"].as_str(), p["control"].as_str(), p["selected"].as_str()),
-                   (Some(1), Some("off"), Some("off"), Some("resume")));
+        assert_eq!(
+            (p["policy_revision"].as_u64(), p["repo_scope"].as_str()),
+            (Some(context_policy::REVISION), Some("scope"))
+        );
+        assert_eq!(
+            (
+                p["schema"].as_u64(),
+                p["mode"].as_str(),
+                p["control"].as_str(),
+                p["selected"].as_str()
+            ),
+            (Some(1), Some("off"), Some("off"), Some("resume"))
+        );
         assert!(p["proposal"].is_null() && p["refused"].is_null() && p["record_inline_bytes"].is_null());
-        for key in ["context_fill", "base_est", "record_est", "calls_est", "idle_s", "cache_ttl_assumed_s",
-                    "continuation", "previous_ended_badly", "fresh_last_turn"] {
+        for key in [
+            "context_fill",
+            "base_est",
+            "record_est",
+            "calls_est",
+            "idle_s",
+            "cache_ttl_assumed_s",
+            "continuation",
+            "previous_ended_badly",
+            "fresh_last_turn",
+        ] {
             assert!(p["signals"].get(key).is_some_and(Value::is_null), "{key}: {p}");
         }
     }
 
     #[test]
     fn flags_about_a_previous_turn_are_unknown_without_one() {
-        let signals = Signals { fills: 9, base: None, record: Some(0), calls: None, idle_s: None, ttl_s: 1800,
-                                previous_ended_badly: false, continuation: true, fresh_last_turn: false };
-        let verdict = Verdict { action: Action::Fresh, reason: "guard: x".into(), saving: Some(-4) };
+        let signals = Signals {
+            fills: 9,
+            base: None,
+            record: Some(0),
+            calls: None,
+            idle_s: None,
+            ttl_s: 1800,
+            previous_ended_badly: false,
+            continuation: true,
+            fresh_last_turn: false,
+        };
+        let verdict = Verdict {
+            action: Action::Fresh,
+            reason: "guard: x".into(),
+            saving: Some(-4),
+        };
         for previous in [false, true] {
             let dir = folder(&format!("previous-{previous}"));
-            Observation::plan(&dir, "t".into(), Plan {
-                signals: Some(signals.clone()), previous, proposal: Some((verdict.clone(), true)),
-                proposal_fits: Some(false), ..plan() });
+            Observation::plan(
+                &dir,
+                "t".into(),
+                Plan {
+                    signals: Some(signals.clone()),
+                    previous,
+                    proposal: Some((verdict.clone(), true)),
+                    proposal_fits: Some(false),
+                    ..plan()
+                },
+            );
             let rows = read(&dir);
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].planned["signals"]["previous_ended_badly"], if previous { json!(false) } else { Value::Null });
-            assert!(rows[0].planned["signals"]["record_est"].is_null(), "a stand-in zero is not an estimate");
+            assert_eq!(
+                rows[0].planned["signals"]["previous_ended_badly"],
+                if previous { json!(false) } else { Value::Null }
+            );
+            assert!(
+                rows[0].planned["signals"]["record_est"].is_null(),
+                "a stand-in zero is not an estimate"
+            );
             assert_eq!(rows[0].planned["signals"]["continuation"], true);
-            assert_eq!(rows[0].planned["proposal"],
-                       json!({"action": "fresh", "reason": "guard: x", "saving_est": -4, "shadow": true, "fits": false}));
+            assert_eq!(
+                rows[0].planned["proposal"],
+                json!({"action": "fresh", "reason": "guard: x", "saving_est": -4, "shadow": true, "fits": false})
+            );
         }
     }
 
@@ -337,34 +449,62 @@ mod tests {
         o.task = Some(("t-1".into(), 3));
         let mut f = fs::OpenOptions::new().append(true).open(dir.join(FILE)).unwrap();
         f.write_all(b"\xff not json\n{\"schema\":1,\"event\":\"fin").unwrap();
-        o.finish(End { thread: Some("t-prior"), usage_row: Some(true), counts: "reported", ..end() });
-        o.finish(End { status: "failed", ..end() });
+        o.finish(End {
+            thread: Some("t-prior"),
+            usage_row: Some(true),
+            counts: "reported",
+            ..end()
+        });
+        o.finish(End {
+            status: "failed",
+            ..end()
+        });
         let rows = read(&dir);
         assert_eq!(rows.len(), 1);
         let e = rows[0].end.as_ref().unwrap();
-        assert_eq!((e["outcome"].as_str(), e["conversation"].as_str()), (Some("done"), Some("same")));
+        assert_eq!(
+            (e["outcome"].as_str(), e["conversation"].as_str()),
+            (Some("done"), Some("same"))
+        );
         assert_eq!(e["usage"], json!({"row": "written", "counts": "reported"}));
         assert_eq!(e["task"], json!({"id": "t-1", "revision": 3}));
         assert!(e["model"].is_null() && e["cli_version"].is_null());
-        assert!(!String::from_utf8_lossy(&fs::read(dir.join(FILE)).unwrap()).contains("t-prior"),
-                "a conversation id is compared, never written");
+        assert!(
+            !String::from_utf8_lossy(&fs::read(dir.join(FILE)).unwrap()).contains("t-prior"),
+            "a conversation id is compared, never written"
+        );
     }
 
     #[test]
     fn a_turn_no_process_took_was_never_dispatched() {
         let dir = folder("never");
         let mut o = Observation::plan(&dir, "t".into(), plan());
-        o.finish(End { status: "cancelled", started: false, ..end() });
+        o.finish(End {
+            status: "cancelled",
+            started: false,
+            ..end()
+        });
         let e = read(&dir)[0].end.clone().unwrap();
-        assert_eq!((e["outcome"].as_str(), e["process"].as_str()), (Some("never_dispatched"), Some("cancelled")));
+        assert_eq!(
+            (e["outcome"].as_str(), e["process"].as_str()),
+            (Some("never_dispatched"), Some("cancelled"))
+        );
         assert!(e["requested"].is_null() && e["observed"].is_null() && e["delivered"] == false);
-        assert_eq!((e["conversation"].as_str(), e["usage"]["row"].as_str()), (Some("unknown"), Some("none")));
+        assert_eq!(
+            (e["conversation"].as_str(), e["usage"]["row"].as_str()),
+            (Some("unknown"), Some("none"))
+        );
     }
 
     #[test]
     fn an_action_is_observed_only_when_delivered_in_a_conversation_the_provider_named() {
-        let cases = [(false, Some("t-prior"), None), (false, Some("t-new"), None), (true, None, None),
-                     (true, Some("t-prior"), Some("resume")), (true, Some("t-new"), Some("fresh"))];
+        let cases = [
+            (false, Some("t-prior"), None),
+            (false, Some("t-new"), None),
+            (true, None, None),
+            (true, Some("t-prior"), Some("resume")),
+            (true, Some("t-new"), Some("fresh")),
+        ];
         for (n, (delivered, thread, observed)) in cases.into_iter().enumerate() {
             let dir = folder(&format!("observed-{n}"));
             let mut o = Observation::plan(&dir, "t-prior".into(), plan());
@@ -372,7 +512,11 @@ mod tests {
             o.delivered = delivered;
             o.finish(End { thread, ..end() });
             let e = read(&dir)[0].end.clone().unwrap();
-            assert_eq!((e["delivered"].as_bool(), e["observed"].as_str()), (Some(delivered), observed), "case {n}");
+            assert_eq!(
+                (e["delivered"].as_bool(), e["observed"].as_str()),
+                (Some(delivered), observed),
+                "case {n}"
+            );
             assert_eq!(e["requested"], "resume");
         }
     }
@@ -382,10 +526,18 @@ mod tests {
         let dir = folder("corrupt");
         Observation::plan(&dir, "t".into(), plan()).finish(end());
         let text = fs::read_to_string(dir.join(FILE)).unwrap();
-        let rows: Vec<Value> = text.lines().filter(|l| !l.is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+        let rows: Vec<Value> = text
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
         let (p, e) = (&rows[0], &rows[1]);
         let seen = |rows: &[&Value]| {
-            fs::write(dir.join(FILE), rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+            fs::write(
+                dir.join(FILE),
+                rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+            )
+            .unwrap();
             read(&dir)
         };
         let with = |row: &Value, key: &str, value: Value| {
@@ -400,27 +552,63 @@ mod tests {
         };
         assert!(seen(&[p, e])[0].end.is_some());
         // ambiguous: left out whole
-        for rows in [&[p, p, e][..], &[p, e, p], &[p, e, e], &[e, p], &[e, p, e], &[e],
-                     &[p, &with(e, "selected", json!("fresh"))], &[p, e, &with(e, "outcome", json!(7))]] {
+        for rows in [
+            &[p, p, e][..],
+            &[p, e, p],
+            &[p, e, e],
+            &[e, p],
+            &[e, p, e],
+            &[e],
+            &[p, &with(e, "selected", json!("fresh"))],
+            &[p, e, &with(e, "outcome", json!(7))],
+        ] {
             assert!(seen(rows).is_empty(), "{rows:?}");
         }
         // a plan that lacks or mistypes a field is none, and leaves its end nothing to join
-        for key in ["schema", "decision_id", "agent", "policy_revision", "repo_scope", "mode", "control", "eligible",
-                    "selected", "signals"] {
+        for key in [
+            "schema",
+            "decision_id",
+            "agent",
+            "policy_revision",
+            "repo_scope",
+            "mode",
+            "control",
+            "eligible",
+            "selected",
+            "signals",
+        ] {
             assert!(seen(&[&without(p, key), e]).is_empty(), "{key}");
             assert!(seen(&[&with(p, key, json!([])), e]).is_empty(), "{key}");
         }
         assert!(seen(&[&with(p, "schema", json!(2)), e]).is_empty());
         // an end that does leaves its plan incomplete
-        for key in ["outcome", "process", "selected", "requested", "delivered", "observed", "conversation", "usage", "task",
-                    "native_compactions"] {
+        for key in [
+            "outcome",
+            "process",
+            "selected",
+            "requested",
+            "delivered",
+            "observed",
+            "conversation",
+            "usage",
+            "task",
+            "native_compactions",
+        ] {
             for bad in [without(e, key), with(e, key, json!([]))] {
                 let found = seen(&[p, &bad]);
-                assert_eq!(found.iter().map(|j| j.end.is_none()).collect::<Vec<_>>(), [true], "{key}");
+                assert_eq!(
+                    found.iter().map(|j| j.end.is_none()).collect::<Vec<_>>(),
+                    [true],
+                    "{key}"
+                );
             }
         }
-        for (key, value) in [("observed", json!("fresh")), ("task", json!({"id": 1})), ("outcome", json!("solved")),
-                             ("process", json!("failed"))] {
+        for (key, value) in [
+            ("observed", json!("fresh")),
+            ("task", json!({"id": 1})),
+            ("outcome", json!("solved")),
+            ("process", json!("failed")),
+        ] {
             assert!(seen(&[p, &with(e, key, value)])[0].end.is_none(), "{key}");
         }
     }
@@ -439,15 +627,29 @@ mod tests {
         let mut o = Observation::plan(&dir, "prior".into(), plan());
         o.delivered = true;
         o.requested = Some(Action::Resume);
-        o.finish(End { thread: Some("prior"), ..end() });
-        let rows: Vec<Value> = fs::read_to_string(dir.join(FILE)).unwrap().lines()
-            .filter_map(|line| serde_json::from_str(line).ok()).collect();
-        for (key, bad) in [("observed", json!("fresh")), ("observed", Value::Null),
-                           ("conversation", json!("different")), ("delivered", json!(false)),
-                           ("outcome", json!("never_dispatched"))] {
+        o.finish(End {
+            thread: Some("prior"),
+            ..end()
+        });
+        let rows: Vec<Value> = fs::read_to_string(dir.join(FILE))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        for (key, bad) in [
+            ("observed", json!("fresh")),
+            ("observed", Value::Null),
+            ("conversation", json!("different")),
+            ("delivered", json!(false)),
+            ("outcome", json!("never_dispatched")),
+        ] {
             let mut changed = rows.clone();
             changed[1][key] = bad;
-            fs::write(dir.join(FILE), changed.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+            fs::write(
+                dir.join(FILE),
+                changed.iter().map(|r| format!("{r}\n")).collect::<String>(),
+            )
+            .unwrap();
             let found = read(&dir);
             assert_eq!(found.len(), 1);
             assert!(found[0].end.is_none(), "{key}: {found:?}");
@@ -468,31 +670,55 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn fifo_and_symlink_destinations_do_not_block_or_redirect_a_journal_write() {
-        use std::{ffi::CString, os::unix::fs::{OpenOptionsExt, symlink}, sync::mpsc, thread, time::Duration};
+        use std::{
+            ffi::CString,
+            os::unix::fs::{OpenOptionsExt, symlink},
+            sync::mpsc,
+            thread,
+            time::Duration,
+        };
         // Exercise both the pre-dispatch append and a destination replaced before completion.
         for final_append in [false, true] {
             let dir = folder(&format!("fifo-{final_append}"));
-            let mut observation = if final_append { Some(Observation::plan(&dir, "prior".into(), plan())) } else { None };
+            let mut observation = if final_append {
+                Some(Observation::plan(&dir, "prior".into(), plan()))
+            } else {
+                None
+            };
             let file = dir.join(FILE);
-            if file.exists() { fs::remove_file(&file).unwrap(); }
+            if file.exists() {
+                fs::remove_file(&file).unwrap();
+            }
             let name = CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
             let (tx, rx) = mpsc::channel();
             let worker_dir = dir.clone();
             let worker = thread::spawn(move || {
-                if let Some(o) = observation.as_mut() { o.finish(end()); }
-                else { Observation::plan(&worker_dir, "prior".into(), plan()); }
+                if let Some(o) = observation.as_mut() {
+                    o.finish(end());
+                } else {
+                    Observation::plan(&worker_dir, "prior".into(), plan());
+                }
                 let _ = tx.send(());
             });
             let timely = rx.recv_timeout(Duration::from_secs(2)).is_ok();
             // Release an old blocking implementation before asserting, so a regression cannot hang the suite.
-            let reader = if timely { None } else {
-                fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&file).ok()
+            let reader = if timely {
+                None
+            } else {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&file)
+                    .ok()
             };
             worker.join().unwrap();
             drop(reader);
             assert!(timely, "a FIFO must never wait for a reader");
-            assert!(read(&dir).is_empty(), "the offline reader also refuses a nonregular destination");
+            assert!(
+                read(&dir).is_empty(),
+                "the offline reader also refuses a nonregular destination"
+            );
         }
         let dir = folder("symlink");
         let target = dir.join("untouched");
@@ -508,7 +734,11 @@ mod tests {
         let dir = folder("metadata");
         let mut o = Observation::plan(&dir, "prior".into(), plan());
         let too_long = "m".repeat(METADATA_BYTES + 1);
-        o.finish(End { model: Some(&too_long), cli_version: Some("version\nnot an identifier"), ..end() });
+        o.finish(End {
+            model: Some(&too_long),
+            cli_version: Some("version\nnot an identifier"),
+            ..end()
+        });
         let rows = read(&dir);
         let final_row = rows[0].end.as_ref().unwrap();
         assert!(final_row["model"].is_null() && final_row["cli_version"].is_null());
@@ -517,5 +747,4 @@ mod tests {
         let raw = fs::read_to_string(dir.join(FILE)).unwrap();
         assert!(!raw.contains(&too_long) && !raw.contains("not an identifier"));
     }
-
 }

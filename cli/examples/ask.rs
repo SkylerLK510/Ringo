@@ -7,8 +7,11 @@ use std::time::Duration;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [repo, ringo, file, rest @ ..] = &args[..] else { return eprintln!("usage: ask REPO RINGO FILE [ASKER]") };
-    let asker = Agent::from_name(rest.first().filter(|a| *a != "--").map_or("claude", String::as_str)).expect("an agent Ringo knows");
+    let [repo, ringo, file, rest @ ..] = &args[..] else {
+        return eprintln!("usage: ask REPO RINGO FILE [ASKER]");
+    };
+    let asker = Agent::from_name(rest.first().filter(|a| *a != "--").map_or("claude", String::as_str))
+        .expect("an agent Ringo knows");
     let entry = serde_json::json!({"name": "reader", "adapter": "claude", "program": "claude", "read": true, "instructions": file});
     let reader = Agent::register(Spec::from_json(&entry, true).unwrap()).unwrap();
     let mut s = Session::new(std::path::Path::new(repo)).unwrap();
@@ -19,7 +22,8 @@ fn main() {
     let prompt = match rest.iter().position(|a| a == "--") {
         Some(at) => rest[at + 1..].join(" "),
         None => "Use the ask_agent tool to ask reader what this project's package name is. Then tell me, in one line, \
-                 what reader said.".to_string(),
+                 what reader said."
+            .to_string(),
     };
     let id = s.launch_agent(asker, false, &prompt).unwrap();
     while s.jobs.iter().any(|j| j.running()) {
@@ -27,9 +31,20 @@ fn main() {
         std::thread::sleep(Duration::from_millis(50));
     }
     for job in &s.jobs {
-        let who = match job.kind { ringo_cli::Kind::Agent { agent, .. } => agent.name(), _ => "ringo" };
-        println!("#{} {who}{}: {:?} {:.1}s tokens={} asked={} reply: {}", job.id, if job.id == id { "" } else { " (asked)" }, job.status,
-                 job.age().as_secs_f32(), job.tokens.total(), job.asked, ringo_cli::parse::short(&job.reply(), 300));
+        let who = match job.kind {
+            ringo_cli::Kind::Agent { agent, .. } => agent.name(),
+            _ => "ringo",
+        };
+        println!(
+            "#{} {who}{}: {:?} {:.1}s tokens={} asked={} reply: {}",
+            job.id,
+            if job.id == id { "" } else { " (asked)" },
+            job.status,
+            job.age().as_secs_f32(),
+            job.tokens.total(),
+            job.asked,
+            ringo_cli::parse::short(&job.reply(), 300)
+        );
         for line in job.log.iter().filter(|l| l.contains("ask")) {
             println!("    log: {}", ringo_cli::parse::short(line, 200));
         }

@@ -37,7 +37,12 @@ pub struct FrameReader<R: BufRead> {
 
 impl<R: BufRead> FrameReader<R> {
     pub fn new(inner: R, max: usize) -> Self {
-        FrameReader { inner, max: max.max(1), discarding: false, lossy: false }
+        FrameReader {
+            inner,
+            max: max.max(1),
+            discarding: false,
+            lossy: false,
+        }
     }
 
     /// Decode invalid UTF-8 as U+FFFD instead of refusing it: for free-text output that speaks no protocol.
@@ -113,7 +118,10 @@ impl<R: BufRead> FrameReader<R> {
             Err(_) => return Some(Frame::InvalidUtf8),
         };
         text.truncate(text.trim_end_matches('\r').len()); // in place: no second copy of a large frame
-        Some(Frame::Line { text, partial: !newline })
+        Some(Frame::Line {
+            text,
+            partial: !newline,
+        })
     }
 }
 
@@ -139,7 +147,10 @@ mod tests {
     }
 
     fn line(t: &str) -> Frame {
-        Frame::Line { text: t.into(), partial: false }
+        Frame::Line {
+            text: t.into(),
+            partial: false,
+        }
     }
 
     #[test]
@@ -157,7 +168,10 @@ mod tests {
         data.extend_from_slice(b"\n{\"ok\":true}\n");
         for chunk in [1, 7, 64, 4096] {
             let got = frames(&data, chunk, 100);
-            assert!(matches!(got[0], Frame::Oversized { bytes } if bytes > 100), "chunk {chunk}: {got:?}");
+            assert!(
+                matches!(got[0], Frame::Oversized { bytes } if bytes > 100),
+                "chunk {chunk}: {got:?}"
+            );
             assert_eq!(got[1..], [line("{\"ok\":true}")], "chunk {chunk}");
         }
     }
@@ -180,14 +194,26 @@ mod tests {
     #[test]
     fn invalid_utf8_is_refused_not_replaced() {
         for chunk in [1, 3, 64] {
-            assert_eq!(frames(b"{\"a\":\"\xff\"}\n{\"b\":1}\n", chunk, 64), vec![Frame::InvalidUtf8, line("{\"b\":1}")]);
+            assert_eq!(
+                frames(b"{\"a\":\"\xff\"}\n{\"b\":1}\n", chunk, 64),
+                vec![Frame::InvalidUtf8, line("{\"b\":1}")]
+            );
         }
     }
 
     #[test]
     fn a_frame_cut_at_the_end_of_the_stream_is_flagged_partial() {
         let got = frames(b"{\"a\":1}\n{\"b\":", 4, 64);
-        assert_eq!(got, vec![line("{\"a\":1}"), Frame::Line { text: "{\"b\":".into(), partial: true }]);
+        assert_eq!(
+            got,
+            vec![
+                line("{\"a\":1}"),
+                Frame::Line {
+                    text: "{\"b\":".into(),
+                    partial: true
+                }
+            ]
+        );
     }
 
     #[test]

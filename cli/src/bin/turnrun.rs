@@ -26,8 +26,8 @@
 //! 2 bad usage or refused setup; 3 stopped at a budget; 4 the record could not be written (the
 //! record is the run's evidence; without it the run did not happen).
 
-use ringo_cli::{Adapter, Agent, Mode, Session, Tier, COMMIT};
-use serde_json::{json, Value};
+use ringo_cli::{Adapter, Agent, COMMIT, Mode, Session, Tier};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -74,9 +74,22 @@ struct Set {
 
 fn parse(args: Vec<String>) -> Result<Set, String> {
     let mut set = Set {
-        project: String::new(), agent: String::new(), message: String::new(), program: None, state: None,
-        home: None, record: None, mode: None, tier: None, write: false, resume: None, handoff_at: None,
-        source_id: None, budget_tokens: None, budget_seconds: None, policy: None,
+        project: String::new(),
+        agent: String::new(),
+        message: String::new(),
+        program: None,
+        state: None,
+        home: None,
+        record: None,
+        mode: None,
+        tier: None,
+        write: false,
+        resume: None,
+        handoff_at: None,
+        source_id: None,
+        budget_tokens: None,
+        budget_seconds: None,
+        policy: None,
     };
     let mut have_message = false;
     let mut it = args.into_iter();
@@ -89,7 +102,10 @@ fn parse(args: Vec<String>) -> Result<Set, String> {
             }
             "--project" => set.project = value("--project")?,
             "--agent" => set.agent = value("--agent")?,
-            "--message" => { set.message = value("--message")?; have_message = true; }
+            "--message" => {
+                set.message = value("--message")?;
+                have_message = true;
+            }
             "--message-file" => {
                 let path = value("--message-file")?;
                 set.message = fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
@@ -103,10 +119,28 @@ fn parse(args: Vec<String>) -> Result<Set, String> {
             "--tier" => set.tier = Some(value("--tier")?),
             "--write" => set.write = true,
             "--resume-json" => set.resume = Some(PathBuf::from(value("--resume-json")?)),
-            "--handoff-at" => set.handoff_at = Some(value("--handoff-at")?.parse::<u64>().map_err(|_| "--handoff-at needs a number")?),
+            "--handoff-at" => {
+                set.handoff_at = Some(
+                    value("--handoff-at")?
+                        .parse::<u64>()
+                        .map_err(|_| "--handoff-at needs a number")?,
+                )
+            }
             "--source-id" => set.source_id = Some(value("--source-id")?),
-            "--budget-tokens" => set.budget_tokens = Some(value("--budget-tokens")?.parse::<u64>().map_err(|_| "--budget-tokens needs a number")?),
-            "--budget-seconds" => set.budget_seconds = Some(value("--budget-seconds")?.parse::<u64>().map_err(|_| "--budget-seconds needs a number")?),
+            "--budget-tokens" => {
+                set.budget_tokens = Some(
+                    value("--budget-tokens")?
+                        .parse::<u64>()
+                        .map_err(|_| "--budget-tokens needs a number")?,
+                )
+            }
+            "--budget-seconds" => {
+                set.budget_seconds = Some(
+                    value("--budget-seconds")?
+                        .parse::<u64>()
+                        .map_err(|_| "--budget-seconds needs a number")?,
+                )
+            }
             "--policy" => set.policy = Some(PathBuf::from(value("--policy")?)),
             other => return Err(format!("unknown flag {other}")),
         }
@@ -129,8 +163,16 @@ fn sha256_file(path: &Path) -> Option<String> {
 
 /// `git -C DIR ARGS`, its stdout as a string, None when git refuses.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// How soon a cap breach can be seen for this adapter: Claude reports usage per message; Codex and
@@ -182,47 +224,67 @@ fn private_home(home: &Path) -> Result<(), String> {
     }
     let home = fs::canonicalize(home).map_err(|e| e.to_string())?;
     let vars = [
-        ("HOME", home.clone()), ("USERPROFILE", home.clone()),
-        ("CODEX_HOME", home.join(".codex")), ("CLAUDE_CONFIG_DIR", home.join(".claude")),
-        ("XDG_CONFIG_HOME", home.join(".config")), ("XDG_DATA_HOME", home.join(".local/share")),
-        ("XDG_CACHE_HOME", home.join(".cache")), ("APPDATA", home.join("AppData/Roaming")),
+        ("HOME", home.clone()),
+        ("USERPROFILE", home.clone()),
+        ("CODEX_HOME", home.join(".codex")),
+        ("CLAUDE_CONFIG_DIR", home.join(".claude")),
+        ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_DATA_HOME", home.join(".local/share")),
+        ("XDG_CACHE_HOME", home.join(".cache")),
+        ("APPDATA", home.join("AppData/Roaming")),
         ("LOCALAPPDATA", home.join("AppData/Local")),
     ];
     // SAFETY: run_set is still single-threaded; Session has not been constructed yet.
     unsafe {
-        for (key, value) in vars { std::env::set_var(key, value); }
+        for (key, value) in vars {
+            std::env::set_var(key, value);
+        }
     }
     Ok(())
 }
-
 
 fn run_set(set: Set) -> Run {
     if std::env::var_os("RINGO_CHILD").is_some() {
         // An agent Ringo launched must not start a runner that starts agents: that is the recursive
         // harness review this work avoids.
-        return Err((json!({"outcome": "refused", "reason": "RINGO_CHILD is set"}), set.record));
+        return Err((
+            json!({"outcome": "refused", "reason": "RINGO_CHILD is set"}),
+            set.record,
+        ));
     }
     let project = PathBuf::from(&set.project);
     if !project.is_dir() {
-        return Err((json!({"outcome": "refused", "reason": format!("{} is not a folder", project.display())}), set.record));
+        return Err((
+            json!({"outcome": "refused", "reason": format!("{} is not a folder", project.display())}),
+            set.record,
+        ));
     }
     if git(&project, &["rev-parse", "--verify", "-q", "HEAD"]).is_none() {
-        return Err((json!({"outcome": "refused", "reason": "the project is not a git repository with a commit"}), set.record));
+        return Err((
+            json!({"outcome": "refused", "reason": "the project is not a git repository with a commit"}),
+            set.record,
+        ));
     }
     if !git(&project, &["status", "--porcelain"]).is_none_or(|s| s.is_empty()) {
         // A dirty fixture is not a pinned starting point: refuse rather than measure a moving target.
-        return Err((json!({"outcome": "refused", "reason": "the project's tree is not clean"}), set.record));
+        return Err((
+            json!({"outcome": "refused", "reason": "the project's tree is not clean"}),
+            set.record,
+        ));
     }
     let head = git(&project, &["rev-parse", "HEAD"]).unwrap_or_default();
 
     // Defaults are per process, beside the project. Honor either explicit path independently.
     let parent = project.parent().unwrap_or(Path::new("."));
-    let state = set.state.map(PathBuf::from)
+    let state = set
+        .state
+        .map(PathBuf::from)
         .unwrap_or_else(|| parent.join(format!(".turnrun-state-{}", std::process::id())));
-    let home = set.home.map(PathBuf::from)
+    let home = set
+        .home
+        .map(PathBuf::from)
         .unwrap_or_else(|| parent.join(format!(".turnrun-home-{}", std::process::id())));
-    private_home(&home)
-        .map_err(|e| (json!({"outcome": "refused", "reason": e}), set.record.clone()))?;
+    private_home(&home).map_err(|e| (json!({"outcome": "refused", "reason": e}), set.record.clone()))?;
     #[cfg(unix)]
     // SAFETY: the handlers only set an atomic flag; the main loop performs shutdown and accounting.
     unsafe {
@@ -236,16 +298,24 @@ fn run_set(set: Set) -> Run {
         set.tier.as_deref().map_or(Some(Tier::Standard), Tier::from_name),
     );
     let (Some(agent), Some(mode), Some(tier)) = (agent, mode, tier) else {
-        return Err((json!({"outcome": "refused", "reason": "unknown agent, mode or tier"}), set.record));
+        return Err((
+            json!({"outcome": "refused", "reason": "unknown agent, mode or tier"}),
+            set.record,
+        ));
     };
-    let mut session = Session::with_state_home(&project, &state, &home)
-        .map_err(|e| (json!({"outcome": "refused", "reason": format!("no session: {e}")}), set.record.clone()))?;
+    let mut session = Session::with_state_home(&project, &state, &home).map_err(|e| {
+        (
+            json!({"outcome": "refused", "reason": format!("no session: {e}")}),
+            set.record.clone(),
+        )
+    })?;
     session.prompt_ceiling = None;
     session.prompt_ceiling_error = None;
     session.mode = mode;
     session.tier = tier;
     if let Some(path) = &set.policy {
-        let policy = fs::read(path).map_err(|e| (json!({"outcome":"refused", "reason":e.to_string()}), set.record.clone()))?;
+        let policy =
+            fs::read(path).map_err(|e| (json!({"outcome":"refused", "reason":e.to_string()}), set.record.clone()))?;
         let value: Value = serde_json::from_slice(&policy)
             .map_err(|e| (json!({"outcome":"refused", "reason":e.to_string()}), set.record.clone()))?;
         let policy = ringo_cli::turn_policy::TurnPolicy::from_json(&value)
@@ -257,29 +327,42 @@ fn run_set(set: Set) -> Run {
         session.handoff_pinned = true; // Phase 3 probes the handoff threshold through this flag
     }
     let Some(program) = &set.program else {
-        return Err((json!({"outcome": "refused",
+        return Err((
+            json!({"outcome": "refused",
                            "reason": "--program is required: live runs are refused until the provider transport is separated from the task's network access"}),
-                    set.record.clone()));
+            set.record.clone(),
+        ));
     };
     let program = PathBuf::from(program);
     if !program.is_file() {
-        return Err((json!({"outcome": "refused", "reason": format!("{} is not a file", program.display())}), set.record.clone()));
+        return Err((
+            json!({"outcome": "refused", "reason": format!("{} is not a file", program.display())}),
+            set.record.clone(),
+        ));
     }
     if let Some(live) = agent_cli(&program) {
-        return Err((json!({"outcome": "refused",
+        return Err((
+            json!({"outcome": "refused",
                            "reason": format!("{} is the installed {live} command: a live session, refused", program.display())}),
-                    set.record.clone()));
+            set.record.clone(),
+        ));
     }
     session.programs.insert(agent, program);
     let installed = session.program(agent).to_path_buf();
     if let Some(resume) = &set.resume {
-        let path = fs::canonicalize(resume)
-            .map_err(|e| (json!({"outcome": "refused", "reason": format!("{}: {e}", resume.display())}), set.record.clone()))?;
+        let path = fs::canonicalize(resume).map_err(|e| {
+            (
+                json!({"outcome": "refused", "reason": format!("{}: {e}", resume.display())}),
+                set.record.clone(),
+            )
+        })?;
         // A kept conversation handed on. A file `go_on` cannot read would leave the session fresh,
         // and the run would measure an unseeded turn under a seeded label: refused instead.
         if session.go_on(&path).is_none() {
-            return Err((json!({"outcome": "refused", "reason": format!("{} is not a conversation the shell can go on from", path.display())}),
-                        set.record.clone()));
+            return Err((
+                json!({"outcome": "refused", "reason": format!("{} is not a conversation the shell can go on from", path.display())}),
+                set.record.clone(),
+            ));
         }
     }
 
@@ -304,7 +387,15 @@ fn run_set(set: Set) -> Run {
     let id = match session.launch_agent(agent, set.write, &set.message) {
         Ok(id) => id,
         Err(e) => {
-            return finish(base, "refused", json!({"reason": e}), started, Value::Null, None, set.record)
+            return finish(
+                base,
+                "refused",
+                json!({"reason": e}),
+                started,
+                Value::Null,
+                None,
+                set.record,
+            );
         }
     };
     while session.job(id).map(|j| j.running()).unwrap_or(false) {
@@ -316,14 +407,18 @@ fn run_set(set: Set) -> Run {
         }
         let Ok(job) = session.job(id) else { break };
         let spent = job.tokens_so_far();
-        if let Some(cap) = set.budget_tokens && spent > cap {
+        if let Some(cap) = set.budget_tokens
+            && spent > cap
+        {
             // Stop this turn's process group only; never a broad kill by name.
             let _ = session.kill(id);
             outcome = "cap_breach";
             stopped_by = json!({"tokens": spent, "cap": cap});
             break;
         }
-        if let Some(cap) = set.budget_seconds && started.elapsed() > Duration::from_secs(cap) {
+        if let Some(cap) = set.budget_seconds
+            && started.elapsed() > Duration::from_secs(cap)
+        {
             let _ = session.kill(id);
             outcome = "timeout";
             stopped_by = json!({"seconds": started.elapsed().as_secs(), "cap": cap});
@@ -349,7 +444,17 @@ fn run_set(set: Set) -> Run {
     }
     let job = match session.job(id) {
         Ok(job) => job,
-        Err(e) => return finish(base, outcome, json!({"reason": e}), started, stopped_by, None, set.record),
+        Err(e) => {
+            return finish(
+                base,
+                outcome,
+                json!({"reason": e}),
+                started,
+                stopped_by,
+                None,
+                set.record,
+            );
+        }
     };
     let usage = json!({
         "input": job.tokens.input + job.live.input, "cache_write": job.tokens.cache_write + job.live.cache_write,
@@ -385,11 +490,16 @@ fn agent_cli(program: &Path) -> Option<String> {
     let stem = program.file_stem()?.to_string_lossy().to_ascii_lowercase();
     let exts: &[&str] = if cfg!(windows) { &["exe", "cmd"] } else { &[""] };
     Agent::all().into_iter().map(|a| a.spec().program.clone()).find(|name| {
-        let name_stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase());
+        let name_stem = Path::new(name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase());
         name_stem.as_deref() == Some(stem.as_str())
-            || std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|d| {
-                exts.iter().any(|e| fs::canonicalize(d.join(name).with_extension(e)).is_ok_and(|p| p == real))
-            }))
+            || std::env::var_os("PATH").is_some_and(|paths| {
+                std::env::split_paths(&paths).any(|d| {
+                    exts.iter()
+                        .any(|e| fs::canonicalize(d.join(name).with_extension(e)).is_ok_and(|p| p == real))
+                })
+            })
     })
 }
 
@@ -398,10 +508,19 @@ fn agent_cli(program: &Path) -> Option<String> {
 /// A turn that finished past a token cap keeps outcome `done` and carries `cap_overshoot`: with a
 /// backend that reports only at a turn's end, the cap saw the breach too late to stop anything, and
 /// the record must not dress that up as an exact stop.
-fn finish(mut base: Value, outcome: &str, extra: Value, started: Instant,
-          stopped_by: Value, token_cap: Option<u64>, record: Option<PathBuf>) -> Run {
-    let usage_total = ["input", "cache_write", "cache_read", "output"].into_iter()
-        .filter_map(|k| extra.pointer(&format!("/usage/{k}")).and_then(Value::as_u64)).sum::<u64>();
+fn finish(
+    mut base: Value,
+    outcome: &str,
+    extra: Value,
+    started: Instant,
+    stopped_by: Value,
+    token_cap: Option<u64>,
+    record: Option<PathBuf>,
+) -> Run {
+    let usage_total = ["input", "cache_write", "cache_read", "output"]
+        .into_iter()
+        .filter_map(|k| extra.pointer(&format!("/usage/{k}")).and_then(Value::as_u64))
+        .sum::<u64>();
     let usage_known = extra.pointer("/usage/counted").and_then(Value::as_bool) == Some(true)
         && extra.pointer("/usage/uncounted_calls").and_then(Value::as_u64) == Some(0);
     if let (Value::Object(base), Value::Object(add)) = (&mut base, &extra) {
@@ -411,11 +530,18 @@ fn finish(mut base: Value, outcome: &str, extra: Value, started: Instant,
     base["stopped_by"] = stopped_by;
     base["usage_total"] = if usage_known { json!(usage_total) } else { Value::Null };
     base["elapsed_s"] = json!(started.elapsed().as_secs_f64());
-    if outcome == "done" && let Some(cap) = token_cap && usage_total > cap {
+    if outcome == "done"
+        && let Some(cap) = token_cap
+        && usage_total > cap
+    {
         base["cap_overshoot"] = json!({"tokens": usage_total, "cap": cap});
     }
-    write_record(base, record.clone())
-        .map_err(|e| (json!({"outcome": outcome, "reason": format!("the record was not written: {e}")}), record))?;
+    write_record(base, record.clone()).map_err(|e| {
+        (
+            json!({"outcome": outcome, "reason": format!("the record was not written: {e}")}),
+            record,
+        )
+    })?;
     Ok(ExitCode::from(match outcome {
         "done" => 0,
         "cap_breach" | "timeout" => 3,
@@ -434,6 +560,7 @@ fn write_record(mut record: Value, path: Option<PathBuf>) -> Result<(), String> 
         o.insert("record".into(), json!(path.display().to_string()));
     }
     let part = path.with_extension("json.part");
-    fs::write(&part, record.to_string()).and_then(|_| fs::rename(&part, &path))
+    fs::write(&part, record.to_string())
+        .and_then(|_| fs::rename(&part, &path))
         .map_err(|e| format!("{}: {e}", path.display()))
 }

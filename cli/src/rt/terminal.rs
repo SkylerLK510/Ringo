@@ -41,10 +41,7 @@ pub fn summary_text(s: &Map<String, Value>, style: &str) -> String {
     let total: i128 = harness::TOKEN_KEYS.iter().map(|k| integer(k)).sum();
     let mut tokens = format!("{} total tokens", grouped(total));
     if integer("untokened_calls") > 0 {
-        tokens += &format!(
-            " (partial; {} unreported)",
-            calls(integer("untokened_calls"))
-        );
+        tokens += &format!(" (partial; {} unreported)", calls(integer("untokened_calls")));
     } else if integer("calls") == 0 {
         tokens += " (no calls)";
     } else if integer("unfinished_calls") > 0 {
@@ -60,10 +57,7 @@ pub fn summary_text(s: &Map<String, Value>, style: &str) -> String {
     let speed = s
         .get("output_tokens_per_second")
         .and_then(Value::as_f64)
-        .map_or_else(
-            || "output tok/s unknown".into(),
-            |r| format!("{r:.1} output tok/s"),
-        );
+        .map_or_else(|| "output tok/s unknown".into(), |r| format!("{r:.1} output tok/s"));
     let mut price = format!("${:.4}", number("cost_usd"));
     if integer("unpriced_calls") > 0 {
         price += &format!(" + {} unpriced", calls(integer("unpriced_calls")));
@@ -80,7 +74,7 @@ fn grouped(n: i128) -> String {
     text.chars()
         .enumerate()
         .map(|(i, c)| {
-            if i > 0 && (text.len() - i) % 3 == 0 {
+            if i > 0 && (text.len() - i).is_multiple_of(3) {
                 format!(",{c}")
             } else {
                 c.to_string()
@@ -123,26 +117,18 @@ impl Progress {
             let width: usize = 80;
             write_raw(&format!(
                 "\r\x1b[K{}",
-                line.chars()
-                    .take(width.saturating_sub(1))
-                    .collect::<String>()
+                line.chars().take(width.saturating_sub(1)).collect::<String>()
             ));
         }
     }
     pub fn update(&self, rec: &Map<String, Value>) {
-        let step = rec
-            .get("step")
-            .map(py::value_str)
-            .unwrap_or_else(|| "call".into());
+        let step = rec.get("step").map(py::value_str).unwrap_or_else(|| "call".into());
         let label: String = step
             .chars()
             .take(60)
             .map(|c| if py::isprintable(c) { c } else { '?' })
             .collect();
-        let attempt = rec
-            .get("attempt")
-            .map(py::value_str)
-            .unwrap_or_else(|| "1".into());
+        let attempt = rec.get("attempt").map(py::value_str).unwrap_or_else(|| "1".into());
         let status = rec.get("status").and_then(Value::as_str).unwrap_or("");
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let key = (step, attempt.clone());
@@ -236,14 +222,8 @@ mod tests {
     use serde_json::json;
     #[test]
     fn rates_use_reported_output_and_elapsed_wall_time() {
-        assert_eq!(
-            rate(Some(&json!({"output": 40})), Some(&json!(2.5))),
-            json!(16.0)
-        );
-        assert_eq!(
-            rate(Some(&json!({"output": 0})), Some(&json!(2))),
-            json!(0.0)
-        );
+        assert_eq!(rate(Some(&json!({"output": 40})), Some(&json!(2.5))), json!(16.0));
+        assert_eq!(rate(Some(&json!({"output": 0})), Some(&json!(2))), json!(0.0));
         for usage in [json!({}), json!({"output": true}), json!({"output": -1})] {
             assert!(rate(Some(&usage), Some(&json!(2))).is_null());
         }
@@ -272,9 +252,7 @@ mod tests {
         assert!(run.summary_elapsed(2.0)["output_tokens_per_second"].is_null());
         run.reserve().unwrap();
         assert_eq!(run.summary_elapsed(2.0)["unfinished_calls"], json!(1));
-        assert!(
-            summary_text(&run.summary_elapsed(2.0), "text").contains("partial; unfinished call")
-        );
+        assert!(summary_text(&run.summary_elapsed(2.0), "text").contains("partial; unfinished call"));
         let record = json!({"status": "ok", "usage": {"output": 20}, "seconds": 1.0});
         run.record(record.as_object().unwrap(), None, None).unwrap();
         let s = run.summary_elapsed(2.0);
@@ -288,9 +266,7 @@ mod tests {
     fn forced_redirected_progress_finishes_and_detaches_without_escape_codes() {
         let output = Arc::new(Mutex::new(String::new()));
         let sink = Arc::clone(&output);
-        let previous = harness::set_stderr(Some(Box::new(move |text| {
-            sink.lock().unwrap().push_str(text)
-        })));
+        let previous = harness::set_stderr(Some(Box::new(move |text| sink.lock().unwrap().push_str(text))));
         let run = Arc::new(Run::new(None, None, None).unwrap());
         {
             let _display = Guard::new(&run, "always");
@@ -315,9 +291,7 @@ mod tests {
         }
         let before = output.lock().unwrap().clone();
         run.record(
-            json!({"step": "later", "status": "reserved"})
-                .as_object()
-                .unwrap(),
+            json!({"step": "later", "status": "reserved"}).as_object().unwrap(),
             None,
             None,
         )

@@ -2,13 +2,24 @@ name: Offline runtime tests
 
 on:
   pull_request:
-  push:
-    branches: [main]
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
+  rust-style:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned Rust style tools
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+      - name: Check Rust formatting
+        run: cargo +1.99.1 fmt --manifest-path cli/Cargo.toml --all --check
+      - name: Lint all Rust targets
+        run: cargo +1.99.1 clippy --manifest-path cli/Cargo.toml --locked --all-targets --all-features -- -D warnings
+
   local-worker-containment:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -124,6 +135,8 @@ jobs:
         working-directory: cli
         env:
           RINGO_RELEASE_HOME: ${{ runner.temp }}/ringo-cli-state
+          # Light optimization reduces the time to replay the large context fixtures.
+          CARGO_PROFILE_TEST_OPT_LEVEL: '1'
       # every other target, listed by cargo so a new test cannot be left out; every failing one, not just the first.
       # The feature adds the turn runner.
       - if: matrix.group == 'rest'

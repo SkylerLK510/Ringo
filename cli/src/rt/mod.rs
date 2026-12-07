@@ -59,10 +59,33 @@ pub enum Exc {
 
 impl Exc {
     const KNOWN: [Exc; 27] = [
-        Exc::Value, Exc::Os, Exc::Key, Exc::Index, Exc::Type, Exc::Attribute, Exc::Runtime, Exc::Recursion,
-        Exc::Memory, Exc::Overflow, Exc::DecimalOverflow, Exc::UnicodeDecode, Exc::UnicodeEncode, Exc::JsonDecode,
-        Exc::Syntax, Exc::Indentation, Exc::Tab, Exc::StopIteration, Exc::KeyboardInterrupt, Exc::Context,
-        Exc::Judge, Exc::Call, Exc::Stopped, Exc::Timeout, Exc::Budget, Exc::Admission, Exc::NeedVerdicts,
+        Exc::Value,
+        Exc::Os,
+        Exc::Key,
+        Exc::Index,
+        Exc::Type,
+        Exc::Attribute,
+        Exc::Runtime,
+        Exc::Recursion,
+        Exc::Memory,
+        Exc::Overflow,
+        Exc::DecimalOverflow,
+        Exc::UnicodeDecode,
+        Exc::UnicodeEncode,
+        Exc::JsonDecode,
+        Exc::Syntax,
+        Exc::Indentation,
+        Exc::Tab,
+        Exc::StopIteration,
+        Exc::KeyboardInterrupt,
+        Exc::Context,
+        Exc::Judge,
+        Exc::Call,
+        Exc::Stopped,
+        Exc::Timeout,
+        Exc::Budget,
+        Exc::Admission,
+        Exc::NeedVerdicts,
     ];
 
     pub fn name(self) -> &'static str {
@@ -140,9 +163,20 @@ impl Exc {
 }
 
 const OS_SUBCLASSES: [&str; 14] = [
-    "BlockingIOError", "ChildProcessError", "BrokenPipeError", "ConnectionAbortedError", "ConnectionRefusedError",
-    "ConnectionResetError", "FileExistsError", "FileNotFoundError", "IsADirectoryError", "NotADirectoryError",
-    "InterruptedError", "PermissionError", "ProcessLookupError", "TimeoutError",
+    "BlockingIOError",
+    "ChildProcessError",
+    "BrokenPipeError",
+    "ConnectionAbortedError",
+    "ConnectionRefusedError",
+    "ConnectionResetError",
+    "FileExistsError",
+    "FileNotFoundError",
+    "IsADirectoryError",
+    "NotADirectoryError",
+    "InterruptedError",
+    "PermissionError",
+    "ProcessLookupError",
+    "TimeoutError",
 ];
 
 /// The OSError subclass Python raises for an errno (`OSError(errno, ...)` picks it), if any.
@@ -185,7 +219,11 @@ pub struct Error {
 
 impl Error {
     pub fn new(exc: Exc, msg: impl Into<String>) -> Error {
-        Error { exc, msg: msg.into(), data: None }
+        Error {
+            exc,
+            msg: msg.into(),
+            data: None,
+        }
     }
     pub fn value(msg: impl Into<String>) -> Error {
         Error::new(Exc::Value, msg)
@@ -209,7 +247,11 @@ impl Error {
     /// as Python names the subclass it raises (FileNotFoundError, PermissionError, ...).
     pub fn type_name(&self) -> &'static str {
         if self.exc == Exc::Os
-            && let Some(name) = self.msg.strip_prefix("[Errno ").and_then(|m| m.split(']').next()?.parse().ok()).and_then(os_subclass)
+            && let Some(name) = self
+                .msg
+                .strip_prefix("[Errno ")
+                .and_then(|m| m.split(']').next()?.parse().ok())
+                .and_then(os_subclass)
         {
             return name;
         }
@@ -256,7 +298,9 @@ pub fn select(home: &std::path::Path) -> Result<Selection> {
     if let Some(pinned) = std::env::var_os("RINGO_PINNED") {
         let mut meta = pyjson::loads(&pinned.to_string_lossy())?;
         verify_pinned(&meta, &exe, &binary_sha256)?;
-        let map = meta.as_object_mut().ok_or_else(|| Error::value("RINGO_PINNED is not an object"))?;
+        let map = meta
+            .as_object_mut()
+            .ok_or_else(|| Error::value("RINGO_PINNED is not an object"))?;
         map.insert("binary_sha256".into(), binary_sha256.into());
         return Ok(Selection::Native(meta));
     }
@@ -310,7 +354,9 @@ fn verify_pinned(meta: &serde_json::Value, exe: &std::path::Path, binary_sha256:
     }
     let state = py::realpath(&crate::state_root())?;
     let bundle = state.join("bundles").join(id);
-    let real = bundle.canonicalize().map_err(|_| refuse("its release is not staged here"))?;
+    let real = bundle
+        .canonicalize()
+        .map_err(|_| refuse("its release is not staged here"))?;
     // releases.py passes the bundle's resolved path itself; anything else, a symlink to it included, is refused
     if real != bundle || std::path::Path::new(text("root")) != bundle {
         return Err(refuse("its root is not this release state's bundle"));
@@ -355,7 +401,14 @@ fn verify_pinned(meta: &serde_json::Value, exe: &std::path::Path, binary_sha256:
 
 /// latency.canonical(): sorted keys, no spaces, ASCII only.
 pub fn canonical(value: &serde_json::Value) -> String {
-    pyjson::dumps_with(value, pyjson::Opts { separators: Some((",", ":")), sort_keys: true, ..Default::default() })
+    pyjson::dumps_with(
+        value,
+        pyjson::Opts {
+            separators: Some((",", ":")),
+            sort_keys: true,
+            ..Default::default()
+        },
+    )
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
