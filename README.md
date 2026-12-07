@@ -24,9 +24,19 @@ Release staging and `ringo.py release update` also refresh submodules when `.git
 
 ## Quick start
 
-Install git, [stable Rust](https://www.rust-lang.org/tools/install), Python 3.11+,
-and a supported agent CLI such as [Codex](https://github.com/openai/codex) or
-[Claude Code](https://code.claude.com/docs/en/setup).
+Install git, Python 3.11+, and at least one supported agent CLI such as
+[Codex](https://github.com/openai/codex) or [Claude Code](https://code.claude.com/docs/en/setup). Then, on macOS
+(Apple silicon) or Linux (x86-64):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SkylerLK510/Ringo/main/install.sh | sh
+```
+
+This installs the latest release's prebuilt `ringo` in `~/.local/bin` (SHA-256 verified) and its runtime in
+`~/.local/share/ringo`. That copy keeps itself up to date: an open shell fetches each new release in the background and
+says `↑ update ready · /restart`, and quitting applies it too.
+
+To build from source instead, also install a current stable [Rust toolchain](https://www.rust-lang.org/tools/install):
 
 ```sh
 git clone https://github.com/SkylerLK510/Ringo.git
@@ -34,11 +44,12 @@ cd Ringo
 cargo install --locked --path cli
 ```
 
-Make sure Cargo's bin directory is on your `PATH` (`~/.cargo/bin` on macOS and Linux).
-Open a terminal in a project you want to work on and run `ringo`. First-run setup
-helps you select agents and sign in. Keep the Ringo checkout available for prompts,
-plans and the Python runtime. The [setup guide](docs/GETTING-STARTED.md#use-a-prebuilt-binary)
-also covers prebuilt binaries.
+Keep that checkout: the installed binary uses its prompts, plans and Python runtime. A build of your own does not
+replace itself; `/update` (or `git pull` and the same `cargo install`) moves it to the release. Make sure Cargo's
+bin directory is on your `PATH` (`~/.cargo/bin` on macOS and Linux).
+
+Then open a terminal in a project you want to work on and type `ringo`. First-run setup helps you select agents and
+sign in. The [setup guide](docs/GETTING-STARTED.md#use-a-prebuilt-binary) covers prebuilt binaries in more detail.
 
 Try asking an agent to explain the project. If both agents are configured, ask a
 second one to check the explanation.

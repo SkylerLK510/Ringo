@@ -72,44 +72,87 @@ fn work(dir: &Path) -> String {
     fs::read_to_string(dir.join("bin/claude.work")).unwrap_or_default()
 }
 
-/// `ringo` on a pty in a project of its own with a turn of the stand-in claude under way: the shell, the terminal's
-/// side of the pty, and the folder that holds its state, home and project.
-fn shell_at_work(name: &str, claude: &str) -> (Child, fs::File, PathBuf) {
+fn setup_shell(name: &str, claude: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ringo-end-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let (bin, state, project) = (dir.join("bin"), dir.join("state"), dir.join("project"));
     for d in [&bin, &state, &project, &dir.join("home")] {
         fs::create_dir_all(d).unwrap();
     }
-    assert!(Command::new("git").arg("-C").arg(&project).args(["init", "-q"]).status().unwrap().success());
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&project)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
     fs::write(state.join("agents.json"), r#"{"agents":["claude"]}"#).unwrap();
     fs::write(bin.join("claude"), claude).unwrap();
     fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+/// Open the shell with a controlling terminal and the test's own state, home and project.
+fn open_shell(dir: &Path) -> (Child, fs::File) {
     let (mut terminal, mut shell_side) = (0, 0);
-    let mut size = libc::winsize { ws_row: 40, ws_col: 140, ws_xpixel: 0, ws_ypixel: 0 };
+    let mut size = libc::winsize {
+        ws_row: 40,
+        ws_col: 140,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // macOS declares the size `*mut`, Linux `*const`: a raw pointer suits both (a `&mut` trips clippy on Linux).
+    let size: *mut libc::winsize = &mut size;
     // SAFETY: openpty fills the two descriptors, which this test then owns; the name and settings may be null.
     let (mut terminal, shell_side) = unsafe {
-        assert_eq!(libc::openpty(&mut terminal, &mut shell_side, std::ptr::null_mut(), std::ptr::null_mut(), &mut size), 0);
+        assert_eq!(
+            libc::openpty(
+                &mut terminal,
+                &mut shell_side,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                size
+            ),
+            0
+        );
         libc::fcntl(terminal, libc::F_SETFL, libc::O_NONBLOCK);
         // the shell must not be handed the terminal's side: a pty hangs up only when every copy of it is closed
         libc::fcntl(terminal, libc::F_SETFD, libc::FD_CLOEXEC);
         libc::fcntl(shell_side, libc::F_SETFD, libc::FD_CLOEXEC);
         (fs::File::from_raw_fd(terminal), OwnedFd::from_raw_fd(shell_side))
     };
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let path = format!(
+        "{}:{}",
+        dir.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ringo"));
-    cmd.current_dir(&project).env("PATH", path).env("HOME", dir.join("home")).env("RINGO_RELEASE_HOME", &state)
-        .env("TERM", "xterm-256color").env("RINGO_NO_UPDATE_CHECK", "1")
-        .env_remove("RINGO_CHILD").env_remove("RINGO_HOME").env_remove("CODEX_HOME")
-        .stdin(Stdio::from(shell_side.try_clone().unwrap())).stdout(Stdio::from(shell_side.try_clone().unwrap()))
+    cmd.current_dir(dir.join("project"))
+        .env("PATH", path)
+        .env("HOME", dir.join("home"))
+        .env("RINGO_RELEASE_HOME", dir.join("state"))
+        .env("TERM", "xterm-256color")
+        .env("RINGO_NO_UPDATE_CHECK", "1")
+        .env_remove("RINGO_CHILD")
+        .env_remove("RINGO_HOME")
+        .env_remove("CODEX_HOME")
+        .env_remove("RINGO_CONTEXT")
+        .env_remove("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+        .env_remove("DISABLE_AUTO_COMPACT")
+        .stdin(Stdio::from(shell_side.try_clone().unwrap()))
+        .stdout(Stdio::from(shell_side.try_clone().unwrap()))
         .stderr(Stdio::from(shell_side));
     // SAFETY: setsid and ioctl are async-signal-safe. The pty becomes the shell's controlling terminal, so closing
     // the terminal's side hangs the shell up, as closing a terminal window does.
     unsafe {
-        cmd.pre_exec(|| match libc::setsid() != -1 && libc::ioctl(0, libc::TIOCSCTTY as _, 0) != -1 {
-            true => Ok(()),
-            false => Err(std::io::Error::last_os_error()),
-        });
+        cmd.pre_exec(
+            || match libc::setsid() != -1 && libc::ioctl(0, libc::TIOCSCTTY as _, 0) != -1 {
+                true => Ok(()),
+                false => Err(std::io::Error::last_os_error()),
+            },
+        );
     }
     let shell = cmd.spawn().unwrap();
     drop(cmd); // its copies of the shell's side of the pty
@@ -118,19 +161,41 @@ fn shell_at_work(name: &str, claude: &str) -> (Child, fs::File, PathBuf) {
     // at once, and an Enter right behind another key is a paste's, not a line being sent.
     let (mut all, deadline) = (Vec::new(), Instant::now() + Duration::from_secs(30));
     while !all.windows(6).any(|w| w == b"\x1b[?25h") {
-        assert!(Instant::now() < deadline, "the shell did not open: {}", String::from_utf8_lossy(&all));
+        assert!(
+            Instant::now() < deadline,
+            "the shell did not open: {}",
+            String::from_utf8_lossy(&all)
+        );
         seen(&mut terminal, &mut all);
         std::thread::sleep(Duration::from_millis(20));
     }
     pass(&mut terminal, &mut all, 300);
-    for key in "@claude build it".bytes() {
+    (shell, terminal)
+}
+
+fn send_line(terminal: &mut fs::File, all: &mut Vec<u8>, line: &str) {
+    // Keep the new line's keys out of the paste window of the previous Enter.
+    pass(terminal, all, 300);
+    for key in line.bytes() {
         terminal.write_all(&[key]).unwrap();
-        pass(&mut terminal, &mut all, 10);
+        pass(terminal, all, 10);
     }
-    pass(&mut terminal, &mut all, 300);
+    pass(terminal, all, 300);
     terminal.write_all(b"\r").unwrap();
+}
+
+/// Start a turn of the stand-in agent and wait for it to begin working.
+fn shell_at_work(name: &str, claude: &str) -> (Child, fs::File, PathBuf) {
+    let dir = setup_shell(name, claude);
+    let (shell, mut terminal) = open_shell(&dir);
+    let (mut all, deadline) = (Vec::new(), Instant::now() + Duration::from_secs(30));
+    send_line(&mut terminal, &mut all, "@claude build it");
     while work(&dir).lines().count() < 2 {
-        assert!(Instant::now() < deadline, "the turn did not start: {}", String::from_utf8_lossy(&all));
+        assert!(
+            Instant::now() < deadline,
+            "the turn did not start: {}",
+            String::from_utf8_lossy(&all)
+        );
         pass(&mut terminal, &mut all, 20);
     }
     (shell, terminal, dir)
@@ -152,8 +217,15 @@ fn ended_as_quit_does(shell: &mut Child, dir: &Path, mut each: impl FnMut()) {
     assert_eq!(work(dir), marks, "the agent's step went on after the shell was gone");
     assert!(!marks.contains("FINISHED"));
     let usage = fs::read_to_string(dir.join("state/usage.jsonl")).unwrap_or_default();
-    assert!(usage.lines().count() == 1 && usage.contains("claude"), "the stopped turn is in the usage record: {usage:?}");
-    let kept = fs::read_dir(dir.join("state/shell")).unwrap().flatten().filter(|e| e.path().join("resume.json").is_file()).count();
+    assert!(
+        usage.lines().count() == 1 && usage.contains("claude"),
+        "the stopped turn is in the usage record: {usage:?}"
+    );
+    let kept = fs::read_dir(dir.join("state/shell"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().join("resume.json").is_file())
+        .count();
     assert_eq!(kept, 1, "the conversation is kept for ringo --resume");
 }
 
@@ -177,7 +249,11 @@ fn a_killed_shell_stops_its_turn_and_puts_the_terminal_back() {
     unsafe { libc::kill(shell.id() as libc::pid_t, libc::SIGTERM) };
     ended_as_quit_does(&mut shell, &dir, || seen(&mut terminal, &mut all));
     seen(&mut terminal, &mut all);
-    assert!(all.windows(8).any(|w| w == b"\x1b[?1049l"), "the alternate screen is left: {}", String::from_utf8_lossy(&all));
+    assert!(
+        all.windows(8).any(|w| w == b"\x1b[?1049l"),
+        "the alternate screen is left: {}",
+        String::from_utf8_lossy(&all)
+    );
     assert!(terminal.as_raw_fd() >= 0);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -192,19 +268,41 @@ fn a_reply_shows_its_last_word_at_a_pause_and_a_table_once_it_is_whole() {
     let (mut all, deadline) = (Vec::new(), Instant::now() + Duration::from_secs(20));
     // the word the pieces stopped in shows during the pause, before the next piece comes
     while !has(&all, "quokk") {
-        assert!(!work(&dir).contains("resumed"), "the word waited for the next piece: {}", String::from_utf8_lossy(&all));
-        assert!(Instant::now() < deadline, "the reply never showed: {}", String::from_utf8_lossy(&all));
+        assert!(
+            !work(&dir).contains("resumed"),
+            "the word waited for the next piece: {}",
+            String::from_utf8_lossy(&all)
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the reply never showed: {}",
+            String::from_utf8_lossy(&all)
+        );
         pass(&mut terminal, &mut all, 20);
     }
     while !work(&dir).contains("FINISHED") {
-        assert!(Instant::now() < deadline, "the turn did not finish: {}", String::from_utf8_lossy(&all));
+        assert!(
+            Instant::now() < deadline,
+            "the turn did not finish: {}",
+            String::from_utf8_lossy(&all)
+        );
         pass(&mut terminal, &mut all, 20);
     }
     pass(&mut terminal, &mut all, 400);
-    assert!(has(&all, "a table is being written"), "one line stood in for the table as it came");
+    assert!(
+        has(&all, "a table is being written"),
+        "one line stood in for the table as it came"
+    );
     // (single words: the terminal is sent only the cells that changed, and a space that stayed blank is skipped)
-    assert!(has(&all, "wombat") && has(&all, "numbat") && has(&all, "them."), "and then all of it showed");
-    assert!(!has(&all, "| Name") && !has(&all, "|---"), "its rows never showed as bars: {}", String::from_utf8_lossy(&all));
+    assert!(
+        has(&all, "wombat") && has(&all, "numbat") && has(&all, "them."),
+        "and then all of it showed"
+    );
+    assert!(
+        !has(&all, "| Name") && !has(&all, "|---"),
+        "its rows never showed as bars: {}",
+        String::from_utf8_lossy(&all)
+    );
     // SAFETY: sends a signal to the shell this test started.
     unsafe { libc::kill(shell.id() as libc::pid_t, libc::SIGTERM) };
     let gone = Instant::now() + Duration::from_secs(10);
@@ -215,5 +313,75 @@ fn a_reply_shows_its_last_word_at_a_pause_and_a_table_once_it_is_whole() {
         }
         pass(&mut terminal, &mut all, 20);
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compaction_persists_an_exact_window_and_switches_back_to_adaptive() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = setup_shell(
+        "compaction",
+        r#"#!/bin/sh
+case "$*" in *no-session-persistence*) exit 0 ;; *--input-format*) ;; *) echo '2.1.318 (Claude Code)'; exit 0 ;; esac
+case " $* " in *' --resume '*) start=resume ;; *) start=fresh ;; esac
+IFS= read -r request
+printf '%s|%s|%s\n' "$DISABLE_AUTO_COMPACT" "$CLAUDE_CODE_AUTO_COMPACT_WINDOW" "$start" >> "$0.work"
+case "$request" in *past-window*) fills=320006 ;; *) fills=320005 ;; esac
+echo '{"type":"system","subtype":"init","session_id":"s-window","apiKeySource":"none"}'
+printf '{"type":"assistant","message":{"id":"m1","content":[],"usage":{"input_tokens":%s,"output_tokens":0}},"parent_tool_use_id":null}\n' "$fills"
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
+"#,
+    );
+    let quit = |mut shell: Child, mut terminal: fs::File, mut all: Vec<u8>| {
+        send_line(&mut terminal, &mut all, "/quit");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = shell.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = shell.kill();
+                panic!("the shell did not quit: {}", String::from_utf8_lossy(&all));
+            }
+            pass(&mut terminal, &mut all, 20);
+        }
+    };
+
+    let (shell, mut terminal) = open_shell(&dir);
+    let mut all = Vec::new();
+    send_line(&mut terminal, &mut all, "/compaction 400007");
+    quit(shell, terminal, all);
+
+    let settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("state/shell-settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["compaction"], "400007");
+
+    let (shell, mut terminal) = open_shell(&dir);
+    let mut all = Vec::new();
+    let turn = |terminal: &mut fs::File, all: &mut Vec<u8>, line: &str, count: usize, expected: &str| {
+        send_line(terminal, all, line);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs::read_to_string(dir.join("state/usage.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+            < count
+        {
+            assert!(
+                Instant::now() < deadline,
+                "turn {count} did not finish: {}",
+                String::from_utf8_lossy(all)
+            );
+            pass(terminal, all, 20);
+        }
+        assert_eq!(work(&dir).lines().nth(count - 1), Some(expected));
+    };
+    turn(&mut terminal, &mut all, "@claude inspect threshold", 1, "|400007|fresh");
+    turn(&mut terminal, &mut all, "@claude past-window", 2, "|400007|resume");
+    turn(&mut terminal, &mut all, "@claude inspect handoff", 3, "|400007|fresh");
+    send_line(&mut terminal, &mut all, "/compaction adaptive");
+    turn(&mut terminal, &mut all, "@claude inspect adaptive", 4, "1||resume");
+    quit(shell, terminal, all);
     let _ = fs::remove_dir_all(&dir);
 }

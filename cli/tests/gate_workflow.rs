@@ -3,11 +3,11 @@
 //! `#[ignore]`d: run them with `cargo test --test gate_workflow -- --ignored`.
 #![cfg(unix)]
 
-use ringo_cli::rt::workflow::{self as wf, difflib};
 use ringo_cli::rt::harness::{Backend, CallFn};
 use ringo_cli::rt::py::Num;
-use ringo_cli::rt::{pyjson, Error};
-use serde_json::{json, Map, Value};
+use ringo_cli::rt::workflow::{self as wf, difflib};
+use ringo_cli::rt::{Error, pyjson};
+use serde_json::{Map, Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -240,7 +240,11 @@ fn python_with(function: &str, cases: &[Value], flags: &[&str]) -> Vec<String> {
     let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()).unwrap());
     let out = child.wait_with_output().unwrap();
     writer.join().unwrap();
-    assert!(out.status.success(), "driver failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "driver failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let results: Vec<String> = serde_json::from_slice(&out.stdout).expect("driver output");
     assert_eq!(results.len(), cases.len());
     results
@@ -269,12 +273,28 @@ fn gate(function: &str, cases: &[Value], rust: impl Fn(&Value) -> String) -> usi
         let got = rust(case);
         if &got != want {
             let input = pyjson::dumps(case);
-            bad.push(format!("input ({} bytes): {}\n  python: {}\n  rust:   {}", input.len(), short(&input), short(want), short(&got)));
+            bad.push(format!(
+                "input ({} bytes): {}\n  python: {}\n  rust:   {}",
+                input.len(),
+                short(&input),
+                short(want),
+                short(&got)
+            ));
         }
     }
-    assert!(bad.is_empty(), "{function}: {} of {} differ:\n{}", bad.len(), cases.len(), bad[..bad.len().min(6)].join("\n"));
+    assert!(
+        bad.is_empty(),
+        "{function}: {} of {} differ:\n{}",
+        bad.len(),
+        cases.len(),
+        bad[..bad.len().min(6)].join("\n")
+    );
     let ok = want.iter().filter(|w| w.starts_with("{\"ok\"")).count();
-    eprintln!("{function}: {} cases identical ({ok} results, {} errors)", cases.len(), cases.len() - ok);
+    eprintln!(
+        "{function}: {} cases identical ({ok} results, {} errors)",
+        cases.len(),
+        cases.len() - ok
+    );
     cases.len()
 }
 
@@ -313,23 +333,132 @@ impl Rng {
 // strict_json
 
 const JSON_FIXTURES: &[&str] = &[
-    "", " ", "{}", "[]", "{\"a\":1}", "[1,]", "{\"a\":1,}", "{", "[", "\"abc", "\"\\x\"", "\"\\u12\"", "\"\\u12x4\"",
-    "\"a\u{1}\"", "nul", "tru", "fals", "null ", " null", "nulll", "-", "-x", "1.", "1e", "1e+", "1E+5", "1.5e-3",
-    "-0", "-0.0", "0.1", "00", "01", "[1 2]", "{\"a\" 1}", "{\"a\":1 \"b\":2}", "{1:2}", "\u{feff}{}", " \u{feff}{}",
-    "{\"a\":[1,}", "[,]", "{,}", "{\"a\":}", "\"\\ud83d\\ude00\"", "\"\\ud83d\"", "\"\\ude00\"", "\"\\ud83d\\u0041\"",
-    "\"\\ud83dx\"", "\"\\ud83d\\uzzzz\"", "\"\\ud83d\\u12\"", "\"\\ud83d\\ud83d\\ude00\"", "\"a\\udc00\\udc00b\"",
-    "{\"é\": \"😀\"}", "\"\t\"", "\"\\/\"", "\"\\b\\f\\n\\r\\t\"", "{\r\n\"a\"\r\n:\r\n1\r\n}", "{\"a\":1}\n\n x",
-    "[1]\n\n\n]", "éééé x", "[\"é\", 1 2]", "{\"files\": {}, \"files\": {}}", "{\"x\": NaN}", "{\"x\": 1e400}",
-    "-Infinity", "Infinity", "NaN", "[-Infinity]", "[-Inf]", "{\"a\":{\"b\":1,\"b\":[NaN]}}", "{\"a\":[1e999], \"a\":2}",
-    "\"\\u00e9\"", "\"\\uD83D\\uDE00\"", "\"\\u", "\"\\u0041", "\"\\", "\"abc\\", "1.5E", "-01", "2.", ".5", "+1",
-    "[1, 2, 3]   ", "\n\n\"a\nb\"", "{\"a\":1}{}", "[\"a\" : 1]", "{\"a\",1}", "[true false]", "{\"\":\"\"}",
-    "{\"a\": 1, \"b\": {\"a\": 2}, \"c\": [{\"a\": 3}, {\"a\": 4}]}", "123456789012345678901234567890",
-    "1.7976931348623157e308", "1.7976931348623159e308", "4.9e-324", "1e-400", "-1e-400", "0e0", "0E+0",
+    "",
+    " ",
+    "{}",
+    "[]",
+    "{\"a\":1}",
+    "[1,]",
+    "{\"a\":1,}",
+    "{",
+    "[",
+    "\"abc",
+    "\"\\x\"",
+    "\"\\u12\"",
+    "\"\\u12x4\"",
+    "\"a\u{1}\"",
+    "nul",
+    "tru",
+    "fals",
+    "null ",
+    " null",
+    "nulll",
+    "-",
+    "-x",
+    "1.",
+    "1e",
+    "1e+",
+    "1E+5",
+    "1.5e-3",
+    "-0",
+    "-0.0",
+    "0.1",
+    "00",
+    "01",
+    "[1 2]",
+    "{\"a\" 1}",
+    "{\"a\":1 \"b\":2}",
+    "{1:2}",
+    "\u{feff}{}",
+    " \u{feff}{}",
+    "{\"a\":[1,}",
+    "[,]",
+    "{,}",
+    "{\"a\":}",
+    "\"\\ud83d\\ude00\"",
+    "\"\\ud83d\"",
+    "\"\\ude00\"",
+    "\"\\ud83d\\u0041\"",
+    "\"\\ud83dx\"",
+    "\"\\ud83d\\uzzzz\"",
+    "\"\\ud83d\\u12\"",
+    "\"\\ud83d\\ud83d\\ude00\"",
+    "\"a\\udc00\\udc00b\"",
+    "{\"é\": \"😀\"}",
+    "\"\t\"",
+    "\"\\/\"",
+    "\"\\b\\f\\n\\r\\t\"",
+    "{\r\n\"a\"\r\n:\r\n1\r\n}",
+    "{\"a\":1}\n\n x",
+    "[1]\n\n\n]",
+    "éééé x",
+    "[\"é\", 1 2]",
+    "{\"files\": {}, \"files\": {}}",
+    "{\"x\": NaN}",
+    "{\"x\": 1e400}",
+    "-Infinity",
+    "Infinity",
+    "NaN",
+    "[-Infinity]",
+    "[-Inf]",
+    "{\"a\":{\"b\":1,\"b\":[NaN]}}",
+    "{\"a\":[1e999], \"a\":2}",
+    "\"\\u00e9\"",
+    "\"\\uD83D\\uDE00\"",
+    "\"\\u",
+    "\"\\u0041",
+    "\"\\",
+    "\"abc\\",
+    "1.5E",
+    "-01",
+    "2.",
+    ".5",
+    "+1",
+    "[1, 2, 3]   ",
+    "\n\n\"a\nb\"",
+    "{\"a\":1}{}",
+    "[\"a\" : 1]",
+    "{\"a\",1}",
+    "[true false]",
+    "{\"\":\"\"}",
+    "{\"a\": 1, \"b\": {\"a\": 2}, \"c\": [{\"a\": 3}, {\"a\": 4}]}",
+    "123456789012345678901234567890",
+    "1.7976931348623157e308",
+    "1.7976931348623159e308",
+    "4.9e-324",
+    "1e-400",
+    "-1e-400",
+    "0e0",
+    "0E+0",
 ];
 
 fn json_scalar(r: &mut Rng) -> String {
-    let nums = ["0", "-0", "1", "-12", "3.25", "1e5", "1E-3", "-0.0", "12345678901234567890", "1.5e300", "2.5E+2", "7"];
-    let strs = ["\"\"", "\"a\"", "\"é\"", "\"😀\"", "\"\\n\"", "\"\\u00e9\"", "\"\\ud83d\\ude00\"", "\"\\\"\"", "\"a b\"", "\"\\/\""];
+    let nums = [
+        "0",
+        "-0",
+        "1",
+        "-12",
+        "3.25",
+        "1e5",
+        "1E-3",
+        "-0.0",
+        "12345678901234567890",
+        "1.5e300",
+        "2.5E+2",
+        "7",
+    ];
+    let strs = [
+        "\"\"",
+        "\"a\"",
+        "\"é\"",
+        "\"😀\"",
+        "\"\\n\"",
+        "\"\\u00e9\"",
+        "\"\\ud83d\\ude00\"",
+        "\"\\\"\"",
+        "\"a b\"",
+        "\"\\/\"",
+    ];
     match r.below(5) {
         0 => r.pick(&["null", "true", "false"]).to_string(),
         1 | 2 => r.pick(&nums).to_string(),
@@ -345,7 +474,9 @@ fn json_value(r: &mut Rng, depth: usize) -> String {
     }
     let n = r.below(4);
     if r.chance(50) {
-        let items: Vec<String> = (0..n).map(|_| format!("{}{}{}", w(r), json_value(r, depth - 1), w(r))).collect();
+        let items: Vec<String> = (0..n)
+            .map(|_| format!("{}{}{}", w(r), json_value(r, depth - 1), w(r)))
+            .collect();
         format!("[{}{}]", items.join(","), w(r))
     } else {
         let keys = ["\"a\"", "\"b\"", "\"files\"", "\"é\"", "\"\"", "\"rationale\""];
@@ -357,7 +488,10 @@ fn json_value(r: &mut Rng, depth: usize) -> String {
 }
 
 fn mutate(r: &mut Rng, text: &str) -> String {
-    let set = ["{", "}", "[", "]", ",", ":", "\"", "\\", "u", "0", "1", "e", "-", ".", "n", "N", "I", " ", "\n", "\u{1}", "é", "😀", "x"];
+    let set = [
+        "{", "}", "[", "]", ",", ":", "\"", "\\", "u", "0", "1", "e", "-", ".", "n", "N", "I", " ", "\n", "\u{1}", "é",
+        "😀", "x",
+    ];
     let mut c: Vec<String> = text.chars().map(String::from).collect();
     for _ in 0..r.below(3) + 1 {
         let at = r.below(c.len() + 1);
@@ -448,7 +582,11 @@ fn strict_json_nesting_boundary_is_near_python() {
         let (mut lo, mut hi) = (1usize, 400_000usize);
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
-            if deep(&nest(open, inner, close, mid)) { hi = mid - 1 } else { lo = mid }
+            if deep(&nest(open, inner, close, mid)) {
+                hi = mid - 1
+            } else {
+                lo = mid
+            }
         }
         let py: usize = serde_json::from_str::<Value>(&want).unwrap()["ok"].as_u64().unwrap() as usize;
         eprintln!("nesting limit for {open}{inner}{close}: python {py}, rust {lo}");
@@ -466,7 +604,14 @@ fn file_map_matches_python() {
         "a/../b", "...", "a.", "x/y/z.md", " ", "a b", "a\nb", "😀",
     ];
     let mut cases: Vec<Value> = names.iter().map(|n| json!([{ *n: "x" }, "files"])).collect();
-    for bad in [json!(null), json!([]), json!("a"), json!({"a": 1}), json!({"a": null}), json!({"a": "x", "b": ["y"]})] {
+    for bad in [
+        json!(null),
+        json!([]),
+        json!("a"),
+        json!({"a": 1}),
+        json!({"a": null}),
+        json!({"a": "x", "b": ["y"]}),
+    ] {
         cases.push(json!([bad, "candidate files"]));
     }
     cases.push(json!([{ "a": "x".repeat(2_000_000) }, "files"]));
@@ -474,15 +619,27 @@ fn file_map_matches_python() {
     cases.push(json!([{ "a": "é".repeat(1_000_001) }, "files"]));
     cases.push(json!([{ "a": "x".repeat(1_000_000), "b": "y".repeat(1_000_001) }, "files"]));
     cases.push(json!([{ "a": "x".repeat(1_000_000), "b": "y".repeat(1_000_000) }, "files"]));
-    gate("file_map", &cases, |c| enc(wf::file_map(&c[0], s(&c[1])).map(|m| Value::Object(m.clone()))));
+    gate("file_map", &cases, |c| {
+        enc(wf::file_map(&c[0], s(&c[1])).map(|m| Value::Object(m.clone())))
+    });
 }
 
 #[test]
 fn near_miss_matches_python() {
     let mut r = Rng(0x5eed_0002);
-    let alphabet = ["a", "b", "\n", "c", "é", "😀", " ", "'", "\"", "\\", "\u{200b}", "\u{feff}", "\u{3000}", "\t"];
-    let mut cases = vec![json!(["", "x"]), json!(["abc", "x"]), json!(["abc\ndef", "dex"]), json!(["a".repeat(500), "a".repeat(501)])];
-    cases.push(json!([format!("x\n{}y", "é".repeat(300)), format!("{}z", "é".repeat(250))]));
+    let alphabet = [
+        "a", "b", "\n", "c", "é", "😀", " ", "'", "\"", "\\", "\u{200b}", "\u{feff}", "\u{3000}", "\t",
+    ];
+    let mut cases = vec![
+        json!(["", "x"]),
+        json!(["abc", "x"]),
+        json!(["abc\ndef", "dex"]),
+        json!(["a".repeat(500), "a".repeat(501)]),
+    ];
+    cases.push(json!([
+        format!("x\n{}y", "é".repeat(300)),
+        format!("{}z", "é".repeat(250))
+    ]));
     for _ in 0..3000 {
         let text = r.text(&alphabet, 40);
         let old = if r.chance(60) && !text.is_empty() {
@@ -499,7 +656,9 @@ fn near_miss_matches_python() {
             cases.push(json!([text, old]));
         }
     }
-    gate("near_miss", &cases, |c| enc(Ok(Value::String(wf::near_miss(s(&c[0]), s(&c[1]))))));
+    gate("near_miss", &cases, |c| {
+        enc(Ok(Value::String(wf::near_miss(s(&c[0]), s(&c[1])))))
+    });
 }
 
 fn edit(path: &str, old: &str, new: &str) -> Value {
@@ -571,7 +730,9 @@ fn materialize_matches_python() {
         };
         cases.push(json!([cur, cur, reply]));
     }
-    gate("materialize", &cases, |c| enc(wf::materialize(&files(&c[0]), &files(&c[1]), &c[2]).map(Value::Object)));
+    gate("materialize", &cases, |c| {
+        enc(wf::materialize(&files(&c[0]), &files(&c[1]), &c[2]).map(Value::Object))
+    });
 }
 
 /// run()'s parse for the JSON protocol: strict_json, then materialize. A lone surrogate in a file's text fails with
@@ -587,7 +748,9 @@ fn json_protocol_parse_matches_python() {
         r#"{"edits": [{"path": "a.py", "old": "x = 1", "new": "y"}], "rationale": "r"}"#,
         r#"{"edits": [{"path": "a.py", "old": "x = 2", "new": "y"}], "rationale": "r"}"#,
         r#"{"files": {"a.py": "x", "b.py": ""}, "rationale": "r", "files": {}}"#,
-        "not json", "[1]", "{\"rationale\": \"r\"}",
+        "not json",
+        "[1]",
+        "{\"rationale\": \"r\"}",
     ] {
         cases.push(json!([current, current, text]));
     }
@@ -606,12 +769,48 @@ fn json_protocol_parse_matches_python() {
 // parse_text_reply and materialize_text
 
 const REPLY_LINES: &[&str] = &[
-    "@@@ FILE a.py", "@@@ FILE b.py", "@@@ FILE c.py", "@@@ FILE", "@@@ REPLACE a.py", "@@@ REPLACE b.py",
-    "@@@ REPLACE", "@@@ WITH", "@@@ WITH x", "@@@ END", "@@@ END junk", "@@@", "@@@ RATIONALE", "@@@ rationale",
-    "@@@ SCRIPT", "@@@ DISPUTE T.test_x", "@@@ DISPUTE", "@@@ SHELL rm", "@@@ ", "@@@  FILE  a.py  ", "@@@ ﬁle a.py",
-    "@@@x", "```", "```python", "x = 1", "y = 2", "x = 2", "", "   ", "é😀 = 3", "def f(x):", "    return 2*x",
-    "@@@ file b.py", "\t@@@ FILE a.py", "@@@ FILE a.py b.py", "@@@ FILE ../a.py", "@@@ dispute T.b reason",
-    "@@@ ǆ", "@@@ ß", "x = 1  ", "@@@\u{2028}", "@@@ FILE\u{a0}a.py",
+    "@@@ FILE a.py",
+    "@@@ FILE b.py",
+    "@@@ FILE c.py",
+    "@@@ FILE",
+    "@@@ REPLACE a.py",
+    "@@@ REPLACE b.py",
+    "@@@ REPLACE",
+    "@@@ WITH",
+    "@@@ WITH x",
+    "@@@ END",
+    "@@@ END junk",
+    "@@@",
+    "@@@ RATIONALE",
+    "@@@ rationale",
+    "@@@ SCRIPT",
+    "@@@ DISPUTE T.test_x",
+    "@@@ DISPUTE",
+    "@@@ SHELL rm",
+    "@@@ ",
+    "@@@  FILE  a.py  ",
+    "@@@ ﬁle a.py",
+    "@@@x",
+    "```",
+    "```python",
+    "x = 1",
+    "y = 2",
+    "x = 2",
+    "",
+    "   ",
+    "é😀 = 3",
+    "def f(x):",
+    "    return 2*x",
+    "@@@ file b.py",
+    "\t@@@ FILE a.py",
+    "@@@ FILE a.py b.py",
+    "@@@ FILE ../a.py",
+    "@@@ dispute T.b reason",
+    "@@@ ǆ",
+    "@@@ ß",
+    "x = 1  ",
+    "@@@\u{2028}",
+    "@@@ FILE\u{a0}a.py",
 ];
 
 fn reply_text(r: &mut Rng) -> String {
@@ -632,18 +831,46 @@ fn reply_text(r: &mut Rng) -> String {
 fn json_reply(r: &mut Rng) -> String {
     let field = |r: &mut Rng| -> Value {
         r.pick(&[
-            json!({"a.py": "x\n"}), json!({"c.py": "x"}), json!({"a.py": 5}), json!(["a.py"]), json!(["ab"]),
-            json!([["a.py", "z"]]), json!([["a.py", 1]]), json!([[1, "z"]]), json!([[[1], "z"]]), json!([5]),
-            json!([{"a.py": 1, "b.py": 2}]), json!("ab"), json!(""), json!(5), json!(null), json!(true), json!({}),
-            json!([]), json!([[]]), json!(["a.py", "b.py"]), json!({"b.py": "y"}), json!(1.5),
+            json!({"a.py": "x\n"}),
+            json!({"c.py": "x"}),
+            json!({"a.py": 5}),
+            json!(["a.py"]),
+            json!(["ab"]),
+            json!([["a.py", "z"]]),
+            json!([["a.py", 1]]),
+            json!([[1, "z"]]),
+            json!([[[1], "z"]]),
+            json!([5]),
+            json!([{"a.py": 1, "b.py": 2}]),
+            json!("ab"),
+            json!(""),
+            json!(5),
+            json!(null),
+            json!(true),
+            json!({}),
+            json!([]),
+            json!([[]]),
+            json!(["a.py", "b.py"]),
+            json!({"b.py": "y"}),
+            json!(1.5),
         ])
         .clone()
     };
     let edits = |r: &mut Rng| -> Value {
         r.pick(&[
-            json!([]), json!([{"path": "a.py", "old": "x = 1", "new": "x = 3"}]), json!([{"path": "b.py", "old": "q", "new": ""}]),
-            json!([{"old": "x"}]), json!(["a.py"]), json!("a.py"), json!({"path": "a.py"}), json!([5]), json!([null]),
-            json!([[1]]), json!(5), json!(null), json!([{"path": ["a.py"], "old": "x", "new": "y"}]),
+            json!([]),
+            json!([{"path": "a.py", "old": "x = 1", "new": "x = 3"}]),
+            json!([{"path": "b.py", "old": "q", "new": ""}]),
+            json!([{"old": "x"}]),
+            json!(["a.py"]),
+            json!("a.py"),
+            json!({"path": "a.py"}),
+            json!([5]),
+            json!([null]),
+            json!([[1]]),
+            json!(5),
+            json!(null),
+            json!([{"path": ["a.py"], "old": "x", "new": "y"}]),
             json!([{"path": 5, "old": "x", "new": "y"}]),
         ])
         .clone()
@@ -673,11 +900,24 @@ fn parse_text_reply_and_materialize_text_match_python() {
         "```\n@@@ FILE a.py\nx\n```",
         "{\"files\": {\"a.py\": \"y\\n\"}, \"rationale\": \"r\"}",
         "@@@ REPLACE a.py\nx = 1\n@@@\nx = 2\n@@@ END\n@@@ FILE b.py\ny\n@@@\n",
-        "no blocks at all", "@@@ REPLACE a.py\nx\n@@@ END\n", "@@@ SHELL rm -rf /\n", "@@@ FILE other.py\nx\n",
-        "@@@ FILE a.py\nx\n@@@ REPLACE a.py\nx\n@@@ WITH\ny\n@@@ END\n", "@@@ SCRIPT\nprint(1)\n@@@ SCRIPT\nprint(2)\n",
-        "@@@ SCRIPT\n\n\nprint(1)\n\n", "```", "```\n```", "", "   ", "{", "{\"a\": 1} x", "{\"rationale\": \"\\ud800\"}",
-        "@@@ REPLACE a.py\r\nx = 1\r\n@@@ WITH\r\nx = 9\r\n@@@ END\r\n", "@@@ REPLACE a.py\nx = 1\n@@@ WITH\nx = 9\n@@@ END\n",
-        "@@@ REPLACE a.py\nnot there\n@@@ WITH\nx\n@@@ END\n", "@@@ REPLACE a.py\nx = 1\n@@@ WITH\n@@@ END\n",
+        "no blocks at all",
+        "@@@ REPLACE a.py\nx\n@@@ END\n",
+        "@@@ SHELL rm -rf /\n",
+        "@@@ FILE other.py\nx\n",
+        "@@@ FILE a.py\nx\n@@@ REPLACE a.py\nx\n@@@ WITH\ny\n@@@ END\n",
+        "@@@ SCRIPT\nprint(1)\n@@@ SCRIPT\nprint(2)\n",
+        "@@@ SCRIPT\n\n\nprint(1)\n\n",
+        "```",
+        "```\n```",
+        "",
+        "   ",
+        "{",
+        "{\"a\": 1} x",
+        "{\"rationale\": \"\\ud800\"}",
+        "@@@ REPLACE a.py\r\nx = 1\r\n@@@ WITH\r\nx = 9\r\n@@@ END\r\n",
+        "@@@ REPLACE a.py\nx = 1\n@@@ WITH\nx = 9\n@@@ END\n",
+        "@@@ REPLACE a.py\nnot there\n@@@ WITH\nx\n@@@ END\n",
+        "@@@ REPLACE a.py\nx = 1\n@@@ WITH\n@@@ END\n",
         "@@@ REPLACE a.py\nx = 1\n@@@ WITH\nz\n@@@ END\nstray\n",
     ];
     let mut cases = Vec::new();
@@ -692,7 +932,11 @@ fn parse_text_reply_and_materialize_text_match_python() {
         }
     }
     for _ in 0..6000 {
-        let text = if r.chance(15) { json_reply(&mut r) } else { reply_text(&mut r) };
+        let text = if r.chance(15) {
+            json_reply(&mut r)
+        } else {
+            reply_text(&mut r)
+        };
         let c = r.pick(&currents).clone();
         cases.push(json!([c, c, text]));
     }
@@ -741,20 +985,46 @@ fn num_row(x: &wf::Num) -> Value {
 #[test]
 fn constants_match_python() {
     let want = python("constants", &[json!([])]);
-    let got = enc(Ok(json!([wf::LIMIT, wf::MARK, wf::REPAIR, wf::ROLES, wf::EFFORTS, wf::DOC_SUFFIXES, wf::NUMBER])));
+    let got = enc(Ok(json!([
+        wf::LIMIT,
+        wf::MARK,
+        wf::REPAIR,
+        wf::ROLES,
+        wf::EFFORTS,
+        wf::DOC_SUFFIXES,
+        wf::NUMBER
+    ])));
     assert_eq!(got, want[0]);
 }
 
 #[test]
 fn numbers_match_python() {
     let mut r = Rng(0x5eed_0005);
-    let alphabet = ["-", "\u{2212}", "1", "0", "9", "5", ",", ".", "a", "Z", "_", " ", "é", "٣", "\u{301}", "²", "x", "\n", "S", "١", "𝟗"];
+    let alphabet = [
+        "-", "\u{2212}", "1", "0", "9", "5", ",", ".", "a", "Z", "_", " ", "é", "٣", "\u{301}", "²", "x", "\n", "S",
+        "١", "𝟗",
+    ];
     let mut cases: Vec<Value> = [
-        "2.00% of 1,628.62 at 09:05 [S4]", "profit: 6", "profit: -6", "loss −6.22", "2031-09-16 and 10-20",
-        "2031 09 16 10 20", "", "-0 and 0", "0 and -0", "0.000 -0.0", "100 1e5 1.5.5", "a-5 .-5 _-5 é-5 x\u{301}-5 ²-5",
-        "1234567890123456789012345678", "12345678901234567890123456789", "12345678901234567890123456785",
-        "12345678901234567890123456775", "99999999999999999999999999995", "99999999999999999999999999999",
-        "0.0000001 0.000001 123.4500 1,000,000 1,, 1,.5 -.5 5.", "٣٤.٥ ١٢٣ 𝟗𝟗",
+        "2.00% of 1,628.62 at 09:05 [S4]",
+        "profit: 6",
+        "profit: -6",
+        "loss −6.22",
+        "2031-09-16 and 10-20",
+        "2031 09 16 10 20",
+        "",
+        "-0 and 0",
+        "0 and -0",
+        "0.000 -0.0",
+        "100 1e5 1.5.5",
+        "a-5 .-5 _-5 é-5 x\u{301}-5 ²-5",
+        "1234567890123456789012345678",
+        "12345678901234567890123456789",
+        "12345678901234567890123456785",
+        "12345678901234567890123456775",
+        "99999999999999999999999999995",
+        "99999999999999999999999999999",
+        "0.0000001 0.000001 123.4500 1,000,000 1,, 1,.5 -.5 5.",
+        "٣٤.٥ ١٢٣ 𝟗𝟗",
     ]
     .iter()
     .map(|t| json!([t]))
@@ -769,13 +1039,20 @@ fn numbers_match_python() {
     cases.push(json!([format!("1{}", "0".repeat(999_999))]));
     cases.push(json!([format!("1{}", "0".repeat(1_000_000))]));
     cases.push(json!([format!("{}.5 1{}", "9".repeat(28), "0".repeat(330))]));
-    cases.push(json!(["0.1000000000000000000000000001 0.1 2.5000000000000000000000000005 1e5"]));
+    cases.push(json!([
+        "0.1000000000000000000000000001 0.1 2.5000000000000000000000000005 1e5"
+    ]));
     for _ in 0..4000 {
         cases.push(json!([r.text(&alphabet, 30)]));
     }
     for _ in 0..1000 {
         let digits = ["0", "1", "4", "5", "6", "9"];
-        cases.push(json!([format!("{} {}.{}", r.text(&digits, 34), r.text(&digits, 20), r.text(&digits, 20))]));
+        cases.push(json!([format!(
+            "{} {}.{}",
+            r.text(&digits, 34),
+            r.text(&digits, 20),
+            r.text(&digits, 20)
+        )]));
     }
     gate("numbers", &cases, |c| {
         enc(wf::numbers(s(&c[0])).map(|n| Value::Array(n.iter().map(num_row).collect())))
@@ -795,15 +1072,43 @@ fn repr_matches_python_for_every_code_point() {
             chunk.clear();
         }
     }
-    for t in ["", "'", "\"", "'\"", "it's", "a\\b", "\u{0}\u{7f}\u{80}\u{a0}\u{ad}", "😀\u{e000}\u{10ffff}"] {
+    for t in [
+        "",
+        "'",
+        "\"",
+        "'\"",
+        "it's",
+        "a\\b",
+        "\u{0}\u{7f}\u{80}\u{a0}\u{ad}",
+        "😀\u{e000}\u{10ffff}",
+    ] {
         cases.push(json!([t]));
     }
-    gate("repr", &cases, |c| enc(Ok(Value::String(ringo_cli::rt::py::repr(s(&c[0]))))));
+    gate("repr", &cases, |c| {
+        enc(Ok(Value::String(ringo_cli::rt::py::repr(s(&c[0])))))
+    });
 }
 
 #[test]
 fn artifact_kind_positive_and_text_of_match_python() {
-    let names = ["a.md", "A.MD", "a.txt", "notes.rst", "x.adoc", "a.py", ".md", "..md", "a.", "a.md.", "a.b.md", "d/x.md", "x", "a.Md", "a.ＭＤ", "a.\u{130}d"];
+    let names = [
+        "a.md",
+        "A.MD",
+        "a.txt",
+        "notes.rst",
+        "x.adoc",
+        "a.py",
+        ".md",
+        "..md",
+        "a.",
+        "a.md.",
+        "a.b.md",
+        "d/x.md",
+        "x",
+        "a.Md",
+        "a.ＭＤ",
+        "a.\u{130}d",
+    ];
     let mut cases = Vec::new();
     for a in names {
         cases.push(json!([{"files": {a: ""}}]));
@@ -814,19 +1119,43 @@ fn artifact_kind_positive_and_text_of_match_python() {
     cases.push(json!([{"files": {}}]));
     cases.push(json!([{}]));
     cases.push(json!([{"files": [1]}]));
-    gate("artifact_kind", &cases, |c| enc(wf::artifact_kind(&c[0]).map(|k| json!(k))));
+    gate("artifact_kind", &cases, |c| {
+        enc(wf::artifact_kind(&c[0]).map(|k| json!(k)))
+    });
 
     let mut cases = Vec::new();
-    for v in [json!(1), json!(0), json!(-1), json!(1.5), json!(0.0), json!(-0.0), json!(true), json!(false), json!(null), json!("3"), json!([1]),
-              json!(1e-300), json!(100000000000000000000000000000_u128), json!(2.0)] {
+    for v in [
+        json!(1),
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!(0.0),
+        json!(-0.0),
+        json!(true),
+        json!(false),
+        json!(null),
+        json!("3"),
+        json!([1]),
+        json!(1e-300),
+        json!(100000000000000000000000000000_u128),
+        json!(2.0),
+    ] {
         for integer in [false, true] {
             cases.push(json!([v, "max_rounds", integer]));
         }
     }
-    gate("positive", &cases, |c| enc(wf::positive(&c[0], s(&c[1]), c[2].as_bool().unwrap()).cloned()));
+    gate("positive", &cases, |c| {
+        enc(wf::positive(&c[0], s(&c[1]), c[2].as_bool().unwrap()).cloned())
+    });
 
-    let cases = vec![json!([{}]), json!([{"a": "x"}]), json!([{"a": "x", "b": "", "c": "é\n"}])];
-    gate("text_of", &cases, |c| enc(Ok(Value::String(wf::text_of(&files(&c[0]))))));
+    let cases = vec![
+        json!([{}]),
+        json!([{"a": "x"}]),
+        json!([{"a": "x", "b": "", "c": "é\n"}]),
+    ];
+    gate("text_of", &cases, |c| {
+        enc(Ok(Value::String(wf::text_of(&files(&c[0])))))
+    });
 }
 
 // ------------------------------------------------------------------------------------------------------------
@@ -854,23 +1183,38 @@ fn test_row(r: &mut Rng) -> Value {
 fn feedback(r: &mut Rng) -> Value {
     let mut f = Map::new();
     if r.chance(30) {
-        f.insert("protocol_error".into(), json!(r.pick(&["edit 1 (a.py): old matches 0 places", ""])));
+        f.insert(
+            "protocol_error".into(),
+            json!(r.pick(&["edit 1 (a.py): old matches 0 places", ""])),
+        );
     }
     if r.chance(60) {
-        f.insert("checks".into(), Value::Array((0..r.below(3)).map(|_| check(r)).collect()));
+        f.insert(
+            "checks".into(),
+            Value::Array((0..r.below(3)).map(|_| check(r)).collect()),
+        );
     }
     if r.chance(30) {
         let failing: Vec<Value> = (0..r.below(3)).map(|_| test_row(r)).collect();
-        f.insert("spec_tests".into(), json!({"status": "fail", "passed": r.below(5), "total": 5, "failing": failing, "failing_ids": []}));
+        f.insert(
+            "spec_tests".into(),
+            json!({"status": "fail", "passed": r.below(5), "total": 5, "failing": failing, "failing_ids": []}),
+        );
     }
     if r.chance(25) {
         let checks: Vec<Value> = (0..r.below(3)).map(|_| check(r)).collect();
         let tests: Vec<Value> = (0..r.below(2)).map(|_| test_row(r)).collect();
         let unbacked = r.pick(&[json!([]), json!(["9"]), json!(["9", "1E+2", "-0.5"])]).clone();
-        f.insert("regression".into(), json!({"checks": checks, "tests": tests, "unbacked": unbacked}));
+        f.insert(
+            "regression".into(),
+            json!({"checks": checks, "tests": tests, "unbacked": unbacked}),
+        );
     }
     if r.chance(25) {
-        f.insert("script".into(), json!({"status": r.pick(&["pass", "fail"]), "stdout": log(r), "stderr": log(r), "source": "print(1)\n"}));
+        f.insert(
+            "script".into(),
+            json!({"status": r.pick(&["pass", "fail"]), "stdout": log(r), "stderr": log(r), "source": "print(1)\n"}),
+        );
     }
     if r.chance(30) {
         f.insert("review".into(), json!(r.pick(&["### 1. Name\n- Problem: x.", ""])));
@@ -882,9 +1226,25 @@ fn feedback(r: &mut Rng) -> Value {
         f.insert("previous_council".into(), json!({"decision": {"action": "escalate"}}));
     }
     if r.chance(15) {
-        f.insert("decision".into(), r.pick(&[json!({"action": "revise", "why": "é: thin evidence"}), json!({}), json!({"action": "recommend"})]).clone());
+        f.insert(
+            "decision".into(),
+            r.pick(&[
+                json!({"action": "revise", "why": "é: thin evidence"}),
+                json!({}),
+                json!({"action": "recommend"}),
+            ])
+            .clone(),
+        );
         if r.chance(70) {
-            f.insert("scored".into(), r.pick(&[json!([]), json!([{"criterion": "c1", "score": 0.5, "notes": null}]), json!(null)]).clone());
+            f.insert(
+                "scored".into(),
+                r.pick(&[
+                    json!([]),
+                    json!([{"criterion": "c1", "score": 0.5, "notes": null}]),
+                    json!(null),
+                ])
+                .clone(),
+            );
         }
     }
     Value::Object(f)
@@ -900,7 +1260,12 @@ fn text_message_and_render_feedback_match_python() {
         if r.chance(50) {
             spec["material"] = json!(r.pick(&["", "Source S1: 1,628.62", "m"]));
         }
-        let files = r.pick(&[json!({"value.py": ""}), json!({"a.py": "x = 1\n", "REPORT.md": "total: 6\n"})]).clone();
+        let files = r
+            .pick(&[
+                json!({"value.py": ""}),
+                json!({"a.py": "x = 1\n", "REPORT.md": "total: 6\n"}),
+            ])
+            .clone();
         let fb = if r.chance(15) { json!({}) } else { feedback(&mut r) };
         cases.push(json!([spec, files, fb]));
     }
@@ -908,7 +1273,9 @@ fn text_message_and_render_feedback_match_python() {
     cases.push(json!([{"brief": "b", "fixtures": {}}, {"value.py": ""}, {}]));
     cases.push(json!([{"brief": "b"}, {"value.py": ""}, {}]));
     cases.push(json!([{"brief": "b", "fixtures": []}, {}, {}]));
-    gate("text_message", &cases, |c| enc(wf::text_message(&c[0], &files(&c[1]), &c[2]).map(Value::String)));
+    gate("text_message", &cases, |c| {
+        enc(wf::text_message(&c[0], &files(&c[1]), &c[2]).map(Value::String))
+    });
 
     let mut cases: Vec<Value> = (0..1500).map(|_| json!([feedback(&mut r)])).collect();
     for bad in [
@@ -944,7 +1311,9 @@ fn text_message_and_render_feedback_match_python() {
     ] {
         cases.push(json!([bad]));
     }
-    gate("render_feedback", &cases, |c| enc(wf::render_feedback(&c[0]).map(Value::String)));
+    gate("render_feedback", &cases, |c| {
+        enc(wf::render_feedback(&c[0]).map(Value::String))
+    });
 }
 
 // ------------------------------------------------------------------------------------------------------------
@@ -992,10 +1361,18 @@ fn strs(v: &Value) -> Vec<&str> {
 fn matcher_rust(c: &Value) -> String {
     let (a, b) = (strs(&c[0]), strs(&c[1]));
     let m = difflib::SequenceMatcher::new(&a, &b, c[2].as_bool().unwrap());
-    let blocks: Vec<Value> = m.get_matching_blocks().into_iter().map(|(i, j, k)| json!([i, j, k])).collect();
+    let blocks: Vec<Value> = m
+        .get_matching_blocks()
+        .into_iter()
+        .map(|(i, j, k)| json!([i, j, k]))
+        .collect();
     let op = |o: difflib::Opcode| json!([o.0, o.1, o.2, o.3, o.4]);
     let ops: Vec<Value> = m.get_opcodes().into_iter().map(op).collect();
-    let groups: Vec<Value> = m.get_grouped_opcodes(3).into_iter().map(|g| Value::Array(g.into_iter().map(op).collect())).collect();
+    let groups: Vec<Value> = m
+        .get_grouped_opcodes(3)
+        .into_iter()
+        .map(|g| Value::Array(g.into_iter().map(op).collect()))
+        .collect();
     enc(Ok(json!([blocks, ops, groups])))
 }
 
@@ -1005,7 +1382,11 @@ fn diff_cases(r: &mut Rng, count: usize) -> Vec<(Vec<String>, Vec<String>)> {
             let alphabet = *r.pick(&[2, 5, 30, 400]);
             let max = *r.pick(&[5, 40, 260, 500]);
             let a = lines(r, alphabet, max);
-            let b = if r.chance(70) { edited(r, &a, alphabet) } else { lines(r, alphabet, max) };
+            let b = if r.chance(70) {
+                edited(r, &a, alphabet)
+            } else {
+                lines(r, alphabet, max)
+            };
             (a, b)
         })
         .collect()
@@ -1023,7 +1404,9 @@ fn difflib_matches_python() {
     cases.push(json!([[], [], true]));
     cases.push(json!([["x\n"], [], true]));
     cases.push(json!([[], ["x"], true]));
-    let popular: Vec<String> = (0..300).map(|i| if i % 3 == 0 { format!("{i}\n") } else { "same\n".into() }).collect();
+    let popular: Vec<String> = (0..300)
+        .map(|i| if i % 3 == 0 { format!("{i}\n") } else { "same\n".into() })
+        .collect();
     let mut changed = popular.clone();
     changed[150] = "other\n".into();
     cases.push(json!([popular, changed, true]));
@@ -1032,7 +1415,14 @@ fn difflib_matches_python() {
 
     let mut cases: Vec<Value> = pairs.iter().map(|(a, b)| json!([a, b, "a/x", "b/x"])).collect();
     cases.push(json!([popular, changed, "a/é b", "b/é b"]));
-    gate("unified", &cases, |c| enc(Ok(Value::String(difflib::unified_diff(&strs(&c[0]), &strs(&c[1]), s(&c[2]), s(&c[3]))))));
+    gate("unified", &cases, |c| {
+        enc(Ok(Value::String(difflib::unified_diff(
+            &strs(&c[0]),
+            &strs(&c[1]),
+            s(&c[2]),
+            s(&c[3]),
+        ))))
+    });
 }
 
 #[test]
@@ -1051,7 +1441,11 @@ fn review_material_matches_python() {
         let alphabet = *r.pick(&[3, 30, 400]);
         let max = *r.pick(&[0, 8, 80, 300]);
         let a = lines(&mut r, alphabet, max);
-        let b = if r.chance(75) { edited(&mut r, &a, alphabet) } else { lines(&mut r, alphabet, 40) };
+        let b = if r.chance(75) {
+            edited(&mut r, &a, alphabet)
+        } else {
+            lines(&mut r, alphabet, 40)
+        };
         let mut spec = json!({"brief": "Fix f.", "files": {"a.py": a.concat(), "REPORT.md": ""},
                               "fixtures": r.pick(&[json!({}), json!({"check.py": "assert True\n"})])});
         if r.chance(40) {
@@ -1059,7 +1453,9 @@ fn review_material_matches_python() {
         }
         let observed: Vec<Value> = (0..r.below(3)).map(|_| check(&mut r)).collect();
         let report = if r.chance(50) { "total: 6\n" } else { "" };
-        cases.push(json!([spec, {"a.py": b.concat(), "REPORT.md": report}, r.pick(&["r", "Targeted change.", ""]), observed]));
+        cases.push(
+            json!([spec, {"a.py": b.concat(), "REPORT.md": report}, r.pick(&["r", "Targeted change.", ""]), observed]),
+        );
     }
     gate("review_material", &cases, |c| {
         let observed: Vec<Value> = c[3].as_array().unwrap().clone();
@@ -1069,8 +1465,12 @@ fn review_material_matches_python() {
 
 fn review_batches_rust(c: &Value) -> String {
     let observed: Vec<Value> = c[3].as_array().unwrap().clone();
-    let extra: Vec<(String, String)> =
-        c[5].as_array().unwrap().iter().map(|e| (s(&e[0]).to_string(), s(&e[1]).to_string())).collect();
+    let extra: Vec<(String, String)> = c[5]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (s(&e[0]).to_string(), s(&e[1]).to_string()))
+        .collect();
     let cap = c[4].as_u64().unwrap() as usize;
     enc(wf::review_batches(&c[0], &files(&c[1]), &c[2], &observed, cap, &extra)
         .map(|bs| Value::Array(bs.iter().map(wf::ReviewBatch::to_value).collect())))
@@ -1078,9 +1478,32 @@ fn review_batches_rust(c: &Value) -> String {
 
 #[test]
 fn name_relations_match_python() {
-    let names = ["pkg/calc.py", ".env", "a.tar.gz", "calc", "dir.d/x", "é/ünï.rs", "", "a/", "ab.py"];
-    let texts = ["import calc\n", "calc", "é calc.add", "calculator", "my_calc", "my_calc calc", "écalc", "calcé",
-                 "a b", "ünïünï ünï", "", "calccalc calc_", "ccalc calc"];
+    let names = [
+        "pkg/calc.py",
+        ".env",
+        "a.tar.gz",
+        "calc",
+        "dir.d/x",
+        "é/ünï.rs",
+        "",
+        "a/",
+        "ab.py",
+    ];
+    let texts = [
+        "import calc\n",
+        "calc",
+        "é calc.add",
+        "calculator",
+        "my_calc",
+        "my_calc calc",
+        "écalc",
+        "calcé",
+        "a b",
+        "ünïünï ünï",
+        "",
+        "calccalc calc_",
+        "ccalc calc",
+    ];
     let stems = ["calc", "a", "ab", "ünï", "abc", ".env", "é"];
     let mut cases = Vec::new();
     for name in names {
@@ -1090,7 +1513,9 @@ fn name_relations_match_python() {
             }
         }
     }
-    gate("relations", &cases, |c| enc(Ok(json!([wf::name_stem(s(&c[0])), wf::mentions(s(&c[1]), s(&c[2]))]))));
+    gate("relations", &cases, |c| {
+        enc(Ok(json!([wf::name_stem(s(&c[0])), wf::mentions(s(&c[1]), s(&c[2]))])))
+    });
 }
 
 #[test]
@@ -1109,7 +1534,14 @@ fn review_batches_match_python() {
     let mut cases = Vec::new();
     for cap in [0u64, 200, 500, 700, 760, 825, 917, 1200, 5000, 100_000] {
         cases.push(json!([relation, relation_files, "r", [], cap, []]));
-        cases.push(json!([relation, relation_files, "r", checks, cap, [["log", "=== extra log ===\ncalc"]]]));
+        cases.push(json!([
+            relation,
+            relation_files,
+            "r",
+            checks,
+            cap,
+            [["log", "=== extra log ===\ncalc"]]
+        ]));
         cases.push(json!([oversize, oversize_files, "why", [], cap, []]));
     }
     // generated specs: random sizes, names that do and do not mention each other, empty and rewritten files
@@ -1123,7 +1555,11 @@ fn review_batches_match_python() {
             let name = format!("{}{stem}.py", r.pick(&["", "pkg/", "a.b/"]));
             let max = *r.pick(&[0, 5, 40]);
             let before = lines(&mut r, 30, max);
-            let changed = if r.chance(70) { edited(&mut r, &before, 30) } else { lines(&mut r, 30, 20) };
+            let changed = if r.chance(70) {
+                edited(&mut r, &before, 30)
+            } else {
+                lines(&mut r, 30, 20)
+            };
             spec_files.insert(name.clone(), json!(before.concat()));
             after.insert(name, json!(changed.concat()));
         }
@@ -1131,38 +1567,78 @@ fn review_batches_match_python() {
         for _ in 0..r.below(4) {
             let stem = *r.pick(&stems);
             let other = *r.pick(&stems);
-            let name = format!("{}{stem}{}", r.pick(&["test_", "", "fx/"]), r.pick(&[".py", ".txt", ""]));
-            fixtures.insert(name, json!(format!("import {other}\n{}", "z".repeat(r.below(400) as usize))));
+            let name = format!(
+                "{}{stem}{}",
+                r.pick(&["test_", "", "fx/"]),
+                r.pick(&[".py", ".txt", ""])
+            );
+            fixtures.insert(name, json!(format!("import {other}\n{}", "z".repeat(r.below(400)))));
         }
         let mut spec = json!({"brief": "Fix it.", "files": spec_files, "fixtures": fixtures});
         if r.chance(50) {
             spec["material"] = json!(format!("Source: {}", r.pick(&stems)));
         }
         let observed: Vec<Value> = (0..r.below(3)).map(|_| check(&mut r)).collect();
-        let extra = if r.chance(30) { json!([["note", "=== note ===\nsee util"]]) } else { json!([]) };
+        let extra = if r.chance(30) {
+            json!([["note", "=== note ===\nsee util"]])
+        } else {
+            json!([])
+        };
         let cap = *r.pick(&[0u64, 150, 400, 900, 2000, 8000]);
         cases.push(json!([spec, after, "r", observed, cap, extra]));
     }
     gate("review_batches", &cases, review_batches_rust);
     // the native batches keep the Python contracts, not only its bytes
     for c in &cases {
-        let Ok(batches) = wf::review_batches(&c[0], &files(&c[1]), &c[2], c[3].as_array().unwrap(), c[4].as_u64().unwrap() as usize,
-                                             &c[5].as_array().unwrap().iter().map(|e| (s(&e[0]).into(), s(&e[1]).into())).collect::<Vec<_>>())
-        else { continue };
+        let Ok(batches) = wf::review_batches(
+            &c[0],
+            &files(&c[1]),
+            &c[2],
+            c[3].as_array().unwrap(),
+            c[4].as_u64().unwrap() as usize,
+            &c[5]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| (s(&e[0]).into(), s(&e[1]).into()))
+                .collect::<Vec<_>>(),
+        ) else {
+            continue;
+        };
         let cap = c[4].as_u64().unwrap() as usize;
         let observed: Vec<Value> = c[3].as_array().unwrap().clone();
-        let parts = wf::material_parts(&c[0], &files(&c[1]), &c[2], &observed,
-                                       &c[5].as_array().unwrap().iter().map(|e| (s(&e[0]).into(), s(&e[1]).into())).collect::<Vec<_>>())
-            .unwrap();
-        let mut covered: Vec<String> = batches.iter().flat_map(|b| b.covers.iter().filter(|n| *n != "brief").cloned()).collect();
-        let mut want: Vec<String> = parts.iter().filter(|p| p.name != "brief").map(|p| p.name.clone()).collect();
+        let parts = wf::material_parts(
+            &c[0],
+            &files(&c[1]),
+            &c[2],
+            &observed,
+            &c[5]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| (s(&e[0]).into(), s(&e[1]).into()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut covered: Vec<String> = batches
+            .iter()
+            .flat_map(|b| b.covers.iter().filter(|n| *n != "brief").cloned())
+            .collect();
+        let mut want: Vec<String> = parts
+            .iter()
+            .filter(|p| p.name != "brief")
+            .map(|p| p.name.clone())
+            .collect();
         covered.sort();
         want.sort();
         assert_eq!(covered, want, "every part exactly once");
         for b in &batches {
             assert_eq!(b.bytes, b.material.len());
             assert_eq!(b.over, b.bytes > cap);
-            assert!(b.shared.iter().all(|n| !b.covers.contains(n)), "a copy is never also a covered part");
+            assert!(
+                b.shared.iter().all(|n| !b.covers.contains(n)),
+                "a copy is never also a covered part"
+            );
             if !b.shared.is_empty() {
                 assert!(!b.over, "nothing is copied into a batch over cap");
             }
@@ -1170,7 +1646,11 @@ fn review_batches_match_python() {
         for p in parts.iter().filter(|p| p.kind == "diff") {
             let file = format!("file:{}", &p.name[5..]);
             let home = |n: &str| batches.iter().position(|b| b.covers.iter().any(|c| c == n)).unwrap();
-            assert_eq!(home(&p.name), home(&file), "a diff and its file are indivisible, including over cap");
+            assert_eq!(
+                home(&p.name),
+                home(&file),
+                "a diff and its file are indivisible, including over cap"
+            );
         }
     }
 }
@@ -1216,47 +1696,230 @@ fn spec_mutations() -> Vec<(&'static str, Option<Value>)> {
         m.push((key, None));
         m.extend(values.into_iter().map(|v| (key, Some(v))));
     };
-    add("version", vec![json!(1), json!(1.0), json!(true), json!(2), json!("1"), json!(null), json!(1.0000000000000002)]);
+    add(
+        "version",
+        vec![
+            json!(1),
+            json!(1.0),
+            json!(true),
+            json!(2),
+            json!("1"),
+            json!(null),
+            json!(1.0000000000000002),
+        ],
+    );
     add("brief", vec![json!(""), json!("  "), json!(5), json!("x")]);
     add("material", vec![json!(""), json!("m"), json!(5), json!(null)]);
-    add("files", vec![json!({}), json!({"a": ""}), json!({"a": "", "a/b": ""}), json!({"./a": ""}), json!({".": ""}), json!({".": "", "b": ""}),
-        json!({"a": 5}), json!([]), json!({"../a": ""}), json!({"a//b": ""}), json!({"é.md": "ü"}), json!({"check.py": ""}), json!({"x/check.py/y": ""}),
-        json!({"check.py/z": ""})]);
-    add("fixtures", vec![json!({}), json!([]), json!({"value.py/x": ""}), json!({"a/b": "", "a": ""}), json!(null)]);
-    add("checks", vec![json!([]), json!([{}]), json!([{"name": "c"}]), json!([{"name": "", "argv": ["x"]}]), json!([{"name": "c", "argv": []}]),
-        json!([{"name": "c", "argv": [""]}]), json!([{"name": "c", "argv": ["x"], "timeout_s": 0}]), json!([{"name": "c", "argv": ["x"], "timeout_s": -1}]),
-        json!([{"name": "c", "argv": ["x"], "timeout_s": 1.5}]), json!([{"name": "c", "argv": ["x"], "timeout_s": true}]),
-        json!([{"name": "c", "argv": ["x"], "timeout_s": "x"}]), json!([{"name": "c", "argv": ["x"], "extra": 1}]), json!("x"),
-        json!([{"name": "c", "argv": ["{python}"]}, {"name": "d", "argv": ["a", "{python}", "{python} "]}]),
-        json!([{"name": "c", "argv": ["x"]}, {"name": "d", "argv": ["y"], "timeout_s": 0}]), json!([{"name": "c", "argv": ["x"]}, 5])]);
+    add(
+        "files",
+        vec![
+            json!({}),
+            json!({"a": ""}),
+            json!({"a": "", "a/b": ""}),
+            json!({"./a": ""}),
+            json!({".": ""}),
+            json!({".": "", "b": ""}),
+            json!({"a": 5}),
+            json!([]),
+            json!({"../a": ""}),
+            json!({"a//b": ""}),
+            json!({"é.md": "ü"}),
+            json!({"check.py": ""}),
+            json!({"x/check.py/y": ""}),
+            json!({"check.py/z": ""}),
+        ],
+    );
+    add(
+        "fixtures",
+        vec![
+            json!({}),
+            json!([]),
+            json!({"value.py/x": ""}),
+            json!({"a/b": "", "a": ""}),
+            json!(null),
+        ],
+    );
+    add(
+        "checks",
+        vec![
+            json!([]),
+            json!([{}]),
+            json!([{"name": "c"}]),
+            json!([{"name": "", "argv": ["x"]}]),
+            json!([{"name": "c", "argv": []}]),
+            json!([{"name": "c", "argv": [""]}]),
+            json!([{"name": "c", "argv": ["x"], "timeout_s": 0}]),
+            json!([{"name": "c", "argv": ["x"], "timeout_s": -1}]),
+            json!([{"name": "c", "argv": ["x"], "timeout_s": 1.5}]),
+            json!([{"name": "c", "argv": ["x"], "timeout_s": true}]),
+            json!([{"name": "c", "argv": ["x"], "timeout_s": "x"}]),
+            json!([{"name": "c", "argv": ["x"], "extra": 1}]),
+            json!("x"),
+            json!([{"name": "c", "argv": ["{python}"]}, {"name": "d", "argv": ["a", "{python}", "{python} "]}]),
+            json!([{"name": "c", "argv": ["x"]}, {"name": "d", "argv": ["y"], "timeout_s": 0}]),
+            json!([{"name": "c", "argv": ["x"]}, 5]),
+        ],
+    );
     for key in ["writer", "judge"] {
-        add(key, vec![json!("claude"), json!("codex"), json!("codex-chatgpt"), json!("ollama:"), json!("ollama:llama3"), json!("claude:"),
-            json!("claude:foo --model x"), json!("codex:codex exec -"), json!("codex:codex exec --json -"), json!("codex:codex --search --json"),
-            json!("codex:'unclosed"), json!("plain \\"), json!(""), json!("a 'b c' \"d\\\"e\" f\\ g 'h\\i' \"j\\k\""), json!(5), json!("  "), json!("x\"")]);
+        add(
+            key,
+            vec![
+                json!("claude"),
+                json!("codex"),
+                json!("codex-chatgpt"),
+                json!("ollama:"),
+                json!("ollama:llama3"),
+                json!("claude:"),
+                json!("claude:foo --model x"),
+                json!("codex:codex exec -"),
+                json!("codex:codex exec --json -"),
+                json!("codex:codex --search --json"),
+                json!("codex:'unclosed"),
+                json!("plain \\"),
+                json!(""),
+                json!("a 'b c' \"d\\\"e\" f\\ g 'h\\i' \"j\\k\""),
+                json!(5),
+                json!("  "),
+                json!("x\""),
+            ],
+        );
     }
-    for key in ["allow_tool_backends", "allow_execution", "protocol_repair", "no_regression"] {
+    for key in [
+        "allow_tool_backends",
+        "allow_execution",
+        "protocol_repair",
+        "no_regression",
+    ] {
         add(key, vec![json!(true), json!(false), json!(1), json!("yes")]);
     }
-    add("max_rounds", vec![json!(1), json!(0), json!(-1), json!(1.5), json!(true), json!("3"), json!(100000000000000000000000000000_u128)]);
+    add(
+        "max_rounds",
+        vec![
+            json!(1),
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            json!("3"),
+            json!(100000000000000000000000000000_u128),
+        ],
+    );
     for key in ["max_seconds", "timeout_s"] {
-        add(key, vec![json!(0.5), json!(0), json!(-1), json!(true), json!(1e-300), json!(null)]);
+        add(
+            key,
+            vec![json!(0.5), json!(0), json!(-1), json!(true), json!(1e-300), json!(null)],
+        );
     }
-    add("protocol", vec![json!("text"), json!("json"), json!("xml"), json!(5), json!(null)]);
-    add("roles", vec![json!({}), json!([]), json!({"writer": {}}), json!({"writer": {"model": "m"}}), json!({"writer": {"effort": "low"}}),
-        json!({"writer": {"effort": "huge"}}), json!({"writer": {"model": ""}}), json!({"writer": {"model": 5}}), json!({"bogus": {}}),
-        json!({"review": {"effort": "high"}}), json!({"writer": "x"}), json!({"writer": {"model": "m", "x": 1}}), json!({"tests": {"model": "m", "effort": "max"}})]);
-    add("spec_tests", vec![json!(null), json!({}), json!({"python": "{python}"}), json!({"python": ""}), json!({"python": "p", "timeout_s": 0}),
-        json!({"python": "p", "extra": 1}), json!("x"), json!({"python": "p", "timeout_s": 2.5}), json!({"python": 5})]);
-    add("scripts", vec![json!(null), json!({}), json!({"python": "{python}"}), json!({"python": "p", "timeout_s": -2}), json!({"python": "p"})]);
-    add("candidates", vec![json!(1), json!(4), json!(5), json!(0), json!(2.0), json!(true), json!(2)]);
+    add(
+        "protocol",
+        vec![json!("text"), json!("json"), json!("xml"), json!(5), json!(null)],
+    );
+    add(
+        "roles",
+        vec![
+            json!({}),
+            json!([]),
+            json!({"writer": {}}),
+            json!({"writer": {"model": "m"}}),
+            json!({"writer": {"effort": "low"}}),
+            json!({"writer": {"effort": "huge"}}),
+            json!({"writer": {"model": ""}}),
+            json!({"writer": {"model": 5}}),
+            json!({"bogus": {}}),
+            json!({"review": {"effort": "high"}}),
+            json!({"writer": "x"}),
+            json!({"writer": {"model": "m", "x": 1}}),
+            json!({"tests": {"model": "m", "effort": "max"}}),
+        ],
+    );
+    add(
+        "spec_tests",
+        vec![
+            json!(null),
+            json!({}),
+            json!({"python": "{python}"}),
+            json!({"python": ""}),
+            json!({"python": "p", "timeout_s": 0}),
+            json!({"python": "p", "extra": 1}),
+            json!("x"),
+            json!({"python": "p", "timeout_s": 2.5}),
+            json!({"python": 5}),
+        ],
+    );
+    add(
+        "scripts",
+        vec![
+            json!(null),
+            json!({}),
+            json!({"python": "{python}"}),
+            json!({"python": "p", "timeout_s": -2}),
+            json!({"python": "p"}),
+        ],
+    );
+    add(
+        "candidates",
+        vec![
+            json!(1),
+            json!(4),
+            json!(5),
+            json!(0),
+            json!(2.0),
+            json!(true),
+            json!(2),
+        ],
+    );
     add("max_cost", vec![json!(1), json!(null), json!("x")]);
     add("unpriced_call_usd", vec![json!(0.1), json!(null)]);
     add("max_calls", vec![json!(9)]);
     add("bogus", vec![json!(1)]);
-    add("council", vec![json!([]), json!(["x"]), json!([""]), json!("x"), json!([5]), json!(null)]);
-    add("rubric", vec![json!(""), json!("r.json"), json!("/abs/r.json"), json!("../r.json"), json!("sub/../r.json"), json!("link/r.json"), json!("  ")]);
-    add("samples", vec![json!(1), json!(2), json!(25), json!(26), json!(6), json!(true), json!(2.0), json!(7)]);
-    add("first_judges", vec![json!(1), json!(2), json!(3), json!(7), json!(2.5), json!(true), json!(6)]);
+    add(
+        "council",
+        vec![
+            json!([]),
+            json!(["x"]),
+            json!([""]),
+            json!("x"),
+            json!([5]),
+            json!(null),
+        ],
+    );
+    add(
+        "rubric",
+        vec![
+            json!(""),
+            json!("r.json"),
+            json!("/abs/r.json"),
+            json!("../r.json"),
+            json!("sub/../r.json"),
+            json!("link/r.json"),
+            json!("  "),
+        ],
+    );
+    add(
+        "samples",
+        vec![
+            json!(1),
+            json!(2),
+            json!(25),
+            json!(26),
+            json!(6),
+            json!(true),
+            json!(2.0),
+            json!(7),
+        ],
+    );
+    add(
+        "first_judges",
+        vec![
+            json!(1),
+            json!(2),
+            json!(3),
+            json!(7),
+            json!(2.5),
+            json!(true),
+            json!(6),
+        ],
+    );
     m
 }
 
@@ -1320,7 +1983,10 @@ fn load_spec_matches_python() {
         ("crlf.json", b"{\r\n\"version\": 1,\r\n\"brief\": x\r\n}".to_vec()),
         ("cr.json", b"{\r\"version\": 1,\r\r\"brief\": x\r}".to_vec()),
         ("list.json", b"[]".to_vec()),
-        ("deep.json", format!("{}{}", "[".repeat(116_224), "]".repeat(116_224)).into_bytes()),
+        (
+            "deep.json",
+            format!("{}{}", "[".repeat(116_224), "]".repeat(116_224)).into_bytes(),
+        ),
         ("dup.json", b"{\"version\": 1, \"version\": 1}".to_vec()),
         ("nan.json", b"{\"version\": NaN}".to_vec()),
     ];
@@ -1337,7 +2003,13 @@ fn load_spec_matches_python() {
 
 /// harness.backend's dict as the Backend the Rust port takes.
 fn backend_of(v: &Value) -> Backend {
-    let strings = |x: &Value| x.as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let strings = |x: &Value| {
+        x.as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
     Backend {
         name: s(&v["name"]).into(),
         argv: strings(&v["argv"]),
@@ -1351,15 +2023,35 @@ fn backend_of(v: &Value) -> Backend {
 #[test]
 fn role_backend_matches_python() {
     let mut cases = Vec::new();
-    for name in ["codex-chatgpt", "codex-search", "codex", "claude", "claude:foo --model=a --model b", "codex:codex exec --json", "fake", "ollama:x",
-                 "codex-chatgpt@gpt-x/xhigh", "claude@opus"] {
-        for opts in [json!(null), json!({}), json!({"model": "gpt-6-luna", "effort": "low"}), json!({"model": "opus"}), json!({"effort": "high"}),
-                     json!({"model": ""}), json!({"effort": ""})] {
+    for name in [
+        "codex-chatgpt",
+        "codex-search",
+        "codex",
+        "claude",
+        "claude:foo --model=a --model b",
+        "codex:codex exec --json",
+        "fake",
+        "ollama:x",
+        "codex-chatgpt@gpt-x/xhigh",
+        "claude@opus",
+    ] {
+        for opts in [
+            json!(null),
+            json!({}),
+            json!({"model": "gpt-6-luna", "effort": "low"}),
+            json!({"model": "opus"}),
+            json!({"effort": "high"}),
+            json!({"model": ""}),
+            json!({"effort": ""}),
+        ] {
             cases.push(json!([name, opts]));
         }
     }
     // Rust takes the backend dict harness.backend returns; get it from Python first.
-    let backends = python("role_backend", &cases.iter().map(|c| json!([c[0], null])).collect::<Vec<_>>());
+    let backends = python(
+        "role_backend",
+        &cases.iter().map(|c| json!([c[0], null])).collect::<Vec<_>>(),
+    );
     gate("role_backend", &cases, |c| {
         let i = cases.iter().position(|x| x == c).unwrap();
         let backend = backend_of(&serde_json::from_str::<Value>(&backends[i]).unwrap()["ok"]);
@@ -1372,7 +2064,11 @@ fn role_backend_matches_python() {
 
 #[test]
 fn digest_and_writing_match_python() {
-    let cases = vec![json!([{}]), json!([{"b.py": "x", "a.py": "é😀\n", "A.py": "", "é": "\u{0}\"\\"}]), json!([{"value.py": "def f(x): return 2*x\n"}])];
+    let cases = vec![
+        json!([{}]),
+        json!([{"b.py": "x", "a.py": "é😀\n", "A.py": "", "é": "\u{0}\"\\"}]),
+        json!([{"value.py": "def f(x): return 2*x\n"}]),
+    ];
     gate("digest", &cases, |c| enc(Ok(Value::String(wf::digest(&files(&c[0]))))));
 
     let temp = Temp::new("write");
@@ -1391,7 +2087,10 @@ fn digest_and_writing_match_python() {
     gate("write_json", &cases, |c| {
         let path = s(&c[0]).replace("/py-", "/rs-");
         enc(wf::write_json(Path::new(&path), &c[1]).map(|()| Value::String(std::fs::read_to_string(&path).unwrap())))
-            .replace(rust_dir.join("rs-").to_string_lossy().as_ref(), rust_dir.join("py-").to_string_lossy().as_ref())
+            .replace(
+                rust_dir.join("rs-").to_string_lossy().as_ref(),
+                rust_dir.join("py-").to_string_lossy().as_ref(),
+            )
     });
 
     let sets = [
@@ -1450,7 +2149,9 @@ fn spec_test_file_and_test_sources_match_python() {
         format!("x = {}1{}\nclass T:\n    def test_a(self): pass\n", "(".repeat(300), ")".repeat(300)),
     ];
     let cases: Vec<Value> = texts.iter().map(|t| json!([t])).collect();
-    gate("spec_test_file", &cases, |c| enc(wf::spec_test_file(s(&c[0])).map(|(src, ids)| json!([src, ids]))));
+    gate("spec_test_file", &cases, |c| {
+        enc(wf::spec_test_file(s(&c[0])).map(|(src, ids)| json!([src, ids])))
+    });
     let cases: Vec<Value> = texts.iter().map(|t| json!([t])).collect();
     gate("test_sources", &cases, |c| {
         enc(wf::test_sources(s(&c[0])).map(|m| Value::Array(m.into_iter().map(|(k, v)| json!([k, v])).collect())))
@@ -1462,7 +2163,10 @@ fn spec_test_file_and_test_sources_match_python() {
 
 fn git(args: &[&str]) -> Option<String> {
     let out = Command::new("git").arg("-C").arg(root()).args(args).output().ok()?;
-    out.status.success().then(|| String::from_utf8(out.stdout).ok()).flatten()
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).ok())
+        .flatten()
 }
 
 fn stdlib_files(limit: usize) -> Vec<String> {
@@ -1485,35 +2189,78 @@ fn stdlib_files(limit: usize) -> Vec<String> {
             }
         }
     }
-    paths.into_iter().filter_map(|p| std::fs::read_to_string(p).ok()).filter(|t| t.len() < 400_000).take(limit).collect()
+    paths
+        .into_iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .filter(|t| t.len() < 400_000)
+        .take(limit)
+        .collect()
 }
 
 #[test]
 #[ignore]
 fn sweep_difflib_and_review_material_over_ringo_history() {
-    let log = git(&["log", "--format=%H", "-n", "400", "--", "*.py", "*.md", "*.rs", "*.json"]).unwrap();
+    let log = git(&[
+        "log",
+        "--format=%H",
+        "-n",
+        "400",
+        "--",
+        "*.py",
+        "*.md",
+        "*.rs",
+        "*.json",
+    ])
+    .unwrap();
     let mut pairs = Vec::new();
     for sha in log.lines() {
-        let Some(names) = git(&["diff", "--name-only", &format!("{sha}~1"), sha]) else { continue };
+        let Some(names) = git(&["diff", "--name-only", &format!("{sha}~1"), sha]) else {
+            continue;
+        };
         for name in names.lines() {
-            let (Some(before), Some(after)) = (git(&["show", &format!("{sha}~1:{name}")]), git(&["show", &format!("{sha}:{name}")])) else { continue };
+            let (Some(before), Some(after)) = (
+                git(&["show", &format!("{sha}~1:{name}")]),
+                git(&["show", &format!("{sha}:{name}")]),
+            ) else {
+                continue;
+            };
             if before.len() + after.len() < 300_000 {
                 pairs.push((name.to_string(), before, after));
             }
         }
     }
-    let to_lines = |t: &str| -> Vec<String> { ringo_cli::rt::py::splitlines(t, true).into_iter().map(String::from).collect() };
+    let to_lines = |t: &str| -> Vec<String> {
+        ringo_cli::rt::py::splitlines(t, true)
+            .into_iter()
+            .map(String::from)
+            .collect()
+    };
     let mut total = 0;
     for chunk in pairs.chunks(150) {
-        let cases: Vec<Value> = chunk.iter().map(|(_, a, b)| json!([to_lines(a), to_lines(b), true])).collect();
+        let cases: Vec<Value> = chunk
+            .iter()
+            .map(|(_, a, b)| json!([to_lines(a), to_lines(b), true]))
+            .collect();
         total += gate("matcher", &cases, matcher_rust);
-        let cases: Vec<Value> = chunk.iter().map(|(n, a, b)| json!([to_lines(a), to_lines(b), format!("a/{n}"), format!("b/{n}")])).collect();
-        total += gate("unified", &cases, |c| enc(Ok(Value::String(difflib::unified_diff(&strs(&c[0]), &strs(&c[1]), s(&c[2]), s(&c[3]))))));
+        let cases: Vec<Value> = chunk
+            .iter()
+            .map(|(n, a, b)| json!([to_lines(a), to_lines(b), format!("a/{n}"), format!("b/{n}")]))
+            .collect();
+        total += gate("unified", &cases, |c| {
+            enc(Ok(Value::String(difflib::unified_diff(
+                &strs(&c[0]),
+                &strs(&c[1]),
+                s(&c[2]),
+                s(&c[3]),
+            ))))
+        });
         let cases: Vec<Value> = chunk
             .iter()
             .map(|(n, a, b)| json!([{"brief": "b", "files": {n: a}, "fixtures": {}}, {n: b}, "r", []]))
             .collect();
-        total += gate("review_material", &cases, |c| enc(wf::review_material(&c[0], &files(&c[1]), &c[2], &[]).map(Value::String)));
+        total += gate("review_material", &cases, |c| {
+            enc(wf::review_material(&c[0], &files(&c[1]), &c[2], &[]).map(Value::String))
+        });
     }
     eprintln!("history sweep: {} file versions, {total} cases identical", pairs.len());
 }
@@ -1543,16 +2290,23 @@ fn sweep_numbers_near_miss_and_materialize_over_stdlib() {
                     old.push_str("zq");
                 }
                 let current = json!({"m.py": t});
-                cases.push(json!([current, current, {"edits": [{"path": "m.py", "old": old, "new": "X"}], "rationale": "r"}]));
+                cases.push(
+                    json!([current, current, {"edits": [{"path": "m.py", "old": old, "new": "X"}], "rationale": "r"}]),
+                );
             }
         }
-        total += gate("materialize", &cases, |c| enc(wf::materialize(&files(&c[0]), &files(&c[1]), &c[2]).map(Value::Object)));
+        total += gate("materialize", &cases, |c| {
+            enc(wf::materialize(&files(&c[0]), &files(&c[1]), &c[2]).map(Value::Object))
+        });
         // Large files against edited copies of themselves: popular lines exercise the autojunk heuristic.
         let pairs: Vec<(Vec<String>, Vec<String>)> = chunk
             .iter()
             .step_by(3)
             .map(|t| {
-                let a: Vec<String> = ringo_cli::rt::py::splitlines(t, true).into_iter().map(String::from).collect();
+                let a: Vec<String> = ringo_cli::rt::py::splitlines(t, true)
+                    .into_iter()
+                    .map(String::from)
+                    .collect();
                 let b = edited(&mut r, &a, 50);
                 (a, b)
             })
@@ -1560,7 +2314,14 @@ fn sweep_numbers_near_miss_and_materialize_over_stdlib() {
         let cases: Vec<Value> = pairs.iter().map(|(a, b)| json!([a, b, true])).collect();
         total += gate("matcher", &cases, matcher_rust);
         let cases: Vec<Value> = pairs.iter().map(|(a, b)| json!([a, b, "a/x", "b/x"])).collect();
-        total += gate("unified", &cases, |c| enc(Ok(Value::String(difflib::unified_diff(&strs(&c[0]), &strs(&c[1]), s(&c[2]), s(&c[3]))))));
+        total += gate("unified", &cases, |c| {
+            enc(Ok(Value::String(difflib::unified_diff(
+                &strs(&c[0]),
+                &strs(&c[1]),
+                s(&c[2]),
+                s(&c[3]),
+            ))))
+        });
     }
     eprintln!("stdlib sweep: {} files, {total} cases identical", texts.len());
 }
@@ -1568,7 +2329,10 @@ fn sweep_numbers_near_miss_and_materialize_over_stdlib() {
 #[test]
 #[ignore]
 fn sweep_strict_json_over_corpus_json_and_mutations() {
-    let mut texts: Vec<String> = stdlib_files(100_000).into_iter().filter(|t| t.trim_start().starts_with(['{', '['])).collect();
+    let mut texts: Vec<String> = stdlib_files(100_000)
+        .into_iter()
+        .filter(|t| t.trim_start().starts_with(['{', '[']))
+        .collect();
     let tracked = git(&["ls-files", "*.json"]).unwrap();
     for name in tracked.lines() {
         if let Ok(t) = std::fs::read_to_string(root().join(name))
@@ -1592,13 +2356,16 @@ fn sweep_strict_json_over_corpus_json_and_mutations() {
     eprintln!("json sweep: {} documents, {total} cases identical", texts.len());
 }
 
-
 // ------------------------------------------------------------------------------------------------------------
 // Phase 2a: checks, bridge, review_findings, outcome, main and run with a fake call function
 
 fn py3() -> String {
     String::from_utf8(
-        Command::new(ringo_cli::python()).args(["-I", "-c", "import sys; sys.stdout.write(sys.executable)"]).output().unwrap().stdout,
+        Command::new(ringo_cli::python())
+            .args(["-I", "-c", "import sys; sys.stdout.write(sys.executable)"])
+            .output()
+            .unwrap()
+            .stdout,
     )
     .unwrap()
 }
@@ -1613,18 +2380,54 @@ fn py_check(name: &str, code: &str, timeout: Value) -> Value {
 fn checks_match_python() {
     let temp = Temp::new("checks");
     let cases: Vec<(Value, f64)> = vec![
-        (json!({"checks": [py_check("ok", "print('hi'); import sys; print('err', file=sys.stderr)", json!(30))]}), 30.0),
-        (json!({"checks": [py_check("fail", "import sys; sys.exit(3)", json!(30)), py_check("second", "print(2)", json!(5.5))]}), 30.0),
-        (json!({"checks": [py_check("signal", "import os; os.kill(os.getpid(), 9)", json!(30))]}), 30.0),
-        (json!({"checks": [py_check("exact", "import sys; sys.stdout.write('x' * 16000)", json!(30))]}), 30.0),
-        (json!({"checks": [py_check("over", "import sys; sys.stdout.write('x' * 16001); sys.stderr.write('y' * 40000)", json!(30))]}), 30.0),
-        (json!({"checks": [py_check("cut", "import sys; sys.stdout.buffer.write(b'x' * 15999 + 'é'.encode() + b'z')", json!(30))]}), 30.0),
-        (json!({"checks": [py_check("bytes", "import sys; sys.stdout.buffer.write(b'a\\xff\\xe2\\x82b\\xf0\\x9f\\x98\\xed\\xa0\\x80c\\xc0\\x80')", json!(30))]}), 30.0),
-        (json!({"checks": [py_check("timeout", "import time; print('slow', flush=True); time.sleep(20)", json!(0.5))]}), 30.0),
-        (json!({"checks": [py_check("budget", "import time; time.sleep(20)", json!(30))]}), 0.6),
-        (json!({"checks": [py_check("env", "import os; print(os.environ.get('PYTHONDONTWRITEBYTECODE'), os.path.basename(os.getcwd()))", json!(30))]}), 30.0),
-        (json!({"checks": [py_check("tree", "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(1.5); open(\"late.txt\", \"w\").write(\"x\")']); print('started')", json!(30))]}), 30.0),
-        (json!({"checks": [{"name": "missing", "argv": ["ringo-no-such-command"], "timeout_s": 30}]}), 30.0),
+        (
+            json!({"checks": [py_check("ok", "print('hi'); import sys; print('err', file=sys.stderr)", json!(30))]}),
+            30.0,
+        ),
+        (
+            json!({"checks": [py_check("fail", "import sys; sys.exit(3)", json!(30)), py_check("second", "print(2)", json!(5.5))]}),
+            30.0,
+        ),
+        (
+            json!({"checks": [py_check("signal", "import os; os.kill(os.getpid(), 9)", json!(30))]}),
+            30.0,
+        ),
+        (
+            json!({"checks": [py_check("exact", "import sys; sys.stdout.write('x' * 16000)", json!(30))]}),
+            30.0,
+        ),
+        (
+            json!({"checks": [py_check("over", "import sys; sys.stdout.write('x' * 16001); sys.stderr.write('y' * 40000)", json!(30))]}),
+            30.0,
+        ),
+        (
+            json!({"checks": [py_check("cut", "import sys; sys.stdout.buffer.write(b'x' * 15999 + 'é'.encode() + b'z')", json!(30))]}),
+            30.0,
+        ),
+        (
+            json!({"checks": [py_check("bytes", "import sys; sys.stdout.buffer.write(b'a\\xff\\xe2\\x82b\\xf0\\x9f\\x98\\xed\\xa0\\x80c\\xc0\\x80')", json!(30))]}),
+            30.0,
+        ),
+        (
+            json!({"checks": [py_check("timeout", "import time; print('slow', flush=True); time.sleep(20)", json!(0.5))]}),
+            30.0,
+        ),
+        (
+            json!({"checks": [py_check("budget", "import time; time.sleep(20)", json!(30))]}),
+            0.6,
+        ),
+        (
+            json!({"checks": [py_check("env", "import os; print(os.environ.get('PYTHONDONTWRITEBYTECODE'), os.path.basename(os.getcwd()))", json!(30))]}),
+            30.0,
+        ),
+        (
+            json!({"checks": [py_check("tree", "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(1.5); open(\"late.txt\", \"w\").write(\"x\")']); print('started')", json!(30))]}),
+            30.0,
+        ),
+        (
+            json!({"checks": [{"name": "missing", "argv": ["ringo-no-such-command"], "timeout_s": 30}]}),
+            30.0,
+        ),
         (json!({"checks": [py_check("never", "print(1)", json!(30))]}), 0.0),
         (json!({"checks": [py_check("never", "print(1)", json!(30))]}), -1.0),
     ];
@@ -1635,7 +2438,12 @@ fn checks_match_python() {
             std::fs::create_dir_all(temp.0.join(format!("{side}-{i}/logs"))).unwrap();
         }
         let d = temp.0.join(format!("py-{i}"));
-        py_cases.push(json!([spec, d.join("root").to_string_lossy(), d.join("logs").to_string_lossy(), remaining]));
+        py_cases.push(json!([
+            spec,
+            d.join("root").to_string_lossy(),
+            d.join("logs").to_string_lossy(),
+            remaining
+        ]));
     }
     let want = python("checks", &py_cases);
     for (i, ((spec, remaining), want)) in cases.iter().zip(&want).enumerate() {
@@ -1644,7 +2452,11 @@ fn checks_match_python() {
             Value::Array(
                 rows.into_iter()
                     .map(|mut r| {
-                        r["seconds"] = json!(if r["seconds"].as_f64().is_some() { "float" } else { "other" });
+                        r["seconds"] = json!(if r["seconds"].as_f64().is_some() {
+                            "float"
+                        } else {
+                            "other"
+                        });
                         r
                     })
                     .collect(),
@@ -1656,12 +2468,18 @@ fn checks_match_python() {
     // A check's children are killed with it: neither side's late writer survived to write its file.
     std::thread::sleep(std::time::Duration::from_millis(2000));
     for side in ["py", "rs"] {
-        assert!(!temp.0.join(format!("{side}-10/root/late.txt")).exists(), "{side}: a check's child outlived it");
+        assert!(
+            !temp.0.join(format!("{side}-10/root/late.txt")).exists(),
+            "{side}: a check's child outlived it"
+        );
     }
     // the logs are the same bytes
     for i in 0..cases.len() {
         for name in ["check-1.out", "check-1.err", "check-2.out"] {
-            let (a, b) = (std::fs::read(temp.0.join(format!("py-{i}/logs/{name}"))), std::fs::read(temp.0.join(format!("rs-{i}/logs/{name}"))));
+            let (a, b) = (
+                std::fs::read(temp.0.join(format!("py-{i}/logs/{name}"))),
+                std::fs::read(temp.0.join(format!("rs-{i}/logs/{name}"))),
+            );
             assert_eq!(a.ok(), b.ok(), "log {name} of case {i}");
         }
     }
@@ -1688,7 +2506,9 @@ fn bridge_matches_python() {
         cases.push(json!([echo(program), {"operation": "prepare", "brief": "é", "samples": 2}, 30]));
     }
     cases.push(json!([{"council": ["ringo-no-such-bridge"]}, {}, 30]));
-    gate("bridge", &cases, |c| enc(wf::bridge(&c[0], &c[1], c[2].as_f64().unwrap())));
+    gate("bridge", &cases, |c| {
+        enc(wf::bridge(&c[0], &c[1], c[2].as_f64().unwrap()))
+    });
 }
 
 #[test]
@@ -1707,7 +2527,9 @@ fn review_findings_match_python() {
     .iter()
     .map(|t| json!([t]))
     .collect();
-    gate("review_findings", &cases, |c| enc(Ok(Value::from(wf::review_findings(s(&c[0]))))));
+    gate("review_findings", &cases, |c| {
+        enc(Ok(Value::from(wf::review_findings(s(&c[0])))))
+    });
 }
 
 #[test]
@@ -1745,7 +2567,16 @@ fn main_arguments_and_help_match_python() {
         vec!["--spec"],
         vec!["--progress", "sometimes"],
         vec!["--summary-format", "yaml"],
-        vec!["--progress", "always", "--summary-format", "text", "--spec", &missing, "--out", "o"],
+        vec![
+            "--progress",
+            "always",
+            "--summary-format",
+            "text",
+            "--spec",
+            &missing,
+            "--out",
+            "o",
+        ],
         vec!["--spec", "a"],
         vec!["--out", "o"],
         vec!["--spec", "--out", "o"],
@@ -1771,8 +2602,24 @@ fn main_arguments_and_help_match_python() {
         vec!["--builders", " 1_0 ", "--spec", "a", "--out", "o"],
         vec!["--builders", "-3", "--spec", &missing, "--out", "o"],
         vec!["--builders=\u{663}", "--spec", &missing, "--out", "o"],
-        vec!["--builders", "99999999999999999999999", "--spec", &spec, "--out", &inside],
-        vec!["--builders", "2", "--planner", "judge", "--spec", &missing, "--out", "o"],
+        vec![
+            "--builders",
+            "99999999999999999999999",
+            "--spec",
+            &spec,
+            "--out",
+            &inside,
+        ],
+        vec![
+            "--builders",
+            "2",
+            "--planner",
+            "judge",
+            "--spec",
+            &missing,
+            "--out",
+            "o",
+        ],
         vec!["--planner=judge", "--spec", &spec, "--out", &inside],
         vec!["--planner", "", "--spec", &spec, "--out", &inside],
         vec!["--builders", "0", "--spec", &spec, "--out", &inside],
@@ -1819,13 +2666,41 @@ fn main_arguments_and_help_match_python() {
         let env_map = c[1].as_object().unwrap().clone();
         let env = move |k: &str| env_map.get(k).and_then(Value::as_str).map(String::from);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = wf::main_with(&argv, wf::Console { out: &mut out, err: &mut err, stdout_tty: false, terminal_columns: None, env: &env }, None, &identity);
-        let got = enc(Ok(json!([code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap()])));
-        if &got != want {
-            bad.push(format!("{}\n  python: {}\n  rust:   {}", pyjson::dumps(c), short(want), short(&got)));
+        let code = wf::main_with(
+            &argv,
+            wf::Console {
+                out: &mut out,
+                err: &mut err,
+                stdout_tty: false,
+                terminal_columns: None,
+                env: &env,
+            },
+            None,
+            &identity,
+        );
+        let got = enc(Ok(json!([
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap()
+        ])));
+        // The formatter's program name is the sole presentation difference.
+        let want_native = want.replacen("ringo.py work", "ringo work", 2);
+        if got != want_native {
+            bad.push(format!(
+                "{}\n  python: {}\n  rust:   {}",
+                pyjson::dumps(c),
+                short(want),
+                short(&got)
+            ));
         }
     }
-    assert!(bad.is_empty(), "main: {} of {} differ:\n{}", bad.len(), cases.len(), bad[..bad.len().min(4)].join("\n"));
+    assert!(
+        bad.is_empty(),
+        "main: {} of {} differ:\n{}",
+        bad.len(),
+        cases.len(),
+        bad[..bad.len().min(4)].join("\n")
+    );
     eprintln!("main: {} cases identical", cases.len());
 }
 
@@ -1849,7 +2724,9 @@ fn reply(text: &str) -> Value {
 }
 
 fn proposal(code: &str) -> Value {
-    reply(&pyjson::dumps(&json!({"files": {"value.py": code}, "rationale": "Implement it."})))
+    reply(&pyjson::dumps(
+        &json!({"files": {"value.py": code}, "rationale": "Implement it."}),
+    ))
 }
 
 fn accept(yes: bool) -> Value {
@@ -1862,11 +2739,15 @@ fn raise(kind: &str, msg: &str, data: Value) -> Value {
 
 /// The error a fake call function raises, as the driver's make_error builds it.
 fn make_error(kind: &str, msg: &str, data: &Value) -> Error {
-    use ringo_cli::rt::{backends, harness, Exc};
+    use ringo_cli::rt::{Exc, backends, harness};
     match kind {
         "AdmissionRefused" => harness::admission_refused(msg),
         "BudgetExceeded" => harness::budget_exceeded(msg),
-        "CallError" => harness::call_error(msg, data.get("usage").cloned(), data.get("raw").and_then(Value::as_str).map(String::from)),
+        "CallError" => harness::call_error(
+            msg,
+            data.get("usage").cloned(),
+            data.get("raw").and_then(Value::as_str).map(String::from),
+        ),
         "JudgeError" => backends::judge_error(msg, false),
         "Stopped" => backends::stopped(&["x".to_string()], 1.0),
         "TimeoutExpired" => backends::timeout_expired(&["x".to_string()], 1.0),
@@ -1879,31 +2760,53 @@ fn make_error(kind: &str, msg: &str, data: &Value) -> Error {
 /// item's `soft` runs the watch's soft-limit check with the call already ended, `sleep` waits first, `raise` fails.
 fn fake_call(replies: Vec<Value>, watch: bool, seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>>) -> CallFn {
     let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    CallFn::new(watch, move |backend: &Backend, system: &str, message: &str, _timeout: Num, _model: Option<&str>, w: Option<std::sync::Arc<dyn ringo_cli::rt::backends::Watch>>| {
-        seen.lock().unwrap().push(json!([backend.to_value(), ringo_cli::rt::harness::sha(system), message]));
-        if message == ringo_cli::rt::harness::PROBE_MESSAGE {
-            return Ok(("OK".to_string(), Some(json!({"input": 1, "output": 1, "cache_read": 0, "cache_write": 0}))));
-        }
-        let Some(item) = replies.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) else {
-            // Python's next() on the exhausted replies: StopIteration, which run() does not catch
-            return Err(Error::new(ringo_cli::rt::Exc::StopIteration, ""));
-        };
-        if item.get("soft") == Some(&json!(true))
-            && let Some(w) = &w
-        {
-            w.set_done();
-            let snapshot: ringo_cli::rt::backends::Snapshot =
-                std::sync::Arc::new(|| Ok(("{\"type\": \"turn.started\"}\nnot json\n".to_string(), "stream error: reconnecting\n".to_string())));
-            w.soft(1.5, snapshot);
-        }
-        if let Some(t) = item.get("sleep").and_then(Value::as_f64) {
-            std::thread::sleep(std::time::Duration::from_secs_f64(t));
-        }
-        if let Some(r) = item.get("raise") {
-            return Err(make_error(s(&r[0]), s(&r[1]), &r[2]));
-        }
-        Ok((s(&item["reply"]).to_string(), Some(item.get("usage").cloned().unwrap_or(json!({})))))
-    })
+    CallFn::new(
+        watch,
+        move |backend: &Backend,
+              system: &str,
+              message: &str,
+              _timeout: Num,
+              _model: Option<&str>,
+              w: Option<std::sync::Arc<dyn ringo_cli::rt::backends::Watch>>| {
+            seen.lock().unwrap().push(json!([
+                backend.to_value(),
+                ringo_cli::rt::harness::sha(system),
+                message
+            ]));
+            if message == ringo_cli::rt::harness::PROBE_MESSAGE {
+                return Ok((
+                    "OK".to_string(),
+                    Some(json!({"input": 1, "output": 1, "cache_read": 0, "cache_write": 0})),
+                ));
+            }
+            let Some(item) = replies.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) else {
+                // Python's next() on the exhausted replies: StopIteration, which run() does not catch
+                return Err(Error::new(ringo_cli::rt::Exc::StopIteration, ""));
+            };
+            if item.get("soft") == Some(&json!(true))
+                && let Some(w) = &w
+            {
+                w.set_done();
+                let snapshot: ringo_cli::rt::backends::Snapshot = std::sync::Arc::new(|| {
+                    Ok((
+                        "{\"type\": \"turn.started\"}\nnot json\n".to_string(),
+                        "stream error: reconnecting\n".to_string(),
+                    ))
+                });
+                w.soft(1.5, snapshot);
+            }
+            if let Some(t) = item.get("sleep").and_then(Value::as_f64) {
+                std::thread::sleep(std::time::Duration::from_secs_f64(t));
+            }
+            if let Some(r) = item.get("raise") {
+                return Err(make_error(s(&r[0]), s(&r[1]), &r[2]));
+            }
+            Ok((
+                s(&item["reply"]).to_string(),
+                Some(item.get("usage").cloned().unwrap_or(json!({}))),
+            ))
+        },
+    )
 }
 
 /// Timing values (seconds, elapsed, state times, pid) as a marker, and the rs folder's paths as the py folder's.
@@ -1911,7 +2814,18 @@ fn normalize(v: &mut Value, from: &str, to: &str) {
     match v {
         Value::Object(m) => {
             for (k, x) in m.iter_mut() {
-                if ["seconds", "elapsed_s", "elapsed_seconds", "started", "updated", "pid", "output_tokens_per_second"].contains(&k.as_str()) && x.is_number() {
+                if [
+                    "seconds",
+                    "elapsed_s",
+                    "elapsed_seconds",
+                    "started",
+                    "updated",
+                    "pid",
+                    "output_tokens_per_second",
+                ]
+                .contains(&k.as_str())
+                    && x.is_number()
+                {
                     *x = json!("<n>");
                 } else if k == "message_sha256" {
                     *x = json!("<sha of a message the calls already compare, timing included>");
@@ -1923,9 +2837,13 @@ fn normalize(v: &mut Value, from: &str, to: &str) {
         Value::Array(a) => a.iter_mut().for_each(|x| normalize(x, from, to)),
         Value::String(t) => {
             // a JSON-protocol writer message carries the check results, timing included
-            static SECONDS: std::sync::LazyLock<regex::Regex> =
-                std::sync::LazyLock::new(|| regex::Regex::new(r#""(seconds|elapsed_s|elapsed_seconds|output_tokens_per_second)": [0-9.e+-]+"#).unwrap());
-            *t = SECONDS.replace_all(&t.replace(from, to), "\"$1\": \"<n>\"").into_owned();
+            static SECONDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r#""(seconds|elapsed_s|elapsed_seconds|output_tokens_per_second)": [0-9.e+-]+"#)
+                    .unwrap()
+            });
+            *t = SECONDS
+                .replace_all(&t.replace(from, to), "\"$1\": \"<n>\"")
+                .into_owned();
         }
         _ => {}
     }
@@ -2021,8 +2939,13 @@ const PART_B: &str = "@@@ RATIONALE\nB\n@@@ FILE b.py\nB_VALUE = 2\n";
 
 /// A planner's reply: parts as (files, instructions).
 fn plan_json(parts: &[(&[&str], &str)]) -> String {
-    let parts: Vec<Value> = parts.iter().map(|(files, what)| json!({"files": files, "instructions": what})).collect();
-    pyjson::dumps(&json!({"summary": "the plan, \u{fc}n\u{ef}code", "steps": ["write a", "write b"], "parts": parts, "risks": ["off by one"]}))
+    let parts: Vec<Value> = parts
+        .iter()
+        .map(|(files, what)| json!({"files": files, "instructions": what}))
+        .collect();
+    pyjson::dumps(
+        &json!({"summary": "the plan, \u{fc}n\u{ef}code", "steps": ["write a", "write b"], "parts": parts, "risks": ["off by one"]}),
+    )
 }
 
 fn run_cases(dir: &Path) -> Vec<RunCase> {
@@ -2040,140 +2963,767 @@ fn run_cases(dir: &Path) -> Vec<RunCase> {
         "writer": "fake", "judge": "fake", "allow_tool_backends": true, "allow_execution": true, "max_rounds": 3, "max_seconds": 60,
         "protocol": "text", "max_cost": 5, "unpriced_call_usd": 0.0});
     vec![
-        RunCase { watch: false, name: "ready", spec: base.clone(), replies: vec![proposal(good), accept(true), accept(true)] },
-        RunCase { watch: false, name: "revise", spec: base.clone(), replies: vec![proposal("def f(x): return x\n"), proposal(good), accept(true), accept(true)] },
-        RunCase { watch: false, name: "malformed", spec: base.clone(), replies: vec![reply("not json"), proposal("# keep\ndef f(x): return x\n"),
-            reply(&pyjson::dumps(&json!({"edits": [{"path": "value.py", "old": "return 2*x", "new": "return x+x"}], "rationale": "r"}))),
-            reply(&pyjson::dumps(&json!({"edits": [{"path": "value.py", "old": "return x", "new": "return 2*x"}], "rationale": "r"})))] },
-        RunCase { watch: false, name: "escalate", spec: with(&base, json!({"samples": 4, "first_judges": 2})), replies: vec![proposal(good), accept(true), accept(false), accept(true), accept(true),
-            proposal("def f(x): return x + x\n"), accept(true), accept(true)] },
-        RunCase { watch: false, name: "exhausted", spec: base.clone(), replies: vec![proposal(good), accept(true)] },
-        RunCase { watch: false, name: "repeated", spec: base.clone(), replies: vec![proposal("")] },
-        RunCase { watch: false, name: "deep", spec: base.clone(), replies: vec![reply(&format!("{}0{}", "[".repeat(200_000), "]".repeat(200_000))), proposal(good), accept(true), accept(true)] },
-        RunCase { watch: false, name: "admission", spec: base.clone(), replies: vec![raise("AdmissionRefused", "no room", json!({}))] },
-        RunCase { watch: false, name: "call-error", spec: base.clone(), replies: vec![raise("CallError", "bad reply", json!({"usage": {"input": 4, "output": 0, "cache_read": 0, "cache_write": 0}, "raw": "events"}))] },
-        RunCase { watch: false, name: "stopped-retry", spec: base.clone(), replies: vec![raise("Stopped", "", json!({})), proposal(good), accept(true), accept(true)] },
-        RunCase { watch: false, name: "stopped-twice", spec: base.clone(), replies: vec![raise("Stopped", "", json!({})), raise("Stopped", "", json!({}))] },
-        RunCase { watch: false, name: "judge-error", spec: base.clone(), replies: vec![proposal(good), raise("JudgeError", "the judge failed", json!({}))] },
-        RunCase { watch: false, name: "key-error", spec: base.clone(), replies: vec![raise("KeyError", "k", json!({}))] },
-        RunCase { watch: false, name: "mutation", spec: base.clone(), replies: vec![proposal("from pathlib import Path\nPath('check.py').write_text('pass')\ndef f(x): return 2*x\n")] },
+        RunCase {
+            watch: false,
+            name: "ready",
+            spec: base.clone(),
+            replies: vec![proposal(good), accept(true), accept(true)],
+        },
+        RunCase {
+            watch: false,
+            name: "revise",
+            spec: base.clone(),
+            replies: vec![
+                proposal("def f(x): return x\n"),
+                proposal(good),
+                accept(true),
+                accept(true),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "malformed",
+            spec: base.clone(),
+            replies: vec![
+                reply("not json"),
+                proposal("# keep\ndef f(x): return x\n"),
+                reply(&pyjson::dumps(
+                    &json!({"edits": [{"path": "value.py", "old": "return 2*x", "new": "return x+x"}], "rationale": "r"}),
+                )),
+                reply(&pyjson::dumps(
+                    &json!({"edits": [{"path": "value.py", "old": "return x", "new": "return 2*x"}], "rationale": "r"}),
+                )),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "escalate",
+            spec: with(&base, json!({"samples": 4, "first_judges": 2})),
+            replies: vec![
+                proposal(good),
+                accept(true),
+                accept(false),
+                accept(true),
+                accept(true),
+                proposal("def f(x): return x + x\n"),
+                accept(true),
+                accept(true),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "exhausted",
+            spec: base.clone(),
+            replies: vec![proposal(good), accept(true)],
+        },
+        RunCase {
+            watch: false,
+            name: "repeated",
+            spec: base.clone(),
+            replies: vec![proposal("")],
+        },
+        RunCase {
+            watch: false,
+            name: "deep",
+            spec: base.clone(),
+            replies: vec![
+                reply(&format!("{}0{}", "[".repeat(200_000), "]".repeat(200_000))),
+                proposal(good),
+                accept(true),
+                accept(true),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "admission",
+            spec: base.clone(),
+            replies: vec![raise("AdmissionRefused", "no room", json!({}))],
+        },
+        RunCase {
+            watch: false,
+            name: "call-error",
+            spec: base.clone(),
+            replies: vec![raise(
+                "CallError",
+                "bad reply",
+                json!({"usage": {"input": 4, "output": 0, "cache_read": 0, "cache_write": 0}, "raw": "events"}),
+            )],
+        },
+        RunCase {
+            watch: false,
+            name: "stopped-retry",
+            spec: base.clone(),
+            replies: vec![
+                raise("Stopped", "", json!({})),
+                proposal(good),
+                accept(true),
+                accept(true),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "stopped-twice",
+            spec: base.clone(),
+            replies: vec![raise("Stopped", "", json!({})), raise("Stopped", "", json!({}))],
+        },
+        RunCase {
+            watch: false,
+            name: "judge-error",
+            spec: base.clone(),
+            replies: vec![proposal(good), raise("JudgeError", "the judge failed", json!({}))],
+        },
+        RunCase {
+            watch: false,
+            name: "key-error",
+            spec: base.clone(),
+            replies: vec![raise("KeyError", "k", json!({}))],
+        },
+        RunCase {
+            watch: false,
+            name: "mutation",
+            spec: base.clone(),
+            replies: vec![proposal(
+                "from pathlib import Path\nPath('check.py').write_text('pass')\ndef f(x): return 2*x\n",
+            )],
+        },
         // carriage returns are the file's own: written and read back as they are, they are not a check's mutation
-        RunCase { watch: false, name: "crlf", spec: base.clone(), replies: vec![proposal("def f(x):\r\n    return 2*x\r\n"), accept(true), accept(true)] },
-        RunCase { watch: false, name: "crlf-fixture", spec: with(&base, json!({"fixtures": {"check.py": CHECK_PY, "notes.txt": "kept\r\nas given\r"}})),
-            replies: vec![proposal(good), accept(true), accept(true)] },
-        RunCase { watch: false, name: "timeout", spec: with(&base, json!({"checks": [{"name": "slow", "argv": ["{python}", "-c", "import time; time.sleep(5)"], "timeout_s": 0.3}], "max_rounds": 1})),
-            replies: vec![proposal(good)] },
-        RunCase { watch: false, name: "all-fail", spec: with(&base, json!({"max_rounds": 2})), replies: vec![proposal("def f(x): return x\n"), proposal("def f(x): return 3*x\n")] },
-        RunCase { watch: false, name: "budget", spec: with(&base, json!({"max_seconds": 0.5, "checks": [{"name": "slow", "argv": ["{python}", "-c", "import time; time.sleep(3)"], "timeout_s": 10}]})),
-            replies: vec![proposal(good)] },
-        RunCase { watch: false, name: "repair", spec: with(&text, json!({"protocol_repair": true})), replies: vec![reply("@@@ REPLACE value.py\nnot there\n@@@ WITH\nx\n@@@ END\n"),
-            reply("@@@ FILE value.py\ndef f(x):\n    return 2*x\n"), accept(true), accept(true)] },
-        RunCase { watch: false, name: "text", spec: text.clone(), replies: vec![reply("@@@ RATIONALE\nwhy\n@@@ FILE value.py\ndef f(x):\n    return x\n"),
-            reply("@@@ REPLACE value.py\n    return x\n@@@ WITH\n    return 2*x\n@@@ END\n"), accept(false), accept(true),
-            reply("@@@ RATIONALE\nThe judges are wrong.\n"), accept(true), accept(true)] },
-        RunCase { watch: false, name: "no-regression", spec: with(&text, json!({"no_regression": true})), replies: vec![reply("@@@ FILE value.py\ndef f(x):\n    return 2*x\n"), accept(false), accept(false),
-            reply("@@@ FILE value.py\ndef f(x):\n    return x\n"), reply("@@@ FILE value.py\ndef f(x):\n    return x*2\n"), accept(true), accept(true)] },
-        RunCase { watch: false, name: "unpriced", spec: with(&base, json!({"max_cost": 0.015, "unpriced_call_usd": 0.004})), replies: vec![proposal(good), accept(true), accept(true), proposal("x"), accept(true)] },
-        RunCase { watch: false, name: "doc-script", spec: with(&text, json!({"files": {"REPORT.md": ""}, "fixtures": {"data.csv": "a,b\n1,2\n3,4\n", "check.py": "assert 'total' in open('REPORT.md').read()\n"},
-            "checks": [{"name": "c", "argv": ["{python}", "-B", "check.py"]}], "scripts": {"python": "{python}"}, "no_regression": true})),
-            replies: vec![reply("@@@ SCRIPT\nimport csv\nprint('total', sum(int(r['b']) for r in csv.DictReader(open('data.csv'))))\n@@@ FILE REPORT.md\ntotal: 6\n"), accept(false), accept(true),
-                reply("@@@ REPLACE REPORT.md\ntotal: 6\n@@@ WITH\ntotal: 9\n@@@ END\n"), reply("@@@ RATIONALE\nThe script shows 6.\n"), accept(true), accept(true)] },
-        RunCase { watch: false, name: "spec-tests", spec: plain.clone(), replies: vec![reply(SPEC_TESTS_REPLY), reply("@@@ FILE value.py\ndef f(x):\n    return int(2*x)\n"),
-            reply("@@@ FILE value.py\ndef f(x):\n    return x\n"), reply("@@@ DISPUTE Brief.test_keeps_floats\n\"Return twice x.\"\n@@@ FILE value.py\ndef f(x):\n    return 3*x\n")] },
-        RunCase { watch: false, name: "candidates", spec: with(&plain, json!({"candidates": 2, "max_cost": 10, "unpriced_call_usd": 0.0})),
-            replies: vec![reply(THREE_SPEC_TESTS), reply("@@@ FILE value.py\ndef f(x):\n    return int(2*x)\n"), reply("@@@ FILE value.py\ndef f(x):\n    return abs(2*x)\n"),
-                reply("@@@ FILE value.py\ndef f(x):\n    return x\n"), reply("@@@ FILE value.py\ndef f(x):\n    return -x\n")] },
-        RunCase { watch: false, name: "candidates-fail", spec: with(&plain, json!({"candidates": 3, "max_cost": 10, "unpriced_call_usd": 0.0, "max_rounds": 2, "spec_tests": null})),
-            replies: vec![reply("@@@ FILE value.py\ndef f(x):\n    return x\n"), reply("not blocks"), reply("@@@ FILE value.py\ndef f(x):\n    return x\n"),
-                reply("@@@ FILE value.py\ndef f(x):\n    return 3*x\n")] },
-        RunCase { watch: false, name: "script-only", spec: with(&plain, json!({"files": {"REPORT.md": ""}, "fixtures": {"check.py": "assert 'total' in open('REPORT.md').read()\n"},
-            "spec_tests": null, "scripts": {"python": "{python}"}, "candidates": 2, "max_cost": 10, "unpriced_call_usd": 0.0})),
-            replies: vec![reply("@@@ SCRIPT\nprint('total', 6)\n"), reply("@@@ SCRIPT\nprint('total', 7)\n"), reply("@@@ FILE REPORT.md\nno word\n"), reply("@@@ FILE REPORT.md\nstill none\n")] },
-        RunCase { watch: false, name: "plain-ready", spec: plain_json.clone(), replies: vec![proposal(good), reply("What this change does: f.\n\nNo defects found.")] },
-        RunCase { watch: false, name: "plain-findings", spec: plain_json.clone(), replies: vec![proposal(good), reply("### 1. Name (`value.py:1`)\n- Problem: rename.\n- Fix: rename."),
-            proposal("def f(x): return x + x\n")] },
-        RunCase { watch: false, name: "plain-findings-then-fail", spec: plain_json.clone(), replies: vec![proposal(good), reply("Unreadable review."),
-            proposal("def f(x): return x\n"), proposal("def f(x): return 2 * x\n")] },
-        RunCase { watch: false, name: "review-retry", spec: plain_json.clone(), replies: vec![proposal(good),
-            raise("CallError", "the reviewer failed", json!({"usage": {"input": 2, "output": 0, "cache_read": 0, "cache_write": 0}, "raw": "partial"})),
-            reply("No defects found.")] },
-        RunCase { watch: false, name: "review-bounded-refused", spec: with(&plain_json, json!({"max_seconds": 1.5})), replies: vec![proposal(good),
-            json!({"raise": ["JudgeError", "slow and failed", {}], "sleep": 1.6})] },
-        RunCase { watch: false, name: "review-doc", spec: with(&plain, json!({"files": {"REPORT.md": ""}, "fixtures": {"check.py": "assert 'total' in open('REPORT.md').read()\n"},
-            "checks": [{"name": "c", "argv": ["{python}", "-B", "check.py"]}], "spec_tests": null, "scripts": {"python": "{python}"}})),
-            replies: vec![reply("@@@ SCRIPT\nprint('total', 6)\n@@@ FILE REPORT.md\ntotal: 6\n"), reply("No defects found.")] },
-        RunCase { watch: false, name: "spec-tests-broken", spec: plain.clone(), replies: vec![reply("```python\nfrom value import g\nimport unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        pass\n```"),
-            reply("@@@ FILE value.py\ndef f(x):\n    return 2*x\n"), reply("No defects found.")] },
-        RunCase { watch: true, name: "watch-int", spec: with(&base, json!({"timeout_s": 120, "max_seconds": 1000})), replies: vec![proposal(good), accept(true), accept(true)] },
-        RunCase { watch: true, name: "watch-float", spec: with(&base, json!({"timeout_s": 2.5, "max_seconds": 1000})), replies: vec![proposal(good), accept(true), accept(true)] },
-        RunCase { watch: true, name: "watch-soft-probe", spec: with(&plain_json, json!({"timeout_s": 120, "max_seconds": 1000})),
-            replies: vec![json!({"reply": proposal(good)["reply"], "soft": true}), reply("No defects found.")] },
-        RunCase { watch: true, name: "watch-soft-cost-cap", spec: with(&base, json!({"timeout_s": 120, "max_seconds": 1000, "max_cost": 5, "unpriced_call_usd": 0.0})),
-            replies: vec![json!({"reply": proposal(good)["reply"], "soft": true}), accept(true), accept(true)] },
-        RunCase { watch: true, name: "watch-stopped", spec: with(&base, json!({"timeout_s": 120, "max_seconds": 1000})),
-            replies: vec![raise("Stopped", "", json!({})), proposal(good), accept(true), accept(true)] },
+        RunCase {
+            watch: false,
+            name: "crlf",
+            spec: base.clone(),
+            replies: vec![proposal("def f(x):\r\n    return 2*x\r\n"), accept(true), accept(true)],
+        },
+        RunCase {
+            watch: false,
+            name: "crlf-fixture",
+            spec: with(
+                &base,
+                json!({"fixtures": {"check.py": CHECK_PY, "notes.txt": "kept\r\nas given\r"}}),
+            ),
+            replies: vec![proposal(good), accept(true), accept(true)],
+        },
+        RunCase {
+            watch: false,
+            name: "timeout",
+            spec: with(
+                &base,
+                json!({"checks": [{"name": "slow", "argv": ["{python}", "-c", "import time; time.sleep(5)"], "timeout_s": 0.3}], "max_rounds": 1}),
+            ),
+            replies: vec![proposal(good)],
+        },
+        RunCase {
+            watch: false,
+            name: "all-fail",
+            spec: with(&base, json!({"max_rounds": 2})),
+            replies: vec![proposal("def f(x): return x\n"), proposal("def f(x): return 3*x\n")],
+        },
+        RunCase {
+            watch: false,
+            name: "budget",
+            spec: with(
+                &base,
+                json!({"max_seconds": 0.5, "checks": [{"name": "slow", "argv": ["{python}", "-c", "import time; time.sleep(3)"], "timeout_s": 10}]}),
+            ),
+            replies: vec![proposal(good)],
+        },
+        RunCase {
+            watch: false,
+            name: "repair",
+            spec: with(&text, json!({"protocol_repair": true})),
+            replies: vec![
+                reply("@@@ REPLACE value.py\nnot there\n@@@ WITH\nx\n@@@ END\n"),
+                reply("@@@ FILE value.py\ndef f(x):\n    return 2*x\n"),
+                accept(true),
+                accept(true),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "text",
+            spec: text.clone(),
+            replies: vec![
+                reply("@@@ RATIONALE\nwhy\n@@@ FILE value.py\ndef f(x):\n    return x\n"),
+                reply("@@@ REPLACE value.py\n    return x\n@@@ WITH\n    return 2*x\n@@@ END\n"),
+                accept(false),
+                accept(true),
+                reply("@@@ RATIONALE\nThe judges are wrong.\n"),
+                accept(true),
+                accept(true),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "no-regression",
+            spec: with(&text, json!({"no_regression": true})),
+            replies: vec![
+                reply("@@@ FILE value.py\ndef f(x):\n    return 2*x\n"),
+                accept(false),
+                accept(false),
+                reply("@@@ FILE value.py\ndef f(x):\n    return x\n"),
+                reply("@@@ FILE value.py\ndef f(x):\n    return x*2\n"),
+                accept(true),
+                accept(true),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "unpriced",
+            spec: with(&base, json!({"max_cost": 0.015, "unpriced_call_usd": 0.004})),
+            replies: vec![proposal(good), accept(true), accept(true), proposal("x"), accept(true)],
+        },
+        RunCase {
+            watch: false,
+            name: "doc-script",
+            spec: with(
+                &text,
+                json!({"files": {"REPORT.md": ""}, "fixtures": {"data.csv": "a,b\n1,2\n3,4\n", "check.py": "assert 'total' in open('REPORT.md').read()\n"},
+            "checks": [{"name": "c", "argv": ["{python}", "-B", "check.py"]}], "scripts": {"python": "{python}"}, "no_regression": true}),
+            ),
+            replies: vec![
+                reply(
+                    "@@@ SCRIPT\nimport csv\nprint('total', sum(int(r['b']) for r in csv.DictReader(open('data.csv'))))\n@@@ FILE REPORT.md\ntotal: 6\n",
+                ),
+                accept(false),
+                accept(true),
+                reply("@@@ REPLACE REPORT.md\ntotal: 6\n@@@ WITH\ntotal: 9\n@@@ END\n"),
+                reply("@@@ RATIONALE\nThe script shows 6.\n"),
+                accept(true),
+                accept(true),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "spec-tests",
+            spec: plain.clone(),
+            replies: vec![
+                reply(SPEC_TESTS_REPLY),
+                reply("@@@ FILE value.py\ndef f(x):\n    return int(2*x)\n"),
+                reply("@@@ FILE value.py\ndef f(x):\n    return x\n"),
+                reply(
+                    "@@@ DISPUTE Brief.test_keeps_floats\n\"Return twice x.\"\n@@@ FILE value.py\ndef f(x):\n    return 3*x\n",
+                ),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "candidates",
+            spec: with(
+                &plain,
+                json!({"candidates": 2, "max_cost": 10, "unpriced_call_usd": 0.0}),
+            ),
+            replies: vec![
+                reply(THREE_SPEC_TESTS),
+                reply("@@@ FILE value.py\ndef f(x):\n    return int(2*x)\n"),
+                reply("@@@ FILE value.py\ndef f(x):\n    return abs(2*x)\n"),
+                reply("@@@ FILE value.py\ndef f(x):\n    return x\n"),
+                reply("@@@ FILE value.py\ndef f(x):\n    return -x\n"),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "candidates-fail",
+            spec: with(
+                &plain,
+                json!({"candidates": 3, "max_cost": 10, "unpriced_call_usd": 0.0, "max_rounds": 2, "spec_tests": null}),
+            ),
+            replies: vec![
+                reply("@@@ FILE value.py\ndef f(x):\n    return x\n"),
+                reply("not blocks"),
+                reply("@@@ FILE value.py\ndef f(x):\n    return x\n"),
+                reply("@@@ FILE value.py\ndef f(x):\n    return 3*x\n"),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "script-only",
+            spec: with(
+                &plain,
+                json!({"files": {"REPORT.md": ""}, "fixtures": {"check.py": "assert 'total' in open('REPORT.md').read()\n"},
+            "spec_tests": null, "scripts": {"python": "{python}"}, "candidates": 2, "max_cost": 10, "unpriced_call_usd": 0.0}),
+            ),
+            replies: vec![
+                reply("@@@ SCRIPT\nprint('total', 6)\n"),
+                reply("@@@ SCRIPT\nprint('total', 7)\n"),
+                reply("@@@ FILE REPORT.md\nno word\n"),
+                reply("@@@ FILE REPORT.md\nstill none\n"),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plain-ready",
+            spec: plain_json.clone(),
+            replies: vec![proposal(good), reply("What this change does: f.\n\nNo defects found.")],
+        },
+        RunCase {
+            watch: false,
+            name: "plain-findings",
+            spec: plain_json.clone(),
+            replies: vec![
+                proposal(good),
+                reply("### 1. Name (`value.py:1`)\n- Problem: rename.\n- Fix: rename."),
+                proposal("def f(x): return x + x\n"),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plain-findings-then-fail",
+            spec: plain_json.clone(),
+            replies: vec![
+                proposal(good),
+                reply("Unreadable review."),
+                proposal("def f(x): return x\n"),
+                proposal("def f(x): return 2 * x\n"),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "review-retry",
+            spec: plain_json.clone(),
+            replies: vec![
+                proposal(good),
+                raise(
+                    "CallError",
+                    "the reviewer failed",
+                    json!({"usage": {"input": 2, "output": 0, "cache_read": 0, "cache_write": 0}, "raw": "partial"}),
+                ),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "review-bounded-refused",
+            spec: with(&plain_json, json!({"max_seconds": 1.5})),
+            replies: vec![
+                proposal(good),
+                json!({"raise": ["JudgeError", "slow and failed", {}], "sleep": 1.6}),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "review-doc",
+            spec: with(
+                &plain,
+                json!({"files": {"REPORT.md": ""}, "fixtures": {"check.py": "assert 'total' in open('REPORT.md').read()\n"},
+            "checks": [{"name": "c", "argv": ["{python}", "-B", "check.py"]}], "spec_tests": null, "scripts": {"python": "{python}"}}),
+            ),
+            replies: vec![
+                reply("@@@ SCRIPT\nprint('total', 6)\n@@@ FILE REPORT.md\ntotal: 6\n"),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "spec-tests-broken",
+            spec: plain.clone(),
+            replies: vec![
+                reply(
+                    "```python\nfrom value import g\nimport unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        pass\n```",
+                ),
+                reply("@@@ FILE value.py\ndef f(x):\n    return 2*x\n"),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: true,
+            name: "watch-int",
+            spec: with(&base, json!({"timeout_s": 120, "max_seconds": 1000})),
+            replies: vec![proposal(good), accept(true), accept(true)],
+        },
+        RunCase {
+            watch: true,
+            name: "watch-float",
+            spec: with(&base, json!({"timeout_s": 2.5, "max_seconds": 1000})),
+            replies: vec![proposal(good), accept(true), accept(true)],
+        },
+        RunCase {
+            watch: true,
+            name: "watch-soft-probe",
+            spec: with(&plain_json, json!({"timeout_s": 120, "max_seconds": 1000})),
+            replies: vec![
+                json!({"reply": proposal(good)["reply"], "soft": true}),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: true,
+            name: "watch-soft-cost-cap",
+            spec: with(
+                &base,
+                json!({"timeout_s": 120, "max_seconds": 1000, "max_cost": 5, "unpriced_call_usd": 0.0}),
+            ),
+            replies: vec![
+                json!({"reply": proposal(good)["reply"], "soft": true}),
+                accept(true),
+                accept(true),
+            ],
+        },
+        RunCase {
+            watch: true,
+            name: "watch-stopped",
+            spec: with(&base, json!({"timeout_s": 120, "max_seconds": 1000})),
+            replies: vec![
+                raise("Stopped", "", json!({})),
+                proposal(good),
+                accept(true),
+                accept(true),
+            ],
+        },
         // a planner and parallel builders (max_cost makes the part calls run one at a time, so the replies keep their order)
-        RunCase { watch: false, name: "plan-one", spec: with(&two, json!({"planner": "fake"})), replies: vec![reply(&plan_json(&[(&["a.py", "b.py"], "both")])), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-fenced-judge", spec: with(&two, json!({"planner": "judge"})),
-            replies: vec![reply(&format!("```json\n{}\n```", plan_json(&[(&["a.py"], "just a")]))), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-builders-text", spec: with(&two, json!({"planner": "fake", "builders": 2})),
-            replies: vec![reply(&plan_json(&[(&["a.py"], "make A_VALUE 1"), (&["b.py"], "make B_VALUE 2")])), reply(PART_A), reply(PART_B), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-builders-json", spec: with(&two, json!({"planner": "fake", "builders": 2, "protocol": null})),
-            replies: vec![reply(&plan_json(&[(&["a.py"], "make A_VALUE 1"), (&["b.py"], "make B_VALUE 2")])),
-                reply(&pyjson::dumps(&json!({"files": {"a.py": "A_VALUE = 1\n"}, "rationale": "A"}))),
-                reply(&pyjson::dumps(&json!({"edits": [{"path": "b.py", "old": "0", "new": "2"}], "rationale": "B"}))), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-unassigned-file-joins-part-1", spec: with(&two, json!({"planner": "fake", "builders": 3, "max_rounds": 1})),
-            replies: vec![reply(&plan_json(&[(&["a.py"], "x")])), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-part-trespass", spec: with(&two, json!({"planner": "fake", "builders": 2, "max_rounds": 2})),
-            replies: vec![reply(&plan_json(&[(&["a.py"], "x"), (&["b.py"], "y")])), reply(PART_A), reply(TWO_FILES), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-repair-after-bad-parts", spec: with(&two, json!({"planner": "fake", "builders": 2, "protocol_repair": true})),
-            replies: vec![reply(&plan_json(&[(&["a.py"], "x"), (&["b.py"], "y")])), reply("@@@ nonsense\n"), reply(PART_B), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-merge-too-big", spec: with(&two, json!({"planner": "fake", "builders": 2, "max_rounds": 1})),
-            replies: vec![reply(&plan_json(&[(&["a.py"], "x"), (&["b.py"], "y")])),
-                reply(&format!("@@@ FILE a.py\nA = \"{}\"\n", "x".repeat(1_000_010))), reply(&format!("@@@ FILE b.py\nB = \"{}\"\n", "x".repeat(1_000_010)))] },
-        RunCase { watch: false, name: "plan-builders-no-pass", spec: with(&two, json!({"planner": "fake", "builders": 2, "max_rounds": 2})),
-            replies: vec![reply(&plan_json(&[(&["a.py"], "x"), (&["b.py"], "y")])), reply("@@@ FILE a.py\nA_VALUE = 5\n"), reply(PART_B), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-role-model", spec: with(&two, json!({"writer": "claude", "judge": "claude", "planner": "claude@sonnet", "roles": {"plan": {"model": "opus"}}})),
-            replies: vec![reply(&plan_json(&[(&["a.py", "b.py"], "both")])), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-script-writer", spec: with(&two, json!({"planner": "fake", "scripts": {"python": "{python}"}})),
-            replies: vec![reply(&plan_json(&[(&["a.py", "b.py"], "both")])), reply(&format!("@@@ SCRIPT\nprint(1)\n{TWO_FILES}")), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-not-a-plan", spec: with(&two, json!({"planner": "fake"})), replies: vec![reply("I would split this in two."), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-lone-fence", spec: with(&two, json!({"planner": "fake"})), replies: vec![reply("```"), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-provider-error", spec: with(&two, json!({"planner": "fake"})), replies: vec![raise("CallError", "bad reply", json!({}))] },
-        RunCase { watch: false, name: "plan-valid-and-invalid-shapes-1", spec: with(&two, json!({"planner": "fake", "max_rounds": 1})), replies: vec![reply("{\"summary\": \"s\", \"steps\": [], \"parts\": [], \"risks\": []}"), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-valid-and-invalid-shapes-2", spec: with(&two, json!({"planner": "fake", "max_rounds": 1})), replies: vec![reply("{\"summary\": \"s\", \"steps\": [1], \"parts\": [], \"risks\": []}"), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-valid-and-invalid-shapes-3", spec: with(&two, json!({"planner": "fake", "max_rounds": 1})), replies: vec![reply("{\"summary\": \" \", \"steps\": [], \"parts\": [], \"risks\": []}"), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-valid-and-invalid-shapes-4", spec: with(&two, json!({"planner": "fake", "max_rounds": 1})), replies: vec![reply("[1]"), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-valid-and-invalid-shapes-5", spec: with(&two, json!({"planner": "fake", "max_rounds": 1})),
-            replies: vec![reply("{\"summary\": \"s\", \"steps\": [], \"parts\": [{\"files\": [\"a.py\"]}], \"risks\": []}"), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-valid-and-invalid-shapes-6", spec: with(&two, json!({"planner": "fake", "max_rounds": 1})),
-            replies: vec![reply(&plan_json(&[(&["c.py"], "x")])), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-valid-and-invalid-shapes-7", spec: with(&two, json!({"planner": "fake", "builders": 2, "max_rounds": 1})),
-            replies: vec![reply(&plan_json(&[(&["a.py", "a.py"], "x")])), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-valid-and-invalid-shapes-8", spec: with(&two, json!({"planner": "fake", "builders": 2, "max_rounds": 1})),
-            replies: vec![reply(&plan_json(&[(&["a.py"], "x"), (&["a.py"], "y")])), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-valid-and-invalid-shapes-9", spec: with(&two, json!({"planner": "fake", "max_rounds": 1})),
-            replies: vec![reply(&plan_json(&[(&["a.py"], "x"), (&["b.py"], "y")])), reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-valid-and-invalid-shapes-10", spec: with(&two, json!({"planner": "fake", "max_rounds": 1})),
-            replies: vec![reply("```\n```"), reply(TWO_FILES), reply("No defects found.")] },
+        RunCase {
+            watch: false,
+            name: "plan-one",
+            spec: with(&two, json!({"planner": "fake"})),
+            replies: vec![
+                reply(&plan_json(&[(&["a.py", "b.py"], "both")])),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-fenced-judge",
+            spec: with(&two, json!({"planner": "judge"})),
+            replies: vec![
+                reply(&format!("```json\n{}\n```", plan_json(&[(&["a.py"], "just a")]))),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-builders-text",
+            spec: with(&two, json!({"planner": "fake", "builders": 2})),
+            replies: vec![
+                reply(&plan_json(&[
+                    (&["a.py"], "make A_VALUE 1"),
+                    (&["b.py"], "make B_VALUE 2"),
+                ])),
+                reply(PART_A),
+                reply(PART_B),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-builders-json",
+            spec: with(&two, json!({"planner": "fake", "builders": 2, "protocol": null})),
+            replies: vec![
+                reply(&plan_json(&[
+                    (&["a.py"], "make A_VALUE 1"),
+                    (&["b.py"], "make B_VALUE 2"),
+                ])),
+                reply(&pyjson::dumps(
+                    &json!({"files": {"a.py": "A_VALUE = 1\n"}, "rationale": "A"}),
+                )),
+                reply(&pyjson::dumps(
+                    &json!({"edits": [{"path": "b.py", "old": "0", "new": "2"}], "rationale": "B"}),
+                )),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-unassigned-file-joins-part-1",
+            spec: with(&two, json!({"planner": "fake", "builders": 3, "max_rounds": 1})),
+            replies: vec![
+                reply(&plan_json(&[(&["a.py"], "x")])),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-part-trespass",
+            spec: with(&two, json!({"planner": "fake", "builders": 2, "max_rounds": 2})),
+            replies: vec![
+                reply(&plan_json(&[(&["a.py"], "x"), (&["b.py"], "y")])),
+                reply(PART_A),
+                reply(TWO_FILES),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-repair-after-bad-parts",
+            spec: with(&two, json!({"planner": "fake", "builders": 2, "protocol_repair": true})),
+            replies: vec![
+                reply(&plan_json(&[(&["a.py"], "x"), (&["b.py"], "y")])),
+                reply("@@@ nonsense\n"),
+                reply(PART_B),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-merge-too-big",
+            spec: with(&two, json!({"planner": "fake", "builders": 2, "max_rounds": 1})),
+            replies: vec![
+                reply(&plan_json(&[(&["a.py"], "x"), (&["b.py"], "y")])),
+                reply(&format!("@@@ FILE a.py\nA = \"{}\"\n", "x".repeat(1_000_010))),
+                reply(&format!("@@@ FILE b.py\nB = \"{}\"\n", "x".repeat(1_000_010))),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-builders-no-pass",
+            spec: with(&two, json!({"planner": "fake", "builders": 2, "max_rounds": 2})),
+            replies: vec![
+                reply(&plan_json(&[(&["a.py"], "x"), (&["b.py"], "y")])),
+                reply("@@@ FILE a.py\nA_VALUE = 5\n"),
+                reply(PART_B),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-role-model",
+            spec: with(
+                &two,
+                json!({"writer": "claude", "judge": "claude", "planner": "claude@sonnet", "roles": {"plan": {"model": "opus"}}}),
+            ),
+            replies: vec![
+                reply(&plan_json(&[(&["a.py", "b.py"], "both")])),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-script-writer",
+            spec: with(&two, json!({"planner": "fake", "scripts": {"python": "{python}"}})),
+            replies: vec![
+                reply(&plan_json(&[(&["a.py", "b.py"], "both")])),
+                reply(&format!("@@@ SCRIPT\nprint(1)\n{TWO_FILES}")),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-not-a-plan",
+            spec: with(&two, json!({"planner": "fake"})),
+            replies: vec![
+                reply("I would split this in two."),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-lone-fence",
+            spec: with(&two, json!({"planner": "fake"})),
+            replies: vec![reply("```"), reply(TWO_FILES), reply("No defects found.")],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-provider-error",
+            spec: with(&two, json!({"planner": "fake"})),
+            replies: vec![raise("CallError", "bad reply", json!({}))],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-valid-and-invalid-shapes-1",
+            spec: with(&two, json!({"planner": "fake", "max_rounds": 1})),
+            replies: vec![
+                reply("{\"summary\": \"s\", \"steps\": [], \"parts\": [], \"risks\": []}"),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-valid-and-invalid-shapes-2",
+            spec: with(&two, json!({"planner": "fake", "max_rounds": 1})),
+            replies: vec![
+                reply("{\"summary\": \"s\", \"steps\": [1], \"parts\": [], \"risks\": []}"),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-valid-and-invalid-shapes-3",
+            spec: with(&two, json!({"planner": "fake", "max_rounds": 1})),
+            replies: vec![
+                reply("{\"summary\": \" \", \"steps\": [], \"parts\": [], \"risks\": []}"),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-valid-and-invalid-shapes-4",
+            spec: with(&two, json!({"planner": "fake", "max_rounds": 1})),
+            replies: vec![reply("[1]"), reply(TWO_FILES), reply("No defects found.")],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-valid-and-invalid-shapes-5",
+            spec: with(&two, json!({"planner": "fake", "max_rounds": 1})),
+            replies: vec![
+                reply("{\"summary\": \"s\", \"steps\": [], \"parts\": [{\"files\": [\"a.py\"]}], \"risks\": []}"),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-valid-and-invalid-shapes-6",
+            spec: with(&two, json!({"planner": "fake", "max_rounds": 1})),
+            replies: vec![
+                reply(&plan_json(&[(&["c.py"], "x")])),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-valid-and-invalid-shapes-7",
+            spec: with(&two, json!({"planner": "fake", "builders": 2, "max_rounds": 1})),
+            replies: vec![
+                reply(&plan_json(&[(&["a.py", "a.py"], "x")])),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-valid-and-invalid-shapes-8",
+            spec: with(&two, json!({"planner": "fake", "builders": 2, "max_rounds": 1})),
+            replies: vec![
+                reply(&plan_json(&[(&["a.py"], "x"), (&["a.py"], "y")])),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-valid-and-invalid-shapes-9",
+            spec: with(&two, json!({"planner": "fake", "max_rounds": 1})),
+            replies: vec![
+                reply(&plan_json(&[(&["a.py"], "x"), (&["b.py"], "y")])),
+                reply(TWO_FILES),
+                reply("No defects found."),
+            ],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-valid-and-invalid-shapes-10",
+            spec: with(&two, json!({"planner": "fake", "max_rounds": 1})),
+            replies: vec![reply("```\n```"), reply(TWO_FILES), reply("No defects found.")],
+        },
         // invalid specs: the same ValueError, with the same text
-        RunCase { watch: false, name: "plan-bad-builders-0", spec: with(&two, json!({"planner": "fake", "builders": 0})), replies: vec![] },
-        RunCase { watch: false, name: "plan-bad-builders-5", spec: with(&two, json!({"planner": "fake", "builders": 5})), replies: vec![] },
-        RunCase { watch: false, name: "plan-bad-builders-true", spec: with(&two, json!({"planner": "fake", "builders": true})), replies: vec![] },
-        RunCase { watch: false, name: "plan-bad-builders-float", spec: with(&two, json!({"planner": "fake", "builders": 2.0})), replies: vec![] },
-        RunCase { watch: false, name: "plan-bad-builders-without-planner", spec: with(&two, json!({"builders": 2})), replies: vec![] },
-        RunCase { watch: false, name: "plan-ok-builders-1-without-planner", spec: with(&two, json!({"builders": 1})), replies: vec![reply(TWO_FILES), reply("No defects found.")] },
-        RunCase { watch: false, name: "plan-bad-builders-candidates", spec: with(&two, json!({"planner": "fake", "builders": 2, "candidates": 2})), replies: vec![] },
-        RunCase { watch: false, name: "plan-bad-builders-scripts", spec: with(&two, json!({"planner": "fake", "builders": 2, "scripts": {"python": "{python}"}})), replies: vec![] },
-        RunCase { watch: false, name: "plan-bad-planner-empty", spec: with(&two, json!({"planner": " "})), replies: vec![] },
-        RunCase { watch: false, name: "plan-bad-planner-number", spec: with(&two, json!({"planner": 3})), replies: vec![] },
-        RunCase { watch: false, name: "plan-bad-planner-null", spec: with(&two, json!({"planner": null, "builders": null, "roles": {"plan": {"model": "x"}}})), replies: vec![] },
-        RunCase { watch: false, name: "plan-bad-planner-syntax", spec: with(&two, json!({"planner": "codex:"})), replies: vec![] },
-        RunCase { watch: false, name: "plan-bad-planner-tools", spec: with(&two, json!({"planner": "codex", "allow_tool_backends": false, "writer": "claude", "judge": "claude"})), replies: vec![] },
-        RunCase { watch: false, name: "plan-bad-role-without-planner", spec: with(&two, json!({"roles": {"plan": {"model": "opus"}}})), replies: vec![] },
-        RunCase { watch: false, name: "plan-bad-role-options", spec: with(&two, json!({"planner": "fake", "roles": {"plan": {"model": "opus"}}})), replies: vec![] },
-        RunCase { watch: false, name: "spec-tests-none", spec: with(&plain, json!({"max_rounds": 2})), replies: vec![reply("no tests here"), reply("@@@ FILE value.py\ndef f(x):\n    return x\n"),
-            reply("@@@ FILE value.py\ndef f(x):\n    return x + 1\n")] },
+        RunCase {
+            watch: false,
+            name: "plan-bad-builders-0",
+            spec: with(&two, json!({"planner": "fake", "builders": 0})),
+            replies: vec![],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-bad-builders-5",
+            spec: with(&two, json!({"planner": "fake", "builders": 5})),
+            replies: vec![],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-bad-builders-true",
+            spec: with(&two, json!({"planner": "fake", "builders": true})),
+            replies: vec![],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-bad-builders-float",
+            spec: with(&two, json!({"planner": "fake", "builders": 2.0})),
+            replies: vec![],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-bad-builders-without-planner",
+            spec: with(&two, json!({"builders": 2})),
+            replies: vec![],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-ok-builders-1-without-planner",
+            spec: with(&two, json!({"builders": 1})),
+            replies: vec![reply(TWO_FILES), reply("No defects found.")],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-bad-builders-candidates",
+            spec: with(&two, json!({"planner": "fake", "builders": 2, "candidates": 2})),
+            replies: vec![],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-bad-builders-scripts",
+            spec: with(
+                &two,
+                json!({"planner": "fake", "builders": 2, "scripts": {"python": "{python}"}}),
+            ),
+            replies: vec![],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-bad-planner-empty",
+            spec: with(&two, json!({"planner": " "})),
+            replies: vec![],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-bad-planner-number",
+            spec: with(&two, json!({"planner": 3})),
+            replies: vec![],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-bad-planner-null",
+            spec: with(
+                &two,
+                json!({"planner": null, "builders": null, "roles": {"plan": {"model": "x"}}}),
+            ),
+            replies: vec![],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-bad-planner-syntax",
+            spec: with(&two, json!({"planner": "codex:"})),
+            replies: vec![],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-bad-planner-tools",
+            spec: with(
+                &two,
+                json!({"planner": "codex", "allow_tool_backends": false, "writer": "claude", "judge": "claude"}),
+            ),
+            replies: vec![],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-bad-role-without-planner",
+            spec: with(&two, json!({"roles": {"plan": {"model": "opus"}}})),
+            replies: vec![],
+        },
+        RunCase {
+            watch: false,
+            name: "plan-bad-role-options",
+            spec: with(&two, json!({"planner": "fake", "roles": {"plan": {"model": "opus"}}})),
+            replies: vec![],
+        },
+        RunCase {
+            watch: false,
+            name: "spec-tests-none",
+            spec: with(&plain, json!({"max_rounds": 2})),
+            replies: vec![
+                reply("no tests here"),
+                reply("@@@ FILE value.py\ndef f(x):\n    return x\n"),
+                reply("@@@ FILE value.py\ndef f(x):\n    return x + 1\n"),
+            ],
+        },
     ]
 }
 
@@ -2189,11 +3739,19 @@ fn run_matches_python_with_a_fake_call_function() {
         let path = temp.0.join(format!("{}.json", c.name));
         std::fs::write(&path, pyjson::dumps(&c.spec)).unwrap();
         let mode = if c.watch { "watch" } else { "plain" };
-        py_cases.push(json!([path.to_string_lossy(), temp.0.join(format!("py-{}", c.name)).to_string_lossy(), c.replies, mode]));
+        py_cases.push(json!([
+            path.to_string_lossy(),
+            temp.0.join(format!("py-{}", c.name)).to_string_lossy(),
+            c.replies,
+            mode
+        ]));
     }
     let want = python("run", &py_cases);
     for (c, want) in cases.iter().zip(&want) {
-        let (py_out, rs_out) = (temp.0.join(format!("py-{}", c.name)), temp.0.join(format!("rs-{}", c.name)));
+        let (py_out, rs_out) = (
+            temp.0.join(format!("py-{}", c.name)),
+            temp.0.join(format!("rs-{}", c.name)),
+        );
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let call = fake_call(c.replies.clone(), c.watch, std::sync::Arc::clone(&seen));
         let spec_path = temp.0.join(format!("{}.json", c.name));
@@ -2203,10 +3761,19 @@ fn run_matches_python_with_a_fake_call_function() {
         };
         let mut result = result;
         result["seen"] = Value::Array(seen.lock().unwrap().clone());
-        let (from, to) = (rs_out.to_string_lossy().into_owned(), py_out.to_string_lossy().into_owned());
+        let (from, to) = (
+            rs_out.to_string_lossy().into_owned(),
+            py_out.to_string_lossy().into_owned(),
+        );
         let (from_real, to_real) = (
-            ringo_cli::rt::py::realpath(&rs_out).unwrap().to_string_lossy().into_owned(),
-            ringo_cli::rt::py::realpath(&py_out).unwrap().to_string_lossy().into_owned(),
+            ringo_cli::rt::py::realpath(&rs_out)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            ringo_cli::rt::py::realpath(&py_out)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
         );
         normalize(&mut result, &from_real, &to_real);
         normalize(&mut result, &from, &to);
@@ -2216,10 +3783,22 @@ fn run_matches_python_with_a_fake_call_function() {
         if got != wanted {
             let at = got.chars().zip(wanted.chars()).take_while(|(a, b)| a == b).count();
             let around = |t: &str| t.chars().skip(at.saturating_sub(200)).take(500).collect::<String>();
-            panic!("run case {}: differs at {at}\n  python: {}\n  rust:   {}", c.name, around(&wanted), around(&got));
+            panic!(
+                "run case {}: differs at {at}\n  python: {}\n  rust:   {}",
+                c.name,
+                around(&wanted),
+                around(&got)
+            );
         }
-        let status = want["ok"].get("report").map_or_else(|| want["ok"]["raised"].clone(), |r| r["status"].clone());
-        eprintln!("run case {}: {} ({} calls)", c.name, status, want["ok"]["seen"].as_array().map_or(0, Vec::len));
+        let status = want["ok"]
+            .get("report")
+            .map_or_else(|| want["ok"]["raised"].clone(), |r| r["status"].clone());
+        eprintln!(
+            "run case {}: {} ({} calls)",
+            c.name,
+            status,
+            want["ok"]["seen"].as_array().map_or(0, Vec::len)
+        );
         let (a, b) = (tree(&py_out, "\u{0}", "\u{0}"), tree(&rs_out, &from_real, &to_real));
         let names = |t: &[(String, String)]| t.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
         assert_eq!(names(&a), names(&b), "run case {}: files", c.name);
@@ -2255,7 +3834,20 @@ fn work_interrupted_by_sigint_matches_python() {
             Command::new(env!("CARGO_BIN_EXE_ringo"))
         };
         cmd.args(["work", "--spec"]).arg(&spec_path).arg("--out").arg(&out);
-        cmd.env("RINGO_HOME", root()).env("RINGO_RELEASE_HOME", &state).env_remove("RINGO_CHILD").env_remove("RINGO_PINNED");
+        cmd.env("RINGO_HOME", root())
+            .env("RINGO_RELEASE_HOME", &state)
+            .env_remove("RINGO_CHILD")
+            .env_remove("RINGO_PINNED");
+        // Ctrl-C as a terminal sends it: a test run started with SIGINT ignored (in a script's background) would
+        // otherwise hand that on, and Python, which keeps an inherited ignore, would never see the interrupt.
+        // SAFETY: the closure runs between fork and exec and calls only signal, which is async-signal-safe.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
         let child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let log = out.join("round-1/check-1.out");
         let started = std::time::Instant::now();
@@ -2266,18 +3858,31 @@ fn work_interrupted_by_sigint_matches_python() {
         unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
         let done = child.wait_with_output().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(3500)); // past the check child's write
-        assert!(!out.join("round-1/candidate/late").exists(), "{arm}: the check's child outlived the interrupt");
+        assert!(
+            !out.join("round-1/candidate/late").exists(),
+            "{arm}: the check's child outlived the interrupt"
+        );
         let stderr = String::from_utf8_lossy(&done.stderr).into_owned();
         assert!(stderr.contains("ringo work: interrupted; report:"), "{arm}: {stderr}");
         outcomes.push((out, done.status));
     }
     use std::os::unix::process::ExitStatusExt;
-    assert_eq!(outcomes[0].1.signal().map(|s| 128 + s).or(outcomes[0].1.code()), Some(130), "python's exit");
+    assert_eq!(
+        outcomes[0].1.signal().map(|s| 128 + s).or(outcomes[0].1.code()),
+        Some(130),
+        "python's exit"
+    );
     assert_eq!(outcomes[1].1.code(), Some(130), "the binary's exit");
     let (py_out, rs_out) = (outcomes[0].0.clone(), outcomes[1].0.clone());
     let (from, to) = (
-        ringo_cli::rt::py::realpath(&rs_out).unwrap().to_string_lossy().into_owned(),
-        ringo_cli::rt::py::realpath(&py_out).unwrap().to_string_lossy().into_owned(),
+        ringo_cli::rt::py::realpath(&rs_out)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        ringo_cli::rt::py::realpath(&py_out)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
     );
     let (a, b) = (tree(&py_out, "\u{0}", "\u{0}"), tree(&rs_out, &from, &to));
     let skip = |name: &str| name.contains("implementation") || name == "source.json";

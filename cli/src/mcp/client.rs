@@ -4,7 +4,7 @@
 //! framing used by some older SDK builds.
 
 use super::config::ServerConfig;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -37,9 +37,9 @@ impl Client {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .envs(cfg.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-        let mut child = cmd.spawn().map_err(|e| {
-            format!("could not start MCP server '{}': {} ({e})", cfg.name, cfg.command)
-        })?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("could not start MCP server '{}': {} ({e})", cfg.name, cfg.command))?;
         let stdin = child.stdin.take().ok_or("MCP server stdin missing")?;
         let stdout = child.stdout.take().ok_or("MCP server stdout missing")?;
         Ok(Client {
@@ -87,7 +87,10 @@ impl Client {
                     tools.push(ToolInfo {
                         name,
                         description: t.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
-                        input_schema: t.get("inputSchema").cloned().unwrap_or_else(|| json!({"type": "object"})),
+                        input_schema: t
+                            .get("inputSchema")
+                            .cloned()
+                            .unwrap_or_else(|| json!({"type": "object"})),
                     });
                 }
             }
@@ -170,7 +173,9 @@ impl Client {
             // If a prior Content-Length header left a body size, finish it.
             if let Some(n) = self.pending_body.take() {
                 let mut buf = vec![0u8; n];
-                self.stdout.read_exact(&mut buf).map_err(|e| format!("MCP read body: {e}"))?;
+                self.stdout
+                    .read_exact(&mut buf)
+                    .map_err(|e| format!("MCP read body: {e}"))?;
                 return serde_json::from_slice(&buf).map_err(|e| format!("MCP JSON: {e}"));
             }
             let mut line = String::new();
@@ -183,7 +188,8 @@ impl Client {
                 continue;
             }
             // Content-Length framing (LSP-style).
-            if let Some(rest) = trimmed.strip_prefix("Content-Length:")
+            if let Some(rest) = trimmed
+                .strip_prefix("Content-Length:")
                 .or_else(|| trimmed.strip_prefix("content-length:"))
             {
                 let len: usize = rest.trim().parse().map_err(|_| "bad Content-Length")?;

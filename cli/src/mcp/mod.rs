@@ -5,9 +5,9 @@ mod client;
 mod config;
 
 pub use client::{Client, ToolInfo};
-pub use config::{load_servers, parse_mcp_servers, resolve_polylogue, ServerConfig, POLYLOGUE_SERVER};
+pub use config::{POLYLOGUE_SERVER, ServerConfig, load_servers, parse_mcp_servers, resolve_polylogue};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -29,12 +29,20 @@ impl Manager {
     /// polylogue default when the vendor tree or PATH binary is present.
     pub fn load(repo: &Path, home: &Path, ringo_state: &Path, ringo_checkout: &Path) -> Self {
         let servers = load_servers(repo, home, ringo_state, ringo_checkout);
-        Manager { servers, clients: Mutex::new(HashMap::new()), repo: repo.to_path_buf() }
+        Manager {
+            servers,
+            clients: Mutex::new(HashMap::new()),
+            repo: repo.to_path_buf(),
+        }
     }
 
     /// Empty manager (tests that do not exercise MCP).
     pub fn empty(repo: &Path) -> Self {
-        Manager { servers: Vec::new(), clients: Mutex::new(HashMap::new()), repo: repo.to_path_buf() }
+        Manager {
+            servers: Vec::new(),
+            clients: Mutex::new(HashMap::new()),
+            repo: repo.to_path_buf(),
+        }
     }
 
     pub fn has_polylogue(&self) -> bool {
@@ -50,14 +58,19 @@ impl Manager {
         let mut cfg = self.get(name)?.clone();
         if name == POLYLOGUE_SERVER {
             cfg.env.insert("POLYLOGUE_PROVIDER".into(), format!("ringo-{agent}"));
-            cfg.env.entry("POLYLOGUE_MCP_CWD".into()).or_insert_with(|| self.repo.to_string_lossy().into_owned());
+            cfg.env
+                .entry("POLYLOGUE_MCP_CWD".into())
+                .or_insert_with(|| self.repo.to_string_lossy().into_owned());
         }
         Some(cfg)
     }
 
     /// Connect (or reuse) a named server, initialize, and refresh its tool list.
     pub fn connect(&self, name: &str) -> Result<(), String> {
-        let cfg = self.get(name).cloned().ok_or_else(|| format!("no MCP server named {name}"))?;
+        let cfg = self
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("no MCP server named {name}"))?;
         let mut map = self.lock()?;
         if map.contains_key(name) {
             return Ok(());
@@ -71,7 +84,11 @@ impl Manager {
 
     /// Tools known for `name` after a successful connect (empty if never connected).
     pub fn cached_tools(&self, name: &str) -> Vec<ToolInfo> {
-        self.clients.lock().ok().and_then(|m| m.get(name).map(|c| c.tools.clone())).unwrap_or_default()
+        self.clients
+            .lock()
+            .ok()
+            .and_then(|m| m.get(name).map(|c| c.tools.clone()))
+            .unwrap_or_default()
     }
 
     /// Ensure connected and return tools.
@@ -83,7 +100,9 @@ impl Manager {
     pub fn call(&self, server: &str, tool: &str, arguments: Value) -> Result<Value, String> {
         self.connect(server)?;
         let mut map = self.lock()?;
-        let client = map.get_mut(server).ok_or_else(|| format!("MCP server {server} is not connected"))?;
+        let client = map
+            .get_mut(server)
+            .ok_or_else(|| format!("MCP server {server} is not connected"))?;
         client.call_tool(tool, arguments, REQUEST_TIMEOUT)
     }
 
@@ -102,7 +121,8 @@ impl Manager {
                     if tools.is_empty() {
                         "  (no tools)".into()
                     } else {
-                        tools.iter()
+                        tools
+                            .iter()
                             .map(|t| {
                                 let desc = t.description.trim();
                                 if desc.is_empty() {
@@ -118,8 +138,14 @@ impl Manager {
                 Err(e) => format!("    (could not connect: {})", crate::parse::short(&e, 100)),
             };
             let src = cfg.source.as_deref().unwrap_or("built-in");
-            lines.push(format!("  {}  [{}]\n    {} {}\n{}", cfg.name, src, cfg.command,
-                               cfg.args.join(" "), tools));
+            lines.push(format!(
+                "  {}  [{}]\n    {} {}\n{}",
+                cfg.name,
+                src,
+                cfg.command,
+                cfg.args.join(" "),
+                tools
+            ));
         }
         lines.join("\n")
     }
@@ -140,7 +166,9 @@ impl Manager {
             Err(_) => {
                 // Fall back to sync_pack alone if turn_aware is missing or failed.
                 let args = json!({ "cwd": self.repo, "lines": 40 });
-                self.call(POLYLOGUE_SERVER, "polylogue_sync_pack", args).ok().map(|v| format_tool_text(&v))
+                self.call(POLYLOGUE_SERVER, "polylogue_sync_pack", args)
+                    .ok()
+                    .map(|v| format_tool_text(&v))
             }
         }
     }
@@ -148,9 +176,11 @@ impl Manager {
     /// Send a live bridge message to a peer via polylogue_bridge_send (`/message @agent TEXT`).
     pub fn bridge_send(&self, from_agent: &str, to: &str, text: &str) -> Result<String, String> {
         if !self.has_polylogue() {
-            return Err("deepiri-polylogue MCP is not configured (vendor/deepiri-polylogue missing \
+            return Err(
+                "deepiri-polylogue MCP is not configured (vendor/deepiri-polylogue missing \
                         and deepiri-polylogue-mcp not on PATH)"
-                .into());
+                    .into(),
+            );
         }
         let args = json!({
             "text": text,
@@ -186,7 +216,10 @@ fn format_turn_pack(value: &Value) -> String {
 /// Prefer MCP tool result content[].text; otherwise compact JSON.
 fn format_tool_text(value: &Value) -> String {
     if let Some(arr) = value.get("content").and_then(Value::as_array) {
-        let parts: Vec<&str> = arr.iter().filter_map(|c| c.get("text").and_then(Value::as_str)).collect();
+        let parts: Vec<&str> = arr
+            .iter()
+            .filter_map(|c| c.get("text").and_then(Value::as_str))
+            .collect();
         if !parts.is_empty() {
             return parts.join("\n");
         }
@@ -299,9 +332,14 @@ while True:
 
     fn tempfile_dir(label: &str) -> PathBuf {
         let mut path = std::env::temp_dir();
-        path.push(format!("ringo-{label}-{}-{}", std::process::id(),
-                          std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                              .map(|d| d.as_nanos()).unwrap_or(0)));
+        path.push(format!(
+            "ringo-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         path
@@ -348,7 +386,10 @@ while True:
             tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>()
         );
         let pack = mgr.turn_sync_pack("smoke").expect("turn_aware should return a pack");
-        assert!(pack.to_ascii_lowercase().contains("polylogue") || pack.contains("sync"), "{pack}");
+        assert!(
+            pack.to_ascii_lowercase().contains("polylogue") || pack.contains("sync"),
+            "{pack}"
+        );
     }
 
     /// Smoke: Content-Length framed *replies* are accepted (older SDK style). The client still
@@ -393,5 +434,4 @@ while True:
         let tools = client.list_tools(Duration::from_secs(5)).expect("list");
         assert_eq!(tools[0].name, "noop");
     }
-
 }

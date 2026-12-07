@@ -51,7 +51,11 @@ fn python(cases: &[Value]) -> Vec<String> {
     let out = child.wait_with_output().unwrap();
     writer.join().unwrap().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).unwrap().lines().map(String::from).collect()
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect()
 }
 
 fn type_name(e: &Error) -> String {
@@ -66,11 +70,19 @@ fn result(r: Result<Value, Error>) -> String {
 }
 
 fn anchors(a: Vec<f::Anchor>) -> Value {
-    Value::Array(a.into_iter().map(|(p, s, e)| json!([p, s.to_value(), e.to_value()])).collect())
+    Value::Array(
+        a.into_iter()
+            .map(|(p, s, e)| json!([p, s.to_value(), e.to_value()]))
+            .collect(),
+    )
 }
 
 fn entries(v: &Value) -> f::Entries {
-    v.as_array().unwrap().iter().map(|x| x.as_object().unwrap().clone()).collect()
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_object().unwrap().clone())
+        .collect()
 }
 
 fn rust(case: &Value) -> String {
@@ -87,7 +99,10 @@ fn rust(case: &Value) -> String {
         }
         "clean" => Ok(json!(f::clean(s(0)))),
         "anchor" => f::anchor(&entries(&a[0]), Path::new(s(1)), s(2), a[3].as_str()).map(|(k, d)| {
-            json!([Value::Array(k.into_iter().map(Value::Object).collect()), Value::Array(d.into_iter().map(Value::Object).collect())])
+            json!([
+                Value::Array(k.into_iter().map(Value::Object).collect()),
+                Value::Array(d.into_iter().map(Value::Object).collect())
+            ])
         }),
         "reviewbench" => f::reviewbench(&entries(&a[0]), a[1].as_object().unwrap(), s(2)),
         other => panic!("{other}"),
@@ -101,10 +116,20 @@ fn compare(what: &str, cases: &[Value]) -> Vec<String> {
     for (i, case) in cases.iter().enumerate() {
         let rs = rust(case);
         if rs != py[i] {
-            bad.push(format!("case {i}: {}\n  python: {}\n  rust:   {rs}", pyjson::dumps(case), py[i]));
+            bad.push(format!(
+                "case {i}: {}\n  python: {}\n  rust:   {rs}",
+                pyjson::dumps(case),
+                py[i]
+            ));
         }
     }
-    assert!(bad.is_empty(), "{what}: {} of {} differ\n{}", bad.len(), cases.len(), bad.iter().take(4).cloned().collect::<Vec<_>>().join("\n"));
+    assert!(
+        bad.is_empty(),
+        "{what}: {} of {} differ\n{}",
+        bad.len(),
+        cases.len(),
+        bad.iter().take(4).cloned().collect::<Vec<_>>().join("\n")
+    );
     eprintln!("{what}: {} cases identical", cases.len());
     py
 }
@@ -162,26 +187,91 @@ impl Rng {
 }
 
 const PATHS: &[&str] = &[
-    "src/pool.py:4-6", ".\\src\\a.py:9-3", "/b/c.ts#L4-L5", "Makefile:2", "x.py:L7", "x.py: line 7", "x.py: lines 3 - 9",
-    "x.py:~12", "y.R:2", "file.tar.gz:1", "naïve/ünï.py:3", "x.py:٣", "x.py:007", "x.py:99999999999999999999999999999999999999999",
-    "a.b", "dir/", "foo@1.2/bar.py:3", "[x]/y.py", "a+b.py", "a-b_c.json#L2-L3", "C:\\x\\y.py", "README.md", "Dockerfile:3",
-    "pkg/core.py:12–14", "d.db", "a/README.md:5", "b/src/pool.py:1", "SKILL.md:2", "pool.py:0-2", "x.PY:3", "e.Rmd:1",
-    "lib/x.rs:0", "a.py:12-L15", "v1.2", "img.png", "src/", "x.py:12 -15", "(nested.py:3)",
+    "src/pool.py:4-6",
+    ".\\src\\a.py:9-3",
+    "/b/c.ts#L4-L5",
+    "Makefile:2",
+    "x.py:L7",
+    "x.py: line 7",
+    "x.py: lines 3 - 9",
+    "x.py:~12",
+    "y.R:2",
+    "file.tar.gz:1",
+    "naïve/ünï.py:3",
+    "x.py:٣",
+    "x.py:007",
+    "x.py:99999999999999999999999999999999999999999",
+    "a.b",
+    "dir/",
+    "foo@1.2/bar.py:3",
+    "[x]/y.py",
+    "a+b.py",
+    "a-b_c.json#L2-L3",
+    "C:\\x\\y.py",
+    "README.md",
+    "Dockerfile:3",
+    "pkg/core.py:12–14",
+    "d.db",
+    "a/README.md:5",
+    "b/src/pool.py:1",
+    "SKILL.md:2",
+    "pool.py:0-2",
+    "x.PY:3",
+    "e.Rmd:1",
+    "lib/x.rs:0",
+    "a.py:12-L15",
+    "v1.2",
+    "img.png",
+    "src/",
+    "x.py:12 -15",
+    "(nested.py:3)",
     // bare names, files only where a location is stated and only with a line
-    "README:12", "LICENSE:1", "CODEOWNERS:4-6", "localhost:8080", "Note:2", "Jenkinsfile#L3", "BUILD:L7", "README", "Ünï:3",
-    "HTTP:404", "A-b+c:~5", "README: line 3", "Xa.py:1",
+    "README:12",
+    "LICENSE:1",
+    "CODEOWNERS:4-6",
+    "localhost:8080",
+    "Note:2",
+    "Jenkinsfile#L3",
+    "BUILD:L7",
+    "README",
+    "Ünï:3",
+    "HTTP:404",
+    "A-b+c:~5",
+    "README: line 3",
+    "Xa.py:1",
 ];
 const TITLES: &[&str] = &[
-    "Cache is read without the lock", "Off by one in `d.db` handling", "`lsmysql.New` panics on nil", "Ünïcödé title ✓",
-    "Trailing dots...", "**Bold title**", "Title with (parenthesis) inside", "Mentions `pkg/x.go:12` inline", "",
+    "Cache is read without the lock",
+    "Off by one in `d.db` handling",
+    "`lsmysql.New` panics on nil",
+    "Ünïcödé title ✓",
+    "Trailing dots...",
+    "**Bold title**",
+    "Title with (parenthesis) inside",
+    "Mentions `pkg/x.go:12` inline",
+    "",
 ];
 const FIELDS: &[&str] = &[
-    "- Location: `{P}`", "- **Location:** {P}", "* location : `{P}`", "- LOCAT\u{130}ON: `{P}`", "- Location:", "- Severity: High",
-    "- severity: **CRITICAL**", "- Category: Concurrency", "- **Category**: Data loss", "- Code: `x = 1`", "- Fix: hold the lock.",
+    "- Location: `{P}`",
+    "- **Location:** {P}",
+    "* location : `{P}`",
+    "- LOCAT\u{130}ON: `{P}`",
+    "- Location:",
+    "- Severity: High",
+    "- severity: **CRITICAL**",
+    "- Category: Concurrency",
+    "- **Category**: Data loss",
+    "- Code: `x = 1`",
+    "- Fix: hold the lock.",
     "- Problem: two threads read it;\n  both see stale data.\n  - Nested detail stays.\n- Fix: lock.",
-    "- **Problem**: short.", "* Problem : wrapped\n\nNew paragraph after a blank line.", "- PROBLEM: upper\n### not a field",
-    "- Problem:\n  starts on the next line", "Body text mentions `{P}` where it happens.", "See {P} and `{P}` too.",
-    "  - Problem: indented bullet\n  - Other: stops", "- Problem: tabs\tand\u{a0}spaces\u{1c}here",
+    "- **Problem**: short.",
+    "* Problem : wrapped\n\nNew paragraph after a blank line.",
+    "- PROBLEM: upper\n### not a field",
+    "- Problem:\n  starts on the next line",
+    "Body text mentions `{P}` where it happens.",
+    "See {P} and `{P}` too.",
+    "  - Problem: indented bullet\n  - Other: stops",
+    "- Problem: tabs\tand\u{a0}spaces\u{1c}here",
 ];
 
 fn review(rng: &mut Rng) -> String {
@@ -191,11 +281,22 @@ fn review(rng: &mut Rng) -> String {
     }
     let n = rng.next() % 5;
     for k in 1..=n {
-        let heading = rng.pick(&["### {n}. {T}", "## {n}) {T}", "#### F{n}: {T}", "### **{n}. {T}**", "###{n}.{T}"]);
+        let heading = rng.pick(&[
+            "### {n}. {T}",
+            "## {n}) {T}",
+            "#### F{n}: {T}",
+            "### **{n}. {T}**",
+            "###{n}.{T}",
+        ]);
         let mut title = rng.pick(TITLES).to_string();
         if rng.chance(60) {
-            let anchors: Vec<String> = (0..1 + rng.next() % 3).map(|_| format!("`{}`", rng.pick(PATHS))).collect();
-            title.push_str(&format!(" ({})", anchors.join(if rng.chance(50) { ", " } else { "; " })));
+            let anchors: Vec<String> = (0..1 + rng.next() % 3)
+                .map(|_| format!("`{}`", rng.pick(PATHS)))
+                .collect();
+            title.push_str(&format!(
+                " ({})",
+                anchors.join(if rng.chance(50) { ", " } else { "; " })
+            ));
         }
         out.push_str(&heading.replace("{n}", &k.to_string()).replace("{T}", &title));
         out.push('\n');
@@ -223,16 +324,31 @@ fn review(rng: &mut Rng) -> String {
 #[test]
 fn parse_and_its_helpers_match_python() {
     let mut rng = Rng(0xf1d1_0000_0000_0007);
-    let mut cases = vec![json!(["parse", [REVIEW]]), json!(["parse", [""]]), json!(["parse", ["No defects found.\n\n### Not checked\n- `a.py:1`"]])];
-    cases.push(json!(["parse", ["### 1. T (`.\\src\\a.py:9-3`, `/b/c.ts#L4-L5`, `Makefile:2`, `x.py:L7`)\n- Problem: p"]]));
-    cases.push(json!(["parse", [format!("### 1. T (`a.py:3`)\nJust prose {}", "x".repeat(3000))]]));
+    let mut cases = vec![
+        json!(["parse", [REVIEW]]),
+        json!(["parse", [""]]),
+        json!(["parse", ["No defects found.\n\n### Not checked\n- `a.py:1`"]]),
+    ];
+    cases.push(json!([
+        "parse",
+        ["### 1. T (`.\\src\\a.py:9-3`, `/b/c.ts#L4-L5`, `Makefile:2`, `x.py:L7`)\n- Problem: p"]
+    ]));
+    cases.push(json!([
+        "parse",
+        [format!("### 1. T (`a.py:3`)\nJust prose {}", "x".repeat(3000))]
+    ]));
     cases.push(json!(["parse", [format!("### 1. T (`a.py:{}`)\n", "9".repeat(4301))]]));
     cases.push(json!(["parse", [format!("### 1. T (`a.py:{}`)\n", "٣".repeat(40))]]));
     for _ in 0..1500 {
         cases.push(json!(["parse", [review(&mut rng)]]));
     }
     for p in PATHS {
-        for text in [p.to_string(), format!("`{p}`"), format!("see {p}, then `{p}`."), format!("({p})")] {
+        for text in [
+            p.to_string(),
+            format!("`{p}`"),
+            format!("see {p}, then `{p}`."),
+            format!("({p})"),
+        ] {
             for named in [false, true] {
                 cases.push(json!(["locations", [text, false, named]]));
                 cases.push(json!(["locations", [text, true, named]]));
@@ -278,9 +394,16 @@ fn anchor_and_reviewbench_match_python() {
     let _ = fs::remove_dir_all(&dir);
     let repo = dir.join("repo");
     for (path, text) in [
-        ("src/pool.py", "a\nb\nc\nd\ne\nf\ng\n"), ("README.md", "# R\n"), (".github/workflows/ci.yml", "on: push\n"),
-        ("bin.dat", "\0\0"), ("docs/SKILL.md", "d\n"), ("skills/SKILL.md", "s\n"), ("empty.txt", ""), ("no-newline.txt", "a\nb"),
-        ("naïve/ünï.py", "x\n"), ("Makefile", "all:\n\techo\n"),
+        ("src/pool.py", "a\nb\nc\nd\ne\nf\ng\n"),
+        ("README.md", "# R\n"),
+        (".github/workflows/ci.yml", "on: push\n"),
+        ("bin.dat", "\0\0"),
+        ("docs/SKILL.md", "d\n"),
+        ("skills/SKILL.md", "s\n"),
+        ("empty.txt", ""),
+        ("no-newline.txt", "a\nb"),
+        ("naïve/ünï.py", "x\n"),
+        ("Makefile", "all:\n\techo\n"),
     ] {
         let p = repo.join(path);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -294,19 +417,42 @@ fn anchor_and_reviewbench_match_python() {
     fs::write(repo.join("skills/SKILL.md"), "s\nt\n").unwrap();
     git(&repo, &["-c", "commit.gpgsign=false", "commit", "-qam", "head"]);
     let head = git(&repo, &["rev-parse", "HEAD"]);
-    let item = |file: &str, a: &str, b: &str| v(&format!(r#"{{"file": {}, "start_line": {a}, "end_line": {b}, "message": "m", "finding": 1}}"#, pyjson::quote(file)));
+    let item = |file: &str, a: &str, b: &str| {
+        v(&format!(
+            r#"{{"file": {}, "start_line": {a}, "end_line": {b}, "message": "m", "finding": 1}}"#,
+            pyjson::quote(file)
+        ))
+    };
     let mut items = vec![];
     for (file, a, b) in [
-        ("src/pool.py", "7", "99"), ("docs/guide.md", "1", "1"), ("a/README.md", "5", "3"), ("pool.py", "0", "2"), ("ci.yml", "1", "1"),
-        ("bin.dat", "4", "9"), ("SKILL.md", "2", "2"), ("empty.txt", "3", "4"), ("no-newline.txt", "2", "9"), ("ünï.py", "1", "1"),
-        ("./src\\pool.py", "123456789012345678901234567890", "1"), ("Makefile", "2", "1"), ("b/Makefile", "1", "1"), ("", "1", "1"),
+        ("src/pool.py", "7", "99"),
+        ("docs/guide.md", "1", "1"),
+        ("a/README.md", "5", "3"),
+        ("pool.py", "0", "2"),
+        ("ci.yml", "1", "1"),
+        ("bin.dat", "4", "9"),
+        ("SKILL.md", "2", "2"),
+        ("empty.txt", "3", "4"),
+        ("no-newline.txt", "2", "9"),
+        ("ünï.py", "1", "1"),
+        ("./src\\pool.py", "123456789012345678901234567890", "1"),
+        ("Makefile", "2", "1"),
+        ("b/Makefile", "1", "1"),
+        ("", "1", "1"),
     ] {
         items.push(item(file, a, b));
     }
     let repo_s = repo.to_string_lossy().to_string();
     let mut cases = vec![];
-    for (h, b) in [(head.clone(), Value::Null), (head[..10].to_string(), Value::Null), (head.clone(), json!(base)), (base.clone(), Value::Null),
-                   ("--output=x".to_string(), Value::Null), ("nonexistent".to_string(), Value::Null), (head.clone(), json!("nope"))] {
+    for (h, b) in [
+        (head.clone(), Value::Null),
+        (head[..10].to_string(), Value::Null),
+        (head.clone(), json!(base)),
+        (base.clone(), Value::Null),
+        ("--output=x".to_string(), Value::Null),
+        ("nonexistent".to_string(), Value::Null),
+        (head.clone(), json!("nope")),
+    ] {
         cases.push(json!(["anchor", [items, repo_s, h, b]]));
         for it in &items {
             cases.push(json!(["anchor", [[it], repo_s, h, b]]));
@@ -316,9 +462,16 @@ fn anchor_and_reviewbench_match_python() {
     let found = parsed["ok"].clone();
     cases.push(json!(["anchor", [found, repo_s, head, base]]));
     for pr in [
-        r#"{"repo": "https://github.com/o/r", "pr_number": "12", "base": "b", "head": "h", "title": "t"}"#, "{}", r#"{"pr_number": 12}"#,
-        r#"{"pr_number": "٣"}"#, r#"{"pr_number": "²"}"#, r#"{"pr_number": ""}"#, r#"{"pr_number": null}"#, r#"{"pr_number": "0012"}"#,
-        r#"{"pr_number": "abc"}"#, r#"{"pr_number": 1.5, "repo": null}"#,
+        r#"{"repo": "https://github.com/o/r", "pr_number": "12", "base": "b", "head": "h", "title": "t"}"#,
+        "{}",
+        r#"{"pr_number": 12}"#,
+        r#"{"pr_number": "٣"}"#,
+        r#"{"pr_number": "²"}"#,
+        r#"{"pr_number": ""}"#,
+        r#"{"pr_number": null}"#,
+        r#"{"pr_number": "0012"}"#,
+        r#"{"pr_number": "abc"}"#,
+        r#"{"pr_number": 1.5, "repo": null}"#,
     ] {
         cases.push(json!(["reviewbench", [found, v(pr), "me"]]));
         cases.push(json!(["reviewbench", [[], v(pr), "x"]]));

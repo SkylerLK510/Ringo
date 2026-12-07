@@ -12,13 +12,25 @@ fn main() {
     }
     for agent in names.iter().map(|n| Agent::from_name(n).expect("an agent Ringo knows")) {
         let file = format!("{}-was-here.txt", agent.name());
-        let id = s.launch_agent(agent, false, &format!("Create a file named {file} containing hi, then say what happened.")).unwrap();
+        let id = s
+            .launch_agent(
+                agent,
+                false,
+                &format!("Create a file named {file} containing hi, then say what happened."),
+            )
+            .unwrap();
         while s.job(id).unwrap().running() {
             s.pump();
             std::thread::sleep(Duration::from_millis(50));
         }
         let j = s.job(id).unwrap();
-        println!("{}: {:?} tokens={} file created: {} reply: {}", agent.name(), j.status, j.tokens.total(),
-                 repo.join(&file).exists(), ringo_cli::parse::short(&j.reply(), 140));
+        println!(
+            "{}: {:?} tokens={} file created: {} reply: {}",
+            agent.name(),
+            j.status,
+            j.tokens.total(),
+            repo.join(&file).exists(),
+            ringo_cli::parse::short(&j.reply(), 140)
+        );
     }
 }

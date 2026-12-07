@@ -10,10 +10,15 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}
   cancel-in-progress: false
 
 jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+    permissions:
+      contents: read
+
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -43,7 +48,7 @@ jobs:
         shell: bash
         env:
           RINGO_COMMIT: ${{ github.sha }}
-          RINGO_BUILD_HOME: ''
+          RINGO_BUILD_HOME: '@release'
         run: cargo build --release --locked --manifest-path cli/Cargo.toml
       - name: Package archive and SHA-256
         shell: bash
@@ -53,7 +58,7 @@ jobs:
           BIN: ${{ matrix.bin }}
         run: |
           python - <<'PY'
-          import hashlib, json, os, pathlib, tarfile, zipfile
+          import hashlib, json, os, pathlib, subprocess, tarfile, tempfile, zipfile
 
           target = os.environ["TARGET"]
           ext = os.environ["EXT"]
@@ -63,15 +68,47 @@ jobs:
           dist.mkdir(parents=True, exist_ok=True)
           asset = dist / f"ringo-{target}.{ext}"
 
+          # The runtime lives under src/ringo/ in the checkout; the archive keeps it flat beside the binary.
+          pkg = pathlib.Path("src/ringo")
+          tracked = subprocess.check_output(["git", "ls-files", "-z", "--", f"{pkg.as_posix()}/"])
+          runtime = [pathlib.Path(os.fsdecode(name)).relative_to(pkg) for name in tracked.split(b"\0") if name]
+          runtime = [p for p in runtime if (len(p.parts) == 1 and p.suffix == ".py") or
+                     p.parts[0] in {"prompts", "plans", "local_worker"}]
+          marker = dist / ".ringo-commit"
+          marker.write_text(os.environ["GITHUB_SHA"] + "\n")
+          members = [(src, bin_name), (marker, marker.name), *((pkg / p, p.as_posix()) for p in runtime)]
           if ext == "tar.gz":
               with tarfile.open(asset, "w:gz") as tf:
-                  tf.add(src, arcname=bin_name)
+                  for path, name in members:
+                      tf.add(path, arcname=name)
           else:
               with zipfile.ZipFile(asset, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                  zf.write(src, arcname=bin_name)
+                  for path, name in members:
+                      zf.write(path, arcname=name)
 
+          with tempfile.TemporaryDirectory(prefix="ringo-bundle-") as tmp:
+              root = pathlib.Path(tmp)
+              bundle = root / "bundle"
+              if ext == "tar.gz":
+                  with tarfile.open(asset) as tf:
+                      tf.extractall(bundle)
+              else:
+                  with zipfile.ZipFile(asset) as zf:
+                      zf.extractall(bundle)
+              env = dict(os.environ, HOME=tmp, RINGO_RELEASE_HOME=str(root / "state"))
+              env.pop("RINGO_HOME", None)
+              exe = bundle / bin_name
+              version = subprocess.check_output([exe, "--version"], cwd=root, env=env, text=True)
+              assert os.environ["GITHUB_SHA"][:7] in version, version
+              subprocess.run([exe, "review", "--help"], cwd=root, env=env, check=True)
+              subprocess.run([exe, "release", "--help"], cwd=root, env=env, check=True)
+
+          marker.unlink()
           digest = hashlib.sha256(asset.read_bytes()).hexdigest()
-          meta = {"target": target, "name": asset.name, "sha256": digest}
+          # Include the archive digest so retries leave any archive referenced by the live feed intact.
+          named = dist / f"ringo-{target}-{os.environ['GITHUB_SHA'][:7]}-{digest[:12]}.{ext}"
+          asset.rename(named)
+          meta = {"target": target, "name": named.name, "sha256": digest}
           (dist / f"{target}.json").write_text(json.dumps(meta) + "\n")
           print(json.dumps(meta))
           PY
@@ -82,7 +119,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [tests, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -143,9 +180,42 @@ jobs:
             TITLE="Ringo latest (${GITHUB_SHA:0:7})"
           fi
           NOTES="Prebuilt Ringo binaries for commit \`${GITHUB_SHA}\`. Verified with \`SHA256SUMS.txt\` and \`manifest.json\`."
+          old=$(mktemp -d)
+          trap 'rm -rf "$old"' EXIT
           if gh release view "${TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
+            gh release view "${TAG}" --repo "${GH_REPO}" --json assets --jq '.assets[].name' > "$old/assets"
+            if grep -Fxq manifest.json "$old/assets"; then
+              gh release download "${TAG}" --repo "${GH_REPO}" -p manifest.json -D "$old"
+            fi
             gh release edit "${TAG}" --repo "${GH_REPO}" --title "${TITLE}" --notes "${NOTES}" --target "${GITHUB_SHA}"
-            gh release upload "${TAG}" dist/* --repo "${GH_REPO}" --clobber
           else
-            gh release create "${TAG}" dist/* --repo "${GH_REPO}" --title "${TITLE}" --notes "${NOTES}" --target "${GITHUB_SHA}"
+            gh release create "${TAG}" --repo "${GH_REPO}" --title "${TITLE}" --notes "${NOTES}" --target "${GITHUB_SHA}"
           fi
+
+          gh release view "${TAG}" --repo "${GH_REPO}" --json assets --jq '.assets[].name' > "$old/assets"
+          for archive in dist/ringo-*; do
+            if ! grep -Fxq "${archive##*/}" "$old/assets"; then
+              gh release upload "${TAG}" "$archive" --repo "${GH_REPO}"
+            fi
+          done
+          gh release upload "${TAG}" dist/SHA256SUMS.txt --repo "${GH_REPO}" --clobber
+          gh release upload "${TAG}" dist/manifest.json --repo "${GH_REPO}" --clobber
+
+          # A byte-identical rerun must not evict the last distinct generation.
+          python - "$old" <<'PY' > "$old/prune"
+          import json, pathlib, re, sys
+          old = pathlib.Path(sys.argv[1])
+          def names(path):
+              return {entry["name"] for entry in json.loads(path.read_text())["assets"].values()}
+
+          previous = names(old / "manifest.json") if (old / "manifest.json").exists() else set()
+          current = names(pathlib.Path("dist/manifest.json"))
+          if previous != current:
+              for asset in (old / "assets").read_text().splitlines():
+                  if (re.fullmatch(r"ringo-[a-z0-9_-]+(?:\.tar\.gz|\.zip)", asset)
+                          and asset not in previous | current):
+                      print(asset)
+          PY
+          while IFS= read -r asset; do
+            gh release delete-asset "${TAG}" "$asset" --repo "${GH_REPO}" --yes
+          done < "$old/prune"

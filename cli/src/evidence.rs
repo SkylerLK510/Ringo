@@ -86,17 +86,28 @@ pub struct EvidenceStore {
 impl EvidenceStore {
     pub fn new(root: &Path, repository: &RepositoryBinding) -> Result<Self> {
         if !repository.path.is_absolute() {
-            return Err(EvidenceError::Invalid("the evidence repository must be an absolute path".into()));
+            return Err(EvidenceError::Invalid(
+                "the evidence repository must be an absolute path".into(),
+            ));
         }
         if fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(EvidenceError::Invalid(format!("the state folder {} cannot be a symlink", root.display())));
+            return Err(EvidenceError::Invalid(format!(
+                "the state folder {} cannot be a symlink",
+                root.display()
+            )));
         }
         let key = hex(&Sha256::digest(repository.path.as_os_str().as_encoded_bytes()));
         let dir = root.join("task-evidence").join(key);
         if dir.starts_with(&repository.path) {
-            return Err(EvidenceError::Invalid("evidence snapshots must stay outside the repository".into()));
+            return Err(EvidenceError::Invalid(
+                "evidence snapshots must stay outside the repository".into(),
+            ));
         }
-        Ok(Self { repository: repository.clone(), dir, root: root.into() })
+        Ok(Self {
+            repository: repository.clone(),
+            dir,
+            root: root.into(),
+        })
     }
 
     /// Register all currently named task artifacts and attached job outputs in stable task order. A source that
@@ -121,25 +132,51 @@ impl EvidenceStore {
                 let store = crate::task_check::CheckStore::new(&self.root, &task.repository);
                 match store.and_then(|store| {
                     let check = store.load(task, id)?;
-                    if check.finished_unix.is_none() { return Err("check output is not final".into()); }
-                    if artifact.identity.as_deref() != Some(crate::task_check::command_identity(&check.command, check.seconds).as_str()) {
+                    if check.finished_unix.is_none() {
+                        return Err("check output is not final".into());
+                    }
+                    if artifact.identity.as_deref()
+                        != Some(crate::task_check::command_identity(&check.command, check.seconds).as_str())
+                    {
                         return Err("check command identity mismatch".into());
                     }
-                    Ok(store.directory(task, id)?)
+                    store.directory(task, id)
                 }) {
-                    Ok(dir) => for name in ["record.json", "stdout", "stderr"] {
-                        let label = format!("check:{id}/{name}");
-                        out.push(self.register_source(task, label.clone(), label, None,
-                                                      &dir, Path::new(name), true, false));
-                    },
-                    Err(error) => out.push(unavailable(artifact_origin(&artifact.reference), artifact.reference.clone(),
-                                                       None, &error)),
+                    Ok(dir) => {
+                        for name in ["record.json", "stdout", "stderr"] {
+                            let label = format!("check:{id}/{name}");
+                            out.push(self.register_source(
+                                task,
+                                label.clone(),
+                                label,
+                                None,
+                                &dir,
+                                Path::new(name),
+                                true,
+                                false,
+                            ));
+                        }
+                    }
+                    Err(error) => out.push(unavailable(
+                        artifact_origin(&artifact.reference),
+                        artifact.reference.clone(),
+                        None,
+                        &error,
+                    )),
                 }
                 continue;
             }
             let origin = artifact_origin(&artifact.reference);
-            out.push(self.register_source(task, origin, artifact.reference.clone(), artifact.identity.clone(),
-                                          &task.repository.path, Path::new(&artifact.reference), false, false));
+            out.push(self.register_source(
+                task,
+                origin,
+                artifact.reference.clone(),
+                artifact.identity.clone(),
+                &task.repository.path,
+                Path::new(&artifact.reference),
+                false,
+                false,
+            ));
         }
         for job in &task.jobs {
             for (index, artifact) in job.evidence.iter().enumerate() {
@@ -147,19 +184,35 @@ impl EvidenceStore {
                     0 => "reply.md",
                     1 => "events.jsonl",
                     _ => {
-                        out.push(unavailable(format!("job:{}:{index}", job.id), format!("job:{}/output-{index}", job.id),
-                                             artifact.identity.clone(), "only the attached reply and event log are registerable"));
+                        out.push(unavailable(
+                            format!("job:{}:{index}", job.id),
+                            format!("job:{}/output-{index}", job.id),
+                            artifact.identity.clone(),
+                            "only the attached reply and event log are registerable",
+                        ));
                         continue;
                     }
                 };
                 let expected = job.directory.join(name);
                 if Path::new(&artifact.reference) != expected {
-                    out.push(unavailable(format!("job:{}:{name}", job.id), format!("job:{}/{name}", job.id),
-                                         artifact.identity.clone(), "the evidence reference is outside its attached job output"));
+                    out.push(unavailable(
+                        format!("job:{}:{name}", job.id),
+                        format!("job:{}/{name}", job.id),
+                        artifact.identity.clone(),
+                        "the evidence reference is outside its attached job output",
+                    ));
                     continue;
                 }
-                out.push(self.register_source(task, format!("job:{}:{name}", job.id), format!("job:{}/{name}", job.id),
-                                              artifact.identity.clone(), &job.directory, Path::new(name), true, false));
+                out.push(self.register_source(
+                    task,
+                    format!("job:{}:{name}", job.id),
+                    format!("job:{}/{name}", job.id),
+                    artifact.identity.clone(),
+                    &job.directory,
+                    Path::new(name),
+                    true,
+                    false,
+                ));
             }
         }
         Ok(out)
@@ -172,10 +225,14 @@ impl EvidenceStore {
             return Err(EvidenceError::WrongTask(task.id.clone()));
         }
         for registration in registrations {
-            let (Some(id), EvidenceStatus::Ready) = (&registration.evidence_id, &registration.status) else { continue };
+            let (Some(id), EvidenceStatus::Ready) = (&registration.evidence_id, &registration.status) else {
+                continue;
+            };
             let record = self.load_record(&task.id, id)?;
             if record.origin != registration.origin {
-                return Err(EvidenceError::Corrupt("a staged registration does not name its origin".into()));
+                return Err(EvidenceError::Corrupt(
+                    "a staged registration does not name its origin".into(),
+                ));
             }
             // The per-ID marker is what makes direct lookup possible; the latest pointer is only discovery. A
             // staged record without a marker stays unknown even to a caller that can derive its ID.
@@ -191,7 +248,9 @@ impl EvidenceStore {
         private_dir(&dir)?;
         let path = dir.join(evidence_id);
         if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err(EvidenceError::Corrupt("an evidence publication marker is a symlink and was left untouched".into()));
+            return Err(EvidenceError::Corrupt(
+                "an evidence publication marker is a symlink and was left untouched".into(),
+            ));
         }
         if !path.exists() {
             write_new(&path, b"published")?;
@@ -240,17 +299,22 @@ impl EvidenceStore {
         let latest = self.dir.join(&task.id).join("latest");
         match fs::symlink_metadata(&latest) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(EvidenceError::Corrupt("the latest evidence folder is a symlink and was not followed".into()))
+                return Err(EvidenceError::Corrupt(
+                    "the latest evidence folder is a symlink and was not followed".into(),
+                ));
             }
             Ok(meta) if !meta.is_dir() => {
-                return Err(EvidenceError::Corrupt("the latest evidence path is not a folder".into()))
+                return Err(EvidenceError::Corrupt(
+                    "the latest evidence path is not a folder".into(),
+                ));
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(EvidenceError::Io(e.to_string())),
         }
         let entries = fs::read_dir(&latest).map_err(|e| EvidenceError::Io(e.to_string()))?;
-        let mut names: Vec<_> = entries.filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        let mut names: Vec<_> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
             .collect();
         names.sort();
         let mut out = Vec::new();
@@ -258,35 +322,65 @@ impl EvidenceStore {
             let pointer = latest.join(&name);
             let label = format!("latest:{}", name.to_string_lossy());
             if fs::symlink_metadata(&pointer).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                out.push(unavailable(String::new(), label, None,
-                                     "the latest evidence pointer is a symlink and was not followed"));
+                out.push(unavailable(
+                    String::new(),
+                    label,
+                    None,
+                    "the latest evidence pointer is a symlink and was not followed",
+                ));
                 continue;
             }
             let id = match fs::read_to_string(&pointer) {
                 Ok(id) => id,
                 Err(e) => {
-                    out.push(unavailable(String::new(), label, None,
-                                         &format!("the latest evidence pointer is unreadable: {e}")));
+                    out.push(unavailable(
+                        String::new(),
+                        label,
+                        None,
+                        &format!("the latest evidence pointer is unreadable: {e}"),
+                    ));
                     continue;
                 }
             };
             let id = id.trim();
             match self.load_record(&task.id, id) {
                 // A record must resolve inside this task and repository, exactly as a direct lookup requires.
-                Ok(record) if record.task_id == task.id && record.repository == self.repository
-                    && self.is_published(&task.id, id) => out.push(Registration {
-                    origin: record.origin, reference: format!("evidence:{id}"), declared_identity: None,
-                    evidence_id: Some(record.id), digest: Some(record.digest), bytes: Some(record.bytes),
-                    status: EvidenceStatus::Ready, detail: None,
-                }),
-                Ok(record) if record.task_id == task.id && record.repository == self.repository => {
-                    out.push(unavailable(String::new(), format!("evidence:{id}"), None,
-                        "the latest evidence pointer names a record that was never published"))
+                Ok(record)
+                    if record.task_id == task.id
+                        && record.repository == self.repository
+                        && self.is_published(&task.id, id) =>
+                {
+                    out.push(Registration {
+                        origin: record.origin,
+                        reference: format!("evidence:{id}"),
+                        declared_identity: None,
+                        evidence_id: Some(record.id),
+                        digest: Some(record.digest),
+                        bytes: Some(record.bytes),
+                        status: EvidenceStatus::Ready,
+                        detail: None,
+                    })
                 }
-                Ok(_) => out.push(unavailable(String::new(), format!("evidence:{id}"), None,
-                    "the latest evidence pointer names a record outside this task's scope")),
-                Err(e) => out.push(unavailable(String::new(), format!("evidence:{id}"), None,
-                    &format!("the latest evidence pointer is unreadable and was left untouched: {e}"))),
+                Ok(record) if record.task_id == task.id && record.repository == self.repository => {
+                    out.push(unavailable(
+                        String::new(),
+                        format!("evidence:{id}"),
+                        None,
+                        "the latest evidence pointer names a record that was never published",
+                    ))
+                }
+                Ok(_) => out.push(unavailable(
+                    String::new(),
+                    format!("evidence:{id}"),
+                    None,
+                    "the latest evidence pointer names a record outside this task's scope",
+                )),
+                Err(e) => out.push(unavailable(
+                    String::new(),
+                    format!("evidence:{id}"),
+                    None,
+                    &format!("the latest evidence pointer is unreadable and was left untouched: {e}"),
+                )),
             }
         }
         Ok(out)
@@ -314,19 +408,35 @@ impl EvidenceStore {
 
     fn load_record(&self, task_id: &str, evidence_id: &str) -> Result<EvidenceRecord> {
         valid_id(evidence_id, "e-")?;
-        let path = self.dir.join(task_id).join("records").join(format!("{evidence_id}.json"));
+        let path = self
+            .dir
+            .join(task_id)
+            .join("records")
+            .join(format!("{evidence_id}.json"));
         let bytes = fs::read(&path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => EvidenceError::NotFound(evidence_id.into()),
             _ => EvidenceError::Io(format!("evidence metadata could not be read: {e}")),
         })?;
         let record: EvidenceRecord = serde_json::from_slice(&bytes)
             .map_err(|e| EvidenceError::Corrupt(format!("evidence metadata is corrupt and was left untouched: {e}")))?;
-        if record.schema_version != EVIDENCE_SCHEMA_VERSION || record.id != evidence_id || record.task_id != task_id
-            || record.repository != self.repository || !valid_digest(&record.digest)
-            || record.id != format!("e-{}", &hex(&Sha256::digest(format!("{}\0{}\0{}", task_id, record.origin, record.digest).as_bytes()))[..24])
+        if record.schema_version != EVIDENCE_SCHEMA_VERSION
+            || record.id != evidence_id
+            || record.task_id != task_id
+            || record.repository != self.repository
+            || !valid_digest(&record.digest)
+            || record.id
+                != format!(
+                    "e-{}",
+                    &hex(&Sha256::digest(
+                        format!("{}\0{}\0{}", task_id, record.origin, record.digest).as_bytes()
+                    ))[..24]
+                )
             || record.bytes > MAX_SNAPSHOT_BYTES
-            || record.snapshot != format!("{}.bin", &record.digest[7..]) {
-            return Err(EvidenceError::Corrupt("evidence metadata failed its scope or identity check".into()));
+            || record.snapshot != format!("{}.bin", &record.digest[7..])
+        {
+            return Err(EvidenceError::Corrupt(
+                "evidence metadata failed its scope or identity check".into(),
+            ));
         }
         Ok(record)
     }
@@ -335,10 +445,26 @@ impl EvidenceStore {
     /// `job` marks an attached job output: a missing source recovers its earlier snapshot, and its directory must
     /// be reached without following symlinks — a redirected job root is refused, never read at its destination.
     fn register_source(
-        &self, task: &Task, origin: String, display: String, declared: Option<String>,
-        root: &Path, relative: &Path, job: bool, publish: bool,
+        &self,
+        task: &Task,
+        origin: String,
+        display: String,
+        declared: Option<String>,
+        root: &Path,
+        relative: &Path,
+        job: bool,
+        publish: bool,
     ) -> Registration {
-        match self.register_one(task, &origin, display.clone(), declared.clone(), root, relative, job, publish) {
+        match self.register_one(
+            task,
+            &origin,
+            display.clone(),
+            declared.clone(),
+            root,
+            relative,
+            job,
+            publish,
+        ) {
             Ok(mut registration) => {
                 registration.reference = display;
                 registration.declared_identity = declared;
@@ -347,7 +473,12 @@ impl EvidenceStore {
             Err(EvidenceError::NotFound(_)) if job => {
                 match self.previous(task, &origin, display.clone(), declared.clone()) {
                     Ok(previous) => previous,
-                    Err(_) => unavailable(origin, display, declared, "the source is missing and no earlier snapshot is registered"),
+                    Err(_) => unavailable(
+                        origin,
+                        display,
+                        declared,
+                        "the source is missing and no earlier snapshot is registered",
+                    ),
                 }
             }
             Err(why) => unavailable(origin, display, declared, &why.to_string()),
@@ -356,8 +487,15 @@ impl EvidenceStore {
 
     #[allow(clippy::too_many_arguments)]
     fn register_one(
-        &self, task: &Task, origin: &str, display: String, declared: Option<String>, root: &Path, relative: &Path,
-        _job: bool, publish: bool,
+        &self,
+        task: &Task,
+        origin: &str,
+        display: String,
+        declared: Option<String>,
+        root: &Path,
+        relative: &Path,
+        _job: bool,
+        publish: bool,
     ) -> Result<Registration> {
         if relative.as_os_str().is_empty() {
             return Err(EvidenceError::NotFound(display));
@@ -368,48 +506,91 @@ impl EvidenceStore {
             Err(e) => return Err(EvidenceError::Invalid(format!("evidence source was refused: {e}"))),
         };
         let mut bytes = Vec::new();
-        Read::by_ref(&mut file).take(MAX_SNAPSHOT_BYTES + 1).read_to_end(&mut bytes)
+        Read::by_ref(&mut file)
+            .take(MAX_SNAPSHOT_BYTES + 1)
+            .read_to_end(&mut bytes)
             .map_err(|e| EvidenceError::Io(format!("evidence source could not be read: {e}")))?;
         if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
-            return Err(EvidenceError::Invalid(format!("evidence exceeds the {MAX_SNAPSHOT_BYTES}-byte registration limit")));
+            return Err(EvidenceError::Invalid(format!(
+                "evidence exceeds the {MAX_SNAPSHOT_BYTES}-byte registration limit"
+            )));
         }
         let digest = format!("sha256:{}", hex(&Sha256::digest(&bytes)));
         if declared.as_deref().is_some_and(valid_digest) && declared.as_deref() != Some(digest.as_str()) {
             return Ok(Registration {
-                origin: origin.into(), reference: display, declared_identity: declared, evidence_id: None,
-                digest: Some(digest), bytes: Some(bytes.len() as u64), status: EvidenceStatus::Stale,
-                detail: Some("the live content differs from the declared identity; earlier snapshots are unchanged".into()),
+                origin: origin.into(),
+                reference: display,
+                declared_identity: declared,
+                evidence_id: None,
+                digest: Some(digest),
+                bytes: Some(bytes.len() as u64),
+                status: EvidenceStatus::Stale,
+                detail: Some(
+                    "the live content differs from the declared identity; earlier snapshots are unchanged".into(),
+                ),
             });
         }
-        let id = format!("e-{}", &hex(&Sha256::digest(format!("{}\0{origin}\0{digest}", task.id).as_bytes()))[..24]);
+        let id = format!(
+            "e-{}",
+            &hex(&Sha256::digest(format!("{}\0{origin}\0{digest}", task.id).as_bytes()))[..24]
+        );
         let record = EvidenceRecord {
-            schema_version: EVIDENCE_SCHEMA_VERSION, id: id.clone(), task_id: task.id.clone(),
-            repository: self.repository.clone(), origin: origin.into(),
-            snapshot: format!("{}.bin", &digest[7..]), digest: digest.clone(), bytes: bytes.len() as u64,
+            schema_version: EVIDENCE_SCHEMA_VERSION,
+            id: id.clone(),
+            task_id: task.id.clone(),
+            repository: self.repository.clone(),
+            origin: origin.into(),
+            snapshot: format!("{}.bin", &digest[7..]),
+            digest: digest.clone(),
+            bytes: bytes.len() as u64,
         };
         self.persist(&record, &bytes, publish)?;
         Ok(Registration {
-            origin: origin.into(), reference: display, declared_identity: declared, evidence_id: Some(id),
-            digest: Some(digest), bytes: Some(record.bytes), status: EvidenceStatus::Ready, detail: None,
+            origin: origin.into(),
+            reference: display,
+            declared_identity: declared,
+            evidence_id: Some(id),
+            digest: Some(digest),
+            bytes: Some(record.bytes),
+            status: EvidenceStatus::Ready,
+            detail: None,
         })
     }
 
     fn previous(&self, task: &Task, origin: &str, display: String, declared: Option<String>) -> Result<Registration> {
-        let pointer = self.dir.join(&task.id).join("latest").join(format!("{}.txt", hex(&Sha256::digest(origin.as_bytes()))));
+        let pointer = self
+            .dir
+            .join(&task.id)
+            .join("latest")
+            .join(format!("{}.txt", hex(&Sha256::digest(origin.as_bytes()))));
         let id = fs::read_to_string(&pointer).map_err(|e| EvidenceError::Io(format!("{}: {e}", pointer.display())))?;
         let record = self.load_record(&task.id, id.trim())?;
         if record.origin != origin {
-            return Err(EvidenceError::Corrupt("the latest evidence pointer does not name its origin".into()));
+            return Err(EvidenceError::Corrupt(
+                "the latest evidence pointer does not name its origin".into(),
+            ));
         }
         if !self.is_published(&task.id, &record.id) {
-            return Err(EvidenceError::Corrupt("the latest evidence pointer names a record that was never published".into()));
+            return Err(EvidenceError::Corrupt(
+                "the latest evidence pointer names a record that was never published".into(),
+            ));
         }
         if declared.as_deref().is_some_and(valid_digest) && declared.as_deref() != Some(record.digest.as_str()) {
-            return Ok(unavailable(origin.into(), display, declared, "the only snapshot does not match the declared identity"));
+            return Ok(unavailable(
+                origin.into(),
+                display,
+                declared,
+                "the only snapshot does not match the declared identity",
+            ));
         }
         Ok(Registration {
-            origin: origin.into(), reference: display, declared_identity: declared, evidence_id: Some(record.id),
-            digest: Some(record.digest), bytes: Some(record.bytes), status: EvidenceStatus::Ready,
+            origin: origin.into(),
+            reference: display,
+            declared_identity: declared,
+            evidence_id: Some(record.id),
+            digest: Some(record.digest),
+            bytes: Some(record.bytes),
+            status: EvidenceStatus::Ready,
             detail: Some("the source is missing; the earlier immutable snapshot remains registered".into()),
         })
     }
@@ -423,7 +604,9 @@ impl EvidenceStore {
         let blob = blobs.join(&record.snapshot);
         match fs::symlink_metadata(&blob) {
             Ok(meta) if !meta.file_type().is_file() || meta.file_type().is_symlink() => {
-                return Err(EvidenceError::Corrupt("an evidence snapshot is not a regular private file".into()));
+                return Err(EvidenceError::Corrupt(
+                    "an evidence snapshot is not a regular private file".into(),
+                ));
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => write_new(&blob, bytes)?,
@@ -433,7 +616,9 @@ impl EvidenceStore {
         if path.exists() {
             let loaded = self.load_record(&record.task_id, &record.id)?;
             if loaded != *record {
-                return Err(EvidenceError::Corrupt("an evidence ID names two different registrations".into()));
+                return Err(EvidenceError::Corrupt(
+                    "an evidence ID names two different registrations".into(),
+                ));
             }
         } else {
             let encoded = serde_json::to_vec_pretty(record).map_err(|e| EvidenceError::Invalid(e.to_string()))?;
@@ -448,16 +633,24 @@ impl EvidenceStore {
     /// A missing live source reuses the latest registration for its origin. The pointer is derived state: its bytes
     /// are only ever an ID already in `records/`, and a corrupt pointer never rewrites or deletes evidence.
     fn record_latest(&self, record: &EvidenceRecord) -> Result<()> {
-        let latest = self.dir.join(&record.task_id).join("latest").join(format!("{}.txt", hex(&Sha256::digest(record.origin.as_bytes()))));
+        let latest = self
+            .dir
+            .join(&record.task_id)
+            .join("latest")
+            .join(format!("{}.txt", hex(&Sha256::digest(record.origin.as_bytes()))));
         fs::create_dir_all(latest.parent().expect("the latest pointer has a parent"))
             .map_err(|e| EvidenceError::Io(e.to_string()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(latest.parent().unwrap(), fs::Permissions::from_mode(0o700)).map_err(|e| EvidenceError::Io(e.to_string()))?;
+            fs::set_permissions(latest.parent().unwrap(), fs::Permissions::from_mode(0o700))
+                .map_err(|e| EvidenceError::Io(e.to_string()))?;
         }
         if fs::symlink_metadata(&latest).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(EvidenceError::Corrupt(format!("{} is a symlink and was left untouched", latest.display())));
+            return Err(EvidenceError::Corrupt(format!(
+                "{} is a symlink and was left untouched",
+                latest.display()
+            )));
         }
         replace_atomic(&latest, record.id.as_bytes())
     }
@@ -473,8 +666,14 @@ pub fn artifact_origin(reference: &str) -> String {
 
 fn unavailable(origin: String, reference: String, declared: Option<String>, why: &str) -> Registration {
     Registration {
-        origin, reference, declared_identity: declared, evidence_id: None, digest: None, bytes: None,
-        status: EvidenceStatus::Unavailable, detail: Some(why.into()),
+        origin,
+        reference,
+        declared_identity: declared,
+        evidence_id: None,
+        digest: None,
+        bytes: None,
+        status: EvidenceStatus::Unavailable,
+        detail: Some(why.into()),
     }
 }
 
@@ -501,10 +700,15 @@ fn private_dir(path: &Path) -> Result<()> {
 
 fn replace_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let part = path.with_extension(format!("replace-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let part = path.with_extension(format!(
+        "replace-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
@@ -527,7 +731,11 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     // pathname, or one's failed create could delete the other's in-progress file. Only the invocation that created
     // the temporary file cleans it up.
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let part = path.with_extension(format!("part-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let part = path.with_extension(format!(
+        "part-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -568,7 +776,8 @@ fn open_regular_beneath(root: &Path, relative: &Path) -> std::io::Result<fs::Fil
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let root = root.canonicalize()?;
-    let c_root = CString::new(root.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("NUL in evidence root"))?;
+    let c_root =
+        CString::new(root.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("NUL in evidence root"))?;
     // SAFETY: the path is NUL-terminated and live for the call; returned descriptors are owned below.
     let fd = unsafe { libc::open(c_root.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW) };
     if fd < 0 {
@@ -595,17 +804,31 @@ pub(crate) fn open_regular_beneath_strict(root: &Path, relative: &Path) -> std::
     let mut directory = unsafe { fs::File::from_raw_fd(fd) };
     for part in root.components() {
         let Component::Normal(name) = part else {
-            if matches!(part, Component::RootDir) { continue; }
-            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "evidence path escapes its authorized root"));
+            if matches!(part, Component::RootDir) {
+                continue;
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "evidence path escapes its authorized root",
+            ));
         };
         let name = CString::new(name.as_bytes()).map_err(|_| std::io::Error::other("NUL in evidence path"))?;
         // SAFETY: directory remains open and no user-controlled pointer is retained.
-        let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW) };
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            )
+        };
         if fd < 0 {
             let e = std::io::Error::last_os_error();
             // A symlinked component is reported as ELOOP or ENOTDIR depending on the kernel; both refuse it.
             if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
-                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the evidence root redirects through a symlink or is not a plain directory"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "the evidence root redirects through a symlink or is not a plain directory",
+                ));
             }
             return Err(e);
         }
@@ -625,7 +848,10 @@ fn open_regular_beneath_dir(root: &fs::File, relative: &Path) -> std::io::Result
     let mut parts = relative.components().peekable();
     while let Some(part) = parts.next() {
         let Component::Normal(name) = part else {
-            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "evidence path escapes its authorized root"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "evidence path escapes its authorized root",
+            ));
         };
         let name = CString::new(name.as_bytes()).map_err(|_| std::io::Error::other("NUL in evidence path"))?;
         let last = parts.peek().is_none();
@@ -640,7 +866,10 @@ fn open_regular_beneath_dir(root: &fs::File, relative: &Path) -> std::io::Result
         if last {
             let meta = directory.metadata()?;
             if !meta.file_type().is_file() {
-                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "evidence is not a regular file"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "evidence is not a regular file",
+                ));
             }
         }
     }
@@ -656,15 +885,24 @@ fn open_regular_beneath(root: &Path, relative: &Path) -> std::io::Result<fs::Fil
     let mut path = root.clone();
     for part in relative.components() {
         let Component::Normal(name) = part else {
-            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "evidence path escapes its authorized root"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "evidence path escapes its authorized root",
+            ));
         };
         path.push(name);
         if fs::symlink_metadata(&path)?.file_type().is_symlink() {
-            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "evidence follows a symlink"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "evidence follows a symlink",
+            ));
         }
     }
     if !path.starts_with(&root) || !path.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "evidence is not a regular file beneath its root"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "evidence is not a regular file beneath its root",
+        ));
     }
     fs::File::open(path)
 }
@@ -677,9 +915,14 @@ pub(crate) fn open_regular_beneath_strict(root: &Path, relative: &Path) -> std::
         walked.push(part);
         // A Windows drive/UNC prefix is not an independently accessible path. Check
         // after RootDir makes it a complete volume root, then every child component.
-        if matches!(part, Component::Prefix(_)) { continue; }
+        if matches!(part, Component::Prefix(_)) {
+            continue;
+        }
         if fs::symlink_metadata(&walked)?.file_type().is_symlink() {
-            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the evidence root redirects through a symlink"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the evidence root redirects through a symlink",
+            ));
         }
     }
     open_regular_beneath(root, relative)
@@ -705,11 +948,15 @@ mod tests {
             TaskStore::new(&self.0.join("state"), self.0.join("repo").canonicalize().unwrap(), true).unwrap()
         }
         fn task(&self) -> Task {
-            self.store().create("evidence-create", "Keep the source identity.").unwrap()
+            self.store()
+                .create("evidence-create", "Keep the source identity.")
+                .unwrap()
         }
     }
     impl Drop for Temp {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     fn evidence(temp: &Temp, task: &Task) -> EvidenceStore {
@@ -717,9 +964,17 @@ mod tests {
     }
 
     fn add_artifact(temp: &Temp, task: &Task, reference: &str, identity: Option<String>) -> Task {
-        temp.store().update(&task.id, task.revision, &crate::task::request_id(), TaskUpdate::AddArtifact(ArtifactRef {
-            reference: reference.into(), identity,
-        })).unwrap()
+        temp.store()
+            .update(
+                &task.id,
+                task.revision,
+                &crate::task::request_id(),
+                TaskUpdate::AddArtifact(ArtifactRef {
+                    reference: reference.into(),
+                    identity,
+                }),
+            )
+            .unwrap()
     }
 
     #[test]
@@ -734,7 +989,11 @@ mod tests {
         let second = store.register_task(&task).unwrap().pop().unwrap().evidence_id.unwrap();
         let mut record = store.load_record(&task.id, &second).unwrap();
         record.id = first.clone();
-        fs::write(store.dir.join(&task.id).join("records").join(format!("{first}.json")), serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::write(
+            store.dir.join(&task.id).join("records").join(format!("{first}.json")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
         assert!(store.load_record(&task.id, &first).is_err());
     }
 
@@ -748,7 +1007,10 @@ mod tests {
         let store = evidence(&temp, &task);
         fs::rename(temp.0.join("repo"), temp.0.join("replacement")).unwrap();
         std::os::unix::fs::symlink(temp.0.join("replacement"), temp.0.join("repo")).unwrap();
-        assert_eq!(store.register_task(&task).unwrap()[0].status, EvidenceStatus::Unavailable);
+        assert_eq!(
+            store.register_task(&task).unwrap()[0].status,
+            EvidenceStatus::Unavailable
+        );
     }
 
     #[test]
@@ -781,7 +1043,11 @@ mod tests {
         let still = evidence(&temp, &made).registration(&made, &id).unwrap();
         assert_eq!(still.digest, registered.digest);
         let mut content = String::new();
-        evidence(&temp, &made).snapshot(&made, &id).unwrap().read_to_string(&mut content).unwrap();
+        evidence(&temp, &made)
+            .snapshot(&made, &id)
+            .unwrap()
+            .read_to_string(&mut content)
+            .unwrap();
         assert_eq!(content, "first 🌍");
     }
 
@@ -795,11 +1061,22 @@ mod tests {
         fs::write(dir.join("events.jsonl"), "{}\n").unwrap();
         let id = hex(&Sha256::digest(dir.as_os_str().as_encoded_bytes()));
         let job = JobRef {
-            id, shell_id: 1, agent: "claude".into(), write: false, directory: dir.clone(), status_at_attach: "done".into(),
-            base: None, before: None, after: None,
-            evidence: ["reply.md", "events.jsonl"].map(|name| ArtifactRef {
-                reference: dir.join(name).to_string_lossy().into_owned(), identity: None,
-            }).into_iter().collect(),
+            id,
+            shell_id: 1,
+            agent: "claude".into(),
+            write: false,
+            directory: dir.clone(),
+            status_at_attach: "done".into(),
+            base: None,
+            before: None,
+            after: None,
+            evidence: ["reply.md", "events.jsonl"]
+                .map(|name| ArtifactRef {
+                    reference: dir.join(name).to_string_lossy().into_owned(),
+                    identity: None,
+                })
+                .into_iter()
+                .collect(),
         };
         let made = temp.store().attach(&made.id, made.revision, "job-attach", job).unwrap();
         let first = evidence(&temp, &made).register_task(&made).unwrap();
@@ -822,11 +1099,22 @@ mod tests {
         fs::write(dir.join("reply.md"), "the real attached reply").unwrap();
         let id = hex(&Sha256::digest(dir.as_os_str().as_encoded_bytes()));
         let job = JobRef {
-            id, shell_id: 1, agent: "claude".into(), write: false, directory: dir.clone(), status_at_attach: "done".into(),
-            base: None, before: None, after: None,
-            evidence: ["reply.md"].map(|name| ArtifactRef {
-                reference: dir.join(name).to_string_lossy().into_owned(), identity: None,
-            }).into_iter().collect(),
+            id,
+            shell_id: 1,
+            agent: "claude".into(),
+            write: false,
+            directory: dir.clone(),
+            status_at_attach: "done".into(),
+            base: None,
+            before: None,
+            after: None,
+            evidence: ["reply.md"]
+                .map(|name| ArtifactRef {
+                    reference: dir.join(name).to_string_lossy().into_owned(),
+                    identity: None,
+                })
+                .into_iter()
+                .collect(),
         };
         let made = temp.store().attach(&made.id, made.revision, "job-attach", job).unwrap();
         // The job directory moves and its old path becomes a symlink to an unrelated folder.
@@ -836,9 +1124,17 @@ mod tests {
         symlink(&moved, &dir).unwrap();
         let registrations = evidence(&temp, &made).register_task(&made).unwrap();
         let reply = &registrations[0];
-        assert_eq!(reply.status, EvidenceStatus::Unavailable, "a redirected job root must not be read: {reply:?}");
+        assert_eq!(
+            reply.status,
+            EvidenceStatus::Unavailable,
+            "a redirected job root must not be read: {reply:?}"
+        );
         assert!(reply.evidence_id.is_none());
-        assert!(reply.detail.as_deref().unwrap_or_default().contains("symlink"), "detail was: {:?}", reply.detail);
+        assert!(
+            reply.detail.as_deref().unwrap_or_default().contains("symlink"),
+            "detail was: {:?}",
+            reply.detail
+        );
         // The unrelated content was never registered under the job's origin.
         assert!(registrations.iter().all(|r| r.status != EvidenceStatus::Ready));
     }
@@ -857,8 +1153,15 @@ mod tests {
         assert_eq!(second.origin, artifact_origin("second.txt"));
         assert_ne!(first.evidence_id, second.evidence_id);
         // Removing the earlier artifact shifts the later one to index 0; its origin and identity do not follow.
-        let made = temp.store().update(&made.id, made.revision, &crate::task::request_id(),
-                                       TaskUpdate::RemoveArtifact(1)).unwrap();
+        let made = temp
+            .store()
+            .update(
+                &made.id,
+                made.revision,
+                &crate::task::request_id(),
+                TaskUpdate::RemoveArtifact(1),
+            )
+            .unwrap();
         let again = evidence(&temp, &made).register_task(&made).unwrap();
         assert_eq!(again.len(), 1);
         assert_eq!(again[0].origin, artifact_origin("second.txt"));
@@ -878,11 +1181,17 @@ mod tests {
         let id = staged.evidence_id.clone().unwrap();
         // The bytes are cached, but an id is published only by a preparation that passed its budget check. A caller
         // that can derive the id (it hashes the origin) learns nothing from the staging alone.
-        assert!(matches!(store.registration(&made, &id), Err(EvidenceError::NotFound(_))));
+        assert!(matches!(
+            store.registration(&made, &id),
+            Err(EvidenceError::NotFound(_))
+        ));
         assert!(matches!(store.snapshot(&made, &id), Err(EvidenceError::NotFound(_))));
         assert!(store.registered(&made).unwrap().is_empty());
         store.publish(&made, &[staged]).unwrap();
-        assert_eq!(store.registration(&made, &id).unwrap().evidence_id.as_deref(), Some(id.as_str()));
+        assert_eq!(
+            store.registration(&made, &id).unwrap().evidence_id.as_deref(),
+            Some(id.as_str())
+        );
         let registered = store.registered(&made).unwrap();
         assert_eq!(registered.len(), 1);
         assert_eq!(registered[0].evidence_id.as_deref(), Some(id.as_str()));
@@ -910,7 +1219,11 @@ mod tests {
         fs::write(&pointers[1], "not an evidence id").unwrap();
         let listed = evidence(&temp, &made).registered(&made).unwrap();
         assert_eq!(listed.len(), 2, "{listed:?}");
-        assert!(listed.iter().all(|r| r.status == EvidenceStatus::Unavailable && r.evidence_id.is_none()));
+        assert!(
+            listed
+                .iter()
+                .all(|r| r.status == EvidenceStatus::Unavailable && r.evidence_id.is_none())
+        );
         // The genuine snapshot stays readable by its own id.
         let still = evidence(&temp, &made).registration(&made, &first_id).unwrap();
         assert_eq!(still.evidence_id.as_deref(), Some(first_id.as_str()));
@@ -925,12 +1238,23 @@ mod tests {
         fs::write(temp.0.join("secret"), "do not register").unwrap();
         symlink(temp.0.join("secret"), temp.0.join("repo/link.txt")).unwrap();
         let escaped = add_artifact(&temp, &made, "link.txt", None);
-        let result = evidence(&temp, &escaped).register_task(&escaped).unwrap().pop().unwrap();
+        let result = evidence(&temp, &escaped)
+            .register_task(&escaped)
+            .unwrap()
+            .pop()
+            .unwrap();
         assert_eq!(result.status, EvidenceStatus::Unavailable);
         assert!(result.evidence_id.is_none());
         let traversal = add_artifact(&temp, &escaped, "../secret", None);
-        assert_eq!(evidence(&temp, &traversal).register_task(&traversal).unwrap().pop().unwrap().status,
-                   EvidenceStatus::Unavailable);
+        assert_eq!(
+            evidence(&temp, &traversal)
+                .register_task(&traversal)
+                .unwrap()
+                .pop()
+                .unwrap()
+                .status,
+            EvidenceStatus::Unavailable
+        );
 
         fs::write(temp.0.join("repo/note.txt"), "new").unwrap();
         let old = format!("sha256:{}", "0".repeat(64));
@@ -970,7 +1294,11 @@ mod tests {
         // The blob is still readable and its bytes are intact.
         let id = store.registered(&made).unwrap().pop().unwrap().evidence_id.unwrap();
         let mut content = String::new();
-        store.snapshot(&made, &id).unwrap().read_to_string(&mut content).unwrap();
+        store
+            .snapshot(&made, &id)
+            .unwrap()
+            .read_to_string(&mut content)
+            .unwrap();
         assert_eq!(content, "shared bytes");
     }
 }

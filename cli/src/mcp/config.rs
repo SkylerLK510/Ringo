@@ -29,7 +29,10 @@ impl ServerConfig {
         });
         if !self.env.is_empty() {
             server["env"] = Value::Object(
-                self.env.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect(),
+                self.env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect(),
             );
         }
         serde_json::json!({ "mcpServers": { self.name.clone(): server } })
@@ -42,9 +45,16 @@ pub fn parse_mcp_servers(raw: &str, source: &str) -> Result<Vec<ServerConfig>, S
     let value: Value = serde_json::from_str(raw).map_err(|e| format!("{source}: {e}"))?;
     let servers = value
         .get("mcpServers")
-        .or_else(|| value.as_object().filter(|o| !o.contains_key("mcpServers")).map(|_| &value))
+        .or_else(|| {
+            value
+                .as_object()
+                .filter(|o| !o.contains_key("mcpServers"))
+                .map(|_| &value)
+        })
         .ok_or_else(|| format!("{source}: missing mcpServers object"))?;
-    let obj = servers.as_object().ok_or_else(|| format!("{source}: mcpServers must be an object"))?;
+    let obj = servers
+        .as_object()
+        .ok_or_else(|| format!("{source}: mcpServers must be an object"))?;
     let mut out = Vec::new();
     for (name, entry) in obj {
         let command = entry
@@ -91,12 +101,7 @@ fn read_file_servers(path: &Path) -> Vec<ServerConfig> {
 
 /// Merge configs. Later sources in `files` win on name collision. Built-in polylogue is added only
 /// when no server already uses that name and the vendor tree or PATH binary is available.
-pub fn load_servers(
-    repo: &Path,
-    home: &Path,
-    ringo_state: &Path,
-    ringo_checkout: &Path,
-) -> Vec<ServerConfig> {
+pub fn load_servers(repo: &Path, home: &Path, ringo_state: &Path, ringo_checkout: &Path) -> Vec<ServerConfig> {
     // Lowest → highest priority so project `.mcp.json` wins.
     let files = [
         ringo_state.join("mcp.json"),
@@ -134,8 +139,9 @@ pub fn resolve_polylogue(repo: &Path, ringo_checkout: &Path) -> Option<ServerCon
         repo.join("vendor/deepiri-polylogue"),
         ringo_checkout.join("vendor/deepiri-polylogue"),
     ];
-    let vendor = vendor_candidates.into_iter().find(|p| p.join("pyproject.toml").is_file()
-        || p.join("src/deepiri_polylogue").is_dir());
+    let vendor = vendor_candidates
+        .into_iter()
+        .find(|p| p.join("pyproject.toml").is_file() || p.join("src/deepiri_polylogue").is_dir());
 
     let mut env = BTreeMap::new();
     env.insert("POLYLOGUE_MCP_CWD".into(), repo.to_string_lossy().into_owned());
@@ -190,7 +196,11 @@ pub fn resolve_polylogue(repo: &Path, ringo_checkout: &Path) -> Option<ServerCon
         // System python with vendor src on PYTHONPATH.
         return Some(ServerConfig {
             name: POLYLOGUE_SERVER.into(),
-            command: if cfg!(windows) { "python".into() } else { "python3".into() },
+            command: if cfg!(windows) {
+                "python".into()
+            } else {
+                "python3".into()
+            },
             args: vec!["-m".into(), "deepiri_polylogue.mcp".into()],
             env,
             source: Some(format!("built-in ({})", root.display())),

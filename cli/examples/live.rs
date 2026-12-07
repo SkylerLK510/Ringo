@@ -13,8 +13,16 @@ fn main() {
             std::thread::sleep(Duration::from_millis(50));
         }
         let j = s.job(id).unwrap();
-        println!("#{id} {}{} {:?} {:.1}s tokens={} subs={} reply={:?}", agent.name(), if write { "!" } else { "" },
-                 j.status, j.age().as_secs_f32(), j.tokens.total(), j.subs.len(), ringo_cli::parse::short(&j.reply(), 60));
+        println!(
+            "#{id} {}{} {:?} {:.1}s tokens={} subs={} reply={:?}",
+            agent.name(),
+            if write { "!" } else { "" },
+            j.status,
+            j.age().as_secs_f32(),
+            j.tokens.total(),
+            j.subs.len(),
+            ringo_cli::parse::short(&j.reply(), 60)
+        );
         id
     };
     let mut names: Vec<String> = std::env::args().skip(2).collect();
@@ -24,9 +32,18 @@ fn main() {
     for name in names {
         let agent = Agent::from_name(&name).expect("an agent Ringo knows");
         run(&mut s, agent, false, "Reply with the single word OK.");
-        run(&mut s, agent, false, "What single word did you just reply with? Answer with that word only.");
-        let w = run(&mut s, agent, true,
-                    &format!("Create a file named {name}.txt containing the single line hi. Do nothing else."));
+        run(
+            &mut s,
+            agent,
+            false,
+            "What single word did you just reply with? Answer with that word only.",
+        );
+        let w = run(
+            &mut s,
+            agent,
+            true,
+            &format!("Create a file named {name}.txt containing the single line hi. Do nothing else."),
+        );
         println!("diff #{w}:\n{}", s.diff(w).unwrap_or_else(|e| e));
     }
     println!("state: {}", s.dir.display());

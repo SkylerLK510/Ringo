@@ -1,8 +1,8 @@
 //! The conductor against fake agents in throwaway git repositories (Unix: the fakes are shell scripts).
 #![cfg(unix)]
 
-use ringo_cli::{kept, parse::Tokens, Agent, Decision, Kept, Mode, Session, Status};
 use ringo_cli::task::{ArtifactRef, DecisionStatus, JobRef, TaskUpdate};
+use ringo_cli::{Agent, Decision, Kept, Mode, Session, Status, kept, parse::Tokens};
 
 fn agent(name: &str) -> Agent {
     Agent::from_name(name).unwrap()
@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 /// thread request (`.thread`, one line a run) and turn request (`.turn`), runs `act` (shell, with $thread and $turn
 /// set) and prints `events`. Thread "t-1".
 fn codex_script(act: &str, events: &str) -> String {
-    format!(r#"#!/bin/sh
+    format!(
+        r#"#!/bin/sh
 for a in "$@"; do printf '%s\n' "$a"; done > "$0.argv"
 echo "$@" >> "$0.args"
 env > "$0.env"
@@ -30,15 +31,19 @@ read -r turn
 printf '%s\n' "$turn" > "$0.turn"
 {act}
 {events}
-"#)
+"#
+    )
 }
 
 /// A turn's reply, its usage so far (input, cached, output) and its end.
 fn codex_done(reply: &str, usage: (u64, u64, u64)) -> String {
-    format!(r#"echo '{{"method":"item/started","params":{{"threadId":"t-1","item":{{"type":"commandExecution","command":"ls"}}}}}}'
+    format!(
+        r#"echo '{{"method":"item/started","params":{{"threadId":"t-1","item":{{"type":"commandExecution","command":"ls"}}}}}}'
 echo '{{"method":"item/completed","params":{{"threadId":"t-1","item":{{"type":"agentMessage","text":"{reply}"}}}}}}'
 echo '{{"method":"thread/tokenUsage/updated","params":{{"threadId":"t-1","tokenUsage":{{"total":{{"inputTokens":{},"cachedInputTokens":{},"outputTokens":{}}}}}}}}}'
-echo '{{"method":"turn/completed","params":{{"threadId":"t-1","turn":{{"status":"completed"}}}}}}'"#, usage.0, usage.1, usage.2)
+echo '{{"method":"turn/completed","params":{{"threadId":"t-1","turn":{{"status":"completed"}}}}}}'"#,
+        usage.0, usage.1, usage.2
+    )
 }
 
 /// Edits when its sandbox lets it.
@@ -51,13 +56,17 @@ fn codex_ok() -> String {
 
 /// What the fake codex was last asked to do, in its turn request.
 fn turn_text(codex: &Path) -> String {
-    let turn: serde_json::Value = serde_json::from_str(&fs::read_to_string(format!("{}.turn", codex.display())).unwrap()).unwrap();
+    let turn: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(format!("{}.turn", codex.display())).unwrap()).unwrap();
     turn["params"]["input"][0]["text"].as_str().unwrap().to_string()
 }
 
 fn threads(codex: &Path) -> Vec<serde_json::Value> {
-    fs::read_to_string(format!("{}.thread", codex.display())).unwrap().lines()
-        .map(|l| serde_json::from_str(l).unwrap()).collect()
+    fs::read_to_string(format!("{}.thread", codex.display()))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
 }
 
 fn root() -> PathBuf {
@@ -73,7 +82,11 @@ fn root() -> PathBuf {
 
 fn git(dir: &Path, args: &[&str]) {
     let ok = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
-    assert!(ok.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+    assert!(
+        ok.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
 }
 
 fn repo(name: &str) -> PathBuf {
@@ -82,7 +95,10 @@ fn repo(name: &str) -> PathBuf {
     git(&dir, &["init", "-q"]);
     fs::write(dir.join("a.txt"), "one\n").unwrap();
     git(&dir, &["add", "."]);
-    git(&dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    git(
+        &dir,
+        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
+    );
     dir
 }
 
@@ -123,14 +139,25 @@ fn session(repo: &Path, agent: Agent, program: &Path) -> Session {
 fn turns_in_the_folder_continue_one_conversation_one_at_a_time_and_undo() {
     let r = repo("read");
     // A resumed thread reports its usage so far, as the real Codex does.
-    let events = format!("case \"$thread\" in *thread/resume*)\n{}\n;; *)\n{}\n;; esac",
-                         codex_done("all done", (20, 8, 4)), codex_done("all done", (10, 4, 2)));
-    let codex = fake(&root(), "codex-read", &codex_script(&format!("sleep 0.3\n{CODEX_EDITS}"), &events));
+    let events = format!(
+        "case \"$thread\" in *thread/resume*)\n{}\n;; *)\n{}\n;; esac",
+        codex_done("all done", (20, 8, 4)),
+        codex_done("all done", (10, 4, 2))
+    );
+    let codex = fake(
+        &root(),
+        "codex-read",
+        &codex_script(&format!("sleep 0.3\n{CODEX_EDITS}"), &events),
+    );
     let mut s = session(&r, agent("codex"), &codex);
     assert!(!s.dir.starts_with(&r), "state is outside the repository");
     assert_eq!(fs::metadata(&s.dir).unwrap().permissions().mode() & 0o777, 0o700);
     let first = s.launch_agent(agent("codex"), false, "what is a.txt?").unwrap();
-    assert!(s.launch_agent(agent("codex"), false, "again").unwrap_err().contains("busy"));
+    assert!(
+        s.launch_agent(agent("codex"), false, "again")
+            .unwrap_err()
+            .contains("busy")
+    );
     assert_eq!(wait(&mut s, first), Status::Done);
     let job = s.job(first).unwrap();
     assert_eq!(job.reply(), "all done");
@@ -138,21 +165,54 @@ fn turns_in_the_folder_continue_one_conversation_one_at_a_time_and_undo() {
     assert_eq!(turn_text(&codex), "what is a.txt?");
     let second = s.launch_agent(agent("codex"), false, "and then?").unwrap();
     assert_eq!(wait(&mut s, second), Status::Done);
-    assert_eq!(s.job(second).unwrap().tokens.total(), 12, "only what the resumed turn added (24 so far)");
-    let (args, sent) = (fs::read_to_string(format!("{}.args", codex.display())).unwrap(), threads(&codex));
-    assert!(args.lines().all(|l| l.starts_with("app-server") && l.contains("forced_login_method")));
-    assert_eq!((sent[0]["method"].as_str(), sent[0]["params"]["sandbox"].as_str()), (Some("thread/start"), Some("workspace-write")),
-               "ask mode edits here");
-    assert_eq!((sent[1]["method"].as_str(), sent[1]["params"]["threadId"].as_str(), sent[1]["params"]["sandbox"].as_str()),
-               (Some("thread/resume"), Some("t-1"), Some("workspace-write")));
+    assert_eq!(
+        s.job(second).unwrap().tokens.total(),
+        12,
+        "only what the resumed turn added (24 so far)"
+    );
+    let (args, sent) = (
+        fs::read_to_string(format!("{}.args", codex.display())).unwrap(),
+        threads(&codex),
+    );
+    assert!(
+        args.lines()
+            .all(|l| l.starts_with("app-server") && l.contains("forced_login_method"))
+    );
+    assert_eq!(
+        (sent[0]["method"].as_str(), sent[0]["params"]["sandbox"].as_str()),
+        (Some("thread/start"), Some("workspace-write")),
+        "ask mode edits here"
+    );
+    assert_eq!(
+        (
+            sent[1]["method"].as_str(),
+            sent[1]["params"]["threadId"].as_str(),
+            sent[1]["params"]["sandbox"].as_str()
+        ),
+        (Some("thread/resume"), Some("t-1"), Some("workspace-write"))
+    );
     // The first turn's edits landed in the folder and are known; the second wrote the same again, so changed nothing.
     assert_eq!(fs::read_to_string(r.join("made.txt")).unwrap(), "made\n");
     assert_eq!(s.job(first).unwrap().changed, ["b.txt", "c.bin", "made.txt"]);
     assert!(s.job(second).unwrap().changed.is_empty());
-    let status = Command::new("git").arg("-C").arg(&r).args(["status", "--porcelain"]).output().unwrap().stdout;
-    assert_eq!(String::from_utf8_lossy(&status), "?? b.txt\n?? c.bin\n?? made.txt\n", "nothing staged, nothing stashed");
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&r)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap()
+        .stdout;
+    assert_eq!(
+        String::from_utf8_lossy(&status),
+        "?? b.txt\n?? c.bin\n?? made.txt\n",
+        "nothing staged, nothing stashed"
+    );
     assert!(s.undo().unwrap().contains("undid #1"));
-    assert!(!r.join("made.txt").exists() && !r.join("c.bin").exists() && fs::read_to_string(r.join("a.txt")).unwrap() == "one\n");
+    assert!(
+        !r.join("made.txt").exists()
+            && !r.join("c.bin").exists()
+            && fs::read_to_string(r.join("a.txt")).unwrap() == "one\n"
+    );
     assert!(s.undo().unwrap_err().contains("nothing to undo"));
     // A file the owner edited after the turn: /undo refuses and touches nothing.
     let third = s.launch_agent(agent("codex"), false, "once more").unwrap();
@@ -166,7 +226,10 @@ fn turns_in_the_folder_continue_one_conversation_one_at_a_time_and_undo() {
     let looked = s.launch_agent(agent("codex"), false, "just look").unwrap();
     assert_eq!(wait(&mut s, looked), Status::Done);
     assert_eq!(threads(&codex).last().unwrap()["params"]["sandbox"], "read-only");
-    assert!(s.job(looked).unwrap().before.is_none(), "a turn that cannot edit keeps no before");
+    assert!(
+        s.job(looked).unwrap().before.is_none(),
+        "a turn that cannot edit keeps no before"
+    );
 }
 
 #[test]
@@ -175,24 +238,48 @@ fn undo_refuses_after_any_later_edit_and_while_a_turn_runs() {
     let lines: String = (1..=12).map(|i| format!("line {i}\n")).collect();
     fs::write(r.join("long.txt"), &lines).unwrap();
     git(&r, &["add", "."]);
-    git(&r, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "long"]);
+    git(
+        &r,
+        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "long"],
+    );
     // An agent that changes the first line, and waits first when asked to.
-    let codex = fake(&root(), "codex-undo", &codex_script("case \"$turn\" in *slow*) sleep 1 ;; esac
-{ echo changed; tail -n +2 long.txt; } > t && mv t long.txt", &codex_done("done", (1, 0, 1))));
+    let codex = fake(
+        &root(),
+        "codex-undo",
+        &codex_script(
+            "case \"$turn\" in *slow*) sleep 1 ;; esac
+{ echo changed; tail -n +2 long.txt; } > t && mv t long.txt",
+            &codex_done("done", (1, 0, 1)),
+        ),
+    );
     let mut s = session(&r, agent("codex"), &codex);
     let id = s.launch_agent(agent("codex"), false, "change it").unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
     assert_eq!(s.job(id).unwrap().changed, ["long.txt"]);
     // The owner's own line at the end, far from the turn's: git apply would take the turn's back anyway.
-    fs::write(r.join("long.txt"), format!("changed\n{}mine\n", &lines["line 1\n".len()..])).unwrap();
+    fs::write(
+        r.join("long.txt"),
+        format!("changed\n{}mine\n", &lines["line 1\n".len()..]),
+    )
+    .unwrap();
     assert!(s.undo().unwrap_err().contains("long.txt changed after #1"));
-    assert!(fs::read_to_string(r.join("long.txt")).unwrap().ends_with("mine\n"), "nothing was undone");
+    assert!(
+        fs::read_to_string(r.join("long.txt")).unwrap().ends_with("mine\n"),
+        "nothing was undone"
+    );
     fs::write(r.join("long.txt"), format!("changed\n{}", &lines["line 1\n".len()..])).unwrap();
     // While a turn works in the folder, neither /undo nor /apply touches it.
     let slow = s.launch_agent(agent("codex"), false, "slow").unwrap();
-    assert!(s.undo().unwrap_err().contains(&format!("#{slow} is working in this folder")));
+    assert!(
+        s.undo()
+            .unwrap_err()
+            .contains(&format!("#{slow} is working in this folder"))
+    );
     assert_eq!(wait(&mut s, slow), Status::Done);
-    assert!(s.job(slow).unwrap().changed.is_empty(), "the first line was already changed");
+    assert!(
+        s.job(slow).unwrap().changed.is_empty(),
+        "the first line was already changed"
+    );
     assert!(s.undo().unwrap().contains("undid #1"));
     assert_eq!(fs::read_to_string(r.join("long.txt")).unwrap(), lines);
 }
@@ -212,10 +299,18 @@ fn agents_get_no_api_keys_and_cannot_start_ringo() {
     let env = fs::read_to_string(format!("{}.env", codex.display())).unwrap();
     assert!(!env.contains("OPENAI_API_KEY") && !env.contains("ANTHROPIC_AUTH_TOKEN"));
     assert!(env.lines().any(|l| l == "RINGO_CHILD=1"));
-    let ringo = Command::new(env!("CARGO_BIN_EXE_ringo")).arg("--help").env("RINGO_CHILD", "1").output().unwrap();
+    let ringo = Command::new(env!("CARGO_BIN_EXE_ringo"))
+        .args(["update", "--help"])
+        .env("RINGO_CHILD", "1")
+        .output()
+        .unwrap();
     assert_eq!(ringo.status.code(), Some(2));
-    let python = Command::new(ringo_cli::python()).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../ringo.py"))
-        .arg("--help").env("RINGO_CHILD", "1").output().unwrap();
+    let python = Command::new(ringo_cli::python())
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../ringo.py"))
+        .arg("--help")
+        .env("RINGO_CHILD", "1")
+        .output()
+        .unwrap();
     assert_eq!(python.status.code(), Some(2), "ringo.py refuses too");
 }
 
@@ -227,30 +322,49 @@ fn write_jobs_stay_in_their_worktree_until_applied() {
     git(&r, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "b"]);
     let codex = fake(&root(), "codex-write", &codex_ok());
     let mut s = session(&r, agent("codex"), &codex);
-    let (one, two) = (s.launch_agent(agent("codex"), true, "make it").unwrap(),
-                      s.launch_agent(agent("codex"), true, "make it too").unwrap());
+    let (one, two) = (
+        s.launch_agent(agent("codex"), true, "make it").unwrap(),
+        s.launch_agent(agent("codex"), true, "make it too").unwrap(),
+    );
     assert_eq!((wait(&mut s, one), wait(&mut s, two)), (Status::Done, Status::Done));
     assert!(!r.join("made.txt").exists(), "nothing lands without /apply");
-    assert_eq!(s.overlaps(one), vec![(two, vec!["made.txt".to_string()])], "both jobs edit made.txt");
+    assert_eq!(
+        s.overlaps(one),
+        vec![(two, vec!["made.txt".to_string()])],
+        "both jobs edit made.txt"
+    );
     assert!(s.diff(one).unwrap().contains("made.txt"));
     let handoff = s.expand("check {#1} please").unwrap();
     assert!(handoff.contains("--- change made by job #1 ---") && handoff.contains("made.txt"));
-    assert!(handoff.contains("Binary files") && !handoff.contains("GIT binary patch"),
-            "a binary file is named, not sent as base85: {handoff}");
-    assert_eq!(s.expand("render {# note #} and {#x} here").unwrap(), "render {# note #} and {#x} here",
-               "only {{#N}} is a handoff");
+    assert!(
+        handoff.contains("Binary files") && !handoff.contains("GIT binary patch"),
+        "a binary file is named, not sent as base85: {handoff}"
+    );
+    assert_eq!(
+        s.expand("render {# note #} and {#x} here").unwrap(),
+        "render {# note #} and {#x} here",
+        "only {{#N}} is a handoff"
+    );
     // The copies began as the folder was, so a change applies onto it with the owner's own edit kept; a clash with
     // that edit leaves everything as it was.
     fs::write(r.join("a.txt"), "dirty\n").unwrap();
     fs::write(r.join("made.txt"), "mine\n").unwrap();
-    assert!(s.apply(one).unwrap_err().contains("your files changed where #1 edits them"));
+    assert!(
+        s.apply(one)
+            .unwrap_err()
+            .contains("your files changed where #1 edits them")
+    );
     assert_eq!(fs::read_to_string(r.join("made.txt")).unwrap(), "mine\n");
     fs::remove_file(r.join("made.txt")).unwrap();
     assert!(s.apply(one).unwrap().contains("made.txt"));
     assert_eq!(fs::read_to_string(r.join("a.txt")).unwrap(), "dirty\n");
     assert_eq!(fs::read_to_string(r.join("made.txt")).unwrap(), "made\n");
     assert_eq!(fs::read_to_string(r.join("b.txt")).unwrap(), "y\nx\n\n");
-    assert_eq!(fs::read(r.join("c.bin")).unwrap(), b"\x00\x01\x02binary", "/apply still carries binary files");
+    assert_eq!(
+        fs::read(r.join("c.bin")).unwrap(),
+        b"\x00\x01\x02binary",
+        "/apply still carries binary files"
+    );
     let wt = s.job(one).unwrap().worktree.clone().unwrap();
     s.drop_worktree(one).unwrap();
     assert!(!wt.exists());
@@ -259,7 +373,11 @@ fn write_jobs_stay_in_their_worktree_until_applied() {
 #[test]
 fn kill_stops_the_whole_process_group() {
     let r = repo("kill");
-    let slow = fake(&root(), "codex-slow", "#!/bin/sh\nsleep 30 &\necho $! > \"$0.child\"\nsleep 30\n");
+    let slow = fake(
+        &root(),
+        "codex-slow",
+        "#!/bin/sh\nsleep 30 &\necho $! > \"$0.child\"\nsleep 30\n",
+    );
     let mut s = session(&r, agent("codex"), &slow);
     let id = s.launch_agent(agent("codex"), false, "wait").unwrap();
     let child_file = PathBuf::from(format!("{}.child", slow.display()));
@@ -284,8 +402,12 @@ fn malformed_output_and_api_key_logins_fail_closed() {
     let mut s = session(&r, agent("codex"), &garbage);
     let id = s.launch_agent(agent("codex"), false, "x").unwrap();
     assert!(matches!(wait(&mut s, id), Status::Failed(_)));
-    let keyed = fake(&root(), "claude-keyed", "#!/bin/sh\nhead -n 1 >/dev/null\n\
-        echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\",\"apiKeySource\":\"ANTHROPIC_API_KEY\"}'\nsleep 30\n");
+    let keyed = fake(
+        &root(),
+        "claude-keyed",
+        "#!/bin/sh\nhead -n 1 >/dev/null\n\
+        echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\",\"apiKeySource\":\"ANTHROPIC_API_KEY\"}'\nsleep 30\n",
+    );
     s.programs.insert(agent("claude"), keyed);
     let id = s.launch_agent(agent("claude"), false, "x").unwrap();
     let started = Instant::now();
@@ -293,7 +415,10 @@ fn malformed_output_and_api_key_logins_fail_closed() {
         Status::Failed(reason) => assert!(reason.contains("API key")),
         other => panic!("{other:?}"),
     }
-    assert!(started.elapsed() < Duration::from_secs(10), "the turn was stopped, not left to run");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the turn was stopped, not left to run"
+    );
 }
 
 #[test]
@@ -303,7 +428,11 @@ fn limits_are_refused_clearly() {
     let mut s = session(&r, agent("codex"), &slow);
     s.max_jobs = 1;
     let id = s.launch_agent(agent("codex"), true, "x").unwrap();
-    assert!(s.launch_agent(agent("codex"), true, "y").unwrap_err().contains("limit 1"));
+    assert!(
+        s.launch_agent(agent("codex"), true, "y")
+            .unwrap_err()
+            .contains("limit 1")
+    );
     assert!(s.launch_agent(agent("grok"), false, "z").is_err());
     s.kill(id).unwrap();
     wait(&mut s, id);
@@ -326,30 +455,51 @@ fn no_job_starts_while_an_agent_update_holds_the_session() {
 
 #[test]
 fn arguments_pass_through_to_ringo_py() {
-    let out = Command::new(env!("CARGO_BIN_EXE_ringo")).args(["wait", "/nonexistent-ringo-run", "--timeout", "0"])
-        .output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ringo"))
+        .args(["wait", "/nonexistent-ringo-run", "--timeout", "0"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(3)); // ringo.py wait: not started
     assert!(String::from_utf8_lossy(&out.stdout).contains("not_started"));
-    let help = Command::new(env!("CARGO_BIN_EXE_ringo")).stdin(std::process::Stdio::null()).output().unwrap();
-    assert_eq!(help.status.code(), Some(2), "no arguments and no terminal: usage, not the shell");
+    let help = Command::new(env!("CARGO_BIN_EXE_ringo"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        help.status.code(),
+        Some(2),
+        "no arguments and no terminal: usage, not the shell"
+    );
 }
 
 #[test]
 fn state_inside_the_repository_is_refused() {
     // a repository under the crate folder (the tests' working folder), so a relative state root can point into it
-    let r = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("inside-{}", std::process::id()));
+    let r = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("inside-{}", std::process::id()));
     let _ = fs::remove_dir_all(&r);
     fs::create_dir_all(&r).unwrap();
     git(&r, &["init", "-q"]);
     let relative = Path::new("target").join(r.file_name().unwrap()).join("private-state");
-    assert!(Session::with_state(&r, &relative).err().unwrap().contains("inside the repository"));
+    assert!(
+        Session::with_state(&r, &relative)
+            .err()
+            .unwrap()
+            .contains("inside the repository")
+    );
     let link = root().join("inside-link");
     let _ = std::os::unix::fs::symlink(r.join("state"), &link);
     assert!(Session::with_state(&r, &link).err().unwrap().contains("symlink"));
     let outside = root().join("outside-state");
     fs::create_dir_all(&outside).unwrap();
     let _ = std::os::unix::fs::symlink(&r, outside.join("shell")); // the shell folder itself points into the repo
-    assert!(Session::with_state(&r, &outside).err().unwrap().contains("inside the repository"));
+    assert!(
+        Session::with_state(&r, &outside)
+            .err()
+            .unwrap()
+            .contains("inside the repository")
+    );
     fs::remove_dir_all(&r).unwrap();
 }
 
@@ -364,9 +514,16 @@ fn a_repository_holding_the_home_folder_is_not_a_project() {
     let mut s = Session::with_state_home(&docs, &state, &home).unwrap();
     assert_eq!((s.repo.clone(), s.git), (docs.canonicalize().unwrap(), false));
     assert!(fs::read_to_string(state.join(".gitignore")).unwrap().contains('*'));
-    let status = Command::new("git").arg("-C").arg(&home).args(["status", "--porcelain", "--untracked-files=all"])
-        .output().unwrap();
-    assert!(!String::from_utf8_lossy(&status.stdout).contains(".local"), "the home repository sees the private state");
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&home)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&status.stdout).contains(".local"),
+        "the home repository sees the private state"
+    );
     let refused = s.launch_agent(agent("codex"), true, "edit it").unwrap_err();
     assert!(refused.contains("needs a git project"), "{refused}");
     assert!(s.review_repo("HEAD~1", "HEAD").unwrap_err().contains("git project"));
@@ -397,24 +554,61 @@ fn turns_outside_git_undo_from_ringos_own_store() {
     assert_eq!(wait(&mut s, id), Status::Done);
     assert_eq!(s.job(id).unwrap().changed, ["b.txt", "c.bin", "made.txt"]);
     assert!(!class.join(".git").exists(), "the folder gets no repository of its own");
-    let home_status = Command::new("git").arg("-C").arg(&home).args(["status", "--porcelain"]).output().unwrap().stdout;
-    assert!(!String::from_utf8_lossy(&home_status).contains(".local"), "the home repository never sees the store");
-    assert!(s.expand("check {#1}").unwrap().contains("made.txt"), "a handoff carries the turn's change");
+    let home_status = Command::new("git")
+        .arg("-C")
+        .arg(&home)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap()
+        .stdout;
+    assert!(
+        !String::from_utf8_lossy(&home_status).contains(".local"),
+        "the home repository never sees the store"
+    );
+    assert!(
+        s.expand("check {#1}").unwrap().contains("made.txt"),
+        "a handoff carries the turn's change"
+    );
     // a review reads the turn's change from the store: its before and after, committed there and not in the home
     // repository the folder sits in
-    let review = fake(&root(), "review-school", "#!/bin/sh\necho \"$@\" > \"$0.args\"\n\
-        while [ $# -gt 0 ]; do [ \"$1\" = --out ] && out=$2; shift; done\necho 'no defects' > \"$out\"\n");
+    let review = fake(
+        &root(),
+        "review-school",
+        "#!/bin/sh\necho \"$@\" > \"$0.args\"\n\
+        while [ $# -gt 0 ]; do [ \"$1\" = --out ] && out=$2; shift; done\necho 'no defects' > \"$out\"\n",
+    );
     s.pipeline = Some(vec![review.clone().into()]);
     let r = s.review_job(id, "claude").unwrap();
     assert_eq!(wait(&mut s, r), Status::Done);
     let args = fs::read_to_string(review.with_extension("args")).unwrap();
-    let arg = |name: &str| args.split_whitespace().skip_while(|a| *a != name).nth(1).unwrap().to_string();
+    let arg = |name: &str| {
+        args.split_whitespace()
+            .skip_while(|a| *a != name)
+            .nth(1)
+            .unwrap()
+            .to_string()
+    };
     let store = PathBuf::from(arg("--repo"));
-    assert!(store.starts_with(state.canonicalize().unwrap()) && arg("--backend") == "claude", "{args}");
-    let names = Command::new("git").arg("-C").arg(&store).args(["diff", "--name-only", &arg("--base"), &arg("--head")])
-        .output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&names.stdout).lines().collect::<Vec<_>>(), ["b.txt", "c.bin", "made.txt"]);
-    let in_home = Command::new("git").arg("-C").arg(&home).args(["cat-file", "-e", &arg("--head")]).status().unwrap();
+    assert!(
+        store.starts_with(state.canonicalize().unwrap()) && arg("--backend") == "claude",
+        "{args}"
+    );
+    let names = Command::new("git")
+        .arg("-C")
+        .arg(&store)
+        .args(["diff", "--name-only", &arg("--base"), &arg("--head")])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&names.stdout).lines().collect::<Vec<_>>(),
+        ["b.txt", "c.bin", "made.txt"]
+    );
+    let in_home = Command::new("git")
+        .arg("-C")
+        .arg(&home)
+        .args(["cat-file", "-e", &arg("--head")])
+        .status()
+        .unwrap();
     assert!(!in_home.success(), "the home repository gets no commit");
     // the owner edits a changed file: nothing is undone; put back, the turn is undone exactly
     fs::write(class.join("made.txt"), "mine\n").unwrap();
@@ -423,7 +617,10 @@ fn turns_outside_git_undo_from_ringos_own_store() {
     assert!(s.undo().unwrap().contains("undid #1"));
     assert!(!class.join("made.txt").exists() && !class.join("c.bin").exists());
     assert_eq!(fs::read_to_string(class.join("b.txt")).unwrap(), "x\n\n");
-    assert_eq!(fs::read_to_string(class.join("src/Main.java")).unwrap(), "class Main {}\n");
+    assert_eq!(
+        fs::read_to_string(class.join("src/Main.java")).unwrap(),
+        "class Main {}\n"
+    );
     // a second session in the same folder reuses the store
     let again = Session::with_state_home(&class, &state, &home).unwrap();
     assert!(again.undoable());
@@ -461,13 +658,21 @@ fn a_plain_question_after_clear_carries_no_earlier_answers() {
     assert_eq!(wait(&mut s, second), Status::Done);
     let seen: serde_json::Value = serde_json::from_str(&fs::read_to_string(home.join("seen-2.json")).unwrap()).unwrap();
     let material = seen["material"].as_str().unwrap();
-    assert!(!material.contains("dotfiles") && !material.contains("answer 1"), "the question before /clear went along: {material}");
+    assert!(
+        !material.contains("dotfiles") && !material.contains("answer 1"),
+        "the question before /clear went along: {material}"
+    );
     assert!(material.ends_with("Question: something else entirely\n"), "{material}");
     // and the conversation since /clear still carries its own
     let third = s.ask("and then?").unwrap();
     assert_eq!(wait(&mut s, third), Status::Done);
     let seen: serde_json::Value = serde_json::from_str(&fs::read_to_string(home.join("seen-3.json")).unwrap()).unwrap();
-    assert!(seen["material"].as_str().unwrap().contains("Question: something else entirely\n\nAnswer:\nanswer 2"));
+    assert!(
+        seen["material"]
+            .as_str()
+            .unwrap()
+            .contains("Question: something else entirely\n\nAnswer:\nanswer 2")
+    );
 }
 
 #[test]
@@ -481,11 +686,25 @@ fn a_plain_question_is_one_tool_free_call_that_remembers_the_last_answers() {
     let second = s.ask("and why does it matter here?").unwrap();
     assert_eq!(wait(&mut s, second), Status::Done);
     let seen: serde_json::Value = serde_json::from_str(&fs::read_to_string(home.join("seen-2.json")).unwrap()).unwrap();
-    let argv: Vec<&str> = seen["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-    assert_eq!(&argv[..3], &["design", "--pipeline", home.join("plans/ask.json").to_str().unwrap()]);
+    let argv: Vec<&str> = seen["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        &argv[..3],
+        &["design", "--pipeline", home.join("plans/ask.json").to_str().unwrap()]
+    );
     let material = seen["material"].as_str().unwrap();
-    assert!(material.contains("Question: what is a dotfiles repository?\n\nAnswer:\nanswer 1"), "{material}");
-    assert!(material.ends_with("Question: and why does it matter here?\n"), "{material}");
+    assert!(
+        material.contains("Question: what is a dotfiles repository?\n\nAnswer:\nanswer 1"),
+        "{material}"
+    );
+    assert!(
+        material.ends_with("Question: and why does it matter here?\n"),
+        "{material}"
+    );
     assert_eq!(s.jobs[second - 1].tokens.total(), 940);
     assert!(s.jobs[second - 1].log.iter().any(|l| l == "answer 2"));
 }
@@ -496,13 +715,19 @@ fn killing_a_pipeline_stops_its_model_calls_too() {
     let r = repo("pipeline");
     let home = root().join("fake-ringo-home");
     fs::create_dir_all(&home).unwrap();
-    fs::write(home.join("ringo.py"), "import subprocess, sys, time\n\
+    fs::write(
+        home.join("ringo.py"),
+        "import subprocess, sys, time\n\
         p = subprocess.Popen(['sleep', '30'], start_new_session=True)\n\
         open(sys.argv[0] + '.child', 'w').write(str(p.pid))\n\
-        try:\n    time.sleep(30)\nfinally:\n    p.kill()\n").unwrap();
+        try:\n    time.sleep(30)\nfinally:\n    p.kill()\n",
+    )
+    .unwrap();
     let mut s = Session::new(&r).unwrap();
     s.ringo_home = home.clone();
-    let id = s.launch_ringo("fake review", vec!["review".into()], root().join("no-trace")).unwrap();
+    let id = s
+        .launch_ringo("fake review", vec!["review".into()], root().join("no-trace"))
+        .unwrap();
     let child_file = home.join("ringo.py.child");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !child_file.exists() || fs::read_to_string(&child_file).unwrap().is_empty() {
@@ -527,12 +752,25 @@ fn agent_commands_are_pinned() {
     let r = repo("golden");
     fs::write(r.join("AGENTS.md"), "rules\n").unwrap();
     git(&r, &["add", "."]);
-    git(&r, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "rules"]);
+    git(
+        &r,
+        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "rules"],
+    );
     const RECORD: &str = "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n";
-    let codex = fake(&root(), "codex-golden", &codex_script("", &codex_done("done", (1, 0, 1))));
-    let claude = fake(&root(), "claude-golden", &format!("#!/bin/sh\n{RECORD}head -n 1 > \"$0.stdin\"\n\
+    let codex = fake(
+        &root(),
+        "codex-golden",
+        &codex_script("", &codex_done("done", (1, 0, 1))),
+    );
+    let claude = fake(
+        &root(),
+        "claude-golden",
+        &format!(
+            "#!/bin/sh\n{RECORD}head -n 1 > \"$0.stdin\"\n\
         echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-1\",\"apiKeySource\":\"none\"}}'\n\
-        echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n"));
+        echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n"
+        ),
+    );
     let grok = fake(&root(), "grok-golden", &format!("#!/bin/sh\n{RECORD}echo done\n"));
     let mut s = session(&r, agent("codex"), &codex);
     s.codex_home = root().join("codex-home-golden"); // none: the owner's own Codex instructions add nothing
@@ -541,6 +779,14 @@ fn agent_commands_are_pinned() {
     s.programs.insert(agent("grok"), grok.clone());
     let repo = s.repo.to_string_lossy().into_owned();
     let mut turn = |agent: Agent, write: bool, program: &Path| -> (Vec<String>, String) {
+        if agent.name() == "grok" {
+            assert!(
+                s.launch_agent(agent, write, "the task")
+                    .unwrap_err()
+                    .contains("ask mode")
+            );
+            s.mode = Mode::Auto;
+        }
         let id = s.launch_agent(agent, write, "the task").unwrap();
         assert_eq!(wait(&mut s, id), Status::Done);
         let job = s.job(id).unwrap();
@@ -550,25 +796,58 @@ fn agent_commands_are_pinned() {
         let argv = fs::read_to_string(format!("{}.argv", program.display())).unwrap_or_default();
         let stdin = fs::read_to_string(format!("{}.stdin", program.display())).unwrap_or_default();
         let _ = fs::remove_file(format!("{}.stdin", program.display()));
-        let argv = argv.lines().map(|a| match &wt { Some(w) => a.replace(w.as_str(), "WT"), None => a.to_string() })
-            .map(|a| a.replace(&repo, "REPO")).map(|a| a.replace(&jobdir, "JOB")).collect();
+        let argv = argv
+            .lines()
+            .map(|a| match &wt {
+                Some(w) => a.replace(w.as_str(), "WT"),
+                None => a.to_string(),
+            })
+            .map(|a| a.replace(&repo, "REPO"))
+            .map(|a| a.replace(&jobdir, "JOB"))
+            .collect();
         (argv, stdin)
     };
     // Codex cannot ask, so the ask tool, its mode text and analytics go; plugins and apps only for a connector task.
     // The thread's settings and the task go in as JSON-RPC requests.
-    let argv = ["app-server", "-c", "sandbox_workspace_write.network_access=false", "-c", "forced_login_method=\"chatgpt\"",
-                "-c", "model_provider=\"openai\"", "-c", "features.default_mode_request_user_input=false",
-                "-c", "include_collaboration_mode_instructions=false", "-c", "analytics.enabled=false",
-                "-c", "features.plugins=false", "-c", "features.apps=false", "-c", "features.image_generation=false",
-                "-c", "features.goals=false", "-c", "skills.include_instructions=false",
-                "-c", "tools.experimental_request_user_input.enabled=false", "-c", "model_auto_compact_token_limit=1000000"].map(String::from).to_vec();
+    let argv = [
+        "app-server",
+        "-c",
+        "sandbox_workspace_write.network_access=false",
+        "-c",
+        "forced_login_method=\"chatgpt\"",
+        "-c",
+        "model_provider=\"openai\"",
+        "-c",
+        "features.default_mode_request_user_input=false",
+        "-c",
+        "include_collaboration_mode_instructions=false",
+        "-c",
+        "analytics.enabled=false",
+        "-c",
+        "features.plugins=false",
+        "-c",
+        "features.apps=false",
+        "-c",
+        "features.image_generation=false",
+        "-c",
+        "features.goals=false",
+        "-c",
+        "skills.include_instructions=false",
+        "-c",
+        "tools.experimental_request_user_input.enabled=false",
+        "-c",
+        "model_auto_compact_token_limit=1000000",
+    ]
+    .map(String::from)
+    .to_vec();
     let mut codex_turn = |write: bool| -> (Vec<String>, String, String) {
         let (argv, _) = turn(agent("codex"), write, &codex);
         let thread = threads(&codex).pop().unwrap().to_string();
         let ask = fs::read_to_string(format!("{}.turn", codex.display())).unwrap();
         (argv, thread.replace(&repo, "REPO"), ask.trim_end().to_string())
     };
-    let ask = r#"{"id":3,"method":"turn/start","params":{"input":[{"type":"text","text":"the task"}],"threadId":"t-1"}}"#;
+    let ask =
+        r#"{"id":3,"method":"turn/start","params":{"input":[{"type":"text","text":"the task"}],"threadId":"t-1"}}"#;
     assert_eq!(codex_turn(false), (argv.clone(),
         r#"{"id":2,"method":"thread/start","params":{"cwd":"REPO","sandbox":"workspace-write","approvalPolicy":"never"}}"#.into(), ask.into()));
     assert_eq!(codex_turn(false), (argv.clone(),
@@ -576,36 +855,104 @@ fn agent_commands_are_pinned() {
         ask.into()), "a resumed turn in ask mode says the network is off, whatever an earlier turn had");
     let (copy_argv, copy_thread, copy_ask) = codex_turn(true);
     assert_eq!((copy_argv, copy_ask), (argv.clone(), ask.into()));
-    assert!(copy_thread.contains(r#""method":"thread/start""#) && copy_thread.contains(r#""sandbox":"workspace-write""#)
-            && !copy_thread.contains("REPO\""), "a copy starts fresh in its own worktree: {copy_thread}");
+    assert!(
+        copy_thread.contains(r#""method":"thread/start""#)
+            && copy_thread.contains(r#""sandbox":"workspace-write""#)
+            && !copy_thread.contains("REPO\""),
+        "a copy starts fresh in its own worktree: {copy_thread}"
+    );
     let hello = fs::read_to_string(format!("{}.args", codex.display())).unwrap();
     assert!(!hello.contains("exec"), "{hello}");
-    let want = |head: &[&str], rest: &[&str]| -> Vec<String> { head.iter().chain(rest).map(|a| a.to_string()).collect() };
+    let want =
+        |head: &[&str], rest: &[&str]| -> Vec<String> { head.iter().chain(rest).map(|a| a.to_string()).collect() };
     // Ask mode (the default): edits go through, every permission prompt comes to Ringo, the always-ask rules ride
     // along; the prompt is one stream-json message on stdin, which stays open for the answers.
-    let head = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-                "--include-partial-messages", "--replay-user-messages", "--disable-slash-commands", "--safe-mode",
-                "--permission-prompt-tool", "stdio", "--permission-mode"];
+    let head = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--replay-user-messages",
+        "--disable-slash-commands",
+        "--safe-mode",
+        "--permission-prompt-tool",
+        "stdio",
+        "--permission-mode",
+    ];
     let rules = serde_json::json!({"permissions": {"ask": ringo_cli::ALWAYS_ASK},
-                                   "attribution": {"commit": "", "pr": ""}}).to_string();
+                                   "attribution": {"commit": "", "pr": ""}})
+    .to_string();
     let deny = |extra: &[&'static str]| -> Vec<&'static str> {
-        ["--disallowed-tools"].into_iter().chain(extra.iter().copied()).chain(ringo_cli::OUT_OF_TURN_TOOLS)
-            .chain(["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]).collect()
+        ["--disallowed-tools"]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .chain(ringo_cli::OUT_OF_TURN_TOOLS)
+            .chain(["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"])
+            .collect()
     };
     let here = [&["acceptEdits"][..], &deny(&[]), &["--settings", &rules]].concat();
     let message = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"the task\"}}\n".to_string();
-    assert_eq!(turn(agent("claude"), false, &claude),
-               (want(&head, &[&here[..], &["--append-system-prompt-file", "JOB/project.md"]].concat()), message.clone()));
-    assert_eq!(turn(agent("claude"), false, &claude),
-               (want(&head, &[&here[..], &["--resume", "s-1", "--append-system-prompt-file", "JOB/project.md"]].concat()),
-                message.clone()));
-    assert_eq!(turn(agent("claude"), true, &claude),
-               (want(&head, &[&["acceptEdits"][..], &deny(&[]), &["--settings", &rules, "--append-system-prompt-file",
-                                                                  "JOB/project.md"]].concat()),
-                message.clone()));
-    assert_eq!(turn(agent("grok"), true, &grok),
-               (want(&["-p", "the task", "--output-format", "plain", "--no-auto-update", "--always-approve", "--cwd", "WT"], &[]),
-                String::new()));
+    assert_eq!(
+        turn(agent("claude"), false, &claude),
+        (
+            want(
+                &head,
+                &[&here[..], &["--append-system-prompt-file", "JOB/project.md"]].concat()
+            ),
+            message.clone()
+        )
+    );
+    assert_eq!(
+        turn(agent("claude"), false, &claude),
+        (
+            want(
+                &head,
+                &[
+                    &here[..],
+                    &["--resume", "s-1", "--append-system-prompt-file", "JOB/project.md"]
+                ]
+                .concat()
+            ),
+            message.clone()
+        )
+    );
+    assert_eq!(
+        turn(agent("claude"), true, &claude),
+        (
+            want(
+                &head,
+                &[
+                    &["acceptEdits"][..],
+                    &deny(&[]),
+                    &["--settings", &rules, "--append-system-prompt-file", "JOB/project.md"]
+                ]
+                .concat()
+            ),
+            message.clone()
+        )
+    );
+    assert_eq!(
+        turn(agent("grok"), true, &grok),
+        (
+            want(
+                &[
+                    "-p",
+                    "the task",
+                    "--output-format",
+                    "plain",
+                    "--no-auto-update",
+                    "--always-approve",
+                    "--cwd",
+                    "WT"
+                ],
+                &[]
+            ),
+            String::new()
+        )
+    );
 }
 
 /// A Codex turn is told it is already in Ringo when the owner's own Codex instructions send Codex to Ringo (one small
@@ -614,11 +961,19 @@ fn agent_commands_are_pinned() {
 #[test]
 fn codex_is_told_it_is_in_ringo_and_compact_keeps_claudes_commands() {
     let r = repo("in-ringo");
-    let codex = fake(&root(), "codex-in-ringo", &codex_script("", &codex_done("done", (1, 0, 1))));
-    let claude = fake(&root(), "claude-in-ringo", "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+    let codex = fake(
+        &root(),
+        "codex-in-ringo",
+        &codex_script("", &codex_done("done", (1, 0, 1))),
+    );
+    let claude = fake(
+        &root(),
+        "claude-in-ringo",
+        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
         head -n 1 > /dev/null\n\
         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-i\",\"apiKeySource\":\"none\"}'\n\
-        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n");
+        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n",
+    );
     let mut s = session(&r, agent("codex"), &codex);
     s.programs.insert(agent("claude"), claude.clone());
     let home = root().join("codex-home-in-ringo");
@@ -627,27 +982,49 @@ fn codex_is_told_it_is_in_ringo_and_compact_keeps_claudes_commands() {
     let told = |s: &mut Session| -> Option<String> {
         let id = s.launch_agent(agent("codex"), false, "the task").unwrap();
         assert_eq!(wait(s, id), Status::Done);
-        threads(&codex).pop().unwrap()["params"]["developerInstructions"].as_str().map(String::from)
+        threads(&codex).pop().unwrap()["params"]["developerInstructions"]
+            .as_str()
+            .map(String::from)
     };
     assert_eq!(told(&mut s), None, "no instructions of the owner's: nothing is added");
     fs::write(home.join("AGENTS.md"), "Use RINGO as the default harness.\n").unwrap();
     let said = told(&mut s).expect("a resumed turn is told too");
-    assert!(said.contains("do not read Ringo's guides or run Ringo inside it") && !said.contains("review"), "{said}");
+    assert!(
+        said.contains("do not read Ringo's guides or run Ringo inside it") && !said.contains("review"),
+        "{said}"
+    );
     assert_eq!(threads(&codex).last().unwrap()["method"], "thread/resume");
     fs::write(home.join("AGENTS.override.md"), " \n").unwrap();
     assert!(told(&mut s).is_some(), "an override with nothing in it is passed over");
     fs::write(home.join("AGENTS.override.md"), "Be brief.\n").unwrap();
     assert_eq!(told(&mut s), None, "Codex reads the override in its place");
     fs::remove_file(home.join("AGENTS.override.md")).unwrap();
-    fs::write(home.join("config.toml"), "model = \"m\"\ndeveloper_instructions = \"Mine.\"\n").unwrap();
-    assert_eq!(told(&mut s), None, "the owner's own developer instructions are not replaced");
+    fs::write(
+        home.join("config.toml"),
+        "model = \"m\"\ndeveloper_instructions = \"Mine.\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        told(&mut s),
+        None,
+        "the owner's own developer instructions are not replaced"
+    );
     let argv = |s: &mut Session, task: &str| -> String {
         let id = s.launch_agent(agent("claude"), false, task).unwrap();
         assert_eq!(wait(s, id), Status::Done);
         fs::read_to_string(format!("{}.argv", claude.display())).unwrap()
     };
-    assert!(argv(&mut s, "the task").lines().any(|a| a == "--disable-slash-commands"));
-    assert!(!argv(&mut s, "/compact").lines().any(|a| a == "--disable-slash-commands"), "/compact is a command");
+    assert!(
+        argv(&mut s, "the task")
+            .lines()
+            .any(|a| a == "--disable-slash-commands")
+    );
+    assert!(
+        !argv(&mut s, "/compact")
+            .lines()
+            .any(|a| a == "--disable-slash-commands"),
+        "/compact is a command"
+    );
 }
 
 /// Every Claude turn runs with a 100k auto-compact window, so a long conversation is compacted by Claude itself
@@ -657,30 +1034,63 @@ fn codex_is_told_it_is_in_ringo_and_compact_keeps_claudes_commands() {
 fn claude_turns_suppress_native_compaction_and_carry_the_owners_rules() {
     let r = repo("compact-rules");
     fs::write(r.join("AGENTS.md"), "Project rule.\n").unwrap();
-    let claude = fake(&root(), "claude-rules", "#!/bin/sh\nprintf '%s|%s' \"$DISABLE_AUTO_COMPACT\" \"$CLAUDE_CODE_AUTO_COMPACT_WINDOW\" > \"$0.window\"\n\
+    let claude = fake(
+        &root(),
+        "claude-rules",
+        "#!/bin/sh\nprintf '%s|%s' \"$DISABLE_AUTO_COMPACT\" \"$CLAUDE_CODE_AUTO_COMPACT_WINDOW\" > \"$0.window\"\n\
         rm -f \"$0.appended\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = --append-system-prompt-file ] && cat \"$2\" > \"$0.appended\"; shift; done\n\
         head -n 1 > /dev/null\n\
         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-r\",\"apiKeySource\":\"none\"}'\n\
-        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n");
+        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n",
+    );
     let mut s = Session::with_state(&r, &root().join("state-compact-rules")).unwrap();
     s.programs.insert(agent("claude"), claude.clone());
     let run = |s: &mut Session| {
         let id = s.launch_agent(agent("claude"), false, "the task").unwrap();
         assert_eq!(wait(s, id), Status::Done);
-        (fs::read_to_string(claude.with_extension("window")).unwrap(),
-         fs::read_to_string(claude.with_extension("appended")).unwrap_or_default())
+        (
+            fs::read_to_string(claude.with_extension("window")).unwrap(),
+            fs::read_to_string(claude.with_extension("appended")).unwrap_or_default(),
+        )
     };
     // Ringo suppresses Claude's native auto-compactor unless the owner opted in via env
-    let expected_env = match (std::env::var("DISABLE_AUTO_COMPACT").ok(), std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW").ok()) {
+    let expected_env = match (
+        std::env::var("DISABLE_AUTO_COMPACT").ok(),
+        std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW").ok(),
+    ) {
         (Some(d), Some(w)) => format!("{d}|{w}"),
         (Some(d), None) => format!("{d}|"),
         (None, Some(w)) => format!("|{w}"),
         (None, None) => "1|".to_string(),
     };
-    assert_eq!(run(&mut s), (expected_env.clone(), "Project rule.\n".to_string()), "new turn");
-    assert_eq!(run(&mut s), (expected_env, "Project rule.\n".to_string()), "resumed turn suppresses native auto-compact");
+    assert_eq!(
+        run(&mut s),
+        (expected_env.clone(), "Project rule.\n".to_string()),
+        "new turn"
+    );
+    assert_eq!(
+        run(&mut s),
+        (expected_env.clone(), "Project rule.\n".to_string()),
+        "resumed turn suppresses native auto-compact"
+    );
+    // a window chosen with /compaction is Claude's own instead, unless the owner set either variable themselves
+    s.set_compaction(ringo_cli::context_policy::Compaction::Window(400_000));
+    let owners = std::env::var_os("DISABLE_AUTO_COMPACT").is_some()
+        || std::env::var_os("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_some();
+    let windowed = if owners {
+        expected_env.clone()
+    } else {
+        "|400000".to_string()
+    };
+    assert_eq!(run(&mut s).0, windowed, "the chosen window");
+    s.set_compaction(ringo_cli::context_policy::Compaction::Adaptive);
+    assert_eq!(run(&mut s).0, expected_env, "adaptive again");
     fs::write(s.rules_path(), "My rule.\n\n").unwrap();
-    assert_eq!(run(&mut s).1, "My rule.\n\nProject rule.\n", "the owner's rules first, then the project's");
+    assert_eq!(
+        run(&mut s).1,
+        "My rule.\n\nProject rule.\n",
+        "the owner's rules first, then the project's"
+    );
     fs::remove_file(r.join("AGENTS.md")).unwrap();
     assert_eq!(run(&mut s).1, "My rule.\n\n", "rules alone");
     fs::write(s.rules_path(), "  \n").unwrap();
@@ -690,7 +1100,10 @@ fn claude_turns_suppress_native_compaction_and_carry_the_owners_rules() {
     fs::write(r.join("CLAUDE.md"), b"Projet \xe9t\xe9.\n").unwrap();
     let id = s.launch_agent(agent("claude"), false, "the task").unwrap();
     assert_eq!(wait(&mut s, id), Status::Done, "the turn runs");
-    assert_eq!(fs::read(claude.with_extension("appended")).unwrap(), b"R\xe9gle.\n\nProjet \xe9t\xe9.\n");
+    assert_eq!(
+        fs::read(claude.with_extension("appended")).unwrap(),
+        b"R\xe9gle.\n\nProjet \xe9t\xe9.\n"
+    );
 }
 
 /// agy (verified with 1.5.8): the prompt on stdin as one stream-json message, stream-json out, session-only
@@ -704,46 +1117,84 @@ fn claude_turns_suppress_native_compaction_and_carry_the_owners_rules() {
 fn agy_turns_and_their_permissions() {
     let r = repo("agy");
     const RECORD: &str = "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\ncat > \"$0.stdin\"\n";
-    let agy = fake(&root(), "agy", &format!("#!/bin/sh\n{RECORD}\
+    let agy = fake(
+        &root(),
+        "agy",
+        &format!(
+            "#!/bin/sh\n{RECORD}\
         echo '{{\"event\":\"init\",\"conversation_id\":\"c-1\",\"init\":{{\"cwd\":\"x\"}}}}'\n\
         if [ -e \"$0.fail\" ]; then rm \"$0.fail\"; echo '{{\"event\":\"result\",\"result\":{{\"status\":\"ERROR\",\"response\":\"\",\"error\":\"invalid model selection\",\"usage\":{{}}}}}}'; exit 0; fi\n\
         case \" $* \" in *' --conversation '*) k=$(($(cat \"$0.k\") + 1)); echo $k > \"$0.k\" ;; *) k=1; [ -e \"$0.k\" ] || echo 1 > \"$0.k\" ;; esac\n\
-        echo \"{{\\\"event\\\":\\\"result\\\",\\\"result\\\":{{\\\"status\\\":\\\"SUCCESS\\\",\\\"response\\\":\\\"done\\\",\\\"usage\\\":{{\\\"input_tokens\\\":$((7*k)),\\\"output_tokens\\\":$((2*k))}}}}}}\"\n"));
+        echo \"{{\\\"event\\\":\\\"result\\\",\\\"result\\\":{{\\\"status\\\":\\\"SUCCESS\\\",\\\"response\\\":\\\"done\\\",\\\"usage\\\":{{\\\"input_tokens\\\":$((7*k)),\\\"output_tokens\\\":$((2*k))}}}}}}\"\n"
+        ),
+    );
     let mut s = session(&r, agent("agy"), &agy);
     let turn = |s: &mut Session, write: bool| -> Vec<String> {
         let id = s.launch_agent(agent("agy"), write, r#"-x the "task""#).unwrap();
         let dir = s.job(id).unwrap().dir.display().to_string();
         assert_eq!(wait(s, id), Status::Done);
         assert_eq!(s.job(id).unwrap().tokens.total(), 9);
-        assert_eq!(fs::read_to_string(format!("{}.stdin", agy.display())).unwrap(),
-                   "{\"event\":\"user\",\"message\":{\"content\":\"-x the \\\"task\\\"\"}}\n");
-        fs::read_to_string(format!("{}.argv", agy.display())).unwrap().lines().map(str::to_string).collect::<Vec<_>>()
-            .into_iter().map(|a| a.replace(&dir, "JOB-DIR")).collect()
+        assert_eq!(
+            fs::read_to_string(format!("{}.stdin", agy.display())).unwrap(),
+            "{\"event\":\"user\",\"message\":{\"content\":\"-x the \\\"task\\\"\"}}\n"
+        );
+        fs::read_to_string(format!("{}.argv", agy.display()))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|a| a.replace(&dir, "JOB-DIR"))
+            .collect()
     };
-    let head = ["--input-format", "stream-json", "--output-format", "stream-json", "--settings"];
+    let head = [
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--settings",
+    ];
     let read = r#"{"permissions":{"deny":["write_file(*)","command(*)","unsandboxed(*)","mcp(*)","execute_url(*)"]}}"#;
     let edits = r#"{"permissions":{"allow":["write_file(*)","command(*)"],"deny":["unsandboxed(*)","execute_url(*)","mcp(*)"]}}"#;
     let auto = r#"{"permissions":{"allow":["write_file(*)","command(*)","mcp(*)"],"deny":["unsandboxed(*)","execute_url(*)"]}}"#;
-    assert_eq!(turn(&mut s, false), [&head[..], &[edits]].concat(), "ask mode edits here, without the owner's MCP servers: agy cannot ask");
-    assert_eq!(turn(&mut s, false), [&head[..], &[edits, "--conversation", "c-1"]].concat());
+    assert_eq!(
+        turn(&mut s, false),
+        [&head[..], &[edits]].concat(),
+        "ask mode edits here, without the owner's MCP servers: agy cannot ask"
+    );
+    assert_eq!(
+        turn(&mut s, false),
+        [&head[..], &[edits, "--conversation", "c-1"]].concat()
+    );
     assert_eq!(turn(&mut s, true), [&head[..], &[edits]].concat());
     s.mode = Mode::Auto;
-    assert_eq!(turn(&mut s, false), [&head[..], &[auto, "--conversation", "c-1"]].concat(),
-               "auto mode adds the owner's MCP servers");
+    assert_eq!(
+        turn(&mut s, false),
+        [&head[..], &[auto, "--conversation", "c-1"]].concat(),
+        "auto mode adds the owner's MCP servers"
+    );
     s.mode = Mode::Read;
-    assert_eq!(turn(&mut s, false),
-               [&head[..], &[read, "--add-dir", "JOB-DIR", "--conversation", "c-1"]].concat(),
-               "read mode denies every tool, and its workspace gains the job's folder");
+    assert_eq!(
+        turn(&mut s, false),
+        [&head[..], &[read, "--add-dir", "JOB-DIR", "--conversation", "c-1"]].concat(),
+        "read mode denies every tool, and its workspace gains the job's folder"
+    );
     s.mode = Mode::Ask;
     // A failed resumed turn reports no usage; the running total it leaves is still the last one reported.
     fs::write(format!("{}.fail", agy.display()), "").unwrap();
     let failed = s.launch_agent(agent("agy"), false, "again").unwrap();
     // the reason is in `error`, the response empty: it is what the owner and the other agents hear
-    assert!(matches!(wait(&mut s, failed), Status::Failed(why) if why == "agy ended with ERROR: invalid model selection"));
+    assert!(
+        matches!(wait(&mut s, failed), Status::Failed(why) if why == "agy ended with ERROR: invalid model selection")
+    );
     assert_eq!(s.job(failed).unwrap().tokens.total(), 0);
     let next = s.launch_agent(agent("agy"), false, "and now?").unwrap();
     assert_eq!(wait(&mut s, next), Status::Done);
-    assert_eq!(s.job(next).unwrap().tokens.total(), 9, "36 so far, 27 at the last report");
+    assert_eq!(
+        s.job(next).unwrap().tokens.total(),
+        9,
+        "36 so far, 27 at the last report"
+    );
 }
 
 /// An agy turn whose own reports pass 200k tokens is warned in its log, with /kill named — a running agy turn
@@ -754,13 +1205,19 @@ fn an_agy_turn_past_200k_tokens_is_warned_in_its_log_at_each_doubling() {
     let r = repo("agy-warn");
     const RECORD: &str = "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\ncat > \"$0.stdin\"\n";
     let step = |i: usize, input: u64| {
-        format!(r#"echo '{{"event":"step_update","step_update":{{"conversation_id":"c-1","step_index":{i},"state":"DONE","step_type":"agent_response","usage":{{"input_tokens":{input},"output_tokens":10}}}}}}'"#)
+        format!(
+            r#"echo '{{"event":"step_update","step_update":{{"conversation_id":"c-1","step_index":{i},"state":"DONE","step_type":"agent_response","usage":{{"input_tokens":{input},"output_tokens":10}}}}}}'"#
+        )
     };
     let script = format!(
         "#!/bin/sh\n{RECORD}{}\n{}\n{}\n{}\n{}\n{}\n",
         r#"echo '{"event":"init","conversation_id":"c-1","init":{"cwd":"x"}}'"#,
-        step(1, 150_000), step(2, 100_000), step(3, 200_000), step(4, 150_000),
-        r#"echo '{"event":"result","result":{"status":"SUCCESS","response":"done","usage":{"input_tokens":600000,"output_tokens":40}}}'"#);
+        step(1, 150_000),
+        step(2, 100_000),
+        step(3, 200_000),
+        step(4, 150_000),
+        r#"echo '{"event":"result","result":{"status":"SUCCESS","response":"done","usage":{"input_tokens":600000,"output_tokens":40}}}'"#
+    );
     let agy = fake(&root(), "agy-warn", &script);
     let mut s = session(&r, agent("agy"), &agy);
     let id = s.launch_agent(agent("agy"), false, "go").unwrap();
@@ -768,20 +1225,40 @@ fn an_agy_turn_past_200k_tokens_is_warned_in_its_log_at_each_doubling() {
     let job = s.job(id).unwrap();
     assert_eq!(job.tokens.total(), 600_040, "the final count is the turn's own");
     let warns: Vec<&String> = job.log.iter().filter(|l| l.contains("tokens so far")).collect();
-    assert_eq!(warns.len(), 2, "one at 250k, one at 450k, none at 600k (the next is at 800k): {:?}", job.log);
-    assert!(warns[0].contains("agy") && warns[0].contains("250.0k") && warns[0].contains("/kill")
-            && warns[0].contains("next warning is at 400.0k"), "{}", warns[0]);
-    assert!(warns[1].contains("450.0k") && warns[1].contains("next warning is at 800.0k"), "{}", warns[1]);
+    assert_eq!(
+        warns.len(),
+        2,
+        "one at 250k, one at 450k, none at 600k (the next is at 800k): {:?}",
+        job.log
+    );
+    assert!(
+        warns[0].contains("agy")
+            && warns[0].contains("250.0k")
+            && warns[0].contains("/kill")
+            && warns[0].contains("next warning is at 400.0k"),
+        "{}",
+        warns[0]
+    );
+    assert!(
+        warns[1].contains("450.0k") && warns[1].contains("next warning is at 800.0k"),
+        "{}",
+        warns[1]
+    );
     // a turn whose reports stay below the line is not warned
     let quiet = format!(
         "#!/bin/sh\n{RECORD}{}\n{}\n",
         r#"echo '{"event":"init","conversation_id":"c-1","init":{"cwd":"x"}}'"#,
-        r#"echo '{"event":"result","result":{"status":"SUCCESS","response":"done","usage":{"input_tokens":150000,"output_tokens":10}}}'"#);
+        r#"echo '{"event":"result","result":{"status":"SUCCESS","response":"done","usage":{"input_tokens":150000,"output_tokens":10}}}'"#
+    );
     let agy = fake(&root(), "agy-quiet", &quiet);
     let mut s = session(&r, agent("agy"), &agy);
     let id = s.launch_agent(agent("agy"), false, "go").unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
-    assert!(!s.job(id).unwrap().log.iter().any(|l| l.contains("tokens so far")), "{:?}", s.job(id).unwrap().log);
+    assert!(
+        !s.job(id).unwrap().log.iter().any(|l| l.contains("tokens so far")),
+        "{:?}",
+        s.job(id).unwrap().log
+    );
 }
 
 /// A codex turn whose thread usage passes 200k tokens is warned in its log, with /kill named — a running codex turn
@@ -791,30 +1268,57 @@ fn an_agy_turn_past_200k_tokens_is_warned_in_its_log_at_each_doubling() {
 #[test]
 fn a_codex_turn_past_200k_tokens_is_warned_in_its_log_at_each_doubling() {
     let r = repo("codex-warn");
-    let upd = |input: u64, cached: u64, out: u64| format!(r#"echo '{{"method":"thread/tokenUsage/updated","params":{{"threadId":"t-1","tokenUsage":{{"total":{{"inputTokens":{input},"cachedInputTokens":{cached},"outputTokens":{out}}}}}}}}}'"#);
-    let events = format!("{}\n{}\n{}\n{}\n{}\n{}",
+    let upd = |input: u64, cached: u64, out: u64| {
+        format!(
+            r#"echo '{{"method":"thread/tokenUsage/updated","params":{{"threadId":"t-1","tokenUsage":{{"total":{{"inputTokens":{input},"cachedInputTokens":{cached},"outputTokens":{out}}}}}}}}}'"#
+        )
+    };
+    let events = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
         upd(150_000, 100_000, 500),
         upd(280_000, 200_000, 1_000),
         upd(460_000, 400_000, 2_000),
         upd(700_000, 650_000, 3_000),
         r#"echo '{"method":"item/completed","params":{"threadId":"t-1","item":{"type":"agentMessage","text":"done"}}}'"#,
-        r#"echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"status":"completed"}}}'"#);
+        r#"echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"status":"completed"}}}'"#
+    );
     let codex = fake(&root(), "codex-warn", &codex_script("", &events));
     let mut s = session(&r, agent("codex"), &codex);
     let id = s.launch_agent(agent("codex"), false, "go").unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
     let job = s.job(id).unwrap();
-    assert_eq!(job.tokens.total(), 703_000, "the final count is the thread's total, the turn's own here");
+    assert_eq!(
+        job.tokens.total(),
+        703_000,
+        "the final count is the thread's total, the turn's own here"
+    );
     let warns: Vec<&String> = job.log.iter().filter(|l| l.contains("tokens so far")).collect();
-    assert_eq!(warns.len(), 2, "one at 281.0k, one at 462.0k, none at 703.0k: {:?}", job.log);
-    assert!(warns[0].contains("codex") && warns[0].contains("281.0k") && warns[0].contains("/kill 1"), "{}", warns[0]);
+    assert_eq!(
+        warns.len(),
+        2,
+        "one at 281.0k, one at 462.0k, none at 703.0k: {:?}",
+        job.log
+    );
+    assert!(
+        warns[0].contains("codex") && warns[0].contains("281.0k") && warns[0].contains("/kill 1"),
+        "{}",
+        warns[0]
+    );
     assert!(warns[1].contains("462.0k"), "{}", warns[1]);
     // a turn whose usage stays below the line is not warned
-    let codex = fake(&root(), "codex-quiet", &codex_script("", &codex_done("done", (150_000, 100_000, 500))));
+    let codex = fake(
+        &root(),
+        "codex-quiet",
+        &codex_script("", &codex_done("done", (150_000, 100_000, 500))),
+    );
     let mut s = session(&r, agent("codex"), &codex);
     let id = s.launch_agent(agent("codex"), false, "go").unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
-    assert!(!s.job(id).unwrap().log.iter().any(|l| l.contains("tokens so far")), "{:?}", s.job(id).unwrap().log);
+    assert!(
+        !s.job(id).unwrap().log.iter().any(|l| l.contains("tokens so far")),
+        "{:?}",
+        s.job(id).unwrap().log
+    );
 }
 
 /// A claude turn whose own messages pass 200k tokens is warned in its log, with /kill named — claude's calls each
@@ -824,13 +1328,19 @@ fn a_codex_turn_past_200k_tokens_is_warned_in_its_log_at_each_doubling() {
 fn a_claude_turn_past_200k_tokens_is_warned_in_its_log_at_each_doubling() {
     let r = repo("claude-warn");
     const RECORD: &str = "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\nhead -n 1 > \"$0.stdin\"\n";
-    let msg = |id: &str, input: u64, cached: u64| format!(r#"echo '{{"type":"assistant","message":{{"id":"{id}","content":[{{"type":"text","text":"working"}}],"usage":{{"input_tokens":{input},"cache_read_input_tokens":{cached},"output_tokens":10}}}}}}'"#);
-    let script = format!("#!/bin/sh\n{RECORD}{}\n{}\n{}\n{}\n{}\n",
+    let msg = |id: &str, input: u64, cached: u64| {
+        format!(
+            r#"echo '{{"type":"assistant","message":{{"id":"{id}","content":[{{"type":"text","text":"working"}}],"usage":{{"input_tokens":{input},"cache_read_input_tokens":{cached},"output_tokens":10}}}}}}'"#
+        )
+    };
+    let script = format!(
+        "#!/bin/sh\n{RECORD}{}\n{}\n{}\n{}\n{}\n",
         r#"echo '{"type":"system","subtype":"init","session_id":"s-1","apiKeySource":"none"}'"#,
         msg("a1", 150_000, 100_000),
         msg("a2", 150_000, 250_000),
         msg("a3", 50_000, 50_000),
-        r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"input_tokens":350000,"cache_read_input_tokens":400000,"output_tokens":30}}'"#);
+        r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"input_tokens":350000,"cache_read_input_tokens":400000,"output_tokens":30}}'"#
+    );
     let claude = fake(&root(), "claude-warn", &script);
     let mut s = session(&r, agent("codex"), &claude);
     s.programs.insert(agent("claude"), claude.clone());
@@ -839,20 +1349,35 @@ fn a_claude_turn_past_200k_tokens_is_warned_in_its_log_at_each_doubling() {
     let job = s.job(id).unwrap();
     assert_eq!(job.tokens.total(), 750_030, "the final count is the turn's own");
     let warns: Vec<&String> = job.log.iter().filter(|l| l.contains("tokens so far")).collect();
-    assert_eq!(warns.len(), 2, "one at 250.0k, one at 650.0k, none at 750.0k: {:?}", job.log);
-    assert!(warns[0].contains("claude") && warns[0].contains("250.0k") && warns[0].contains("/kill 1"), "{}", warns[0]);
+    assert_eq!(
+        warns.len(),
+        2,
+        "one at 250.0k, one at 650.0k, none at 750.0k: {:?}",
+        job.log
+    );
+    assert!(
+        warns[0].contains("claude") && warns[0].contains("250.0k") && warns[0].contains("/kill 1"),
+        "{}",
+        warns[0]
+    );
     assert!(warns[1].contains("650.0k"), "{}", warns[1]);
     // a turn whose messages stay below the line is not warned
-    let quiet = format!("#!/bin/sh\n{RECORD}{}\n{}\n{}\n",
+    let quiet = format!(
+        "#!/bin/sh\n{RECORD}{}\n{}\n{}\n",
         r#"echo '{"type":"system","subtype":"init","session_id":"s-1","apiKeySource":"none"}'"#,
         msg("a1", 100_000, 50_000),
-        r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"input_tokens":100000,"cache_read_input_tokens":50000,"output_tokens":10}}'"#);
+        r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"input_tokens":100000,"cache_read_input_tokens":50000,"output_tokens":10}}'"#
+    );
     let claude = fake(&root(), "claude-quiet", &quiet);
     let mut s = session(&r, agent("codex"), &claude);
     s.programs.insert(agent("claude"), claude.clone());
     let id = s.launch_agent(agent("claude"), false, "go").unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
-    assert!(!s.job(id).unwrap().log.iter().any(|l| l.contains("tokens so far")), "{:?}", s.job(id).unwrap().log);
+    assert!(
+        !s.job(id).unwrap().log.iter().any(|l| l.contains("tokens so far")),
+        "{:?}",
+        s.job(id).unwrap().log
+    );
 }
 
 /// An agent the owner adds: kept in agents.json beside the set-up list, run with its own command line (the prompt
@@ -862,32 +1387,70 @@ fn an_agent_the_owner_adds() {
     let state = root().join("custom-state");
     let _ = fs::remove_dir_all(&state);
     fs::create_dir_all(&state).unwrap();
-    fs::write(state.join("agents.json"), r#"{"agents":["codex"],"custom":[{"name":"bad name!"}]}"#).unwrap();
-    assert_eq!(ringo_cli::load_custom_agents(&state).len(), 1, "an entry that cannot run is reported, not loaded");
-    assert!(ringo_cli::add_custom_agent(&state, serde_json::json!({"name": "codex"})).is_err(), "a built-in name is taken");
-    assert!(ringo_cli::add_custom_agent(&state, serde_json::json!({"name": "toolr", "read": true})).is_err(),
-            "a plain agent cannot claim a read-only mode");
-    let added = ringo_cli::add_custom_agent(&state, serde_json::json!({"name": "mytool", "args": ["run", "--in", "{cwd}"]})).unwrap();
+    fs::write(
+        state.join("agents.json"),
+        r#"{"agents":["codex"],"custom":[{"name":"bad name!"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        ringo_cli::load_custom_agents(&state).len(),
+        1,
+        "an entry that cannot run is reported, not loaded"
+    );
+    assert!(
+        ringo_cli::add_custom_agent(&state, serde_json::json!({"name": "codex"})).is_err(),
+        "a built-in name is taken"
+    );
+    assert!(
+        ringo_cli::add_custom_agent(&state, serde_json::json!({"name": "toolr", "read": true})).is_err(),
+        "a plain agent cannot claim a read-only mode"
+    );
+    let added = ringo_cli::add_custom_agent(
+        &state,
+        serde_json::json!({"name": "mytool", "args": ["run", "--in", "{cwd}"]}),
+    )
+    .unwrap();
     assert_eq!(Agent::from_name("mytool"), Some(added));
-    let file: serde_json::Value = serde_json::from_str(&fs::read_to_string(state.join("agents.json")).unwrap()).unwrap();
+    let file: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(state.join("agents.json")).unwrap()).unwrap();
     assert_eq!(file["agents"], serde_json::json!(["codex"]), "the set-up list is kept");
     assert_eq!(file["custom"][1]["name"], "mytool");
-    assert!(ringo_cli::load_custom_agents(&state).len() == 1, "loading again changes nothing but the bad entry");
+    assert!(
+        ringo_cli::load_custom_agents(&state).len() == 1,
+        "loading again changes nothing but the bad entry"
+    );
 
     let r = repo("custom");
-    let tool = fake(&root(), "mytool", "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
-        cat > \"$0.stdin\"\necho done\n");
+    let tool = fake(
+        &root(),
+        "mytool",
+        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+        cat > \"$0.stdin\"\necho done\n",
+    );
     let mut s = session(&r, added, &tool);
-    assert!(s.launch_agent(added, false, "x").unwrap_err().contains("only in its own copy"));
+    assert!(
+        s.launch_agent(added, false, "x")
+            .unwrap_err()
+            .contains("only in its own copy")
+    );
     let id = s.launch_agent(added, true, "fix {cwd} please").unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
     let job = s.job(id).unwrap();
     assert!(job.unchanged, "a write job that changed nothing says so");
-    let wt = job.worktree.clone().expect("and keeps its worktree, for /drop: an ignored file is not in the diff");
+    let wt = job
+        .worktree
+        .clone()
+        .expect("and keeps its worktree, for /drop: an ignored file is not in the diff");
     assert_eq!(s.diff(id), Ok(String::new()));
     let argv = fs::read_to_string(format!("{}.argv", tool.display())).unwrap();
-    assert_eq!(argv.lines().collect::<Vec<_>>(), ["run", "--in", &*wt.to_string_lossy()]);
-    assert_eq!(fs::read_to_string(format!("{}.stdin", tool.display())).unwrap(), "fix {cwd} please");
+    assert_eq!(
+        argv.lines().collect::<Vec<_>>(),
+        ["run", "--in", &*wt.to_string_lossy()]
+    );
+    assert_eq!(
+        fs::read_to_string(format!("{}.stdin", tool.display())).unwrap(),
+        "fix {cwd} please"
+    );
 }
 
 /// Claude's permission requests, with Claude Code 2.1.316's shape (`control_request` / `can_use_tool` with
@@ -919,8 +1482,11 @@ fn wait_for_ask(s: &mut Session) -> usize {
 }
 
 fn answers(program: &Path) -> Vec<serde_json::Value> {
-    fs::read_to_string(format!("{}.answers", program.display())).unwrap().lines()
-        .map(|l| serde_json::from_str(l).unwrap_or_else(|_| panic!("not an answer: {l}"))).collect()
+    fs::read_to_string(format!("{}.answers", program.display()))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|_| panic!("not an answer: {l}")))
+        .collect()
 }
 
 #[test]
@@ -932,25 +1498,60 @@ fn ask_mode_sends_each_permission_request_to_the_owner() {
     let id = s.launch_agent(agent("claude"), true, "open a PR with the fix").unwrap();
     assert_eq!(wait_for_ask(&mut s), id);
     let (_, p) = s.pending().unwrap();
-    assert_eq!(p.what, "Bash gh pr create --fill\nrm -rf build", "every line of the command is shown");
+    assert_eq!(
+        p.what, "Bash gh pr create --fill\nrm -rf build",
+        "every line of the command is shown"
+    );
     assert_eq!(p.rule, "Bash(gh pr create:*)");
     assert_eq!(s.job(id).unwrap().activity, "waiting for you: Bash gh pr create --fill");
     let log: Vec<&String> = s.job(id).unwrap().log.iter().collect();
-    assert!(log.windows(2).any(|w| w[0] == "asks before it acts: Bash gh pr create --fill" && w[1] == "rm -rf build"),
-            "the whole request is in the job's log: {log:?}");
-    assert!(s.decide(id, Decision::Session).unwrap().starts_with("you allowed for this session"));
+    assert!(
+        log.windows(2)
+            .any(|w| w[0] == "asks before it acts: Bash gh pr create --fill" && w[1] == "rm -rf build"),
+        "the whole request is in the job's log: {log:?}"
+    );
+    assert!(
+        s.decide(id, Decision::Session)
+            .unwrap()
+            .starts_with("you allowed for this session")
+    );
     assert_eq!(wait(&mut s, id), Status::Done);
     let a = answers(&claude);
     assert_eq!(a.len(), 3, "the result closed stdin: {a:?}");
-    assert_eq!((a[0]["response"]["request_id"].as_str(), a[0]["response"]["response"]["behavior"].as_str()),
-               (Some("r1"), Some("allow")));
-    assert_eq!(a[0]["response"]["response"]["updatedInput"]["command"], "gh pr create --fill\nrm -rf build");
-    assert_eq!((a[1]["response"]["request_id"].as_str(), a[1]["response"]["response"]["behavior"].as_str()),
-               (Some("r2"), Some("allow")), "the same rule, allowed for the session, is not asked again");
-    assert_eq!((a[2]["response"]["request_id"].as_str(), a[2]["response"]["subtype"].as_str()), (Some("r3"), Some("error")));
+    assert_eq!(
+        (
+            a[0]["response"]["request_id"].as_str(),
+            a[0]["response"]["response"]["behavior"].as_str()
+        ),
+        (Some("r1"), Some("allow"))
+    );
+    assert_eq!(
+        a[0]["response"]["response"]["updatedInput"]["command"],
+        "gh pr create --fill\nrm -rf build"
+    );
+    assert_eq!(
+        (
+            a[1]["response"]["request_id"].as_str(),
+            a[1]["response"]["response"]["behavior"].as_str()
+        ),
+        (Some("r2"), Some("allow")),
+        "the same rule, allowed for the session, is not asked again"
+    );
+    assert_eq!(
+        (
+            a[2]["response"]["request_id"].as_str(),
+            a[2]["response"]["subtype"].as_str()
+        ),
+        (Some("r3"), Some("error"))
+    );
     let log = fs::read_to_string(s.dir.join("actions.jsonl")).unwrap();
     assert_eq!(log.lines().count(), 2, "{log}");
-    assert!(log.lines().nth(1).unwrap().contains("\"answer\":\"allowed (this session)\""));
+    assert!(
+        log.lines()
+            .nth(1)
+            .unwrap()
+            .contains("\"answer\":\"allowed (this session)\"")
+    );
     // A later turn starts with the rule allowed, so its same requests never reach the owner.
     let next = s.launch_agent(agent("claude"), true, "and another").unwrap();
     assert_eq!(wait(&mut s, next), Status::Done);
@@ -975,18 +1576,30 @@ fn ask_mode_sends_each_permission_request_to_the_owner() {
 #[test]
 fn a_follow_up_keeps_the_connectors_the_turn_before_used() {
     let r = repo("connector-follow-up");
-    let claude = fake(&root(), "claude-follow-up", "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+    let claude = fake(
+        &root(),
+        "claude-follow-up",
+        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
         line=$(head -n 1)\nprintf '%s' \"$line\" > \"$0.stdin\"\n\
         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-f\",\"apiKeySource\":\"none\"}'\n\
         case \"$line\" in *ClickUp*) echo '{\"type\":\"assistant\",\"message\":{\"id\":\"a1\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"mcp__claude_ai_ClickUp__clickup_filter_tasks\",\"input\":{}}]},\"parent_tool_use_id\":null}';; esac\n\
-        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n");
+        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n",
+    );
     let mut s = session(&r, agent("claude"), &claude);
     let turn = |s: &mut Session, write: bool, task: &str| -> bool {
         let id = s.launch_agent(agent("claude"), write, task).unwrap();
         assert_eq!(wait(s, id), Status::Done);
-        let narrow = fs::read_to_string(format!("{}.stdin", claude.display())).unwrap().contains("(Ringo: this reaches a connector");
-        let safe = fs::read_to_string(format!("{}.argv", claude.display())).unwrap().lines().any(|a| a == "--safe-mode");
-        assert_eq!(narrow, !safe, "a turn with the connectors is asked to keep them narrow, and only such a turn");
+        let narrow = fs::read_to_string(format!("{}.stdin", claude.display()))
+            .unwrap()
+            .contains("(Ringo: this reaches a connector");
+        let safe = fs::read_to_string(format!("{}.argv", claude.display()))
+            .unwrap()
+            .lines()
+            .any(|a| a == "--safe-mode");
+        assert_eq!(
+            narrow, !safe,
+            "a turn with the connectors is asked to keep them narrow, and only such a turn"
+        );
         safe
     };
     let safe = |s: &mut Session, task: &str| turn(s, false, task);
@@ -995,15 +1608,29 @@ fn a_follow_up_keeps_the_connectors_the_turn_before_used() {
     let kept = s.keep(None).unwrap();
     let mut next = session(&r, agent("claude"), &claude);
     next.go_on(&kept).unwrap();
-    assert!(!safe(&mut next, "and the overdue ones?"), "the turn before the resume called one");
+    assert!(
+        !safe(&mut next, "and the overdue ones?"),
+        "the turn before the resume called one"
+    );
     let mut cleared = session(&r, agent("claude"), &claude);
     cleared.go_on(&kept).unwrap();
     cleared.forget();
-    assert!(safe(&mut cleared, "and the overdue ones?"), "/clear: a new conversation, with no turn before");
-    assert!(turn(&mut s, true, "fix the parser") && turn(&mut s, true, "fix the parser"),
-            "an @claude! turn starts fresh in its own copy: it continues no conversation");
-    assert!(!safe(&mut s, "and the overdue ones?"), "the conversation's turn before called one");
-    assert!(safe(&mut s, "now fix the parser"), "the turn before had them but called none");
+    assert!(
+        safe(&mut cleared, "and the overdue ones?"),
+        "/clear: a new conversation, with no turn before"
+    );
+    assert!(
+        turn(&mut s, true, "fix the parser") && turn(&mut s, true, "fix the parser"),
+        "an @claude! turn starts fresh in its own copy: it continues no conversation"
+    );
+    assert!(
+        !safe(&mut s, "and the overdue ones?"),
+        "the conversation's turn before called one"
+    );
+    assert!(
+        safe(&mut s, "now fix the parser"),
+        "the turn before had them but called none"
+    );
     assert!(safe(&mut s, "and its tests"));
 }
 
@@ -1011,10 +1638,20 @@ fn a_follow_up_keeps_the_connectors_the_turn_before_used() {
 fn modes_change_what_each_agent_may_do() {
     let r = repo("modes");
     const RECORD: &str = "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\nenv > \"$0.env\"\n";
-    let claude = fake(&root(), "claude-modes", &format!("#!/bin/sh\n{RECORD}head -n 1 >/dev/null\n\
+    let claude = fake(
+        &root(),
+        "claude-modes",
+        &format!(
+            "#!/bin/sh\n{RECORD}head -n 1 >/dev/null\n\
         echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-m\",\"apiKeySource\":\"none\"}}'\n\
-        echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n"));
-    let codex = fake(&root(), "codex-modes", &codex_script("", &codex_done("done", (1, 0, 1))));
+        echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n"
+        ),
+    );
+    let codex = fake(
+        &root(),
+        "codex-modes",
+        &codex_script("", &codex_done("done", (1, 0, 1))),
+    );
     let mut s = session(&r, agent("claude"), &claude);
     s.programs.insert(agent("codex"), codex.clone());
     let read = |p: &Path, ext: &str| fs::read_to_string(format!("{}.{ext}", p.display())).unwrap();
@@ -1027,46 +1664,123 @@ fn modes_change_what_each_agent_may_do() {
     s.mode = Mode::Auto;
     turn(&mut s, "claude", true, "fix the retry loop");
     let argv = read(&claude, "argv");
-    assert!(has(&argv, &["--safe-mode", "--permission-prompt-tool", "stdio", "--permission-mode", "auto"]), "{argv}");
-    let denied: Vec<&str> = argv.lines().skip_while(|a| *a != "--disallowed-tools").skip(1)
-        .take_while(|a| !a.starts_with("--")).collect();
-    assert!(!denied.contains(&"Bash") && !denied.contains(&"Edit") && denied.contains(&"AskUserQuestion")
-            && denied.contains(&"Workflow") && argv.contains("--settings"),
-            "a write turn edits and runs commands; only tools Ringo does not serve or that act outside the turn are \
-             denied, and the always-ask rules ride along: {argv}");
+    assert!(
+        has(
+            &argv,
+            &[
+                "--safe-mode",
+                "--permission-prompt-tool",
+                "stdio",
+                "--permission-mode",
+                "auto"
+            ]
+        ),
+        "{argv}"
+    );
+    let denied: Vec<&str> = argv
+        .lines()
+        .skip_while(|a| *a != "--disallowed-tools")
+        .skip(1)
+        .take_while(|a| !a.starts_with("--"))
+        .collect();
+    assert!(
+        !denied.contains(&"Bash")
+            && !denied.contains(&"Edit")
+            && denied.contains(&"AskUserQuestion")
+            && denied.contains(&"Workflow")
+            && argv.contains("--settings"),
+        "a write turn edits and runs commands; only tools Ringo does not serve or that act outside the turn are \
+             denied, and the always-ask rules ride along: {argv}"
+    );
     turn(&mut s, "codex", true, "fix the retry loop");
     let argv = read(&codex, "argv");
-    assert!(has(&argv, &["app-server", "-c", "sandbox_workspace_write.network_access=true"]), "{argv}");
+    assert!(
+        has(
+            &argv,
+            &["app-server", "-c", "sandbox_workspace_write.network_access=true"]
+        ),
+        "{argv}"
+    );
     let thread = threads(&codex).pop().unwrap();
-    assert_eq!((thread["params"]["sandbox"].as_str(), thread["params"]["approvalPolicy"].as_str(),
-                thread["params"]["approvalsReviewer"].as_str()), (Some("workspace-write"), Some("on-request"), Some("auto_review")),
-               "auto: Codex's own reviewer answers its approval requests, as --approve-for-me did");
-    assert!(argv.contains("features.plugins=false"), "no connector named: no plugins: {argv}");
+    assert_eq!(
+        (
+            thread["params"]["sandbox"].as_str(),
+            thread["params"]["approvalPolicy"].as_str(),
+            thread["params"]["approvalsReviewer"].as_str()
+        ),
+        (Some("workspace-write"), Some("on-request"), Some("auto_review")),
+        "auto: Codex's own reviewer answers its approval requests, as --approve-for-me did"
+    );
+    assert!(
+        argv.contains("features.plugins=false"),
+        "no connector named: no plugins: {argv}"
+    );
     turn(&mut s, "codex", true, "summarise my unread Gmail");
     let argv = read(&codex, "argv");
-    assert!(!argv.contains("features.plugins=false") && argv.contains("analytics.enabled=false"), "{argv}");
+    assert!(
+        !argv.contains("features.plugins=false") && argv.contains("analytics.enabled=false"),
+        "{argv}"
+    );
 
     // A task naming a connector gets the owner's connectors, without their CLAUDE.md, memory, skills or main agent.
     turn(&mut s, "claude", false, "what is in my Jira sprint?");
     let (argv, env) = (read(&claude, "argv"), read(&claude, "env"));
-    assert!(has(&argv, &["--agent", "claude", "--disable-slash-commands"]) && !argv.contains("--safe-mode"), "{argv}");
-    assert!(!has(&argv, &["--disallowed-tools", "Bash"]) && argv.contains("--disallowed-tools"),
-            "a turn in the owner's folder edits and runs commands as its mode allows: {argv}");
-    for var in ["CLAUDE_CODE_DISABLE_CLAUDE_MDS=1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1", "RINGO_CHILD=1"] {
+    assert!(
+        has(&argv, &["--agent", "claude", "--disable-slash-commands"]) && !argv.contains("--safe-mode"),
+        "{argv}"
+    );
+    assert!(
+        !has(&argv, &["--disallowed-tools", "Bash"]) && argv.contains("--disallowed-tools"),
+        "a turn in the owner's folder edits and runs commands as its mode allows: {argv}"
+    );
+    for var in [
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS=1",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1",
+        "RINGO_CHILD=1",
+    ] {
         assert!(env.lines().any(|l| l == var), "{var}");
     }
-    assert!(ringo_cli::names_connector("check the ClickUp board") && ringo_cli::names_connector("open my Google Drive"));
-    assert!(!ringo_cli::names_connector("fix the drive train module") && !ringo_cli::names_connector("refactor the email_parser"),
-            "words inside identifiers and other senses do not count");
+    assert!(
+        ringo_cli::names_connector("check the ClickUp board") && ringo_cli::names_connector("open my Google Drive")
+    );
+    assert!(
+        !ringo_cli::names_connector("fix the drive train module")
+            && !ringo_cli::names_connector("refactor the email_parser"),
+        "words inside identifiers and other senses do not count"
+    );
 
     s.mode = Mode::Read;
-    assert!(s.launch_agent(agent("claude"), true, "fix it").unwrap_err().contains("read mode"));
+    assert!(
+        s.launch_agent(agent("claude"), true, "fix it")
+            .unwrap_err()
+            .contains("read mode")
+    );
     turn(&mut s, "claude", false, "what is in my Jira sprint?");
     let argv = read(&claude, "argv");
-    assert!(has(&argv, &["--safe-mode", "--permission-prompts", "none", "--permission-mode", "default"]), "{argv}");
-    assert!(has(&argv, &["--disallowed-tools", "Bash", "Edit", "Write", "NotebookEdit"]) && !argv.contains("--settings"));
-    assert!(!argv.contains("AskUserQuestion"), "read mode has no permission host, so Claude adds no host tools");
-    assert_eq!((Mode::Ask.next(), Mode::Auto.next(), Mode::Read.next()), (Mode::Auto, Mode::Read, Mode::Ask));
+    assert!(
+        has(
+            &argv,
+            &[
+                "--safe-mode",
+                "--permission-prompts",
+                "none",
+                "--permission-mode",
+                "default"
+            ]
+        ),
+        "{argv}"
+    );
+    assert!(
+        has(&argv, &["--disallowed-tools", "Bash", "Edit", "Write", "NotebookEdit"]) && !argv.contains("--settings")
+    );
+    assert!(
+        !argv.contains("AskUserQuestion"),
+        "read mode has no permission host, so Claude adds no host tools"
+    );
+    assert_eq!(
+        (Mode::Ask.next(), Mode::Auto.next(), Mode::Read.next()),
+        (Mode::Auto, Mode::Read, Mode::Ask)
+    );
 }
 
 #[test]
@@ -1093,41 +1807,75 @@ fn a_task_typed_as_a_plain_line_comes_back_routed() {
     assert_eq!(wait(&mut s, question), Status::Done);
     assert!(s.routed.is_empty());
     let seen: serde_json::Value = serde_json::from_str(&fs::read_to_string(home.join("seen-2.json")).unwrap()).unwrap();
-    assert_eq!(seen["material"], "Question: why do retries back off?\n", "a routed line is not an earlier answer");
+    assert_eq!(
+        seen["material"], "Question: why do retries back off?\n",
+        "a routed line is not an earlier answer"
+    );
 }
 
 #[test]
 fn always_ask_actions_reach_the_owner_every_time() {
     let r = repo("always-ask");
-    let sudo = CLAUDE_ASKS.replace("gh pr create --fill\\nrm -rf build", "make && sudo -n true")
-        .replace("gh pr create --draft", "make && sudo -n true").replace("gh pr create:*", "make && sudo -n true");
+    let sudo = CLAUDE_ASKS
+        .replace("gh pr create --fill\\nrm -rf build", "make && sudo -n true")
+        .replace("gh pr create --draft", "make && sudo -n true")
+        .replace("gh pr create:*", "make && sudo -n true");
     let claude = fake(&root(), "claude-sudo", &sudo);
     let mut s = session(&r, agent("claude"), &claude);
     let id = s.launch_agent(agent("claude"), true, "build it").unwrap();
     wait_for_ask(&mut s);
     let (_, p) = s.pending().unwrap();
     assert!(s.always_asks(p), "`sudo` after `&&` is still sudo");
-    assert_eq!(s.decide(id, Decision::Session).unwrap(), "you allowed: Bash make && sudo -n true", "allowed once only");
+    assert_eq!(
+        s.decide(id, Decision::Session).unwrap(),
+        "you allowed: Bash make && sudo -n true",
+        "allowed once only"
+    );
     assert!(s.allowed.is_empty());
     wait_for_ask(&mut s); // the same request asks again
     s.decide(id, Decision::Deny).unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
     let a = answers(&claude);
-    assert_eq!((a[0]["response"]["response"]["behavior"].as_str(), a[1]["response"]["response"]["behavior"].as_str()),
-               (Some("allow"), Some("deny")));
+    assert_eq!(
+        (
+            a[0]["response"]["response"]["behavior"].as_str(),
+            a[1]["response"]["response"]["behavior"].as_str()
+        ),
+        (Some("allow"), Some("deny"))
+    );
 
     let ask = |tool: &str, input: serde_json::Value| ringo_cli::parse::Permission {
-        id: "r".into(), tool: tool.into(), input, what: String::new(), rule: String::new() };
+        id: "r".into(),
+        tool: tool.into(),
+        input,
+        what: String::new(),
+        rule: String::new(),
+    };
     let covers = |rule: &str, p: &ringo_cli::parse::Permission| ringo_cli::rule_covers(rule, p);
     let bash = |c: &str| ask("Bash", serde_json::json!({"command": c}));
     assert!(covers("Bash(sudo:*)", &bash("sudo rm x")) && covers("Bash(sudo:*)", &bash("ls; sudo rm x")));
     assert!(covers("Bash(sudo:*)", &bash("echo $(sudo cat f)")) && covers("Bash(sudo:*)", &bash("ls\nsudo rm x")));
     assert!(!covers("Bash(sudo:*)", &bash("pseudocode.py")) && !covers("Bash(dd:*)", &bash("git add .")));
-    assert!(covers("Bash(git push --force:*)", &bash("git push --force origin main")));
-    assert!(!covers("Bash(sudo:*)", &ask("Edit", serde_json::json!({"file_path": "/x/sudo"}))));
+    assert!(covers(
+        "Bash(git push --force:*)",
+        &bash("git push --force origin main")
+    ));
+    assert!(!covers(
+        "Bash(sudo:*)",
+        &ask("Edit", serde_json::json!({"file_path": "/x/sudo"}))
+    ));
     let home = std::env::var("HOME").unwrap();
-    assert!(covers("Edit(~/.claude/**)", &ask("Edit", serde_json::json!({"file_path": format!("{home}/.claude/settings.json")}))));
-    assert!(!covers("Edit(~/.claude/**)", &ask("Edit", serde_json::json!({"file_path": format!("{home}/.claudex/a")}))));
+    assert!(covers(
+        "Edit(~/.claude/**)",
+        &ask(
+            "Edit",
+            serde_json::json!({"file_path": format!("{home}/.claude/settings.json")})
+        )
+    ));
+    assert!(!covers(
+        "Edit(~/.claude/**)",
+        &ask("Edit", serde_json::json!({"file_path": format!("{home}/.claudex/a")}))
+    ));
     assert!(covers("WebFetch", &ask("WebFetch", serde_json::json!({}))) && covers("Bash(make)", &bash("make")));
 }
 
@@ -1140,7 +1888,11 @@ fn quitting_waits_only_until_the_jobs_are_gone() {
     std::thread::sleep(Duration::from_millis(100));
     let started = Instant::now();
     s.shutdown();
-    assert!(started.elapsed() < Duration::from_secs(2), "{:?}: TERM ends the fake at once", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}: TERM ends the fake at once",
+        started.elapsed()
+    );
 }
 
 /// A Claude turn's tokens count up from its messages' usage; the turn's own count replaces them at the end, and a
@@ -1153,8 +1905,11 @@ fn a_claude_turn_keeps_its_running_count_until_its_own() {
     let without = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"stopped"}"#;
     let with = r#"{"type":"result","subtype":"success","is_error":false,"result":"hi","usage":{"input_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":90,"output_tokens":7}}"#;
     for (n, (result, want)) in [(without, 105), (with, 117)].into_iter().enumerate() {
-        let claude = fake(&root(), &format!("claude-live-{n}"),
-                          &format!("#!/bin/sh\nhead -n 1 > /dev/null\necho '{init}'\necho '{message}'\necho '{result}'\n"));
+        let claude = fake(
+            &root(),
+            &format!("claude-live-{n}"),
+            &format!("#!/bin/sh\nhead -n 1 > /dev/null\necho '{init}'\necho '{message}'\necho '{result}'\n"),
+        );
         let mut s = session(&r, agent("claude"), &claude);
         let id = s.launch_agent(agent("claude"), false, "x").unwrap();
         wait(&mut s, id);
@@ -1169,13 +1924,29 @@ fn tiers_set_each_agents_effort_and_every_job_leaves_a_usage_record() {
     let state = root().join("tiers-state");
     let _ = fs::remove_dir_all(&state);
     const RECORD: &str = "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n";
-    let claude = fake(&root(), "claude-tiers", &format!("#!/bin/sh\n{RECORD}head -n 1 >/dev/null\n\
+    let claude = fake(
+        &root(),
+        "claude-tiers",
+        &format!(
+            "#!/bin/sh\n{RECORD}head -n 1 >/dev/null\n\
         echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-t\",\"apiKeySource\":\"none\"}}'\n\
-        echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"usage\":{{\"input_tokens\":3,\"output_tokens\":4}}}}'\n"));
-    let codex = fake(&root(), "codex-tiers", &codex_script("", &codex_done("done", (10, 4, 2))));
-    let agy = fake(&root(), "agy-tiers", &format!("#!/bin/sh\n{RECORD}cat >/dev/null\n\
+        echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"usage\":{{\"input_tokens\":3,\"output_tokens\":4}}}}'\n"
+        ),
+    );
+    let codex = fake(
+        &root(),
+        "codex-tiers",
+        &codex_script("", &codex_done("done", (10, 4, 2))),
+    );
+    let agy = fake(
+        &root(),
+        "agy-tiers",
+        &format!(
+            "#!/bin/sh\n{RECORD}cat >/dev/null\n\
         echo '{{\"event\":\"init\",\"conversation_id\":\"c-t\",\"init\":{{\"cwd\":\"x\"}}}}'\n\
-        echo '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"done\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}'\n"));
+        echo '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"done\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}'\n"
+        ),
+    );
     let mut s = Session::with_state(&r, &state).unwrap();
     s.codex_home = root().join("codex-home-golden"); // none: no config.toml or models cache of the owner's
     for (name, program) in [("claude", &claude), ("codex", &codex), ("agy", &agy)] {
@@ -1194,21 +1965,35 @@ fn tiers_set_each_agents_effort_and_every_job_leaves_a_usage_record() {
     };
     // standard: each agent's own default, as before tiers
     let (c, x, a) = effort(&mut s, ringo_cli::Tier::Standard);
-    assert!(!c.contains("--effort") && !x.contains("model_reasoning_effort") && !a.contains("--effort"), "{c}\n{x}\n{a}");
+    assert!(
+        !c.contains("--effort") && !x.contains("model_reasoning_effort") && !a.contains("--effort"),
+        "{c}\n{x}\n{a}"
+    );
     // turn/start carries the tier's effort too (a resumed thread may ignore the launch's -c); none for standard
-    let turn_effort = || serde_json::from_str::<serde_json::Value>(
-        &fs::read_to_string(format!("{}.turn", codex.display())).unwrap()).unwrap()["params"]["effort"].clone();
+    let turn_effort = || {
+        serde_json::from_str::<serde_json::Value>(&fs::read_to_string(format!("{}.turn", codex.display())).unwrap())
+            .unwrap()["params"]["effort"]
+            .clone()
+    };
     assert!(turn_effort().is_null(), "standard with nothing to go by sends none");
     let (c, x, a) = effort(&mut s, ringo_cli::Tier::Quick);
-    assert!(has(&c, &["--effort", "low"]) && has(&x, &["-c", "model_reasoning_effort=\"low\""]) && has(&a, &["--effort", "low"]),
-            "{c}\n{x}\n{a}");
+    assert!(
+        has(&c, &["--effort", "low"])
+            && has(&x, &["-c", "model_reasoning_effort=\"low\""])
+            && has(&a, &["--effort", "low"]),
+        "{c}\n{x}\n{a}"
+    );
     assert_eq!(turn_effort(), "low");
     for tier in [ringo_cli::Tier::Deep, ringo_cli::Tier::Ultra] {
         let (c, x, a) = effort(&mut s, tier);
         assert_eq!(turn_effort(), "xhigh");
         // agy's default model has no xhigh (agy 1.4.12): it gets its highest, high
-        assert!(has(&c, &["--effort", "xhigh"]) && has(&x, &["-c", "model_reasoning_effort=\"xhigh\""]) && has(&a, &["--effort", "high"]),
-                "{c}\n{x}\n{a}");
+        assert!(
+            has(&c, &["--effort", "xhigh"])
+                && has(&x, &["-c", "model_reasoning_effort=\"xhigh\""])
+                && has(&a, &["--effort", "high"]),
+            "{c}\n{x}\n{a}"
+        );
     }
     // every job that used tokens is in the record /usage totals. Claude: 7 a turn. Codex and agy count what a turn
     // added to its thread's total, and these fakes answer with one thread and one total every time, so only their
@@ -1217,7 +2002,10 @@ fn tiers_set_each_agents_effort_and_every_job_leaves_a_usage_record() {
     let total = |name: &str| day.get(name).map(|t| t.total()).unwrap_or(0);
     assert_eq!((total("claude"), total("codex"), total("agy")), (28, 12, 2));
     assert!(first.is_some());
-    assert_eq!(fs::read_to_string(state.join("usage.jsonl")).unwrap().lines().count(), 12);
+    assert_eq!(
+        fs::read_to_string(state.join("usage.jsonl")).unwrap().lines().count(),
+        12
+    );
 }
 
 #[test]
@@ -1226,7 +2014,10 @@ fn daily_and_weekly_usage_keep_each_agents_complete_token_counts() {
     let state = root().join("usage-windows-state");
     let _ = fs::remove_dir_all(&state);
     let s = Session::with_state(&r, &state).unwrap();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let old = now - 8 * 86_400;
     let rows = [
         serde_json::json!({"at":old,"agent":"codex","input":999}),
@@ -1237,12 +2028,23 @@ fn daily_and_weekly_usage_keep_each_agents_complete_token_counts() {
     let log = rows.iter().map(|row| row.to_string()).collect::<Vec<_>>().join("\n") + "\npartial record\n";
     fs::write(state.join("usage.jsonl"), log).unwrap();
     let (windows, first) = s.used_windows(&[86_400, 7 * 86_400]);
-    assert_eq!(first, Some(old), "retention includes records outside the requested windows");
+    assert_eq!(
+        first,
+        Some(old),
+        "retention includes records outside the requested windows"
+    );
     let today = windows[0].get("claude").unwrap();
-    assert_eq!((today.input, today.cache_read, today.cache_write, today.output), (1, 2, 3, 4));
+    assert_eq!(
+        (today.input, today.cache_read, today.cache_write, today.output),
+        (1, 2, 3, 4)
+    );
     assert_eq!(windows[1].get("claude").unwrap().total(), 150);
     for window in &windows {
-        assert_eq!(window.get("codex").unwrap().total(), 15, "old usage is excluded from both windows");
+        assert_eq!(
+            window.get("codex").unwrap().total(),
+            15,
+            "old usage is excluded from both windows"
+        );
         assert_eq!(window.len(), 2, "a partial record adds no agent");
     }
     assert_eq!(s.used_since(86_400).0.get("claude").unwrap().total(), today.total());
@@ -1257,10 +2059,14 @@ fn a_turn_stopped_by_quitting_is_still_in_the_usage_record() {
     let state = root().join("quit-usage-state");
     let _ = fs::remove_dir_all(&state);
     // a Claude turn that reports its first message's usage, then works on
-    let claude = fake(&root(), "claude-quit", "#!/bin/sh\nhead -n 1 >/dev/null\n\
+    let claude = fake(
+        &root(),
+        "claude-quit",
+        "#!/bin/sh\nhead -n 1 >/dev/null\n\
         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-q\",\"apiKeySource\":\"none\"}'\n\
         echo '{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":6}},\"parent_tool_use_id\":null}'\n\
-        sleep 30\n");
+        sleep 30\n",
+    );
     let mut s = Session::with_state(&r, &state).unwrap();
     s.programs.insert(agent("claude"), claude);
     let id = s.launch_agent(agent("claude"), false, "work").unwrap();
@@ -1326,18 +2132,37 @@ fn a_line_sent_while_claude_works_goes_into_its_turn() {
     let mut s = session(&r, agent("claude"), &claude);
     for (task, reply) in [("fix it", "both"), ("fix it LATE", "second")] {
         let id = s.launch_agent(agent("claude"), false, task).unwrap();
-        assert!(!s.steer(id, "also check my clickup tasks"), "a turn started without the connectors cannot use them");
+        assert!(
+            !s.steer(id, "also check my clickup tasks"),
+            "a turn started without the connectors cannot use them"
+        );
         assert!(s.steer(id, "and the docs"));
         // stdin closes only once the line is taken in and answered: the fake ends when it does
         assert_eq!(wait(&mut s, id), Status::Done, "{task}");
         let j = s.job(id).unwrap();
-        assert_eq!(j.reply().trim(), reply, "{task}: the last answer, which took the line in");
-        assert_eq!((j.tokens.input, j.tokens.output), (30, 12), "{task}: every run counted once");
-        let heard: serde_json::Value = serde_json::from_str(&fs::read_to_string(format!("{}.steer", claude.display())).unwrap()).unwrap();
+        assert_eq!(
+            j.reply().trim(),
+            reply,
+            "{task}: the last answer, which took the line in"
+        );
+        assert_eq!(
+            (j.tokens.input, j.tokens.output),
+            (30, 12),
+            "{task}: every run counted once"
+        );
+        let heard: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(format!("{}.steer", claude.display())).unwrap()).unwrap();
         assert_eq!(heard["message"]["content"], "and the docs");
-        assert!(j.title_full.ends_with("fix it\n\nthen, while it worked: and the docs") || j.title_full.ends_with("LATE\n\nthen, while it worked: and the docs"),
-                "the owner's words, for the record: {}", j.title_full);
-        assert!(!s.steer(id, "too late"), "an ended turn takes no more: the line waits for the next");
+        assert!(
+            j.title_full.ends_with("fix it\n\nthen, while it worked: and the docs")
+                || j.title_full.ends_with("LATE\n\nthen, while it worked: and the docs"),
+            "the owner's words, for the record: {}",
+            j.title_full
+        );
+        assert!(
+            !s.steer(id, "too late"),
+            "an ended turn takes no more: the line waits for the next"
+        );
     }
     assert!(s.returned.is_empty());
     // a turn that ends without taking the line in gives it back, for the next turn, and it is not in this one's record
@@ -1364,13 +2189,21 @@ fn screenshots_reach_agents_as_images_on_initial_and_running_turns() {
     let prompt = format!("Review this error: {marker}");
     let id = s.launch_agent(agent("codex"), false, &prompt).unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
-    let turn: serde_json::Value = serde_json::from_str(&fs::read_to_string(format!("{}.turn", codex.display())).unwrap()).unwrap();
+    let turn: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(format!("{}.turn", codex.display())).unwrap()).unwrap();
     assert_eq!(turn["params"]["input"][1]["type"], "localImage");
     assert!(Path::new(turn["params"]["input"][1]["path"].as_str().unwrap()).starts_with(&s.dir));
     let id = s.launch_agent(agent("claude"), false, &prompt).unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
-    let first: serde_json::Value = serde_json::from_str(&fs::read_to_string(format!("{}.stdin", claude.display())).unwrap()).unwrap();
-    assert!(first["message"]["content"][0]["text"].as_str().unwrap().contains("Review this error:"), "the handoff keeps the question");
+    let first: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(format!("{}.stdin", claude.display())).unwrap()).unwrap();
+    assert!(
+        first["message"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Review this error:"),
+        "the handoff keeps the question"
+    );
     assert_eq!(first["message"]["content"][1]["source"]["data"], PNG);
 
     let claude = fake(&root(), "claude-screenshot-steer", CLAUDE_STEERED);
@@ -1378,12 +2211,18 @@ fn screenshots_reach_agents_as_images_on_initial_and_running_turns() {
     let id = s.launch_agent(agent("claude"), false, "fix it").unwrap();
     assert!(s.steer(id, &prompt));
     assert_eq!(wait(&mut s, id), Status::Done);
-    let steered: serde_json::Value = serde_json::from_str(&fs::read_to_string(format!("{}.steer", claude.display())).unwrap()).unwrap();
+    let steered: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(format!("{}.steer", claude.display())).unwrap()).unwrap();
     assert_eq!(steered["message"]["content"][1]["source"]["data"], PNG);
 
-    let codex_steer = fake(&root(), "codex-screenshot-steer", &codex_script(
-        "echo '{\"id\":3,\"result\":{\"turn\":{\"id\":\"u1\"}}}'\nread -r steer\nprintf '%s\\n' \"$steer\" > \"$0.steer\"\necho '{\"id\":100,\"result\":{\"turnId\":\"u1\"}}'",
-        &codex_done("reviewed screenshot", (10, 0, 2))));
+    let codex_steer = fake(
+        &root(),
+        "codex-screenshot-steer",
+        &codex_script(
+            "echo '{\"id\":3,\"result\":{\"turn\":{\"id\":\"u1\"}}}'\nread -r steer\nprintf '%s\\n' \"$steer\" > \"$0.steer\"\necho '{\"id\":100,\"result\":{\"turnId\":\"u1\"}}'",
+            &codex_done("reviewed screenshot", (10, 0, 2)),
+        ),
+    );
     s.programs.insert(agent("codex"), codex_steer.clone());
     let id = s.launch_agent(agent("codex"), false, "inspect the dashboard").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1394,7 +2233,8 @@ fn screenshots_reach_agents_as_images_on_initial_and_running_turns() {
     }
     assert!(s.steer(id, &prompt));
     assert_eq!(wait(&mut s, id), Status::Done);
-    let steered: serde_json::Value = serde_json::from_str(&fs::read_to_string(format!("{}.steer", codex_steer.display())).unwrap()).unwrap();
+    let steered: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(format!("{}.steer", codex_steer.display())).unwrap()).unwrap();
     assert_eq!(steered["method"], "turn/steer");
     assert_eq!(steered["params"]["input"][1]["type"], "localImage");
 
@@ -1403,16 +2243,24 @@ fn screenshots_reach_agents_as_images_on_initial_and_running_turns() {
     let id = restarted.launch_agent(agent("codex"), false, &prompt).unwrap();
     assert_eq!(wait(&mut restarted, id), Status::Done);
     let jobs = restarted.jobs.len();
-    assert!(restarted.launch_agent(agent("codex"), false, "[image:/missing.png]").is_err());
+    assert!(
+        restarted
+            .launch_agent(agent("codex"), false, "[image:/missing.png]")
+            .is_err()
+    );
     assert_eq!(restarted.jobs.len(), jobs, "an unreadable attachment starts no job");
     assert!(restarted.ask(&prompt).unwrap_err().contains("@claude"));
 }
 
 /// What the fake claude was last sent, and whether it resumed a conversation.
 fn claude_heard(claude: &Path) -> (String, bool) {
-    let line: serde_json::Value = serde_json::from_str(&fs::read_to_string(format!("{}.stdin", claude.display())).unwrap()).unwrap();
+    let line: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(format!("{}.stdin", claude.display())).unwrap()).unwrap();
     let argv = fs::read_to_string(format!("{}.argv", claude.display())).unwrap();
-    (line["message"]["content"].as_str().unwrap().to_string(), argv.lines().any(|a| a == "--resume"))
+    (
+        line["message"]["content"].as_str().unwrap().to_string(),
+        argv.lines().any(|a| a == "--resume"),
+    )
 }
 
 fn said(s: &mut Session, who: &str, text: &str) -> usize {
@@ -1424,7 +2272,10 @@ fn said(s: &mut Session, who: &str, text: &str) -> usize {
 #[test]
 fn a_restart_drops_nothing_from_the_shared_conversation() {
     let r = repo("restart");
-    let (codex, claude) = (fake(&root(), "codex-restart", &codex_ok()), fake(&root(), "claude-restart", CLAUDE_TALKS));
+    let (codex, claude) = (
+        fake(&root(), "codex-restart", &codex_ok()),
+        fake(&root(), "claude-restart", CLAUDE_TALKS),
+    );
     let open = || {
         let mut s = session(&r, agent("claude"), &claude);
         s.programs.insert(agent("codex"), codex.clone());
@@ -1440,9 +2291,14 @@ fn a_restart_drops_nothing_from_the_shared_conversation() {
     next.resume(&threads, &told, &records);
     said(&mut next, "claude", "and now");
     let (heard, resumed) = claude_heard(&claude);
-    assert!(resumed && heard.starts_with("Before Ringo restarted, other turns were taken"), "{heard}");
-    assert!(heard.contains("#2 · the owner to codex: take it from here\ncodex: all done\n") && !heard.contains("#1 ·"),
-            "only what it had not heard: {heard}");
+    assert!(
+        resumed && heard.starts_with("Before Ringo restarted, other turns were taken"),
+        "{heard}"
+    );
+    assert!(
+        heard.contains("#2 · the owner to codex: take it from here\ncodex: all done\n") && !heard.contains("#1 ·"),
+        "only what it had not heard: {heard}"
+    );
     assert!(heard.ends_with("The owner's new message:\nand now"), "{heard}");
     said(&mut next, "claude", "again");
     assert_eq!(claude_heard(&claude), ("again".into(), true), "told once");
@@ -1451,7 +2307,10 @@ fn a_restart_drops_nothing_from_the_shared_conversation() {
 #[test]
 fn a_long_conversation_starts_fresh_after_a_restart_and_keeps_the_turns_before_it() {
     let r = repo("restart-long");
-    let (codex, claude) = (fake(&root(), "codex-restart-long", &codex_ok()), fake(&root(), "claude-restart-long", CLAUDE_TALKS));
+    let (codex, claude) = (
+        fake(&root(), "codex-restart-long", &codex_ok()),
+        fake(&root(), "claude-restart-long", CLAUDE_TALKS),
+    );
     let open = || {
         let mut s = session(&r, agent("claude"), &claude);
         s.programs.insert(agent("codex"), codex.clone());
@@ -1470,31 +2329,66 @@ fn a_long_conversation_starts_fresh_after_a_restart_and_keeps_the_turns_before_i
     // re-read at every call.
     let id = said(&mut next, "claude", "then");
     let (heard, resumed) = claude_heard(&claude);
-    assert!(!resumed && heard.starts_with("Ringo's record of this conversation so far, which you start fresh from"), "{heard}");
-    assert!(["#1 · the owner to claude: fix it", "#2 · the owner to claude: GROW", "#3 · the owner to codex: take it from here"]
-        .iter().all(|t| heard.contains(t)), "{heard}");
-    assert!(!heard.contains("Before Ringo restarted") && heard.matches("#3 · the owner to codex").count() == 1,
-            "the turn it had not heard is told once, in the record: {heard}");
+    assert!(
+        !resumed && heard.starts_with("Ringo's record of this conversation so far, which you start fresh from"),
+        "{heard}"
+    );
+    assert!(
+        [
+            "#1 · the owner to claude: fix it",
+            "#2 · the owner to claude: GROW",
+            "#3 · the owner to codex: take it from here"
+        ]
+        .iter()
+        .all(|t| heard.contains(t)),
+        "{heard}"
+    );
+    assert!(
+        !heard.contains("Before Ringo restarted") && heard.matches("#3 · the owner to codex").count() == 1,
+        "the turn it had not heard is told once, in the record: {heard}"
+    );
     assert!(heard.ends_with("The owner's new message:\nthen"), "{heard}");
     let log = &next.job(id).unwrap().log;
-    assert!(log.iter().any(|l| l.starts_with("handoff: claude starts fresh from Ringo's record of the turns before the restart")),
-            "{log:?}");
+    assert!(
+        log.iter()
+            .any(|l| l.starts_with("handoff: claude starts fresh from Ringo's record of the turns before the restart")),
+        "{log:?}"
+    );
     // the record inline is cut; the one it names is whole, and this shell's whole record names it too
-    assert!(!heard.contains(&long) && heard.contains("(cut; the whole is in the record)"), "{heard}");
-    let uncut = heard.split("(these turns uncut: ").nth(1).and_then(|r| r.split(')').next()).expect(&heard);
+    assert!(
+        !heard.contains(&long) && heard.contains("(cut; the whole is in the record)"),
+        "{heard}"
+    );
+    let uncut = heard
+        .split("(these turns uncut: ")
+        .nth(1)
+        .and_then(|r| r.split(')').next())
+        .expect(&heard);
     assert!(fs::read_to_string(uncut).unwrap().contains(&long), "{uncut}");
     let whole = fs::read_to_string(next.job(id).unwrap().dir.join("record.md")).unwrap();
     assert!(whole.contains(&format!("(these turns uncut: {uncut})")), "{whole}");
     said(&mut next, "claude", "after");
-    assert_eq!(claude_heard(&claude), ("after".into(), true), "the new conversation goes on");
+    assert_eq!(
+        claude_heard(&claude),
+        ("after".into(), true),
+        "the new conversation goes on"
+    );
     // A later fresh start still holds the turns before the restart, then the ones since.
     said(&mut next, "claude", "GROW");
     said(&mut next, "claude", "later");
     let (heard, resumed) = claude_heard(&claude);
-    let since = heard.find("(Ringo restarted here; the turns since are numbered from #1 again)").expect(&heard);
-    assert!(!resumed && heard[..since].contains("#3 · the owner to codex: take it from here"), "{heard}");
-    assert!(heard[since..].contains("#1 · the owner to claude: then") && heard[since..].contains("#3 · the owner to claude: GROW"),
-            "{heard}");
+    let since = heard
+        .find("(Ringo restarted here; the turns since are numbered from #1 again)")
+        .expect(&heard);
+    assert!(
+        !resumed && heard[..since].contains("#3 · the owner to codex: take it from here"),
+        "{heard}"
+    );
+    assert!(
+        heard[since..].contains("#1 · the owner to claude: then")
+            && heard[since..].contains("#3 · the owner to claude: GROW"),
+        "{heard}"
+    );
     // /clear: a new conversation hears nothing from before the restart either
     next.forget();
     said(&mut next, "codex", "new");
@@ -1511,14 +2405,24 @@ fn a_record_tells_a_step_by_its_head_and_a_repeat_once_with_its_count() {
     let r = repo("record-steps");
     // a command whose parsed step (capped at 300 by the parser) is longer than what a record keeps; its tail is
     // distinctive, not a repeat of the head's pattern
-    let long = format!("rg -n --hidden needle {}echo found-the-needle", "very/long/path/part/".repeat(12));
+    let long = format!(
+        "rg -n --hidden needle {}echo found-the-needle",
+        "very/long/path/part/".repeat(12)
+    );
     // a long command that fails: its step ends in the tool's error, past where a record cuts
-    let failing = format!("cargo test --locked {}--no-fail-fast", "another/long/path/part/".repeat(10));
-    let call = |id: &str, cmd: &str, error: bool| format!(
-        r#"echo '{{"type":"assistant","message":{{"id":"a-{id}","content":[{{"type":"tool_use","id":"tu-{id}","name":"Bash","input":{{"command":"{cmd}"}}}}]}},"parent_tool_use_id":null}}'
+    let failing = format!(
+        "cargo test --locked {}--no-fail-fast",
+        "another/long/path/part/".repeat(10)
+    );
+    let call = |id: &str, cmd: &str, error: bool| {
+        format!(
+            r#"echo '{{"type":"assistant","message":{{"id":"a-{id}","content":[{{"type":"tool_use","id":"tu-{id}","name":"Bash","input":{{"command":"{cmd}"}}}}]}},"parent_tool_use_id":null}}'
 echo '{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"tu-{id}","content":"{}","is_error":{error}}}]}},"parent_tool_use_id":null}}'"#,
-        if error { "Exit code 101" } else { "ok" });
-    let script = format!(r#"#!/bin/sh
+            if error { "Exit code 101" } else { "ok" }
+        )
+    };
+    let script = format!(
+        r#"#!/bin/sh
 for a in "$@"; do printf '%s\n' "$a"; done > "$0.argv"
 head -n 1 > "$0.stdin"
 echo '{{"type":"system","subtype":"init","session_id":"s-1","apiKeySource":"none"}}'
@@ -1528,8 +2432,16 @@ echo '{{"type":"system","subtype":"init","session_id":"s-1","apiKeySource":"none
 {}
 echo '{{"type":"assistant","message":{{"id":"m","content":[],"usage":{{"input_tokens":10,"output_tokens":5}}}},"parent_tool_use_id":null}}'
 echo '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
-"#, call("1", &long, false), call("2", "pwd", false), call("3", &long, false), call("4", &failing, true));
-    let (claude, codex) = (fake(&root(), "claude-record-steps", &script), fake(&root(), "codex-record-steps", &codex_ok()));
+"#,
+        call("1", &long, false),
+        call("2", "pwd", false),
+        call("3", &long, false),
+        call("4", &failing, true)
+    );
+    let (claude, codex) = (
+        fake(&root(), "claude-record-steps", &script),
+        fake(&root(), "codex-record-steps", &codex_ok()),
+    );
     let mut s = session(&r, agent("claude"), &claude);
     s.programs.insert(agent("codex"), codex.clone());
     said(&mut s, "claude", "look around");
@@ -1537,20 +2449,42 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
     let whole = fs::read_to_string(s.job(id).unwrap().dir.join("record.md")).unwrap();
     let head = long.chars().take(140).collect::<String>();
     let tail: String = long.chars().skip(200).collect();
-    assert!(whole.contains("steps (4 in all):") && whole.contains(&head) && whole.contains("$ pwd"), "{whole}");
-    assert!(!whole.contains(&tail), "the tail of a long step is not in the record: {whole}");
-    assert_eq!(whole.matches(&head).count(), 1, "the step run twice is told once: {whole}");
-    assert!(whole.contains("… (2 times) | $ pwd"), "a cut step is marked, and a repeat says how many times it ran: {whole}");
+    assert!(
+        whole.contains("steps (4 in all):") && whole.contains(&head) && whole.contains("$ pwd"),
+        "{whole}"
+    );
+    assert!(
+        !whole.contains(&tail),
+        "the tail of a long step is not in the record: {whole}"
+    );
+    assert_eq!(
+        whole.matches(&head).count(),
+        1,
+        "the step run twice is told once: {whole}"
+    );
+    assert!(
+        whole.contains("… (2 times) | $ pwd"),
+        "a cut step is marked, and a repeat says how many times it ran: {whole}"
+    );
     assert!(!whole.contains("same again"), "{whole}");
     // the failed step is cut, but its end — why it failed — is kept
-    assert!(whole.contains("✗ $ cargo test --locked another/long/path/part/") && whole.contains("… · Exit code 101"), "{whole}");
-    assert!(!whole.contains("--no-fail-fast"), "the failed step's middle is cut: {whole}");
+    assert!(
+        whole.contains("✗ $ cargo test --locked another/long/path/part/") && whole.contains("… · Exit code 101"),
+        "{whole}"
+    );
+    assert!(
+        !whole.contains("--no-fail-fast"),
+        "the failed step's middle is cut: {whole}"
+    );
 }
 
 #[test]
 fn a_fresh_start_after_an_older_shells_restart_still_hears_the_turns_before_it() {
     let r = repo("restart-older");
-    let (codex, claude) = (fake(&root(), "codex-restart-older", &codex_ok()), fake(&root(), "claude-restart-older", CLAUDE_TALKS));
+    let (codex, claude) = (
+        fake(&root(), "codex-restart-older", &codex_ok()),
+        fake(&root(), "claude-restart-older", CLAUDE_TALKS),
+    );
     let open = || {
         let mut s = session(&r, agent("claude"), &claude);
         s.programs.insert(agent("codex"), codex.clone());
@@ -1566,10 +2500,18 @@ fn a_fresh_start_after_an_older_shells_restart_still_hears_the_turns_before_it()
     said(&mut next, "claude", "and now");
     said(&mut next, "codex", "your turn");
     let heard = turn_text(&codex);
-    let since = heard.find("(Ringo restarted here; the turns since are numbered from #1 again)").expect(&heard);
-    assert!(heard.starts_with("Ringo's record of this conversation so far") && heard[..since].contains("the owner to claude: fix it"),
-            "{heard}");
-    assert!(heard[since..].contains("#1 · the owner to claude: and now") && !heard.contains("Before Ringo restarted"), "{heard}");
+    let since = heard
+        .find("(Ringo restarted here; the turns since are numbered from #1 again)")
+        .expect(&heard);
+    assert!(
+        heard.starts_with("Ringo's record of this conversation so far")
+            && heard[..since].contains("the owner to claude: fix it"),
+        "{heard}"
+    );
+    assert!(
+        heard[since..].contains("#1 · the owner to claude: and now") && !heard.contains("Before Ringo restarted"),
+        "{heard}"
+    );
     // /clear right after such a restart: the new conversation hears none of what codex had yet to be told
     let mut cleared = open();
     cleared.resume(&threads, &told, &[]);
@@ -1581,7 +2523,10 @@ fn a_fresh_start_after_an_older_shells_restart_still_hears_the_turns_before_it()
 #[test]
 fn a_conversation_kept_after_each_turn_goes_on_after_a_crash() {
     let r = repo("crash");
-    let (codex, claude) = (fake(&root(), "codex-crash", &codex_ok()), fake(&root(), "claude-crash", CLAUDE_TALKS));
+    let (codex, claude) = (
+        fake(&root(), "codex-crash", &codex_ok()),
+        fake(&root(), "claude-crash", CLAUDE_TALKS),
+    );
     let open = || {
         let mut s = session(&r, agent("claude"), &claude);
         s.programs.insert(agent("codex"), codex.clone());
@@ -1606,24 +2551,42 @@ fn a_conversation_kept_after_each_turn_goes_on_after_a_crash() {
     assert!(next.go_on(&path).is_some());
     said(&mut next, "claude", "and now");
     let (heard, resumed) = claude_heard(&claude);
-    assert!(resumed && heard.contains("#2 · the owner to codex: take it from here") && !heard.contains("#1 ·"), "{heard}");
+    assert!(
+        resumed && heard.contains("#2 · the owner to codex: take it from here") && !heard.contains("#1 ·"),
+        "{heard}"
+    );
     // once the new shell keeps its own, the crashed one is no longer listed: one conversation, one entry
     let own = next.keep(None).unwrap();
     let listed = kept(&state, &folder);
-    assert!(listed.iter().any(|k| k.path == own && k.about == "and now") && !listed.iter().any(|k| k.path == path), "{listed:?}");
+    assert!(
+        listed.iter().any(|k| k.path == own && k.about == "and now") && !listed.iter().any(|k| k.path == path),
+        "{listed:?}"
+    );
     assert!(dir.join("resumed.json").exists());
     // newest first, so Enter takes the latest: an older conversation of the same folder comes after
     let older = state.join("shell").join("0-older");
     fs::create_dir_all(&older).unwrap();
-    fs::write(older.join("resume.json"), serde_json::json!({"folder": folder, "saved": 1, "about": "older"}).to_string()).unwrap();
-    let mine: Vec<String> = kept(&state, &folder).into_iter().map(|k| k.about).filter(|a| a == "older" || a == "and now").collect();
+    fs::write(
+        older.join("resume.json"),
+        serde_json::json!({"folder": folder, "saved": 1, "about": "older"}).to_string(),
+    )
+    .unwrap();
+    let mine: Vec<String> = kept(&state, &folder)
+        .into_iter()
+        .map(|k| k.about)
+        .filter(|a| a == "older" || a == "and now")
+        .collect();
     assert_eq!(mine, ["and now", "older"]);
     fs::remove_dir_all(&older).unwrap();
     // a shell that goes on and keeps before a turn of its own (a /restart right away) is still listed by the latest
     let mut again = open();
     again.go_on(&own).unwrap();
     let theirs = again.keep(None).unwrap();
-    assert!(kept(&state, &folder).iter().any(|k| k.path == theirs && k.about == "and now"));
+    assert!(
+        kept(&state, &folder)
+            .iter()
+            .any(|k| k.path == theirs && k.about == "and now")
+    );
     // /separate goes on as /separate: neither agent is then told what the other does
     let mut alone = open();
     alone.separate = true;
@@ -1651,7 +2614,9 @@ fn a_task_attaches_a_finished_agent_job_and_survives_resume() {
     let job = JobRef::from_job(s.job(id).unwrap()).unwrap();
     assert_eq!((job.shell_id, job.agent.as_str(), job.write), (id, "claude", false));
     assert!(job.evidence.iter().any(|e| e.reference.ends_with("reply.md")));
-    let attached = store.attach(&made.id, made.revision, "task-attach-1", job.clone()).unwrap();
+    let attached = store
+        .attach(&made.id, made.revision, "task-attach-1", job.clone())
+        .unwrap();
     assert_eq!((attached.revision, attached.jobs.len()), (2, 1));
     let path = s.keep(None).unwrap();
     drop(s);
@@ -1668,8 +2633,10 @@ fn a_task_attaches_a_finished_agent_job_and_survives_resume() {
 #[test]
 fn task_assignments_cross_agents_and_restart_with_immutable_evidence_and_native_deltas() {
     let r = repo("task-context");
-    let (codex, claude) = (fake(&root(), "codex-task-context", &codex_ok()),
-                           fake(&root(), "claude-task-context", CLAUDE_TALKS));
+    let (codex, claude) = (
+        fake(&root(), "codex-task-context", &codex_ok()),
+        fake(&root(), "claude-task-context", CLAUDE_TALKS),
+    );
     let state = root().join("task-context-state");
     let open = || {
         let mut s = Session::with_state_home(&r, &state, &state).unwrap();
@@ -1680,60 +2647,138 @@ fn task_assignments_cross_agents_and_restart_with_immutable_evidence_and_native_
     };
     let mut s = open();
     let claude_job = said(&mut s, "claude", "fix it before the task exists");
-    assert_eq!(claude_heard(&claude), ("fix it before the task exists".into(), false), "no-task chat stays lean");
+    assert_eq!(
+        claude_heard(&claude),
+        ("fix it before the task exists".into(), false),
+        "no-task chat stays lean"
+    );
     let store = s.task_store().unwrap();
-    let mut task = store.create("context-create", "  Preserve the exact objective 🌍.  ").unwrap();
+    let mut task = store
+        .create("context-create", "  Preserve the exact objective 🌍.  ")
+        .unwrap();
     s.select_task(&task.id).unwrap();
     for (request, update) in [
-        ("context-constraint", TaskUpdate::AddConstraint("Never weaken authentication.".into())),
-        ("context-decision", TaskUpdate::AddDecision { text: "Reuse the existing parser.".into(), status: DecisionStatus::Accepted }),
-        ("context-issue", TaskUpdate::AddIssue("The owner must choose the rollout.".into())),
+        (
+            "context-constraint",
+            TaskUpdate::AddConstraint("Never weaken authentication.".into()),
+        ),
+        (
+            "context-decision",
+            TaskUpdate::AddDecision {
+                text: "Reuse the existing parser.".into(),
+                status: DecisionStatus::Accepted,
+            },
+        ),
+        (
+            "context-issue",
+            TaskUpdate::AddIssue("The owner must choose the rollout.".into()),
+        ),
         ("context-next", TaskUpdate::NextAction("Continue with Codex.".into())),
     ] {
         task = store.update(&task.id, task.revision, request, update).unwrap();
     }
-    task = store.attach(&task.id, task.revision, "context-attach", JobRef::from_job(s.job(claude_job).unwrap()).unwrap()).unwrap();
+    task = store
+        .attach(
+            &task.id,
+            task.revision,
+            "context-attach",
+            JobRef::from_job(s.job(claude_job).unwrap()).unwrap(),
+        )
+        .unwrap();
     let private_job = s.job(claude_job).unwrap().dir.clone();
     said(&mut s, "codex", "take over this task");
     let full = turn_text(&codex);
     assert!(full.starts_with("RINGO TASK ASSIGNMENT\nKind: full"), "{full}");
-    for expected in ["  Preserve the exact objective 🌍.  ", "Never weaken authentication.", "Reuse the existing parser.",
-                     "The owner must choose the rollout.", "Continue with Codex.", "ATTRIBUTED AGENT CLAIM", "e-"] {
+    for expected in [
+        "  Preserve the exact objective 🌍.  ",
+        "Never weaken authentication.",
+        "Reuse the existing parser.",
+        "The owner must choose the rollout.",
+        "Continue with Codex.",
+        "ATTRIBUTED AGENT CLAIM",
+        "e-",
+    ] {
         assert!(full.contains(expected), "missing {expected:?}:\n{full}");
     }
-    assert!(!full.contains(&private_job.to_string_lossy().into_owned()), "private paths are not evidence capabilities");
+    assert!(
+        !full.contains(&private_job.to_string_lossy().into_owned()),
+        "private paths are not evidence capabilities"
+    );
     assert!(threads(&codex).last().unwrap()["method"] == "thread/start");
 
     // Only acknowledged state becomes the resume baseline. Survive a shell restart and persist a second owner change.
-    task = store.update(&task.id, task.revision, "context-pending", TaskUpdate::AddConstraint("Preserve undo as well.".into())).unwrap();
+    task = store
+        .update(
+            &task.id,
+            task.revision,
+            "context-pending",
+            TaskUpdate::AddConstraint("Preserve undo as well.".into()),
+        )
+        .unwrap();
     let kept = s.keep(None).unwrap();
     drop(s);
     let mut s = open();
     s.go_on(&kept).unwrap();
     let store = s.task_store().unwrap();
-    task = store.update(&task.id, task.revision, "context-after-restart", TaskUpdate::NextAction("Retry the pending delta.".into())).unwrap();
+    task = store
+        .update(
+            &task.id,
+            task.revision,
+            "context-after-restart",
+            TaskUpdate::NextAction("Retry the pending delta.".into()),
+        )
+        .unwrap();
     said(&mut s, "codex", "after restart");
     let delta = turn_text(&codex);
     assert!(delta.starts_with("RINGO TASK ASSIGNMENT\nKind: delta"), "{delta}");
-    assert!(delta.contains("Preserve undo as well.") && delta.contains("Retry the pending delta."), "{delta}");
-    assert!(!delta.contains("Never weaken authentication.") && !delta.contains("ATTRIBUTED AGENT CLAIM"), "unchanged state was repeated:\n{delta}");
+    assert!(
+        delta.contains("Preserve undo as well.") && delta.contains("Retry the pending delta."),
+        "{delta}"
+    );
+    assert!(
+        !delta.contains("Never weaken authentication.") && !delta.contains("ATTRIBUTED AGENT CLAIM"),
+        "unchanged state was repeated:\n{delta}"
+    );
     assert!(threads(&codex).last().unwrap()["method"] == "thread/resume");
     said(&mut s, "codex", "no task changes");
-    assert!(!turn_text(&codex).contains("RINGO TASK ASSIGNMENT"), "an unchanged resume repeats no assignment");
+    assert!(
+        !turn_text(&codex).contains("RINGO TASK ASSIGNMENT"),
+        "an unchanged resume repeats no assignment"
+    );
 
     // Reverse direction: Claude already has a native thread, but no task cursor on it, so it gets a complete assignment.
-    let codex_job = s.jobs.iter().find(|j| matches!(j.kind, ringo_cli::Kind::Agent { agent: who, .. } if who == agent("codex"))).unwrap().id;
-    let _task = store.attach(&task.id, task.revision, "reverse-attach", JobRef::from_job(s.job(codex_job).unwrap()).unwrap()).unwrap();
+    let codex_job = s
+        .jobs
+        .iter()
+        .find(|j| matches!(j.kind, ringo_cli::Kind::Agent { agent: who, .. } if who == agent("codex")))
+        .unwrap()
+        .id;
+    let _task = store
+        .attach(
+            &task.id,
+            task.revision,
+            "reverse-attach",
+            JobRef::from_job(s.job(codex_job).unwrap()).unwrap(),
+        )
+        .unwrap();
     said(&mut s, "claude", "take it back");
     let (reverse, resumed) = claude_heard(&claude);
-    assert!(resumed && reverse.starts_with("RINGO TASK ASSIGNMENT\nKind: full"), "{reverse}");
-    assert!(reverse.contains("Preserve undo as well.") && reverse.contains("Retry the pending delta."), "{reverse}");
+    assert!(
+        resumed && reverse.starts_with("RINGO TASK ASSIGNMENT\nKind: full"),
+        "{reverse}"
+    );
+    assert!(
+        reverse.contains("Preserve undo as well.") && reverse.contains("Retry the pending delta."),
+        "{reverse}"
+    );
 }
 
 /// A Codex thread "t-1" whose cumulative usage grows by 100 input tokens a turn. Before its model acts it emits what
 /// `$0.before` holds (once), after its model acts what `$0.after` holds (once); `$0.fail` makes the turn fail.
 fn codex_compacting() -> String {
-    codex_script("", r#"n=$(cat "$0.n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$0.n"
+    codex_script(
+        "",
+        r#"n=$(cat "$0.n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$0.n"
 if [ -f "$0.before" ]; then cat "$0.before"; rm "$0.before"; fi
 if [ -f "$0.fail" ]; then rm "$0.fail"
   echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"status":"failed","error":{"message":"stopped after compaction"}}}}'; exit 0; fi
@@ -1741,10 +2786,12 @@ echo '{"method":"item/started","params":{"threadId":"t-1","item":{"type":"comman
 if [ -f "$0.after" ]; then cat "$0.after"; rm "$0.after"; fi
 echo '{"method":"item/completed","params":{"threadId":"t-1","item":{"type":"agentMessage","text":"ok"}}}'
 echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"t-1","tokenUsage":{"total":{"inputTokens":'$((n*100))',"cachedInputTokens":0,"outputTokens":'$n'}}}}'
-echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"status":"completed"}}}'"#)
+echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"status":"completed"}}}'"#,
+    )
 }
 
-const CODEX_COMPACTED: &str = "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t-1\",\"item\":{\"type\":\"contextCompaction\"}}}\n";
+const CODEX_COMPACTED: &str =
+    "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t-1\",\"item\":{\"type\":\"contextCompaction\"}}}\n";
 
 #[test]
 fn a_native_compaction_makes_the_next_turn_resend_the_full_assignment_on_the_same_thread() {
@@ -1760,21 +2807,51 @@ fn a_native_compaction_makes_the_next_turn_resend_the_full_assignment_on_the_sam
     };
     let mut s = open();
     let store = s.task_store().unwrap();
-    let mut task = store.create("compaction-create", "Keep the owner's state across compaction 🌍").unwrap();
-    task = store.update(&task.id, task.revision, "compaction-c1", TaskUpdate::AddConstraint("Never drop rollback.".into())).unwrap();
+    let mut task = store
+        .create("compaction-create", "Keep the owner's state across compaction 🌍")
+        .unwrap();
+    task = store
+        .update(
+            &task.id,
+            task.revision,
+            "compaction-c1",
+            TaskUpdate::AddConstraint("Never drop rollback.".into()),
+        )
+        .unwrap();
     s.select_task(&task.id).unwrap();
     said(&mut s, "codex", "begin");
     assert!(turn_text(&codex).starts_with("RINGO TASK ASSIGNMENT\nKind: full"));
     // delivery: a delta reaches the model (acknowledged by its action), then the provider compacts the thread
-    task = store.update(&task.id, task.revision, "compaction-c2", TaskUpdate::AddConstraint("Keep the API stable.".into())).unwrap();
+    task = store
+        .update(
+            &task.id,
+            task.revision,
+            "compaction-c2",
+            TaskUpdate::AddConstraint("Keep the API stable.".into()),
+        )
+        .unwrap();
     fs::write(format!("{}.after", codex.display()), CODEX_COMPACTED).unwrap();
     let compacted = said(&mut s, "codex", "work on it");
     assert!(turn_text(&codex).starts_with("RINGO TASK ASSIGNMENT\nKind: delta"));
     let job = s.job(compacted).unwrap();
     assert_eq!(job.compactions, 1);
-    assert!(job.log.iter().any(|l| l.contains("task assignment cursor(s) on this conversation invalidated")), "{:?}", job.log);
+    assert!(
+        job.log
+            .iter()
+            .any(|l| l.contains("task assignment cursor(s) on this conversation invalidated")),
+        "{:?}",
+        job.log
+    );
     // cumulative usage is untouched by the compaction: the turn counts what it added, as any resumed turn
-    assert_eq!(job.tokens, Tokens { input: 100, cache_read: 0, cache_write: 0, output: 1 });
+    assert_eq!(
+        job.tokens,
+        Tokens {
+            input: 100,
+            cache_read: 0,
+            cache_write: 0,
+            output: 1
+        }
+    );
     // a restart: the invalidation is durable, not only this process's memory
     let kept = s.keep(None).unwrap();
     drop(s);
@@ -1784,17 +2861,37 @@ fn a_native_compaction_makes_the_next_turn_resend_the_full_assignment_on_the_sam
     said(&mut s, "codex", "go on");
     let refresh = turn_text(&codex);
     assert!(refresh.starts_with("RINGO TASK ASSIGNMENT\nKind: full"), "{refresh}");
-    assert!(refresh.contains(&format!("Task: {} at revision {}", task.id, task.revision)), "{refresh}");
-    assert!(refresh.contains("Never drop rollback.") && refresh.contains("Keep the API stable."), "{refresh}");
+    assert!(
+        refresh.contains(&format!("Task: {} at revision {}", task.id, task.revision)),
+        "{refresh}"
+    );
+    assert!(
+        refresh.contains("Never drop rollback.") && refresh.contains("Keep the API stable."),
+        "{refresh}"
+    );
     assert_eq!(threads(&codex).last().unwrap()["method"], "thread/resume");
     assert_eq!(threads(&codex).last().unwrap()["params"]["threadId"], "t-1");
     // acknowledged: nothing new is repeated, and a later change is a delta again
     said(&mut s, "codex", "nothing changed");
-    assert!(!turn_text(&codex).contains("RINGO TASK ASSIGNMENT"), "{}", turn_text(&codex));
-    store.update(&task.id, task.revision, "compaction-c3", TaskUpdate::NextAction("Ship it.".into())).unwrap();
+    assert!(
+        !turn_text(&codex).contains("RINGO TASK ASSIGNMENT"),
+        "{}",
+        turn_text(&codex)
+    );
+    store
+        .update(
+            &task.id,
+            task.revision,
+            "compaction-c3",
+            TaskUpdate::NextAction("Ship it.".into()),
+        )
+        .unwrap();
     said(&mut s, "codex", "next");
     let delta = turn_text(&codex);
-    assert!(delta.starts_with("RINGO TASK ASSIGNMENT\nKind: delta") && delta.contains("Ship it."), "{delta}");
+    assert!(
+        delta.starts_with("RINGO TASK ASSIGNMENT\nKind: delta") && delta.contains("Ship it."),
+        "{delta}"
+    );
     assert!(!delta.contains("Never drop rollback."), "{delta}");
 }
 
@@ -1806,7 +2903,10 @@ fn cursor_files(state: &Path, task: &str) -> Vec<PathBuf> {
             if path.is_dir() {
                 walk(&path, task, out);
             } else if path.extension().is_some_and(|e| e == "json")
-                && path.parent().is_some_and(|p| p.ends_with(Path::new(task).join("cursors"))) {
+                && path
+                    .parent()
+                    .is_some_and(|p| p.ends_with(Path::new(task).join("cursors")))
+            {
                 out.push(path);
             }
         }
@@ -1832,7 +2932,14 @@ fn a_pending_refresh_survives_a_restart_even_when_a_stale_cursor_is_back_at_the_
     let mut s = open();
     let store = s.task_store().unwrap();
     let mut task = store.create("restart-create", "Refresh after a restart").unwrap();
-    task = store.update(&task.id, task.revision, "restart-c1", TaskUpdate::AddConstraint("Keep the audit log.".into())).unwrap();
+    task = store
+        .update(
+            &task.id,
+            task.revision,
+            "restart-c1",
+            TaskUpdate::AddConstraint("Keep the audit log.".into()),
+        )
+        .unwrap();
     s.select_task(&task.id).unwrap();
     said(&mut s, "codex", "begin");
     assert!(turn_text(&codex).starts_with("RINGO TASK ASSIGNMENT\nKind: full"));
@@ -1845,7 +2952,10 @@ fn a_pending_refresh_survives_a_restart_even_when_a_stale_cursor_is_back_at_the_
     let compacted = said(&mut s, "codex", "work on it");
     assert!(!turn_text(&codex).contains("RINGO TASK ASSIGNMENT"));
     assert_eq!(s.job(compacted).unwrap().compactions, 1);
-    assert!(cursor_files(&state, &task.id).is_empty(), "the compaction removes the cursor");
+    assert!(
+        cursor_files(&state, &task.id).is_empty(),
+        "the compaction removes the cursor"
+    );
     let usage_before = s.job(compacted).unwrap().tokens;
     // the stale cursor is back on disk (a removal that did not hold), and the shell restarts
     fs::write(&cursors[0], &stale).unwrap();
@@ -1856,20 +2966,46 @@ fn a_pending_refresh_survives_a_restart_even_when_a_stale_cursor_is_back_at_the_
     let mut s = open();
     s.go_on(&kept).unwrap();
     // the restored refresh removed the stale cursor again; the provider thread and its running usage go on
-    assert!(cursor_files(&state, &task.id).is_empty(), "the stale cursor is not resumed");
+    assert!(
+        cursor_files(&state, &task.id).is_empty(),
+        "the stale cursor is not resumed"
+    );
     let refreshed = said(&mut s, "codex", "go on");
     let refresh = turn_text(&codex);
     assert!(refresh.starts_with("RINGO TASK ASSIGNMENT\nKind: full"), "{refresh}");
-    assert!(refresh.contains(&format!("Task: {} at revision {}", task.id, task.revision)), "{refresh}");
+    assert!(
+        refresh.contains(&format!("Task: {} at revision {}", task.id, task.revision)),
+        "{refresh}"
+    );
     assert!(refresh.contains("Keep the audit log."), "{refresh}");
     assert_eq!(threads(&codex).last().unwrap()["method"], "thread/resume");
     assert_eq!(threads(&codex).last().unwrap()["params"]["threadId"], "t-1");
     // the third turn adds 100 input tokens over the running total the restart handed on, not all 300 again
-    assert_eq!(usage_before, Tokens { input: 100, cache_read: 0, cache_write: 0, output: 1 });
-    assert_eq!(s.job(refreshed).unwrap().tokens, Tokens { input: 100, cache_read: 0, cache_write: 0, output: 1 });
+    assert_eq!(
+        usage_before,
+        Tokens {
+            input: 100,
+            cache_read: 0,
+            cache_write: 0,
+            output: 1
+        }
+    );
+    assert_eq!(
+        s.job(refreshed).unwrap().tokens,
+        Tokens {
+            input: 100,
+            cache_read: 0,
+            cache_write: 0,
+            output: 1
+        }
+    );
     // acknowledged once more: the refresh is done, and a later restart owes nothing
     said(&mut s, "codex", "nothing changed");
-    assert!(!turn_text(&codex).contains("RINGO TASK ASSIGNMENT"), "{}", turn_text(&codex));
+    assert!(
+        !turn_text(&codex).contains("RINGO TASK ASSIGNMENT"),
+        "{}",
+        turn_text(&codex)
+    );
     let kept = s.keep(None).unwrap();
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
     assert_eq!(saved["refresh"], serde_json::json!([]), "{saved}");
@@ -1886,9 +3022,23 @@ fn a_refresh_stays_owed_to_every_task_on_the_thread_until_all_its_cursors_are_go
     s.context_mode = ringo_cli::context_policy::Mode::Static;
     let store = s.task_store().unwrap();
     let mut a = store.create("two-a-create", "Task A").unwrap();
-    a = store.update(&a.id, a.revision, "two-a-c1", TaskUpdate::AddConstraint("A keeps its audit log.".into())).unwrap();
+    a = store
+        .update(
+            &a.id,
+            a.revision,
+            "two-a-c1",
+            TaskUpdate::AddConstraint("A keeps its audit log.".into()),
+        )
+        .unwrap();
     let mut b = store.create("two-b-create", "Task B").unwrap();
-    b = store.update(&b.id, b.revision, "two-b-c1", TaskUpdate::AddConstraint("B never drops rollback.".into())).unwrap();
+    b = store
+        .update(
+            &b.id,
+            b.revision,
+            "two-b-c1",
+            TaskUpdate::AddConstraint("B never drops rollback.".into()),
+        )
+        .unwrap();
     // both tasks are delivered and acknowledged on the same Codex thread t-1
     s.select_task(&b.id).unwrap();
     said(&mut s, "codex", "begin B");
@@ -1908,13 +3058,23 @@ fn a_refresh_stays_owed_to_every_task_on_the_thread_until_all_its_cursors_are_go
     fs::write(format!("{}.after", codex.display()), CODEX_COMPACTED).unwrap();
     let compacted = said(&mut s, "codex", "work on A");
     let log = &s.job(compacted).unwrap().log;
-    assert!(log.iter().any(|l| l.contains("could not be invalidated on disk")), "{log:?}");
+    assert!(
+        log.iter().any(|l| l.contains("could not be invalidated on disk")),
+        "{log:?}"
+    );
     // A's refresh is complete, but the retried invalidation fails again: nothing is acknowledged, the marker stays
     let refreshed = said(&mut s, "codex", "go on A");
     let refresh = turn_text(&codex);
-    assert!(refresh.starts_with("RINGO TASK ASSIGNMENT\nKind: full") && refresh.contains("A keeps its audit log."), "{refresh}");
+    assert!(
+        refresh.starts_with("RINGO TASK ASSIGNMENT\nKind: full") && refresh.contains("A keeps its audit log."),
+        "{refresh}"
+    );
     let log = &s.job(refreshed).unwrap().log;
-    assert!(log.iter().any(|l| l.contains("task assignment was not acknowledged") && l.contains("compacted")), "{log:?}");
+    assert!(
+        log.iter()
+            .any(|l| l.contains("task assignment was not acknowledged") && l.contains("compacted")),
+        "{log:?}"
+    );
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(s.keep(None).unwrap()).unwrap()).unwrap();
     assert_eq!(saved["refresh"], serde_json::json!([["codex", "t-1"]]), "{saved}");
     // the fault clears and B's stale cursor is back at B's unchanged revision: B is still owed the complete state
@@ -1924,17 +3084,29 @@ fn a_refresh_stays_owed_to_every_task_on_the_thread_until_all_its_cursors_are_go
     said(&mut s, "codex", "go on B");
     let refresh = turn_text(&codex);
     assert!(refresh.starts_with("RINGO TASK ASSIGNMENT\nKind: full"), "{refresh}");
-    assert!(refresh.contains(&format!("Task: {} at revision {}", b.id, b.revision)) && refresh.contains("B never drops rollback."), "{refresh}");
+    assert!(
+        refresh.contains(&format!("Task: {} at revision {}", b.id, b.revision))
+            && refresh.contains("B never drops rollback."),
+        "{refresh}"
+    );
     assert_eq!(threads(&codex).last().unwrap()["params"]["threadId"], "t-1");
     // now every cursor on t-1 was removed before B's acknowledgement: the refresh is done
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(s.keep(None).unwrap()).unwrap()).unwrap();
     assert_eq!(saved["refresh"], serde_json::json!([]), "{saved}");
     said(&mut s, "codex", "nothing changed for B");
-    assert!(!turn_text(&codex).contains("RINGO TASK ASSIGNMENT"), "{}", turn_text(&codex));
+    assert!(
+        !turn_text(&codex).contains("RINGO TASK ASSIGNMENT"),
+        "{}",
+        turn_text(&codex)
+    );
     // A was never acknowledged after the compaction, so it gets its complete state once more
     s.select_task(&a.id).unwrap();
     said(&mut s, "codex", "back to A");
-    assert!(turn_text(&codex).starts_with("RINGO TASK ASSIGNMENT\nKind: full"), "{}", turn_text(&codex));
+    assert!(
+        turn_text(&codex).starts_with("RINGO TASK ASSIGNMENT\nKind: full"),
+        "{}",
+        turn_text(&codex)
+    );
 }
 
 #[test]
@@ -1947,7 +3119,9 @@ fn a_compaction_before_delivery_is_never_acknowledged_and_a_subagents_compaction
     s.codex_home = root().join("codex-home-task-compaction-fail");
     s.context_mode = ringo_cli::context_policy::Mode::Static;
     let store = s.task_store().unwrap();
-    let mut task = store.create("compaction-fail-create", "Survive a failed compacted turn").unwrap();
+    let mut task = store
+        .create("compaction-fail-create", "Survive a failed compacted turn")
+        .unwrap();
     s.select_task(&task.id).unwrap();
     said(&mut s, "codex", "begin");
     // a subagent's compaction (another thread) does not invalidate the parent: the next turn sends nothing new
@@ -1956,19 +3130,41 @@ fn a_compaction_before_delivery_is_never_acknowledged_and_a_subagents_compaction
     let sub = said(&mut s, "codex", "with a subagent");
     assert_eq!(s.job(sub).unwrap().compactions, 0);
     said(&mut s, "codex", "after the subagent");
-    assert!(!turn_text(&codex).contains("RINGO TASK ASSIGNMENT"), "{}", turn_text(&codex));
+    assert!(
+        !turn_text(&codex).contains("RINGO TASK ASSIGNMENT"),
+        "{}",
+        turn_text(&codex)
+    );
     // a delta is prepared; the provider compacts before the model acts, and the turn fails
-    task = store.update(&task.id, task.revision, "compaction-fail-c1", TaskUpdate::AddConstraint("Pending through failure.".into())).unwrap();
+    task = store
+        .update(
+            &task.id,
+            task.revision,
+            "compaction-fail-c1",
+            TaskUpdate::AddConstraint("Pending through failure.".into()),
+        )
+        .unwrap();
     fs::write(format!("{}.before", codex.display()), CODEX_COMPACTED).unwrap();
     fs::write(format!("{}.fail", codex.display()), "").unwrap();
     let failed = s.launch_agent(agent("codex"), false, "this turn fails").unwrap();
     assert!(matches!(wait(&mut s, failed), Status::Failed(_)));
     assert!(turn_text(&codex).starts_with("RINGO TASK ASSIGNMENT\nKind: delta"));
-    assert!(s.job(failed).unwrap().log.iter().any(|l| l.contains("is not counted as retained")), "{:?}", s.job(failed).unwrap().log);
+    assert!(
+        s.job(failed)
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l.contains("is not counted as retained")),
+        "{:?}",
+        s.job(failed).unwrap().log
+    );
     // the next turn is complete (not a delta from the pre-compaction cursor), and carries the pending constraint
     said(&mut s, "codex", "retry");
     let retry = turn_text(&codex);
-    assert!(retry.starts_with("RINGO TASK ASSIGNMENT\nKind: full") && retry.contains("Pending through failure."), "{retry}");
+    assert!(
+        retry.starts_with("RINGO TASK ASSIGNMENT\nKind: full") && retry.contains("Pending through failure."),
+        "{retry}"
+    );
     let _ = task;
 }
 
@@ -1988,38 +3184,99 @@ fn every_turn_reports_its_assembly_and_an_opt_in_ceiling_refuses_before_any_mode
     let first = said(&mut s, "codex", message);
     let sent = turn_text(&codex);
     let a = s.job(first).unwrap().assembly.clone().unwrap();
-    assert_eq!(a["total"].as_u64().unwrap() as usize, sent.len(), "exact UTF-8 bytes of what was sent");
+    assert_eq!(
+        a["total"].as_u64().unwrap() as usize,
+        sent.len(),
+        "exact UTF-8 bytes of what was sent"
+    );
     assert_eq!(a["current_message"].as_u64().unwrap() as usize, message.len());
     assert_eq!(a["assignment_kind"], "full");
-    let parts: u64 = ["assignment", "anchor_record", "envelope", "current_message"].iter().map(|k| a[*k].as_u64().unwrap()).sum();
+    let parts: u64 = ["assignment", "anchor_record", "envelope", "current_message"]
+        .iter()
+        .map(|k| a[*k].as_u64().unwrap())
+        .sum();
     assert_eq!(parts, a["total"].as_u64().unwrap());
     assert!(a["estimate_tokens"]["method"].as_str().unwrap().contains("estimate"));
     assert!(a["provider_overhead"].as_str().unwrap().starts_with("unknown"));
-    assert!(a.get("output_reserve").is_none(), "no output reserve is known, so none is claimed");
+    assert!(
+        a.get("output_reserve").is_none(),
+        "no output reserve is known, so none is claimed"
+    );
     let rows = usage_rows(&state);
     assert_eq!(rows.last().unwrap()["assembly"]["total"], a["total"]);
-    assert!(s.context_report(&[agent("codex")]).contains(&format!("last turn sent {} bytes", sent.len())));
+    assert!(
+        s.context_report(&[agent("codex")])
+            .contains(&format!("last turn sent {} bytes", sent.len()))
+    );
     // an opt-in ceiling: a turn over it is refused before dispatch, nothing clipped, nothing acknowledged
     let calls = fs::read_to_string(format!("{}.n", codex.display())).unwrap();
-    store.update(&task.id, task.revision, "assembly-c1", TaskUpdate::AddConstraint("x".repeat(3_000))).unwrap();
+    store
+        .update(
+            &task.id,
+            task.revision,
+            "assembly-c1",
+            TaskUpdate::AddConstraint("x".repeat(3_000)),
+        )
+        .unwrap();
     s.prompt_ceiling = Some(1_000);
     let before_report = s.context_report(&[agent("codex")]);
-    let before_assignments = fs::read_dir(cursor_files(&state, &task.id)[0].parent().unwrap().parent().unwrap().join("assignments")).unwrap().count();
+    let before_assignments = fs::read_dir(
+        cursor_files(&state, &task.id)[0]
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("assignments"),
+    )
+    .unwrap()
+    .count();
     let err = s.launch_agent(agent("codex"), false, "a long one").unwrap_err();
-    assert!(err.contains("over RINGO_PROMPT_MAX_BYTES=1000") && err.contains("your message 10") && err.contains("no model call"), "{err}");
-    assert_eq!(fs::read_to_string(format!("{}.n", codex.display())).unwrap(), calls, "the provider was never started");
-    assert_eq!(s.context_report(&[agent("codex")]), before_report, "refused text is never labelled sent");
-    let after_assignments = fs::read_dir(cursor_files(&state, &task.id)[0].parent().unwrap().parent().unwrap().join("assignments")).unwrap().count();
-    assert_eq!(before_assignments, after_assignments, "refused prompts publish no assignment");
+    assert!(
+        err.contains("over RINGO_PROMPT_MAX_BYTES=1000")
+            && err.contains("your message 10")
+            && err.contains("no model call"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(format!("{}.n", codex.display())).unwrap(),
+        calls,
+        "the provider was never started"
+    );
+    assert_eq!(
+        s.context_report(&[agent("codex")]),
+        before_report,
+        "refused text is never labelled sent"
+    );
+    let after_assignments = fs::read_dir(
+        cursor_files(&state, &task.id)[0]
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("assignments"),
+    )
+    .unwrap()
+    .count();
+    assert_eq!(
+        before_assignments, after_assignments,
+        "refused prompts publish no assignment"
+    );
     // the refused turn left the conversation and the pending delta as they were
     s.prompt_ceiling = None;
     said(&mut s, "codex", "now it fits");
     let delta = turn_text(&codex);
-    assert!(delta.starts_with("RINGO TASK ASSIGNMENT\nKind: delta") && delta.contains(&"x".repeat(3_000)), "{delta}");
+    assert!(
+        delta.starts_with("RINGO TASK ASSIGNMENT\nKind: delta") && delta.contains(&"x".repeat(3_000)),
+        "{delta}"
+    );
     assert_eq!(threads(&codex).last().unwrap()["method"], "thread/resume");
     // a malformed ceiling refuses rather than silently running without one
     s.prompt_ceiling_error = ringo_cli::prompt_ceiling_from(Some("lots")).err();
-    assert!(s.launch_agent(agent("codex"), false, "x").unwrap_err().contains("not a positive whole number"));
+    assert!(
+        s.launch_agent(agent("codex"), false, "x")
+            .unwrap_err()
+            .contains("not a positive whole number")
+    );
     assert_eq!(ringo_cli::prompt_ceiling_from(Some(" 4096 ")), Ok(Some(4096)));
     assert_eq!(ringo_cli::prompt_ceiling_from(None), Ok(None));
     assert!(ringo_cli::prompt_ceiling_from(Some("0")).is_err());
@@ -2030,8 +3287,15 @@ fn unchanged_cumulative_usage_does_not_acknowledge_an_undelivered_delta() {
     let r = repo("task-stale-usage");
     let working = fake(&root(), "codex-stale-usage-working", &codex_ok());
     // A resumed thread that reports the same total as before, does no model work and fails.
-    let idle = fake(&root(), "codex-stale-usage-idle", &codex_script("", r#"echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"t-1","tokenUsage":{"total":{"inputTokens":10,"cachedInputTokens":4,"outputTokens":2}}}}'
-echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"status":"failed","error":{"message":"no model work"}}}}'"#));
+    let idle = fake(
+        &root(),
+        "codex-stale-usage-idle",
+        &codex_script(
+            "",
+            r#"echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"t-1","tokenUsage":{"total":{"inputTokens":10,"cachedInputTokens":4,"outputTokens":2}}}}'
+echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"status":"failed","error":{"message":"no model work"}}}}'"#,
+        ),
+    );
     let state = root().join("task-stale-usage-state");
     let mut s = Session::with_state_home(&r, &state, &state).unwrap();
     s.programs.insert(agent("codex"), working.clone());
@@ -2043,8 +3307,14 @@ echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"status":"fa
     assert!(turn_text(&working).starts_with("RINGO TASK ASSIGNMENT\nKind: full"));
 
     // A fresh owner change is pending when the resumed turn repeats its earlier cumulative total and fails.
-    let _task = store.update(&task.id, task.revision, "stale-constraint",
-                              TaskUpdate::AddConstraint("Still pending.".into())).unwrap();
+    let _task = store
+        .update(
+            &task.id,
+            task.revision,
+            "stale-constraint",
+            TaskUpdate::AddConstraint("Still pending.".into()),
+        )
+        .unwrap();
     s.programs.insert(agent("codex"), idle.clone());
     let failed = s.launch_agent(agent("codex"), false, "do no work").unwrap();
     assert_eq!(wait(&mut s, failed), Status::Failed("codex: no model work".into()));
@@ -2054,7 +3324,10 @@ echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"status":"fa
     said(&mut s, "codex", "retry the task");
     let delta = turn_text(&working);
     assert!(delta.starts_with("RINGO TASK ASSIGNMENT\nKind: delta"), "{delta}");
-    assert!(delta.contains("Still pending."), "the undelivered change was lost:\n{delta}");
+    assert!(
+        delta.contains("Still pending."),
+        "the undelivered change was lost:\n{delta}"
+    );
 }
 
 #[test]
@@ -2065,8 +3338,15 @@ fn a_restarted_shell_cannot_acknowledge_from_a_provider_total_it_never_observed(
     // action or reply settles the turn.
     let r = repo("task-restart-usage");
     let working = fake(&root(), "codex-restart-usage-working", &codex_ok());
-    let ahead = fake(&root(), "codex-restart-usage-ahead", &codex_script("", r#"echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"t-1","tokenUsage":{"total":{"inputTokens":20,"cachedInputTokens":8,"outputTokens":4}}}}'
-echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"status":"failed","error":{"message":"no model work"}}}}'"#));
+    let ahead = fake(
+        &root(),
+        "codex-restart-usage-ahead",
+        &codex_script(
+            "",
+            r#"echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"t-1","tokenUsage":{"total":{"inputTokens":20,"cachedInputTokens":8,"outputTokens":4}}}}'
+echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"status":"failed","error":{"message":"no model work"}}}}'"#,
+        ),
+    );
     let state = root().join("task-restart-usage-state");
     let open = || {
         let mut s = Session::with_state_home(&r, &state, &state).unwrap();
@@ -2076,15 +3356,23 @@ echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"status":"fa
     let mut s = open();
     s.programs.insert(agent("codex"), working.clone());
     let store = s.task_store().unwrap();
-    let task = store.create("restart-create", "Keep the pending delta across a crash.").unwrap();
+    let task = store
+        .create("restart-create", "Keep the pending delta across a crash.")
+        .unwrap();
     s.select_task(&task.id).unwrap();
     said(&mut s, "codex", "begin the task");
     assert!(turn_text(&working).starts_with("RINGO TASK ASSIGNMENT\nKind: full"));
     // The shell kept its watermark at the first turn's total (10/4/2), then crashed: the provider thread is ahead.
     let kept = s.keep(None).unwrap();
     drop(s);
-    let _task = store.update(&task.id, task.revision, "restart-constraint",
-                              TaskUpdate::AddConstraint("Survives the crash window.".into())).unwrap();
+    let _task = store
+        .update(
+            &task.id,
+            task.revision,
+            "restart-constraint",
+            TaskUpdate::AddConstraint("Survives the crash window.".into()),
+        )
+        .unwrap();
     let mut next = open();
     assert!(next.go_on(&kept).is_some());
     next.programs.insert(agent("codex"), ahead.clone());
@@ -2095,7 +3383,10 @@ echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"status":"fa
     said(&mut next, "codex", "retry the task");
     let delta = turn_text(&working);
     assert!(delta.starts_with("RINGO TASK ASSIGNMENT\nKind: delta"), "{delta}");
-    assert!(delta.contains("Survives the crash window."), "the undelivered change was lost:\n{delta}");
+    assert!(
+        delta.contains("Survives the crash window."),
+        "the undelivered change was lost:\n{delta}"
+    );
 }
 
 #[test]
@@ -2107,40 +3398,87 @@ fn a_task_update_that_cannot_start_stays_pending_and_required_overflow_makes_no_
     s.programs.insert(agent("claude"), claude.clone());
     let store = s.task_store().unwrap();
     let mut task = store.create("pending-create", "Preserve pending updates.").unwrap();
-    task = store.update(&task.id, task.revision, "initial-constraint", TaskUpdate::AddConstraint("Keep auth.".into())).unwrap();
+    task = store
+        .update(
+            &task.id,
+            task.revision,
+            "initial-constraint",
+            TaskUpdate::AddConstraint("Keep auth.".into()),
+        )
+        .unwrap();
     s.select_task(&task.id).unwrap();
     said(&mut s, "claude", "begin");
 
-    task = store.update(&task.id, task.revision, "pending-constraint", TaskUpdate::AddConstraint("Keep own work.".into())).unwrap();
+    task = store
+        .update(
+            &task.id,
+            task.revision,
+            "pending-constraint",
+            TaskUpdate::AddConstraint("Keep own work.".into()),
+        )
+        .unwrap();
     let broken = root().join("claude-task-broken");
     fs::write(&broken, "#!/bin/sh\n").unwrap();
     fs::set_permissions(&broken, fs::Permissions::from_mode(0o644)).unwrap();
     s.programs.insert(agent("claude"), broken);
     assert!(s.launch_agent(agent("claude"), false, "must not be delivered").is_err());
-    let _task = store.update(&task.id, task.revision, "pending-next", TaskUpdate::NextAction("Retry both pending fields.".into())).unwrap();
+    let _task = store
+        .update(
+            &task.id,
+            task.revision,
+            "pending-next",
+            TaskUpdate::NextAction("Retry both pending fields.".into()),
+        )
+        .unwrap();
     s.programs.insert(agent("claude"), claude.clone());
     said(&mut s, "claude", "retry");
     let (delta, resumed) = claude_heard(&claude);
-    assert!(resumed && delta.starts_with("RINGO TASK ASSIGNMENT\nKind: delta"), "{delta}");
-    assert!(delta.contains("Keep own work.") && delta.contains("Retry both pending fields."), "{delta}");
-    assert!(!delta.contains("Keep auth."), "the unchanged constraint was repeated: {delta}");
+    assert!(
+        resumed && delta.starts_with("RINGO TASK ASSIGNMENT\nKind: delta"),
+        "{delta}"
+    );
+    assert!(
+        delta.contains("Keep own work.") && delta.contains("Retry both pending fields."),
+        "{delta}"
+    );
+    assert!(
+        !delta.contains("Keep auth."),
+        "the unchanged constraint was repeated: {delta}"
+    );
 
     let huge = store.create("overflow-create", &"🌍".repeat(9_000)).unwrap();
     fs::write(r.join("huge-note.md"), "a readable artifact").unwrap();
-    let huge = store.update(&huge.id, huge.revision, "huge-artifact",
-                            TaskUpdate::AddArtifact(ArtifactRef { reference: "huge-note.md".into(), identity: None })).unwrap();
+    let huge = store
+        .update(
+            &huge.id,
+            huge.revision,
+            "huge-artifact",
+            TaskUpdate::AddArtifact(ArtifactRef {
+                reference: "huge-note.md".into(),
+                identity: None,
+            }),
+        )
+        .unwrap();
     s.select_task(&huge.id).unwrap();
     let missing = fake(&root(), "claude-overflow-runs", CLAUDE_TALKS);
     // Remove its observation files to prove that the required overflow returns before spawning this otherwise valid fake.
     let _ = fs::remove_file(format!("{}.stdin", missing.display()));
     let _ = fs::remove_file(format!("{}.argv", missing.display()));
     s.programs.insert(agent("claude"), missing.clone());
-    let error = s.launch_agent(agent("claude"), false, "this cannot make a model call").unwrap_err();
-    assert!(error.contains("required task state needs") && error.contains("nothing was sent or truncated"), "{error}");
+    let error = s
+        .launch_agent(agent("claude"), false, "this cannot make a model call")
+        .unwrap_err();
+    assert!(
+        error.contains("required task state needs") && error.contains("nothing was sent or truncated"),
+        "{error}"
+    );
     assert!(!PathBuf::from(format!("{}.stdin", missing.display())).exists());
     // A refused preparation publishes no evidence identity and no assignment, even though it could read the artifact.
     let evidence = ringo_cli::evidence::EvidenceStore::new(&state, &huge.repository).unwrap();
-    assert!(evidence.registered(&huge).unwrap().is_empty(), "a refused preparation must not publish evidence");
+    assert!(
+        evidence.registered(&huge).unwrap().is_empty(),
+        "a refused preparation must not publish evidence"
+    );
     // The staged bytes may exist, but even a caller that knows the staged ID gets no read through the gateway.
     let staged_id = evidence.stage_task(&huge).unwrap().pop().unwrap().evidence_id.unwrap();
     let gateway = ringo_cli::gateway::Gateway::new(&state, &huge.repository).unwrap();
@@ -2148,14 +3486,20 @@ fn a_task_update_that_cannot_start_stays_pending_and_required_overflow_makes_no_
         "protocol": 1, "request_id": "staged", "op": "evidence_read",
         "params": { "task_id": huge.id, "evidence_id": staged_id }}));
     assert_eq!(response["ok"], serde_json::json!(false), "{response}");
-    assert_eq!(response["error"]["code"], serde_json::json!("unknown_evidence"), "{response}");
+    assert_eq!(
+        response["error"]["code"],
+        serde_json::json!("unknown_evidence"),
+        "{response}"
+    );
 }
 
 #[test]
 fn a_read_only_batch_serves_the_same_evidence_across_agents_and_a_restart_without_a_model_call() {
     let r = repo("task-gateway");
-    let (codex, claude) = (fake(&root(), "codex-task-gateway", &codex_ok()),
-                           fake(&root(), "claude-task-gateway", CLAUDE_TALKS));
+    let (codex, claude) = (
+        fake(&root(), "codex-task-gateway", &codex_ok()),
+        fake(&root(), "claude-task-gateway", CLAUDE_TALKS),
+    );
     let state = root().join("task-gateway-state");
     let open = || {
         let mut s = Session::with_state_home(&r, &state, &state).unwrap();
@@ -2168,42 +3512,101 @@ fn a_read_only_batch_serves_the_same_evidence_across_agents_and_a_restart_withou
     let store = s.task_store().unwrap();
     let mut task = store.create("gateway-create", "Share bounded evidence.").unwrap();
     fs::write(r.join("spec.md"), "the spec").unwrap();
-    task = store.update(&task.id, task.revision, "gateway-artifact",
-                        TaskUpdate::AddArtifact(ArtifactRef { reference: "spec.md".into(), identity: None })).unwrap();
-    task = store.update(&task.id, task.revision, "gateway-constraint",
-                        TaskUpdate::AddConstraint("Never send a raw path.".into())).unwrap();
+    task = store
+        .update(
+            &task.id,
+            task.revision,
+            "gateway-artifact",
+            TaskUpdate::AddArtifact(ArtifactRef {
+                reference: "spec.md".into(),
+                identity: None,
+            }),
+        )
+        .unwrap();
+    task = store
+        .update(
+            &task.id,
+            task.revision,
+            "gateway-constraint",
+            TaskUpdate::AddConstraint("Never send a raw path.".into()),
+        )
+        .unwrap();
     s.select_task(&task.id).unwrap();
     let claude_job = said(&mut s, "claude", "read the spec first");
-    task = store.attach(&task.id, task.revision, "gateway-attach", JobRef::from_job(s.job(claude_job).unwrap()).unwrap()).unwrap();
+    task = store
+        .attach(
+            &task.id,
+            task.revision,
+            "gateway-attach",
+            JobRef::from_job(s.job(claude_job).unwrap()).unwrap(),
+        )
+        .unwrap();
     said(&mut s, "codex", "take over");
     let handoff = turn_text(&codex);
     assert!(handoff.starts_with("RINGO TASK ASSIGNMENT\nKind: full"), "{handoff}");
     // Both the artifact and the attributed reply are named by opaque, task-scoped evidence IDs.
     let evidence = ringo_cli::evidence::EvidenceStore::new(&state, &task.repository).unwrap();
     let registered = evidence.registered(&task).unwrap();
-    let spec = registered.iter().find(|r| r.origin == ringo_cli::evidence::artifact_origin("spec.md"))
-        .and_then(|r| r.evidence_id.clone()).expect("the artifact is registered");
-    let reply = registered.iter().find(|r| r.origin.starts_with("job:") && r.origin.ends_with(":reply.md"))
-        .and_then(|r| r.evidence_id.clone()).expect("the attached reply is registered");
-    assert!(handoff.contains(&spec) && handoff.contains(&reply), "the handoff names both ids:\n{handoff}");
+    let spec = registered
+        .iter()
+        .find(|r| r.origin == ringo_cli::evidence::artifact_origin("spec.md"))
+        .and_then(|r| r.evidence_id.clone())
+        .expect("the artifact is registered");
+    let reply = registered
+        .iter()
+        .find(|r| r.origin.starts_with("job:") && r.origin.ends_with(":reply.md"))
+        .and_then(|r| r.evidence_id.clone())
+        .expect("the attached reply is registered");
+    assert!(
+        handoff.contains(&spec) && handoff.contains(&reply),
+        "the handoff names both ids:\n{handoff}"
+    );
 
-    let runs_before = fs::read_to_string(format!("{}.args", codex.display())).unwrap_or_default().lines().count();
+    let runs_before = fs::read_to_string(format!("{}.args", codex.display()))
+        .unwrap_or_default()
+        .lines()
+        .count();
     // A host transport, not a model: one read-only batch over the CLI adapter.
-    let discovery = tools(&state, &r, &serde_json::json!({
-        "protocol": 1, "request_id": "discover", "op": "discover", "params": {},
-    }));
+    let discovery = tools(
+        &state,
+        &r,
+        &serde_json::json!({
+            "protocol": 1, "request_id": "discover", "op": "discover", "params": {},
+        }),
+    );
     assert_eq!(discovery["ok"], serde_json::json!(true), "{discovery}");
-    let names: Vec<&str> = discovery["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["discover", "task_read", "evidence_read", "evidence_search", "batch_read"]);
-    assert!(handoff.contains("evidence_search"), "the assignment names the tool its agent can reach:\n{handoff}");
-    let batch = tools(&state, &r, &serde_json::json!({
-        "protocol": 1, "request_id": "batch", "op": "batch_read", "params": { "steps": [
-            { "tool": "task_read", "params": { "task_id": task.id } },
-            { "tool": "evidence_read", "params": { "task_id": task.id, "evidence_id": spec } },
-            { "tool": "evidence_read", "params": { "task_id": task.id, "evidence_id": reply, "max_bytes": 64 } },
-            { "tool": "evidence_search", "params": { "task_id": task.id, "evidence_id": spec, "query": "spec" } },
-        ] },
-    }));
+    let names: Vec<&str> = discovery["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "discover",
+            "task_read",
+            "evidence_read",
+            "evidence_search",
+            "batch_read"
+        ]
+    );
+    assert!(
+        handoff.contains("evidence_search"),
+        "the assignment names the tool its agent can reach:\n{handoff}"
+    );
+    let batch = tools(
+        &state,
+        &r,
+        &serde_json::json!({
+            "protocol": 1, "request_id": "batch", "op": "batch_read", "params": { "steps": [
+                { "tool": "task_read", "params": { "task_id": task.id } },
+                { "tool": "evidence_read", "params": { "task_id": task.id, "evidence_id": spec } },
+                { "tool": "evidence_read", "params": { "task_id": task.id, "evidence_id": reply, "max_bytes": 64 } },
+                { "tool": "evidence_search", "params": { "task_id": task.id, "evidence_id": spec, "query": "spec" } },
+            ] },
+        }),
+    );
     assert_eq!(batch["ok"], serde_json::json!(true), "{batch}");
     assert_eq!(batch["task_revision"], serde_json::json!(task.revision));
     assert_eq!(batch["result"]["complete"], serde_json::json!(true), "{batch}");
@@ -2212,16 +3615,29 @@ fn a_read_only_batch_serves_the_same_evidence_across_agents_and_a_restart_withou
     assert_eq!(results[0]["result"]["revision"], serde_json::json!(task.revision));
     assert_eq!(results[1]["result"]["content"], serde_json::json!("the spec"));
     assert_eq!(results[2]["result"]["content"], serde_json::json!("done"));
-    assert_eq!(results[3]["result"]["matches"][0]["excerpt"], serde_json::json!("the spec"));
+    assert_eq!(
+        results[3]["result"]["matches"][0]["excerpt"],
+        serde_json::json!("the spec")
+    );
     assert_eq!(results[3]["result"]["matches"][0]["start"], serde_json::json!(4));
     // A structured refusal is a response, not a crash or a model call.
-    let refusal = tools(&state, &r, &serde_json::json!({
-        "protocol": 1, "request_id": "missing", "op": "task_read", "params": { "task_id": "t-000000000000000000000000" },
-    }));
+    let refusal = tools(
+        &state,
+        &r,
+        &serde_json::json!({
+            "protocol": 1, "request_id": "missing", "op": "task_read", "params": { "task_id": "t-000000000000000000000000" },
+        }),
+    );
     assert_eq!(refusal["ok"], serde_json::json!(false));
     assert_eq!(refusal["error"]["code"], serde_json::json!("unknown_task"));
-    assert_eq!(fs::read_to_string(format!("{}.args", codex.display())).unwrap_or_default().lines().count(),
-               runs_before, "a read-only batch makes no model call");
+    assert_eq!(
+        fs::read_to_string(format!("{}.args", codex.display()))
+            .unwrap_or_default()
+            .lines()
+            .count(),
+        runs_before,
+        "a read-only batch makes no model call"
+    );
 
     // Restart the shell; a fresh gateway process still resolves the same task revision and evidence bytes.
     let kept = s.keep(None).unwrap();
@@ -2229,10 +3645,14 @@ fn a_read_only_batch_serves_the_same_evidence_across_agents_and_a_restart_withou
     let mut resumed = open();
     resumed.go_on(&kept).unwrap();
     assert_eq!(resumed.selected_task().unwrap().unwrap().id, task.id);
-    let after = tools(&state, &r, &serde_json::json!({
-        "protocol": 1, "request_id": "after-restart", "op": "evidence_read",
-        "params": { "task_id": task.id, "evidence_id": spec, "task_revision": task.revision },
-    }));
+    let after = tools(
+        &state,
+        &r,
+        &serde_json::json!({
+            "protocol": 1, "request_id": "after-restart", "op": "evidence_read",
+            "params": { "task_id": task.id, "evidence_id": spec, "task_revision": task.revision },
+        }),
+    );
     assert_eq!(after["ok"], serde_json::json!(true), "{after}");
     assert_eq!(after["result"]["content"], serde_json::json!("the spec"));
     assert_eq!(after["task_revision"], serde_json::json!(task.revision));
@@ -2243,19 +3663,40 @@ fn tools(state: &Path, repo: &Path, request: &serde_json::Value) -> serde_json::
     use std::io::Write;
     use std::process::Stdio;
     let mut child = Command::new(env!("CARGO_BIN_EXE_ringo"))
-        .args(["tools", "--repo", repo.to_str().unwrap(), "--state", state.to_str().unwrap()])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().expect("ringo tools starts");
-    child.stdin.as_mut().unwrap().write_all(request.to_string().as_bytes()).unwrap();
+        .args([
+            "tools",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--state",
+            state.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("ringo tools starts");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(request.to_string().as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "ringo tools failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "ringo tools failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     serde_json::from_slice(&out.stdout).expect("the adapter writes one JSON response")
 }
 
 #[test]
 fn agents_share_one_conversation_and_a_long_one_starts_fresh_from_ringos_record() {
     let r = repo("handoff");
-    let (codex, claude) = (fake(&root(), "codex-handoff", &codex_ok()), fake(&root(), "claude-handoff", CLAUDE_TALKS));
+    let (codex, claude) = (
+        fake(&root(), "codex-handoff", &codex_ok()),
+        fake(&root(), "claude-handoff", CLAUDE_TALKS),
+    );
     let mut s = session(&r, agent("claude"), &claude);
     s.programs.insert(agent("codex"), codex.clone());
     s.codex_home = root().join("codex-home-golden");
@@ -2264,37 +3705,86 @@ fn agents_share_one_conversation_and_a_long_one_starts_fresh_from_ringos_record(
     // Codex's first turn hears the conversation so far, from Ringo's own record: no model call writes it.
     said(&mut s, "codex", "take it from here");
     let told = turn_text(&codex);
-    assert!(told.starts_with("Ringo's record of this conversation so far, which you start fresh from"), "{told}");
-    assert!(told.contains("#1 · the owner to claude: fix it\nclaude: done\n"), "{told}");
+    assert!(
+        told.starts_with("Ringo's record of this conversation so far, which you start fresh from"),
+        "{told}"
+    );
+    assert!(
+        told.contains("#1 · the owner to claude: fix it\nclaude: done\n"),
+        "{told}"
+    );
     assert!(told.ends_with("The owner's new message:\ntake it from here"), "{told}");
     // Claude goes on with its own conversation and hears only what happened since its last turn: the words, the
     // reply, the files and the change itself.
     said(&mut s, "claude", "and now");
     let (told, resumed) = claude_heard(&claude);
-    assert!(resumed && told.starts_with("While you were away, other agents took turns"), "{told}");
-    assert!(told.contains("#2 · the owner to codex: take it from here\ncodex: all done\n") && !told.contains("#1 ·"), "{told}");
-    assert!(told.contains("changed: b.txt, c.bin, made.txt") && told.contains("+made"), "{told}");
+    assert!(
+        resumed && told.starts_with("While you were away, other agents took turns"),
+        "{told}"
+    );
+    assert!(
+        told.contains("#2 · the owner to codex: take it from here\ncodex: all done\n") && !told.contains("#1 ·"),
+        "{told}"
+    );
+    assert!(
+        told.contains("changed: b.txt, c.bin, made.txt") && told.contains("+made"),
+        "{told}"
+    );
     let id = said(&mut s, "claude", "GROW");
-    assert_eq!(claude_heard(&claude), ("GROW".into(), true), "nothing new since its own turn");
+    assert_eq!(
+        claude_heard(&claude),
+        ("GROW".into(), true),
+        "nothing new since its own turn"
+    );
     // Its window passed 64k: the next turn starts fresh from the record of the whole conversation.
     let id2 = said(&mut s, "claude", "then");
     let (told, resumed) = claude_heard(&claude);
-    assert!(!resumed && told.starts_with("Ringo's record of this conversation so far, which you start fresh from"), "{told}");
-    assert!(["#1 · ", "#2 · ", "#3 · ", &format!("#{id} · the owner to claude: GROW")].iter().all(|t| told.contains(t)), "{told}");
+    assert!(
+        !resumed && told.starts_with("Ringo's record of this conversation so far, which you start fresh from"),
+        "{told}"
+    );
+    assert!(
+        ["#1 · ", "#2 · ", "#3 · ", &format!("#{id} · the owner to claude: GROW")]
+            .iter()
+            .all(|t| told.contains(t)),
+        "{told}"
+    );
     assert!(told.ends_with("The owner's new message:\nthen"));
-    assert!(s.job(id2).unwrap().log.iter().any(|l| l.starts_with("handoff: claude starts fresh")));
+    assert!(
+        s.job(id2)
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l.starts_with("handoff: claude starts fresh"))
+    );
     let whole = fs::read_to_string(s.job(id2).unwrap().dir.join("record.md")).unwrap();
-    assert!(whole.contains("#2 · the owner to codex: take it from here") && whole.contains("+made"), "the record uncut");
+    assert!(
+        whole.contains("#2 · the owner to codex: take it from here") && whole.contains("+made"),
+        "the record uncut"
+    );
     said(&mut s, "claude", "after");
-    assert_eq!(claude_heard(&claude), ("after".into(), true), "the new conversation goes on as any other");
+    assert_eq!(
+        claude_heard(&claude),
+        ("after".into(), true),
+        "the new conversation goes on as any other"
+    );
     // Past the threshold, but the record would not be half the window: claude resumes, still told what codex did.
     said(&mut s, "claude", "HUGE");
     s.handoff_at = 200; // past it, but the whole record is more than half of 305 tokens
     said(&mut s, "codex", "meanwhile");
     let id = said(&mut s, "claude", "and so");
     let (told, resumed) = claude_heard(&claude);
-    assert!(resumed && told.starts_with("While you were away") && told.contains("the owner to codex: meanwhile"), "{told}");
-    assert!(s.job(id).unwrap().log.iter().any(|l| l.starts_with("told claude what #")));
+    assert!(
+        resumed && told.starts_with("While you were away") && told.contains("the owner to codex: meanwhile"),
+        "{told}"
+    );
+    assert!(
+        s.job(id)
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l.starts_with("told claude what #"))
+    );
     // /clear: a new conversation, which hears nothing of the old one.
     s.forget();
     said(&mut s, "codex", "new");
@@ -2307,13 +3797,22 @@ fn together_agents_work_side_by_side_and_each_hears_every_turn_it_missed() {
     const LATE: &str = r#"case "$turn" in *SLOW*) sleep 1; echo late > late.txt
   echo "{\"method\":\"item/started\",\"params\":{\"threadId\":\"t-1\",\"item\":{\"type\":\"fileChange\",\"changes\":[{\"path\":\"$PWD/late.txt\"}]}}}" ;; esac"#;
     let r = repo("side");
-    let codex = fake(&root(), "codex-side", &codex_script(&format!("{CODEX_EDITS}\n{LATE}"), &codex_done("all done", (10, 4, 2))));
+    let codex = fake(
+        &root(),
+        "codex-side",
+        &codex_script(&format!("{CODEX_EDITS}\n{LATE}"), &codex_done("all done", (10, 4, 2))),
+    );
     let claude = fake(&root(), "claude-side", CLAUDE_TALKS);
     let mut s = session(&r, agent("claude"), &claude);
     s.programs.insert(agent("codex"), codex.clone());
     s.codex_home = root().join("codex-home-golden");
     let slow = s.launch_agent(agent("codex"), false, "SLOW").unwrap();
-    assert!(s.launch_agent(agent("codex"), false, "again").unwrap_err().contains(&format!("#{slow}")), "each agent one turn at a time");
+    assert!(
+        s.launch_agent(agent("codex"), false, "again")
+            .unwrap_err()
+            .contains(&format!("#{slow}")),
+        "each agent one turn at a time"
+    );
     let deadline = Instant::now() + Duration::from_secs(20);
     while s.job(slow).unwrap().touched.is_empty() {
         assert!(Instant::now() < deadline, "codex said no edit");
@@ -2325,10 +3824,22 @@ fn together_agents_work_side_by_side_and_each_hears_every_turn_it_missed() {
     assert_eq!(wait(&mut s, quick), Status::Done);
     assert!(s.job(slow).unwrap().running(), "codex still works");
     let (told, resumed) = claude_heard(&claude);
-    assert!(!resumed && told.starts_with("Still at work in this folder as you start"), "{told}");
-    assert!(told.contains(&format!("#{slow} codex, asked: \"SLOW\"; edited so far: made.txt\n")), "{told}");
+    assert!(
+        !resumed && told.starts_with("Still at work in this folder as you start"),
+        "{told}"
+    );
+    assert!(
+        told.contains(&format!("#{slow} codex, asked: \"SLOW\"; edited so far: made.txt\n")),
+        "{told}"
+    );
     assert!(told.ends_with("The owner's new message:\nWRITE-O"), "{told}");
-    assert!(s.job(quick).unwrap().log.iter().any(|l| l == "told claude which turns are still at work here"));
+    assert!(
+        s.job(quick)
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l == "told claude which turns are still at work here")
+    );
     assert_eq!(wait(&mut s, slow), Status::Done);
     // an agent with no conversation yet hears the whole change up to the turn that ended last, which is not the last
     // listed: Codex's late file came after Claude's quick turn ended
@@ -2338,35 +3849,59 @@ fn together_agents_work_side_by_side_and_each_hears_every_turn_it_missed() {
     // own (Codex said it edited another and had run no command yet).
     said(&mut s, "codex", "next");
     let told = turn_text(&codex);
-    assert!(told.starts_with("While you were away") && told.contains(&format!("#{quick} · the owner to claude: WRITE-O")), "{told}");
-    assert!(told.contains("changed: o.txt") && !told.contains(&format!("#{slow} ·")), "{told}");
+    assert!(
+        told.starts_with("While you were away") && told.contains(&format!("#{quick} · the owner to claude: WRITE-O")),
+        "{told}"
+    );
+    assert!(
+        told.contains("changed: o.txt") && !told.contains(&format!("#{slow} ·")),
+        "{told}"
+    );
     // Claude hears both of Codex's turns: the one that ended after its own began, which a place in the lane would
     // miss, and the one since; never its own, and nothing twice.
     let now = said(&mut s, "claude", "and now");
     let (told, resumed) = claude_heard(&claude);
-    assert!(resumed && told.contains(&format!("#{slow} · the owner to codex: SLOW")) && told.contains("the owner to codex: next"), "{told}");
-    assert!(!told.contains(&format!("#{quick} ·")) && !told.contains("Still at work"), "{told}");
+    assert!(
+        resumed
+            && told.contains(&format!("#{slow} · the owner to codex: SLOW"))
+            && told.contains("the owner to codex: next"),
+        "{told}"
+    );
+    assert!(
+        !told.contains(&format!("#{quick} ·")) && !told.contains("Still at work"),
+        "{told}"
+    );
     said(&mut s, "claude", "again");
     assert_eq!(claude_heard(&claude), ("again".into(), true), "each turn told once");
     // /restart hands on the same: claude has heard every turn; codex has yet to hear claude's last two
     let carry = s.carry();
     assert!(!carry.iter().any(|(a, _)| a == "claude"), "{carry:?}");
     let codex_owed = &carry.iter().find(|(a, _)| a == "codex").unwrap().1;
-    assert!(codex_owed.starts_with(&format!("#{now} · the owner to claude: and now")) && !codex_owed.contains(&format!("#{quick} ·")),
-            "{codex_owed}");
+    assert!(
+        codex_owed.starts_with(&format!("#{now} · the owner to claude: and now"))
+            && !codex_owed.contains(&format!("#{quick} ·")),
+        "{codex_owed}"
+    );
     // a turn started in /separate stays its agent's own after /together: it is not named to the others
     s.separate = true;
     let alone = s.launch_agent(agent("codex"), false, "SLOW alone").unwrap();
     s.separate = false;
     said(&mut s, "claude", "meanwhile");
-    assert_eq!(claude_heard(&claude), ("meanwhile".into(), true), "nothing to tell, and no separate task named");
+    assert_eq!(
+        claude_heard(&claude),
+        ("meanwhile".into(), true),
+        "nothing to tell, and no separate task named"
+    );
     assert_eq!(wait(&mut s, alone), Status::Done);
 }
 
 #[test]
 fn a_turn_that_cannot_start_leaves_its_handoff_for_the_next() {
     let r = repo("no-start");
-    let (codex, claude) = (fake(&root(), "codex-no-start", &codex_ok()), fake(&root(), "claude-no-start", CLAUDE_TALKS));
+    let (codex, claude) = (
+        fake(&root(), "codex-no-start", &codex_ok()),
+        fake(&root(), "claude-no-start", CLAUDE_TALKS),
+    );
     let mut s = session(&r, agent("claude"), &claude);
     s.programs.insert(agent("codex"), codex.clone());
     s.codex_home = root().join("codex-home-golden");
@@ -2381,7 +3916,10 @@ fn a_turn_that_cannot_start_leaves_its_handoff_for_the_next() {
     s.programs.insert(agent("claude"), claude.clone());
     said(&mut s, "claude", "and now");
     let (told, resumed) = claude_heard(&claude);
-    assert!(resumed && told.contains(&format!("#{theirs} · the owner to codex: take it from here")), "{told}");
+    assert!(
+        resumed && told.contains(&format!("#{theirs} · the owner to codex: take it from here")),
+        "{told}"
+    );
 }
 
 #[test]
@@ -2390,7 +3928,10 @@ fn the_record_names_the_files_a_turn_edited_where_git_cannot_see_them() {
     let dir = root().join("no-undo");
     fs::create_dir_all(dir.join("inner/.git")).unwrap();
     let state = root().join("no-undo-state");
-    let (codex, claude) = (fake(&root(), "codex-no-undo", &codex_ok()), fake(&root(), "claude-no-undo", CLAUDE_TALKS));
+    let (codex, claude) = (
+        fake(&root(), "codex-no-undo", &codex_ok()),
+        fake(&root(), "claude-no-undo", CLAUDE_TALKS),
+    );
     let mut s = Session::with_state_home(&dir, &state, &root()).unwrap();
     assert!(!s.undoable());
     s.programs.insert(agent("claude"), claude.clone());
@@ -2399,8 +3940,12 @@ fn the_record_names_the_files_a_turn_edited_where_git_cannot_see_them() {
     said(&mut s, "claude", "WRITE-O");
     said(&mut s, "codex", "take it from here");
     let told = turn_text(&codex);
-    assert!(told.contains("#1 · the owner to claude: WRITE-O\nclaude: done\n") && told.contains("\nedited (as it reported): o.txt\n")
-            && !told.contains("changed:"), "{told}");
+    assert!(
+        told.contains("#1 · the owner to claude: WRITE-O\nclaude: done\n")
+            && told.contains("\nedited (as it reported): o.txt\n")
+            && !told.contains("changed:"),
+        "{told}"
+    );
 }
 
 #[test]
@@ -2415,19 +3960,54 @@ fn codex_suppresses_native_compaction_on_new_and_resumed_turns_unless_the_owner_
         said(s, "codex", "go");
         fs::read_to_string(codex.with_extension("argv")).unwrap()
     };
-    assert!(args(&mut s).lines().any(|l| l == "model_auto_compact_token_limit=1000000"));
+    assert!(
+        args(&mut s)
+            .lines()
+            .any(|l| l == "model_auto_compact_token_limit=1000000")
+    );
     assert_eq!(threads(&codex).last().unwrap()["method"], "thread/start");
-    assert!(args(&mut s).lines().any(|l| l == "model_auto_compact_token_limit=1000000"));
+    assert!(
+        args(&mut s)
+            .lines()
+            .any(|l| l == "model_auto_compact_token_limit=1000000")
+    );
     assert_eq!(threads(&codex).last().unwrap()["method"], "thread/resume");
-    fs::write(home.join("config.toml"), "model = \"x\"\nmodel_auto_compact_token_limit = 350000\n").unwrap();
-    assert!(!args(&mut s).contains("model_auto_compact_token_limit"), "the owner's own limit stands");
+    // a window chosen with /compaction: Codex compacts at nine tenths of it, past Ringo's start at four fifths
+    s.set_compaction(ringo_cli::context_policy::Compaction::Window(1_000_000));
+    assert!(
+        args(&mut s)
+            .lines()
+            .any(|l| l == "model_auto_compact_token_limit=900000")
+    );
+    s.set_compaction(ringo_cli::context_policy::Compaction::Adaptive);
+    fs::write(
+        home.join("config.toml"),
+        "model = \"x\"\nmodel_auto_compact_token_limit = 350000\n",
+    )
+    .unwrap();
+    assert!(
+        !args(&mut s).contains("model_auto_compact_token_limit"),
+        "the owner's own limit stands"
+    );
 }
 
 #[test]
 fn separate_agents_work_at_once_and_undo_keeps_their_work_apart() {
     let r = repo("separate");
-    let codex = fake(&root(), "codex-separate", &codex_script(&format!("case \"$turn\" in *SLOW*) sleep 1 ;; esac\n{CODEX_EDITS}"),
-                                                             &codex_done("all done", (10, 4, 2))));
+    // The slow turn waits for the test to let it go (up to 30s), not for a fixed second a busy machine can outlast.
+    let gate = root().join("separate-gate");
+    let _ = fs::remove_file(&gate);
+    let codex = fake(
+        &root(),
+        "codex-separate",
+        &codex_script(
+            &format!(
+                "case \"$turn\" in *SLOW*) i=0; while [ ! -e '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done ;; esac\n{CODEX_EDITS}",
+                gate.display()
+            ),
+            &codex_done("all done", (10, 4, 2)),
+        ),
+    );
     let claude = fake(&root(), "claude-separate", CLAUDE_TALKS);
     let mut s = session(&r, agent("claude"), &claude);
     s.programs.insert(agent("codex"), codex.clone());
@@ -2435,27 +4015,61 @@ fn separate_agents_work_at_once_and_undo_keeps_their_work_apart() {
     s.separate = true;
     let slow = s.launch_agent(agent("codex"), false, "SLOW").unwrap();
     let other = s.launch_agent(agent("claude"), false, "WRITE-O").unwrap();
-    assert!(s.launch_agent(agent("codex"), false, "again").unwrap_err().contains(&format!("#{slow}")), "each agent one turn at a time");
+    assert!(
+        s.launch_agent(agent("codex"), false, "again")
+            .unwrap_err()
+            .contains(&format!("#{slow}")),
+        "each agent one turn at a time"
+    );
     assert_eq!(wait(&mut s, other), Status::Done);
-    assert!(s.job(slow).unwrap().running(), "claude finished while codex still works");
-    assert_eq!(claude_heard(&claude), ("WRITE-O".into(), false), "neither is told what the other does");
+    assert!(
+        s.job(slow).unwrap().running(),
+        "claude finished while codex still works"
+    );
+    fs::write(&gate, "").unwrap();
+    assert_eq!(
+        claude_heard(&claude),
+        ("WRITE-O".into(), false),
+        "neither is told what the other does"
+    );
     assert_eq!(wait(&mut s, slow), Status::Done);
     assert_eq!(turn_text(&codex), "SLOW");
     // Each keeps the files it said it edited; what neither said it edited (codex's b.txt and c.bin, written by a
     // command) stays out of /undo, said in its log.
     assert_eq!(s.job(other).unwrap().changed, ["o.txt"]);
     assert_eq!(s.job(slow).unwrap().changed, ["made.txt"]);
-    assert!(s.job(slow).unwrap().log.iter().any(|l| l == &format!("b.txt, c.bin, o.txt changed while #{other} worked here too, so /undo leaves them")));
+    assert!(
+        s.job(slow)
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l == &format!("b.txt, c.bin, o.txt changed while #{other} worked here too, so /undo leaves them"))
+    );
     assert!(s.undo().unwrap().contains(&format!("undid #{other}")));
     assert!(!r.join("o.txt").exists() && r.join("made.txt").exists());
     assert!(s.undo().unwrap().contains(&format!("undid #{slow}")));
-    assert!(!r.join("made.txt").exists() && r.join("b.txt").exists(), "only its own file went back");
+    assert!(
+        !r.join("made.txt").exists() && r.join("b.txt").exists(),
+        "only its own file went back"
+    );
     // A command the other turn ran could have written any file without saying so: the turn keeps none for /undo.
+    fs::remove_file(&gate).unwrap();
     let slow = s.launch_agent(agent("codex"), false, "SLOW again").unwrap();
     let other = s.launch_agent(agent("claude"), false, "BASH").unwrap();
-    assert_eq!((wait(&mut s, other), wait(&mut s, slow)), (Status::Done, Status::Done));
-    assert!(s.job(slow).unwrap().changed.is_empty(), "made.txt came back, but #{other} ran a command meanwhile");
-    assert!(s.job(slow).unwrap().log.iter().any(|l| l == &format!("made.txt changed while #{other} ran commands here too, so /undo leaves it")));
+    assert_eq!(wait(&mut s, other), Status::Done);
+    fs::write(&gate, "").unwrap();
+    assert_eq!(wait(&mut s, slow), Status::Done);
+    assert!(
+        s.job(slow).unwrap().changed.is_empty(),
+        "made.txt came back, but #{other} ran a command meanwhile"
+    );
+    assert!(
+        s.job(slow)
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l == &format!("made.txt changed while #{other} ran commands here too, so /undo leaves it"))
+    );
     // Back together, the next turn hears nothing of what the others did on their own.
     s.separate = false;
     said(&mut s, "codex", "together");
@@ -2466,8 +4080,11 @@ fn separate_agents_work_at_once_and_undo_keeps_their_work_apart() {
 fn a_conversation_that_goes_on_after_a_restart_counts_only_what_each_turn_added() {
     let r = repo("usage-restart");
     // A resumed thread reports its usage so far, as the real Codex does: 12 after the first turn, 24 after the second.
-    let events = format!("case \"$thread\" in *thread/resume*)\n{}\n;; *)\n{}\n;; esac",
-                         codex_done("all done", (20, 8, 4)), codex_done("all done", (10, 4, 2)));
+    let events = format!(
+        "case \"$thread\" in *thread/resume*)\n{}\n;; *)\n{}\n;; esac",
+        codex_done("all done", (20, 8, 4)),
+        codex_done("all done", (10, 4, 2))
+    );
     let codex = fake(&root(), "codex-usage-restart", &codex_script("", &events));
     let open = || {
         let mut s = session(&r, agent("codex"), &codex);
@@ -2482,11 +4099,18 @@ fn a_conversation_that_goes_on_after_a_restart_counts_only_what_each_turn_added(
     let mut next = open();
     next.go_on(&kept).unwrap();
     let second = said(&mut next, "codex", "and then?");
-    assert_eq!(next.job(second).unwrap().tokens.total(), 12, "the 12 counted before the restart are not counted again");
+    assert_eq!(
+        next.job(second).unwrap().tokens.total(),
+        12,
+        "the 12 counted before the restart are not counted again"
+    );
     // a conversation that is no longer the agent's (a /clear, a fresh start) hands on no total
     next.forget();
     let cleared = next.keep(None).unwrap();
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(cleared).unwrap()).unwrap()["usage"], serde_json::json!([]));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(cleared).unwrap()).unwrap()["usage"],
+        serde_json::json!([])
+    );
 }
 
 /// An agy conversation kept by a shell from before agy's cache reads were counted in full (it took them as part of
@@ -2497,16 +4121,23 @@ fn a_conversation_that_goes_on_after_a_restart_counts_only_what_each_turn_added(
 fn an_agy_conversation_kept_before_cache_reads_were_counted_counts_only_its_turn() {
     let r = repo("agy-old-total");
     const RECORD: &str = "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\ncat > \"$0.stdin\"\n";
-    let event = |usage: &str, result: &str| format!(
-        "echo '{{\"event\":\"init\",\"conversation_id\":\"c-1\",\"init\":{{\"cwd\":\"x\"}}}}'\n\
+    let event = |usage: &str, result: &str| {
+        format!(
+            "echo '{{\"event\":\"init\",\"conversation_id\":\"c-1\",\"init\":{{\"cwd\":\"x\"}}}}'\n\
          echo '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"c-1\",\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"usage\":{usage}}}}}'\n\
-         echo '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"done\",\"usage\":{result}}}}}'");
+         echo '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"done\",\"usage\":{result}}}}}'"
+        )
+    };
     // the first turn: one call, 5,000 cache reads on 100 input; the second, resumed: one call of its own, and the
     // conversation's total so far
-    let first = event(r#"{"input_tokens":100,"cache_read_tokens":5000,"output_tokens":10}"#,
-                      r#"{"input_tokens":100,"cache_read_tokens":5000,"output_tokens":10}"#);
-    let second = event(r#"{"input_tokens":50,"cache_read_tokens":6000,"output_tokens":5}"#,
-                       r#"{"input_tokens":150,"cache_read_tokens":11000,"output_tokens":15}"#);
+    let first = event(
+        r#"{"input_tokens":100,"cache_read_tokens":5000,"output_tokens":10}"#,
+        r#"{"input_tokens":100,"cache_read_tokens":5000,"output_tokens":10}"#,
+    );
+    let second = event(
+        r#"{"input_tokens":50,"cache_read_tokens":6000,"output_tokens":5}"#,
+        r#"{"input_tokens":150,"cache_read_tokens":11000,"output_tokens":15}"#,
+    );
     let script = format!("#!/bin/sh\n{RECORD}case \"$*\" in *--conversation*)\n{second}\n;; *)\n{first}\n;; esac\n");
     let agy = fake(&root(), "agy-old-total", &script);
     let mut s = session(&r, agent("agy"), &agy);
@@ -2524,8 +4155,16 @@ fn an_agy_conversation_kept_before_cache_reads_were_counted_counts_only_its_turn
     next.go_on(&kept).unwrap();
     let two = next.launch_agent(agent("agy"), false, "and then?").unwrap();
     assert_eq!(wait(&mut next, two), Status::Done);
-    assert_eq!(next.job(two).unwrap().tokens, Tokens { input: 50, cache_read: 6_000, cache_write: 0, output: 5 },
-               "the turn's own call, not the first turn's 4,900 cache reads again");
+    assert_eq!(
+        next.job(two).unwrap().tokens,
+        Tokens {
+            input: 50,
+            cache_read: 6_000,
+            cache_write: 0,
+            output: 5
+        },
+        "the turn's own call, not the first turn's 4,900 cache reads again"
+    );
     // the conversation's total kept from here on is its new one
     let file: serde_json::Value = serde_json::from_slice(&fs::read(next.keep(None).unwrap()).unwrap()).unwrap();
     assert_eq!(file["usage"], serde_json::json!([["agy", "c-1", [150, 0, 11000, 15]]]));
@@ -2534,8 +4173,10 @@ fn an_agy_conversation_kept_before_cache_reads_were_counted_counts_only_its_turn
 #[test]
 fn a_turn_that_cannot_start_after_a_restart_is_still_told_the_turns_before_it() {
     let r = repo("no-start-restart");
-    let (codex, claude) = (fake(&root(), "codex-no-start-restart", &codex_ok()),
-                           fake(&root(), "claude-no-start-restart", CLAUDE_TALKS));
+    let (codex, claude) = (
+        fake(&root(), "codex-no-start-restart", &codex_ok()),
+        fake(&root(), "claude-no-start-restart", CLAUDE_TALKS),
+    );
     let open = || {
         let mut s = session(&r, agent("claude"), &claude);
         s.programs.insert(agent("codex"), codex.clone());
@@ -2558,47 +4199,87 @@ fn a_turn_that_cannot_start_after_a_restart_is_still_told_the_turns_before_it() 
     next.programs.insert(agent("claude"), claude.clone());
     said(&mut next, "claude", "and now");
     let (told, resumed) = claude_heard(&claude);
-    assert!(resumed && told.contains("#2 · the owner to codex: take it from here"), "{told}");
+    assert!(
+        resumed && told.contains("#2 · the owner to codex: take it from here"),
+        "{told}"
+    );
 }
 
 #[test]
 fn what_a_restart_carries_for_an_agent_stays_bounded() {
     let r = repo("carry-cap");
-    let (codex, claude) = (fake(&root(), "codex-carry-cap", &codex_ok()), fake(&root(), "claude-carry-cap", CLAUDE_TALKS));
+    let (codex, claude) = (
+        fake(&root(), "codex-carry-cap", &codex_ok()),
+        fake(&root(), "claude-carry-cap", CLAUDE_TALKS),
+    );
     let mut s = session(&r, agent("claude"), &claude);
     s.programs.insert(agent("codex"), codex);
     s.codex_home = root().join("codex-home-golden");
     // Claude has a conversation and was away for several restarts: what it is owed came to 150,000 characters
-    let old: String = (0..2_500).map(|n| format!("#{n} · the owner to codex: {}\n", "x".repeat(40))).collect();
+    let old: String = (0..2_500)
+        .map(|n| format!("#{n} · the owner to codex: {}\n", "x".repeat(40)))
+        .collect();
     assert!(old.len() > 150_000);
     s.resume(&[("claude".into(), "s-1".into())], &[("claude".into(), old)], &[]);
     let latest = said(&mut s, "codex", "take it from here");
     let carried = s.carry().into_iter().find(|(name, _)| name == "claude").unwrap().1;
-    assert!(carried.len() <= 60_100, "the sum had no limit: {} characters", carried.len());
-    assert!(carried.starts_with("(the earliest turns before the restart are cut)\n"), "{}", &carried[..80]);
-    assert!(carried.contains("#2499 · the owner to codex") && !carried.contains("#0 · the owner to codex"), "the newest stay");
-    assert!(carried.contains(&format!("#{latest} · the owner to codex: take it from here")), "and the turn since");
+    assert!(
+        carried.len() <= 60_100,
+        "the sum had no limit: {} characters",
+        carried.len()
+    );
+    assert!(
+        carried.starts_with("(the earliest turns before the restart are cut)\n"),
+        "{}",
+        &carried[..80]
+    );
+    assert!(
+        carried.contains("#2499 · the owner to codex") && !carried.contains("#0 · the owner to codex"),
+        "the newest stay"
+    );
+    assert!(
+        carried.contains(&format!("#{latest} · the owner to codex: take it from here")),
+        "and the turn since"
+    );
 }
 
 #[test]
 fn a_turn_that_dies_while_starting_leaves_its_handoff_for_the_next() {
     let r = repo("dies-starting");
-    let (codex, claude) = (fake(&root(), "codex-dies-starting", &codex_ok()), fake(&root(), "claude-dies-starting", CLAUDE_TALKS));
+    let (codex, claude) = (
+        fake(&root(), "codex-dies-starting", &codex_ok()),
+        fake(&root(), "claude-dies-starting", CLAUDE_TALKS),
+    );
     let mut s = session(&r, agent("claude"), &claude);
     s.programs.insert(agent("codex"), codex.clone());
     s.codex_home = root().join("codex-home-golden");
     said(&mut s, "claude", "fix it");
     let theirs = said(&mut s, "codex", "take it from here");
     // Claude's program starts and dies before it reads a word: the turn was told nothing, though it did start
-    let dies = fake(&root(), "claude-dies", "#!/bin/sh\nhead -n 1 >/dev/null\necho 'cannot reach the login service' >&2\nexit 1\n");
+    let dies = fake(
+        &root(),
+        "claude-dies",
+        "#!/bin/sh\nhead -n 1 >/dev/null\necho 'cannot reach the login service' >&2\nexit 1\n",
+    );
     s.programs.insert(agent("claude"), dies);
     let failed = s.launch_agent(agent("claude"), false, "and now").unwrap();
     assert!(matches!(wait(&mut s, failed), Status::Failed(_)));
-    assert!(s.job(failed).unwrap().log.iter().any(|l| l.contains("failed before it read its message")), "{:?}", s.job(failed).unwrap().log);
+    assert!(
+        s.job(failed)
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l.contains("failed before it read its message")),
+        "{:?}",
+        s.job(failed).unwrap().log
+    );
     s.programs.insert(agent("claude"), claude.clone());
     said(&mut s, "claude", "and now");
     let (told, resumed) = claude_heard(&claude);
-    assert!(resumed && told.contains(&format!("#{theirs} · the owner to codex: take it from here")), "{told}");
+    assert!(
+        resumed && told.contains(&format!("#{theirs} · the owner to codex: take it from here")),
+        "{told}"
+    );
     // told once: a turn that did read its message keeps what it was told
     said(&mut s, "claude", "again");
     assert_eq!(claude_heard(&claude), ("again".into(), true));
@@ -2608,25 +4289,45 @@ fn a_turn_that_dies_while_starting_leaves_its_handoff_for_the_next() {
 fn a_crashed_agent_says_why_instead_of_no_result_event() {
     let r = repo("crash-says-why");
     // a Node-style crash: the error first, its frames under it, the runtime's version last
-    let crash = fake(&root(), "claude-says-why-crash", "#!/bin/sh\nhead -n 1 >/dev/null\nprintf 'Error: connect ECONNREFUSED 127.0.0.1:443\\n    at TCPConnectWrap.afterConnect (node:net:1555:16)\\n\\nNode.js v22.1.0\\n' >&2\nexit 1\n");
+    let crash = fake(
+        &root(),
+        "claude-says-why-crash",
+        "#!/bin/sh\nhead -n 1 >/dev/null\nprintf 'Error: connect ECONNREFUSED 127.0.0.1:443\\n    at TCPConnectWrap.afterConnect (node:net:1555:16)\\n\\nNode.js v22.1.0\\n' >&2\nexit 1\n",
+    );
     // warm (a read-only turn) and one-shot (a turn that writes) processes alike
     for write in [false, true] {
         let mut s = session(&r, agent("claude"), &crash);
         let id = s.launch_agent(agent("claude"), write, "go").unwrap();
-        assert_eq!(wait(&mut s, id), Status::Failed("exit 1: Error: connect ECONNREFUSED 127.0.0.1:443".into()), "write {write}");
+        assert_eq!(
+            wait(&mut s, id),
+            Status::Failed("exit 1: Error: connect ECONNREFUSED 127.0.0.1:443".into()),
+            "write {write}"
+        );
     }
     // a warm process that closes its output and lingers is stopped by Ringo: that kill is not the turn's cause
-    let lingers = fake(&root(), "claude-says-why-lingers", "#!/bin/sh\nhead -n 1 >/dev/null\nexec 1>&-\necho 'still here' >&2\nsleep 6\n");
+    let lingers = fake(
+        &root(),
+        "claude-says-why-lingers",
+        "#!/bin/sh\nhead -n 1 >/dev/null\nexec 1>&-\necho 'still here' >&2\nsleep 6\n",
+    );
     let mut s = session(&r, agent("claude"), &lingers);
     let id = s.launch_agent(agent("claude"), false, "go").unwrap();
     assert_eq!(wait(&mut s, id), Status::Failed("no result event".into()));
     // one that closes its output and fails only once Ringo closes its input: that exit is Ringo's doing too
-    let waits = fake(&root(), "claude-says-why-waits", "#!/bin/sh\nhead -n 1 >/dev/null\nexec 1>&-\ncat >/dev/null\necho 'Error: input closed' >&2\nexit 1\n");
+    let waits = fake(
+        &root(),
+        "claude-says-why-waits",
+        "#!/bin/sh\nhead -n 1 >/dev/null\nexec 1>&-\ncat >/dev/null\necho 'Error: input closed' >&2\nexit 1\n",
+    );
     let mut s = session(&r, agent("claude"), &waits);
     let id = s.launch_agent(agent("claude"), false, "go").unwrap();
     assert_eq!(wait(&mut s, id), Status::Failed("no result event".into()));
     // a process that ends cleanly having said nothing still names the gap in its stream
-    let quiet = fake(&root(), "claude-says-why-quiet", "#!/bin/sh\nhead -n 1 >/dev/null\nexit 0\n");
+    let quiet = fake(
+        &root(),
+        "claude-says-why-quiet",
+        "#!/bin/sh\nhead -n 1 >/dev/null\nexit 0\n",
+    );
     let mut s = session(&r, agent("claude"), &quiet);
     let id = s.launch_agent(agent("claude"), false, "go").unwrap();
     assert_eq!(wait(&mut s, id), Status::Failed("no result event".into()));
@@ -2636,7 +4337,10 @@ fn a_crashed_agent_says_why_instead_of_no_result_event() {
 fn a_manual_claude_compaction_without_init_or_assignment_still_refreshes_its_thread() {
     let r = repo("manual-compact-no-init");
     // grows past the handoff size on GROW; /compact answers with the boundary Claude Code sends and no words
-    let claude = fake(&root(), "claude-manual-no-init", r#"#!/bin/sh
+    let claude = fake(
+        &root(),
+        "claude-manual-no-init",
+        r#"#!/bin/sh
 for a in "$@"; do printf '%s\n' "$a"; done > "$0.argv"
 head -n 1 > "$0.stdin"
 case "$(cat "$0.stdin")" in
@@ -2646,11 +4350,14 @@ case "$(cat "$0.stdin")" in
 echo '{"type":"system","subtype":"init","session_id":"s-1","apiKeySource":"none"}'
 echo '{"type":"assistant","message":{"id":"m1","content":[],"usage":{"input_tokens":'$big',"output_tokens":5}},"parent_tool_use_id":null}'
 echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
-"#);
+"#,
+    );
     let mut s = session(&r, agent("claude"), &claude);
     s.context_mode = ringo_cli::context_policy::Mode::Static;
     let store = s.task_store().unwrap();
-    let task = store.create("manual-compact-task", "Keep this objective exact.").unwrap();
+    let task = store
+        .create("manual-compact-task", "Keep this objective exact.")
+        .unwrap();
     s.select_task(&task.id).unwrap();
     said(&mut s, "claude", "begin");
     assert!(claude_heard(&claude).0.starts_with("RINGO TASK ASSIGNMENT\nKind: full"));
@@ -2661,7 +4368,10 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
     s.select_task(&task.id).unwrap();
     said(&mut s, "claude", "continue");
     let (text, resumed) = claude_heard(&claude);
-    assert!(resumed && text.starts_with("RINGO TASK ASSIGNMENT\nKind: full"), "{text}");
+    assert!(
+        resumed && text.starts_with("RINGO TASK ASSIGNMENT\nKind: full"),
+        "{text}"
+    );
     assert!(text.contains("Keep this objective exact."));
 }
 
@@ -2669,7 +4379,10 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
 fn a_compacted_conversation_goes_on_instead_of_starting_fresh() {
     let r = repo("compacted");
     // grows past the handoff size on GROW; /compact answers with the boundary Claude Code sends and no words
-    let claude = fake(&root(), "claude-compacted", r#"#!/bin/sh
+    let claude = fake(
+        &root(),
+        "claude-compacted",
+        r#"#!/bin/sh
 for a in "$@"; do printf '%s\n' "$a"; done > "$0.argv"
 head -n 1 > "$0.stdin"
 echo '{"type":"system","subtype":"init","session_id":"s-1","apiKeySource":"none"}'
@@ -2679,18 +4392,26 @@ case "$(cat "$0.stdin")" in
   *'GROW"}}') big=170000 ;; *) big=10 ;; esac
 echo '{"type":"assistant","message":{"id":"m1","content":[],"usage":{"input_tokens":'$big',"output_tokens":5}},"parent_tool_use_id":null}'
 echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
-"#);
+"#,
+    );
     let mut s = session(&r, agent("claude"), &claude);
     said(&mut s, "claude", "GROW");
     said(&mut s, "claude", "/compact");
     said(&mut s, "claude", "and now");
     // before, the size from before the compaction stood, so this turn started fresh and the compaction was thrown away
-    assert_eq!(claude_heard(&claude), ("and now".into(), true), "the compacted conversation goes on");
+    assert_eq!(
+        claude_heard(&claude),
+        ("and now".into(), true),
+        "the compacted conversation goes on"
+    );
     // a conversation still past the size after a turn starts fresh, as ever
     said(&mut s, "claude", "GROW");
     said(&mut s, "claude", "next");
     let (told, resumed) = claude_heard(&claude);
-    assert!(!resumed && told.starts_with("Ringo's record of this conversation so far"), "{told}");
+    assert!(
+        !resumed && told.starts_with("Ringo's record of this conversation so far"),
+        "{told}"
+    );
 }
 
 #[test]
@@ -2705,14 +4426,30 @@ echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'
     let codex = fake(&root(), "codex-compacted", &codex_script("", events));
     let mut s = session(&r, agent("codex"), &codex);
     said(&mut s, "codex", "go");
-    assert_eq!(s.job(1).unwrap().tokens, Tokens { input: 10_000, cache_read: 60_000, cache_write: 0, output: 5 });
+    assert_eq!(
+        s.job(1).unwrap().tokens,
+        Tokens {
+            input: 10_000,
+            cache_read: 60_000,
+            cache_write: 0,
+            output: 5
+        }
+    );
     said(&mut s, "codex", "continue");
     assert_eq!(threads(&codex).last().unwrap()["method"], "thread/resume");
-    assert_eq!(turn_text(&codex), "continue", "the old pre-compaction size must not discard the native summary");
+    assert_eq!(
+        turn_text(&codex),
+        "continue",
+        "the old pre-compaction size must not discard the native summary"
+    );
 }
 
 fn usage_rows(state: &Path) -> Vec<serde_json::Value> {
-    fs::read_to_string(state.join("usage.jsonl")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    fs::read_to_string(state.join("usage.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
 }
 
 #[test]
@@ -2720,13 +4457,21 @@ fn the_usage_record_says_what_its_counts_are_of_and_keeps_a_turn_that_reported_n
     let r = repo("usage-rows");
     let state = root().join("usage-rows-state");
     let _ = fs::remove_dir_all(&state);
-    let counted = fake(&root(), "claude-usage-rows", "#!/bin/sh\nhead -n 1 >/dev/null\n\
+    let counted = fake(
+        &root(),
+        "claude-usage-rows",
+        "#!/bin/sh\nhead -n 1 >/dev/null\n\
         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-u\",\"apiKeySource\":\"none\",\"model\":\"claude-test-1\"}'\n\
-        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"model_usage_since_last_result\":{\"claude-test-1\":{\"inputTokens\":5,\"outputTokens\":6}}}'\n");
+        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"model_usage_since_last_result\":{\"claude-test-1\":{\"inputTokens\":5,\"outputTokens\":6}}}'\n",
+    );
     // a turn that ends well and reports no count anywhere
-    let silent = fake(&root(), "claude-usage-silent", "#!/bin/sh\nhead -n 1 >/dev/null\n\
+    let silent = fake(
+        &root(),
+        "claude-usage-silent",
+        "#!/bin/sh\nhead -n 1 >/dev/null\n\
         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-u\",\"apiKeySource\":\"none\"}'\n\
-        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}'\n");
+        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}'\n",
+    );
     let mut s = Session::with_state(&r, &state).unwrap();
     s.programs.insert(agent("claude"), counted);
     s.tier = ringo_cli::Tier::Deep;
@@ -2736,30 +4481,66 @@ fn the_usage_record_says_what_its_counts_are_of_and_keeps_a_turn_that_reported_n
     let second = said(&mut s, "claude", "more");
     let rows = usage_rows(&state);
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!((rows[0]["agent"].as_str(), rows[0]["tier"].as_str(), rows[0]["model"].as_str()),
-               (Some("claude"), Some("deep"), Some("claude-test-1")));
-    assert_eq!((rows[0]["input"].as_u64(), rows[0]["output"].as_u64()), (Some(5), Some(6)));
+    assert_eq!(
+        (
+            rows[0]["agent"].as_str(),
+            rows[0]["tier"].as_str(),
+            rows[0]["model"].as_str()
+        ),
+        (Some("claude"), Some("deep"), Some("claude-test-1"))
+    );
+    assert_eq!(
+        (rows[0]["input"].as_u64(), rows[0]["output"].as_u64()),
+        (Some(5), Some(6))
+    );
     assert_eq!(rows[0]["job"].as_str(), s.job(first).unwrap().dir.to_str());
     assert!(rows[0].get("unknown").is_none());
     // unknown is not zero: the row is there, says so, and holds no counts
-    assert_eq!((rows[1]["unknown"].as_bool(), rows[1]["tier"].as_str()), (Some(true), Some("standard")));
-    assert!(rows[1].get("input").is_none() && rows[1].get("model").is_none(), "{}", rows[1]);
+    assert_eq!(
+        (rows[1]["unknown"].as_bool(), rows[1]["tier"].as_str()),
+        (Some(true), Some("standard"))
+    );
+    assert!(
+        rows[1].get("input").is_none() && rows[1].get("model").is_none(),
+        "{}",
+        rows[1]
+    );
     assert_eq!(rows[1]["job"].as_str(), s.job(second).unwrap().dir.to_str());
-    assert_eq!(s.used_since(86_400).0.get("claude").map(|t| t.total()), Some(11), "/usage sums what was counted");
+    assert_eq!(
+        s.used_since(86_400).0.get("claude").map(|t| t.total()),
+        Some(11),
+        "/usage sums what was counted"
+    );
 }
 
 /// How a run of `observed_scenario` treats the decision ledger.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Ledger { On, Off, Denied }
+enum Ledger {
+    On,
+    Off,
+    Denied,
+}
 
 /// Offline: fake agents through the real session, no model and no measure of quality. New, resumed, fresh, compacted
 /// and restarted turns with a task selected. Returns what each turn was sent and did, with this run's own paths and
 /// ids named alike, then the usage rows less what differs by run, then every decision as the ledger joins it.
-fn observed_scenario(r: &Path, ledger: Ledger) -> (Vec<String>, Vec<serde_json::Value>, Vec<ringo_cli::decision_ledger::Joined>) {
+fn observed_scenario(
+    r: &Path,
+    ledger: Ledger,
+) -> (
+    Vec<String>,
+    Vec<serde_json::Value>,
+    Vec<ringo_cli::decision_ledger::Joined>,
+) {
     let name = format!("observed-{ledger:?}");
     // a run that resumes nothing is a conversation of its own: s-1, then s-2; a version probe is no run
-    let talks = CLAUDE_TALKS.replace("#!/bin/sh\n", "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n").replace("head -n 1", "echo run >> \"$0.runs\"\nn=$(cat \"$0.news\" 2>/dev/null || echo 0)\n\
-        grep -q -x -e --resume \"$0.argv\" || { n=$((n+1)); echo $n > \"$0.news\"; }\nhead -n 1")
+    let talks = CLAUDE_TALKS
+        .replace("#!/bin/sh\n", "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n")
+        .replace(
+            "head -n 1",
+            "echo run >> \"$0.runs\"\nn=$(cat \"$0.news\" 2>/dev/null || echo 0)\n\
+        grep -q -x -e --resume \"$0.argv\" || { n=$((n+1)); echo $n > \"$0.news\"; }\nhead -n 1",
+        )
         .replace("\"session_id\":\"s-1\"", "\"session_id\":\"s-'$n'\"");
     let claude = fake(&root(), &format!("claude-{name}"), &talks);
     let codex = fake(&root(), &format!("codex-{name}"), &codex_compacting());
@@ -2776,12 +4557,28 @@ fn observed_scenario(r: &Path, ledger: Ledger) -> (Vec<String>, Vec<serde_json::
     let mut s = open();
     let store = s.task_store().unwrap();
     let mut task = store.create("observed-create", "Observe without touching").unwrap();
-    task = store.update(&task.id, task.revision, "observed-c1", TaskUpdate::AddConstraint("Never drop rollback.".into())).unwrap();
+    task = store
+        .update(
+            &task.id,
+            task.revision,
+            "observed-c1",
+            TaskUpdate::AddConstraint("Never drop rollback.".into()),
+        )
+        .unwrap();
     s.select_task(&task.id).unwrap();
     let (mut trace, mut decisions) = (Vec::new(), Vec::new());
-    let turns = [("claude", "begin"), ("claude", "owner words GROW"), ("claude", "next"), ("claude", "after"),
-                 ("codex", "start"), ("codex", "work COMPACT"), ("restart", ""), ("codex", "go on"),
-                 ("codex", "unchanged"), ("claude", "go on")];
+    let turns = [
+        ("claude", "begin"),
+        ("claude", "owner words GROW"),
+        ("claude", "next"),
+        ("claude", "after"),
+        ("codex", "start"),
+        ("codex", "work COMPACT"),
+        ("restart", ""),
+        ("codex", "go on"),
+        ("codex", "unchanged"),
+        ("claude", "go on"),
+    ];
     for (who, text) in turns {
         if who == "restart" {
             let kept = s.keep(None).unwrap();
@@ -2791,48 +4588,98 @@ fn observed_scenario(r: &Path, ledger: Ledger) -> (Vec<String>, Vec<serde_json::
             continue;
         }
         if text == "owner words GROW" {
-            task = store.update(&task.id, task.revision, "observed-c2", TaskUpdate::AddConstraint("Keep the API stable.".into())).unwrap();
+            task = store
+                .update(
+                    &task.id,
+                    task.revision,
+                    "observed-c2",
+                    TaskUpdate::AddConstraint("Keep the API stable.".into()),
+                )
+                .unwrap();
         }
         if text.ends_with("COMPACT") {
             fs::write(format!("{}.after", codex.display()), CODEX_COMPACTED).unwrap();
         }
         if ledger == Ledger::Denied {
             // where the ledger's file would be is a directory: it can be neither opened nor written
-            fs::create_dir_all(s.dir.join("jobs").join((s.jobs.len() + 1).to_string()).join("decisions.jsonl")).unwrap();
+            fs::create_dir_all(
+                s.dir
+                    .join("jobs")
+                    .join((s.jobs.len() + 1).to_string())
+                    .join("decisions.jsonl"),
+            )
+            .unwrap();
         }
         let id = said(&mut s, who, text);
         let job = s.job(id).unwrap();
-        let (sent, resumed) = if who == "claude" { claude_heard(&claude) } else {
-            (turn_text(&codex), threads(&codex).last().unwrap()["method"] == "thread/resume")
+        let (sent, resumed) = if who == "claude" {
+            claude_heard(&claude)
+        } else {
+            (
+                turn_text(&codex),
+                threads(&codex).last().unwrap()["method"] == "thread/resume",
+            )
         };
-        trace.push(format!("{who} {text} resumed={resumed} status={:?} reply={} tokens={:?} compactions={} cursors={}\n{sent}",
-                           job.status, job.reply(), job.tokens, job.compactions, cursor_files(&state, &task.id).len())
-            .replace(&s.dir.display().to_string(), "SHELL").replace(&task.id, "TASK"));
+        trace.push(
+            format!(
+                "{who} {text} resumed={resumed} status={:?} reply={} tokens={:?} compactions={} cursors={}\n{sent}",
+                job.status,
+                job.reply(),
+                job.tokens,
+                job.compactions,
+                cursor_files(&state, &task.id).len()
+            )
+            .replace(&s.dir.display().to_string(), "SHELL")
+            .replace(&task.id, "TASK"),
+        );
         let found = ringo_cli::decision_ledger::read(&job.dir);
         for d in &found {
-            let row = usage_rows(&state).into_iter().find(|u| u["job"].as_str() == job.dir.to_str()).unwrap();
-            assert_eq!(row["decision_id"], d.planned["decision_id"], "the usage row joins its own decision");
+            let row = usage_rows(&state)
+                .into_iter()
+                .find(|u| u["job"].as_str() == job.dir.to_str())
+                .unwrap();
+            assert_eq!(
+                row["decision_id"], d.planned["decision_id"],
+                "the usage row joins its own decision"
+            );
             let end = d.end.as_ref().expect("the turn ended");
             assert_eq!(end["decision_id"], d.planned["decision_id"]);
-            assert_eq!(end["task"], serde_json::json!({"id": task.id, "revision": task.revision}));
+            assert_eq!(
+                end["task"],
+                serde_json::json!({"id": task.id, "revision": task.revision})
+            );
             let raw = fs::read_to_string(job.dir.join("decisions.jsonl")).unwrap();
-            for private in ["owner words", "Never drop", "Observe without", "\"s-1\"", "\"s-2\"", "\"t-1\"", r.to_str().unwrap()] {
+            for private in [
+                "owner words",
+                "Never drop",
+                "Observe without",
+                "\"s-1\"",
+                "\"s-2\"",
+                "\"t-1\"",
+                r.to_str().unwrap(),
+            ] {
                 assert!(!raw.contains(private), "{private}: {raw}");
             }
         }
         decisions.extend(found);
     }
     for (program, file, calls) in [(&claude, "runs", 5), (&codex, "args", 4)] {
-        let runs = fs::read_to_string(format!("{}.{file}", program.display())).unwrap().lines().count();
+        let runs = fs::read_to_string(format!("{}.{file}", program.display()))
+            .unwrap()
+            .lines()
+            .count();
         assert_eq!(runs, calls, "one program run a turn");
     }
-    let rows = usage_rows(&state).into_iter().map(|mut u| {
-        let o = u.as_object_mut().unwrap();
-        for key in ["at", "job", "ttft_ms", "host_slept_s"] {
-            o.remove(key);
-        }
-        u
-    }).collect();
+    let rows = usage_rows(&state)
+        .into_iter()
+        .map(|mut u| {
+            let o = u.as_object_mut().unwrap();
+            for key in ["at", "job", "ttft_ms", "host_slept_s"] {
+                o.remove(key);
+            }
+            u
+        })
+        .collect();
     (trace, rows, decisions)
 }
 
@@ -2842,38 +4689,91 @@ fn observing_decisions_changes_nothing_a_turn_sends_or_does_and_joins_its_usage(
     let (trace, rows, decisions) = observed_scenario(&r, Ledger::On);
     let (off_trace, off_rows, off_decisions) = observed_scenario(&r, Ledger::Off);
     let (denied_trace, denied_rows, denied_decisions) = observed_scenario(&r, Ledger::Denied);
-    assert_eq!(trace, off_trace, "unobserved: the same prompts, resumes, acknowledgements, replies and counts");
-    assert_eq!(trace, denied_trace, "a ledger that cannot be written changes nothing either");
-    let joinless = |rows: Vec<serde_json::Value>| rows.into_iter().map(|mut u| {
-        u.as_object_mut().unwrap().remove("decision_id");
-        u
-    }).collect::<Vec<_>>();
+    assert_eq!(
+        trace, off_trace,
+        "unobserved: the same prompts, resumes, acknowledgements, replies and counts"
+    );
+    assert_eq!(
+        trace, denied_trace,
+        "a ledger that cannot be written changes nothing either"
+    );
+    let joinless = |rows: Vec<serde_json::Value>| {
+        rows.into_iter()
+            .map(|mut u| {
+                u.as_object_mut().unwrap().remove("decision_id");
+                u
+            })
+            .collect::<Vec<_>>()
+    };
     assert!(off_rows.iter().all(|u| u.get("decision_id").is_none()));
-    assert_eq!(rows.iter().filter(|u| u.get("decision_id").is_some()).count(), 7, "nine turns, two of them new conversations");
+    assert_eq!(
+        rows.iter().filter(|u| u.get("decision_id").is_some()).count(),
+        7,
+        "nine turns, two of them new conversations"
+    );
     assert_eq!(joinless(rows.clone()), joinless(off_rows.clone()));
     assert_eq!(joinless(denied_rows), joinless(off_rows));
     assert!(off_decisions.is_empty() && denied_decisions.is_empty());
     // the scenario did what it names
-    assert!(trace[1].contains("Kind: delta") && trace[1].contains("Keep the API stable."), "{}", trace[1]);
-    assert!(trace[2].contains("resumed=false") && trace[2].contains("Kind: full") && trace[2].contains("Never drop rollback."), "{}", trace[2]);
+    assert!(
+        trace[1].contains("Kind: delta") && trace[1].contains("Keep the API stable."),
+        "{}",
+        trace[1]
+    );
+    assert!(
+        trace[2].contains("resumed=false")
+            && trace[2].contains("Kind: full")
+            && trace[2].contains("Never drop rollback."),
+        "{}",
+        trace[2]
+    );
     assert!(trace[5].contains("compactions=1"), "{}", trace[5]);
-    assert!(trace[6].contains("resumed=true") && trace[6].contains("Kind: full"), "the compaction's refresh: {}", trace[6]);
+    assert!(
+        trace[6].contains("resumed=true") && trace[6].contains("Kind: full"),
+        "the compaction's refresh: {}",
+        trace[6]
+    );
     assert!(!trace[7].contains("RINGO TASK ASSIGNMENT"), "{}", trace[7]);
-    let selected: Vec<&str> = decisions.iter().map(|d| d.planned["selected"].as_str().unwrap()).collect();
-    assert_eq!(selected, ["resume", "fresh", "resume", "resume", "resume", "resume", "resume"]);
+    let selected: Vec<&str> = decisions
+        .iter()
+        .map(|d| d.planned["selected"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        selected,
+        ["resume", "fresh", "resume", "resume", "resume", "resume", "resume"]
+    );
     for d in &decisions {
         let end = d.end.as_ref().unwrap();
-        assert_eq!((end["outcome"].as_str(), end["requested"].as_str()), (Some("done"), d.planned["selected"].as_str()));
-        assert_eq!((end["delivered"].as_bool(), &end["observed"]), (Some(true), &d.planned["selected"]));
+        assert_eq!(
+            (end["outcome"].as_str(), end["requested"].as_str()),
+            (Some("done"), d.planned["selected"].as_str())
+        );
+        assert_eq!(
+            (end["delivered"].as_bool(), &end["observed"]),
+            (Some(true), &d.planned["selected"])
+        );
         assert_eq!(d.planned["policy_revision"], ringo_cli::context_policy::REVISION);
-        assert_eq!(d.planned["repo_scope"], decisions[0].planned["repo_scope"], "one repository, one scope");
-        assert_eq!((d.planned["mode"].as_str(), d.planned["control"].as_str()), (Some("static"), Some("static")));
+        assert_eq!(
+            d.planned["repo_scope"], decisions[0].planned["repo_scope"],
+            "one repository, one scope"
+        );
+        assert_eq!(
+            (d.planned["mode"].as_str(), d.planned["control"].as_str()),
+            (Some("static"), Some("static"))
+        );
         assert!(end.get("quality").is_none() && end.get("success").is_none());
     }
     assert_eq!(decisions[1].planned["signals"]["context_fill"].as_u64(), Some(170_005));
     // the record alone: less than the usage row's count, which includes the text around it
-    let fresh = rows.iter().find(|u| u["decision_id"] == decisions[1].planned["decision_id"]).unwrap();
-    assert!(decisions[1].planned["record_inline_bytes"].as_u64().is_some_and(|n| n > 0 && n < fresh["record_inline_bytes"].as_u64().unwrap()));
+    let fresh = rows
+        .iter()
+        .find(|u| u["decision_id"] == decisions[1].planned["decision_id"])
+        .unwrap();
+    assert!(
+        decisions[1].planned["record_inline_bytes"]
+            .as_u64()
+            .is_some_and(|n| n > 0 && n < fresh["record_inline_bytes"].as_u64().unwrap())
+    );
     assert!(decisions[0].planned["record_inline_bytes"].is_null());
     assert_eq!(decisions[3].end.as_ref().unwrap()["native_compactions"], 1);
 }
@@ -2892,7 +4792,11 @@ fn a_decisions_end_says_how_the_process_ended_and_claims_nothing_more() {
         found.remove(0)
     };
     let none = |s: &Session, id: usize| assert!(!s.job(id).unwrap().dir.join("decisions.jsonl").exists());
-    let row = |s: &Session, id: usize| usage_rows(&state).into_iter().find(|u| u["job"].as_str() == s.job(id).unwrap().dir.to_str());
+    let row = |s: &Session, id: usize| {
+        usage_rows(&state)
+            .into_iter()
+            .find(|u| u["job"].as_str() == s.job(id).unwrap().dir.to_str())
+    };
     // nothing to resume, a manual compaction, an edits job of its own: no decision
     let first = said(&mut s, "claude", "begin");
     none(&s, first);
@@ -2910,29 +4814,67 @@ fn a_decisions_end_says_how_the_process_ended_and_claims_nothing_more() {
     let failed = s.jobs.last().unwrap().id;
     let d = only(&s, failed);
     let end = d.end.unwrap();
-    assert_eq!((end["outcome"].as_str(), end["process"].as_str(), end["requested"].as_str()),
-               (Some("never_dispatched"), Some("failed"), Some("resume")));
-    assert_eq!((end["usage"]["row"].as_str(), end["usage"]["counts"].as_str(), end["conversation"].as_str()),
-               (Some("none"), Some("unknown"), Some("unknown")));
+    assert_eq!(
+        (
+            end["outcome"].as_str(),
+            end["process"].as_str(),
+            end["requested"].as_str()
+        ),
+        (Some("never_dispatched"), Some("failed"), Some("resume"))
+    );
+    assert_eq!(
+        (
+            end["usage"]["row"].as_str(),
+            end["usage"]["counts"].as_str(),
+            end["conversation"].as_str()
+        ),
+        (Some("none"), Some("unknown"), Some("unknown"))
+    );
     assert!(end["delivered"] == false && end["observed"].is_null());
     assert!(row(&s, failed).is_none());
     // a process that dies: it started, and that is all that is known
-    s.programs.insert(agent("claude"), fake(&root(), "claude-decision-dies", "#!/bin/sh\nhead -n 1 >/dev/null\nexit 1\n"));
+    s.programs.insert(
+        agent("claude"),
+        fake(
+            &root(),
+            "claude-decision-dies",
+            "#!/bin/sh\nhead -n 1 >/dev/null\nexit 1\n",
+        ),
+    );
     let died = s.launch_agent(agent("claude"), false, "one").unwrap();
     assert!(matches!(wait(&mut s, died), Status::Failed(_)));
     let retry = only(&s, died);
-    assert_ne!(retry.planned["decision_id"], d.planned["decision_id"], "a retry is its own attempt");
+    assert_ne!(
+        retry.planned["decision_id"], d.planned["decision_id"],
+        "a retry is its own attempt"
+    );
     let end = retry.end.unwrap();
-    assert!(end["outcome"] == "failed" && end["delivered"] == false && end["observed"].is_null(), "{end}");
+    assert!(
+        end["outcome"] == "failed" && end["delivered"] == false && end["observed"].is_null(),
+        "{end}"
+    );
     // planned before dispatch, incomplete until it ends; then stopped, with no count
-    s.programs.insert(agent("claude"), fake(&root(), "claude-decision-sleeps", "#!/bin/sh\nhead -n 1 >/dev/null\nexec sleep 30\n"));
+    s.programs.insert(
+        agent("claude"),
+        fake(
+            &root(),
+            "claude-decision-sleeps",
+            "#!/bin/sh\nhead -n 1 >/dev/null\nexec sleep 30\n",
+        ),
+    );
     let stopped = s.launch_agent(agent("claude"), false, "two").unwrap();
     assert_eq!(only(&s, stopped).end, None);
     s.kill(stopped).unwrap();
     assert_eq!(wait(&mut s, stopped), Status::Cancelled);
     let end = only(&s, stopped).end.unwrap();
-    assert_eq!((end["outcome"].as_str(), end["usage"]["row"].as_str(), end["usage"]["counts"].as_str()),
-               (Some("cancelled"), Some("none"), Some("unknown")));
+    assert_eq!(
+        (
+            end["outcome"].as_str(),
+            end["usage"]["row"].as_str(),
+            end["usage"]["counts"].as_str()
+        ),
+        (Some("cancelled"), Some("none"), Some("unknown"))
+    );
     assert!(end["delivered"] == false && end["observed"].is_null(), "{end}");
     // ends well and reports no count: done is the process's word, the usage unknown, never zero
     s.programs.insert(agent("claude"), fake(&root(), "claude-decision-silent", "#!/bin/sh\nhead -n 1 >/dev/null\n\
@@ -2941,15 +4883,35 @@ fn a_decisions_end_says_how_the_process_ended_and_claims_nothing_more() {
     let silent = said(&mut s, "claude", "three");
     let d = only(&s, silent);
     let end = d.end.unwrap();
-    assert_eq!((end["outcome"].as_str(), end["usage"]["row"].as_str(), end["usage"]["counts"].as_str(), end["model"].as_str()),
-               (Some("done"), Some("written"), Some("unknown"), Some("claude-test-1")));
-    assert_eq!(end["conversation"], "different", "the provider named another conversation than the one to resume");
+    assert_eq!(
+        (
+            end["outcome"].as_str(),
+            end["usage"]["row"].as_str(),
+            end["usage"]["counts"].as_str(),
+            end["model"].as_str()
+        ),
+        (Some("done"), Some("written"), Some("unknown"), Some("claude-test-1"))
+    );
+    assert_eq!(
+        end["conversation"], "different",
+        "the provider named another conversation than the one to resume"
+    );
     // no step, reply text or count came before its end, so even a turn that ends well has no evidence of delivery
-    assert_eq!((end["requested"].as_str(), end["delivered"].as_bool(), end["observed"].as_str()),
-               (Some("resume"), Some(false), None), "what was asked and what was seen stay apart");
+    assert_eq!(
+        (
+            end["requested"].as_str(),
+            end["delivered"].as_bool(),
+            end["observed"].as_str()
+        ),
+        (Some("resume"), Some(false), None),
+        "what was asked and what was seen stay apart"
+    );
     assert!(end["task"].is_null());
     let usage = row(&s, silent).unwrap();
-    assert_eq!((usage["unknown"].as_bool(), &usage["decision_id"]), (Some(true), &d.planned["decision_id"]));
+    assert_eq!(
+        (usage["unknown"].as_bool(), &usage["decision_id"]),
+        (Some(true), &d.planned["decision_id"])
+    );
 }
 
 #[test]
@@ -2960,10 +4922,15 @@ fn a_pinned_handoff_decision_is_not_recorded_as_a_cost_model_proposal() {
     let mut s = Session::with_state_home(&r, &state, &state).unwrap();
     s.programs.insert(agent("codex"), codex);
     s.codex_home = root().join("codex-home-decision-pinned");
-    s.set_turn_policy(ringo_cli::turn_policy::TurnPolicy::from_json(&serde_json::json!({"handoff_at": 64_000})).unwrap());
+    s.set_turn_policy(
+        ringo_cli::turn_policy::TurnPolicy::from_json(&serde_json::json!({"handoff_at": 64_000})).unwrap(),
+    );
     s.context_mode = ringo_cli::context_policy::Mode::Adaptive;
-    s.resume(&[("codex".into(), "seed-thread".into())], &[],
-             &[("codex".into(), 90_000, "Keep the public API stable.".into())]);
+    s.resume(
+        &[("codex".into(), "seed-thread".into())],
+        &[],
+        &[("codex".into(), 90_000, "Keep the public API stable.".into())],
+    );
     let id = said(&mut s, "codex", "inspect and verify the complete implementation");
     let rows = ringo_cli::decision_ledger::read(&s.job(id).unwrap().dir);
     assert_eq!(rows.len(), 1);
@@ -2993,12 +4960,29 @@ fn a_decision_is_delivered_by_provider_activity_not_by_a_created_thread() {
         assert!(matches!(wait(&mut s, id), Status::Failed(_)));
         let found = ringo_cli::decision_ledger::read(&s.job(id).unwrap().dir);
         let end = found[0].end.as_ref().unwrap();
-        assert_eq!((end["outcome"].as_str(), end["requested"].as_str(), end["conversation"].as_str()),
-                   (Some("failed"), Some("resume"), Some("same")), "{end}");
-        assert_eq!((end["delivered"].as_bool(), end["observed"].as_str(), end["native_compactions"].as_u64()),
-                   (Some(false), None, Some(compacted as u64)), "{end}");
+        assert_eq!(
+            (
+                end["outcome"].as_str(),
+                end["requested"].as_str(),
+                end["conversation"].as_str()
+            ),
+            (Some("failed"), Some("resume"), Some("same")),
+            "{end}"
+        );
+        assert_eq!(
+            (
+                end["delivered"].as_bool(),
+                end["observed"].as_str(),
+                end["native_compactions"].as_u64()
+            ),
+            (Some(false), None, Some(compacted as u64)),
+            "{end}"
+        );
         let raw = fs::read_to_string(s.job(id).unwrap().dir.join("decisions.jsonl")).unwrap();
-        assert!(!raw.contains("stopped after compaction") && !raw.contains("t-1\""), "{raw}");
+        assert!(
+            !raw.contains("stopped after compaction") && !raw.contains("t-1\""),
+            "{raw}"
+        );
     }
 }
 
@@ -3008,14 +4992,25 @@ fn an_older_claude_that_reports_a_running_total_is_counted_once() {
     let state = root().join("claude-running-total-state");
     let _ = fs::remove_dir_all(&state);
     // Claude Code before 2.1.316: modelUsage alone, the whole session's so far (100, then 150 after a second turn)
-    let claude = fake(&root(), "claude-running-total", "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nhead -n 1 >/dev/null\n\
+    let claude = fake(
+        &root(),
+        "claude-running-total",
+        "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nhead -n 1 >/dev/null\n\
         n=$(cat \"$0.n\" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > \"$0.n\"\n\
         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-o\",\"apiKeySource\":\"none\"}'\n\
-        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"modelUsage\":{\"m\":{\"inputTokens\":'$((50 + 50 * n))',\"outputTokens\":0}}}'\n");
+        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"modelUsage\":{\"m\":{\"inputTokens\":'$((50 + 50 * n))',\"outputTokens\":0}}}'\n",
+    );
     let mut s = Session::with_state(&r, &state).unwrap();
     s.programs.insert(agent("claude"), claude);
     let (first, second) = (said(&mut s, "claude", "one"), said(&mut s, "claude", "two"));
-    assert_eq!((s.job(first).unwrap().tokens.total(), s.job(second).unwrap().tokens.total()), (100, 50), "the first turn's 100 counted again");
+    assert_eq!(
+        (
+            s.job(first).unwrap().tokens.total(),
+            s.job(second).unwrap().tokens.total()
+        ),
+        (100, 50),
+        "the first turn's 100 counted again"
+    );
     assert_eq!(s.used_since(86_400).0.get("claude").map(|t| t.total()), Some(150));
 }
 
@@ -3027,7 +5022,9 @@ fn a_pipeline_call_without_counts_is_marked_in_the_usage_record() {
     // a stand-in ringo.py: two finished calls, the second (first run) or both (later runs) without token counts
     let home = root().join("fake-uncounted-home");
     fs::create_dir_all(&home).unwrap();
-    fs::write(home.join("ringo.py"), "import json, sys, pathlib\n\
+    fs::write(
+        home.join("ringo.py"),
+        "import json, sys, pathlib\n\
         a = sys.argv[1:]\n\
         val = lambda k: a[a.index(k) + 1]\n\
         here = pathlib.Path(sys.argv[0]).parent\n\
@@ -3037,7 +5034,9 @@ fn a_pipeline_call_without_counts_is_marked_in_the_usage_record() {
         t = pathlib.Path(val('--trace')); t.mkdir(parents=True, exist_ok=True)\n\
         (t / 'trace.jsonl').write_text(json.dumps({'step': 'a', 'status': 'ok', 'usage': first}) + '\\n' +\n\
             json.dumps({'step': 'b', 'status': 'ok', 'usage': None}) + '\\n')\n\
-        pathlib.Path(val('--out')).write_text('answer\\n')\n").unwrap();
+        pathlib.Path(val('--out')).write_text('answer\\n')\n",
+    )
+    .unwrap();
     let mut s = Session::with_state(&r, &state).unwrap();
     s.ringo_home = home;
     for question in ["one?", "two?"] {
@@ -3047,11 +5046,24 @@ fn a_pipeline_call_without_counts_is_marked_in_the_usage_record() {
     let rows = usage_rows(&state);
     assert_eq!(rows.len(), 2, "{rows:?}");
     // counts of the call that reported them, and a mark that another call's are missing
-    assert_eq!((rows[0]["input"].as_u64(), rows[0]["output"].as_u64(), rows[0]["uncounted_calls"].as_u64()), (Some(900), Some(40), Some(1)));
-    assert_eq!((rows[0]["agent"].as_str(), rows[0]["command"].as_str()), (Some("ringo"), Some("ask")));
+    assert_eq!(
+        (
+            rows[0]["input"].as_u64(),
+            rows[0]["output"].as_u64(),
+            rows[0]["uncounted_calls"].as_u64()
+        ),
+        (Some(900), Some(40), Some(1))
+    );
+    assert_eq!(
+        (rows[0]["agent"].as_str(), rows[0]["command"].as_str()),
+        (Some("ringo"), Some("ask"))
+    );
     assert!(rows[0].get("unknown").is_none());
     // no call reported any: unknown, with how many
-    assert_eq!((rows[1]["unknown"].as_bool(), rows[1]["uncounted_calls"].as_u64()), (Some(true), Some(2)));
+    assert_eq!(
+        (rows[1]["unknown"].as_bool(), rows[1]["uncounted_calls"].as_u64()),
+        (Some(true), Some(2))
+    );
     assert!(rows[1].get("input").is_none(), "{}", rows[1]);
     assert_eq!(s.jobs[0].tokens.total(), 940);
 }
@@ -3062,12 +5074,20 @@ fn the_usage_record_names_its_surface_billing_and_calls() {
     let state = root().join("usage-surface-state");
     let _ = fs::remove_dir_all(&state);
     // Claude: two assistant messages (two model calls), then the turn's result
-    let claude = fake(&root(), "claude-surface", "#!/bin/sh\nhead -n 1 >/dev/null\n\
+    let claude = fake(
+        &root(),
+        "claude-surface",
+        "#!/bin/sh\nhead -n 1 >/dev/null\n\
         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-s\",\"apiKeySource\":\"none\",\"model\":\"claude-test-1\"}'\n\
         echo '{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{\"id\":\"m1\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}'\n\
         echo '{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{\"id\":\"m2\",\"content\":[],\"usage\":{\"input_tokens\":7,\"cache_read_input_tokens\":100,\"output_tokens\":1}}}'\n\
-        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"model_usage_since_last_result\":{\"claude-test-1\":{\"inputTokens\":12,\"cacheReadInputTokens\":100,\"outputTokens\":2}}}'\n");
-    let codex = fake(&root(), "codex-surface", &codex_script("", &codex_done("done", (10, 4, 2))));
+        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"model_usage_since_last_result\":{\"claude-test-1\":{\"inputTokens\":12,\"cacheReadInputTokens\":100,\"outputTokens\":2}}}'\n",
+    );
+    let codex = fake(
+        &root(),
+        "codex-surface",
+        &codex_script("", &codex_done("done", (10, 4, 2))),
+    );
     let tool = fake(&root(), "ledgertool", "#!/bin/sh\ncat >/dev/null\necho done\n");
     let added = ringo_cli::add_custom_agent(&state, serde_json::json!({"name": "ledgertool"})).unwrap();
     let home = root().join("fake-surface-home");
@@ -3092,16 +5112,32 @@ fn the_usage_record_names_its_surface_billing_and_calls() {
     let id = s.ask("one?").unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
     let rows = usage_rows(&state);
-    let by = |agent: &str| rows.iter().find(|r| r["agent"] == agent).unwrap_or_else(|| panic!("{agent}: {rows:?}"));
-    let who = |agent: &str| (by(agent)["surface"].as_str().unwrap().to_string(), by(agent)["billing"].as_str().unwrap().to_string(),
-                              by(agent)["calls"].as_u64());
+    let by = |agent: &str| {
+        rows.iter()
+            .find(|r| r["agent"] == agent)
+            .unwrap_or_else(|| panic!("{agent}: {rows:?}"))
+    };
+    let who = |agent: &str| {
+        (
+            by(agent)["surface"].as_str().unwrap().to_string(),
+            by(agent)["billing"].as_str().unwrap().to_string(),
+            by(agent)["calls"].as_u64(),
+        )
+    };
     assert_eq!(who("claude"), ("cli:claude".into(), "subscription".into(), Some(2)));
     assert_eq!(by("codex")["surface"], "cli:codex");
     assert_eq!(by("codex")["billing"], "subscription");
     assert_eq!(who("ringo"), ("pipeline".into(), "unknown".into(), Some(2)));
     assert_eq!(who("ledgertool"), ("plain".into(), "unknown".into(), None));
-    assert!(by("ledgertool").get("calls").is_none(), "a plain agent reports no calls: absent, never zero");
-    assert_eq!((by("claude")["input"].as_u64(), by("claude")["output"].as_u64()), (Some(12), Some(2)), "the counts are as they were");
+    assert!(
+        by("ledgertool").get("calls").is_none(),
+        "a plain agent reports no calls: absent, never zero"
+    );
+    assert_eq!(
+        (by("claude")["input"].as_u64(), by("claude")["output"].as_u64()),
+        (Some(12), Some(2)),
+        "the counts are as they were"
+    );
 }
 
 #[test]
@@ -3110,7 +5146,10 @@ fn old_and_new_usage_rows_read_alike() {
     let state = root().join("usage-old-new-state");
     let _ = fs::remove_dir_all(&state);
     let s = Session::with_state(&r, &state).unwrap();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let rows = [
         serde_json::json!({"at":now - 100,"agent":"codex","tier":"standard","job":"/old","input":10,"cache_read":20,"cache_write":0,"output":5}),
         serde_json::json!({"at":now - 90,"agent":"codex","tier":"standard","job":"/new","input":1,"cache_read":2,"cache_write":3,"output":4,
@@ -3118,16 +5157,36 @@ fn old_and_new_usage_rows_read_alike() {
             "record_inline_bytes":900,"record_whole_bytes":4000}),
         serde_json::json!({"at":now - 80,"agent":"claude","tier":"standard","job":"/unk","unknown":true,"surface":"cli:claude","billing":"subscription"}),
     ];
-    fs::write(state.join("usage.jsonl"), rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+    fs::write(
+        state.join("usage.jsonl"),
+        rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
     let (windows, first) = s.used_windows(&[86_400]);
     assert_eq!(first, Some(now - 100));
     let codex = windows[0].get("codex").unwrap();
-    assert_eq!((codex.input, codex.cache_read, codex.cache_write, codex.output), (11, 22, 3, 9), "the sums over both kinds of row");
-    assert_eq!(windows[0].get("claude").map(|t| t.total()), Some(0), "an unknown row adds no tokens");
+    assert_eq!(
+        (codex.input, codex.cache_read, codex.cache_write, codex.output),
+        (11, 22, 3, 9),
+        "the sums over both kinds of row"
+    );
+    assert_eq!(
+        windows[0].get("claude").map(|t| t.total()),
+        Some(0),
+        "an unknown row adds no tokens"
+    );
     let old = s.job_usage(std::path::Path::new("/old"));
     let new = s.job_usage(std::path::Path::new("/new"));
     assert!(old.recorded && new.recorded && !old.unknown && !new.unknown);
-    assert_eq!((new.tokens.input, new.tokens.cache_read, new.tokens.cache_write, new.tokens.output), (1, 2, 3, 4));
+    assert_eq!(
+        (
+            new.tokens.input,
+            new.tokens.cache_read,
+            new.tokens.cache_write,
+            new.tokens.output
+        ),
+        (1, 2, 3, 4)
+    );
     let unknown = s.job_usage(std::path::Path::new("/unk"));
     assert!(unknown.recorded && unknown.unknown);
 }
@@ -3136,14 +5195,22 @@ fn old_and_new_usage_rows_read_alike() {
 fn an_older_claude_write_job_counts_a_repeated_running_total_once() {
     let r = repo("claude-write-total");
     // one run that ends in two results (a line taken in while it worked), each with the session's total so far
-    let claude = fake(&root(), "claude-write-total", "#!/bin/sh\nhead -n 1 >/dev/null\n\
+    let claude = fake(
+        &root(),
+        "claude-write-total",
+        "#!/bin/sh\nhead -n 1 >/dev/null\n\
         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-w\",\"apiKeySource\":\"none\"}'\n\
         echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"one\",\"modelUsage\":{\"m\":{\"inputTokens\":100,\"outputTokens\":0}}}'\n\
-        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"modelUsage\":{\"m\":{\"inputTokens\":150,\"outputTokens\":0}}}'\n");
+        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"modelUsage\":{\"m\":{\"inputTokens\":150,\"outputTokens\":0}}}'\n",
+    );
     let mut s = session(&r, agent("claude"), &claude);
     let id = s.launch_agent(agent("claude"), true, "write it").unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
-    assert_eq!(s.job(id).unwrap().tokens.total(), 150, "100 then 150 is 150 in all, not 250");
+    assert_eq!(
+        s.job(id).unwrap().tokens.total(),
+        150,
+        "100 then 150 is 150 in all, not 250"
+    );
 }
 
 /// /model: the owner's choice of model goes to each agent its own way, on a new conversation and on one it goes on
@@ -3151,11 +5218,19 @@ fn an_older_claude_write_job_counts_a_repeated_running_total_once() {
 #[test]
 fn each_agent_is_started_on_the_model_its_owner_chose() {
     let r = repo("models");
-    let codex = fake(&root(), "codex-models", &codex_script("", &codex_done("done", (1, 0, 1))));
-    let claude = fake(&root(), "claude-models", "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+    let codex = fake(
+        &root(),
+        "codex-models",
+        &codex_script("", &codex_done("done", (1, 0, 1))),
+    );
+    let claude = fake(
+        &root(),
+        "claude-models",
+        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
         head -n 1 > /dev/null\n\
         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-m\",\"apiKeySource\":\"none\"}'\n\
-        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n");
+        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n",
+    );
     let mut s = session(&r, agent("codex"), &codex);
     s.programs.insert(agent("claude"), claude.clone());
     let run = |s: &mut Session| {
@@ -3164,30 +5239,73 @@ fn each_agent_is_started_on_the_model_its_owner_chose() {
             assert_eq!(wait(s, id), Status::Done);
         }
         let thread = threads(&codex).pop().unwrap();
-        let argv: Vec<String> = fs::read_to_string(format!("{}.argv", claude.display())).unwrap().lines().map(String::from).collect();
+        let argv: Vec<String> = fs::read_to_string(format!("{}.argv", claude.display()))
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
         let chosen = argv.iter().position(|a| a == "--model").map(|at| argv[at + 1].clone());
-        (thread["method"].as_str().unwrap().to_string(), thread["params"]["model"].as_str().map(String::from), chosen)
+        (
+            thread["method"].as_str().unwrap().to_string(),
+            thread["params"]["model"].as_str().map(String::from),
+            chosen,
+        )
     };
-    assert_eq!(run(&mut s), ("thread/start".into(), None, None), "no choice: each on its own default");
+    assert_eq!(
+        run(&mut s),
+        ("thread/start".into(), None, None),
+        "no choice: each on its own default"
+    );
     s.models.insert(agent("codex"), "gpt-test".into());
     s.models.insert(agent("claude"), "opus".into());
-    assert_eq!(run(&mut s), ("thread/start".into(), Some("gpt-test".into()), Some("opus".into())), "a changed model starts a fresh provider conversation");
+    assert_eq!(
+        run(&mut s),
+        ("thread/start".into(), Some("gpt-test".into()), Some("opus".into())),
+        "a changed model starts a fresh provider conversation"
+    );
     s.forget();
-    assert_eq!(run(&mut s), ("thread/start".into(), Some("gpt-test".into()), Some("opus".into())), "and a new one starts on it");
+    assert_eq!(
+        run(&mut s),
+        ("thread/start".into(), Some("gpt-test".into()), Some("opus".into())),
+        "and a new one starts on it"
+    );
     // back to its own: no model is named, and the conversation starts again, because one under way keeps its model
     s.models.clear();
     assert!(s.start_over(agent("codex")) && s.start_over(agent("claude")) && !s.start_over(agent("claude")));
     assert_eq!(run(&mut s), ("thread/start".into(), None, None));
 
-    let lister = fake(&root(), "codex-model-list", "#!/bin/sh\nread -r hello; read -r ready; read -r ask\n\
+    let lister = fake(
+        &root(),
+        "codex-model-list",
+        "#!/bin/sh\nread -r hello; read -r ready; read -r ask\n\
         echo '{\"id\":1,\"result\":{}}'\n\
         echo '{\"id\":2,\"result\":{\"data\":[{\"id\":\"a\",\"model\":\"m-big\",\"description\":\"the big one\",\"isDefault\":true},\
-              {\"id\":\"b\",\"model\":\"m-hidden\",\"hidden\":true},{\"id\":\"m-small\",\"description\":\"small\"}]}}'\n");
-    let listed: Vec<(String, String, bool)> = ringo_cli::models(agent("codex"), &lister).unwrap()
-        .into_iter().map(|m| (m.name, m.what, m.default)).collect();
-    assert_eq!(listed, [("m-big".to_string(), "the big one".to_string(), true), ("m-small".into(), "small".into(), false)]);
-    assert!(ringo_cli::models(agent("claude"), &claude).is_err(), "Claude Code has no list to read");
-    for (name, ok) in [("opus", true), ("claude-fable-5-2[1m]", true), ("gpt-6.1-sol", true), ("-p", false), ("a b", false), ("", false)] {
+              {\"id\":\"b\",\"model\":\"m-hidden\",\"hidden\":true},{\"id\":\"m-small\",\"description\":\"small\"}]}}'\n",
+    );
+    let listed: Vec<(String, String, bool)> = ringo_cli::models(agent("codex"), &lister)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.name, m.what, m.default))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("m-big".to_string(), "the big one".to_string(), true),
+            ("m-small".into(), "small".into(), false)
+        ]
+    );
+    assert!(
+        ringo_cli::models(agent("claude"), &claude).is_err(),
+        "Claude Code has no list to read"
+    );
+    for (name, ok) in [
+        ("opus", true),
+        ("claude-fable-5-2[1m]", true),
+        ("gpt-6.1-sol", true),
+        ("-p", false),
+        ("a b", false),
+        ("", false),
+    ] {
         assert_eq!(ringo_cli::valid_model(name), ok, "{name}");
     }
 }
@@ -3203,18 +5321,36 @@ fn an_agent_of_the_owners_own_carries_its_instructions_into_every_turn() {
     fs::write(r.join("AGENTS.md"), "Project rule.\n").unwrap();
     let state = root().join("state-own-agent");
     let file = root().join("specialist.md");
-    fs::write(&file, "---\nname: specialist\ndescription: knows the billing code\n---\n\nYou know the billing code.\n").unwrap();
-    let claude = fake(&root(), "claude-own", "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\nenv > \"$0.env\"\n\
+    fs::write(
+        &file,
+        "---\nname: specialist\ndescription: knows the billing code\n---\n\nYou know the billing code.\n",
+    )
+    .unwrap();
+    let claude = fake(
+        &root(),
+        "claude-own",
+        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\nenv > \"$0.env\"\n\
         rm -f \"$0.appended\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = --append-system-prompt-file ] && cat \"$2\" > \"$0.appended\"; shift; done\n\
         head -n 1 > /dev/null\n\
         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-o\",\"apiKeySource\":\"none\"}'\n\
-        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n");
+        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n",
+    );
     let codex = fake(&root(), "codex-own", &codex_script("", &codex_done("done", (1, 0, 1))));
-    let entry = |name: &str, adapter: &str, skills: bool| serde_json::json!({"name": name, "adapter": adapter, "read": true,
-        "program": "claude", "instructions": file, "skills": skills});
-    for (bad, why) in [(serde_json::json!({"name": "own-agy", "adapter": "agy", "instructions": "x.md"}), "claude or codex"),
-                       (serde_json::json!({"name": "own-plain", "instructions": "x.md"}), "claude or codex"),
-                       (entry("own-skilled-codex", "codex", true), "Claude Code's")] {
+    let entry = |name: &str, adapter: &str, skills: bool| {
+        serde_json::json!({"name": name, "adapter": adapter, "read": true,
+        "program": "claude", "instructions": file, "skills": skills})
+    };
+    for (bad, why) in [
+        (
+            serde_json::json!({"name": "own-agy", "adapter": "agy", "instructions": "x.md"}),
+            "claude or codex",
+        ),
+        (
+            serde_json::json!({"name": "own-plain", "instructions": "x.md"}),
+            "claude or codex",
+        ),
+        (entry("own-skilled-codex", "codex", true), "Claude Code's"),
+    ] {
         let e = ringo_cli::add_custom_agent(&state, bad).unwrap_err();
         assert!(e.contains(why), "{e}");
     }
@@ -3222,7 +5358,12 @@ fn an_agent_of_the_owners_own_carries_its_instructions_into_every_turn() {
     let skilled = ringo_cli::add_custom_agent(&state, entry("own-skilled", "claude", true)).unwrap();
     let on_codex = ringo_cli::add_custom_agent(&state, entry("own-codex", "codex", false)).unwrap();
     let mut s = Session::with_state(&r, &state).unwrap();
-    for (agent, program) in [(on_claude, &claude), (skilled, &claude), (agent("claude"), &claude), (on_codex, &codex)] {
+    for (agent, program) in [
+        (on_claude, &claude),
+        (skilled, &claude),
+        (agent("claude"), &claude),
+        (on_codex, &codex),
+    ] {
         s.programs.insert(agent, program.clone());
     }
     let home = root().join("codex-home-own");
@@ -3231,79 +5372,162 @@ fn an_agent_of_the_owners_own_carries_its_instructions_into_every_turn() {
     let run = |s: &mut Session, agent: Agent| {
         let id = s.launch_agent(agent, false, "the task").unwrap();
         assert_eq!(wait(s, id), Status::Done);
-        (fs::read_to_string(claude.with_extension("appended")).unwrap_or_default(),
-         fs::read_to_string(format!("{}.argv", claude.display())).unwrap_or_default())
+        (
+            fs::read_to_string(claude.with_extension("appended")).unwrap_or_default(),
+            fs::read_to_string(format!("{}.argv", claude.display())).unwrap_or_default(),
+        )
     };
     let (appended, argv) = run(&mut s, on_claude);
-    assert_eq!(appended, "You know the billing code.\n\nProject rule.\n", "its instructions, then the project's; no opening block");
-    assert!(argv.lines().any(|a| a == "--safe-mode"), "as lean as any Claude turn: {argv}");
-    assert_eq!(run(&mut s, agent("claude")).0, "Project rule.\n", "claude itself is not the specialist");
+    assert_eq!(
+        appended, "You know the billing code.\n\nProject rule.\n",
+        "its instructions, then the project's; no opening block"
+    );
+    assert!(
+        argv.lines().any(|a| a == "--safe-mode"),
+        "as lean as any Claude turn: {argv}"
+    );
+    assert_eq!(
+        run(&mut s, agent("claude")).0,
+        "Project rule.\n",
+        "claude itself is not the specialist"
+    );
     fs::write(s.rules_path(), "My rule.\n").unwrap();
     fs::write(&file, "You know the billing code, and the ledger.\n").unwrap();
-    assert_eq!(run(&mut s, on_claude).0, "My rule.\n\nYou know the billing code, and the ledger.\n\nProject rule.\n",
-               "the owner's rules first, and an edit to the file is in the next turn");
+    assert_eq!(
+        run(&mut s, on_claude).0,
+        "My rule.\n\nYou know the billing code, and the ledger.\n\nProject rule.\n",
+        "the owner's rules first, and an edit to the file is in the next turn"
+    );
     fs::remove_file(r.join("AGENTS.md")).unwrap();
     fs::remove_file(s.rules_path()).unwrap();
-    assert_eq!(run(&mut s, on_claude).0, "You know the billing code, and the ledger.", "alone");
+    assert_eq!(
+        run(&mut s, on_claude).0,
+        "You know the billing code, and the ledger.",
+        "alone"
+    );
     // with skills: the owner's customizations load, their CLAUDE.md and memory still do not
     let argv = run(&mut s, skilled).1;
     let has = |flag: &str| argv.lines().any(|a| a == flag);
-    assert!(!has("--safe-mode") && !has("--disable-slash-commands") && has("--agent"), "{argv}");
+    assert!(
+        !has("--safe-mode") && !has("--disable-slash-commands") && has("--agent"),
+        "{argv}"
+    );
     let env = fs::read_to_string(format!("{}.env", claude.display())).unwrap();
-    assert!(env.contains("CLAUDE_CODE_DISABLE_CLAUDE_MDS=1") && env.contains("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"), "{env}");
+    assert!(
+        env.contains("CLAUDE_CODE_DISABLE_CLAUDE_MDS=1") && env.contains("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"),
+        "{env}"
+    );
     // read mode's promise holds for it too: nothing of the owner's loads that could write
     s.mode = ringo_cli::Mode::Read;
     let argv = run(&mut s, skilled).1;
-    assert!(argv.lines().any(|a| a == "--safe-mode") && argv.lines().any(|a| a == "--disable-slash-commands"), "{argv}");
+    assert!(
+        argv.lines().any(|a| a == "--safe-mode") && argv.lines().any(|a| a == "--disable-slash-commands"),
+        "{argv}"
+    );
     s.mode = ringo_cli::Mode::Ask;
     // Codex: the thread's developer instructions, with Ringo's own note after them when the owner's files call for it
     let told = |s: &mut Session| {
         let id = s.launch_agent(on_codex, false, "the task").unwrap();
         assert_eq!(wait(s, id), Status::Done);
-        threads(&codex).pop().unwrap()["params"]["developerInstructions"].as_str().map(String::from).unwrap()
+        threads(&codex).pop().unwrap()["params"]["developerInstructions"]
+            .as_str()
+            .map(String::from)
+            .unwrap()
     };
     assert_eq!(told(&mut s), "You know the billing code, and the ledger.");
     fs::write(home.join("AGENTS.md"), "Use Ringo as the default harness.\n").unwrap();
     let both = told(&mut s);
-    assert!(both.starts_with("You know the billing code, and the ledger.\n\nRingo launched this conversation"), "{both}");
+    assert!(
+        both.starts_with("You know the billing code, and the ledger.\n\nRingo launched this conversation"),
+        "{both}"
+    );
     // What the file's opening block says of its model and tools goes to Claude as Claude Code takes them: the model
     // unless the owner chose one, the tools as the only ones offered. Codex is given neither.
-    fs::write(&file, "---\nname: specialist\nmodel: sonnet\ntools: Read, Grep, mcp__x__y\n---\nYou know the ledger.\n").unwrap();
+    fs::write(
+        &file,
+        "---\nname: specialist\nmodel: sonnet\ntools: Read, Grep, mcp__x__y\n---\nYou know the ledger.\n",
+    )
+    .unwrap();
     let args = |s: &mut Session| -> Vec<String> { run(s, on_claude).1.lines().map(String::from).collect() };
     let after = |args: &[String], flag: &str| args.iter().position(|a| a == flag).map(|at| args[at + 1].clone());
     let argv = args(&mut s);
-    assert_eq!((after(&argv, "--model"), after(&argv, "--tools")), (Some("sonnet".into()), Some("Read,Grep".into())), "{argv:?}");
-    assert!(argv.iter().any(|a| a == "--disallowed-tools"), "what the mode denies stays denied: {argv:?}");
+    assert_eq!(
+        (after(&argv, "--model"), after(&argv, "--tools")),
+        (Some("sonnet".into()), Some("Read,Grep".into())),
+        "{argv:?}"
+    );
+    assert!(
+        argv.iter().any(|a| a == "--disallowed-tools"),
+        "what the mode denies stays denied: {argv:?}"
+    );
     s.models.insert(on_claude, "opus".into());
-    assert_eq!(after(&args(&mut s), "--model"), Some("opus".into()), "the owner's choice comes first");
+    assert_eq!(
+        after(&args(&mut s), "--model"),
+        Some("opus".into()),
+        "the owner's choice comes first"
+    );
     s.models.clear();
-    fs::write(&file, "---\nmodel: inherit\ntools:\n  - Read\n  - \"Glob\"\ndescription: x\n---\nYou know the ledger.\n").unwrap();
+    fs::write(
+        &file,
+        "---\nmodel: inherit\ntools:\n  - Read\n  - \"Glob\"\ndescription: x\n---\nYou know the ledger.\n",
+    )
+    .unwrap();
     let argv = args(&mut s);
-    assert_eq!((after(&argv, "--model"), after(&argv, "--tools")), (None, Some("Read,Glob".into())), "{argv:?}");
+    assert_eq!(
+        (after(&argv, "--model"), after(&argv, "--tools")),
+        (None, Some("Read,Glob".into())),
+        "{argv:?}"
+    );
     assert!(threads(&codex).last().unwrap()["params"].get("model").is_none());
-    assert!(told(&mut s).starts_with("You know the ledger.\n\nRingo launched"), "the block is not part of its text");
-    assert!(threads(&codex).last().unwrap()["params"].get("model").is_none(), "a Claude Code model is not Codex's");
+    assert!(
+        told(&mut s).starts_with("You know the ledger.\n\nRingo launched"),
+        "the block is not part of its text"
+    );
+    assert!(
+        threads(&codex).last().unwrap()["params"].get("model").is_none(),
+        "a Claude Code model is not Codex's"
+    );
     // a tools line that names nothing Ringo can pass on offers nothing: written to narrow, it must not widen
     for none in ["tools: []", "tools:", "tools: mcp__x__y, --bare"] {
         fs::write(&file, format!("---\n{none}\n---\nYou know the ledger.\n")).unwrap();
         assert_eq!(after(&args(&mut s), "--tools"), Some(String::new()), "{none}");
     }
     fs::write(&file, "---\ntools: Read, default\n---\nYou know the ledger.\n").unwrap();
-    assert_eq!(after(&args(&mut s), "--tools"), None, "Claude Code's word for its whole set: no restriction");
+    assert_eq!(
+        after(&args(&mut s), "--tools"),
+        None,
+        "Claude Code's word for its whole set: no restriction"
+    );
     fs::write(&file, "You know the billing code, and the ledger.\n").unwrap();
-    assert_eq!((after(&args(&mut s), "--model"), after(&args(&mut s), "--tools")), (None, None), "no block, nothing added");
+    assert_eq!(
+        (after(&args(&mut s), "--model"), after(&args(&mut s), "--tools")),
+        (None, None),
+        "no block, nothing added"
+    );
     // no instructions, no turn: a turn without them would not be this agent's
     let jobs = s.jobs.len();
     fs::write(&file, "---\nname: specialist\n---\n \n").unwrap();
-    assert!(s.launch_agent(on_claude, false, "the task").unwrap_err().contains("no text in it"));
+    assert!(
+        s.launch_agent(on_claude, false, "the task")
+            .unwrap_err()
+            .contains("no text in it")
+    );
     fs::remove_file(&file).unwrap();
     let e = s.launch_agent(on_codex, false, "the task").unwrap_err();
-    assert!(e.contains("own-codex's instructions could not be read") && s.jobs.len() == jobs, "{e}");
+    assert!(
+        e.contains("own-codex's instructions could not be read") && s.jobs.len() == jobs,
+        "{e}"
+    );
     // taken away: out of the owner's file, the other entries as they were
     assert_eq!(ringo_cli::remove_custom_agent(&state, "own-claude"), Ok(true));
     assert_eq!(ringo_cli::remove_custom_agent(&state, "own-claude"), Ok(false));
     let kept: serde_json::Value = serde_json::from_slice(&fs::read(state.join("agents.json")).unwrap()).unwrap();
-    let names: Vec<&str> = kept["custom"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
+    let names: Vec<&str> = kept["custom"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
     assert_eq!(names, ["own-skilled", "own-codex"]);
 }
 
@@ -3316,10 +5540,20 @@ fn an_agent_of_the_owners_own_carries_its_instructions_into_every_turn() {
 fn agy_is_sent_to_the_whole_record_only_where_it_can_open_it() {
     let r = repo("agy-record");
     const RECORD: &str = "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\ncat > \"$0.stdin\"\n";
-    let codex = fake(&root(), "codex-agy-record", &codex_script("", &codex_done("all done", (1, 0, 1))));
-    let agy = fake(&root(), "agy-record", &format!("#!/bin/sh\n{RECORD}\
+    let codex = fake(
+        &root(),
+        "codex-agy-record",
+        &codex_script("", &codex_done("all done", (1, 0, 1))),
+    );
+    let agy = fake(
+        &root(),
+        "agy-record",
+        &format!(
+            "#!/bin/sh\n{RECORD}\
         echo '{{\"event\":\"init\",\"conversation_id\":\"c-1\",\"init\":{{\"cwd\":\"x\"}}}}'\n\
-        echo '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"fine by me\",\"usage\":{{\"input_tokens\":7,\"output_tokens\":2}}}}}}'\n"));
+        echo '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"fine by me\",\"usage\":{{\"input_tokens\":7,\"output_tokens\":2}}}}}}'\n"
+        ),
+    );
     let mut s = session(&r, agent("codex"), &codex);
     s.programs.insert(agent("agy"), agy.clone());
     for (name, task) in [("codex", "look at a.txt"), ("agy", "and you?"), ("codex", "so?")] {
@@ -3327,11 +5561,21 @@ fn agy_is_sent_to_the_whole_record_only_where_it_can_open_it() {
         assert_eq!(wait(&mut s, id), Status::Done);
     }
     let heard = fs::read_to_string(format!("{}.stdin", agy.display())).unwrap();
-    assert!(heard.contains("codex: all done") && heard.contains("and you?") && !heard.contains("record.md"), "{heard}");
-    assert!(!fs::read_to_string(format!("{}.argv", agy.display())).unwrap().contains("--add-dir"),
-            "an edits turn gains no folder: its write_file(*) rule would reach Ringo's own state folder");
+    assert!(
+        heard.contains("codex: all done") && heard.contains("and you?") && !heard.contains("record.md"),
+        "{heard}"
+    );
+    assert!(
+        !fs::read_to_string(format!("{}.argv", agy.display()))
+            .unwrap()
+            .contains("--add-dir"),
+        "an edits turn gains no folder: its write_file(*) rule would reach Ringo's own state folder"
+    );
     let heard = turn_text(&codex);
-    assert!(heard.contains("agy: fine by me") && !heard.contains("record.md"), "a complete record needs no second read: {heard}");
+    assert!(
+        heard.contains("agy: fine by me") && !heard.contains("record.md"),
+        "a complete record needs no second read: {heard}"
+    );
 
     // read mode: --add-dir makes the job's folder part of agy's workspace, and the pointer is given only when the
     // record it was handed was cut — with this small a conversation the record is whole, so pointing at the file
@@ -3340,20 +5584,32 @@ fn agy_is_sent_to_the_whole_record_only_where_it_can_open_it() {
         let id = s.launch_agent(agent("agy"), false, task).unwrap();
         assert_eq!(wait(s, id), Status::Done);
         let dir = s.job(id).unwrap().dir.display().to_string();
-        let argv = fs::read_to_string(format!("{}.argv", agy.display())).unwrap().replace(&dir, "JOB-DIR");
+        let argv = fs::read_to_string(format!("{}.argv", agy.display()))
+            .unwrap()
+            .replace(&dir, "JOB-DIR");
         let heard = fs::read_to_string(format!("{}.stdin", agy.display())).unwrap();
         (argv, heard)
     };
     s.mode = Mode::Read;
     let (argv, heard) = read_turn(&mut s, "once more?");
-    assert!(heard.contains("once more?") && !heard.contains("The whole record, uncut, is in"),
-            "the record it was handed is whole, so no pointer: {heard}");
+    assert!(
+        heard.contains("once more?") && !heard.contains("The whole record, uncut, is in"),
+        "the record it was handed is whole, so no pointer: {heard}"
+    );
     let lines: Vec<&str> = argv.lines().collect();
-    let at = lines.iter().position(|a| *a == "--add-dir").expect("a read turn's --add-dir");
+    let at = lines
+        .iter()
+        .position(|a| *a == "--add-dir")
+        .expect("a read turn's --add-dir");
     assert_eq!(lines[at + 1], "JOB-DIR");
-    let permissions = lines.iter().position(|a| *a == "--settings").map_or("", |p| lines[p + 1]);
-    assert!(permissions.contains("\"deny\"") && !permissions.contains("\"allow\""),
-            "a read turn still denies every tool: {permissions}");
+    let permissions = lines
+        .iter()
+        .position(|a| *a == "--settings")
+        .map_or("", |p| lines[p + 1]);
+    assert!(
+        permissions.contains("\"deny\"") && !permissions.contains("\"allow\""),
+        "a read turn still denies every tool: {permissions}"
+    );
 
     // the turns it has not heard grow past what a turn holds (the owner's words go in word for word): now the cut
     // turns are only in the file, and the pointer is what gets agy there
@@ -3363,8 +5619,12 @@ fn agy_is_sent_to_the_whole_record_only_where_it_can_open_it() {
         assert_eq!(wait(&mut s, id), Status::Done);
     }
     let (argv, heard) = read_turn(&mut s, "and the record?");
-    assert!(heard.contains("and the record?") && heard.contains("The whole record, uncut, is in") && heard.contains("record.md"),
-            "a cut record is pointed at: {heard}");
+    assert!(
+        heard.contains("and the record?")
+            && heard.contains("The whole record, uncut, is in")
+            && heard.contains("record.md"),
+        "a cut record is pointed at: {heard}"
+    );
     assert!(argv.lines().any(|a| a == "--add-dir"), "{argv}");
 }
 
@@ -3398,7 +5658,11 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
 #[test]
 fn an_agent_asks_another_in_the_middle_of_its_turn() {
     let r = repo("asks");
-    let codex = fake(&root(), "codex-asked", &codex_script("", &codex_done("all done", (1, 0, 1))));
+    let codex = fake(
+        &root(),
+        "codex-asked",
+        &codex_script("", &codex_done("all done", (1, 0, 1))),
+    );
     let claude = fake(&root(), "claude-asks-agents", CLAUDE_ASKS_AGENTS);
     let mut s = session(&r, agent("codex"), &codex);
     s.programs.insert(agent("claude"), claude.clone());
@@ -3406,82 +5670,202 @@ fn an_agent_asks_another_in_the_middle_of_its_turn() {
     let asks = format!("{}.asks", claude.display());
     fs::write(&asks, "codex|is a.txt fine?\n").unwrap();
     let turn = |s: &mut Session, write: bool| -> (usize, Vec<String>) {
-        let id = s.launch_agent(agent("claude"), write, "Check a.txt, and ask Codex what it thinks.").unwrap();
+        let id = s
+            .launch_agent(agent("claude"), write, "Check a.txt, and ask Codex what it thinks.")
+            .unwrap();
         assert_eq!(wait(s, id), Status::Done);
-        (id, fs::read_to_string(format!("{}.argv", claude.display())).unwrap().lines().map(String::from).collect())
+        (
+            id,
+            fs::read_to_string(format!("{}.argv", claude.display()))
+                .unwrap()
+                .lines()
+                .map(String::from)
+                .collect(),
+        )
     };
     // no other agent set up to ask: the turn is as it always was
     let (id, argv) = turn(&mut s, false);
-    assert!(argv.iter().any(|a| a == "--safe-mode") && !argv.iter().any(|a| a == "--mcp-config"), "{argv:?}");
+    assert!(
+        argv.iter().any(|a| a == "--safe-mode") && !argv.iter().any(|a| a == "--mcp-config"),
+        "{argv:?}"
+    );
     assert!(!s.job(id).unwrap().can_ask && s.job(id).unwrap().reply() == "heard: ");
     // with one that the message does not name: still as it always was, to the argument
     s.peers = vec![agent("claude"), agent("codex")];
-    let plain = s.launch_agent(agent("claude"), false, "the task, with no one named (codexes is another word)").unwrap();
+    let plain = s
+        .launch_agent(
+            agent("claude"),
+            false,
+            "the task, with no one named (codexes is another word)",
+        )
+        .unwrap();
     assert_eq!(wait(&mut s, plain), Status::Done);
     let unnamed = fs::read_to_string(format!("{}.argv", claude.display())).unwrap();
-    assert!(unnamed.lines().any(|a| a == "--safe-mode") && !unnamed.contains("--mcp-config") && !s.job(plain).unwrap().can_ask, "{unnamed}");
+    assert!(
+        unnamed.lines().any(|a| a == "--safe-mode")
+            && !unnamed.contains("--mcp-config")
+            && !s.job(plain).unwrap().can_ask,
+        "{unnamed}"
+    );
     // named: the tool, and what safe mode would drop is dropped piece by piece (safe mode drops the tool too), with
     // the owner's settings files still read, as safe mode reads them
     let (id, argv) = turn(&mut s, false);
     let has = |flag: &str| argv.iter().any(|a| a == flag);
-    assert!(!has("--safe-mode") && has("--mcp-config") && has("--strict-mcp-config") && !has("--setting-sources")
-            && has("--disable-slash-commands") && has("mcp__ringo__ask_agent"), "{argv:?}");
-    assert!(argv.iter().any(|a| a.contains("\"disableAllHooks\":true")) && argv.windows(2).any(|w| w == ["--agent", "claude"]), "{argv:?}");
+    assert!(
+        !has("--safe-mode")
+            && has("--mcp-config")
+            && has("--strict-mcp-config")
+            && !has("--setting-sources")
+            && has("--disable-slash-commands")
+            && has("mcp__ringo__ask_agent"),
+        "{argv:?}"
+    );
+    assert!(
+        argv.iter().any(|a| a.contains("\"disableAllHooks\":true"))
+            && argv.windows(2).any(|w| w == ["--agent", "claude"]),
+        "{argv:?}"
+    );
     let env = fs::read_to_string(format!("{}.env", claude.display())).unwrap();
-    assert!(env.contains("CLAUDE_CODE_DISABLE_CLAUDE_MDS=1") && env.contains("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1")
-            && env.contains("RINGO_CHILD=1"), "the server runs inside a turn Ringo launched: {env}");
+    assert!(
+        env.contains("CLAUDE_CODE_DISABLE_CLAUDE_MDS=1")
+            && env.contains("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1")
+            && env.contains("RINGO_CHILD=1"),
+        "the server runs inside a turn Ringo launched: {env}"
+    );
     // a resumed turn with the ask tool waits for the MCP server to connect; the argument that resumes it is there too
-    assert!(argv.iter().any(|a| a == "--resume") && env.lines().any(|l| l == "MCP_CONNECTION_NONBLOCKING=0"), "{argv:?}\n{env}");
-    assert_eq!(s.job(id).unwrap().reply(), "heard: all done/", "what codex said came back into the turn");
-    assert!(s.job(id).unwrap().log.iter().any(|l| l == "asks codex: is a.txt fine?"), "{:?}", s.job(id).unwrap().log);
+    assert!(
+        argv.iter().any(|a| a == "--resume") && env.lines().any(|l| l == "MCP_CONNECTION_NONBLOCKING=0"),
+        "{argv:?}\n{env}"
+    );
+    assert_eq!(
+        s.job(id).unwrap().reply(),
+        "heard: all done/",
+        "what codex said came back into the turn"
+    );
+    assert!(
+        s.job(id).unwrap().log.iter().any(|l| l == "asks codex: is a.txt fine?"),
+        "{:?}",
+        s.job(id).unwrap().log
+    );
     // the turn it asked for: codex's own, read-only though the session edits, told who asks, with no means to ask on
     let asked = s.jobs.last().unwrap();
-    assert_eq!((asked.id, &asked.kind, &asked.status, asked.can_ask), (id + 1, &ringo_cli::Kind::Agent { agent: agent("codex"), write: false }, &Status::Done, false));
+    assert_eq!(
+        (asked.id, &asked.kind, &asked.status, asked.can_ask),
+        (
+            id + 1,
+            &ringo_cli::Kind::Agent {
+                agent: agent("codex"),
+                write: false
+            },
+            &Status::Done,
+            false
+        )
+    );
     assert_eq!(asked.asked_by.as_ref().map(|(by, _)| *by), Some(id));
-    assert_eq!((threads(&codex).last().unwrap()["params"]["sandbox"].as_str(), s.mode), (Some("read-only"), Mode::Ask));
+    assert_eq!(
+        (threads(&codex).last().unwrap()["params"]["sandbox"].as_str(), s.mode),
+        (Some("read-only"), Mode::Ask)
+    );
     let heard = turn_text(&codex);
-    assert!(heard.contains("claude is in the middle of a turn for me and asks you:\n\nis a.txt fine?\n\nAnswer claude directly"), "{heard}");
+    assert!(
+        heard.contains(
+            "claude is in the middle of a turn for me and asks you:\n\nis a.txt fine?\n\nAnswer claude directly"
+        ),
+        "{heard}"
+    );
     // a new session (nothing to resume) is as it always was
     s.forget();
     let (_, argv) = turn(&mut s, false);
     let env = fs::read_to_string(format!("{}.env", claude.display())).unwrap();
-    assert!(!argv.iter().any(|a| a == "--resume") && argv.iter().any(|a| a == "--mcp-config") && !env.contains("MCP_CONNECTION_NONBLOCKING"),
-            "{argv:?}\n{env}");
+    // Ringo adds nothing; a value the test itself inherited (it runs inside a resumed turn) passes through as is.
+    let inherited = std::env::var("MCP_CONNECTION_NONBLOCKING")
+        .ok()
+        .map(|v| format!("MCP_CONNECTION_NONBLOCKING={v}"));
+    assert!(
+        !argv.iter().any(|a| a == "--resume")
+            && argv.iter().any(|a| a == "--mcp-config")
+            && env.lines().find(|l| l.starts_with("MCP_CONNECTION_NONBLOCKING=")) == inherited.as_deref(),
+        "{argv:?}\n{env}"
+    );
     // at most MAX_ASKS of them a turn: the next is told so, and no turn starts for it
     let before = s.jobs.len();
     fs::write(&asks, "codex|one\ncodex|two\ncodex|three\ncodex|four\n").unwrap();
     let (id, _) = turn(&mut s, false);
-    assert_eq!(s.jobs.len() - before, 1 + ringo_cli::MAX_ASKS, "its own turn and MAX_ASKS more, never another");
-    assert_eq!(s.job(id).unwrap().reply(), "heard: all done/all done/all done/this turn has asked 3 times already: go on with what you have/");
+    assert_eq!(
+        s.jobs.len() - before,
+        1 + ringo_cli::MAX_ASKS,
+        "its own turn and MAX_ASKS more, never another"
+    );
+    assert_eq!(
+        s.job(id).unwrap().reply(),
+        "heard: all done/all done/all done/this turn has asked 3 times already: go on with what you have/"
+    );
     // an agent that is not here to ask: the reason comes back, and the turn goes on
     let before = s.jobs.len();
     fs::write(&asks, "nobody|x\nclaude|y\n").unwrap();
     let (id, _) = turn(&mut s, false);
-    assert_eq!(s.job(id).unwrap().reply(), "heard: there is no agent nobody to ask here: codex/there is no agent claude to ask here: codex/");
+    assert_eq!(
+        s.job(id).unwrap().reply(),
+        "heard: there is no agent nobody to ask here: codex/there is no agent claude to ask here: codex/"
+    );
     assert_eq!(s.jobs.len() - before, 1);
     // Solo Codex turn that does not name a peer stays lean (no ask-server MCP mounted)
     let id = s.launch_agent(agent("codex"), false, "the task").unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
     let argv = fs::read_to_string(format!("{}.argv", codex.display())).unwrap();
-    assert!(!argv.contains("mcp_servers.ringo") && !s.job(id).unwrap().can_ask, "{argv}");
+    assert!(
+        !argv.contains("mcp_servers.ringo") && !s.job(id).unwrap().can_ask,
+        "{argv}"
+    );
     // Codex turn that names a peer is given the same server, in its settings for the run
-    let id = s.launch_agent(agent("codex"), false, "the task — ask claude what it thinks").unwrap();
+    let id = s
+        .launch_agent(agent("codex"), false, "the task — ask claude what it thinks")
+        .unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
     let argv = fs::read_to_string(format!("{}.argv", codex.display())).unwrap();
     let dir = s.job(id).unwrap().dir.display().to_string();
-    assert!(argv.contains(&format!("mcp_servers.ringo.command=\"{}\"", env!("CARGO_BIN_EXE_ringo")))
-            && argv.contains(&format!("mcp_servers.ringo.args=[\"ask-server\",\"{dir}\",\"claude\"]"))
-            && argv.contains("mcp_servers.ringo.default_tools_approval_mode=\"approve\"") && s.job(id).unwrap().can_ask, "{argv}");
+    assert!(
+        argv.contains(&format!(
+            "mcp_servers.ringo.command=\"{}\"",
+            env!("CARGO_BIN_EXE_ringo")
+        )) && argv.contains(&format!("mcp_servers.ringo.args=[\"ask-server\",\"{dir}\",\"claude\"]"))
+            && argv.contains("mcp_servers.ringo.default_tools_approval_mode=\"approve\"")
+            && s.job(id).unwrap().can_ask,
+        "{argv}"
+    );
     // a turn in its own copy hears no one, and is given no one to ask
     let (id, argv) = turn(&mut s, true);
-    assert!(!argv.iter().any(|a| a == "--mcp-config") && !s.job(id).unwrap().can_ask, "{argv:?}");
+    assert!(
+        !argv.iter().any(|a| a == "--mcp-config") && !s.job(id).unwrap().can_ask,
+        "{argv:?}"
+    );
     // Ringo still does not start inside a turn it launched: only its ask server does
-    let run = |arg: &str| Command::new(env!("CARGO_BIN_EXE_ringo")).arg(arg).env("RINGO_CHILD", "1").stdin(std::process::Stdio::null())
-        .output().unwrap().status.code();
-    assert_eq!((run("--version"), run("ask-server")), (Some(2), Some(2)), "refused; and the server wants its folder");
-    let served = Command::new(env!("CARGO_BIN_EXE_ringo")).args(["ask-server", "/nonexistent", "codex"]).env("RINGO_CHILD", "1")
-        .stdin(std::process::Stdio::null()).output().unwrap();
-    assert_eq!(served.status.code(), Some(0), "with nothing asked it ends when its input does");
+    let run = |arg: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ringo"))
+            .arg(arg)
+            .env("RINGO_CHILD", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    assert_eq!(
+        (run("--version"), run("ask-server")),
+        (Some(0), Some(2)),
+        "version is informational; the server needs its folder"
+    );
+    let served = Command::new(env!("CARGO_BIN_EXE_ringo"))
+        .args(["ask-server", "/nonexistent", "codex"])
+        .env("RINGO_CHILD", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        served.status.code(),
+        Some(0),
+        "with nothing asked it ends when its input does"
+    );
 }
 
 /// A resumed Claude turn rebuilds its system prompt, so an edit to the instructions reaches it: Claude Code otherwise
@@ -3490,12 +5874,16 @@ fn an_agent_asks_another_in_the_middle_of_its_turn() {
 #[test]
 fn a_resumed_claude_turn_rebuilds_its_prompt_when_the_cli_takes_the_flag() {
     let r = repo("snapshot");
-    let claude = fake(&root(), "claude-snapshot", "#!/bin/sh\n\
+    let claude = fake(
+        &root(),
+        "claude-snapshot",
+        "#!/bin/sh\n\
         if [ \"$1\" = --version ]; then cat \"$0.version\"\n\
         grep -q hang \"$0.version\" && exec sleep 30; grep -q broken \"$0.version\" && exit 1; exit 0; fi\n\
         for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\nhead -n 1 >/dev/null\n\
         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-1\",\"apiKeySource\":\"none\"}'\n\
-        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}'\n");
+        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}'\n",
+    );
     let off = |s: &mut Session, version: &str| -> bool {
         fs::write(format!("{}.version", claude.display()), version).unwrap();
         said(s, "claude", "a question");
@@ -3503,14 +5891,23 @@ fn a_resumed_claude_turn_rebuilds_its_prompt_when_the_cli_takes_the_flag() {
         argv.contains("--system-prompt-snapshot\noff\n")
     };
     let mut s = session(&r, agent("claude"), &claude);
-    assert!(!off(&mut s, "2.1.332 (Claude Code)\n"), "a first turn has nothing recorded to replace");
+    assert!(
+        !off(&mut s, "2.1.332 (Claude Code)\n"),
+        "a first turn has nothing recorded to replace"
+    );
     assert!(off(&mut s, "2.1.332 (Claude Code)\n"));
     assert!(off(&mut s, "2.1.257\n"), "the first that takes it");
     assert!(off(&mut s, "3.0.0 (Claude Code)\n"));
-    assert!(!off(&mut s, "2.1.256 (Claude Code)\n"), "a downgrade: the older CLI is not given a flag it refuses");
+    assert!(
+        !off(&mut s, "2.1.256 (Claude Code)\n"),
+        "a downgrade: the older CLI is not given a flag it refuses"
+    );
     assert!(!off(&mut s, "not a version\n"));
     assert!(!off(&mut s, "2.1.332 broken\n"), "a probe that fails is no answer");
-    assert!(!off(&mut s, "2.1.332 hang\n"), "a probe that never returns is killed and the turn runs");
+    assert!(
+        !off(&mut s, "2.1.332 hang\n"),
+        "a probe that never returns is killed and the turn runs"
+    );
 }
 
 /// Claude Code 2.1.330 says "No conversation found with session ID" when the session a turn resumes is not in its
@@ -3520,28 +5917,58 @@ fn a_resumed_claude_turn_rebuilds_its_prompt_when_the_cli_takes_the_flag() {
 #[test]
 fn a_session_claude_no_longer_has_is_not_resumed_again() {
     let gone = "No conversation found with session ID: s-1";
-    for (name, how) in [("result", format!("echo '{{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"{gone}\"]}}'")),
-                        ("stderr", format!("echo '{gone}' >&2; exit 1")),
-                        // the diagnostic in a result that does not call itself an error, then a failed exit
-                        ("stdout", format!("echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{gone}\"}}'")),
-                        ] {
+    for (name, how) in [
+        (
+            "result",
+            format!(
+                "echo '{{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"{gone}\"]}}'"
+            ),
+        ),
+        ("stderr", format!("echo '{gone}' >&2; exit 1")),
+        // the diagnostic in a result that does not call itself an error, then a failed exit
+        (
+            "stdout",
+            format!("echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{gone}\"}}'"),
+        ),
+    ] {
         let r = repo(&format!("lost-session-{name}"));
-        let claude = fake(&root(), &format!("claude-lost-{name}"), &format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+        let claude = fake(
+            &root(),
+            &format!("claude-lost-{name}"),
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
             head -n 1 > \"$0.stdin\"\n\
             if grep -qx -- --resume \"$0.argv\"; then {how}; exit 1; fi\n\
             echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-1\",\"apiKeySource\":\"none\"}}'\n\
-            echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n"));
+            echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n"
+            ),
+        );
         let mut s = session(&r, agent("claude"), &claude);
         said(&mut s, "claude", "first question");
         assert!(s.has_conversation(agent("claude")));
         let id = s.launch_agent(agent("claude"), false, "second question").unwrap();
         assert!(matches!(wait(&mut s, id), Status::Failed(_)), "{name}");
-        assert!(s.job(id).unwrap().log.iter().any(|l| l.contains("the saved conversation is gone")), "{:?}", s.job(id).unwrap().log);
-        assert!(!s.has_conversation(agent("claude")), "{name}: the dead session is forgotten");
+        assert!(
+            s.job(id)
+                .unwrap()
+                .log
+                .iter()
+                .any(|l| l.contains("the saved conversation is gone")),
+            "{:?}",
+            s.job(id).unwrap().log
+        );
+        assert!(
+            !s.has_conversation(agent("claude")),
+            "{name}: the dead session is forgotten"
+        );
         said(&mut s, "claude", "third question");
         let (heard, resumed) = claude_heard(&claude);
-        assert!(!resumed && heard.starts_with("Ringo's record of this conversation so far, which you start fresh from")
-                && heard.contains("first question"), "{name}: {heard}");
+        assert!(
+            !resumed
+                && heard.starts_with("Ringo's record of this conversation so far, which you start fresh from")
+                && heard.contains("first question"),
+            "{name}: {heard}"
+        );
     }
 }
 
@@ -3561,23 +5988,46 @@ echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"id":"u","st
     let mut s = Session::with_state(&r, &state).unwrap();
     s.programs.insert(agent("codex"), codex);
     let id = s.launch_agent(agent("codex"), false, "work").unwrap();
-    let Status::Failed(why) = wait(&mut s, id) else { panic!("the turn must fail") };
+    let Status::Failed(why) = wait(&mut s, id) else {
+        panic!("the turn must fail")
+    };
     assert!(why.starts_with("codex: usage limit reached — resets at "), "{why}");
     let job = s.job(id).unwrap();
     let limit = job.limit.clone().expect("the job keeps the limit");
     assert_eq!(limit.kind, ringo_cli::limits::LimitKind::Usage);
-    assert!(limit.resets_at.is_some_and(|r| r > ringo_cli::limits::unix_now()), "{limit:?}");
-    assert!(job.rate_limits.as_ref().is_some_and(|l| l["primary"]["usedPercent"] == 100), "the live snapshot is the job's");
-    assert_eq!(s.codex_limits.as_ref().map(|l| l["planType"].clone()), Some("plus".into()));
+    assert!(
+        limit.resets_at.is_some_and(|r| r > ringo_cli::limits::unix_now()),
+        "{limit:?}"
+    );
+    assert!(
+        job.rate_limits
+            .as_ref()
+            .is_some_and(|l| l["primary"]["usedPercent"] == 100),
+        "the live snapshot is the job's"
+    );
+    assert_eq!(
+        s.codex_limits.as_ref().map(|l| l["planType"].clone()),
+        Some("plus".into())
+    );
     // the usage row: the limit, additive beside the counts (zero: nothing was used)
     let rows = usage_rows(&state);
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!((rows[0]["agent"].as_str(), rows[0]["limit"]["kind"].as_str(), rows[0]["limit"]["resets_at"].as_u64(), rows[0]["input"].as_u64()),
-               (Some("codex"), Some("usage"), limit.resets_at, Some(0)));
+    assert_eq!(
+        (
+            rows[0]["agent"].as_str(),
+            rows[0]["limit"]["kind"].as_str(),
+            rows[0]["limit"]["resets_at"].as_u64(),
+            rows[0]["input"].as_u64()
+        ),
+        (Some("codex"), Some("usage"), limit.resets_at, Some(0))
+    );
     // /usage's line: the latest limit each agent hit in the last day
     let hit = s.limits_hit_since(86_400);
     assert_eq!(hit.len(), 1);
-    assert_eq!((hit[0].0.as_str(), hit[0].1.as_str(), hit[0].3), ("codex", "usage", limit.resets_at));
+    assert_eq!(
+        (hit[0].0.as_str(), hit[0].1.as_str(), hit[0].3),
+        ("codex", "usage", limit.resets_at)
+    );
     // an old row without the field reads as it always did
     let mut text = fs::read_to_string(state.join("usage.jsonl")).unwrap();
     text.push_str("{\"at\":1,\"agent\":\"codex\",\"input\":5,\"output\":1}\n");
@@ -3596,7 +6046,10 @@ fn a_claude_md_import_reaches_claude_expanded() {
     fs::write(r.join("AGENTS.md"), "The codeword is KIWI.\n").unwrap();
     fs::write(r.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
     git(&r, &["add", "."]);
-    git(&r, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "rules"]);
+    git(
+        &r,
+        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "rules"],
+    );
     let claude = fake(&root(), "claude-import", CLAUDE_TALKS);
     let mut s = session(&r, agent("claude"), &claude);
     let given = |claude: &Path| -> String {
@@ -3607,15 +6060,27 @@ fn a_claude_md_import_reaches_claude_expanded() {
     };
     let id = said(&mut s, "claude", "what is the codeword?");
     assert_eq!(given(&claude), "The codeword is KIWI.\n");
-    assert!(s.job(id).unwrap().log.iter().any(|l| l.contains("@imports are expanded for this turn: AGENTS.md")), "{:?}", s.job(id).unwrap().log);
+    assert!(
+        s.job(id)
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l.contains("@imports are expanded for this turn: AGENTS.md")),
+        "{:?}",
+        s.job(id).unwrap().log
+    );
     assert_eq!(fs::read_to_string(r.join("CLAUDE.md")).unwrap(), "@AGENTS.md\n");
     // no import: still a copy of the checked bytes in the job's folder, never the repository's own path
     fs::remove_file(r.join("CLAUDE.md")).unwrap();
     let id = said(&mut s, "claude", "again");
     assert_eq!(given(&claude), "The codeword is KIWI.\n");
     let argv = fs::read_to_string(format!("{}.argv", claude.display())).unwrap();
-    assert!(argv.lines().any(|a| a == s.job(id).unwrap().dir.join("project.md").to_string_lossy())
-            && !argv.lines().any(|a| a == r.join("AGENTS.md").to_string_lossy()), "{argv}");
+    assert!(
+        argv.lines()
+            .any(|a| a == s.job(id).unwrap().dir.join("project.md").to_string_lossy())
+            && !argv.lines().any(|a| a == r.join("AGENTS.md").to_string_lossy()),
+        "{argv}"
+    );
 }
 
 /// A Codex turn that reports one `willRetry` error and then says nothing more sends no second error for the
@@ -3638,7 +6103,10 @@ sleep 60"#;
     s.check_retry_stalls(Instant::now() + Duration::from_secs(300));
     assert!(s.job(id).unwrap().running(), "five minutes is not the cap");
     s.check_retry_stalls(Instant::now() + Duration::from_secs(601));
-    assert_eq!(wait(&mut s, id), Status::Failed("Codex kept retrying for 10 min: stream disconnected".into()));
+    assert_eq!(
+        wait(&mut s, id),
+        Status::Failed("Codex kept retrying for 10 min: stream disconnected".into())
+    );
 }
 
 /// A thread keeps the effort of the last `turn/start` that sent one (codex-cli 0.170.0, checked live: after a turn
@@ -3648,8 +6116,10 @@ sleep 60"#;
 #[test]
 fn the_standard_tier_sends_the_owners_effort_or_the_models_default() {
     let r = repo("standard-effort");
-    let answer_with_model = codex_script("", &codex_done("ok", (1, 0, 1)))
-        .replace(r#"{"thread":{"id":"t-1"}}"#, r#"{"thread":{"id":"t-1"},"model":"gpt-6-sol"}"#);
+    let answer_with_model = codex_script("", &codex_done("ok", (1, 0, 1))).replace(
+        r#"{"thread":{"id":"t-1"}}"#,
+        r#"{"thread":{"id":"t-1"},"model":"gpt-6-sol"}"#,
+    );
     let codex = fake(&root(), "codex-standard-effort", &answer_with_model);
     let turn_effort = |home: &str, setup: &dyn Fn(&Path)| -> (serde_json::Value, bool) {
         let dir = root().join(format!("codex-home-effort-{home}"));
@@ -3660,16 +6130,30 @@ fn the_standard_tier_sends_the_owners_effort_or_the_models_default() {
         s.codex_home = dir;
         let id = s.launch_agent(agent("codex"), false, "go").unwrap();
         assert_eq!(wait(&mut s, id), Status::Done);
-        let turn: serde_json::Value = serde_json::from_str(&fs::read_to_string(format!("{}.turn", codex.display())).unwrap()).unwrap();
-        let said = s.job(id).unwrap().log.iter().any(|l| l.contains("could not tell which reasoning effort"));
+        let turn: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(format!("{}.turn", codex.display())).unwrap()).unwrap();
+        let said = s
+            .job(id)
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l.contains("could not tell which reasoning effort"));
         (turn["params"]["effort"].clone(), said)
     };
     let cache = r#"{"models":[{"slug":"gpt-6-luna","default_reasoning_level":"medium"},{"slug":"gpt-6-sol","default_reasoning_level":"high"}]}"#;
     // the owner's own setting first
-    assert_eq!(turn_effort("config", &|d| { fs::write(d.join("config.toml"), "model_reasoning_effort = \"low\"\n").unwrap();
-                                             fs::write(d.join("models_cache.json"), cache).unwrap(); }), ("low".into(), false));
+    assert_eq!(
+        turn_effort("config", &|d| {
+            fs::write(d.join("config.toml"), "model_reasoning_effort = \"low\"\n").unwrap();
+            fs::write(d.join("models_cache.json"), cache).unwrap();
+        }),
+        ("low".into(), false)
+    );
     // else the model the thread answered with
-    assert_eq!(turn_effort("cache", &|d| fs::write(d.join("models_cache.json"), cache).unwrap()), ("high".into(), false));
+    assert_eq!(
+        turn_effort("cache", &|d| fs::write(d.join("models_cache.json"), cache).unwrap()),
+        ("high".into(), false)
+    );
     // else nothing, said once in the log
     assert_eq!(turn_effort("none", &|_| {}), (serde_json::Value::Null, true));
 }
@@ -3687,8 +6171,14 @@ fn the_retry_watchdog_leaves_a_process_that_has_exited_alone() {
     std::thread::sleep(Duration::from_millis(1500)); // exited and reaped; nothing has pumped its events yet
     assert!(s.job(id).unwrap().running(), "its end has not been taken in yet");
     s.check_retry_stalls(Instant::now() + Duration::from_secs(3600));
-    assert!(!s.job(id).unwrap().log.iter().any(|l| l.starts_with("stopping:")), "{:?}", s.job(id).unwrap().log);
-    let Status::Failed(why) = wait(&mut s, id) else { panic!("a turn with no completion fails") };
+    assert!(
+        !s.job(id).unwrap().log.iter().any(|l| l.starts_with("stopping:")),
+        "{:?}",
+        s.job(id).unwrap().log
+    );
+    let Status::Failed(why) = wait(&mut s, id) else {
+        panic!("a turn with no completion fails")
+    };
     assert!(!why.contains("kept retrying"), "{why}");
 }
 
@@ -3703,7 +6193,10 @@ fn the_retry_watchdog_leaves_a_process_that_has_exited_alone() {
 fn ringo_compaction_suppresses_native_compactors_and_streams_exact_ground_truth_payload() {
     let r = repo("compaction-e2e-stream");
     fs::write(r.join("app.txt"), "v1\n").unwrap();
-    let claude = fake(&root(), "claude-compaction-e2e", r#"#!/bin/sh
+    let claude = fake(
+        &root(),
+        "claude-compaction-e2e",
+        r#"#!/bin/sh
 for a in "$@"; do printf '%s\n' "$a"; done > "$0.argv"
 printf '%s|%s' "$DISABLE_AUTO_COMPACT" "$CLAUDE_CODE_AUTO_COMPACT_WINDOW" > "$0.env"
 head -n 1 > "$0.stdin"
@@ -3717,7 +6210,8 @@ case "$(cat "$0.stdin")" in
 esac
 echo '{"type":"assistant","message":{"id":"m1","content":[],"usage":{"input_tokens":'$big',"output_tokens":10}},"parent_tool_use_id":null}'
 echo '{"type":"result","subtype":"success","is_error":false,"result":"claude ok"}'
-"#);
+"#,
+    );
     let codex_events = r#"
 case "$turn" in
   *EDIT-CODEX*)
@@ -3742,16 +6236,39 @@ echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'
 
     // Create a persistent task with objective, constraint, accepted decision, and rejected approach.
     let store = s.task_store().unwrap();
-    let task = store.create("compaction-e2e", "Ship zero-token ground-truth compaction.").unwrap();
-    let task = store.update(&task.id, task.revision, "req-c1", ringo_cli::task::TaskUpdate::AddConstraint("Never silently truncate owner constraints.".into())).unwrap();
-    let task = store.update(&task.id, task.revision, "req-d1", ringo_cli::task::TaskUpdate::AddDecision {
-        text: "Use Ringo handoff instead of native LLM compaction.".into(),
-        status: ringo_cli::task::DecisionStatus::Accepted,
-    }).unwrap();
-    let task = store.update(&task.id, task.revision, "req-r1", ringo_cli::task::TaskUpdate::AddDecision {
-        text: "Clamp Codex to 64k native auto-compact.".into(),
-        status: ringo_cli::task::DecisionStatus::Rejected,
-    }).unwrap();
+    let task = store
+        .create("compaction-e2e", "Ship zero-token ground-truth compaction.")
+        .unwrap();
+    let task = store
+        .update(
+            &task.id,
+            task.revision,
+            "req-c1",
+            ringo_cli::task::TaskUpdate::AddConstraint("Never silently truncate owner constraints.".into()),
+        )
+        .unwrap();
+    let task = store
+        .update(
+            &task.id,
+            task.revision,
+            "req-d1",
+            ringo_cli::task::TaskUpdate::AddDecision {
+                text: "Use Ringo handoff instead of native LLM compaction.".into(),
+                status: ringo_cli::task::DecisionStatus::Accepted,
+            },
+        )
+        .unwrap();
+    let task = store
+        .update(
+            &task.id,
+            task.revision,
+            "req-r1",
+            ringo_cli::task::TaskUpdate::AddDecision {
+                text: "Clamp Codex to 64k native auto-compact.".into(),
+                status: ringo_cli::task::DecisionStatus::Rejected,
+            },
+        )
+        .unwrap();
     s.select_task(&task.id).unwrap();
 
     // --- Claude path: turn 1 edits app.txt and grows past HANDOFF_AT; turn 2 compacts via Ringo ---
@@ -3763,7 +6280,10 @@ echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'
     assert_eq!(s.job(c2).unwrap().compactions, 0);
     assert_eq!(fs::read_to_string(claude.with_extension("env")).unwrap(), "1|");
     let (c_payload, c_resumed) = claude_heard(&claude);
-    assert!(!c_resumed, "Claude must start a fresh thread on Ringo compaction, not resume");
+    assert!(
+        !c_resumed,
+        "Claude must start a fresh thread on Ringo compaction, not resume"
+    );
     for needle in [
         "RINGO TASK ASSIGNMENT",
         "Kind: full",
@@ -3776,20 +6296,33 @@ echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'
         "+v2",
         "The owner's new message:\nverify claude handoff",
     ] {
-        assert!(c_payload.contains(needle), "Claude streamed payload missing {needle:?}:\n{c_payload}");
+        assert!(
+            c_payload.contains(needle),
+            "Claude streamed payload missing {needle:?}:\n{c_payload}"
+        );
     }
 
     // --- Codex path: turn 1 edits app.txt and grows past HANDOFF_AT; turn 2 compacts via Ringo ---
     let x1 = said(&mut s, "codex", "EDIT-CODEX");
     assert_eq!(s.job(x1).unwrap().compactions, 0);
     let x1_argv = fs::read_to_string(codex.with_extension("argv")).unwrap();
-    assert!(x1_argv.lines().any(|l| l == "model_auto_compact_token_limit=1000000"), "Codex native auto-compact must be suppressed: {x1_argv}");
+    assert!(
+        x1_argv.lines().any(|l| l == "model_auto_compact_token_limit=1000000"),
+        "Codex native auto-compact must be suppressed: {x1_argv}"
+    );
 
     let x2 = said(&mut s, "codex", "verify codex handoff");
     assert_eq!(s.job(x2).unwrap().compactions, 0);
     let x2_argv = fs::read_to_string(codex.with_extension("argv")).unwrap();
-    assert!(x2_argv.lines().any(|l| l == "model_auto_compact_token_limit=1000000"), "Codex native auto-compact must stay suppressed: {x2_argv}");
-    assert_eq!(threads(&codex).last().unwrap()["method"], "thread/start", "Codex must start a fresh thread on Ringo compaction");
+    assert!(
+        x2_argv.lines().any(|l| l == "model_auto_compact_token_limit=1000000"),
+        "Codex native auto-compact must stay suppressed: {x2_argv}"
+    );
+    assert_eq!(
+        threads(&codex).last().unwrap()["method"],
+        "thread/start",
+        "Codex must start a fresh thread on Ringo compaction"
+    );
     let x_payload = turn_text(&codex);
     for needle in [
         "RINGO TASK ASSIGNMENT",
@@ -3803,6 +6336,246 @@ echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'
         "+v3",
         "The owner's new message:\nverify codex handoff",
     ] {
-        assert!(x_payload.contains(needle), "Codex streamed payload missing {needle:?}:\n{x_payload}");
+        assert!(
+            x_payload.contains(needle),
+            "Codex streamed payload missing {needle:?}:\n{x_payload}"
+        );
+    }
+}
+
+#[test]
+fn base_prompt_refinements_preserve_cache_and_parity_across_claude_and_codex() {
+    let r = repo("base-prompt-refinements");
+    fs::write(r.join("CLAUDE.md"), "Always keep functions concise.\n").unwrap();
+    let state = root().join("base-prompt-refinements-state");
+    let _ = fs::remove_dir_all(&state);
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("rules.md"), "Never commit secrets.\n").unwrap();
+
+    let claude = fake(
+        &state,
+        "claude-base-refine",
+        r#"#!/usr/bin/env python3
+import json, pathlib, sys
+out = pathlib.Path(sys.argv[0])
+out.with_suffix('.argv').write_text('\n'.join(sys.argv[1:]))
+if '--append-system-prompt-file' in sys.argv:
+    f = sys.argv[sys.argv.index('--append-system-prompt-file') + 1]
+    out.with_suffix('.sys').write_text(pathlib.Path(f).read_text())
+else:
+    out.with_suffix('.sys').write_text('')
+msg = json.loads(sys.stdin.readline())['message']['content']
+out.with_suffix('.msg').write_text(msg if isinstance(msg, str) else json.dumps(msg))
+print(json.dumps({'type':'system','subtype':'init','session_id':'c-base'}), flush=True)
+print(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':'ok'}],'usage':{'input_tokens':9200,'output_tokens':5}}}), flush=True)
+print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'ok','session_id':'c-base','usage':{'input_tokens':9200,'output_tokens':5}}), flush=True)
+"#,
+    );
+    let codex = fake(
+        &state,
+        "codex-base-refine",
+        r#"#!/usr/bin/env python3
+import json, pathlib, sys
+out = pathlib.Path(sys.argv[0])
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get('method')
+    if method == 'initialize':
+        print(json.dumps({'id': m['id'], 'result': {'userAgent': 'codex/0.170.0'}}), flush=True)
+    elif method in ('thread/start', 'thread/resume'):
+        out.with_suffix('.dev').write_text(m.get('params', {}).get('developerInstructions', ''))
+        print(json.dumps({'id': m['id'], 'result': {'thread': {'id': 'x-base'}}}), flush=True)
+    elif method == 'turn/start':
+        out.with_suffix('.msg').write_text(json.dumps(m.get('params', {}).get('input', '')))
+        print(json.dumps({'id': m['id'], 'result': {'turn': {'id': 't1'}}}), flush=True)
+        print(json.dumps({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'ok'}}}), flush=True)
+        print(json.dumps({'method': 'turn/completed', 'params': {'turn': {'id': 't1', 'status': 'completed'}, 'usage': {'input_tokens': 12500, 'output_tokens': 5}}}), flush=True)
+        break
+"#,
+    );
+
+    let mut s = Session::with_state(&r, &state).unwrap();
+    s.programs.insert(agent("claude"), claude.clone());
+    s.programs.insert(agent("codex"), codex.clone());
+    s.workspace = Some(ringo_cli::workspace::WorkspaceTarget {
+        name: "staging".into(),
+        kind: ringo_cli::workspace::TargetKind::Ssh {
+            host: "staging.example.com".into(),
+            user: Some("deploy".into()),
+            port: None,
+            path: "/srv/app".into(),
+            preview_url: None,
+        },
+        local_url: None,
+        notes: None,
+    });
+
+    // 1. Coding/math phrase ("linear interpolation") stays in --safe-mode on Claude, and carries
+    //    rules.md + CLAUDE.md + /env workspace context inside --append-system-prompt-file (not user msg).
+    let c1 = s
+        .launch_agent(
+            agent("claude"),
+            false,
+            "use linear interpolation for the email validation regex",
+        )
+        .unwrap();
+    assert_eq!(wait(&mut s, c1), Status::Done);
+    let c_argv = fs::read_to_string(claude.with_extension("argv")).unwrap();
+    assert!(
+        c_argv.contains("--safe-mode"),
+        "coding phrase should stay in --safe-mode: {c_argv}"
+    );
+    let c_sys = fs::read_to_string(claude.with_extension("sys")).unwrap();
+    assert!(
+        c_sys.contains("Never commit secrets."),
+        "Claude system prompt missing rules.md: {c_sys}"
+    );
+    assert!(
+        c_sys.contains("Always keep functions concise."),
+        "Claude system prompt missing CLAUDE.md: {c_sys}"
+    );
+    assert!(
+        c_sys.contains("[Workspace context: staging"),
+        "Claude system prompt missing /env context: {c_sys}"
+    );
+    let c_msg = fs::read_to_string(claude.with_extension("msg")).unwrap();
+    assert!(
+        !c_msg.contains("[Workspace context:"),
+        "workspace context should be in system prefix, not user msg: {c_msg}"
+    );
+
+    // 2. Codex receives rules.md + /env workspace context in developerInstructions (parity with Claude).
+    let x1 = s.launch_agent(agent("codex"), false, "check staging status").unwrap();
+    assert_eq!(wait(&mut s, x1), Status::Done);
+    let x_dev = fs::read_to_string(codex.with_extension("dev")).unwrap();
+    assert!(
+        x_dev.contains("Never commit secrets."),
+        "Codex developerInstructions missing rules.md: {x_dev}"
+    );
+    assert!(
+        x_dev.contains("[Workspace context: staging"),
+        "Codex developerInstructions missing /env context: {x_dev}"
+    );
+
+    // 3. `/context` prints the base prompt breakdown for Claude and Codex.
+    let report = s.context_report(&[agent("claude"), agent("codex")]);
+    assert!(
+        report.contains("CLAUDE.md") && report.contains("rules.md") && report.contains("env"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_poisoned_resumed_claude_session_is_reset_across_restart_and_preserves_handoff() {
+    let r = repo("poisoned-resumed-claude");
+    let claude = fake(
+        &root(),
+        "claude-poisoned-empty",
+        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+         head -n 1 > \"$0.stdin\"\n\
+         if grep -qx -- --resume \"$0.argv\"; then\n\
+           echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-poison\",\"apiKeySource\":\"none\"}'\n\
+           echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"model_usage_since_last_result\":{}}'\n\
+           exit 0\n\
+         fi\n\
+         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-fresh\",\"apiKeySource\":\"none\"}'\n\
+         echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"recovered\"}'\n",
+    );
+    let codex = fake(
+        &root(),
+        "codex-poisoned-peer",
+        "#!/bin/sh\n\
+         read -r _ && echo '{\"id\":1,\"result\":{}}'\n\
+         read -r _ && echo '{\"id\":2,\"result\":{\"thread\":{\"id\":\"t-peer\"}}}'\n\
+         read -r _ && echo '{\"id\":3,\"result\":{\"turn\":{\"id\":\"u-peer\"}}}'\n\
+         echo '{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t-peer\",\"item\":{\"type\":\"agentMessage\",\"text\":\"codex fixed the build\"}}}'\n\
+         echo '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t-peer\",\"turn\":{\"id\":\"u-peer\",\"status\":\"completed\"}}}'\n",
+    );
+    let mut s = session(&r, agent("claude"), &claude);
+    s.programs.insert(agent("codex"), codex);
+
+    // Turn 1: Claude establishes a session.
+    said(&mut s, "claude", "initial task");
+    assert!(s.has_conversation(agent("claude")));
+
+    // Turn 2: Codex does work in the shared conversation.
+    said(&mut s, "codex", "fix the build");
+
+    // Turn 3: Resumed Claude returns empty result with 0 tokens (`model_usage_since_last_result: {}`).
+    let id = s.launch_agent(agent("claude"), false, "continue work").unwrap();
+    assert_eq!(wait(&mut s, id), Status::Failed("no final reply".into()));
+    let job = s.job(id).unwrap();
+    assert!(job.resume_lost, "poisoned resumed turn should mark resume_lost");
+    assert!(job.retry_fresh, "zero-work poisoned turn should mark retry_fresh");
+    assert!(
+        !s.has_conversation(agent("claude")),
+        "poisoned session must be cleared immediately"
+    );
+
+    // Simulated /restart: keep() + go_on() must NOT reload the poisoned session.
+    let kept = s.keep(None).unwrap();
+    let mut restarted = session(&r, agent("claude"), &claude);
+    assert!(restarted.go_on(&kept).is_some());
+    assert!(
+        !restarted.has_conversation(agent("claude")),
+        "restarted session must not reload the poisoned thread"
+    );
+
+    // Turn 4 after restart: starts fresh (no --resume) and still receives Codex's turn #2 handoff.
+    said(&mut restarted, "claude", "continue work");
+    let (heard, resumed) = claude_heard(&claude);
+    assert!(!resumed, "turn after reset must start fresh, not --resume");
+    assert!(
+        heard.contains("codex fixed the build"),
+        "handoff from #2 must be preserved when #3 did zero work: {heard}"
+    );
+}
+
+#[test]
+fn an_unresumable_tool_use_or_prompt_too_long_error_resets_resumed_session() {
+    for (name, err) in [
+        ("prompt-too-long", "Prompt is too long"),
+        (
+            "dangling-tool-use",
+            "messages.4: tool_use ids were found without tool_result blocks immediately after",
+        ),
+    ] {
+        let r = repo(&format!("unresumable-{name}"));
+        let claude = fake(
+            &root(),
+            &format!("claude-unresumable-{name}"),
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+                 head -n 1 > \"$0.stdin\"\n\
+                 if grep -qx -- --resume \"$0.argv\"; then\n\
+                   echo '{{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"\",\"errors\":[\"{err}\"]}}'\n\
+                   exit 1\n\
+                 fi\n\
+                 echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-ok\",\"apiKeySource\":\"none\"}}'\n\
+                 echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}}'\n"
+            ),
+        );
+        let mut s = session(&r, agent("claude"), &claude);
+        said(&mut s, "claude", "start");
+        assert!(s.has_conversation(agent("claude")));
+
+        let id = s.launch_agent(agent("claude"), false, "next").unwrap();
+        let status = wait(&mut s, id);
+        assert!(
+            matches!(&status, Status::Failed(reason) if reason.contains(err)),
+            "{name}: error detail should be surfaced: {status:?}"
+        );
+        assert!(
+            !s.has_conversation(agent("claude")),
+            "{name}: unresumable session must be cleared"
+        );
+        assert!(
+            s.job(id).unwrap().retry_fresh,
+            "{name}: zero-work turn should retry fresh"
+        );
+
+        said(&mut s, "claude", "next");
+        let (_, resumed) = claude_heard(&claude);
+        assert!(!resumed, "{name}: next turn must start fresh");
     }
 }

@@ -93,8 +93,16 @@ fn python(cases: &[(String, Vec<Value>)]) -> Vec<String> {
     let writer = std::thread::spawn(move || stdin.write_all(text.as_bytes()));
     let out = child.wait_with_output().unwrap();
     writer.join().unwrap().unwrap();
-    assert!(out.status.success(), "python failed: {}", String::from_utf8_lossy(&out.stderr));
-    let lines: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_string).collect();
+    assert!(
+        out.status.success(),
+        "python failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<String> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
     assert_eq!(lines.len(), cases.len());
     lines
 }
@@ -103,7 +111,10 @@ fn err_json(e: &Error) -> Value {
     let mut m = Map::new();
     // the class cat() names: the first base it is an instance of, else its own
     let bases = [Exc::Value, Exc::Os, Exc::Type, Exc::Attribute, Exc::Key];
-    m.insert("err".into(), json!(bases.into_iter().find(|b| e.is(*b)).unwrap_or(e.exc).name()));
+    m.insert(
+        "err".into(),
+        json!(bases.into_iter().find(|b| e.is(*b)).unwrap_or(e.exc).name()),
+    );
     m.insert("msg".into(), json!(e.msg));
     if let Some(n) = NeedVerdicts::from_error(e) {
         m.insert("ids".into(), json!(n.ids));
@@ -121,7 +132,11 @@ fn st(v: &Value) -> &str {
 }
 
 fn replies(v: &Value) -> Replies {
-    v.as_object().unwrap().iter().map(|(k, v)| (k.clone(), st(v).to_string())).collect()
+    v.as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), st(v).to_string()))
+        .collect()
 }
 
 fn strings(v: &Value) -> Vec<String> {
@@ -158,14 +173,28 @@ fn rust(op: &str, a: &[Value]) -> Value {
         "all_findings" => Ok(map(&pl::all_findings(&a[0], &replies(&a[1])))),
         "instruction" => Ok(json!(pl::instruction(&a[0], &nth_pass(&a[0], &a[1]), &replies(&a[2])))),
         "requests" => Ok(json!(pl::requests(&a[0], &nth_pass(&a[0], &a[1]), &replies(&a[2])))),
-        "combine" => Ok(json!(pl::combine(&a[0], &nth_pass(&a[0], &a[1]), &replies(&a[2]), &strings(&a[3])))),
+        "combine" => Ok(json!(pl::combine(
+            &a[0],
+            &nth_pass(&a[0], &a[1]),
+            &replies(&a[2]),
+            &strings(&a[3])
+        ))),
         "repair_request" => {
             let need = NeedVerdicts::new(strings(&a[3]), st(&a[4]));
-            Ok(json!(pl::repair_request(&a[0], &nth_pass(&a[0], &a[1]), &replies(&a[2]), &need)))
+            Ok(json!(pl::repair_request(
+                &a[0],
+                &nth_pass(&a[0], &a[1]),
+                &replies(&a[2]),
+                &need
+            )))
         }
         "assemble" => pl::assemble(&a[0], &replies(&a[1])).map(|(text, stats)| json!([text, stats])),
         "waves" => pl::waves(&a[0]).map(|w| {
-            json!(w.iter().map(|wave| wave.iter().map(|p| p["id"].clone()).collect::<Vec<_>>()).collect::<Vec<_>>())
+            json!(
+                w.iter()
+                    .map(|wave| wave.iter().map(|p| p["id"].clone()).collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
+            )
         }),
         "validate" => pl::validate(a[0].clone(), Path::new(st(&a[1]))),
         "load_plan" => {
@@ -234,11 +263,20 @@ fn gate(name: &str, cases: &[(String, Vec<Value>)]) -> Vec<String> {
     for ((op, args), py) in cases.iter().zip(&want) {
         let got = pyjson::dumps(&rust(op, args));
         if &got != py {
-            bad.push(format!("{op} {}\n  python: {py}\n  rust:   {got}", pyjson::dumps(&Value::Array(args.clone()))));
+            bad.push(format!(
+                "{op} {}\n  python: {py}\n  rust:   {got}",
+                pyjson::dumps(&Value::Array(args.clone()))
+            ));
         }
     }
     eprintln!("{name}: {} cases, {} mismatches", cases.len(), bad.len());
-    assert!(bad.is_empty(), "{name}: {} of {} cases differ:\n{}", bad.len(), cases.len(), bad[..bad.len().min(8)].join("\n"));
+    assert!(
+        bad.is_empty(),
+        "{name}: {} of {} cases differ:\n{}",
+        bad.len(),
+        cases.len(),
+        bad[..bad.len().min(8)].join("\n")
+    );
     want
 }
 
@@ -266,51 +304,206 @@ impl Rng {
     }
 }
 
-const NUMBERS: &[&str] = &["1", "2", "3", "10", "0", "07", "\u{661}", "\u{663}", "\u{b9}", "12", "\u{ff11}"];
+const NUMBERS: &[&str] = &[
+    "1", "2", "3", "10", "0", "07", "\u{661}", "\u{663}", "\u{b9}", "12", "\u{ff11}",
+];
 const TITLES: &[&str] = &[
-    "Bug one", "Bug two (`a.py:2`)", "Side claim here.", "`lsmysql.New` panics on nil", "Unicode \u{e9} \u{4e2d}\u{6587} \u{1f600}",
-    "", "Open questions", "Not checked", "No defects found", "KEEP", "a.1 KEEP", "**Bold** title**", " spaced ",
+    "Bug one",
+    "Bug two (`a.py:2`)",
+    "Side claim here.",
+    "`lsmysql.New` panics on nil",
+    "Unicode \u{e9} \u{4e2d}\u{6587} \u{1f600}",
+    "",
+    "Open questions",
+    "Not checked",
+    "No defects found",
+    "KEEP",
+    "a.1 KEEP",
+    "**Bold** title**",
+    " spaced ",
 ];
 const HEADINGS: &[&str] = &[
-    "### {n}. {t}", "## {n}) {t}", "#### {n}: {t}", "### **{n}. {t}**", "### F{n}. {t}", "### Ab{n}. {t}",
-    "### abc{n}. {t}", "###{n}.{t}", "### {n} . {t}", "##   **  {n} .  {t}", "# {n}. {t}", "##### {n}. {t}",
-    " ### {n}. {t}", "### {n}.", "###\t{n}.\t{t}", "##\n{n}. {t}", "### \u{a0}{n}. {t}", "### \u{1c}{n}. {t}",
-    "### {n}){t}", "### {n}:", "### **{n}.** {t}", "### Finding {n}. {t}", "### {n}. {t} (`a.py:{n}`)",
-    "####{n}) {t}\r", "### {n}.\n\n{t}", "## \u{2028}{n}. {t}", "### *{n}*. {t}", "###  {n}.  {t}  ",
+    "### {n}. {t}",
+    "## {n}) {t}",
+    "#### {n}: {t}",
+    "### **{n}. {t}**",
+    "### F{n}. {t}",
+    "### Ab{n}. {t}",
+    "### abc{n}. {t}",
+    "###{n}.{t}",
+    "### {n} . {t}",
+    "##   **  {n} .  {t}",
+    "# {n}. {t}",
+    "##### {n}. {t}",
+    " ### {n}. {t}",
+    "### {n}.",
+    "###\t{n}.\t{t}",
+    "##\n{n}. {t}",
+    "### \u{a0}{n}. {t}",
+    "### \u{1c}{n}. {t}",
+    "### {n}){t}",
+    "### {n}:",
+    "### **{n}.** {t}",
+    "### Finding {n}. {t}",
+    "### {n}. {t} (`a.py:{n}`)",
+    "####{n}) {t}\r",
+    "### {n}.\n\n{t}",
+    "## \u{2028}{n}. {t}",
+    "### *{n}*. {t}",
+    "###  {n}.  {t}  ",
 ];
 const SECTIONS: &[&str] = &[
-    "### Open questions", "## Not checked", "#### Not checked for null", "#### Open questions about ownership",
-    "### **Open questions**", "### Open questions (not findings)", "### Not checked:", "### NOT CHECKED",
-    "### Open quest\u{130}ons", "### open quest\u{131}ons", "### Open que\u{17f}tions", "### Not chec\u{212a}ed",
-    "### Open questions (a) (b)", "###Open questions", "##  ** Open questions  **  :  ", "# Open questions",
-    "##### Not checked", "### Not checked\r", "### Open questions (x)\t:", "### Not  checked", "#### Open questions",
-    "## Open Questions", "### Not checked (runtime)", "### Open questions:", "### ** Not checked ** :",
+    "### Open questions",
+    "## Not checked",
+    "#### Not checked for null",
+    "#### Open questions about ownership",
+    "### **Open questions**",
+    "### Open questions (not findings)",
+    "### Not checked:",
+    "### NOT CHECKED",
+    "### Open quest\u{130}ons",
+    "### open quest\u{131}ons",
+    "### Open que\u{17f}tions",
+    "### Not chec\u{212a}ed",
+    "### Open questions (a) (b)",
+    "###Open questions",
+    "##  ** Open questions  **  :  ",
+    "# Open questions",
+    "##### Not checked",
+    "### Not checked\r",
+    "### Open questions (x)\t:",
+    "### Not  checked",
+    "#### Open questions",
+    "## Open Questions",
+    "### Not checked (runtime)",
+    "### Open questions:",
+    "### ** Not checked ** :",
 ];
 const FENCES: &[&str] = &[
-    "```", "```python", "~~~~", "````", "   ```", "    ```", "```\r", "~~~", "~~~~~", "`````markdown", "``", "\t```",
-    "~~~~markdown", "```` ", "  ~~~",
+    "```",
+    "```python",
+    "~~~~",
+    "````",
+    "   ```",
+    "    ```",
+    "```\r",
+    "~~~",
+    "~~~~~",
+    "`````markdown",
+    "``",
+    "\t```",
+    "~~~~markdown",
+    "```` ",
+    "  ~~~",
 ];
 const BODY: &[&str] = &[
-    "- Problem: p1. Side claim here.", "Side claim here.", "- Code: `a  b`", "text \u{e9} \u{4e2d}\u{6587} \u{1f600} a\u{301}",
-    "No defects found.", "**No defects found**", "no defects foundation", "NO DEFECTS FOUND here", "- none", "none",
-    "None.", "-", "", "  ", "\t", "Evidence.", "  - Nested detail stays.", "Explanation.", "\u{2028}sep", "\u{1c}",
-    "e", "- Fix: hold the lock.", "Body mentions a.1 and b.2.", "NONE", "NONE - no issues", "**NONE**", "`NONE`.",
-    "nOnE: x", "NONE\u{2014} y", "NONE \u{2014} dash", "- Is it deployed?", "runtime", "- `n.py:3`", "x  Side claim here.  y",
-    "No defects found\u{301}", "\u{2014} no defects found", "1. Numbered list item", "What this change does: x.",
-    "Summary.", "q.py:1", "    indented code ### 1. not", "\u{feff}bom", "x\u{0}y", "\u{85}nel",
+    "- Problem: p1. Side claim here.",
+    "Side claim here.",
+    "- Code: `a  b`",
+    "text \u{e9} \u{4e2d}\u{6587} \u{1f600} a\u{301}",
+    "No defects found.",
+    "**No defects found**",
+    "no defects foundation",
+    "NO DEFECTS FOUND here",
+    "- none",
+    "none",
+    "None.",
+    "-",
+    "",
+    "  ",
+    "\t",
+    "Evidence.",
+    "  - Nested detail stays.",
+    "Explanation.",
+    "\u{2028}sep",
+    "\u{1c}",
+    "e",
+    "- Fix: hold the lock.",
+    "Body mentions a.1 and b.2.",
+    "NONE",
+    "NONE - no issues",
+    "**NONE**",
+    "`NONE`.",
+    "nOnE: x",
+    "NONE\u{2014} y",
+    "NONE \u{2014} dash",
+    "- Is it deployed?",
+    "runtime",
+    "- `n.py:3`",
+    "x  Side claim here.  y",
+    "No defects found\u{301}",
+    "\u{2014} no defects found",
+    "1. Numbered list item",
+    "What this change does: x.",
+    "Summary.",
+    "q.py:1",
+    "    indented code ### 1. not",
+    "\u{feff}bom",
+    "x\u{0}y",
+    "\u{85}nel",
 ];
 const IDS: &[&str] = &[
-    "a.1", "a.2", "a.3", "b.1", "b.2", "k.1", "ghost.1", "review.12", "k-x.3", "a.10", "a_b.1", "\u{e9}.1", "A.1", "r.1",
+    "a.1",
+    "a.2",
+    "a.3",
+    "b.1",
+    "b.2",
+    "k.1",
+    "ghost.1",
+    "review.12",
+    "k-x.3",
+    "a.10",
+    "a_b.1",
+    "\u{e9}.1",
+    "A.1",
+    "r.1",
 ];
 const VERDICT_LINES: &[&str] = &[
-    "{a} KEEP - q", "{a}: **KEEP** - yes", "{a} REFUTED - wrong", "{a} DUP {b} - same", "{a} `DUP` of **{b}**",
-    "{a} OPEN - needs unseen code", "{a} CUT \"{s}\"", "{a} **CUT** \"{s}\"", "- {a} KEEPER", "{a}KEEP", "{a} keep",
-    "{a} KEEP_x", "{a} KEEP2", "{a} KEEP\u{301}", "{a} DUP x_{b}", "{a} DUP \u{e9}{b}", "{a} DUP", "{a} DUP {b}{b}",
-    "* [{a}] - KEEP: fine", "{a} - CUT - \"{s}\" -", "{a} CUT \"{s}\" trailing", "{a} CUT \"\"", "{a} CUT \"a \"b\" c\"",
-    "{a}\tOPEN", "{a} OPEN\r", "1. {a} KEEP", "{a} DUP {b}\r", "{a} \u{2014} REFUTED", "{a} KEEP \u{e9}", "\u{e9}{a} KEEP",
-    "{a}.5 KEEP", "{a} CUT \"{s}\"\r", "**{a}** CUT: \"{s}\"",
+    "{a} KEEP - q",
+    "{a}: **KEEP** - yes",
+    "{a} REFUTED - wrong",
+    "{a} DUP {b} - same",
+    "{a} `DUP` of **{b}**",
+    "{a} OPEN - needs unseen code",
+    "{a} CUT \"{s}\"",
+    "{a} **CUT** \"{s}\"",
+    "- {a} KEEPER",
+    "{a}KEEP",
+    "{a} keep",
+    "{a} KEEP_x",
+    "{a} KEEP2",
+    "{a} KEEP\u{301}",
+    "{a} DUP x_{b}",
+    "{a} DUP \u{e9}{b}",
+    "{a} DUP",
+    "{a} DUP {b}{b}",
+    "* [{a}] - KEEP: fine",
+    "{a} - CUT - \"{s}\" -",
+    "{a} CUT \"{s}\" trailing",
+    "{a} CUT \"\"",
+    "{a} CUT \"a \"b\" c\"",
+    "{a}\tOPEN",
+    "{a} OPEN\r",
+    "1. {a} KEEP",
+    "{a} DUP {b}\r",
+    "{a} \u{2014} REFUTED",
+    "{a} KEEP \u{e9}",
+    "\u{e9}{a} KEEP",
+    "{a}.5 KEEP",
+    "{a} CUT \"{s}\"\r",
+    "**{a}** CUT: \"{s}\"",
 ];
-const SENTENCES: &[&str] = &["Side claim here.", "e", "p1.", "Problem:", "a  b", "x", "Evidence.", "- Fix:", "lock."];
+const SENTENCES: &[&str] = &[
+    "Side claim here.",
+    "e",
+    "p1.",
+    "Problem:",
+    "a  b",
+    "x",
+    "Evidence.",
+    "- Fix:",
+    "lock.",
+];
 
 fn fill(form: &str, rng: &mut Rng) -> String {
     let mut out = form.to_string();
@@ -362,17 +555,38 @@ fn text(rng: &mut Rng) -> String {
 fn review(rng: &mut Rng, findings: usize) -> String {
     let mut lines = Vec::new();
     if rng.chance(70) {
-        lines.push(rng.pick(&["What this change does: x.", "Summary.", "No defects found.", "Intro\nNo defects found."]).to_string());
+        lines.push(
+            rng.pick(&[
+                "What this change does: x.",
+                "Summary.",
+                "No defects found.",
+                "Intro\nNo defects found.",
+            ])
+            .to_string(),
+        );
         lines.push(String::new());
     }
     for _ in 0..findings {
-        let form = if rng.chance(80) { "### {n}. {t}" } else { *rng.pick(HEADINGS) };
+        let form = if rng.chance(80) {
+            "### {n}. {t}"
+        } else {
+            *rng.pick(HEADINGS)
+        };
         lines.push(fill(form, rng));
         for _ in 0..rng.below(5) {
-            lines.push(if rng.chance(15) { rng.pick(FENCES).to_string() } else { rng.pick(BODY).to_string() });
+            lines.push(if rng.chance(15) {
+                rng.pick(FENCES).to_string()
+            } else {
+                rng.pick(BODY).to_string()
+            });
         }
         if rng.chance(20) {
-            lines.extend(["```python".into(), "# Side claim here.".into(), "### 9. quoted".into(), "```".into()]);
+            lines.extend([
+                "```python".into(),
+                "# Side claim here.".into(),
+                "### 9. quoted".into(),
+                "```".into(),
+            ]);
         }
         lines.push(String::new());
     }
@@ -382,7 +596,19 @@ fn review(rng: &mut Rng, findings: usize) -> String {
     for _ in 0..rng.below(3) {
         lines.push(rng.pick(SECTIONS).to_string());
         for _ in 0..rng.below(3) {
-            lines.push(rng.pick(&["- Is it deployed?", "- none", "none", "runtime", "- `n.py:3`", "### 1. Numbered question", "", "- runtime"]).to_string());
+            lines.push(
+                rng.pick(&[
+                    "- Is it deployed?",
+                    "- none",
+                    "none",
+                    "runtime",
+                    "- `n.py:3`",
+                    "### 1. Numbered question",
+                    "",
+                    "- runtime",
+                ])
+                .to_string(),
+            );
         }
     }
     wrap(lines.join("\n"), rng)
@@ -404,7 +630,11 @@ fn checker(rng: &mut Rng, items: &[(String, String)]) -> String {
             0..=8 => lines.push(deco(rng, "KEEP") + " - evidence"),
             9..=11 => lines.push(deco(rng, "REFUTED")),
             12..=14 => {
-                let target = if rng.chance(70) { rng.pick(items).0.clone() } else { rng.pick(IDS).to_string() };
+                let target = if rng.chance(70) {
+                    rng.pick(items).0.clone()
+                } else {
+                    rng.pick(IDS).to_string()
+                };
                 lines.push(format!("{} {target}", deco(rng, "DUP")));
             }
             15..=16 => lines.push(deco(rng, "OPEN") + " - needs unseen code"),
@@ -446,8 +676,14 @@ fn checked_plans() -> Vec<Value> {
     batched["batch"] = json!(2);
     k["model"] = json!("small");
     vec![
-        plan_with(vec![pass("a", "findings", &[]), pass("b", "findings", &[]), batched], "review"),
-        plan_with(vec![pass("a", "findings", &[]), pass("b", "findings", &[]), k], "review"),
+        plan_with(
+            vec![pass("a", "findings", &[]), pass("b", "findings", &[]), batched],
+            "review",
+        ),
+        plan_with(
+            vec![pass("a", "findings", &[]), pass("b", "findings", &[]), k],
+            "review",
+        ),
         plan_with(vec![pass("r", "findings", &[]), pass("k", "verdicts", &[])], "review"),
         plan_with(vec![pass("r", "findings", &[])], "review"),
     ]
@@ -463,17 +699,36 @@ fn reply_texts_match_python() {
         let n = rng.below(6);
         review(&mut rng, n)
     }));
-    let many: String = (1..=pl::MAX_FINDINGS + 1).map(|i| format!("### {i}. Bug {i} (`a.py:{i}`)\n- Problem: p.\n\n")).collect();
+    let many: String = (1..=pl::MAX_FINDINGS + 1)
+        .map(|i| format!("### {i}. Bug {i} (`a.py:{i}`)\n- Problem: p.\n\n"))
+        .collect();
     let exactly: String = (1..=pl::MAX_FINDINGS).map(|i| format!("## {i}) Bug {i}\n")).collect();
-    texts.extend([many, exactly, String::new(), " \n\t".into(), "\r\n".into(), "No defects found.".into()]);
+    texts.extend([
+        many,
+        exactly,
+        String::new(),
+        " \n\t".into(),
+        "\r\n".into(),
+        "No defects found.".into(),
+    ]);
     texts.extend(fixtures());
     for t in &texts {
         let t = Value::String(t.clone());
-        for op in ["unfenced", "has_issues", "verdicts", "finding_id", "no_defects", "head_match"] {
+        for op in [
+            "unfenced",
+            "has_issues",
+            "verdicts",
+            "finding_id",
+            "no_defects",
+            "head_match",
+        ] {
             cases.push(case(op, vec![t.clone()]));
         }
         cases.push(case("findings", vec![json!("a"), t.clone()]));
-        cases.push(case("scope_verdicts", vec![t.clone(), json!(["a.1", "b.2", "k-x.3", "\u{e9}.1"])]));
+        cases.push(case(
+            "scope_verdicts",
+            vec![t.clone(), json!(["a.1", "b.2", "k-x.3", "\u{e9}.1"])],
+        ));
         for rx in ["HEAD", "SECTION", "VERDICT", "CUT"] {
             cases.push(case("finditer", vec![json!(rx), t.clone()]));
         }
@@ -506,19 +761,38 @@ fn fixtures() -> Vec<String> {
         "NONE\n- Actually a defect".into(),
         "What this change does: x.\n\n### 1. Cache is read without the lock\n- Location: `src/pool.py:4-6`\n```\n### 6. Not a finding inside a fence (`fenced.py:1`)\n```\n\n### 2. Workflow and docs disagree\n\n### Open questions\n### 7. Numbered question (`q.py:1`)\n\n### Not checked\n- `n.py:3`\n".into(),
     ];
-    for heading in ["#### Not checked for null", "#### Open questions about ownership", "#### Not checked"] {
-        out.push(format!("### 1. Null dereference\nEvidence.\n{heading}\nExplanation.\n### 2. Leak\nMore evidence."));
+    for heading in [
+        "#### Not checked for null",
+        "#### Open questions about ownership",
+        "#### Not checked",
+    ] {
+        out.push(format!(
+            "### 1. Null dereference\nEvidence.\n{heading}\nExplanation.\n### 2. Leak\nMore evidence."
+        ));
     }
     for fence in ["```markdown", "~~~~"] {
-        out.push(format!("### 1. Real bug\nExample:\n{fence}\n### 2. Sample data\n### Not checked\nQuoted content"));
+        out.push(format!(
+            "### 1. Real bug\nExample:\n{fence}\n### 2. Sample data\n### Not checked\nQuoted content"
+        ));
     }
     for fence in ["```markdown", "~~~~markdown"] {
         let closing = if fence.starts_with('`') { &fence[..3] } else { "~~~~~" };
-        let body = format!("### 1. Defect\n- Code:\n{fence}\n## 2. Run setup\n## Not checked\n{closing}\n- Problem: broken\n- Fix: restore");
+        let body = format!(
+            "### 1. Defect\n- Code:\n{fence}\n## 2. Run setup\n## Not checked\n{closing}\n- Problem: broken\n- Fix: restore"
+        );
         out.push(format!("`````markdown\n{body}\n`````"));
         out.push(body);
     }
-    for t in ["NONE - no issues", "**NONE**", "`NONE`.", "None.\n", "none: fine", "NONE\u{2013} x", "NONE- x", "NONE -x"] {
+    for t in [
+        "NONE - no issues",
+        "**NONE**",
+        "`NONE`.",
+        "None.\n",
+        "none: fine",
+        "NONE\u{2013} x",
+        "NONE- x",
+        "NONE -x",
+    ] {
         out.push(t.into());
     }
     out
@@ -528,7 +802,10 @@ fn fixtures() -> Vec<String> {
 fn unicode_classes_match_python() {
     // Every code point Python's re puts in \w, \s, \d against the classes the port spells out; and each
     // case-insensitive word with each letter swapped for every character whose case mapping touches ASCII.
-    let all: String = (0..0x110000u32).filter_map(char::from_u32).filter(|c| *c != '\n').collect();
+    let all: String = (0..0x110000u32)
+        .filter_map(char::from_u32)
+        .filter(|c| *c != '\n')
+        .collect();
     let script = r#"
 import re, sys, json
 s = ''.join(chr(c) for c in range(0x110000) if not 0xd800 <= c <= 0xdfff and c != 10)
@@ -537,7 +814,12 @@ def runs(p):
 cands = sorted({c for c in s if any(x.isascii() and x.isalpha() for x in c.lower() + c.upper() + c.casefold())})
 print(json.dumps([runs(r'\w+'), runs(r'\s+'), runs(r'\d+'), cands]))
 "#;
-    let out = Command::new(ringo_cli::python()).arg("-I").arg("-c").arg(script).output().unwrap();
+    let out = Command::new(ringo_cli::python())
+        .arg("-I")
+        .arg("-c")
+        .arg(script)
+        .output()
+        .unwrap();
     assert!(out.status.success());
     let want = pyjson::loads(&String::from_utf8(out.stdout).unwrap()).unwrap();
     let runs = |p: &str| -> Value {
@@ -557,7 +839,12 @@ print(json.dumps([runs(r'\w+'), runs(r'\s+'), runs(r'\d+'), cands]))
     assert_eq!(runs(&format!("[{}]+", ringo_cli::rt::py::WORD)), want[0], "\\w");
     assert_eq!(runs(&format!("[{}]+", ringo_cli::rt::py::SPACE)), want[1], "\\s");
     assert_eq!(runs(r"\d+"), want[2], "\\d");
-    let cands: Vec<char> = want[3].as_array().unwrap().iter().map(|c| st(c).chars().next().unwrap()).collect();
+    let cands: Vec<char> = want[3]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| st(c).chars().next().unwrap())
+        .collect();
     eprintln!("case candidates: {}", cands.len());
     let mut cases = Vec::new();
     for word in ["Open questions", "Not checked", "No defects found", "NONE"] {
@@ -603,7 +890,12 @@ fn assembly_matches_python() {
             }
         }
         let items = findings_items(&plan, &r);
-        let checker_id = plan["passes"].as_array().unwrap().iter().find(|p| p["reply"] == "verdicts").map(|p| st(&p["id"]).to_string());
+        let checker_id = plan["passes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["reply"] == "verdicts")
+            .map(|p| st(&p["id"]).to_string());
         if let Some(k) = checker_id
             && rng.chance(95)
         {
@@ -631,13 +923,28 @@ fn assembly_matches_python() {
         "a.1 REFUTED\na.2 KEEP\nb.1 DUP a.1",
         "a.1 KEEP\na.2 REFUTED\na.1 CUT \"e\"",
     ] {
-        cases.push(case("assemble", vec![p.clone(), json!({"a": review_a, "b": review_b, "k": k})]));
-        cases.push(case("assemble", vec![p.clone(), json!({"a": "No defects found.", "b": review_b, "k": k})]));
+        cases.push(case(
+            "assemble",
+            vec![p.clone(), json!({"a": review_a, "b": review_b, "k": k})],
+        ));
+        cases.push(case(
+            "assemble",
+            vec![p.clone(), json!({"a": "No defects found.", "b": review_b, "k": k})],
+        ));
     }
-    let repeated = review_a.replace("Side claim here.", "Side claim here.\n```python\n# Side claim here.\n```");
+    let repeated = review_a.replace(
+        "Side claim here.",
+        "Side claim here.\n```python\n# Side claim here.\n```",
+    );
     cases.push(case("assemble", vec![p.clone(), json!({"a": repeated, "b": "No defects found.", "k": "a.1 KEEP\na.2 REFUTED\na.1 CUT \"Side claim here.\""})]));
     cases.push(case("assemble", vec![p.clone(), json!({})]));
-    cases.push(case("assemble", vec![json!({"kind": "design", "passes": [{"id": "draft", "reply": "proposal"}]}), json!({"audit": "NONE"})]));
+    cases.push(case(
+        "assemble",
+        vec![
+            json!({"kind": "design", "passes": [{"id": "draft", "reply": "proposal"}]}),
+            json!({"audit": "NONE"}),
+        ],
+    ));
     for audit in ["NONE", "the draft misses the 3x growth"] {
         let mut r = json!({"draft": " DRAFT \n", "nums": "NUMBERS", "audit": audit});
         cases.push(case("assemble", vec![design.clone(), r.clone()]));
@@ -673,7 +980,10 @@ fn batches_and_repairs_match_python() {
             facts.as_object_mut().unwrap().remove("text");
             facts.as_object_mut().unwrap().remove("inputs");
         }
-        let plan = plan_with(vec![pass("a", "findings", &[]), pass("b", "findings", &["a"]), facts, k], "review");
+        let plan = plan_with(
+            vec![pass("a", "findings", &[]), pass("b", "findings", &["a"]), facts, k],
+            "review",
+        );
         let mut r = Replies::new();
         for id in ["a", "b"] {
             if rng.chance(85) {
@@ -689,16 +999,31 @@ fn batches_and_repairs_match_python() {
         let n = pl::requests(&plan, &plan["passes"][3], &r).len() + rng.below(2);
         let texts: Vec<String> = (0..n).map(|_| checker(&mut rng, &items)).collect();
         cases.push(case("combine", vec![plan.clone(), json!(3), rv.clone(), json!(texts)]));
-        cases.push(case("combine", vec![plan.clone(), json!(0), rv.clone(), json!(["ONE", "TWO"])]));
+        cases.push(case(
+            "combine",
+            vec![plan.clone(), json!(0), rv.clone(), json!(["ONE", "TWO"])],
+        ));
         for i in (0..4).filter(|&i| !(bare && i == 2)) {
             cases.push(case("requests", vec![plan.clone(), json!(i), rv.clone()]));
         }
-        let mut need: Vec<String> = items.iter().filter(|_| rng.chance(40)).map(|(f, _)| f.clone()).collect();
+        let mut need: Vec<String> = items
+            .iter()
+            .filter(|_| rng.chance(40))
+            .map(|(f, _)| f.clone())
+            .collect();
         if rng.chance(20) {
             need.push("ghost.1".into());
         }
-        let reason = rng.pick(&["no verdict", "duplicate of a finding that was not kept", "no verdict and duplicate of a finding that was not kept", "missing"]);
-        cases.push(case("repair_request", vec![plan.clone(), json!(3), rv.clone(), json!(need), json!(reason)]));
+        let reason = rng.pick(&[
+            "no verdict",
+            "duplicate of a finding that was not kept",
+            "no verdict and duplicate of a finding that was not kept",
+            "missing",
+        ]);
+        cases.push(case(
+            "repair_request",
+            vec![plan.clone(), json!(3), rv.clone(), json!(need), json!(reason)],
+        ));
         cases.push(case("need", vec![json!(need), json!(reason)]));
         let extra = checker(&mut rng, &items);
         cases.push(case("scope_verdicts", vec![json!(extra), json!(need)]));
@@ -717,7 +1042,9 @@ impl Fixture {
         let _ = fs::remove_dir_all(&dir);
         let prompts = dir.join("prompts");
         fs::create_dir_all(prompts.join("dir.md")).unwrap();
-        for n in ["a", "b", "k", "i", "d", "r", "n", "audit", "draft", "\u{e9}", ".", "a.md", "x_y-z"] {
+        for n in [
+            "a", "b", "k", "i", "d", "r", "n", "audit", "draft", "\u{e9}", ".", "a.md", "x_y-z",
+        ] {
             fs::write(prompts.join(format!("{n}.md")), format!("INSTRUCTION {n}\n")).unwrap();
         }
         let files: &[(&str, &[u8])] = &[
@@ -761,46 +1088,162 @@ fn number(text: &str) -> Value {
 }
 
 const PROMPTS: &[&str] = &[
-    "a.md", "b.md", "k.md", "i.md", "../x.md", "missing.md", "a.txt", "sub/a.md", ".md", "..md", "a.md.md", "\u{e9}.md",
-    "link.md", "inner.md", "dir.md", "broken.md", "crlf.md", "bom.md", "bad.md", "bad2.md", "bad3.md", "ws.md", "empty.md",
-    "noperm.md", "loop.md", "x_y-z.md", "a b.md", "A.MD",
+    "a.md",
+    "b.md",
+    "k.md",
+    "i.md",
+    "../x.md",
+    "missing.md",
+    "a.txt",
+    "sub/a.md",
+    ".md",
+    "..md",
+    "a.md.md",
+    "\u{e9}.md",
+    "link.md",
+    "inner.md",
+    "dir.md",
+    "broken.md",
+    "crlf.md",
+    "bom.md",
+    "bad.md",
+    "bad2.md",
+    "bad3.md",
+    "ws.md",
+    "empty.md",
+    "noperm.md",
+    "loop.md",
+    "x_y-z.md",
+    "a b.md",
+    "A.MD",
 ];
 
 fn random_pass(rng: &mut Rng, earlier: &[String]) -> Value {
     if rng.chance(3) {
-        return [json!("x"), json!(5), Value::Null, json!([]), json!({"id": "a", "zz": [1, 2.5, true, null, "it's"]})][rng.below(5)].clone();
+        return [
+            json!("x"),
+            json!(5),
+            Value::Null,
+            json!([]),
+            json!({"id": "a", "zz": [1, 2.5, true, null, "it's"]}),
+        ][rng.below(5)]
+        .clone();
     }
     let mut m = Map::new();
-    let earlier_id = earlier.get(rng.below(earlier.len().max(1))).cloned().unwrap_or_else(|| "a".into());
+    let earlier_id = earlier
+        .get(rng.below(earlier.len().max(1)))
+        .cloned()
+        .unwrap_or_else(|| "a".into());
     if rng.chance(96) {
-        let ids = [json!("a"), json!("b"), json!("k"), json!("audit"), json!("draft"), json!("a b"), json!("1a"), json!(""),
-                   json!(5), Value::Null, json!("\u{e9}"), json!("a-b"), json!("a_1"), json!("x\u{2000}"), json!(earlier_id.clone()),
-                   json!("r"), json!("n"), json!("i"), json!("d"), json!(["a"])];
-        let id = if rng.chance(50) { json!(format!("p{}", rng.below(1000))) } else { rng.pick(&ids).clone() };
+        let ids = [
+            json!("a"),
+            json!("b"),
+            json!("k"),
+            json!("audit"),
+            json!("draft"),
+            json!("a b"),
+            json!("1a"),
+            json!(""),
+            json!(5),
+            Value::Null,
+            json!("\u{e9}"),
+            json!("a-b"),
+            json!("a_1"),
+            json!("x\u{2000}"),
+            json!(earlier_id.clone()),
+            json!("r"),
+            json!("n"),
+            json!("i"),
+            json!("d"),
+            json!(["a"]),
+        ];
+        let id = if rng.chance(50) {
+            json!(format!("p{}", rng.below(1000)))
+        } else {
+            rng.pick(&ids).clone()
+        };
         m.insert("id".into(), id);
     }
     if rng.chance(95) {
-        m.insert("prompt".into(), if rng.chance(70) { json!(rng.pick(&PROMPTS[..4])) } else if rng.chance(90) { json!(rng.pick(PROMPTS)) } else { json!(5) });
+        m.insert(
+            "prompt".into(),
+            if rng.chance(70) {
+                json!(rng.pick(&PROMPTS[..4]))
+            } else if rng.chance(90) {
+                json!(rng.pick(PROMPTS))
+            } else {
+                json!(5)
+            },
+        );
     }
     if rng.chance(96) {
-        let replies = [json!("findings"), json!("verdicts"), json!("issues"), json!("proposal"), json!("text"), json!("x"), Value::Null, json!("Findings")];
-        m.insert("reply".into(), if rng.chance(80) { json!(rng.pick(&pl::REPLIES[..4])) } else { rng.pick(&replies).clone() });
+        let replies = [
+            json!("findings"),
+            json!("verdicts"),
+            json!("issues"),
+            json!("proposal"),
+            json!("text"),
+            json!("x"),
+            Value::Null,
+            json!("Findings"),
+        ];
+        m.insert(
+            "reply".into(),
+            if rng.chance(80) {
+                json!(rng.pick(&pl::REPLIES[..4]))
+            } else {
+                rng.pick(&replies).clone()
+            },
+        );
     }
     if rng.chance(40) {
-        let opts = [json!([]), json!([earlier_id.clone()]), json!(["z"]), json!([[]]), json!("a"), json!([5]), json!(earlier.iter().take(2).collect::<Vec<_>>())];
+        let opts = [
+            json!([]),
+            json!([earlier_id.clone()]),
+            json!(["z"]),
+            json!([[]]),
+            json!("a"),
+            json!([5]),
+            json!(earlier.iter().take(2).collect::<Vec<_>>()),
+        ];
         m.insert("inputs".into(), rng.pick(&opts).clone());
     }
     if rng.chance(20) {
-        let opts = [json!(earlier_id.clone()), json!("audit"), json!([]), Value::Null, json!("zz")];
+        let opts = [
+            json!(earlier_id.clone()),
+            json!("audit"),
+            json!([]),
+            Value::Null,
+            json!("zz"),
+        ];
         m.insert("when".into(), rng.pick(&opts).clone());
     }
     if rng.chance(20) {
-        let opts = [json!(1), json!(2), json!(0), json!(-1), json!(true), number("1.0"), number("1e2"), json!("2"),
-                    number("1000000000000000000000000000000"), json!(3), number("-0")];
+        let opts = [
+            json!(1),
+            json!(2),
+            json!(0),
+            json!(-1),
+            json!(true),
+            number("1.0"),
+            number("1e2"),
+            json!("2"),
+            number("1000000000000000000000000000000"),
+            json!(3),
+            number("-0"),
+        ];
         m.insert("batch".into(), rng.pick(&opts).clone());
     }
     if rng.chance(15) {
-        let opts = [json!("small"), json!("claude-3.5:x"), json!("a b"), json!(""), json!(5), json!("\u{e9}"), json!("m\n")];
+        let opts = [
+            json!("small"),
+            json!("claude-3.5:x"),
+            json!("a b"),
+            json!(""),
+            json!(5),
+            json!("\u{e9}"),
+            json!("m\n"),
+        ];
         m.insert("model".into(), rng.pick(&opts).clone());
     }
     if rng.chance(3) {
@@ -819,26 +1262,85 @@ fn random_pass(rng: &mut Rng, earlier: &[String]) -> Value {
 
 fn random_plan(rng: &mut Rng) -> Value {
     if rng.chance(2) {
-        let opts = [json!([]), json!(["version"]), json!(["b", "a", "b"]), json!("abc"), json!(""), json!(5), number("1.5"), json!(true),
-                    Value::Null, json!([{}]), json!([[1]]), json!(["kind", "zeta"])];
+        let opts = [
+            json!([]),
+            json!(["version"]),
+            json!(["b", "a", "b"]),
+            json!("abc"),
+            json!(""),
+            json!(5),
+            number("1.5"),
+            json!(true),
+            Value::Null,
+            json!([{}]),
+            json!([[1]]),
+            json!(["kind", "zeta"]),
+        ];
         return rng.pick(&opts).clone();
     }
     let mut m = Map::new();
     if rng.chance(96) {
-        let opts = [json!(1), number("1.0"), json!(true), json!(2), json!("1"), Value::Null, number("1e0"), number("10e-1"), json!(0)];
-        m.insert("version".into(), if rng.chance(85) { json!(1) } else { rng.pick(&opts).clone() });
+        let opts = [
+            json!(1),
+            number("1.0"),
+            json!(true),
+            json!(2),
+            json!("1"),
+            Value::Null,
+            number("1e0"),
+            number("10e-1"),
+            json!(0),
+        ];
+        m.insert(
+            "version".into(),
+            if rng.chance(85) {
+                json!(1)
+            } else {
+                rng.pick(&opts).clone()
+            },
+        );
     }
     if rng.chance(96) {
-        let opts = [json!("review"), json!("design"), json!("x"), Value::Null, json!(["review"])];
-        m.insert("kind".into(), if rng.chance(90) { json!(rng.pick(&["review", "design"])) } else { rng.pick(&opts).clone() });
+        let opts = [
+            json!("review"),
+            json!("design"),
+            json!("x"),
+            Value::Null,
+            json!(["review"]),
+        ];
+        m.insert(
+            "kind".into(),
+            if rng.chance(90) {
+                json!(rng.pick(&["review", "design"]))
+            } else {
+                rng.pick(&opts).clone()
+            },
+        );
     }
     if rng.chance(96) {
-        let opts = [json!("You review code."), json!(""), json!("  "), json!("\u{1c}\u{a0}"), json!(5), json!("r")];
-        m.insert("role".into(), if rng.chance(85) { json!("ROLE") } else { rng.pick(&opts).clone() });
+        let opts = [
+            json!("You review code."),
+            json!(""),
+            json!("  "),
+            json!("\u{1c}\u{a0}"),
+            json!(5),
+            json!("r"),
+        ];
+        m.insert(
+            "role".into(),
+            if rng.chance(85) {
+                json!("ROLE")
+            } else {
+                rng.pick(&opts).clone()
+            },
+        );
     }
     if rng.chance(97) {
         if rng.chance(4) {
-            m.insert("passes".into(), [json!([]), Value::Null, json!("x"), json!({})][rng.below(4)].clone());
+            m.insert(
+                "passes".into(),
+                [json!([]), Value::Null, json!("x"), json!({})][rng.below(4)].clone(),
+            );
         } else {
             let mut earlier: Vec<String> = Vec::new();
             let mut ps = Vec::new();
@@ -856,7 +1358,10 @@ fn random_plan(rng: &mut Rng) -> Value {
         m.insert("prompts_dir".into(), json!("x"));
     }
     if rng.chance(4) {
-        m.insert(rng.pick(&["extra", "zeta", "\u{c9}clair", "Version"]).to_string(), json!(1));
+        m.insert(
+            rng.pick(&["extra", "zeta", "\u{c9}clair", "Version"]).to_string(),
+            json!(1),
+        );
     }
     Value::Object(m)
 }
@@ -887,11 +1392,26 @@ fn valid_plan(rng: &mut Rng) -> Value {
 fn validation_matches_python() {
     let fx = Fixture::new("validate");
     let mut rng = Rng(0xdead_beef_cafe_f00d);
-    let dirs = [fx.path("prompts"), fx.path("linked"), fx.path("missing"), fx.path(""), fx.path("prompts/up"), fx.path("prompts/")];
+    let dirs = [
+        fx.path("prompts"),
+        fx.path("linked"),
+        fx.path("missing"),
+        fx.path(""),
+        fx.path("prompts/up"),
+        fx.path("prompts/"),
+    ];
     let mut cases = Vec::new();
     for i in 0..2500 {
-        let plan = if i % 5 == 0 { valid_plan(&mut rng) } else { random_plan(&mut rng) };
-        let dir = if rng.chance(85) { dirs[0].clone() } else { rng.pick(&dirs).clone() };
+        let plan = if i % 5 == 0 {
+            valid_plan(&mut rng)
+        } else {
+            random_plan(&mut rng)
+        };
+        let dir = if rng.chance(85) {
+            dirs[0].clone()
+        } else {
+            rng.pick(&dirs).clone()
+        };
         cases.push(case("validate", vec![plan, json!(dir)]));
     }
     // Design plans, including one whose passes cannot be ordered.
@@ -914,19 +1434,38 @@ fn validation_matches_python() {
     let lines = gate("validate", &cases);
     // Every message validate() raises, and the OS and decoding errors of reading a prompt, came up.
     for needle in [
-        "a plan needs version 1 and kind review or design; unknown keys: []", "unknown keys: ['", "a plan needs a role line",
-        "a plan needs at least one pass", ": unknown keys\"", "is missing, malformed or repeated", "reply must be one of",
-        "inputs must name earlier passes", "when must name an earlier issues pass", "batch is a positive integer",
-        "model is a model name", "prompt must be a .md file name", "not found in", "a review plan needs one or more findings",
-        "the verdicts pass must come after every findings pass", "a review plan needs a findings pass without when",
-        "a design plan needs a proposal pass without when", "Permission denied", "codec can't decode", "not iterable",
-        "has no attribute 'get'", "unhashable type",
+        "a plan needs version 1 and kind review or design; unknown keys: []",
+        "unknown keys: ['",
+        "a plan needs a role line",
+        "a plan needs at least one pass",
+        ": unknown keys\"",
+        "is missing, malformed or repeated",
+        "reply must be one of",
+        "inputs must name earlier passes",
+        "when must name an earlier issues pass",
+        "batch is a positive integer",
+        "model is a model name",
+        "prompt must be a .md file name",
+        "not found in",
+        "a review plan needs one or more findings",
+        "the verdicts pass must come after every findings pass",
+        "a review plan needs a findings pass without when",
+        "a design plan needs a proposal pass without when",
+        "Permission denied",
+        "codec can't decode",
+        "not iterable",
+        "has no attribute 'get'",
+        "unhashable type",
     ] {
         let n = lines.iter().filter(|l| l.contains(needle)).count();
         eprintln!("  {n:5}  {needle}");
         assert!(n > 0, "no case raised {needle:?}");
     }
-    let valid: Vec<Value> = lines.iter().filter(|l| l.starts_with("{\"ok\"")).map(|l| pyjson::loads(l).unwrap()["ok"].clone()).collect();
+    let valid: Vec<Value> = lines
+        .iter()
+        .filter(|l| l.starts_with("{\"ok\""))
+        .map(|l| pyjson::loads(l).unwrap()["ok"].clone())
+        .collect();
     eprintln!("validate: {} plans valid", valid.len());
     assert!(valid.len() > 300);
     let waves: Vec<(String, Vec<Value>)> = valid.into_iter().map(|p| case("waves", vec![p])).collect();
@@ -960,14 +1499,22 @@ fn explicit_plans() -> Vec<Value> {
         review(json!([f("a"), {"id": "k", "prompt": "k.md", "reply": "verdicts", "batch": true}])),
         review(json!([f("a"), {"id": "k", "prompt": "k.md", "reply": "verdicts", "model": "a b"}])),
         review(json!([f("a"), {"id": "k", "prompt": "k.md", "reply": "nope"}])),
-        review(json!([{"id": "audit", "prompt": "a.md", "reply": "issues"}, {"id": "out", "prompt": "b.md", "reply": "findings", "when": "audit"}])),
-        review(json!([f("a"), {"id": "audit", "prompt": "i.md", "reply": "issues"}, {"id": "k", "prompt": "k.md", "reply": "verdicts", "when": "audit"}])),
-        review(json!([f("a"), {"id": "k", "prompt": "k.md", "reply": "verdicts"}, {"id": "k2", "prompt": "k.md", "reply": "verdicts"}])),
+        review(
+            json!([{"id": "audit", "prompt": "a.md", "reply": "issues"}, {"id": "out", "prompt": "b.md", "reply": "findings", "when": "audit"}]),
+        ),
+        review(
+            json!([f("a"), {"id": "audit", "prompt": "i.md", "reply": "issues"}, {"id": "k", "prompt": "k.md", "reply": "verdicts", "when": "audit"}]),
+        ),
+        review(
+            json!([f("a"), {"id": "k", "prompt": "k.md", "reply": "verdicts"}, {"id": "k2", "prompt": "k.md", "reply": "verdicts"}]),
+        ),
         review(json!([{"id": "a", "prompt": "noperm.md", "reply": "findings"}])),
         review(json!([{"id": "a", "prompt": "bad3.md", "reply": "findings"}])),
         review(json!([{"id": "a", "prompt": "link.md", "reply": "findings"}])),
-        review(json!([{"id": "a", "prompt": "inner.md", "reply": "findings"}, {"id": "b", "prompt": "crlf.md", "reply": "findings"},
-                      {"id": "c", "prompt": "bom.md", "reply": "findings"}, {"id": "k", "prompt": "ws.md", "reply": "verdicts", "batch": 2}])),
+        review(
+            json!([{"id": "a", "prompt": "inner.md", "reply": "findings"}, {"id": "b", "prompt": "crlf.md", "reply": "findings"},
+                      {"id": "c", "prompt": "bom.md", "reply": "findings"}, {"id": "k", "prompt": "ws.md", "reply": "verdicts", "batch": 2}]),
+        ),
         review(json!([{"id": "a", "prompt": "loop.md", "reply": "findings"}])),
         review(json!([{"id": "a", "prompt": "dir.md", "reply": "findings"}])),
         review(json!([{"id": "a", "prompt": "broken.md", "reply": "findings"}])),
@@ -976,8 +1523,19 @@ fn explicit_plans() -> Vec<Value> {
         json!({"version": 1, "kind": "design", "role": "r", "passes": [{"id": "audit", "prompt": "a.md", "reply": "issues"},
                {"id": "out", "prompt": "b.md", "reply": "proposal", "when": "audit"}]}),
     ];
-    for v in [json!([]), json!(["version"]), json!(["b", "a", "b"]), json!("abc"), json!(""), json!(5), json!(true), Value::Null,
-              json!([{}]), json!([[1]]), json!(["kind", "zeta"])] {
+    for v in [
+        json!([]),
+        json!(["version"]),
+        json!(["b", "a", "b"]),
+        json!("abc"),
+        json!(""),
+        json!(5),
+        json!(true),
+        Value::Null,
+        json!([{}]),
+        json!([[1]]),
+        json!(["kind", "zeta"]),
+    ] {
         out.push(v);
     }
     out
@@ -986,20 +1544,60 @@ fn explicit_plans() -> Vec<Value> {
 /// Whether Python's json.loads accepts each document.
 fn python_parses(docs: &[String]) -> Vec<bool> {
     let script = "import json, sys\nfor d in json.load(sys.stdin):\n    try:\n        json.loads(d); print(1)\n    except ValueError:\n        print(0)\n";
-    let mut child = Command::new(ringo_cli::python()).args(["-I", "-c", script]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = Command::new(ringo_cli::python())
+        .args(["-I", "-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     let text = pyjson::dumps(&json!(docs));
     let mut stdin = child.stdin.take().unwrap();
     let writer = std::thread::spawn(move || stdin.write_all(text.as_bytes()));
     let out = child.wait_with_output().unwrap();
     writer.join().unwrap().unwrap();
-    String::from_utf8(out.stdout).unwrap().lines().map(|l| l == "1").collect()
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| l == "1")
+        .collect()
 }
 
 /// Mutations of a JSON document, for json.loads error texts.
 fn mutate(rng: &mut Rng, doc: &str) -> String {
     const TOKENS: &[&str] = &[
-        ",", ":", "{", "}", "[", "]", "\"", "\\", "\\u12", "\\uzzzz", "\\x", "\u{1}", "-", "0", "01", "1.", "1e", "1e+", "-0.5e-3",
-        "tru", "null", " ", "\n", "\t", "\r", "\u{e9}", "\\ud800\\udc00", "\\n", "\"k\": 1", "]]", "{}", "NaN", "-Inf",
+        ",",
+        ":",
+        "{",
+        "}",
+        "[",
+        "]",
+        "\"",
+        "\\",
+        "\\u12",
+        "\\uzzzz",
+        "\\x",
+        "\u{1}",
+        "-",
+        "0",
+        "01",
+        "1.",
+        "1e",
+        "1e+",
+        "-0.5e-3",
+        "tru",
+        "null",
+        " ",
+        "\n",
+        "\t",
+        "\r",
+        "\u{e9}",
+        "\\ud800\\udc00",
+        "\\n",
+        "\"k\": 1",
+        "]]",
+        "{}",
+        "NaN",
+        "-Inf",
     ];
     let mut chars: Vec<char> = doc.chars().collect();
     for _ in 0..1 + rng.below(3) {
@@ -1040,19 +1638,42 @@ fn plan_files_match_python() {
         }
     }
     let rel_missing = "a//b/./missing.json";
-    for p in [fx.path("missing.json"), rel_missing.into(), fx.path("prompts"), "./nope.json".into(), "//nope/x.json".into()] {
+    for p in [
+        fx.path("missing.json"),
+        rel_missing.into(),
+        fx.path("prompts"),
+        "./nope.json".into(),
+        "//nope/x.json".into(),
+    ] {
         cases.push(case("load_plan", vec![json!(p), json!("review")]));
     }
     let base = json!({"version": 1, "kind": "review", "role": "You review code changes.",
                       "passes": [{"id": "review", "prompt": "a.md", "reply": "findings"}]});
     let mut docs: Vec<String> = Vec::new();
-    for dir in ["prompts", "", ".", "linked", "missing", "../", "/nonexistent", "prompts/up", "x\u{0}y"] {
+    for dir in [
+        "prompts",
+        "",
+        ".",
+        "linked",
+        "missing",
+        "../",
+        "/nonexistent",
+        "prompts/up",
+        "x\u{0}y",
+    ] {
         let mut plan = base.clone();
         plan["prompts_dir"] = json!(dir);
         docs.push(pyjson::dumps(&plan));
     }
-    let shapes = [pyjson::dumps(&base), pyjson::dumps_indent(&base, 1), pyjson::dumps_compact(&base), "[1, 2]".into(), "\"x\"".into(),
-                  "{\"kind\": \"design\"}".into(), "{\"kind\": \"review\", \"version\": 1}".into()];
+    let shapes = [
+        pyjson::dumps(&base),
+        pyjson::dumps_indent(&base, 1),
+        pyjson::dumps_compact(&base),
+        "[1, 2]".into(),
+        "\"x\"".into(),
+        "{\"kind\": \"design\"}".into(),
+        "{\"kind\": \"review\", \"version\": 1}".into(),
+    ];
     docs.extend(shapes.iter().cloned());
     for _ in 0..1500 {
         let doc = rng.pick(&shapes).clone();
@@ -1065,13 +1686,48 @@ fn plan_files_match_python() {
     // String escapes at each boundary the C scanner checks (\\u spelled with a variable).
     let u = "\\".to_string() + "u";
     for d in [
-        format!("\"{u}1234"), format!("\"{u}123"), format!("\"{u}12\""), format!("\"{u}123\""), format!("[\"{u}d800{u}12\"]"),
-        format!("[\"{u}d800{u}dc0\"]"), format!("[\"{u}d800{u}dc00"), format!("[\"{u}d800{u}"), format!("[\"{u}d800\\"),
-        format!("[\"{u}d800{u}zzzz\"]"), format!("[\"{u}d800{u}0041\"]"), format!("[\"{u}D83D{u}DE00\", 1,]"), format!("\"{u}\""),
-        "\"\\".into(), "\"\\q\"".into(), "\"a\u{1}\"".into(), "\"a\tb\"".into(), "[1 2]".into(), "{\"a\" 1}".into(), "{1: 2}".into(),
-        "{\"a\": 1,}".into(), "[1,]".into(), "[1,\n2,,]".into(), "{\"a\":".into(), "[".into(), "{".into(), "".into(), "  ".into(),
-        "01".into(), "1.".into(), "1e".into(), "1e+".into(), "-".into(), "-a".into(), "nul".into(), "{}x".into(), "\"abc".into(),
-        "[-0.0e-0, 1E9, 0.5]".into(), "[tru]".into(), "[nulll]".into(), "\u{feff}{}".into(), "{\"a\": [1, {\"b\": }]}".into(),
+        format!("\"{u}1234"),
+        format!("\"{u}123"),
+        format!("\"{u}12\""),
+        format!("\"{u}123\""),
+        format!("[\"{u}d800{u}12\"]"),
+        format!("[\"{u}d800{u}dc0\"]"),
+        format!("[\"{u}d800{u}dc00"),
+        format!("[\"{u}d800{u}"),
+        format!("[\"{u}d800\\"),
+        format!("[\"{u}d800{u}zzzz\"]"),
+        format!("[\"{u}d800{u}0041\"]"),
+        format!("[\"{u}D83D{u}DE00\", 1,]"),
+        format!("\"{u}\""),
+        "\"\\".into(),
+        "\"\\q\"".into(),
+        "\"a\u{1}\"".into(),
+        "\"a\tb\"".into(),
+        "[1 2]".into(),
+        "{\"a\" 1}".into(),
+        "{1: 2}".into(),
+        "{\"a\": 1,}".into(),
+        "[1,]".into(),
+        "[1,\n2,,]".into(),
+        "{\"a\":".into(),
+        "[".into(),
+        "{".into(),
+        "".into(),
+        "  ".into(),
+        "01".into(),
+        "1.".into(),
+        "1e".into(),
+        "1e+".into(),
+        "-".into(),
+        "-a".into(),
+        "nul".into(),
+        "{}x".into(),
+        "\"abc".into(),
+        "[-0.0e-0, 1E9, 0.5]".into(),
+        "[tru]".into(),
+        "[nulll]".into(),
+        "\u{feff}{}".into(),
+        "{\"a\": [1, {\"b\": }]}".into(),
     ] {
         docs.push(d);
     }
@@ -1087,7 +1743,11 @@ fn plan_files_match_python() {
         fs::write(&file, doc).unwrap();
         cases.push(case("load_plan", vec![json!(file.to_string_lossy()), json!("review")]));
     }
-    for (name, bytes) in [("bad.json", &b"{\"kind\": \"review\"\xff}"[..]), ("crlf.json", b"{\"kind\":\r\n \"x\"}"), ("trunc.json", b"{\"k\xe2")] {
+    for (name, bytes) in [
+        ("bad.json", &b"{\"kind\": \"review\"\xff}"[..]),
+        ("crlf.json", b"{\"kind\":\r\n \"x\"}"),
+        ("trunc.json", b"{\"k\xe2"),
+    ] {
         let file = fx.dir.join(name);
         fs::write(&file, bytes).unwrap();
         cases.push(case("load_plan", vec![json!(file.to_string_lossy()), json!("review")]));
@@ -1101,7 +1761,10 @@ fn plan_files_match_python() {
 /// Text corpora for the sweeps: repository files, every commit's message and patch, and the Python standard library.
 fn corpus() -> Vec<String> {
     let mut out = Vec::new();
-    let stdlib = Command::new(ringo_cli::python()).args(["-I", "-c", "import sysconfig; print(sysconfig.get_paths()['stdlib'])"]).output().unwrap();
+    let stdlib = Command::new(ringo_cli::python())
+        .args(["-I", "-c", "import sysconfig; print(sysconfig.get_paths()['stdlib'])"])
+        .output()
+        .unwrap();
     let stdlib = PathBuf::from(String::from_utf8(stdlib.stdout).unwrap().trim());
     let mut stack = vec![root(), stdlib];
     while let Some(dir) = stack.pop() {
@@ -1120,9 +1783,18 @@ fn corpus() -> Vec<String> {
             }
         }
     }
-    let log = Command::new("git").arg("-C").arg(root()).args(["log", "--all", "-p", "--format=%x00%B"]).output().unwrap();
+    let log = Command::new("git")
+        .arg("-C")
+        .arg(root())
+        .args(["log", "--all", "-p", "--format=%x00%B"])
+        .output()
+        .unwrap();
     let log = String::from_utf8_lossy(&log.stdout).into_owned();
-    out.extend(log.split('\0').filter(|s| !s.trim().is_empty() && s.len() < 400_000).map(str::to_string));
+    out.extend(
+        log.split('\0')
+            .filter(|s| !s.trim().is_empty() && s.len() < 400_000)
+            .map(str::to_string),
+    );
     out
 }
 
@@ -1162,7 +1834,14 @@ fn random_sweep_matches_python() {
         let mut cases = Vec::new();
         for _ in 0..2000 {
             let t = json!(text(&mut rng));
-            for op in ["unfenced", "has_issues", "verdicts", "finding_id", "no_defects", "head_match"] {
+            for op in [
+                "unfenced",
+                "has_issues",
+                "verdicts",
+                "finding_id",
+                "no_defects",
+                "head_match",
+            ] {
                 cases.push(case(op, vec![t.clone()]));
             }
             cases.push(case("findings", vec![json!("a"), t.clone()]));
@@ -1183,7 +1862,14 @@ fn random_sweep_matches_python() {
             let items = findings_items(&plan, &r);
             r.insert("k".into(), checker(&mut rng, &items));
             cases.push(case("assemble", vec![plan.clone(), json!(r)]));
-            cases.push(case("requests", vec![plan.clone(), json!(plan["passes"].as_array().unwrap().len() - 1), json!(r)]));
+            cases.push(case(
+                "requests",
+                vec![
+                    plan.clone(),
+                    json!(plan["passes"].as_array().unwrap().len() - 1),
+                    json!(r),
+                ],
+            ));
         }
         *total.entry("cases").or_default() += cases.len();
         gate(&format!("random round {round}"), &cases);
