@@ -4354,11 +4354,17 @@ impl App {
         if !self.doctor_job.as_ref().is_some_and(|h| h.is_finished()) {
             return false;
         }
-        if let Some(Ok(report)) = self.doctor_job.take().map(|h| h.join()) {
-            self.say(report);
-            return true;
+        match self.doctor_job.take().map(|h| h.join()) {
+            Some(Ok(report)) => {
+                self.say(report);
+                true
+            }
+            Some(Err(_)) => {
+                self.say("  subscription and environment check failed (background worker panicked)");
+                true
+            }
+            None => false,
         }
-        false
     }
 
     /// The plan reads that have answered: kept for the side panel, and as gauges in the conversation for /usage.
@@ -5406,9 +5412,7 @@ impl App {
                     }
                     None => self.main,
                 };
-                let wf = crate::workflows::find(&self.s.repo, &self.s.home, &name).ok_or_else(|| {
-                    format!("no workflow '{name}' found; run /use to list discovered Claude and Codex workflows")
-                })?;
+                let wf = crate::workflows::find(&self.s.repo, &self.s.home, &name)?;
                 let prompt = crate::workflows::render_prompt(&wf, &task)?;
                 return self.talk(agent, prompt, line.to_string());
             }
