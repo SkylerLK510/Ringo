@@ -550,28 +550,28 @@ fn rebuilds_prompt(program: &std::ffi::OsStr) -> bool {
 }
 
 #[cfg(unix)]
-fn terminated_by_sigterm(code: &std::process::ExitStatus) -> bool {
-    std::os::unix::process::ExitStatusExt::signal(code) == Some(libc::SIGTERM)
+fn exit_signal(code: &std::process::ExitStatus) -> Option<i32> {
+    std::os::unix::process::ExitStatusExt::signal(code)
 }
 
 #[cfg(not(unix))]
-fn terminated_by_sigterm(_: &std::process::ExitStatus) -> bool {
-    false
+fn exit_signal(_: &std::process::ExitStatus) -> Option<i32> {
+    None
 }
+
+const SIGTERM_NUMBER: i32 = 15;
+const SIGTERM_EXIT_CODE: i32 = 128 + SIGTERM_NUMBER;
 
 /// What a process's failed exit says: its code, or the signal that ended it, and the line of its stderr that says why.
 pub(crate) fn exit_reason(code: &std::process::ExitStatus, stderr: &str) -> String {
     let how = match code.code() {
-        Some(143) => "exit 143 (conventional SIGTERM status)".into(),
+        Some(SIGTERM_EXIT_CODE) => "exit 143 (conventional SIGTERM status)".into(),
         Some(n) => format!("exit {n}"),
-        None if terminated_by_sigterm(code) => "terminated by SIGTERM".into(),
-        #[cfg(unix)]
-        None => match std::os::unix::process::ExitStatusExt::signal(code) {
+        None => match exit_signal(code) {
+            Some(SIGTERM_NUMBER) => "terminated by SIGTERM".into(),
             Some(signal) => format!("ended by signal {signal}"),
             None => "exit -1".into(),
         },
-        #[cfg(not(unix))]
-        None => "exit -1".into(),
     };
     match parse::stderr_gist(stderr) {
         Some(why) => format!("{how}: {}", parse::short(&why, 200)),
@@ -3856,7 +3856,7 @@ impl Session {
                     .flatten(),
                 framing::MAX_EVENTS_LOG,
             );
-            let mut closed_after_result = false;
+            let mut stdin_close_requested = false;
             let mut handle = |line: &str, parser: &mut Parser| {
                 events.write(line);
                 for note in parser.line(line) {
@@ -3884,7 +3884,7 @@ impl Session {
                         && let Some(close) = closer.take()
                     {
                         gate.closed = true;
-                        closed_after_result = close.send(None).is_ok();
+                        stdin_close_requested = close.send(None).is_ok();
                     }
                 }
             };
@@ -3965,38 +3965,71 @@ impl Session {
             watch.lock().unwrap_or_else(|e| e.into_inner()).done = true;
             let exit = child.wait();
             let stalled = watch.lock().unwrap_or_else(|e| e.into_inner()).stalled.clone();
-            let status = if cancel.load(Ordering::SeqCst) {
+            let cancelled = cancel.load(Ordering::SeqCst);
+            let sigterm_exit = exit.as_ref().ok().filter(|code| {
+                style == Style::Claude
+                    && (code.code() == Some(SIGTERM_EXIT_CODE) || exit_signal(code) == Some(SIGTERM_NUMBER))
+            });
+            let result = parser.finish();
+            let result_valid = result.is_ok();
+            let status = if cancelled {
                 Status::Cancelled
             } else if let Some(reason) = stalled {
                 Status::Failed(reason)
-            } else if let Err(reason) = parser.finish() {
-                Status::Failed(stopped_short(
-                    reason,
-                    parser.failed_explicitly(),
-                    exit.as_ref().ok(),
-                    || stderr_tail(&dir.join("stderr.txt")),
-                ))
+            } else if let Err(reason) = result {
+                if let Some(code) = sigterm_exit.filter(|_| !parser.failed_explicitly()) {
+                    let why = exit_reason(code, &stderr_tail(&dir.join("stderr.txt")));
+                    Status::Failed(format!("Claude stopped without a complete reply ({reason}). {why}"))
+                } else {
+                    Status::Failed(stopped_short(
+                        reason,
+                        parser.failed_explicitly(),
+                        exit.as_ref().ok(),
+                        || stderr_tail(&dir.join("stderr.txt")),
+                    ))
+                }
             } else {
-                match exit {
+                match &exit {
                     Ok(code) if code.success() => Status::Done,
-                    // Claude can terminate during shutdown after a valid result and our normal stdin closure.
-                    Ok(code)
-                        if style == Style::Claude
-                            && closed_after_result
-                            && parser.settled(sent)
-                            && (code.code() == Some(143) || terminated_by_sigterm(&code)) =>
-                    {
-                        let why = exit_reason(&code, &stderr_tail(&dir.join("stderr.txt")));
+                    Ok(code) if sigterm_exit.is_some() && stdin_close_requested && parser.settled(sent) => {
+                        let why = exit_reason(code, &stderr_tail(&dir.join("stderr.txt")));
                         let _ = tx.send(Event::Note(
                             id,
                             Note::Log(format!("Claude completed its reply before shutdown ({why})")),
                         ));
                         Status::Done
                     }
-                    Ok(code) => Status::Failed(exit_reason(&code, &stderr_tail(&dir.join("stderr.txt")))),
+                    Ok(code) => Status::Failed(exit_reason(code, &stderr_tail(&dir.join("stderr.txt")))),
                     Err(e) => Status::Failed(e.to_string()),
                 }
             };
+            if let Some(code) = sigterm_exit {
+                // A numeric 143 and an OS-reported signal carry different evidence. Neither identifies a sender.
+                let diagnostic = serde_json::json!({
+                    "pid": pid,
+                    "exit_code": code.code(),
+                    "signal": exit_signal(code),
+                    "result_received": parser.completed(),
+                    "result_valid": result_valid,
+                    "stdin_close_requested": stdin_close_requested,
+                    "steering_sent": sent,
+                    "steering_taken": taken,
+                    "ringo_cancel_requested": cancelled,
+                    "stream_reported_failure": parser.failed_explicitly(),
+                    "reply_preserved": status == Status::Done,
+                });
+                let saved = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dir.join("exit.json"))
+                    .and_then(|mut file| file.write_all(diagnostic.to_string().as_bytes()));
+                if let Err(error) = saved {
+                    let _ = tx.send(Event::Note(
+                        id,
+                        Note::Log(format!("Could not save Claude's exit diagnostic ({error})")),
+                    ));
+                }
+            }
             if style != Style::Trace && !parser.reply().is_empty() {
                 let _ = fs::write(dir.join("reply.md"), parser.reply());
             }
@@ -6103,10 +6136,22 @@ mod tests {
         let mut s = record_session();
         let agent = Agent::from_name("claude").unwrap();
         let result = r#"{"type":"result","subtype":"success","result":"The completed reply."}"#;
+        let empty_result = r#"{"type":"result","subtype":"success","result":""}"#;
         for (frame, shutdown, expected, done) in [
             (result, "143", "exit 143 (conventional SIGTERM status)", true),
             (result, "signal", "terminated by SIGTERM", true),
-            ("", "143", "exit 143 (conventional SIGTERM status)", false),
+            (
+                "",
+                "143",
+                "Claude stopped without a complete reply (no result event). exit 143 (conventional SIGTERM status)",
+                false,
+            ),
+            (
+                empty_result,
+                "signal",
+                "Claude stopped without a complete reply (no final reply). terminated by SIGTERM",
+                false,
+            ),
             (result, "7", "exit 7", false),
         ] {
             let id = s.new_job(Kind::Agent { agent, write: false }, "a Claude turn").unwrap();
@@ -6130,9 +6175,31 @@ mod tests {
             if done {
                 assert_eq!(job.status, Status::Done);
                 assert_eq!(job.reply(), "The completed reply.");
-                assert!(job.log.iter().any(|line| line.contains(expected)), "{:?}", job.log);
+                assert!(
+                    job.fresh
+                        .iter()
+                        .any(|said| matches!(said, Said::Line(line) if line.contains(expected)))
+                );
             } else {
                 assert_eq!(job.status, Status::Failed(expected.into()));
+            }
+            let diagnostic = job.dir.join("exit.json");
+            if shutdown == "7" {
+                assert!(!diagnostic.exists());
+                continue;
+            }
+            let diagnostic: serde_json::Value = serde_json::from_slice(&fs::read(diagnostic).unwrap()).unwrap();
+            assert_eq!(diagnostic["result_received"], !frame.is_empty());
+            assert_eq!(diagnostic["result_valid"], done);
+            assert_eq!(diagnostic["stdin_close_requested"], !frame.is_empty());
+            assert_eq!(diagnostic["ringo_cancel_requested"], false);
+            assert_eq!(diagnostic["reply_preserved"], done);
+            if shutdown == "signal" {
+                assert_eq!(diagnostic["signal"], SIGTERM_NUMBER);
+                assert!(diagnostic["exit_code"].is_null());
+            } else {
+                assert_eq!(diagnostic["exit_code"], SIGTERM_EXIT_CODE);
+                assert!(diagnostic["signal"].is_null());
             }
         }
     }
