@@ -205,7 +205,12 @@ pub fn agent_capability(
 /// generation today, so its capability is unavailable even when the package is present.
 pub fn local_worker_capability(ringo_home: &Path) -> Capability {
     let present = ringo_home.join("local_worker").join("runner.py").is_file()
-        || ringo_home.join("src").join("ringo").join("local_worker").join("runner.py").is_file();
+        || ringo_home
+            .join("src")
+            .join("ringo")
+            .join("local_worker")
+            .join("runner.py")
+            .is_file();
     let readiness = if !present {
         Readiness::Unavailable {
             reason: "the local_worker package was not found in this checkout".into(),
