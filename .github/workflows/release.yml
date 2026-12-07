@@ -68,14 +68,15 @@ jobs:
           dist.mkdir(parents=True, exist_ok=True)
           asset = dist / f"ringo-{target}.{ext}"
 
-          tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "*.py",
-                                             "prompts/", "plans/", "local_worker/"])
-          runtime = [pathlib.Path(os.fsdecode(name)) for name in tracked.split(b"\0") if name]
-          runtime = [p for p in runtime if len(p.parts) == 1 or
+          # The runtime lives under src/ringo/ in the checkout; the archive keeps it flat beside the binary.
+          pkg = pathlib.Path("src/ringo")
+          tracked = subprocess.check_output(["git", "ls-files", "-z", "--", f"{pkg.as_posix()}/"])
+          runtime = [pathlib.Path(os.fsdecode(name)).relative_to(pkg) for name in tracked.split(b"\0") if name]
+          runtime = [p for p in runtime if (len(p.parts) == 1 and p.suffix == ".py") or
                      p.parts[0] in {"prompts", "plans", "local_worker"}]
           marker = dist / ".ringo-commit"
           marker.write_text(os.environ["GITHUB_SHA"] + "\n")
-          members = [(src, bin_name), (marker, marker.name), *((p, p.as_posix()) for p in runtime)]
+          members = [(src, bin_name), (marker, marker.name), *((pkg / p, p.as_posix()) for p in runtime)]
           if ext == "tar.gz":
               with tarfile.open(asset, "w:gz") as tf:
                   for path, name in members:

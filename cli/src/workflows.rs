@@ -3,7 +3,7 @@
 //! Users keep their own workflows without rewriting them for Ringo, and can invoke any discovered workflow on any
 //! connected subscription via `/use NAME [TASK]`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -204,10 +204,12 @@ pub fn discover(repo: &Path, home: &Path) -> Vec<Workflow> {
         scan_md_files(&home.join(".claude/agents"), Source::ClaudeAgent, Scope::User, &mut raw);
     }
 
+    // Dedupe same source+name across scopes (project already listed first). Keep cross-source
+    // collisions so `/use` can list both and `find` can disambiguate.
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
     for wf in raw {
-        let key = wf.name.to_ascii_lowercase();
+        let key = format!("{:?}:{}", wf.source, wf.name.to_ascii_lowercase());
         if seen.insert(key) {
             out.push(wf);
         }
@@ -220,12 +222,66 @@ pub fn discover(repo: &Path, home: &Path) -> Vec<Workflow> {
     out
 }
 
+fn source_alias(raw: &str) -> Option<Source> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude-skill" | "claude_skill" | "skill" => Some(Source::ClaudeSkill),
+        "claude-command" | "claude_command" | "command" | "commands" => Some(Source::ClaudeCommand),
+        "codex-skill" | "codex_skill" | "codex" => Some(Source::CodexSkill),
+        "claude-agent" | "claude_agent" | "agent" | "agents" => Some(Source::ClaudeAgent),
+        _ => None,
+    }
+}
+
 /// Finds a discovered workflow by exact case-insensitive name.
-pub fn find(repo: &Path, home: &Path, name: &str) -> Option<Workflow> {
-    let needle = name.trim().trim_start_matches('/');
-    discover(repo, home)
+///
+/// Optional source prefix disambiguates collisions: `codex:sql-audit`, `claude-skill:deploy-check`.
+/// A bare name that matches more than one source returns an error listing the candidates.
+pub fn find(repo: &Path, home: &Path, name: &str) -> Result<Workflow, String> {
+    let raw = name.trim().trim_start_matches('/');
+    if raw.is_empty() {
+        return Err("workflow name is empty; run /use to list discovered Claude and Codex workflows".into());
+    }
+    let (wanted_source, needle) = if let Some((prefix, rest)) = raw.split_once(':') {
+        match source_alias(prefix) {
+            Some(source) if !rest.trim().is_empty() => (Some(source), rest.trim()),
+            Some(_) => {
+                return Err(format!(
+                    "missing workflow name after '{prefix}:'; try /use or /use {prefix}:NAME"
+                ));
+            }
+            None => (None, raw),
+        }
+    } else {
+        (None, raw)
+    };
+    let matches: Vec<Workflow> = discover(repo, home)
         .into_iter()
-        .find(|w| w.name.eq_ignore_ascii_case(needle))
+        .filter(|w| w.name.eq_ignore_ascii_case(needle))
+        .filter(|w| wanted_source.map_or(true, |s| w.source == s))
+        .collect();
+    match matches.as_slice() {
+        [] => Err(format!(
+            "no workflow '{raw}' found; run /use to list discovered Claude and Codex workflows"
+        )),
+        [one] => Ok(one.clone()),
+        many => {
+            let options = many
+                .iter()
+                .map(|w| {
+                    format!(
+                        "{}:{} ({})",
+                        w.source.label().replace(' ', "-"),
+                        w.name,
+                        w.scope.label()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "workflow '{needle}' matches more than one source ({options}); use /use SOURCE:NAME"
+            ))
+        }
+    }
 }
 
 /// Renders a workflow file + optional user task into a self-contained prompt that any connected subscription
@@ -263,10 +319,16 @@ pub fn format_list(workflows: &[Workflow]) -> String {
                 add a skill or command in any of those folders and Ringo picks it up automatically for all subscriptions".into();
     }
     let mut lines = vec![format!(
-        "  discovered {} workflow{} · run `/use NAME [TASK]` on any active subscription:",
+        "  discovered {} workflow{} · run `/use NAME [TASK]` on any active subscription \
+         (use SOURCE:NAME only when the same name exists in more than one source):",
         workflows.len(),
         if workflows.len() == 1 { "" } else { "s" }
     )];
+    // Bare `/use NAME` is fine when unique; collisions keep both rows and show SOURCE:NAME.
+    let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for wf in workflows {
+        *name_counts.entry(wf.name.to_ascii_lowercase()).or_insert(0) += 1;
+    }
     for source in [
         Source::ClaudeSkill,
         Source::ClaudeCommand,
@@ -285,7 +347,18 @@ pub fn format_list(workflows: &[Workflow]) -> String {
             } else {
                 format!(" — {}", wf.description)
             };
-            lines.push(format!("    {:<pad$}  ({}){desc}", wf.name, wf.scope.label()));
+            let colliding = name_counts.get(&wf.name.to_ascii_lowercase()).copied().unwrap_or(0) > 1;
+            if colliding {
+                let alias = wf.source.label().replace(' ', "-");
+                lines.push(format!(
+                    "    {:<pad$}  ({}, /use {alias}:{}){desc}",
+                    wf.name,
+                    wf.scope.label(),
+                    wf.name
+                ));
+            } else {
+                lines.push(format!("    {:<pad$}  ({}){desc}", wf.name, wf.scope.label()));
+            }
         }
     }
     lines.join("\n")
@@ -361,6 +434,44 @@ mod tests {
             listing.contains("Claude Code skills:")
                 && listing.contains("Codex skills:")
                 && listing.contains("release-notes"),
+            "{listing}"
+        );
+        // Unique names stay short — no SOURCE: prefix until a collision exists.
+        assert!(!listing.contains("/use claude-skill:deploy-check"), "{listing}");
+        assert!(!listing.contains("/use codex:sql-audit"), "{listing}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cross_source_name_collisions_stay_visible_and_need_a_prefix() {
+        let root = std::env::temp_dir().join(format!("ringo-wf-collision-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let home = root.join("home");
+        fs::create_dir_all(repo.join(".claude/skills/shared-name")).unwrap();
+        fs::write(
+            repo.join(".claude/skills/shared-name/SKILL.md"),
+            "Claude body for $ARGUMENTS\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo.join(".codex/skills/shared-name")).unwrap();
+        fs::write(repo.join(".codex/skills/shared-name/SKILL.md"), "Codex body\n").unwrap();
+
+        let all = discover(&repo, &home);
+        assert_eq!(all.len(), 2, "{all:#?}");
+        let err = find(&repo, &home, "shared-name").expect_err("bare name should collide");
+        assert!(
+            err.contains("more than one source") && err.contains("claude-skill:shared-name"),
+            "{err}"
+        );
+        let claude = find(&repo, &home, "claude-skill:shared-name").expect("prefixed claude");
+        assert_eq!(claude.source, Source::ClaudeSkill);
+        let codex = find(&repo, &home, "codex:shared-name").expect("prefixed codex");
+        assert_eq!(codex.source, Source::CodexSkill);
+        let listing = format_list(&all);
+        assert!(
+            listing.contains("/use claude-skill:shared-name")
+                && listing.contains("/use codex-skill:shared-name"),
             "{listing}"
         );
         let _ = fs::remove_dir_all(&root);

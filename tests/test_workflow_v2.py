@@ -1,4 +1,5 @@
 """v2 work loop: text protocol, role options, spec tests with disputes, and the document review plan."""
+import pathsetup  # noqa: F401
 import json
 import sys
 import tempfile
@@ -6,7 +7,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src' / 'ringo'))
 import harness
 import workflow
 
@@ -372,7 +373,7 @@ class SpecTestLoopTest(unittest.TestCase):
 
     def test_the_example_specs_load_and_their_check_passes_a_correct_solution(self):
         import subprocess
-        examples = Path(workflow.__file__).parent / 'examples'
+        examples = Path(workflow.__file__).resolve().parents[2] / 'examples'
         for name in ('v3-codex.json', 'v3-claude.json'):
             spec = workflow.load_spec(examples / name)
             self.assertEqual(spec['checks'][0]['argv'][0], sys.executable)

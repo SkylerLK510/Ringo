@@ -1,4 +1,5 @@
 """Offline checks of context.py: temporary git repositories made in the test, no network, no model calls."""
+import pathsetup  # noqa: F401
 import io
 import json
 import os
@@ -9,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src' / 'ringo'))
 import backends  # noqa: E402
 import context  # noqa: E402
 import harness  # noqa: E402

@@ -35,7 +35,7 @@ Start with a task you want to do. The references and research notes can wait unt
 | [Research overview](RESEARCH.md) | Study highlights, project status and an index of research notes |
 | [Experiments](EXPERIMENTS.md) | Study methods, outcomes, failed ideas and limitations |
 | [Improvement log](IMPROVEMENT-LOG.md) | Generated results backed by committed, pinned evidence |
-| [HarBenchmark](../HarBenchmark.md) | Public development cases and an offline scorer |
+| [HarBenchmark](benchmarks/HarBenchmark.md) | Public development cases and an offline scorer |
 | [Benchmark gaps](BENCHMARK-GAPS.md) | Where present evaluation falls short |
 | [Overfitting guardrails](OVERFITTING-GUARDRAILS.md) | Held-out data rules and remaining limits |
 

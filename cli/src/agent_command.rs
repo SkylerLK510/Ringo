@@ -116,6 +116,22 @@ impl Session {
                     cmd.args(["-c", "mcp_servers.ringo.default_tools_approval_mode=\"approve\""]);
                     self.jobs[id - 1].can_ask = true;
                 }
+                let want_poly = !write && prompt.trim() != "/compact" && self.mcp.has_polylogue();
+                if want_poly && let Some(cfg) = self.mcp.launch_for_agent(mcp::POLYLOGUE_SERVER, agent.name()) {
+                    let key = mcp::POLYLOGUE_SERVER.replace('-', "_");
+                    cmd.args([
+                        "-c",
+                        &format!("mcp_servers.{key}.command={}", serde_json::json!(cfg.command)),
+                    ]);
+                    cmd.args(["-c", &format!("mcp_servers.{key}.args={}", serde_json::json!(cfg.args))]);
+                    if !cfg.env.is_empty() {
+                        cmd.args(["-c", &format!("mcp_servers.{key}.env={}", serde_json::json!(cfg.env))]);
+                    }
+                    cmd.args([
+                        "-c",
+                        &format!("mcp_servers.{key}.default_tools_approval_mode=\"approve\""),
+                    ]);
+                }
                 let auto = edits && self.mode == Mode::Auto;
                 let net = auto && self.web_access;
                 if edits {
@@ -281,8 +297,11 @@ impl Session {
                     .filter(|_| names_agent(prompt, &self.askable(agent)))
                     .collect();
                 let can_ask = !others.is_empty();
+                // Peer bridge MCP (deepiri-polylogue) when configured: agents can call polylogue_* tools directly.
+                let want_poly = !write && prompt.trim() != "/compact" && self.mcp.has_polylogue();
+                let need_mcp = can_ask || want_poly;
                 // a turn that would have run in safe mode, and has the tool instead (see below)
-                let lean_asks = can_ask && !(self.mode != Mode::Read && (spec.skills || connectors));
+                let lean_asks = need_mcp && !(self.mode != Mode::Read && (spec.skills || connectors));
                 if self.mode != Mode::Read && (spec.skills || connectors) {
                     // The owner's connectors (MCP servers, plugins) load, but not their CLAUDE.md, memory, skills or
                     // main agent: 27.5k tokens a trivial turn instead of 57.8k with all of it (Claude Code 2.1.316).
@@ -307,7 +326,7 @@ impl Session {
                     if prompt.trim() != "/compact" {
                         cmd.arg("--disable-slash-commands");
                     }
-                    match can_ask {
+                    match need_mcp {
                         false => cmd.arg("--safe-mode"),
                         // Safe mode would drop the one tool this turn is given with the rest (checked live, Claude
                         // Code 2.1.322: the tool was not there). So what it drops is turned off piece by piece: no
@@ -375,14 +394,16 @@ impl Session {
                 } else {
                     Vec::new()
                 };
-                if can_ask {
-                    let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
-                    args.extend(others.iter().map(|a| a.name().to_string()));
-                    cmd.arg("--mcp-config").arg(
-                        serde_json::json!({"mcpServers": {"ringo": {"command": self.asker, "args": args}}}).to_string(),
-                    );
-                    allowed.push("mcp__ringo__ask_agent".into());
-                    self.jobs[id - 1].can_ask = true;
+                if need_mcp {
+                    let mcp_blob = self.peer_mcp_config(agent, &others, can_ask, dir);
+                    cmd.arg("--mcp-config").arg(mcp_blob.to_string());
+                    if can_ask {
+                        allowed.push("mcp__ringo__ask_agent".into());
+                        self.jobs[id - 1].can_ask = true;
+                    }
+                    if want_poly {
+                        allowed.extend(POLYLOGUE_ALLOWED_TOOLS.iter().map(|s| (*s).to_string()));
+                    }
                     // A resumed session can send its first request before the MCP server has connected, and the ask
                     // tool is then missing from that turn (T3 Code's `ClaudeAdapterV2.ts` waits for it on resume for
                     // that reason). 0 makes Claude Code wait for the connection first; Ringo's own turn runner already

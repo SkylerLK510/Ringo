@@ -1,4 +1,5 @@
 """Offline checks of findings.py and review --findings-json: temporary git repositories, fake backends only."""
+import pathsetup  # noqa: F401
 import io
 import json
 import os
@@ -10,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src' / 'ringo'))
 import backends  # noqa: E402
 import findings  # noqa: E402
 import harness  # noqa: E402
@@ -184,7 +185,7 @@ class CliTest(unittest.TestCase):
 
 
 
-ENTRYPOINT = Path(__file__).resolve().parent.parent / 'adapters' / 'reviewbench' / 'entrypoint.sh'
+ENTRYPOINT = Path(__file__).resolve().parent.parent / 'src' / 'ringo' / 'adapters' / 'reviewbench' / 'entrypoint.sh'
 
 
 @unittest.skipUnless(shutil.which('bash'), 'needs bash')

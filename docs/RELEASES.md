@@ -133,10 +133,10 @@ First save the exact pre-change checkout, including dirty source content, outsid
 the repository. Then run:
 
 ```sh
-python3 bench_latency.py --baseline /PRIVATE/BASELINE --out /PRIVATE/NEW_EXPERIMENT \
+python3 scripts/bench_latency.py --baseline /PRIVATE/BASELINE --out /PRIVATE/NEW_EXPERIMENT \
   --pairs 100 --warmups 5 --absolute-ms 5 --relative 0.05 --execution active-fixture
 # For a later deployment, measure the currently active baseline bundle instead:
-python3 bench_latency.py --baseline-release ACTIVE_RELEASE_ID --baseline-state /PRIVATE/STATE \
+python3 scripts/bench_latency.py --baseline-release ACTIVE_RELEASE_ID --baseline-state /PRIVATE/STATE \
   --out /PRIVATE/NEXT_EXPERIMENT --pairs 100 --warmups 5 --execution active-fixture
 ```
 

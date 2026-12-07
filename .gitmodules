@@ -1,0 +1,3 @@
+[submodule "vendor/deepiri-polylogue"]
+	path = vendor/deepiri-polylogue
+	url = https://github.com/Team-Deepiri/deepiri-polylogue.git

@@ -1,4 +1,5 @@
 """continuity.py: per-contract status, failure detection and report placement, with a fake command runner."""
+import pathsetup  # noqa: F401
 import contextlib
 import io
 import json
@@ -7,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'src', 'ringo'))
 import continuity  # noqa: E402
 
 

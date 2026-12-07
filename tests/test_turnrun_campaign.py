@@ -1,6 +1,7 @@
 """Behavioral tests of recursive advancement, sealed access and honest restart/budget accounting.
 All evaluators and proposers here are deterministic fakes; no inference occurs.
 """
+import pathsetup  # noqa: F401
 import copy
 import json
 from pathlib import Path

@@ -242,6 +242,22 @@ For one question and not a whole talk, name the agent to consult in your message
 Codex's answer shows under its own name, and Claude goes on with it. The turn it asks for looks and does not
 touch, and one turn asks at most three times.
 
+## MCP servers and peer messages
+
+Ringo is an MCP client. It loads stdio servers from, in rising priority, `~/.local/share/ringo/mcp.json`,
+`~/.cursor/mcp.json`, and the project's `.mcp.json` (Cursor/Claude shape: `{ "mcpServers": { "name": {
+"command", "args", "env" } } }`). When `vendor/deepiri-polylogue` is present or `deepiri-polylogue-mcp` is on
+`PATH`, Ringo also registers the built-in polylogue server so agents can share a journal and live bridge.
+
+| You type | What happens |
+|---|---|
+| `/mcp` | list configured MCP servers and their tools (connects each server once to discover tools) |
+| `/message @codex look at the failing test` | send a live bridge message to that peer via polylogue (also `/msg`) |
+
+On each agent turn, when polylogue is available, Ringo injects a turn-start sync pack into the prompt and mounts
+the polylogue tools (`polylogue_turn_aware`, `polylogue_bridge_send`, `polylogue_peers`, `polylogue_bridge_inbox`)
+so auto-dispatched peers can message each other the same way.
+
 ## Give each agent its own task
 
 Type `/separate`, then give each agent its task: `@claude fix the login bug`, then `@codex write the README`

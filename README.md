@@ -10,6 +10,11 @@ Ask one agent to explore a project, hand the conversation to another for a secon
 opinion, and see their edits and token usage as they work. You can also run repeatable
 review, design, work and research jobs from a script.
 
+Agents talk to each other through MCP: `/mcp` lists servers and tools; `/message @claude …`
+sends a live peer note when [deepiri-polylogue](https://github.com/Team-Deepiri/deepiri-polylogue)
+is available under `vendor/` (init with `git submodule update --init` and
+`./scripts/setup-polylogue.sh`). Servers start only after you approve them.
+
 ## Quick start
 
 Install git, Python 3.11+, and a supported agent CLI such as

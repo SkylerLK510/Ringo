@@ -45,7 +45,10 @@ import tokenize
 import urllib.request
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
+# python -I implies -P (no script-dir on sys.path); keep sibling runtime imports working.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _paths import REPO as HERE
 # HumanEval/32 (find_zero): the dataset's own reference fails EvalPlus's root check on 6 of its 888 inputs, so no
 # floating-point answer can be relied on to pass; it would grade noise.
 DATASETS = {
@@ -1098,9 +1101,13 @@ def main(argv=None):
         if args.arm:
             arms = dict(a.split('=', 1) for a in args.arm)
             for name, checkout in arms.items():
-                if not name.isidentifier() or not (Path(checkout) / 'workflow.py').is_file():
+                root = Path(checkout).expanduser().resolve()
+                workflow = root / 'workflow.py'
+                if not workflow.is_file():
+                    workflow = root / 'src' / 'ringo' / 'workflow.py'
+                if not name.isidentifier() or not workflow.is_file():
                     parser.error(f'--arm {name}={checkout}: needs a name and a Ringo checkout')
-                arms[name] = Path(checkout).expanduser().resolve()
+                arms[name] = workflow.parent
         ids = tasks_for(out, args.limit, args.template, args.backend, args.dataset, args.sample, args.seed)
         run_all(out, ids, max(1, args.jobs), arms, args.max_credits)
     elif args.command == 'grade':

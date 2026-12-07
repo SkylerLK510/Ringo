@@ -1,4 +1,5 @@
 """Grader failures cannot become certification; opt-in Docker test runs both snapshots."""
+import pathsetup  # noqa: F401
 import json
 import os
 from pathlib import Path

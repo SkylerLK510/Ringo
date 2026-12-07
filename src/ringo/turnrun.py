@@ -53,7 +53,7 @@ import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent
+from _paths import PACKAGE, REPO
 EXE = '.exe' if os.name == 'nt' else ''
 DEFAULT_BINARY = REPO / 'cli' / 'target' / 'debug' / f'turnrun{EXE}'
 SHA = re.compile(r'[0-9a-f]{40}')
@@ -416,7 +416,7 @@ def runner_command(binary):
 def driver_identity():
     try:
         commit = git(REPO, 'rev-parse', 'HEAD')
-        dirty = bool(git(REPO, 'status', '--porcelain', '--', 'turnrun.py'))
+        dirty = bool(git(REPO, 'status', '--porcelain', '--', 'src/ringo/turnrun.py'))
     except (RuntimeError, OSError):
         commit, dirty = None, None
     return {'commit': commit, 'turnrun_py_dirty': dirty, 'sha256': sha256_file(Path(__file__))}

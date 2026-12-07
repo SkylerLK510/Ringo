@@ -1,6 +1,7 @@
 """The offline turn-run driver: inventory validation, history-free fixtures, the hash-chained ledger,
 pinned campaigns, budget reservation and outcome classes. No model call: a fake runner stands in for
 the Rust binary and writes the record a scenario names."""
+import pathsetup  # noqa: F401
 import json
 import os
 import subprocess
@@ -11,7 +12,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src' / 'ringo'))
 import turnrun
 
 GIT_ENV = turnrun.FIXTURE_ENV
