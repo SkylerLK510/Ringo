@@ -13,7 +13,10 @@ fn home() -> PathBuf {
 
 fn run(program: &Path, args: &[&str], state: &Path, pinned: Option<&serde_json::Value>) -> Output {
     let mut cmd = Command::new(program);
-    cmd.args(args).env("RINGO_RELEASE_HOME", state).env("RINGO_HOME", home()).env_remove("RINGO_CHILD")
+    cmd.args(args)
+        .env("RINGO_RELEASE_HOME", state)
+        .env("RINGO_HOME", home())
+        .env_remove("RINGO_CHILD")
         .env_remove("RINGO_PINNED");
     if let Some(meta) = pinned {
         cmd.env("RINGO_PINNED", meta.to_string());
@@ -43,43 +46,104 @@ fn only_the_staged_releases_own_binary_runs_pinned() {
          report.write_text(json.dumps({{'version': 1, 'binary_sha256': releases.file_hash(binary),\n\
            'reference_sha256': latency.sha(releases.inventory(Path({home:?}))), 'tasks': ['t'], 'mismatches': []}}))\n\
          print(releases.stage(Path({home:?}), Path({state:?}), native=binary, gate=report))",
-        home = home().to_str().unwrap(), built = built.to_str().unwrap(), tmp = tmp.to_str().unwrap(),
-        state = state.to_str().unwrap());
-    let out = Command::new(ringo_cli::python()).arg("-c").arg(&stage).output().unwrap();
+        home = home().to_str().unwrap(),
+        built = built.to_str().unwrap(),
+        tmp = tmp.to_str().unwrap(),
+        state = state.to_str().unwrap()
+    );
+    let out = Command::new(ringo_cli::python())
+        .arg("-c")
+        .arg(&stage)
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let rid = String::from_utf8(out.stdout).unwrap().trim().to_string();
     let bundle = state.canonicalize().unwrap().join("bundles").join(&rid);
     let pinned_binary = bundle.join("bin/ringo");
-    let meta = |mode: &str, id: &str, root: &Path| json!({"mode": mode, "id": id, "root": root.to_str().unwrap(),
-        "approval": null, "quality_claim": null, "runtime": "native"});
+    let meta = |mode: &str, id: &str, root: &Path| {
+        json!({"mode": mode, "id": id, "root": root.to_str().unwrap(),
+        "approval": null, "quality_claim": null, "runtime": "native"})
+    };
 
     // the real chain: ringo.py verifies the bundle, then runs its binary, which runs the pipeline natively
-    let out = Command::new(ringo_cli::python()).arg(home().join("ringo.py"))
+    let out = Command::new(ringo_cli::python())
+        .arg(home().join("ringo.py"))
         .args(["release", "preview", "--release", &rid, "--", "design", "--help"])
-        .env("RINGO_RELEASE_HOME", &state).env_remove("RINGO_CHILD").env_remove("RINGO_PINNED").output().unwrap();
+        .env("RINGO_RELEASE_HOME", &state)
+        .env_remove("RINGO_CHILD")
+        .env_remove("RINGO_PINNED")
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("usage: ringo.py design"));
-    let ok = run(&pinned_binary, &["design", "--help"], &state, Some(&meta("preview", &rid, &bundle)));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("usage: ringo design"));
+    let ok = run(
+        &pinned_binary,
+        &["design", "--help"],
+        &state,
+        Some(&meta("preview", &rid, &bundle)),
+    );
     assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
 
     // forgeries
-    refused(&run(&built, &["design", "--help"], &state, Some(&meta("preview", &rid, &bundle))),
-            "this program is not the release's bundled binary");
+    refused(
+        &run(
+            &built,
+            &["design", "--help"],
+            &state,
+            Some(&meta("preview", &rid, &bundle)),
+        ),
+        "this program is not the release's bundled binary",
+    );
     let link = tmp.join("link");
     std::os::unix::fs::symlink(&bundle, &link).unwrap();
-    refused(&run(&pinned_binary, &["design", "--help"], &state, Some(&meta("preview", &rid, &link))),
-            "its root is not this release state's bundle");
+    refused(
+        &run(
+            &pinned_binary,
+            &["design", "--help"],
+            &state,
+            Some(&meta("preview", &rid, &link)),
+        ),
+        "its root is not this release state's bundle",
+    );
     let fake = tmp.join("fake/bin");
     std::fs::create_dir_all(&fake).unwrap();
     std::os::unix::fs::symlink(&built, fake.join("ringo")).unwrap();
-    refused(&run(&fake.join("ringo"), &["design", "--help"], &state, Some(&meta("preview", &rid, &tmp.join("fake")))),
-            "its root is not this release state's bundle");
-    refused(&run(&pinned_binary, &["design", "--help"], &state, Some(&meta("preview", &"0".repeat(64), &bundle))),
-            "its release is not staged here");
-    refused(&run(&pinned_binary, &["design", "--help"], &state, Some(&meta("release", &rid, &bundle))),
-            "no active release");
-    refused(&run(&pinned_binary, &["design", "--help"], &state, Some(&meta("checkout", &rid, &bundle))),
-            "unknown mode");
+    refused(
+        &run(
+            &fake.join("ringo"),
+            &["design", "--help"],
+            &state,
+            Some(&meta("preview", &rid, &tmp.join("fake"))),
+        ),
+        "its root is not this release state's bundle",
+    );
+    refused(
+        &run(
+            &pinned_binary,
+            &["design", "--help"],
+            &state,
+            Some(&meta("preview", &"0".repeat(64), &bundle)),
+        ),
+        "its release is not staged here",
+    );
+    refused(
+        &run(
+            &pinned_binary,
+            &["design", "--help"],
+            &state,
+            Some(&meta("release", &rid, &bundle)),
+        ),
+        "no active release",
+    );
+    refused(
+        &run(
+            &pinned_binary,
+            &["design", "--help"],
+            &state,
+            Some(&meta("checkout", &rid, &bundle)),
+        ),
+        "unknown mode",
+    );
 
     // an active release: releases.py's records (canonical JSON and a newline, named by their hash) and pointer
     let activate = |release: &str| -> String {
@@ -94,8 +158,16 @@ fn only_the_staged_releases_own_binary_runs_pinned() {
              (state / 'active.json').write_bytes(latency.canonical({{'version': 1,\n\
                'active': {{'release': {rid:?}, 'approval': aid}}, 'previous': None}}) + b'\\n')\n\
              print(aid)",
-            home = home().to_str().unwrap(), state = state.to_str().unwrap(), release = release, rid = rid);
-        let out = Command::new(ringo_cli::python()).arg("-c").arg(&script).output().unwrap();
+            home = home().to_str().unwrap(),
+            state = state.to_str().unwrap(),
+            release = release,
+            rid = rid
+        );
+        let out = Command::new(ringo_cli::python())
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
@@ -105,17 +177,29 @@ fn only_the_staged_releases_own_binary_runs_pinned() {
     let ok = run(&pinned_binary, &["design", "--help"], &state, Some(&active));
     assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
     // the real chain for an active release: ringo.py checks its approval, then runs the bundled binary
-    let out = Command::new(ringo_cli::python()).arg(home().join("ringo.py")).args(["design", "--help"])
-        .env("RINGO_RELEASE_HOME", &state).env_remove("RINGO_CHILD").env_remove("RINGO_PINNED").output().unwrap();
+    let out = Command::new(ringo_cli::python())
+        .arg(home().join("ringo.py"))
+        .args(["design", "--help"])
+        .env("RINGO_RELEASE_HOME", &state)
+        .env_remove("RINGO_CHILD")
+        .env_remove("RINGO_PINNED")
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("usage: ringo.py design"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("usage: ringo design"));
     let mut other = active.clone();
     other["approval"] = json!("1".repeat(64));
-    refused(&run(&pinned_binary, &["design", "--help"], &state, Some(&other)), "it is not the active release");
+    refused(
+        &run(&pinned_binary, &["design", "--help"], &state, Some(&other)),
+        "it is not the active release",
+    );
     let wrong = activate(&"0".repeat(64)); // an approval record for another release, under this release's pointer
     let mut forged = active.clone();
     forged["approval"] = json!(wrong);
-    refused(&run(&pinned_binary, &["design", "--help"], &state, Some(&forged)), "its approval is for another release");
+    refused(
+        &run(&pinned_binary, &["design", "--help"], &state, Some(&forged)),
+        "its approval is for another release",
+    );
     let _ = Command::new("chmod").args(["-R", "u+w"]).arg(&tmp).status();
     std::fs::remove_dir_all(&tmp).unwrap();
 }

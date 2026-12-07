@@ -214,10 +214,11 @@ bound a long agent turn already in progress.
 For Codex that is also its in-turn compaction limit, so by default a resumed Codex thread is rarely started fresh
 between turns (only when a large tool result overshoots the limit before Codex compacts). An earlier build used 48,000 for Codex; an offline replay of the owner's traces (an estimate) found it
 cut raw input by about 3% but raised credit-weighted cost, since a fresh start trades cached carry for an uncached
-record. A turn policy's `handoff_at` is used exactly. `RINGO_CONTEXT=adaptive` (opt-in, not yet evaluated, no saving claimed) replaces the size test with a
-token cost model at the start of each read turn, `static` (the default) logs a `ctx ... (shadow)` line when it would
-have decided differently, and `off` never starts an existing thread fresh. None of these adds a model call. See
-[One conversation](SHELL.md#one-conversation-and-a-fresh-start-past-64k).
+record. A turn policy's `handoff_at` is used exactly. `adaptive` (the default, chosen with `/compaction` or
+`RINGO_CONTEXT`) replaces the size test with a token cost model at the start of each read turn, `static` (or a
+`/compaction` window) uses the size test and logs a `ctx ... (shadow)` line when the cost model would have decided
+differently, and `off` never starts an existing thread fresh. None of these adds a model call. See
+[One conversation](SHELL.md#one-conversation-and-a-fresh-start).
 
 The record a fresh start sends names the files the turns read (one line of paths, no contents) and, for a conversation
 that is being replaced, keeps older replies and steps in their whole form up to a byte cap of half the cost model's

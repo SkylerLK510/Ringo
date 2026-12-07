@@ -101,7 +101,9 @@ pub const CONNECTORS: &[ConnectorSpec] = &[
 
 pub fn find_connector(name: &str) -> Option<&'static ConnectorSpec> {
     let key = name.trim().to_ascii_lowercase();
-    CONNECTORS.iter().find(|c| c.id == key || c.keywords.contains(&key.as_str()))
+    CONNECTORS
+        .iter()
+        .find(|c| c.id == key || c.keywords.contains(&key.as_str()))
 }
 
 /// Parses a human yes/no answer for harness toggles like `/connect web yes|no`.
@@ -125,7 +127,10 @@ pub struct AccessConfig {
 
 impl Default for AccessConfig {
     fn default() -> Self {
-        Self { web_access: true, paused: BTreeSet::new() }
+        Self {
+            web_access: true,
+            paused: BTreeSet::new(),
+        }
     }
 }
 
@@ -150,19 +155,26 @@ impl AccessConfig {
     }
 
     pub fn save_web_access(&mut self, allow: bool) -> Result<(), String> {
+        theme::set_setting("web_access", serde_json::json!(allow))?;
         self.web_access = allow;
-        theme::set_setting("web_access", serde_json::json!(allow))
+        Ok(())
     }
 
     pub fn set_paused(&mut self, id: &str, paused: bool) -> Result<(), String> {
         let key = id.trim().to_ascii_lowercase();
-        if paused {
-            self.paused.insert(key);
-        } else {
-            self.paused.remove(&key);
-        }
-        let list: Vec<&String> = self.paused.iter().collect();
-        theme::set_setting("paused_connectors", serde_json::json!(list))
+        let mut merged = None;
+        theme::update_settings(|settings| {
+            let mut access = Self::from_settings(settings);
+            if paused {
+                access.paused.insert(key);
+            } else {
+                access.paused.remove(&key);
+            }
+            settings["paused_connectors"] = serde_json::json!(access.paused);
+            merged = Some(access.paused);
+        })?;
+        self.paused = merged.expect("the transaction ran");
+        Ok(())
     }
 
     pub fn is_paused(&self, id: &str) -> bool {
@@ -196,7 +208,9 @@ pub struct ConnectorStatus {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
 }
 
 /// Reads local Claude Code and Codex config files once to detect configured MCP servers (zero model calls).
@@ -224,7 +238,11 @@ fn probe_github() -> (bool, String) {
         .output();
     match out {
         Ok(o) if o.status.success() => {
-            let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
             let user = text
                 .lines()
                 .find(|l| l.contains("Logged in to"))
@@ -239,7 +257,9 @@ fn probe_github() -> (bool, String) {
 
 fn probe_git(repo: &Path) -> (bool, String) {
     let ver = Command::new("git").arg("--version").stdin(Stdio::null()).output();
-    let Ok(v) = ver else { return (false, "git not installed".into()) };
+    let Ok(v) = ver else {
+        return (false, "git not installed".into());
+    };
     if !v.status.success() {
         return (false, "git not runnable".into());
     }
@@ -307,7 +327,9 @@ pub fn shell_report(config: &AccessConfig, repo: &Path) -> String {
         lines.push(format!("    {:<10} {:<20} {}", s.id, state, s.detail));
     }
     lines.push(String::new());
-    lines.push("  Quick commands: /connect web yes|no · /connect pause NAME · /connect allow NAME · /connect NAME".to_string());
+    lines.push(
+        "  Quick commands: /connect web yes|no · /connect pause NAME · /connect allow NAME · /connect NAME".to_string(),
+    );
     lines.join("\n")
 }
 
@@ -320,13 +342,21 @@ pub fn handle_shell(args: &str, config: &mut AccessConfig, repo: &Path) -> Resul
     match words[0].to_ascii_lowercase().as_str() {
         "web" | "internet" | "net" => match words.get(1).copied() {
             None => {
-                let cur = if config.web_access { "yes (allowed)" } else { "no (blocked)" };
-                Ok(format!("  Internet / Web access: {cur} — run `/connect web yes` or `/connect web no`"))
+                let cur = if config.web_access {
+                    "yes (allowed)"
+                } else {
+                    "no (blocked)"
+                };
+                Ok(format!(
+                    "  Internet / Web access: {cur} — run `/connect web yes` or `/connect web no`"
+                ))
             }
             Some(val) => {
                 let allow = parse_yes_no(val)
                     .ok_or_else(|| "expected yes or no: `/connect web yes` or `/connect web no`".to_string())?;
-                let saved = config.save_web_access(allow).err()
+                let saved = config
+                    .save_web_access(allow)
+                    .err()
                     .map_or(" (saved)".to_string(), |e| format!(" (not saved: {e})"));
                 let what = if allow {
                     "YES — models may search/fetch the web (overrides model defaults)"
@@ -337,7 +367,9 @@ pub fn handle_shell(args: &str, config: &mut AccessConfig, repo: &Path) -> Resul
             }
         },
         "pause" | "off" | "block" | "disable" | "remove" => {
-            let target = words.get(1).copied()
+            let target = words
+                .get(1)
+                .copied()
                 .ok_or_else(|| "name a service to pause: `/connect pause clickup` (or `all`)".to_string())?;
             if target.eq_ignore_ascii_case("all") {
                 for c in CONNECTORS {
@@ -347,28 +379,43 @@ pub fn handle_shell(args: &str, config: &mut AccessConfig, repo: &Path) -> Resul
             }
             let spec = find_connector(target)
                 .ok_or_else(|| format!("unknown service `{target}`; `/connect` lists available services"))?;
-            let saved = config.set_paused(spec.id, true).err()
+            let saved = config
+                .set_paused(spec.id, true)
+                .err()
                 .map_or(" (saved)".to_string(), |e| format!(" (not saved: {e})"));
-            Ok(format!("  {} paused — Ringo will withhold {} connectors from agent turns{saved}", spec.label, spec.label))
+            Ok(format!(
+                "  {} paused — Ringo will withhold {} connectors from agent turns{saved}",
+                spec.label, spec.label
+            ))
         }
         "allow" | "on" | "enable" => {
-            let target = words.get(1).copied()
+            let target = words
+                .get(1)
+                .copied()
                 .ok_or_else(|| "name a service to allow: `/connect allow clickup` (or `all`)".to_string())?;
             if target.eq_ignore_ascii_case("all") {
                 for c in CONNECTORS {
                     let _ = config.set_paused(c.id, false);
                 }
-                return Ok("  allowed all configured connectors (still loaded lazily only when a turn mentions them)".into());
+                return Ok(
+                    "  allowed all configured connectors (still loaded lazily only when a turn mentions them)".into(),
+                );
             }
             let spec = find_connector(target)
                 .ok_or_else(|| format!("unknown service `{target}`; `/connect` lists available services"))?;
-            let saved = config.set_paused(spec.id, false).err()
+            let saved = config
+                .set_paused(spec.id, false)
+                .err()
                 .map_or(" (saved)".to_string(), |e| format!(" (not saved: {e})"));
-            Ok(format!("  {} allowed (loaded on demand when a turn mentions it){saved}", spec.label))
+            Ok(format!(
+                "  {} allowed (loaded on demand when a turn mentions it){saved}",
+                spec.label
+            ))
         }
         other => {
-            let spec = find_connector(other)
-                .ok_or_else(|| format!("unknown service `{other}`; run `/connect` to list services or `/connect web yes|no`"))?;
+            let spec = find_connector(other).ok_or_else(|| {
+                format!("unknown service `{other}`; run `/connect` to list services or `/connect web yes|no`")
+            })?;
             let status = probe_all(config, repo).into_iter().find(|s| s.id == spec.id);
             let detail = status.as_ref().map(|s| s.detail.as_str()).unwrap_or("unknown");
             let access = if config.is_paused(spec.id) { "paused" } else { "allowed" };
@@ -383,7 +430,15 @@ pub fn handle_shell(args: &str, config: &mut AccessConfig, repo: &Path) -> Resul
 fn connect_github_interactive() -> ExitCode {
     println!("Connecting GitHub via GitHub CLI browser login...");
     let status = Command::new("gh")
-        .args(["auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--web"])
+        .args([
+            "auth",
+            "login",
+            "--hostname",
+            "github.com",
+            "--git-protocol",
+            "https",
+            "--web",
+        ])
         .status();
     match status {
         Ok(s) if s.success() => {
@@ -392,7 +447,10 @@ fn connect_github_interactive() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(s) => {
-            eprintln!("ringo connect github: `gh auth login` exited with status {}", s.code().unwrap_or(1));
+            eprintln!(
+                "ringo connect github: `gh auth login` exited with status {}",
+                s.code().unwrap_or(1)
+            );
             ExitCode::FAILURE
         }
         Err(e) => {

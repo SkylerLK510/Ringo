@@ -98,14 +98,21 @@ impl WorkspaceTarget {
     pub fn summary(&self) -> String {
         match &self.kind {
             TargetKind::Local { path } => format!("local:{path}"),
-            TargetKind::Ssh { host, user, port, path, .. } => {
+            TargetKind::Ssh {
+                host, user, port, path, ..
+            } => {
                 let who = user.as_deref().map(|u| format!("{u}@")).unwrap_or_default();
                 let p = port.map(|n| format!(":{n}")).unwrap_or_default();
                 format!("ssh://{who}{host}{p}:{path}")
             }
             TargetKind::Docker { container, path, .. } => format!("docker://{container}:{path}"),
             TargetKind::Podman { container, path, .. } => format!("podman://{container}:{path}"),
-            TargetKind::Cloud { provider, endpoint, path, .. } => format!("cloud:{provider} ({endpoint}) [{path}]"),
+            TargetKind::Cloud {
+                provider,
+                endpoint,
+                path,
+                ..
+            } => format!("cloud:{provider} ({endpoint}) [{path}]"),
         }
     }
 
@@ -114,11 +121,7 @@ impl WorkspaceTarget {
         if matches!(self.kind, TargetKind::Local { .. }) {
             return String::new();
         }
-        let mut lines = vec![format!(
-            "[Active Workspace Target: {} ({})]",
-            self.name,
-            self.summary()
-        )];
+        let mut lines = vec![format!("[Workspace context: {} ({})]", self.name, self.summary())];
         match (self.local_url.as_deref(), self.preview_url()) {
             (Some(local), Some(remote)) => {
                 lines.push(format!("Site comparison pair: local={local} vs remote={remote}"));
@@ -145,7 +148,9 @@ pub fn valid_target_name(name: &str) -> Result<(), String> {
     if !name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
         || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
     {
-        return Err(format!("invalid workspace name `{name}`: use letters, digits, `-`, `_`, or `.`"));
+        return Err(format!(
+            "invalid workspace name `{name}`: use letters, digits, `-`, `_`, or `.`"
+        ));
     }
     Ok(())
 }
@@ -175,12 +180,17 @@ impl WorkspaceStore {
     }
 
     pub fn save(&self, state_root: &Path) -> Result<(), String> {
-        fs::create_dir_all(state_root).map_err(|e| format!("{}: {e}", state_root.display()))?;
-        let p = Self::path(state_root);
-        let part = state_root.join(format!("{STORE_FILE}.part"));
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&part, json).and_then(|_| fs::rename(&part, &p))
-            .map_err(|e| format!("{}: {e}", p.display()))
+        let path = Self::path(state_root);
+        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        crate::state_file::replace(&path, &json).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn change(state_root: &Path, apply: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        let path = Self::path(state_root);
+        let _lock = crate::state_file::lock(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut store = Self::load(state_root)?;
+        apply(&mut store)?;
+        store.save(state_root)
     }
 
     pub fn upsert(&mut self, target: WorkspaceTarget) -> Result<(), String> {
@@ -314,7 +324,11 @@ pub fn discover() -> DiscoveryReport {
         .unwrap_or_default();
     let mut containers = discover_containers("docker");
     containers.extend(discover_containers("podman"));
-    DiscoveryReport { inside_ssh, ssh_hosts, containers }
+    DiscoveryReport {
+        inside_ssh,
+        ssh_hosts,
+        containers,
+    }
 }
 
 /// Resolves a target name from saved workspaces first, then auto-discovered containers or SSH hosts.
@@ -324,11 +338,26 @@ pub fn resolve_target(name: &str, store: &WorkspaceStore, discovered: &Discovery
     }
     if let Some(c) = discovered.containers.iter().find(|c| c.name == name) {
         let kind = if c.runtime == "podman" {
-            TargetKind::Podman { container: c.name.clone(), path: default_container_path(), user: None, preview_url: None }
+            TargetKind::Podman {
+                container: c.name.clone(),
+                path: default_container_path(),
+                user: None,
+                preview_url: None,
+            }
         } else {
-            TargetKind::Docker { container: c.name.clone(), path: default_container_path(), user: None, preview_url: None }
+            TargetKind::Docker {
+                container: c.name.clone(),
+                path: default_container_path(),
+                user: None,
+                preview_url: None,
+            }
         };
-        return Some(WorkspaceTarget { name: c.name.clone(), kind, local_url: None, notes: Some(format!("auto-discovered {}", c.image)) });
+        return Some(WorkspaceTarget {
+            name: c.name.clone(),
+            kind,
+            local_url: None,
+            notes: Some(format!("auto-discovered {}", c.image)),
+        });
     }
     if let Some(s) = discovered.ssh_hosts.iter().find(|s| s.alias == name) {
         return Some(WorkspaceTarget {
@@ -341,7 +370,10 @@ pub fn resolve_target(name: &str, store: &WorkspaceStore, discovered: &Discovery
                 preview_url: None,
             },
             local_url: None,
-            notes: s.hostname.as_ref().map(|h| format!("auto-discovered from SSH config ({h})")),
+            notes: s
+                .hostname
+                .as_ref()
+                .map(|h| format!("auto-discovered from SSH config ({h})")),
         });
     }
     None
@@ -350,7 +382,10 @@ pub fn resolve_target(name: &str, store: &WorkspaceStore, discovered: &Discovery
 /// Parses `add` arguments for SSH, Docker/Podman, or Cloud targets.
 pub fn parse_add_args(words: &[&str]) -> Result<WorkspaceTarget, String> {
     if words.len() < 3 {
-        return Err("usage: /env add <name> ssh <user@host[:path]> | docker <container[:path]> | cloud <provider> <endpoint>".into());
+        return Err(
+            "usage: /env add <name> ssh <user@host[:path]> | docker <container[:path]> | cloud <provider> <endpoint>"
+                .into(),
+        );
     }
     let name = words[0].to_string();
     valid_target_name(&name)?;
@@ -392,7 +427,10 @@ pub fn parse_add_args(words: &[&str]) -> Result<WorkspaceTarget, String> {
     }
     let kind = match kind_word.as_str() {
         "ssh" => {
-            let spec = pos.first().copied().ok_or("ssh target needs <host> or <user@host[:path]>")?;
+            let spec = pos
+                .first()
+                .copied()
+                .ok_or("ssh target needs <host> or <user@host[:path]>")?;
             let (host_part, colon_path) = match spec.split_once(':') {
                 Some((h, p)) => (h, Some(p.to_string())),
                 None => (spec, None),
@@ -410,32 +448,67 @@ pub fn parse_add_args(words: &[&str]) -> Result<WorkspaceTarget, String> {
             }
         }
         "docker" | "podman" => {
-            let spec = pos.first().copied().ok_or("container target needs <container[:path]>")?;
+            let spec = pos
+                .first()
+                .copied()
+                .ok_or("container target needs <container[:path]>")?;
             let (container, colon_path) = match spec.split_once(':') {
                 Some((c, p)) => (c.to_string(), Some(p.to_string())),
                 None => (spec.to_string(), None),
             };
             let path = path_opt.or(colon_path).unwrap_or_else(default_container_path);
             if kind_word == "podman" {
-                TargetKind::Podman { container, path, user: user_opt, preview_url }
+                TargetKind::Podman {
+                    container,
+                    path,
+                    user: user_opt,
+                    preview_url,
+                }
             } else {
-                TargetKind::Docker { container, path, user: user_opt, preview_url }
+                TargetKind::Docker {
+                    container,
+                    path,
+                    user: user_opt,
+                    preview_url,
+                }
             }
         }
         "cloud" => {
-            let provider = pos.first().copied().ok_or("cloud target needs <provider> <endpoint>")?.to_string();
-            let endpoint = pos.get(1).copied().ok_or("cloud target needs <provider> <endpoint>")?.to_string();
+            let provider = pos
+                .first()
+                .copied()
+                .ok_or("cloud target needs <provider> <endpoint>")?
+                .to_string();
+            let endpoint = pos
+                .get(1)
+                .copied()
+                .ok_or("cloud target needs <provider> <endpoint>")?
+                .to_string();
             let p_url = preview_url.or_else(|| Some(endpoint.clone()));
-            TargetKind::Cloud { provider, endpoint, path: path_opt.unwrap_or_else(default_container_path), preview_url: p_url }
+            TargetKind::Cloud {
+                provider,
+                endpoint,
+                path: path_opt.unwrap_or_else(default_container_path),
+                preview_url: p_url,
+            }
         }
-        other => return Err(format!("unknown target type `{other}` (use ssh, docker, podman, or cloud)")),
+        other => {
+            return Err(format!(
+                "unknown target type `{other}` (use ssh, docker, podman, or cloud)"
+            ));
+        }
     };
-    Ok(WorkspaceTarget { name, kind, local_url, notes: None })
+    Ok(WorkspaceTarget {
+        name,
+        kind,
+        local_url,
+        notes: None,
+    })
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ProbeResult {
-    pub reachable: bool,
+    pub reachable: Option<bool>,
     pub detail: String,
 }
 
@@ -446,12 +519,20 @@ pub fn probe_target(target: &WorkspaceTarget) -> ProbeResult {
         TargetKind::Local { path } => {
             let ok = Path::new(path).is_dir();
             ProbeResult {
-                reachable: ok,
-                detail: if ok { format!("local directory ready: {path}") } else { format!("path not found: {path}") },
+                reachable: Some(ok),
+                detail: if ok {
+                    format!("local directory ready: {path}")
+                } else {
+                    format!("path not found: {path}")
+                },
             }
         }
         TargetKind::Docker { container, .. } | TargetKind::Podman { container, .. } => {
-            let runtime = if matches!(target.kind, TargetKind::Podman { .. }) { "podman" } else { "docker" };
+            let runtime = if matches!(target.kind, TargetKind::Podman { .. }) {
+                "podman"
+            } else {
+                "docker"
+            };
             let out = Command::new(runtime)
                 .args(["inspect", "-f", "{{.State.Status}}", container])
                 .stdin(Stdio::null())
@@ -460,25 +541,33 @@ pub fn probe_target(target: &WorkspaceTarget) -> ProbeResult {
                 Ok(o) if o.status.success() => {
                     let state = String::from_utf8_lossy(&o.stdout).trim().to_string();
                     ProbeResult {
-                        reachable: state == "running",
+                        reachable: Some(state == "running"),
                         detail: format!("{runtime} container `{container}` state: {state}"),
                     }
                 }
-                Ok(o) => ProbeResult { reachable: false, detail: String::from_utf8_lossy(&o.stderr).trim().to_string() },
-                Err(e) => ProbeResult { reachable: false, detail: format!("{runtime} not runnable: {e}") },
+                Ok(o) => ProbeResult {
+                    reachable: Some(false),
+                    detail: String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                },
+                Err(e) => ProbeResult {
+                    reachable: Some(false),
+                    detail: format!("{runtime} not runnable: {e}"),
+                },
             }
         }
-        TargetKind::Ssh { host, user, port, path, .. } => {
+        TargetKind::Ssh {
+            host, user, port, path, ..
+        } => {
             let who = user.as_deref().map(|u| format!("{u}@")).unwrap_or_default();
             let p = port.map(|n| format!(":{n}")).unwrap_or_default();
             ProbeResult {
-                reachable: true,
-                detail: format!("SSH target configured: {who}{host}{p} (dir: {path})"),
+                reachable: None,
+                detail: format!("SSH target configured: {who}{host}{p} (dir: {path}); reachability unknown"),
             }
         }
         TargetKind::Cloud { provider, endpoint, .. } => ProbeResult {
-            reachable: true,
-            detail: format!("cloud target configured: {provider} ({endpoint})"),
+            reachable: None,
+            detail: format!("cloud target configured: {provider} ({endpoint}); reachability unknown"),
         },
     }
 }
@@ -508,7 +597,11 @@ pub fn diff_body_preview(local_body: &str, remote_body: &str, max_lines: usize) 
         if a != b {
             let trim = |s: &str| {
                 let s = s.trim();
-                if s.len() > 100 { format!("{}...", &s[..100]) } else { s.to_string() }
+                if s.len() > 100 {
+                    format!("{}...", &s[..100])
+                } else {
+                    s.to_string()
+                }
             };
             out.push(format!("L{}: local=`{}` | remote=`{}`", i + 1, trim(a), trim(b)));
         }
@@ -525,8 +618,8 @@ pub fn format_dashboard(
 ) -> String {
     let mut lines = Vec::new();
     match active {
-        Some(t) => lines.push(format!("  Active workspace: {} ({})", t.name, t.summary())),
-        None => lines.push(format!("  Active workspace: local ({})", repo.display())),
+        Some(t) => lines.push(format!("  Workspace prompt context: {} ({})", t.name, t.summary())),
+        None => lines.push(format!("  Workspace prompt context: local ({})", repo.display())),
     }
     if let Some(ssh) = &discovered.inside_ssh {
         lines.push(format!("  Current shell:    running inside SSH ({ssh})"));
@@ -537,22 +630,38 @@ pub fn format_dashboard(
     } else {
         lines.push("  Saved workspaces:".into());
         for t in store.targets.values() {
-            let mark = if active.is_some_and(|a| a.name == t.name) { "●" } else { "·" };
+            let mark = if active.is_some_and(|a| a.name == t.name) {
+                "●"
+            } else {
+                "·"
+            };
             let urls = match (t.local_url.as_deref(), t.preview_url()) {
                 (Some(l), Some(r)) => format!(" · compare {l} <-> {r}"),
                 (None, Some(r)) => format!(" · url {r}"),
                 (Some(l), None) => format!(" · local {l}"),
                 (None, None) => String::new(),
             };
-            lines.push(format!("    {mark} {:<14} {:<7} {}{urls}", t.name, t.kind_label(), t.summary()));
+            lines.push(format!(
+                "    {mark} {:<14} {:<7} {}{urls}",
+                t.name,
+                t.kind_label(),
+                t.summary()
+            ));
         }
     }
     if !discovered.containers.is_empty() {
         lines.push(String::new());
         lines.push("  Running containers (auto-discovered):".into());
         for c in discovered.containers.iter().take(10) {
-            let ports = if c.ports.is_empty() { String::new() } else { format!(" · {}", c.ports) };
-            lines.push(format!("    · {:<16} [{}] {} ({}){ports}", c.name, c.runtime, c.image, c.status));
+            let ports = if c.ports.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", c.ports)
+            };
+            lines.push(format!(
+                "    · {:<16} [{}] {} ({}){ports}",
+                c.name, c.runtime, c.image, c.status
+            ));
         }
     }
     if !discovered.ssh_hosts.is_empty() {
@@ -564,7 +673,7 @@ pub fn format_dashboard(
             lines.push(format!("    · {:<16} {user}{host}", s.alias));
         }
     }
-    lines.push(String::new());
+    lines.push("\n  Agents run in their local folder or worktree.".into());
     lines.push("  Commands: /env use NAME · /env local · /env add ... · /env remove NAME · /env probe [NAME]".into());
     lines.join("\n")
 }
@@ -577,42 +686,57 @@ pub fn handle_command(
     active: &mut Option<WorkspaceTarget>,
 ) -> Result<String, String> {
     let words: Vec<&str> = args.split_whitespace().collect();
-    let mut store = WorkspaceStore::load(state_root)?;
     if words.is_empty() || words[0].eq_ignore_ascii_case("list") {
         let discovered = discover();
-        return Ok(format_dashboard(active.as_ref(), repo, &store, &discovered));
+        return Ok(format_dashboard(
+            active.as_ref(),
+            repo,
+            &WorkspaceStore::load(state_root)?,
+            &discovered,
+        ));
     }
     match words[0].to_ascii_lowercase().as_str() {
         "local" => {
             *active = None;
-            Ok(format!("  Switched active workspace to local ({})", repo.display()))
+            Ok(format!("  Using local workspace prompt context ({})", repo.display()))
         }
         "use" | "open" | "connect" => {
-            let name = words.get(1).copied().ok_or("usage: /env use <name> (or `/env local`)")?;
+            let name = words
+                .get(1)
+                .copied()
+                .ok_or("usage: /env use <name> (or `/env local`)")?;
             if name.eq_ignore_ascii_case("local") {
                 *active = None;
-                return Ok(format!("  Switched active workspace to local ({})", repo.display()));
+                return Ok(format!("  Using local workspace prompt context ({})", repo.display()));
             }
             let discovered = discover();
-            let target = resolve_target(name, &store, &discovered)
-                .ok_or_else(|| format!("workspace `{name}` not found in saved targets or running containers; run `/env` to list"))?;
-            let msg = format!("  Active workspace: {} ({})", target.name, target.summary());
+            let target = resolve_target(name, &WorkspaceStore::load(state_root)?, &discovered).ok_or_else(|| {
+                format!("workspace `{name}` not found in saved targets or running containers; run `/env` to list")
+            })?;
+            let msg = format!("  Workspace prompt context: {} ({})", target.name, target.summary());
             *active = Some(target);
             Ok(msg)
         }
         "add" => {
             let target = parse_add_args(&words[1..])?;
-            let msg = format!("  Saved workspace `{}` ({}) — switch to it with `/env use {}`", target.name, target.summary(), target.name);
-            store.upsert(target)?;
-            store.save(state_root)?;
+            let msg = format!(
+                "  Saved workspace `{}` ({}) — switch to it with `/env use {}`",
+                target.name,
+                target.summary(),
+                target.name
+            );
+            WorkspaceStore::change(state_root, |store| store.upsert(target))?;
             Ok(msg)
         }
         "remove" | "rm" | "delete" => {
             let name = words.get(1).copied().ok_or("usage: /env remove <name>")?;
-            if !store.remove(name) {
-                return Err(format!("no saved workspace named `{name}`"));
-            }
-            store.save(state_root)?;
+            WorkspaceStore::change(state_root, |store| {
+                if store.remove(name) {
+                    Ok(())
+                } else {
+                    Err(format!("no saved workspace named `{name}`"))
+                }
+            })?;
             if active.as_ref().is_some_and(|a| a.name == name) {
                 *active = None;
             }
@@ -621,27 +745,56 @@ pub fn handle_command(
         "probe" | "ping" | "check" => {
             let target = if let Some(name) = words.get(1).copied() {
                 if name.eq_ignore_ascii_case("local") {
-                    WorkspaceTarget { name: "local".into(), kind: TargetKind::Local { path: repo.display().to_string() }, local_url: None, notes: None }
+                    WorkspaceTarget {
+                        name: "local".into(),
+                        kind: TargetKind::Local {
+                            path: repo.display().to_string(),
+                        },
+                        local_url: None,
+                        notes: None,
+                    }
                 } else {
                     let discovered = discover();
-                    resolve_target(name, &store, &discovered)
+                    resolve_target(name, &WorkspaceStore::load(state_root)?, &discovered)
                         .ok_or_else(|| format!("workspace `{name}` not found"))?
                 }
             } else if let Some(cur) = active.clone() {
                 cur
             } else {
-                WorkspaceTarget { name: "local".into(), kind: TargetKind::Local { path: repo.display().to_string() }, local_url: None, notes: None }
+                WorkspaceTarget {
+                    name: "local".into(),
+                    kind: TargetKind::Local {
+                        path: repo.display().to_string(),
+                    },
+                    local_url: None,
+                    notes: None,
+                }
             };
             let res = probe_target(&target);
-            let icon = if res.reachable { "✓" } else { "✗" };
-            Ok(format!("  {icon} {} ({}) — {}", target.name, target.summary(), res.detail))
+            let icon = match res.reachable {
+                Some(true) => "✓",
+                Some(false) => "✗",
+                None => "?",
+            };
+            Ok(format!(
+                "  {icon} {} ({}) — {}",
+                target.name,
+                target.summary(),
+                res.detail
+            ))
         }
-        other => Err(format!("unknown /env subcommand `{other}`; try `/env`, `/env use NAME`, `/env local`, `/env add ...`, or `/env probe`")),
+        other => Err(format!(
+            "unknown /env subcommand `{other}`; try `/env`, `/env use NAME`, `/env local`, `/env add ...`, or `/env probe`"
+        )),
     }
 }
 
 /// Machine-readable JSON payload for `ringo env --json` and future ADE/IDE target pickers.
-pub fn json_snapshot(active: Option<&WorkspaceTarget>, repo: &Path, state_root: &Path) -> Result<serde_json::Value, String> {
+pub fn json_snapshot(
+    active: Option<&WorkspaceTarget>,
+    repo: &Path,
+    state_root: &Path,
+) -> Result<serde_json::Value, String> {
     let store = WorkspaceStore::load(state_root)?;
     let discovered = discover();
     Ok(serde_json::json!({
@@ -686,13 +839,24 @@ Host gpu-box-1 gpu-box-2
     #[test]
     fn parses_add_args_and_round_trips_store_json() {
         let ssh = parse_add_args(&[
-            "staging", "ssh", "deploy@staging.example.com:/srv/web", "--port", "2200",
-            "--url", "https://staging.example.com", "--local-url", "http://localhost:3000",
-        ]).unwrap();
+            "staging",
+            "ssh",
+            "deploy@staging.example.com:/srv/web",
+            "--port",
+            "2200",
+            "--url",
+            "https://staging.example.com",
+            "--local-url",
+            "http://localhost:3000",
+        ])
+        .unwrap();
         assert_eq!(ssh.name, "staging");
         assert_eq!(ssh.local_url.as_deref(), Some("http://localhost:3000"));
         assert_eq!(ssh.preview_url(), Some("https://staging.example.com"));
-        assert!(ssh.prompt_context().contains("local=http://localhost:3000 vs remote=https://staging.example.com"));
+        assert!(
+            ssh.prompt_context()
+                .contains("local=http://localhost:3000 vs remote=https://staging.example.com")
+        );
 
         let docker = parse_add_args(&["api-dev", "docker", "my_api:/app", "--url", "http://localhost:8000"]).unwrap();
         assert_eq!(docker.summary(), "docker://my_api:/app");
@@ -715,7 +879,10 @@ Host gpu-box-1 gpu-box-2
 
     #[test]
     fn diff_body_preview_and_title_extraction_work_cleanly() {
-        assert_eq!(extract_html_title("<html><head><title>  Staging App </title></head></html>").as_deref(), Some("Staging App"));
+        assert_eq!(
+            extract_html_title("<html><head><title>  Staging App </title></head></html>").as_deref(),
+            Some("Staging App")
+        );
         let diff = diff_body_preview("line1\nlocal-banner\nline3", "line1\nprod-banner\nline3", 5);
         assert_eq!(diff.len(), 1);
         assert!(diff[0].contains("L2:"));

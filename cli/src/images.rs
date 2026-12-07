@@ -33,9 +33,7 @@ fn read(path: &Path) -> Result<(Vec<u8>, &'static str, &'static str), String> {
         // A mistakenly attached pipe must not freeze the shell before we can check its type.
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let file = options
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = options.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("attach an image file".into());
     }
@@ -64,8 +62,7 @@ fn read(path: &Path) -> Result<(Vec<u8>, &'static str, &'static str), String> {
 pub fn path(text: &str, cwd: &Path) -> PathBuf {
     let text = text.trim();
     let text = if text.len() >= 2
-        && ((text.starts_with('\'') && text.ends_with('\''))
-            || (text.starts_with('"') && text.ends_with('"')))
+        && ((text.starts_with('\'') && text.ends_with('\'')) || (text.starts_with('"') && text.ends_with('"')))
     {
         text[1..text.len().saturating_sub(1)].to_string()
     } else {
@@ -103,9 +100,7 @@ pub fn attach(source: &Path, session: &Path) -> Result<String, String> {
         ext
     ));
     if path.to_str().is_none_or(|s| s.contains([']', '\n', '\r'])) {
-        return Err(
-            "the image storage path cannot contain ], newlines or non-Unicode characters".into(),
-        );
+        return Err("the image storage path cannot contain ], newlines or non-Unicode characters".into());
     }
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -140,9 +135,7 @@ pub fn content(adapter: Adapter, text: &str, message: &str) -> Result<Value, Str
         });
     }
     if !matches!(adapter, Adapter::Claude | Adapter::Codex) {
-        return Err(
-            "image attachments are supported by @claude and @codex; choose one of them".into(),
-        );
+        return Err("image attachments are supported by @claude and @codex; choose one of them".into());
     }
     if paths.len() > MAX_IMAGES {
         return Err("send at most 8 images in one message".into());
@@ -157,8 +150,11 @@ pub fn content(adapter: Adapter, text: &str, message: &str) -> Result<Value, Str
         let (bytes, mime, _) = read(path)?;
         total += bytes.len() as u64;
         if adapter != Adapter::Codex && total > MAX_CLAUDE_TOTAL {
-            return Err(format!("the images in one message to @claude may total at most {} MiB (its stream echoes \
-                                them back); send fewer or smaller images", MAX_CLAUDE_TOTAL >> 20));
+            return Err(format!(
+                "the images in one message to @claude may total at most {} MiB (its stream echoes \
+                                them back); send fewer or smaller images",
+                MAX_CLAUDE_TOTAL >> 20
+            ));
         }
         blocks.push(match adapter {
             Adapter::Codex => json!({"type": "localImage", "path": path}),
@@ -204,9 +200,7 @@ end run"#;
         loop {
             if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
                 if !status.success() {
-                    return Err(
-                        "no image on the clipboard; copy a screenshot, or use /attach PATH".into(),
-                    );
+                    return Err("no image on the clipboard; copy a screenshot, or use /attach PATH".into());
                 }
                 return attach(&temporary, session);
             }
@@ -261,16 +255,9 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(copied).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(
-                fs::metadata(copied).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-            assert_eq!(
-                fs::metadata(copied.parent().unwrap())
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
+                fs::metadata(copied.parent().unwrap()).unwrap().permissions().mode() & 0o777,
                 0o700
             );
         }
@@ -306,9 +293,19 @@ mod tests {
             paths.push(marker(&path));
         }
         let message = paths.join(" ");
-        assert!(content(Adapter::Claude, "look", &message).unwrap_err().contains("@claude may total at most 11 MiB"));
-        assert!(content(Adapter::Codex, "look", &message).is_ok(), "codex is sent paths, never the bytes");
-        assert!(content(Adapter::Claude, "look", &paths[0]).is_ok(), "one of them alone fits");
+        assert!(
+            content(Adapter::Claude, "look", &message)
+                .unwrap_err()
+                .contains("@claude may total at most 11 MiB")
+        );
+        assert!(
+            content(Adapter::Codex, "look", &message).is_ok(),
+            "codex is sent paths, never the bytes"
+        );
+        assert!(
+            content(Adapter::Claude, "look", &paths[0]).is_ok(),
+            "one of them alone fits"
+        );
     }
 
     #[test]
@@ -340,13 +337,9 @@ mod tests {
                 .contains("incomplete")
         );
         assert!(
-            content(
-                Adapter::Codex,
-                "[image:relative.png]",
-                "[image:relative.png]"
-            )
-            .unwrap_err()
-            .contains("absolute")
+            content(Adapter::Codex, "[image:relative.png]", "[image:relative.png]")
+                .unwrap_err()
+                .contains("absolute")
         );
         assert!(
             content(Adapter::Agy, "[image:/unused]", "[image:/unused]")
@@ -354,11 +347,7 @@ mod tests {
                 .contains("@claude")
         );
         let many: String = (0..9).map(|n| format!("[image:/image{n}.png] ")).collect();
-        assert!(
-            content(Adapter::Codex, &many, &many)
-                .unwrap_err()
-                .contains("at most 8")
-        );
+        assert!(content(Adapter::Codex, &many, &many).unwrap_err().contains("at most 8"));
         fs::remove_dir_all(dir).unwrap();
     }
 
