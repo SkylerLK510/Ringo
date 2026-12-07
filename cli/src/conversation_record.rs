@@ -1,6 +1,29 @@
 //! Context handoffs and conversation records.
 use super::*;
 
+/// Leave room for the original request and recent turns before shortening an adaptive handoff.
+const MIN_ADAPTIVE_RECORD_BYTES: usize = 8_000;
+
+/// A carried record can already contain an omission notice. Preserve its oldest owner request as well
+/// as the newest turns when it has to be shortened again.
+pub(super) fn carried_excerpt(record: &str, room: usize) -> String {
+    if record.len() <= room {
+        return record.to_string();
+    }
+    let Some(request) = record
+        .lines()
+        .find(|line| line.starts_with('#') && line.contains(" · the owner to "))
+    else {
+        return newest(record, room);
+    };
+    let pin = record_head(request, OWNER_PIN_BYTES.min(room / 3));
+    if pin.is_empty() {
+        return newest(record, room);
+    }
+    let tail = newest(record, room - pin.len() - 1);
+    format!("{pin}\n{tail}")
+}
+
 impl Session {
     /// The finished turns here that `agent`'s conversation holds, before job `upto`, oldest first: since /clear, every
     /// agent's turns in the shared conversation and its own; in /separate its own alone. /compact is no turn of it.
@@ -109,13 +132,18 @@ impl Session {
         // record add: a brand-new conversation saves nothing, so its record stays lean.
         let base = self.base_median(agent);
         let mut cap = if resume.is_some() { record_cap(fills, base) } else { 0 };
-        // The text a start from the record would send (`fresh`), or the turns the agent missed (not), before the
-        // guard that a fresh start must be at most half the conversation it replaces. `rich` is the detail cap its
-        // record may fill (0: the lean record); the fourth field is what the text adds around the record, counting
-        // the pointer to the whole record even when this build needs none (a richer one may).
-        // The seventh field is the bytes of the record itself (anchor included) inside the text, for the assembly report.
-        type Candidate = (bool, String, u64, usize, String, String, usize, Vec<usize>);
-        let build = |fresh: bool, rich: usize| -> Option<Candidate> {
+        struct Candidate {
+            fresh: bool,
+            text: String,
+            tokens: u64,
+            envelope_bytes: usize,
+            span: String,
+            whole: String,
+            inline_bytes: usize,
+            ids: Vec<usize>,
+            needs_archive: bool,
+        }
+        let build = |fresh: bool, rich: usize, limit: usize| -> Option<Candidate> {
             let turns = if fresh { &lane[..] } else { &unheard[..] };
             let restarted = fresh && self.carried(agent).is_some();
             let span = match (turns.first(), turns.last()) {
@@ -130,7 +158,7 @@ impl Session {
                 _ => span,
             };
             let (record, whole, complete) = if fresh {
-                self.fresh_record_full(agent, turns, rich)
+                self.fresh_record_within(agent, turns, rich, limit)
             } else {
                 self.record_full(turns, 0)
             };
@@ -158,13 +186,25 @@ impl Session {
             if !self.turn_policy.handoff_instruction.is_empty() {
                 text = format!("{}\n\n{text}", self.turn_policy.handoff_instruction);
             }
-            let about = text.len() as u64 / 4; // the owner's message goes either way
+            let about = (text.len() as u64).div_ceil(4); // the owner's message goes either way
             let wrap = text.len() - record.trim_end().len() + if whole_at.is_empty() { pointer.len() } else { 0 };
             let ids: Vec<usize> = turns.iter().map(|j| j.id).collect();
-            Some((fresh, text, about, wrap, span, whole, record.trim_end().len(), ids))
+            Some(Candidate {
+                fresh,
+                text,
+                tokens: about,
+                envelope_bytes: wrap,
+                span,
+                whole,
+                inline_bytes: record.trim_end().len(),
+                ids,
+                needs_archive: !whole_at.is_empty(),
+            })
         };
         let mut fresh_built = None;
         let mut verdict: Option<context_policy::Verdict> = None;
+        let mut shortened = false;
+        let mut shortened_fits = false;
         let mut shadow = false;
         // Kept for the observation of this decision, and read by nothing else.
         let (mut control, mut signals_seen, mut record_est, mut previous) = ("size_only", None, None, false);
@@ -192,105 +232,124 @@ impl Session {
         } else if !eligible {
             fills > threshold
         } else {
+            let mine: Vec<&&Job> = lane
+                .iter()
+                .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
+                .collect();
+            let last = mine.last();
+            // a turn that made no call (it failed first) says nothing about how long turns run
+            let mut calls: Vec<u64> = mine
+                .iter()
+                .rev()
+                .filter(|j| j.calls > 0)
+                .take(5)
+                .map(|j| j.calls as u64)
+                .collect();
+            calls.sort_unstable();
+            let calls = calls.get(calls.len() / 2).copied();
+            let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
+            let ttl_s = if agent.spec().adapter == Adapter::Claude {
+                context_policy::CLAUDE_TTL_S
+            } else {
+                context_policy::CODEX_TTL_S
+            };
+            let mut signals = context_policy::Signals {
+                fills,
+                base,
+                record: base.is_none().then_some(0),
+                calls,
+                idle_s,
+                ttl_s,
+                previous_ended_badly: last.is_some_and(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled)),
+                continuation: context_policy::is_continuation(prompt),
+                fresh_last_turn: last.is_some_and(|j| j.started_fresh),
+            };
+            // Rendering includes a git diff, so skip it when continuity or the economics already say resume.
+            if fills > threshold
+                || (signals.continuity_guard(threshold).is_none()
+                    && context_policy::could_start_fresh(fills, base, calls, signals.cold()))
             {
+                fresh_built = build(true, 0, RECORD_BYTES);
+            }
+            // With a task selected, a fresh start also carries the complete task assignment, where resuming
+            // carries only a delta (or nothing): the difference is part of what a fresh start sends, never a
+            // free suffix. Measured exactly (rendered, not persisted); an estimate only in its /4 token form.
+            let extra = fresh_built
+                .as_ref()
+                .map_or(0, |_| self.assignment_extra(agent, resume.as_deref()));
+            if extra > 0 {
+                notes.push(format!(
+                    "ctx {}: a fresh start also sends the full task assignment, {extra} bytes more \
+                                    than resuming (counted in the record estimate)",
+                    agent.name()
+                ));
+            }
+            let extra_tokens = (extra as u64).div_ceil(4);
+            record_est = fresh_built.as_ref().map(|b| b.tokens + extra_tokens);
+            signals.record = record_est.or(signals.record);
+            let mut v = context_policy::decide(&signals, threshold);
+            let adaptive = mode == context_policy::Mode::Adaptive;
+            let adaptive_cap = if let Some(base) = base.filter(|_| v.saving.is_some()) {
+                let room = context_policy::record_room(fills, base, calls, signals.without_margin(threshold));
+                cap.min(room.saturating_sub(extra_tokens).saturating_mul(4) as usize)
+            } else {
+                cap
+            };
+            if adaptive {
+                cap = adaptive_cap;
+            }
+            if let Some(standard) = fresh_built.as_ref()
+                && (v.action == context_policy::Action::Resume || standard.tokens > fills / 2)
+            {
+                let limit = adaptive_cap.saturating_sub(standard.envelope_bytes);
+                if (MIN_ADAPTIVE_RECORD_BYTES..RECORD_BYTES).contains(&limit)
+                    && let Some(candidate) = build(true, 0, limit)
                 {
-                    let mine: Vec<&&Job> = lane
-                        .iter()
-                        .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
-                        .collect();
-                    let last = mine.last();
-                    // a turn that made no call (it failed first) says nothing about how long turns run
-                    let mut calls: Vec<u64> = mine
-                        .iter()
-                        .rev()
-                        .filter(|j| j.calls > 0)
-                        .take(5)
-                        .map(|j| j.calls as u64)
-                        .collect();
-                    calls.sort_unstable();
-                    let calls = calls.get(calls.len() / 2).copied();
-                    let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-                    let ttl_s = if agent.spec().adapter == Adapter::Claude {
-                        context_policy::CLAUDE_TTL_S
-                    } else {
-                        context_policy::CODEX_TTL_S
+                    let size = candidate.tokens + extra_tokens;
+                    let compact = context_policy::Signals {
+                        record: Some(size),
+                        ..signals
                     };
-                    // The record is built (every turn of the lane rendered, and a git diff) only when it can matter:
-                    // the size test would start fresh, or the cost model could. Otherwise its size is not needed.
-                    let cold = idle_s.is_some_and(|i| i > ttl_s);
-                    if fills > threshold || context_policy::could_start_fresh(fills, base, calls, cold) {
-                        fresh_built = build(true, 0);
-                    }
-                    // With a task selected, a fresh start also carries the complete task assignment, where resuming
-                    // carries only a delta (or nothing): the difference is part of what a fresh start sends, never a
-                    // free suffix. Measured exactly (rendered, not persisted); an estimate only in its /4 token form.
-                    let extra = fresh_built
-                        .as_ref()
-                        .map_or(0, |_| self.assignment_extra(agent, resume.as_deref()));
-                    if extra > 0 {
-                        notes.push(format!(
-                            "ctx {}: a fresh start also sends the full task assignment, {extra} bytes more \
-                                            than resuming (counted in the record estimate)",
-                            agent.name()
-                        ));
-                    }
-                    let signals = context_policy::Signals {
-                        fills,
-                        base,
-                        // not built only when even an empty record could not pay (or the size test decides)
-                        record: fresh_built
-                            .as_ref()
-                            .map(|b| b.2 + extra as u64 / 4)
-                            .or((base.is_none()).then_some(0)),
-                        calls,
-                        idle_s,
-                        ttl_s,
-                        previous_ended_badly: last
-                            .is_some_and(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled)),
-                        continuation: context_policy::is_continuation(prompt),
-                        fresh_last_turn: last.is_some_and(|j| j.started_fresh),
-                    };
-                    let v = context_policy::decide(&signals, threshold);
-                    let adaptive = mode == context_policy::Mode::Adaptive;
-                    // a fresh start the cost model chose gets no more detail than keeps it fresh by the same rule
-                    if adaptive
-                        && v.saving.is_some()
-                        && let Some(base) = base
-                    {
-                        cap = cap.min(
-                            (4 * context_policy::record_room(fills, base, calls, cold) as usize).saturating_sub(extra),
-                        );
-                    }
-                    shadow = !adaptive;
-                    control = if adaptive { "adaptive" } else { "static" };
-                    record_est = fresh_built.as_ref().map(|b| b.2 + extra as u64 / 4);
-                    previous = last.is_some();
-                    signals_seen = Some(signals);
-                    let action = v.action;
-                    verdict = Some(v);
-                    if adaptive {
-                        action == context_policy::Action::Fresh
-                    } else {
-                        fills > threshold
+                    let compact_verdict = context_policy::decide(&compact, threshold);
+                    if compact_verdict.action == context_policy::Action::Fresh && candidate.tokens <= fills / 2 {
+                        record_est = Some(size);
+                        signals = compact;
+                        v = compact_verdict;
+                        shortened_fits = true;
+                        if adaptive {
+                            fresh_built = Some(candidate);
+                            shortened = true;
+                        }
                     }
                 }
             }
+            shadow = !adaptive;
+            control = if adaptive { "adaptive" } else { "static" };
+            previous = last.is_some();
+            signals_seen = Some(signals);
+            let action = v.action;
+            verdict = Some(v);
+            if adaptive {
+                action == context_policy::Action::Fresh
+            } else {
+                fills > threshold
+            }
         };
         // the half-size guard below applies to any fresh start, so a verdict is compared after it, like the rule's
-        let fits = fresh_built.as_ref().is_some_and(|b| b.2 * 2 <= fills);
+        let fits = shortened_fits || fresh_built.as_ref().is_some_and(|b| b.tokens * 2 <= fills);
         let proposal_fits = fresh_built.as_ref().map(|_| fits);
         let mut refused = None; // why a wanted fresh start was not picked, for the observation alone
         let picked = [want, false].into_iter().find_map(|fresh| {
             let built = if fresh {
-                fresh_built.take().or_else(|| build(true, 0))
+                fresh_built.take().or_else(|| build(true, 0, RECORD_BYTES))
             } else {
-                build(false, 0)
+                build(false, 0, RECORD_BYTES)
             };
             if fresh && built.is_none() {
                 refused = Some("no_record");
             }
             let built = built?;
-            let ok = !fresh || resume.is_none() || built.2 * 2 <= fills;
+            let ok = !fresh || resume.is_none() || built.tokens * 2 <= fills;
             if !ok {
                 refused = Some("half_size");
             }
@@ -301,15 +360,43 @@ impl Session {
         // `record_cap` (3/8 of fills less base, in tokens) and can neither undo the decision nor trip the half-size
         // guard, which the verdict and shadow lines above saw on the lean size.
         let mut picked = picked;
-        if resume.is_some()
-            && let Some((true, _, about, wrap, ..)) = picked.as_ref()
-            && cap > *wrap
+        if !shortened
+            && resume.is_some()
+            && let Some(candidate) = picked.as_ref().filter(|p| p.fresh)
+            && cap > candidate.envelope_bytes
         {
-            let lean = *about;
-            if let Some(rich) =
-                build(true, cap - wrap).filter(|r| r.2 >= lean && r.2 * 4 <= cap as u64 && r.2 * 2 <= fills)
+            let lean = candidate.tokens;
+            if let Some(rich) = build(true, cap - candidate.envelope_bytes, RECORD_BYTES)
+                .filter(|r| r.tokens >= lean && r.tokens * 4 <= cap as u64 && r.tokens * 2 <= fills)
             {
                 picked = Some(rich);
+            }
+        }
+        let file = self.jobs[id - 1].dir.join("record.md");
+        let mut write_ok = false;
+        if let Some(candidate) = &picked {
+            match fs::write(&file, &candidate.whole) {
+                Ok(()) => {
+                    write_ok = true;
+                    if shortened {
+                        notes.push(format!(
+                            "ctx {}: shortened the inline record to {}; the full record is on disk",
+                            agent.name(),
+                            fmt_k(candidate.tokens)
+                        ));
+                    }
+                }
+                Err(e) => {
+                    notes.push(format!("the whole record could not be kept: {e}"));
+                    // A fresh replacement that links to omitted details needs a readable recovery file.
+                    if candidate.fresh && candidate.needs_archive && resume.is_some() {
+                        refused = Some("record_write_failed");
+                        picked = build(false, 0, RECORD_BYTES);
+                        if let Some(candidate) = &picked {
+                            write_ok = fs::write(&file, &candidate.whole).is_ok();
+                        }
+                    }
+                }
             }
         }
         // Observed before anything of this turn is sent. A new conversation had nothing to resume, so there was no
@@ -317,7 +404,7 @@ impl Session {
         if self.observe_decisions
             && let Some(prior) = resume.clone()
         {
-            let fresh = picked.as_ref().filter(|p| p.0);
+            let fresh = picked.as_ref().filter(|p| p.fresh);
             let plan = decision_ledger::Plan {
                 repo_scope: rt::sha256_hex(self.repo.as_os_str().as_encoded_bytes()),
                 agent: agent.name(),
@@ -339,7 +426,7 @@ impl Session {
                 base,
                 signals: signals_seen,
                 record_estimate: record_est,
-                record_bytes: fresh.map(|p| (p.6 as u64, p.5.len() as u64)),
+                record_bytes: fresh.map(|p| (p.inline_bytes as u64, p.whole.len() as u64)),
                 previous,
             };
             let seen = decision_ledger::Observation::plan(&self.jobs[id - 1].dir, prior, plan);
@@ -348,7 +435,7 @@ impl Session {
         if resume.is_some()
             && let Some(v) = verdict
         {
-            let did_fresh = matches!(picked, Some((true, ..)));
+            let did_fresh = picked.as_ref().is_some_and(|p| p.fresh);
             let who = agent.name();
             if shadow {
                 // only when it would have done otherwise than the static rule did
@@ -359,15 +446,19 @@ impl Session {
                 }
             } else if v.action == context_policy::Action::Fresh && !did_fresh {
                 notes.push(format!(
-                    "ctx {who}: resume — the record is over half of {}; {}",
-                    fmt_k(fills),
+                    "ctx {who}: resume — {}; {}",
+                    match refused {
+                        Some("record_write_failed") => "the full record could not be written".to_string(),
+                        Some("no_record") => "there is no handoff record".to_string(),
+                        _ => format!("the record is over half of {}", fmt_k(fills)),
+                    },
                     v.reason
                 ));
             } else {
                 notes.push(format!("ctx {who}: {} — {}", v.action.word(), v.reason));
             }
         }
-        if matches!(picked, Some((true, ..))) {
+        if picked.as_ref().is_some_and(|p| p.fresh) {
             self.jobs[id - 1].started_fresh = true;
         }
         for note in notes {
@@ -376,12 +467,21 @@ impl Session {
         let busy = self.in_flight(id, agent);
         let heard = self.heard.entry(agent).or_default();
         match &picked {
-            Some((true, .., ids)) => *heard = ids.iter().copied().collect(),
-            Some((.., ids)) => heard.extend(ids),
+            Some(p) if p.fresh => *heard = p.ids.iter().copied().collect(),
+            Some(p) => heard.extend(&p.ids),
             None if resume.is_none() => heard.clear(), // a new conversation, with nothing to tell it
             None => {}
         }
-        let Some((fresh, text, about, _, span, whole, body, _)) = picked else {
+        let Some(Candidate {
+            fresh,
+            text,
+            tokens: about,
+            span,
+            whole,
+            inline_bytes: body,
+            ..
+        }) = picked
+        else {
             return busy.map(|busy| {
                 (
                     format!("{busy}The owner's new message:\n{prompt}"),
@@ -390,7 +490,6 @@ impl Session {
                 )
             });
         };
-        let file = self.jobs[id - 1].dir.join("record.md");
         let note = match (fresh, resume.is_some()) {
             (true, true) => format!(
                 "handoff: {} starts fresh from Ringo's record of {span} (about {} tokens) instead \
@@ -414,13 +513,6 @@ impl Session {
         let record_inline = text.len() as u64;
         let record_whole = whole.len() as u64;
         let text = format!("{text}{}The owner's new message:\n{prompt}", busy.unwrap_or_default());
-        let write_ok = match fs::write(&file, whole) {
-            Ok(()) => true,
-            Err(e) => {
-                self.jobs[id - 1].push_log(format!("the whole record could not be kept: {e}"));
-                false
-            }
-        };
         if fresh {
             self.jobs[id - 1].record_bytes = Some((record_inline, write_ok.then_some(record_whole)));
             self.told.remove(&agent); // the turns before the restart it had not heard are in the record (`carried`)
@@ -548,8 +640,13 @@ impl Session {
     /// anchor and the inline record together stay within RECORD_BYTES: the record is built within what the anchor
     /// leaves (`record_within`), so prepending it never breaks the record's own bound.
     pub(super) fn fresh_record_full(&self, agent: Agent, turns: &[&Job], cap: usize) -> (String, String, bool) {
+        self.fresh_record_within(agent, turns, cap, RECORD_BYTES)
+    }
+
+    fn fresh_record_within(&self, agent: Agent, turns: &[&Job], cap: usize, limit: usize) -> (String, String, bool) {
         let anchor = self.ground_truth_anchor(turns);
-        let limit = RECORD_BYTES - anchor.len();
+        let bounded = limit < RECORD_BYTES;
+        let limit = limit - anchor.len();
         let prepend = |text: String| {
             if anchor.is_empty() {
                 text
@@ -561,8 +658,13 @@ impl Session {
             let (rec, whole, complete) = self.record_within(turns, cap.saturating_sub(anchor.len()), limit);
             return (prepend(rec), prepend(whole), complete);
         };
-        let (lean, whole, lean_complete) = self.record_within(turns, 0, limit);
         let separator = "\n\n(Ringo restarted here; the turns since are numbered from #1 again)\n\n";
+        let older_room = if bounded && !turns.is_empty() {
+            before.len().min(limit / 3).saturating_add(separator.len())
+        } else {
+            0
+        };
+        let (lean, whole, lean_complete) = self.record_within(turns, 0, limit - older_room);
         let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
             (true, _) => b.to_string(),
             (_, true) => a.trim_end().to_string(),
@@ -570,7 +672,7 @@ impl Session {
         };
         // The turns before the restart keep the room the lean record leaves them (the owner's earlier words are
         // worth more than the later paragraphs of newer replies); the rich tier gets only what is left of the cap.
-        let kept = newest(before, limit.saturating_sub(lean.len() + separator.len()));
+        let kept = carried_excerpt(before, limit.saturating_sub(lean.len() + separator.len()));
         let reserved = anchor.len()
             + if kept.trim_end().is_empty() {
                 0
@@ -617,7 +719,7 @@ impl Session {
     /// `record_full` within `limit` inline bytes instead of RECORD_BYTES (a fresh start's anchor takes the rest).
     /// `limit` is RECORD_BYTES less an anchor of at most ANCHOR_BYTES, so every bound below keeps its slack.
     pub(super) fn record_within(&self, turns: &[&Job], cap: usize, limit: usize) -> (String, String, bool) {
-        debug_assert!((RECORD_BYTES - ANCHOR_BYTES..=RECORD_BYTES).contains(&limit));
+        debug_assert!((MIN_ADAPTIVE_RECORD_BYTES / 2 - ANCHOR_BYTES..=RECORD_BYTES).contains(&limit));
         let cut = |text: &str, n: usize| match text.char_indices().nth(n) {
             Some((at, _)) => format!("{}… (cut; the whole is in the record)", &text[..at]),
             None => text.to_string(),
@@ -646,11 +748,13 @@ impl Session {
                 Kind::Ringo { .. } => "ringo",
             };
             let said = j.title_full.trim();
-            let mut part = format!(
-                "#{} · the owner to {who}: {}\n",
-                j.id,
-                if full { said.to_string() } else { cut(said, 4000) }
-            );
+            let owner = if full {
+                said.to_string()
+            } else {
+                // In a tight record, leave room for the reply even if the request is long or multibyte.
+                record_head(&cut(said, 4000), limit / 4)
+            };
+            let mut part = format!("#{} · the owner to {who}: {owner}\n", j.id);
             let reply = j.reply();
             // an earlier turn that changed files: its big code blocks go, in the inline record only (elide_code_blocks)
             let reply = match !full && !j.changed.is_empty() && turns.last().is_some_and(|last| last.id != j.id) {
@@ -666,20 +770,12 @@ impl Session {
                 _ => format!("{who}: (stopped before it finished)\n"),
             };
             // the failed steps, each told once: five different ones, not one failure run five times
-            let mut failed: Vec<&str> = Vec::new();
-            for s in j
+            let mut failed = BTreeSet::new();
+            let picked: Vec<&str> = j
                 .steps
                 .iter()
                 .map(String::as_str)
-                .filter(|s| s.starts_with(parse::FAILED))
-            {
-                if !failed.contains(&s) {
-                    failed.push(s);
-                }
-            }
-            let picked: Vec<&str> = failed
-                .iter()
-                .copied()
+                .filter(|s| s.starts_with(parse::FAILED) && failed.insert(*s))
                 .take(5)
                 .chain(
                     j.steps
@@ -703,15 +799,14 @@ impl Session {
                 // what a step did is told by the changed files and the diff below, and its whole text stays in the
                 // job's events file — and a step run more than once is told once, with how many times the turn ran
                 // it: "(3 times)" names the step it means, where a bare "same again" read as the one before it.
-                let mut once: Vec<&str> = Vec::new();
-                for s in steps {
-                    if !once.contains(&s) {
-                        once.push(s);
-                    }
+                let mut counts = BTreeMap::new();
+                for s in &j.steps {
+                    *counts.entry(s.as_str()).or_insert(0) += 1;
                 }
-                let steps: Vec<String> = once
-                    .iter()
-                    .map(|s| match j.steps.iter().filter(|t| t.as_str() == *s).count() {
+                let steps: Vec<String> = steps
+                    .into_iter()
+                    .filter_map(|s| counts.remove(s).map(|count| (s, count)))
+                    .map(|(s, count)| match count {
                         1 => step_head(s),
                         n => format!("{} ({n} times)", step_head(s)),
                     })

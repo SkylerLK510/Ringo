@@ -849,8 +849,8 @@ threads that can be resumed:
   (bytes / 4, the exact text a fresh start would send) and `N`, the median model calls of the agent's last five read
   turns that made any (5 until it has one; Codex counts a call per new token total, Claude per message): the saving per call is `0.75 (f - B) - R`, and the thread starts fresh when that is at least `R` (the record costs
   at most half of the gross saving `0.75 (f - B)`; a start that only just pays throws the conversation away for
-  nothing) and `N` times it is at least 32,000 tokens (no margin once the idle time passes the assumed cache life: 30
-  minutes for Codex, 1 hour for Claude). Worked: f = 30k, N = 5, cold, B = 13k, R = 10k saves 12.75k - 10k = 2.75k, less
+  nothing) and `N` times it is at least 32,000 tokens. The margin drops to zero above `handoff_at` or once idle time
+  exceeds the assumed cache life (30 minutes for Codex, 1 hour for Claude). Worked: f = 30k, N = 5, cold, B = 13k, R = 10k saves 12.75k - 10k = 2.75k, less
   than R, so the thread resumes; f = 40k, N = 2, cold saves 20.25k - 10k = 10.25k, at least R, so it starts fresh, and
   warm (2 x 10.25k < 32k) it resumes; f = 56k, N = 5, warm starts fresh. When only this condition fails, the log line
   ends `: the saving does not cover twice the record`. Until a base is measured it is the size test (the guards below still come first). The
@@ -859,9 +859,11 @@ threads that can be resumed:
   the cache lives) are assumptions from the proposal, not measurements. The log says what it did: `ctx codex: fresh —
   fills 56.0k base 13.0k record 10.0k calls~5 save~111.2k idle 41m (cold)` (5 × (0.75 × 43.0k − 10.0k)). When the
   model says fresh but the half-size rule below stops it, the line says so and keeps the inputs.
-  It resumes whatever the numbers say when the previous turn failed or was stopped (`guard: previous turn stopped or
-  failed`), when the owner's message only says to go on (a phrase such as "continue", or three words or fewer), or when
-  the previous turn was itself a fresh start. A pinned `handoff_at` overrides it (`ctx claude: resume — owner handoff_at
+  At or below `handoff_at`, adaptive resumes after a failed or stopped turn, after a fresh start, or for an explicit
+  continuation such as "continue". Above that size, adaptive evaluates the handoff even in those cases. If the standard
+  inline record exceeds the savings budget, adaptive can try a shorter excerpt that keeps the opening request and
+  recent turns. The excerpt links to the full local record. If that file cannot be written, the existing thread resumes.
+  A pinned `handoff_at` overrides it (`ctx claude: resume — owner handoff_at
   96k`). The half-size rule above applies in every mode.
 - `off`: an existing thread is never started fresh automatically (a new conversation still gets the record), unless a
   pinned `handoff_at` says otherwise.
@@ -872,8 +874,8 @@ mode is part of the policy's digest; `turnrun` runs scrub `RINGO_CONTEXT` from t
 
 The decision is made once, as a read turn starts, from what the shell already holds: no model call, no timer. The bases
 and call history are kept in memory only, so after `/restart` the adaptive rule uses the size test until a fresh
-conversation measures a base. Adaptive stays opt-in until a matched evaluation shows it pays; no saving is claimed for
-it here. Each decision is also written to `decisions.jsonl` in the job's folder, which changes nothing a turn does; its
+conversation measures a base. The policy estimates savings from recorded inputs and uses no model calls to make a
+handoff. Each decision is also written to `decisions.jsonl` in the job's folder. Its
 fields and what it does not cover are in [TOKEN-USAGE.md](TOKEN-USAGE.md#handoff-decisions).
 
 Ringo's own code writes the record, from what it keeps of each turn, with no model call, and rebuilds it from the

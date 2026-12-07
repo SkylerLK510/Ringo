@@ -2270,6 +2270,29 @@ fn said(s: &mut Session, who: &str, text: &str) -> usize {
 }
 
 #[test]
+fn short_messages_after_restart_compact_oversized_claude_context() {
+    let r = repo("restart-oversized-claude");
+    let claude = fake(&root(), "restart-oversized-claude", CLAUDE_TALKS);
+    let mut s = session(&r, agent("claude"), &claude);
+    s.set_compaction(ringo_cli::context_policy::Compaction::Adaptive);
+    s.resume(
+        &[("claude".into(), "old-thread".into())],
+        &[],
+        &[(
+            "claude".into(),
+            285_000,
+            "Earlier instruction: preserve local edits.".into(),
+        )],
+    );
+
+    said(&mut s, "claude", "hello");
+    let (payload, resumed) = claude_heard(&claude);
+    assert!(!resumed);
+    assert!(payload.contains("Earlier instruction: preserve local edits."));
+    assert!(payload.ends_with("The owner's new message:\nhello"));
+}
+
+#[test]
 fn a_restart_drops_nothing_from_the_shared_conversation() {
     let r = repo("restart");
     let (codex, claude) = (

@@ -2245,7 +2245,7 @@ impl Session {
                         let pointer = format!("\n(these turns uncut: {})", file.display());
                         format!(
                             "{}{pointer}",
-                            newest(&record, RECORD_BYTES.saturating_sub(pointer.len()))
+                            conversation_record::carried_excerpt(&record, RECORD_BYTES.saturating_sub(pointer.len()))
                         )
                     }
                 };
@@ -7291,6 +7291,53 @@ mod tests {
         s.bases.insert(agent, VecDeque::from([13_000]));
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
         assert!(fresh && log.contains("ctx claude: fresh"), "{log}");
+    }
+
+    #[test]
+    fn adaptive_handoff_shortens_a_large_record_and_keeps_recovery_evidence() {
+        for writable in [true, false] {
+            let (mut s, agent) = ctx_session("claude", 40_000);
+            s.context_mode = context_policy::Mode::Adaptive;
+            s.bases.insert(agent, VecDeque::from([13_000]));
+            s.jobs[0].title_full = "Original objective in this shell".to_string();
+            s.before.insert(
+                agent,
+                format!(
+                    "#1 · the owner to claude: Original objective before restart\n{}",
+                    "older detail\n".repeat(5_000)
+                ),
+            );
+            for n in 0..24 {
+                let id = ctx_turn(&mut s, agent, Status::Done, 5);
+                s.jobs[id - 1].title_full = format!("Owner constraint {n}: {}", "目標".repeat(700));
+            }
+            let id = s
+                .new_job(Kind::Agent { agent, write: false }, "Check the result")
+                .unwrap();
+            let archive = s.jobs[id - 1].dir.join("record.md");
+            if !writable {
+                fs::create_dir(&archive).unwrap();
+            }
+            let mut resume = s.threads.get(&agent).cloned();
+            let handoff = s.handoff(id, agent, &mut resume, "Check the result");
+            if writable {
+                let (prompt, _, _) = handoff.unwrap();
+                assert!(resume.is_none());
+                assert!(prompt.len() < 41_000, "{} bytes", prompt.len());
+                assert!(prompt.contains("Original objective before restart"));
+                assert!(prompt.contains("Original objective in this shell"));
+                assert!(prompt.contains("Owner constraint 23") && prompt.contains("an earlier reply"));
+                assert!(prompt.contains("The whole record, uncut, is in"));
+                assert!(prompt.ends_with("Check the result"));
+                let whole = fs::read_to_string(archive).unwrap();
+                assert!(whole.contains("Owner constraint 0") && whole.contains("Owner constraint 23"));
+                assert!(whole.len() > prompt.len());
+            } else {
+                assert_eq!(resume.as_deref(), Some("thread-1"));
+                assert!(handoff.is_none());
+                assert_eq!(s.context.get(&agent), Some(&40_000));
+            }
+        }
     }
 
     #[test]

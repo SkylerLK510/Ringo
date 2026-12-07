@@ -121,10 +121,9 @@ impl Action {
 
 /// Names this formula, its guards and its assumed parameters in what is recorded of a decision. Raise it with any change
 /// to one of them, so rows of two policies are never pooled. A label only, not evidence for either.
-pub const REVISION: u64 = 1;
+pub const REVISION: u64 = 3;
 
-/// Assumed: the share of the carried context (fills minus the fixed base) that a fresh agent reads back in
-/// (PROPOSAL.md, not yet calibrated).
+/// Estimated share of the carried context (fills minus the fixed base) a fresh agent avoids reading back.
 const RHO_PERCENT_KEPT: u64 = 75; // 1 - RHO, with RHO = 0.25
 /// Assumed: the projected saving over a turn's calls must reach this many tokens while the cache is warm
 /// (PROPOSAL.md; a cold cache uses 0).
@@ -135,11 +134,11 @@ pub const DEFAULT_CALLS: u64 = 5;
 /// The most tokens a fresh start's record may take once the cost model has said fresh on the lean record, so that the
 /// text actually sent would still be fresh by the same rule: at most half of the gross saving `0.75 (fills - base)`
 /// (the saving then covers twice the record) and at most the gross saving less `ceil(margin / N)` (N times the saving
-/// still meets the margin; no margin when cold). A record within it keeps every condition of `decide` true.
-pub fn record_room(fills: u64, base: u64, calls: Option<u64>, cold: bool) -> u64 {
+/// still meets the margin). The margin is zero for cold caches or fills above the handoff threshold.
+pub fn record_room(fills: u64, base: u64, calls: Option<u64>, without_margin: bool) -> u64 {
     let gross = fills.saturating_sub(base) * RHO_PERCENT_KEPT / 100;
     let n = calls.unwrap_or(DEFAULT_CALLS).max(1);
-    let margin = if cold { 0 } else { MARGIN };
+    let margin = if without_margin { 0 } else { MARGIN };
     (gross / 2).min(gross.saturating_sub(margin.div_ceil(n)))
 }
 
@@ -171,7 +170,7 @@ pub struct Signals {
     /// The agent's fixed base (median of the last 3 measurements); None = unmeasured.
     pub base: Option<u64>,
     /// About = record text bytes / 4: the exact text the fresh start would send.
-    /// None when the record was not built because even an empty one could not pay (`could_start_fresh`).
+    /// None when the record estimate was unnecessary for the decision.
     pub record: Option<u64>,
     /// Median `calls` of the agent's last <= 5 finished read turns in this lane.
     pub calls: Option<u64>,
@@ -195,6 +194,29 @@ pub struct Verdict {
     pub saving: Option<i64>,
 }
 
+impl Signals {
+    pub fn continuity_guard(&self, threshold: u64) -> Option<&'static str> {
+        if self.fills > threshold {
+            return None;
+        }
+        if self.previous_ended_badly {
+            return Some("previous turn stopped or failed");
+        }
+        if self.continuation {
+            return Some("owner continues");
+        }
+        self.fresh_last_turn.then_some("fresh start last turn")
+    }
+
+    pub fn cold(&self) -> bool {
+        self.idle_s.is_some_and(|idle| idle > self.ttl_s)
+    }
+
+    pub fn without_margin(&self, threshold: u64) -> bool {
+        self.cold() || self.fills > threshold
+    }
+}
+
 fn fmt_signed_k(n: i64) -> String {
     if n < 0 {
         format!("-{}", fmt_k(n.unsigned_abs()))
@@ -209,16 +231,10 @@ pub fn decide(s: &Signals, fallback_threshold: u64) -> Verdict {
         reason: format!("guard: {why}"),
         saving: None,
     };
-    if s.previous_ended_badly {
-        return guard("previous turn stopped or failed");
+    if let Some(why) = s.continuity_guard(fallback_threshold) {
+        return guard(why);
     }
-    if s.continuation {
-        return guard("owner continues");
-    }
-    if s.fresh_last_turn {
-        return guard("fresh start last turn");
-    }
-    let cold = s.idle_s.is_some_and(|i| i > s.ttl_s);
+    let cold = s.cold();
     let idle_note = |cold: bool| match s.idle_s {
         Some(i) => format!(" idle {}m ({})", i / 60, if cold { "cold" } else { "warm" }),
         None => String::new(),
@@ -260,7 +276,11 @@ pub fn decide(s: &Signals, fallback_threshold: u64) -> Verdict {
     };
     // s = (1 - RHO) * (fills - base) - record, in whole tokens
     let saving = (s.fills.saturating_sub(base) * RHO_PERCENT_KEPT / 100) as i64 - record as i64;
-    let margin = if cold { 0 } else { MARGIN };
+    let margin = if s.without_margin(fallback_threshold) {
+        0
+    } else {
+        MARGIN
+    };
     let pays = saving > 0 && (n as i128) * (saving as i128) >= margin as i128;
     // The record must cost at most half of the gross saving (`saving` is net of it): a start that barely pays,
     // with a record as large as what it saves, throws a conversation away for nothing.
@@ -299,7 +319,7 @@ const CONTINUATIONS: [&str; 11] = [
     "continue please",
 ];
 
-/// Whether the owner's message only says to go on: an exact phrase, or at most 3 words (image markers are not words).
+/// Whether the owner's message explicitly asks to go on, after removing image markers.
 pub fn is_continuation(prompt: &str) -> bool {
     let mut text = String::new();
     let mut rest = prompt;
@@ -317,7 +337,7 @@ pub fn is_continuation(prompt: &str) -> bool {
     text.push_str(rest);
     let lower = text.trim().to_lowercase();
     let lower = lower.trim_end_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace());
-    CONTINUATIONS.contains(&lower) || lower.split_whitespace().count() <= 3
+    CONTINUATIONS.contains(&lower)
 }
 
 #[cfg(test)]
@@ -349,7 +369,7 @@ mod tests {
         );
         // f=30k, N=5, cold-or-warm: saves 12.75k - 10k = 2.75k, which does not cover the 10k record
         assert_eq!(decide(&warm(30_000, 5), 48_000).action, Action::Resume);
-        assert_eq!(decide(&warm(60_000, 1), 48_000).action, Action::Resume);
+        assert_eq!(decide(&warm(60_000, 1), 160_000).action, Action::Resume);
         let cold = Signals {
             idle_s: Some(41 * 60),
             ..warm(30_000, 5)
@@ -505,7 +525,7 @@ mod tests {
                     calls: Some(0),
                     ..warm(60_000, 5)
                 },
-                48_000
+                160_000
             )
             .action,
             Action::Resume
@@ -538,10 +558,43 @@ mod tests {
                 "guard: fresh start last turn",
             ),
         ] {
-            let v = decide(&s, 48_000);
+            let v = decide(&s, 160_000);
             assert_eq!((v.action, v.reason.as_str(), v.saving), (Action::Resume, why, None));
         }
-        assert_eq!(decide(&big, 48_000).action, Action::Fresh);
+        assert_eq!(decide(&big, 160_000).action, Action::Fresh);
+    }
+
+    #[test]
+    fn an_oversized_thread_runs_the_policy_even_for_an_explicit_continuation() {
+        let s = Signals {
+            continuation: true,
+            base: None,
+            record: Some(3_673),
+            calls: None,
+            idle_s: None,
+            ..warm(285_324, 1)
+        };
+        assert_eq!(decide(&s, 160_000).action, Action::Fresh);
+        assert_eq!(decide(&s, s.fills).action, Action::Resume);
+    }
+
+    #[test]
+    fn oversized_threads_recover_after_a_large_failed_or_fresh_turn() {
+        let s = Signals {
+            previous_ended_badly: true,
+            fresh_last_turn: true,
+            continuation: true,
+            ..warm(53_000, 1)
+        };
+        // At the threshold continuity wins; above it the per-call saving covers the record,
+        // even though a single call falls short of the warm-cache margin.
+        assert_eq!(decide(&s, 53_000).action, Action::Resume);
+        assert_eq!(decide(&s, 52_999).action, Action::Fresh);
+        let oversized_record = Signals {
+            record: Some(16_000),
+            ..s
+        };
+        assert_eq!(decide(&oversized_record, 52_999).action, Action::Resume);
     }
 
     #[test]
@@ -570,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn continuations_are_phrases_or_at_most_three_words() {
+    fn only_explicit_continuation_phrases_are_guarded() {
         for yes in [
             "continue",
             "Continue.",
@@ -584,13 +637,15 @@ mod tests {
             "carry on",
             "please continue",
             "continue please",
-            "do it now",
-            "[image:/tmp/a.png] [image:/tmp/b.png] yes please",
-            "[image:/tmp/a.png] look",
+            "[image:/tmp/a.png] [image:/tmp/b.png] yes",
         ] {
             assert!(is_continuation(yes), "{yes}");
         }
         for no in [
+            "hello",
+            "review this",
+            "run the tests",
+            "[image:/tmp/a.png] look",
             "fix the failing tests",
             "please continue with the parser rewrite",
             "what does this do?",
