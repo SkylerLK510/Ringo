@@ -385,6 +385,13 @@ mod tests {
             &[],
             &["supabase".into()]
         ));
+        // Regression for #125: empty configured list must NOT match custom MCP names —
+        // steer used to pass `&[]` and reject the same text launch_agent would accept.
+        assert!(!names_connector_smart(
+            "query supabase for active users",
+            &[],
+            &[]
+        ));
     }
 
     #[test]

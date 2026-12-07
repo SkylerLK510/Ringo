@@ -681,6 +681,9 @@ const CODEX_CONNECTOR_NOTE: &str = "\n\n(Ringo: this reaches a connector. Ask fo
     service's side: the owner's own items unless the message says otherwise, only the dates and fields needed.)";
 
 /// Whether a task names a service only the owner's connectors reach. An identifier (`email_parser`) is one word.
+///
+/// Free-function helpers do not see session-configured MCP names — use
+/// `base_prompt::names_connector_smart(..., &session.configured_mcps)` (as `steer` / `launch_agent` do).
 pub fn names_connector(task: &str) -> bool {
     names_connector_allowed(task, &[])
 }
@@ -2156,7 +2159,11 @@ impl Session {
             return false;
         };
         // a line that names a connector needs a turn started with them
-        if names_connector(text) && !job.connectors {
+        // Use the same configured MCP list as launch_agent — empty `&[]` made steer reject
+        // prompts that a fresh turn would have mounted connectors for (#125 gap).
+        if base_prompt::names_connector_smart(text, &self.paused_connectors, &self.configured_mcps)
+            && !job.connectors
+        {
             return false;
         }
         let Ok(content) = images::content(agent.spec().adapter, text, text) else {
