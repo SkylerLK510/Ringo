@@ -121,25 +121,26 @@ impl Action {
 
 /// Names this formula, its guards and its assumed parameters in what is recorded of a decision. Raise it with any change
 /// to one of them, so rows of two policies are never pooled. A label only, not evidence for either.
-pub const REVISION: u64 = 3;
+pub const REVISION: u64 = 4;
 
 /// Estimated share of the carried context (fills minus the fixed base) a fresh agent avoids reading back.
 const RHO_PERCENT_KEPT: u64 = 75; // 1 - RHO, with RHO = 0.25
-/// Assumed: the projected saving over a turn's calls must reach this many tokens while the cache is warm
-/// (PROPOSAL.md; a cold cache uses 0).
-pub const MARGIN: u64 = 32_000;
-/// Calls per turn assumed when the agent has no finished read turn here yet (the measured median in PROPOSAL.md).
-pub const DEFAULT_CALLS: u64 = 5;
+/// Assumed: while the cache is warm, a fresh start must save at least this many tokens on every later call (a cold
+/// cache, or fills above the handoff threshold, use 0). A fixed bar, not a forecast: the saving lasts on each later
+/// call of the conversation, not only the next turn's, and how many calls the next turn makes cannot be known before
+/// it runs (in the 2026-12-08 pilot, the median of recent turns said 8 for a turn of 1 call and 3 for one of 9).
+/// 6,400 is PROPOSAL.md's 32,000-token margin over its measured median of 5 calls a turn, so the rule decides as
+/// revision 3 did whenever that one assumed the median.
+pub const MIN_SAVING_PER_CALL: u64 = 6_400;
 
 /// The most tokens a fresh start's record may take once the cost model has said fresh on the lean record, so that the
 /// text actually sent would still be fresh by the same rule: at most half of the gross saving `0.75 (fills - base)`
-/// (the saving then covers twice the record) and at most the gross saving less `ceil(margin / N)` (N times the saving
-/// still meets the margin). The margin is zero for cold caches or fills above the handoff threshold.
-pub fn record_room(fills: u64, base: u64, calls: Option<u64>, without_margin: bool) -> u64 {
+/// (the saving then covers twice the record) and at most the gross saving less the per-call bar (the saving still
+/// meets it). The bar is zero for cold caches or fills above the handoff threshold.
+pub fn record_room(fills: u64, base: u64, without_margin: bool) -> u64 {
     let gross = fills.saturating_sub(base) * RHO_PERCENT_KEPT / 100;
-    let n = calls.unwrap_or(DEFAULT_CALLS).max(1);
-    let margin = if without_margin { 0 } else { MARGIN };
-    (gross / 2).min(gross.saturating_sub(margin.div_ceil(n)))
+    let bar = if without_margin { 0 } else { MIN_SAVING_PER_CALL };
+    (gross / 2).min(gross.saturating_sub(bar))
 }
 
 /// Minimum carried tokens above the fixed base before idle compaction triggers on a cold cache.
@@ -147,7 +148,7 @@ pub const IDLE_COMPACT_MIN_CARRY: u64 = 12_000;
 
 /// Whether the cost model (or idle compaction) could say fresh at all, with an empty record (its best case):
 /// when not, the record need not be built to know the answer is resume.
-pub fn could_start_fresh(fills: u64, base: Option<u64>, calls: Option<u64>, cold: bool) -> bool {
+pub fn could_start_fresh(fills: u64, base: Option<u64>, cold: bool) -> bool {
     if cold && base.is_none() && fills > IDLE_COMPACT_MIN_CARRY * 2 {
         return true;
     }
@@ -156,7 +157,7 @@ pub fn could_start_fresh(fills: u64, base: Option<u64>, calls: Option<u64>, cold
         return true;
     }
     let best = fills.saturating_sub(base) * RHO_PERCENT_KEPT / 100;
-    best > 0 && (cold || calls.unwrap_or(DEFAULT_CALLS).max(1) * best >= MARGIN)
+    best > 0 && (cold || best >= MIN_SAVING_PER_CALL)
 }
 /// Assumed prompt-cache lifetime of a Claude subscription turn, in seconds.
 pub const CLAUDE_TTL_S: u64 = 3600;
@@ -172,8 +173,6 @@ pub struct Signals {
     /// About = record text bytes / 4: the exact text the fresh start would send.
     /// None when the record estimate was unnecessary for the decision.
     pub record: Option<u64>,
-    /// Median `calls` of the agent's last <= 5 finished read turns in this lane.
-    pub calls: Option<u64>,
     /// Seconds since the agent's previous read turn ended.
     pub idle_s: Option<u64>,
     pub ttl_s: u64,
@@ -260,14 +259,13 @@ pub fn decide(s: &Signals, fallback_threshold: u64) -> Verdict {
             saving: None,
         };
     };
-    let n = s.calls.unwrap_or(DEFAULT_CALLS).max(1);
     let Some(record) = s.record else {
         // not built: a fresh start could not pay even with an empty record, so no record size or saving is claimed
         return Verdict {
             action: Action::Resume,
             saving: None,
             reason: format!(
-                "fills {} base {} calls~{n}: cannot pay even with an empty record{}",
+                "fills {} base {}: cannot pay even with an empty record{}",
                 fmt_k(s.fills),
                 fmt_k(base),
                 idle_note(cold)
@@ -276,12 +274,12 @@ pub fn decide(s: &Signals, fallback_threshold: u64) -> Verdict {
     };
     // s = (1 - RHO) * (fills - base) - record, in whole tokens
     let saving = (s.fills.saturating_sub(base) * RHO_PERCENT_KEPT / 100) as i64 - record as i64;
-    let margin = if s.without_margin(fallback_threshold) {
+    let bar = if s.without_margin(fallback_threshold) {
         0
     } else {
-        MARGIN
+        MIN_SAVING_PER_CALL as i64
     };
-    let pays = saving > 0 && (n as i128) * (saving as i128) >= margin as i128;
+    let pays = saving > 0 && saving >= bar;
     // The record must cost at most half of the gross saving (`saving` is net of it): a start that barely pays,
     // with a record as large as what it saves, throws a conversation away for nothing.
     let covers = saving >= record as i64;
@@ -295,11 +293,11 @@ pub fn decide(s: &Signals, fallback_threshold: u64) -> Verdict {
     Verdict {
         action: if fresh { Action::Fresh } else { Action::Resume },
         reason: format!(
-            "fills {} base {} record {} calls~{n} save~{}{idle}{why}",
+            "fills {} base {} record {} save~{}/call{idle}{why}",
             fmt_k(s.fills),
             fmt_k(base),
             fmt_k(record),
-            fmt_signed_k(saving.saturating_mul(n as i64))
+            fmt_signed_k(saving)
         ),
         saving: Some(saving),
     }
@@ -344,12 +342,11 @@ pub fn is_continuation(prompt: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn warm(fills: u64, calls: u64) -> Signals {
+    fn warm(fills: u64) -> Signals {
         Signals {
             fills,
             base: Some(13_000),
             record: Some(10_000),
-            calls: Some(calls),
             idle_s: Some(60),
             ttl_s: CODEX_TTL_S,
             previous_ended_badly: false,
@@ -360,19 +357,31 @@ mod tests {
 
     #[test]
     fn the_worked_examples_decide_as_the_proposal_says() {
-        let v = decide(&warm(56_000, 5), 48_000);
+        let v = decide(&warm(56_000), 48_000);
         assert_eq!((v.action, v.saving), (Action::Fresh, Some(22_250)));
         assert!(
-            v.reason.contains("calls~5") && v.reason.contains("save~111.2k") && v.reason.contains("(warm)"),
+            v.reason.contains("save~22.2k/call") && v.reason.contains("(warm)") && !v.reason.contains("calls~"),
             "{}",
             v.reason
         );
-        // f=30k, N=5, cold-or-warm: saves 12.75k - 10k = 2.75k, which does not cover the 10k record
-        assert_eq!(decide(&warm(30_000, 5), 48_000).action, Action::Resume);
-        assert_eq!(decide(&warm(60_000, 1), 160_000).action, Action::Resume);
+        // f=30k, cold-or-warm: saves 12.75k - 10k = 2.75k a call, which does not cover the 10k record
+        assert_eq!(decide(&warm(30_000), 48_000).action, Action::Resume);
+        // f=23k, record 2k: 7.5k - 2k = 5.5k a call covers the record but is under the 6.4k bar while warm
+        let small = Signals {
+            record: Some(2_000),
+            ..warm(23_000)
+        };
+        let v = decide(&small, 160_000);
+        assert_eq!((v.action, v.saving), (Action::Resume, Some(5_500)));
+        assert!(!v.reason.contains("does not cover"), "{}", v.reason);
+        let small_cold = Signals {
+            idle_s: Some(2 * 3600),
+            ..small
+        };
+        assert_eq!(decide(&small_cold, 160_000).action, Action::Fresh, "cold: no bar");
         let cold = Signals {
             idle_s: Some(41 * 60),
-            ..warm(30_000, 5)
+            ..warm(30_000)
         };
         let v = decide(&cold, 48_000);
         assert_eq!(
@@ -383,7 +392,7 @@ mod tests {
         assert!(v.reason.contains("idle 41m (cold)"), "{}", v.reason);
         let cold = Signals {
             idle_s: Some(41 * 60),
-            ..warm(56_000, 1)
+            ..warm(56_000)
         };
         let v = decide(&cold, 48_000);
         assert_eq!(v.action, Action::Fresh);
@@ -392,32 +401,35 @@ mod tests {
 
     #[test]
     fn a_record_within_the_room_stays_fresh_by_the_same_rule() {
-        // Ringo review: f 50k, B 13k, N 2, warm: half the gross saving (13,875) would leave 2 x 13,875 < 32k
-        assert_eq!(record_room(50_000, 13_000, Some(2), false), 27_750 - 16_000);
+        // f 50k, B 13k: half the gross saving (13,875) still leaves 13,875 a call, over the 6.4k bar
+        assert_eq!(record_room(50_000, 13_000, false), 13_875);
+        assert_eq!(record_room(50_000, 13_000, true), 13_875, "cold: no bar");
+        // f 28k: gross 11,250; half of it would leave 5,625 a call, under the bar, so the room is 11,250 - 6,400
         assert_eq!(
-            record_room(50_000, 13_000, Some(5), false),
-            13_875,
-            "the margin binds less with more calls"
+            record_room(28_000, 13_000, false),
+            4_850,
+            "the bar binds on a small saving"
         );
-        assert_eq!(record_room(50_000, 13_000, Some(2), true), 13_875, "cold: no margin");
+        assert_eq!(record_room(28_000, 13_000, true), 5_625);
         assert_eq!(
-            record_room(30_000, 13_000, Some(1), false),
+            record_room(21_000, 13_000, false),
             0,
             "a start that only pays with no record gets none"
         );
-        for (f, n, cold) in [
-            (50_000, 2, false),
-            (48_000, 5, false),
-            (90_000, 1, false),
-            (40_000, 2, true),
-            (64_000, 3, false),
+        for (f, cold) in [
+            (50_000, false),
+            (48_000, false),
+            (90_000, false),
+            (40_000, true),
+            (64_000, false),
+            (28_000, false),
+            (22_000, false),
         ] {
-            let room = record_room(f, 13_000, Some(n), cold);
+            let room = record_room(f, 13_000, cold);
             let lean = Signals {
                 record: Some(0),
-                calls: Some(n),
                 idle_s: Some(if cold { 7_200 } else { 60 }),
-                ..warm(f, n)
+                ..warm(f)
             };
             if decide(&lean, 48_000).action == Action::Fresh && room > 0 {
                 let rich = Signals {
@@ -427,7 +439,7 @@ mod tests {
                 assert_eq!(
                     decide(&rich, 48_000).action,
                     Action::Fresh,
-                    "f {f} n {n} cold {cold} room {room}"
+                    "f {f} cold {cold} room {room}"
                 );
             }
         }
@@ -435,24 +447,21 @@ mod tests {
 
     #[test]
     fn the_saving_must_cover_twice_the_record() {
-        // f=40k N=2 cold: 20.25k gross - 10k = 10.25k >= 10k (margin 0, cold) -> fresh
-        let cold = |fills, calls| Signals {
+        // f=40k cold: 20.25k gross - 10k = 10.25k >= 10k (no bar, cold) -> fresh
+        let cold = |fills| Signals {
             idle_s: Some(41 * 60),
-            ..warm(fills, calls)
+            ..warm(fills)
         };
-        let v = decide(&cold(40_000, 2), 48_000);
+        let v = decide(&cold(40_000), 48_000);
         assert_eq!((v.action, v.saving), (Action::Fresh, Some(10_250)));
         assert!(!v.reason.contains("does not cover"), "{}", v.reason);
-        // the same warm: 2 x 10.25k < 32k -> resume, for the old reason (the margin), not the new one
-        let v = decide(&warm(40_000, 2), 48_000);
-        assert_eq!(v.action, Action::Resume);
-        assert!(!v.reason.contains("does not cover"), "{}", v.reason);
-        // f=30k N=5 cold: the saving is positive and pays cold, but is 2.75k against a 10k record
-        let v = decide(&cold(30_000, 5), 48_000);
+        // the same warm: 10.25k a call also clears the 6.4k bar
+        assert_eq!(decide(&warm(40_000), 48_000).action, Action::Fresh);
+        // f=30k cold: the saving is positive and pays cold, but is 2.75k against a 10k record
+        let v = decide(&cold(30_000), 48_000);
         assert_eq!(v.action, Action::Resume);
         assert!(
-            v.reason
-                .contains("fills 30.0k base 13.0k record 10.0k calls~5 save~13.8k"),
+            v.reason.contains("fills 30.0k base 13.0k record 10.0k save~2.8k/call"),
             "{}",
             v.reason
         );
@@ -464,7 +473,7 @@ mod tests {
         // exactly twice is enough; a byte less is not
         let at = |record| Signals {
             record: Some(record),
-            ..cold(40_000, 1)
+            ..cold(40_000)
         };
         assert_eq!(decide(&at(10_125), 48_000).action, Action::Fresh); // 20_250 - 10_125 = 10_125
         assert_eq!(decide(&at(10_126), 48_000).action, Action::Resume);
@@ -473,7 +482,7 @@ mod tests {
             decide(
                 &Signals {
                     record: Some(0),
-                    ..cold(40_000, 1)
+                    ..cold(40_000)
                 },
                 48_000
             )
@@ -486,7 +495,7 @@ mod tests {
     fn a_saving_that_is_not_positive_never_starts_fresh() {
         let cold = Signals {
             idle_s: Some(99_999),
-            ..warm(20_000, 40)
+            ..warm(20_000)
         };
         let v = decide(&cold, 48_000); // (7k * 3 / 4) - 10k < 0
         assert_eq!(v.action, Action::Resume);
@@ -496,7 +505,7 @@ mod tests {
             decide(
                 &Signals {
                     fills: 5_000,
-                    ..warm(0, 5)
+                    ..warm(0)
                 },
                 48_000
             )
@@ -506,35 +515,56 @@ mod tests {
     }
 
     #[test]
-    fn missing_calls_assume_the_default_and_idle_unknown_is_warm() {
+    fn idle_unknown_is_warm() {
         let s = Signals {
-            calls: None,
             idle_s: None,
-            ..warm(56_000, 5)
+            ..warm(56_000)
         };
         let v = decide(&s, 48_000);
         assert_eq!(v.action, Action::Fresh);
-        assert!(
-            v.reason.contains("calls~5") && !v.reason.contains("idle"),
-            "{}",
-            v.reason
-        );
+        assert!(!v.reason.contains("idle"), "{}", v.reason);
+        let s = Signals {
+            idle_s: None,
+            record: Some(2_000),
+            ..warm(23_000)
+        };
         assert_eq!(
-            decide(
-                &Signals {
-                    calls: Some(0),
-                    ..warm(60_000, 5)
-                },
-                160_000
-            )
-            .action,
-            Action::Resume
-        ); // 0 counts as 1
+            decide(&s, 160_000).action,
+            Action::Resume,
+            "under the bar, as when warm"
+        );
+    }
+
+    #[test]
+    fn the_pilot_decisions_hold_without_a_call_forecast() {
+        // ringo-bench 2026-12-08, adaptive run 2 (claude-opus-5-5), from its decisions.jsonl: revision 3 forecast 8
+        // calls before turns 2 and 5 (they took 1 and 6) and 3 before turn 4 (it took 9). The measured inputs alone
+        // decide the same, with the same savings.
+        let turn = |fills, base, record| Signals {
+            fills,
+            base: Some(base),
+            record,
+            idle_s: Some(0),
+            ttl_s: CLAUDE_TTL_S,
+            previous_ended_badly: false,
+            continuation: false,
+            fresh_last_turn: false,
+        };
+        let v = decide(&turn(29_336, 9_095, Some(947)), 160_000);
+        assert_eq!((v.action, v.saving), (Action::Fresh, Some(14_233)), "turn 2");
+        assert!(
+            !could_start_fresh(12_136, Some(9_703), false),
+            "turn 4: 1.8k a call at best"
+        );
+        let v = decide(&turn(12_136, 9_703, None), 160_000);
+        assert_eq!((v.action, v.saving), (Action::Resume, None), "turn 4");
+        let v = decide(&turn(34_197, 9_703, Some(5_266)), 160_000);
+        assert_eq!((v.action, v.saving), (Action::Fresh, Some(13_104)), "turn 5");
     }
 
     #[test]
     fn each_guard_resumes_with_its_reason() {
-        let big = warm(120_000, 5);
+        let big = warm(120_000);
         for (s, why) in [
             (
                 Signals {
@@ -570,9 +600,8 @@ mod tests {
             continuation: true,
             base: None,
             record: Some(3_673),
-            calls: None,
             idle_s: None,
-            ..warm(285_324, 1)
+            ..warm(285_324)
         };
         assert_eq!(decide(&s, 160_000).action, Action::Fresh);
         assert_eq!(decide(&s, s.fills).action, Action::Resume);
@@ -584,10 +613,9 @@ mod tests {
             previous_ended_badly: true,
             fresh_last_turn: true,
             continuation: true,
-            ..warm(53_000, 1)
+            ..warm(53_000)
         };
-        // At the threshold continuity wins; above it the per-call saving covers the record,
-        // even though a single call falls short of the warm-cache margin.
+        // At the threshold continuity wins; above it the saving covers the record (and the bar is off).
         assert_eq!(decide(&s, 53_000).action, Action::Resume);
         assert_eq!(decide(&s, 52_999).action, Action::Fresh);
         let oversized_record = Signals {
@@ -601,7 +629,7 @@ mod tests {
     fn an_unmeasured_base_falls_back_to_the_static_threshold() {
         let s = Signals {
             base: None,
-            ..warm(50_000, 5)
+            ..warm(50_000)
         };
         let v = decide(&s, 48_000);
         assert_eq!(
@@ -699,6 +727,10 @@ mod tests {
         assert_eq!(Compaction::handoff_at(200_000), crate::HANDOFF_AT);
         assert_eq!(Compaction::handoff_at(350_007), 280_005);
         assert_eq!(Compaction::handoff_at(1_000_000), 800_000);
+        // The pilot's 100k override was below the shell's supported range. The smallest supported window leaves
+        // 40k between Ringo's handoff threshold and the window limit.
+        assert_eq!(Compaction::MIN - Compaction::handoff_at(Compaction::MIN), 40_000);
+        assert!(Compaction::parse("100k").is_err());
     }
 
     #[test]
@@ -718,7 +750,7 @@ mod tests {
         let cold_unmeasured = Signals {
             base: None,
             idle_s: Some(45 * 60),
-            ..warm(36_000, 2)
+            ..warm(36_000)
         };
         let v = decide(&cold_unmeasured, 160_000);
         assert_eq!(v.action, Action::Fresh);
@@ -726,7 +758,7 @@ mod tests {
         let warm_unmeasured = Signals {
             base: None,
             idle_s: Some(60),
-            ..warm(36_000, 2)
+            ..warm(36_000)
         };
         assert_eq!(decide(&warm_unmeasured, 160_000).action, Action::Resume);
     }
@@ -734,34 +766,30 @@ mod tests {
     #[test]
     fn the_record_is_needed_only_when_the_cost_model_could_say_fresh() {
         assert!(
-            !could_start_fresh(60_000, None, Some(5), false),
+            !could_start_fresh(60_000, None, false),
             "no base: the size test, no record needed"
         );
+        assert!(!could_start_fresh(13_000, Some(13_000), true), "nothing to save");
         assert!(
-            !could_start_fresh(13_000, Some(13_000), Some(50), true),
-            "nothing to save"
+            !could_start_fresh(20_000, Some(13_000), false),
+            "5.25k a call is under the 6.4k bar even with no record"
         );
         assert!(
-            !could_start_fresh(20_000, Some(13_000), Some(5), false),
-            "5 x 5.25k < 32k even with no record"
-        );
-        assert!(
-            could_start_fresh(20_000, Some(13_000), Some(5), true),
+            could_start_fresh(20_000, Some(13_000), true),
             "cold: any positive saving"
         );
         assert!(
-            could_start_fresh(56_000, Some(13_000), None, false),
-            "the default 5 calls"
+            could_start_fresh(56_000, Some(13_000), false),
+            "32.25k a call clears the bar"
         );
     }
 
     #[test]
     fn an_unbuilt_record_claims_no_size_or_saving() {
         let s = Signals {
-            fills: 30_000,
+            fills: 20_000,
             base: Some(13_000),
             record: None,
-            calls: Some(1),
             idle_s: Some(60),
             ttl_s: CODEX_TTL_S,
             previous_ended_badly: false,

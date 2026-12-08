@@ -1150,10 +1150,9 @@ fn fmt_until(secs: u64) -> String {
 /// How old the side panel's plan gauges may get before a turn's end reads them again.
 const LIMITS_FRESH: Duration = Duration::from_secs(600);
 
-/// The side panel's turn gauge: eight cells of the context the agent fills now against the size past which its next
-/// turn starts fresh (`ctx` of `limit`), or of the turn's fresh tokens at 12,500 a cell when no context is measured;
-/// whether it warns; its label; and the line under it, which tells only what the label does not (fresh tokens apart
-/// from cache reads, so a turn re-reading its cached context a call does not look like 100k of new tokens).
+/// The side panel's turn gauge: eight cells of the context the agent fills now against its model's window as its CLI
+/// reports it. With no reported window, use the handoff threshold. With no context measurement, use the turn's
+/// fresh tokens at 12,500 a cell. The line below the gauge distinguishes fresh tokens from cache reads.
 fn turn_gauge(fresh: u64, cached: u64, ctx: u64, limit: u64) -> (usize, bool, String, Option<String>) {
     let measured = ctx > 0 && limit > 0;
     let (cells, warn, label) = if measured {
@@ -6980,8 +6979,11 @@ impl App {
                 + job.live.output;
             let cached = job.tokens.cache_read + job.live.cache_read;
             let (ctx, limit) = match job.kind {
-                Kind::Agent { agent, .. } => self.s.context_fill(agent),
-                Kind::Ringo { .. } => (0, 0),
+                Kind::Agent { agent, write: false } => {
+                    let (ctx, threshold) = self.s.context_fill(agent);
+                    (ctx, self.s.context_window(agent).unwrap_or(threshold))
+                }
+                _ => (0, 0),
             };
             let (cells, warn, label, breakdown) = turn_gauge(fresh, cached, ctx, limit);
             let gauge = format!("{}{}", "▰".repeat(cells), "▱".repeat(8 - cells));

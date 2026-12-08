@@ -283,16 +283,6 @@ impl Session {
                 .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
                 .collect();
             let last = mine.last();
-            // a turn that made no call (it failed first) says nothing about how long turns run
-            let mut calls: Vec<u64> = mine
-                .iter()
-                .rev()
-                .filter(|j| j.calls > 0)
-                .take(5)
-                .map(|j| j.calls as u64)
-                .collect();
-            calls.sort_unstable();
-            let calls = calls.get(calls.len() / 2).copied();
             let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
             let ttl_s = if agent.spec().adapter == Adapter::Claude {
                 context_policy::CLAUDE_TTL_S
@@ -303,7 +293,6 @@ impl Session {
                 fills,
                 base,
                 record: base.is_none().then_some(0),
-                calls,
                 idle_s,
                 ttl_s,
                 previous_ended_badly: last.is_some_and(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled)),
@@ -313,7 +302,7 @@ impl Session {
             // Rendering includes a git diff, so skip it when continuity or the economics already say resume.
             if fills > threshold
                 || (signals.continuity_guard(threshold).is_none()
-                    && context_policy::could_start_fresh(fills, base, calls, signals.cold()))
+                    && context_policy::could_start_fresh(fills, base, signals.cold()))
             {
                 fresh_built = build(true, 0, RECORD_BYTES);
             }
@@ -336,7 +325,7 @@ impl Session {
             let mut v = context_policy::decide(&signals, threshold);
             let adaptive = mode == context_policy::Mode::Adaptive;
             let adaptive_cap = if let Some(base) = base.filter(|_| v.saving.is_some()) {
-                let room = context_policy::record_room(fills, base, calls, signals.without_margin(threshold));
+                let room = context_policy::record_room(fills, base, signals.without_margin(threshold));
                 cap.min(room.saturating_sub(extra_tokens).saturating_mul(4) as usize)
             } else {
                 cap

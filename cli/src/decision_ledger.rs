@@ -118,7 +118,6 @@ impl Observation {
             "signals": {
                 "context_fill": plan.context_fill, "threshold": plan.threshold, "base_est": plan.base,
                 "record_est": plan.record_estimate,
-                "calls_est": s.and_then(|s| s.calls),
                 "idle_s": s.and_then(|s| s.idle_s),
                 "cache_ttl_assumed_s": s.map(|s| s.ttl_s),
                 "continuation": s.map(|s| s.continuation),
@@ -381,7 +380,6 @@ mod tests {
             "context_fill",
             "base_est",
             "record_est",
-            "calls_est",
             "idle_s",
             "cache_ttl_assumed_s",
             "continuation",
@@ -398,7 +396,6 @@ mod tests {
             fills: 9,
             base: None,
             record: Some(0),
-            calls: None,
             idle_s: None,
             ttl_s: 1800,
             previous_ended_badly: false,
