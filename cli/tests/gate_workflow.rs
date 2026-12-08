@@ -15,7 +15,8 @@ use std::process::{Command, Stdio};
 const DRIVER: &str = r#"
 import json, struct, sys, difflib
 from pathlib import Path
-sys.path.insert(0, sys.argv[1])
+from os.path import join
+sys.path[:0] = [join(sys.argv[1], 'src'), sys.argv[1]]
 import workflow, harness
 
 

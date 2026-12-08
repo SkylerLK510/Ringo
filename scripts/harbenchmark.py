@@ -12,7 +12,9 @@ from pathlib import Path
 import sys
 
 VERSION = '0.1'
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent.parent
+if str(HERE / 'src') not in sys.path:
+    sys.path.insert(0, str(HERE / 'src'))
 
 
 def case(cid, track, task, shape, expected=None, syntax=False):

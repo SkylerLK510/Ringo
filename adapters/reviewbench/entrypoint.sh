@@ -22,7 +22,7 @@ if [ -n "$model" ]; then
     echo "ringo-adapter: RB_CONFIG_MODEL works only with RB_CONFIG_BACKEND=claude; for $backend set the model in a claude:/codex: command" >&2
     exit 2
   fi
-  spec="claude:$(PYTHONPATH="$ringo" python3 -c 'import shlex, sys, backends, harness
+  spec="claude:$(PYTHONPATH="$ringo/src:$ringo" python3 -c 'import shlex, sys, backends, harness
 print(shlex.join(harness.with_model(shlex.split(backends.JUDGE_PRESETS["claude"]), sys.argv[1])))' "$model")"
 fi
 # The benchmark names any configuration label whose value never appears in the agent's output.

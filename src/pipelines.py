@@ -33,8 +33,8 @@ import json
 import re
 from pathlib import Path
 
-PROMPTS = Path(__file__).resolve().parent / 'prompts'
-PLANS = Path(__file__).resolve().parent / 'plans'
+PROMPTS = Path(__file__).resolve().parent.parent / 'prompts'
+PLANS = Path(__file__).resolve().parent.parent / 'plans'
 REPLIES = ('findings', 'verdicts', 'issues', 'proposal', 'text')
 PASS_KEYS = {'id', 'prompt', 'reply', 'inputs', 'batch', 'when', 'model'}
 PLAN_KEYS = {'version', 'kind', 'role', 'passes', 'prompts_dir'}

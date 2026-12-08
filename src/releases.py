@@ -13,12 +13,15 @@ import time
 
 from latency import canonical, read_json, sha
 
-HERE = Path(__file__).resolve().parent
-RUNTIME = ('ringo.py', 'harness.py', 'taskreport.py', 'backends.py', 'pipelines.py', 'context.py', 'findings.py',
-           'workflow.py', 'spec_runner.py', 'evaluate.py', 'improve.py', 'releases.py', 'latency.py', 'research.py')
+HERE = Path(__file__).resolve().parent.parent
+RUNTIME = ('ringo.py', 'src/harness.py', 'src/taskreport.py', 'src/backends.py', 'src/pipelines.py',
+           'src/context.py', 'src/findings.py', 'src/workflow.py', 'src/spec_runner.py', 'src/evaluate.py',
+           'src/improve.py', 'src/releases.py', 'src/latency.py', 'src/research.py')
 # Files that joined the runtime after releases already existed. New bundles always include them; a bundle staged
 # before one joined still verifies without it, since that bundle has no feature that runs it.
-LATER_RUNTIME = {'spec_runner.py', 'research.py', 'taskreport.py'}
+LATER_RUNTIME = {'src/spec_runner.py', 'src/research.py', 'src/taskreport.py'}
+REQUIRED_RUNTIME = set(RUNTIME) - LATER_RUNTIME
+LEGACY_REQUIRED_RUNTIME = {Path(name).name for name in REQUIRED_RUNTIME}
 IDENT = re.compile(r'[0-9a-f]{64}')
 # A release may also carry the Rust runtime (the `ringo` binary built from cli/), with the differential gate report
 # that proved it sends the same requests as this Python runtime. Then review, design and work run the bundled binary.
@@ -332,8 +335,11 @@ def verify(root, rid):
             or type(manifest['version']) is not int or manifest['version'] != 1 or sha(manifest) != rid \
             or not isinstance(manifest['files'], dict) or not isinstance(manifest['quality'], dict) \
             or not isinstance(manifest['default_review_sha256'], str) \
-            or not IDENT.fullmatch(manifest['default_review_sha256']) \
-            or not (set(RUNTIME) - LATER_RUNTIME).issubset(manifest['files']):
+            or not IDENT.fullmatch(manifest['default_review_sha256']):
+        raise ValueError('release manifest integrity failure')
+    # Already staged releases keep their original file paths and content hashes.
+    required = REQUIRED_RUNTIME if (bundle / 'src').is_dir() else LEGACY_REQUIRED_RUNTIME
+    if not required.issubset(manifest['files']):
         raise ValueError('release manifest integrity failure')
     if 'native' in manifest and (manifest['native'] != NATIVE or not set(NATIVE.values()).issubset(manifest['files'])):
         raise ValueError('release manifest integrity failure')
@@ -482,7 +488,7 @@ def update(root, source=HERE, check=False, measure=bench):
     active = state['active']['release']
     _, manifest = verify(root, active)
     # the bundle's own copies of the sources (a candidate-plan release, with its rewritten plan, always differs)
-    staged = {k: v for k, v in manifest['files'].items() if not k.startswith('__pycache__/') and k not in NATIVE.values()}
+    staged = {k: v for k, v in manifest['files'].items() if '__pycache__/' not in k and k not in NATIVE.values()}
     result = {'active': active, 'behind': inventory(source) != staged}
     if check or not result['behind']:
         return result
@@ -551,14 +557,16 @@ def execute(bundle, metadata, argv):
     if any(name in sys.modules for name in modules):
         raise ValueError('runtime modules were imported before release selection; start a fresh CLI process')
     sys._ringo_release = {**metadata, 'checkout_root': str(HERE), 'bootstrap_sha256': sha({name: file_hash(HERE / name)
-        for name in ('ringo.py', 'releases.py', 'latency.py')})}
+        for name in ('ringo.py', 'src/releases.py', 'src/latency.py')})}
     if metadata.get('runtime') == 'native' and argv[:1] in (['review'], ['design'], ['work']):
         # The bundled binary runs the pipeline. It refuses RINGO_PINNED unless it is that bundle's own binary.
         binary = bundle / NATIVE['binary']
         sys.stdout.flush()
         sys.stderr.flush()
         os.execve(binary, [str(binary), *argv], {**os.environ, 'RINGO_PINNED': json.dumps(sys._ringo_release)})
-    sys.path[:] = [str(bundle), *[p for p in sys.path if Path(p or os.getcwd()).resolve() != HERE]]
+    checkout_paths = {HERE, (HERE / 'src').resolve(), (HERE / 'scripts').resolve()}
+    bundle_paths = [str(bundle / 'src'), str(bundle)] if (bundle / 'src').is_dir() else [str(bundle)]
+    sys.path[:] = [*bundle_paths, *[p for p in sys.path if Path(p or os.getcwd()).resolve() not in checkout_paths]]
     sys.dont_write_bytecode = True
     sys.argv = [str(bundle / 'ringo.py'), *argv]
     if argv in ([], ['--help'], ['-h']):
@@ -571,7 +579,7 @@ def execute(bundle, metadata, argv):
         import workflow
         return workflow.main(argv[1:])
     if argv[:1] == ['research']:  # Python only, also under a native bundle; a bundle staged before it has no research
-        if not (bundle / 'research.py').is_file():
+        if not ((bundle / 'src/research.py').is_file() or (bundle / 'research.py').is_file()):
             print('ringo: the active release predates research; /update in the shell moves the pipelines to this '
                   'Ringo (or stage a new release, or roll back)', file=sys.stderr)
             return 2

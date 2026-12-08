@@ -1021,7 +1021,7 @@ class Run:
 
 def outside_repo(path, what):
     """Sensitive runtime artifacts belong outside this public repository."""
-    p, root = Path(path).resolve(), Path(__file__).resolve().parent
+    p, root = Path(path).resolve(), Path(__file__).resolve().parent.parent
     roots = {root}
     pinned = getattr(sys, '_ringo_release', None)
     if pinned and pinned.get('checkout_root'):
@@ -1273,7 +1273,7 @@ def task(args, kind):
         c = backend(args.checker_backend) if args.checker_backend else None
         checker_pass(plan, c)
         names = {'backend': b['name'], 'checker_backend': c['name'] if c else None}
-        implementation = releases.identity(Path(__file__).resolve().parent)
+        implementation = releases.identity(Path(__file__).resolve().parent.parent)
         claim = implementation.get('quality_claim')
         matched_claim = claim if kind == 'review' and not args.pipeline and isinstance(claim, dict) \
             and claim.get('plan_sha256') == releases.config_hash(plan) \

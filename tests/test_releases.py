@@ -29,7 +29,9 @@ class ReleaseTest(unittest.TestCase):
         self.source = self.root / 'source'
         self.source.mkdir()
         for name in rel.RUNTIME:
-            shutil.copy2(rel.HERE / name, self.source / name)
+            dst = self.source / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(rel.HERE / name, dst)
         for folder in ('prompts', 'plans'):
             shutil.copytree(rel.HERE / folder, self.source / folder)
         self.state = self.root / 'state'
@@ -156,7 +158,7 @@ print('No defects found.')
         self.assertNotEqual(second['default_review_sha256'], self.manifest['default_review_sha256'])
 
     def test_missing_runtime_file_is_refused(self):
-        (self.source / 'context.py').unlink()
+        (self.source / 'src/context.py').unlink()
         with self.assertRaises(ValueError):
             rel.stage(self.source, self.state)
 
@@ -165,21 +167,22 @@ print('No defects found.')
         with mock.patch.object(rel, 'RUNTIME', older):
             rid = rel.stage(self.source, self.state)
         _, manifest = rel.verify(self.state, rid)
-        self.assertNotIn('spec_runner.py', manifest['files'])
-        self.assertIn('spec_runner.py', self.manifest['files'])  # a new bundle carries it
+        self.assertNotIn('src/spec_runner.py', manifest['files'])
+        self.assertIn('src/spec_runner.py', self.manifest['files'])  # a new bundle carries it
 
     @unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
     def test_symlink_source_and_bundle_are_refused(self):
-        p = self.source / 'context.py'
+        p = self.source / 'src/context.py'
         p.unlink()
-        p.symlink_to(rel.HERE / 'context.py')
+        p.symlink_to(rel.HERE / 'src/context.py')
         with self.assertRaises(ValueError):
             rel.stage(self.source, self.state)
-        q = self.bundle / 'context.py'
+        q = self.bundle / 'src/context.py'
         self.bundle.chmod(0o755)
+        q.parent.chmod(0o755)
         q.chmod(0o644)  # Windows refuses to delete a read-only file
         q.unlink()
-        q.symlink_to(rel.HERE / 'context.py')
+        q.symlink_to(rel.HERE / 'src/context.py')
         with self.assertRaises(ValueError):
             rel.verify(self.state, self.rid)
 
@@ -222,6 +225,23 @@ print('No defects found.')
         self.assertEqual(bundle, self.bundle)
         self.assertEqual(observed, manifest)
 
+    def test_flat_runtime_bundle_still_verifies(self):
+        legacy = self.root / 'legacy'
+        manifest = copy.deepcopy(self.manifest)
+        manifest['files'] = {}
+        for name, digest in self.manifest['files'].items():
+            flat_name = name.removeprefix('src/')
+            target = legacy / flat_name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.bundle / name, target)
+            manifest['files'][flat_name] = digest
+        (legacy / 'release.json').write_bytes(latency.canonical(manifest) + b'\n')
+        rid = latency.sha(manifest)
+        directory = self.state / 'bundles' / rid
+        legacy.rename(directory)
+
+        self.assertEqual(rel.verify(self.state, rid), (directory, manifest))
+
     def test_missing_non_runtime_inventory_file_is_rejected(self):
         parent = self.bundle / 'prompts'
         parent.chmod(0o755)
@@ -262,7 +282,7 @@ print('No defects found.')
 
     def test_verification_does_not_reuse_a_previous_success_for_changed_bytecode(self):
         rel.verify(self.state, self.rid)
-        path = next((self.bundle / '__pycache__').glob('harness.*.pyc'))
+        path = next((self.bundle / 'src/__pycache__').glob('harness.*.pyc'))
         path.chmod(0o644)
         original = path.read_bytes()
         path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
@@ -324,7 +344,7 @@ print('No defects found.')
             rel.rollback(self.state, self.rid)
         bid = self.next_release()
         state = self.activate(bid, self.rid)
-        p = self.bundle / 'context.py'
+        p = self.bundle / 'src/context.py'
         p.chmod(0o644)
         p.write_text('changed')
         with self.assertRaises(ValueError):
@@ -491,11 +511,12 @@ else:
             evidence = rel.quality(self.root / 'store', 'd', rel.default_plan(self.source), self.source)
             # Self-consistent forged bundle: its inventory hashes are valid but
             # its review code differs from the implementation covered by proof.
-            path = self.bundle / 'harness.py'
+            path = self.bundle / 'src/harness.py'
+            path.parent.chmod(0o755)
             path.chmod(0o644)
             path.write_bytes(path.read_bytes() + b'\n# unevaluated implementation\n')
             manifest = copy.deepcopy(self.manifest)
-            manifest['files']['harness.py'] = rel.file_hash(path)
+            manifest['files']['src/harness.py'] = rel.file_hash(path)
             manifest['quality'] = evidence
             self.rewrite_manifest(manifest)
             rel.verify(self.state, self.rid)
@@ -530,7 +551,7 @@ else:
         with mock.patch.object(evaluate, 'checked', return_value=spec), \
                 mock.patch.object(evaluate, 'ledger', return_value=[decision]):
             evidence = rel.quality(self.root / 'store', 'fixture', rel.default_plan(self.source), self.source)
-            path = next((self.bundle / '__pycache__').glob('harness.*.pyc'))
+            path = next((self.bundle / 'src/__pycache__').glob('harness.*.pyc'))
             header = path.read_bytes()[:16]  # Keep the legitimate checked-source hash.
             replacement = compile('raise RuntimeError("substituted executable")',
                                   'ringo-release/harness.py', 'exec')
@@ -665,7 +686,7 @@ else:
 
     def test_active_bundle_ignores_broken_checkout_runtime(self):
         self.activate()
-        (self.source / 'harness.py').write_text('raise RuntimeError("wrong checkout imported")\n')
+        (self.source / 'src/harness.py').write_text('raise RuntimeError("wrong checkout imported")\n')
         trace = self.root / 'isolated'
         proc = self.cli(self.review_args(trace))
         self.assertEqual(proc.returncode, 0, proc.stderr)

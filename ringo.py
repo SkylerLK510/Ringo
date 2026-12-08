@@ -1,6 +1,13 @@
 """Ringo CLI: review, design, research and bounded council-guided work."""
 import argparse
+from pathlib import Path
 import sys
+
+_ROOT = Path(__file__).resolve().parent
+for _sub in (_ROOT / 'src', _ROOT / 'scripts'):
+    _path = str(_sub)
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 # wait's exit codes: ready or done 0, finished without a ready result 1, failed or gone 2, still running 3
 WAIT_EXIT = {'done': 0, 'ready_for_review': 0, 'needs_revision': 1, 'repeated_candidate': 1, 'budget_exhausted': 1}

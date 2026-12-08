@@ -56,7 +56,8 @@ fn reports_match_python_on_accounting_edge_cases() {
             "-c",
             r#"
 import json, sys
-sys.path.insert(0, sys.argv[1])
+from os.path import join
+sys.path[:0] = [join(sys.argv[1], 'src'), sys.argv[1]]
 import taskreport
 for line in sys.stdin:
     case = json.loads(line)

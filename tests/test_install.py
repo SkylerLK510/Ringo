@@ -29,14 +29,16 @@ class InstallScriptTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
+        self.root = root
         self.feed, self.state, self.bin = root / "feed", root / "state", root / "bin"
         self.dest = self.state / "install" / COMMIT
         payload = root / "payload"
-        for folder in ("prompts", "plans", "local_worker"):
+        for folder in ("prompts", "plans", "local_worker", "src"):
             (payload / folder).mkdir(parents=True)
         (payload / "ringo").write_text(BINARY)
         (payload / "ringo.py").write_text("# runtime\n")
         (payload / "prompts" / "p.md").write_text("prompt\n")
+        (payload / "src" / "backend.py").write_text("# bundled backend\n")
         (payload / ".ringo-commit").write_text(COMMIT + "\n")
         self.feed.mkdir()
         name = f"ringo-{TARGET}-{COMMIT[:7]}.tar.gz"
@@ -50,14 +52,16 @@ class InstallScriptTest(unittest.TestCase):
     def install(self):
         env = dict(os.environ, RINGO_RELEASE_URL=f"file://{self.feed}", RINGO_RELEASE_HOME=str(self.state),
                    RINGO_INSTALL_DIR=str(self.bin))
-        return subprocess.run(["sh", str(ROOT / "install.sh")], env=env, capture_output=True, text=True,
-                              timeout=60)
+        with (ROOT / "install.sh").open() as script:
+            return subprocess.run(["sh"], stdin=script, cwd=self.root, env=env, capture_output=True,
+                                  text=True, timeout=60)
 
     def assert_installed(self, result):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.bin / "ringo").read_text(), BINARY)
         self.assertEqual((self.dest / "ringo").read_text(), BINARY)
         self.assertEqual((self.dest / "prompts" / "p.md").read_text(), "prompt\n")
+        self.assertEqual((self.dest / "src" / "backend.py").read_text(), "# bundled backend\n")
         self.assertTrue((self.dest / "ringo.py").is_file() and (self.dest / "local_worker").is_dir())
         self.assertEqual(json.loads((self.dest / ".prebuilt.json").read_text())["commit"], COMMIT)
         self.assertEqual(list(self.dest.parent.glob("unpack-*")), [], "nothing left half-done")
@@ -77,6 +81,12 @@ class InstallScriptTest(unittest.TestCase):
     def test_a_damaged_bundle_is_replaced(self):
         self.assert_installed(self.install())
         (self.dest / "ringo").write_text("tampered\n")
+        self.assert_installed(self.install())
+
+
+    def test_an_install_with_missing_nested_runtime_is_repaired(self):
+        self.assert_installed(self.install())
+        (self.dest / "src" / "backend.py").unlink()
         self.assert_installed(self.install())
 
 

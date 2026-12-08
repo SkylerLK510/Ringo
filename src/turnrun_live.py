@@ -24,7 +24,7 @@ from turnrun_campaign import Campaign, admission_schedule, digest, policy, valid
 from turnrun_isolation import DockerSandbox, IMAGE, bundle
 from turnrun_native import NativeAttemptError, NativeBroker, prompt_fits
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 SOURCES = ('turnrun_live.py', 'turnrun_native.py', 'turnrun_native_bridge.py', 'turnrun_campaign.py',
            'turnrun_broker.py', 'turnrun_isolation.py', 'turnrun.py', 'cli/src/lib.rs',
            'cli/src/parse.rs', 'cli/src/turn_policy.rs', 'cli/src/bin/scenariorun.rs')
@@ -245,7 +245,8 @@ def source_pins(config=None):
     names = SOURCES
     if config is not None and config.get('profile') == 'codex-luna-low':
         names += ('turnrun_codex.py', 'turnrun_codex_bridge.py')
-    return {name: sha256_file(ROOT / name) for name in names}
+    # Keep the proof keys stable while loading Python sources from the new directory.
+    return {name: sha256_file((ROOT / 'src' if '/' not in name else ROOT) / name) for name in names}
 
 
 def profile(config):

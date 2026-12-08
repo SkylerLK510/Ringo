@@ -31,7 +31,7 @@ jobs:
           sudo apt-get install -y bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Require real worker containment with the system Python
-        run: /usr/bin/python3 -m unittest discover -s tests -p 'test_local_worker*.py' -q
+        run: /usr/bin/python3 -m unittest discover -s tests -t . -p 'test_local_worker*.py' -q
         env:
           RINGO_REQUIRE_WORKER_SANDBOX: '1'
 
@@ -56,7 +56,7 @@ jobs:
       - run: python -m unittest tests.test_turnrun_isolation tests.test_turnrun_certify tests.test_turnrun_broker -v
       - name: Build the pinned native CLI image without inference
         run: |
-          python turnrun_native_image.py --version 2.1.290 --platform linux-x64 \
+          python src/turnrun_native_image.py --version 2.1.290 --platform linux-x64 \
             --base "$RINGO_TEST_IMAGE" --work "$RUNNER_TEMP/ringo-native-image"
           python - <<'PY'
           import os
@@ -75,7 +75,7 @@ jobs:
             https://github.com/openai/codex/releases/download/rust-v0.169.0/codex-x86_64-unknown-linux-musl.tar.gz
           curl --fail --location --max-time 60 --output "$RUNNER_TEMP/models.json" \
             https://raw.githubusercontent.com/openai/codex/rust-v0.169.0/codex-rs/models-manager/models.json
-          python turnrun_codex_image.py --archive "$RUNNER_TEMP/codex.tar.gz" \
+          python src/turnrun_codex_image.py --archive "$RUNNER_TEMP/codex.tar.gz" \
             --archive-sha256 9af4d751fce183faedea629437d5252dbf458eeb04130cf4f97be844621ea985 \
             --catalog "$RUNNER_TEMP/models.json" \
             --catalog-sha256 1384625c0b6b3e67d3c60da29becea2b017f2c283fc1e2d05b8edafb4698eb10 \
@@ -110,7 +110,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m unittest discover -s tests -q
+      - run: python -m unittest discover -s tests -t . -q
         env:
           RINGO_RELEASE_HOME: ${{ runner.temp }}/ringo-ci-state
 

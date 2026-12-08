@@ -52,7 +52,7 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 import backends
 import harness
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent.parent
 PROMPTS = HERE / 'prompts'
 SEARCH_BACKEND = 'codex-search'  # the gather call's capability profile; there is no other
 WRITE_BACKEND = 'codex-chatgpt'

@@ -117,6 +117,8 @@ with tempfile.TemporaryDirectory(prefix="unpack-", dir=state) as tmp:
         "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
     }))
     dest = state / commit
+    runtime = [path.relative_to(bundle) for path in bundle.rglob("*")
+               if path.is_file() and path.name not in {"ringo", ".prebuilt.json", ".ringo-commit"}]
 
     def whole(folder):
         # as the updater's cached_prebuilt: this archive's bundle, its binary as unpacked, its runtime all there
@@ -125,6 +127,7 @@ with tempfile.TemporaryDirectory(prefix="unpack-", dir=state) as tmp:
             return (meta.get("archive_sha256") == expected
                     and (folder / "ringo.py").is_file()
                     and all((folder / name).is_dir() for name in ("prompts", "plans", "local_worker"))
+                    and all((folder / path).is_file() for path in runtime)
                     and hashlib.sha256((folder / "ringo").read_bytes()).hexdigest() == meta.get("binary_sha256"))
         except (OSError, ValueError, AttributeError):
             return False
@@ -137,11 +140,10 @@ with tempfile.TemporaryDirectory(prefix="unpack-", dir=state) as tmp:
             pass  # installed before: the binary below is the same
         elif (dest / ".git").exists():
             # a version Ringo built from source: kept only when its runtime is this bundle's
-            for path in bundle.rglob("*"):
-                if path.is_file() and path.name not in {"ringo", ".prebuilt.json", ".ringo-commit"}:
-                    existing = dest / path.relative_to(bundle)
-                    if not existing.is_file() or existing.read_bytes() != path.read_bytes():
-                        sys.exit(f"ringo install: existing runtime at {dest} differs from the verified bundle")
+            for path in runtime:
+                existing = dest / path
+                if not existing.is_file() or existing.read_bytes() != (bundle / path).read_bytes():
+                    sys.exit(f"ringo install: existing runtime at {dest} differs from the verified bundle")
         else:
             # missing, damaged, or the binary alone (Ringo before #126 staged a release that way): replaced
             if dest.exists() or dest.is_symlink():

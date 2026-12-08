@@ -12,7 +12,8 @@ use std::process::{Command, Stdio};
 
 const DRIVER: &str = r####"
 import json, sys
-sys.path.insert(0, sys.argv[1])
+from os.path import join
+sys.path[:0] = [join(sys.argv[1], 'src'), sys.argv[1]]
 import findings
 def lines(anchors):
     return [list(a) for a in anchors]
