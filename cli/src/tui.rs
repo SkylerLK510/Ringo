@@ -550,13 +550,22 @@ fn history_file() -> PathBuf {
 /// How many earlier lines Up reaches.
 const HISTORY: usize = 1000;
 
-/// The last HISTORY lines. The file is only ever appended to, so shells open at once never lose each other's lines;
-/// ceiling: it grows by a few MB a year at heavy use, read whole at every start.
+/// The last HISTORY lines. The file is only ever appended to, so shells open at once never lose each other's lines.
+/// Parses only from the tail so a multi-year history file only JSON-parses at most `HISTORY` entries at startup.
 fn load_history() -> Vec<String> {
-    let text = std::fs::read_to_string(history_file()).unwrap_or_default();
-    let mut lines: Vec<String> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
-    let extra = lines.len().saturating_sub(HISTORY);
-    lines.drain(..extra);
+    load_history_from(&history_file())
+}
+
+fn load_history_from(path: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<String> = text
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<String>(l).ok())
+        .take(HISTORY)
+        .collect();
+    lines.reverse();
     lines
 }
 
@@ -1754,14 +1763,54 @@ fn safe_markdown_split(text: &str) -> Option<usize> {
     last
 }
 
-/// Cached wrapper around `markdown()` that memoizes completed top-level prefix blocks during streaming: a frame
-/// re-lays only the blocks after the split, though it still parses the text and compares the prefix (linear, not
-/// constant, per frame).
+/// Cached wrapper around `markdown()` that incrementally memoizes completed top-level prefix blocks during
+/// streaming: when a cached prefix matches the start of `text` (and no link reference definition `]:` appears),
+/// only the newly appended suffix is parsed and laid out instead of re-parsing the entire document on every delta.
 fn markdown_cached(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     use std::cell::RefCell;
     type CachedPrefix = (usize, &'static str, String, Vec<Line<'static>>);
     thread_local! {
         static PREFIX_CACHE: RefCell<Vec<CachedPrefix>> = const { RefCell::new(Vec::new()) };
+    }
+    if text.len() < 1024 || text.contains("]:") {
+        return markdown(text, width, theme);
+    }
+    let append_rows = |dst: &mut Vec<Line<'static>>, more: Vec<Line<'static>>| {
+        if !dst.is_empty() && !more.is_empty() && !dst.last().is_some_and(|l| l.spans.is_empty()) {
+            dst.push(Line::default());
+        }
+        dst.extend(more);
+    };
+    // Fast path: extend an existing cached prefix without re-parsing `0..p.len()`.
+    let hit = PREFIX_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        let idx = cache
+            .iter()
+            .rposition(|(w, name, p, _)| *w == width && *name == theme.name && text.starts_with(p.as_str()))?;
+        let prefix_len = cache[idx].2.len();
+        let rest = &text[prefix_len..];
+        if rest.trim_start_matches('\n').is_empty() {
+            return None;
+        }
+        if let Some(sub_split) = safe_markdown_split(rest) {
+            let middle = &rest[..sub_split];
+            let tail = rest[sub_split..].trim_start_matches('\n');
+            if !tail.is_empty() {
+                let middle_rows = markdown(middle, width, theme);
+                let entry = &mut cache[idx];
+                entry.2.push_str(middle);
+                append_rows(&mut entry.3, middle_rows);
+                let mut out = entry.3.clone();
+                append_rows(&mut out, markdown(tail, width, theme));
+                return Some(out);
+            }
+        }
+        let mut out = cache[idx].3.clone();
+        append_rows(&mut out, markdown(rest.trim_start_matches('\n'), width, theme));
+        Some(out)
+    });
+    if let Some(out) = hit {
+        return out;
     }
     let Some(split) = safe_markdown_split(text) else {
         return markdown(text, width, theme);
@@ -1771,31 +1820,16 @@ fn markdown_cached(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>
     if tail.is_empty() {
         return markdown(text, width, theme);
     }
-    let mut out = PREFIX_CACHE
-        .with(|c| {
-            let cache = c.borrow();
-            cache
-                .iter()
-                .rev()
-                .find(|(w, name, p, _)| *w == width && *name == theme.name && p == prefix)
-                .map(|(_, _, _, rows)| rows.clone())
-        })
-        .unwrap_or_else(|| {
-            let rendered = markdown(prefix, width, theme);
-            PREFIX_CACHE.with(|c| {
-                let mut cache = c.borrow_mut();
-                if cache.len() >= 16 {
-                    cache.remove(0);
-                }
-                cache.push((width, theme.name, prefix.to_string(), rendered.clone()));
-            });
-            rendered
-        });
-    let tail_rows = markdown(tail, width, theme);
-    if !out.is_empty() && !tail_rows.is_empty() && !out.last().is_some_and(|l| l.spans.is_empty()) {
-        out.push(Line::default());
-    }
-    out.extend(tail_rows);
+    let rendered = markdown(prefix, width, theme);
+    PREFIX_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push((width, theme.name, prefix.to_string(), rendered.clone()));
+    });
+    let mut out = rendered;
+    append_rows(&mut out, markdown(tail, width, theme));
     out
 }
 
@@ -2634,6 +2668,9 @@ struct App {
     out: Vec<Out>,
     fitted: Vec<Vec<Line<'static>>>,
     fitted_w: usize,
+    /// Incremental width-100 plain-text export cache for `App::save()`, so completed turns are never re-rendered.
+    saved_rows: Vec<Vec<String>>,
+    saved_theme: &'static str,
     /// Rows scrolled up from the end (0: following it), where the conversation showed in the last frame and its
     /// first row there, and the text selected with the mouse (from, to) and whether a drag is under way.
     scroll: usize,
@@ -2824,6 +2861,8 @@ impl App {
             out: Vec::new(),
             fitted: Vec::new(),
             fitted_w: 0,
+            saved_rows: Vec::new(),
+            saved_theme: theme.name,
             scroll: 0,
             scrolled: 0,
             anchor: None,
@@ -3159,6 +3198,7 @@ impl App {
                         Some(s) if s.at < self.out.len() => {
                             self.out[s.at] = Out::Reply(clean(&text));
                             self.fitted.truncate(s.at);
+                            self.saved_rows.truncate(s.at);
                             self.gap();
                         }
                         _ => self.reply(&text),
@@ -3173,6 +3213,7 @@ impl App {
                             Some(Out::Looked(n)) if self.last == id => {
                                 n[at] += 1;
                                 self.fitted.truncate(self.out.len() - 1);
+                                self.saved_rows.truncate(self.out.len() - 1);
                             }
                             _ => {
                                 let mut n = [0; 3];
@@ -3235,6 +3276,7 @@ impl App {
         }
         self.out[s.at] = Out::Reply(text);
         self.fitted.truncate(s.at);
+        self.saved_rows.truncate(s.at);
         true
     }
 
@@ -5446,6 +5488,7 @@ impl App {
                 self.s.forget();
                 self.out.clear();
                 self.fitted.clear();
+                self.saved_rows.clear();
                 self.streams.clear();
                 self.scroll = 0;
                 self.sel = None;
@@ -5693,6 +5736,7 @@ impl App {
                     Some(theme) => {
                         self.theme = theme;
                         self.fitted.clear(); // the conversation in the new colours
+                        self.saved_rows.clear();
                         match crate::theme::save(theme.name) {
                             Ok(()) => Some(format!("  theme: {} (saved for next time)", theme.name)),
                             Err(e) => Some(format!("  theme: {} (not saved: {e})", theme.name)),
@@ -6551,6 +6595,7 @@ impl App {
             let extra = self.out.len() - KEEP;
             self.out.drain(..extra);
             self.fitted.drain(..extra.min(self.fitted.len()));
+            self.saved_rows.drain(..extra.min(self.saved_rows.len()));
             self.streams
                 .retain(|_, s| s.at.checked_sub(extra).map(|n| s.at = n).is_some());
             self.anchor = self
@@ -7377,30 +7422,48 @@ impl App {
     /// The conversation as plain text, saved in the session's folder when the shell ends.
     fn save(&mut self) -> Option<PathBuf> {
         use sha2::{Digest, Sha256};
+        let render_entry = |o: &Out, theme: &Theme| -> Vec<String> {
+            o.rows(100, theme)
+                .into_iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        };
+        if self.saved_theme != self.theme.name {
+            self.saved_rows.clear();
+            self.saved_theme = self.theme.name;
+        }
         // a reply still being written goes in whole: what the screen keeps back for now (see `steady`) was received
         let whole: std::collections::HashMap<usize, Out> = self
             .streams
             .values()
             .map(|s| (s.at, Out::Reply(closed(clean(&s.raw)))))
             .collect();
+        let cache_limit = self.streams.values().map(|s| s.at).min().unwrap_or(self.out.len());
+        if self.saved_rows.len() > cache_limit {
+            self.saved_rows.truncate(cache_limit);
+        }
+        while self.saved_rows.len() < cache_limit {
+            let idx = self.saved_rows.len();
+            self.saved_rows.push(render_entry(&self.out[idx], &self.theme));
+        }
         let entries: Vec<&Out> = self
             .out
             .iter()
             .enumerate()
             .map(|(i, o)| whole.get(&i).unwrap_or(o))
             .collect();
-        let text: Vec<String> = entries
-            .iter()
-            .flat_map(|o| o.rows(100, &self.theme))
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string()
-            })
-            .collect();
+        let mut text: Vec<String> = self.saved_rows.iter().flat_map(|rows| rows.iter().cloned()).collect();
+        for (i, o) in entries.iter().enumerate().skip(cache_limit) {
+            text.extend(render_entry(o, &self.theme));
+            let _ = i;
+        }
         let text = text.join("\n") + "\n";
         let path = self.s.dir.join("conversation.txt");
         // Keep the readable export for older versions. The sidecar retains Markdown and layout, and is bound to
@@ -7508,6 +7571,7 @@ impl App {
             }
         }
         self.fitted.clear();
+        self.saved_rows.clear();
         self.spoke = !self.out.is_empty();
     }
 }
@@ -12423,6 +12487,100 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert!(cleared.contains("cleared 6 recorded dev diagnostics"), "{cleared}");
         assert!(a.s.diagnostics.is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_streaming_markdown_cached_matches_full_markdown_render() {
+        let theme = Theme::named("mono", crate::theme::Depth::Mono).unwrap();
+        let mut doc = String::new();
+        for i in 0..8 {
+            doc.push_str(&format!(
+                "## Section {i}\n\nParagraph {i} with **bold**, `inline_code`, and enough text to push past the \
+                 512-byte streaming prefix split boundary cleanly.\n\n```rust\nfn step_{i}() -> usize {{ {i} }}\n```\n\n\
+                 - item {i}.1\n- item {i}.2\n\n"
+            ));
+        }
+        // Stream in 190-byte increments and assert exact parity at every frame.
+        let mut end = 200;
+        while end < doc.len() {
+            while !doc.is_char_boundary(end) {
+                end += 1;
+            }
+            let slice = &doc[..end];
+            assert_eq!(
+                markdown_cached(slice, 80, &theme),
+                markdown(slice, 80, &theme),
+                "mismatch at prefix len {end}"
+            );
+            end += 190;
+        }
+        assert_eq!(markdown_cached(&doc, 80, &theme), markdown(&doc, 80, &theme));
+        // Link reference definition appended later must still match full markdown render.
+        let with_ref = format!("{doc}\nSee [home][h].\n\n[h]: https://example.com\n");
+        assert_eq!(markdown_cached(&with_ref, 80, &theme), markdown(&with_ref, 80, &theme));
+    }
+
+    #[test]
+    fn incremental_save_cache_matches_fresh_render_across_turns_and_clear() {
+        let dir = std::env::temp_dir().join(format!("ringo-save-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+
+        let claude = Agent::from_name("claude").unwrap();
+        let mut a = App::new(
+            Session::with_state(&repo, &state).unwrap(),
+            vec![claude],
+            "repo".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
+        a.echo("first prompt");
+        a.reply("# Heading\n\nFirst **markdown** reply.");
+        let p1 = a.save().unwrap();
+        assert_eq!(a.saved_rows.len(), a.out.len());
+        let first_text = std::fs::read_to_string(&p1).unwrap();
+
+        a.echo("second prompt");
+        a.reply("Second reply with `code`.");
+        let p2 = a.save().unwrap();
+        assert_eq!(a.saved_rows.len(), a.out.len());
+        let cached_text = std::fs::read_to_string(&p2).unwrap();
+        assert!(cached_text.starts_with(&first_text));
+
+        // Clearing saved_rows forces a full fresh render and must match byte-for-byte.
+        a.saved_rows.clear();
+        let p3 = a.save().unwrap();
+        let fresh_text = std::fs::read_to_string(&p3).unwrap();
+        assert_eq!(cached_text, fresh_text);
+
+        // `/clear` clears saved_rows too.
+        let _ = a.run(Cmd::Clear, "/clear").unwrap();
+        assert!(a.saved_rows.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_history_from_reads_tail_and_skips_invalid_lines() {
+        let dir = std::env::temp_dir().join(format!("ringo-hist-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shell-history.jsonl");
+        let mut body = String::new();
+        for i in 0..(HISTORY + 25) {
+            body.push_str(&format!("{}\n", serde_json::json!(format!("cmd-{i}"))));
+            if i == HISTORY + 10 {
+                body.push_str("corrupt-line\n\n");
+            }
+        }
+        std::fs::write(&path, body).unwrap();
+        let loaded = load_history_from(&path);
+        assert_eq!(loaded.len(), HISTORY);
+        assert_eq!(loaded.first().unwrap(), "cmd-25");
+        assert_eq!(loaded.last().unwrap(), &format!("cmd-{}", HISTORY + 24));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

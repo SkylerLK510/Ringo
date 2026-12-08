@@ -1509,8 +1509,25 @@ fn append_row(path: &Path, record: &serde_json::Value) -> bool {
 /// Every row of a usage file, each line read on its own: the bytes are split on `\n` and a line that is not UTF-8
 /// is read lossily, so one bad byte costs that line alone and never the whole record (`read_to_string` failed the
 /// whole file). The rows that are JSON objects, and how many non-blank lines were not. One reader for the totals,
-/// the limits, a job's row and the unreadable-row count.
-fn read_usage_rows(path: &Path) -> (Vec<serde_json::Value>, usize) {
+/// the limits, a job's row and the unreadable-row count. Cached by `(path, len, mtime)` so `/usage` and `/dev log`
+/// do not re-read and re-parse the entire file multiple times in a row.
+fn read_usage_rows(path: &Path) -> std::sync::Arc<(Vec<serde_json::Value>, usize)> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type UsageCacheKey = (PathBuf, u64, Option<SystemTime>);
+    type UsageCacheEntry = (UsageCacheKey, Arc<(Vec<serde_json::Value>, usize)>);
+    static CACHE: OnceLock<Mutex<Vec<UsageCacheEntry>>> = OnceLock::new();
+
+    let key = fs::metadata(path)
+        .ok()
+        .map(|m| (path.to_path_buf(), m.len(), m.modified().ok()));
+    if let Some(ref k) = key {
+        let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some((_, cached)) = guard.iter().rev().find(|(ck, _)| ck == k)
+        {
+            return Arc::clone(cached);
+        }
+    }
     let bytes = fs::read(path).unwrap_or_default();
     let (mut rows, mut bad) = (Vec::new(), 0);
     for line in bytes.split(|b| *b == b'\n') {
@@ -1523,7 +1540,18 @@ fn read_usage_rows(path: &Path) -> (Vec<serde_json::Value>, usize) {
             _ => bad += 1,
         }
     }
-    (rows, bad)
+    let parsed = Arc::new((rows, bad));
+    if let Some(k) = key {
+        let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut guard) = cache.lock() {
+            guard.retain(|((p, ..), _)| p != path);
+            if guard.len() >= 8 {
+                guard.remove(0);
+            }
+            guard.push((k, Arc::clone(&parsed)));
+        }
+    }
+    parsed
 }
 
 /// A prefix within a byte budget, with the notice inside that budget and no split UTF-8 codepoint.
@@ -2965,19 +2993,27 @@ impl Session {
     /// private copy of the index (`index`) stages them, so the owner's index, stash and HEAD are never touched.
     /// ceiling: hashes each new or changed file every call; a large file git does not ignore slows a turn's start.
     fn snapshot(&self, index: &Path) -> Result<String, String> {
+        self.snapshot_with_reuse(index, false)
+    }
+
+    /// Like `snapshot`, optionally reusing an existing private `index` file (e.g. at turn end, reusing the index
+    /// built at turn start so git's stat cache avoids re-hashing unchanged untracked/modified files).
+    fn snapshot_with_reuse(&self, index: &Path, reuse_index: bool) -> Result<String, String> {
         if self.store.is_some() {
             // the store keeps its own index: each file's stat stays in it, so only new or changed files are hashed
             self.folder_git(&["add", "-A"])?;
             return self.folder_git(&["write-tree"]);
         }
-        let own = self.index.clone().ok_or("not a git project")?;
-        match own.is_file() {
-            true => fs::copy(&own, index)
-                .map(|_| ())
-                .map_err(|e| format!("{}: {e}", own.display()))?,
-            false => {
-                let _ = fs::remove_file(index);
-            } // a repository with nothing staged yet has no index
+        if !(reuse_index && index.is_file()) {
+            let own = self.index.clone().ok_or("not a git project")?;
+            match own.is_file() {
+                true => fs::copy(&own, index)
+                    .map(|_| ())
+                    .map_err(|e| format!("{}: {e}", own.display()))?,
+                false => {
+                    let _ = fs::remove_file(index);
+                } // a repository with nothing staged yet has no index
+            }
         }
         git_index(&self.repo, index, &["add", "-A"])?;
         git_index(&self.repo, index, &["write-tree"])
@@ -4517,11 +4553,14 @@ impl Session {
         }
         // A turn in the owner's folder, stopped or not: what it changed there, for its last line and /undo.
         if let Some(before) = self.jobs[id - 1].before.clone()
-            && let Ok(after) = self.snapshot(&self.jobs[id - 1].dir.join("index"))
+            && let Ok(after) = self.snapshot_with_reuse(&self.jobs[id - 1].dir.join("index"), true)
         {
-            let changed = self
-                .folder_git(&["diff", "--name-only", &before, &after])
-                .unwrap_or_default();
+            let changed = if before == after {
+                String::new()
+            } else {
+                self.folder_git(&["diff", "--name-only", &before, &after])
+                    .unwrap_or_default()
+            };
             let mut changed: Vec<String> = changed.lines().map(str::to_string).collect();
             // Another agent's turn here at the same time (/separate) is in this diff too: the turn keeps only the
             // files it said it edited and the other did not, so /undo never takes back the other's work. A command
@@ -5090,7 +5129,8 @@ impl Session {
             .unwrap_or(0);
         let mut by: Vec<BTreeMap<String, Tokens>> = secs.iter().map(|_| BTreeMap::new()).collect();
         let mut first = None;
-        for r in read_usage_rows(&self.root.join("usage.jsonl")).0 {
+        let usage = read_usage_rows(&self.root.join("usage.jsonl"));
+        for r in &usage.0 {
             let at = r["at"].as_u64().unwrap_or(0);
             first = first.or(Some(at));
             let age = now.saturating_sub(at);
@@ -5118,7 +5158,8 @@ impl Session {
     pub fn limits_hit_since(&self, secs: u64) -> Vec<(String, String, u64, Option<u64>)> {
         let now = limits::unix_now();
         let mut last: BTreeMap<String, (String, u64, Option<u64>)> = BTreeMap::new();
-        for r in read_usage_rows(&self.root.join("usage.jsonl")).0 {
+        let usage = read_usage_rows(&self.root.join("usage.jsonl"));
+        for r in &usage.0 {
             let (Some(kind), at) = (
                 r.pointer("/limit/kind").and_then(|k| k.as_str()),
                 r["at"].as_u64().unwrap_or(0),
@@ -5156,7 +5197,8 @@ impl Session {
     pub fn job_usage(&self, dir: &Path) -> JobUsage {
         let wanted = dir.to_string_lossy();
         let mut found = None;
-        for r in read_usage_rows(&self.root.join("usage.jsonl")).0 {
+        let usage = read_usage_rows(&self.root.join("usage.jsonl"));
+        for r in &usage.0 {
             if r["job"].as_str() != Some(wanted.as_ref()) {
                 continue;
             }
@@ -5187,7 +5229,8 @@ impl Session {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let mut by_agent: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        for r in read_usage_rows(&self.root.join("usage.jsonl")).0 {
+        let usage = read_usage_rows(&self.root.join("usage.jsonl"));
+        for r in &usage.0 {
             let (Some(at), Some(agent), Some(ms)) = (r["at"].as_u64(), r["agent"].as_str(), r["ttft_ms"].as_u64())
             else {
                 continue;
@@ -8869,6 +8912,34 @@ mod tests {
         assert_eq!(s.clear_diagnostics(), MAX_DIAGNOSTICS);
         assert!(s.diagnostics.is_empty());
         assert_eq!(s.diagnostics_dropped, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_usage_rows_cache_invalidates_on_append() {
+        let dir = std::env::temp_dir().join(format!("ringo-usage-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usage.jsonl");
+        fs::write(&path, "{\"agent\":\"claude\",\"input\":10}\nnot-json\n").unwrap();
+
+        let first = read_usage_rows(&path);
+        assert_eq!(first.0.len(), 1);
+        assert_eq!(first.1, 1);
+
+        // Second read hits cache and returns same Arc.
+        let second = read_usage_rows(&path);
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+        // Appending a new row invalidates cache immediately.
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "{{\"agent\":\"codex\",\"input\":20}}").unwrap();
+        }
+        let third = read_usage_rows(&path);
+        assert_eq!(third.0.len(), 2);
+        assert_eq!(third.1, 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }
