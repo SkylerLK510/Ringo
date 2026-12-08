@@ -225,6 +225,23 @@ print('No defects found.')
         self.assertEqual(bundle, self.bundle)
         self.assertEqual(observed, manifest)
 
+    def test_flat_runtime_bundle_still_verifies(self):
+        legacy = self.root / 'legacy'
+        manifest = copy.deepcopy(self.manifest)
+        manifest['files'] = {}
+        for name, digest in self.manifest['files'].items():
+            flat_name = name.removeprefix('src/')
+            target = legacy / flat_name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.bundle / name, target)
+            manifest['files'][flat_name] = digest
+        (legacy / 'release.json').write_bytes(latency.canonical(manifest) + b'\n')
+        rid = latency.sha(manifest)
+        directory = self.state / 'bundles' / rid
+        legacy.rename(directory)
+
+        self.assertEqual(rel.verify(self.state, rid), (directory, manifest))
+
     def test_missing_non_runtime_inventory_file_is_rejected(self):
         parent = self.bundle / 'prompts'
         parent.chmod(0o755)

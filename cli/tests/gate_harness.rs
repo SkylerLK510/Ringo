@@ -30,7 +30,7 @@ const DRIVER: &str = r####"
 import hashlib, io, json, os, stat, subprocess, sys, threading, time
 from pathlib import Path
 root, mode = sys.argv[1], sys.argv[2]
-sys.path.insert(0, root)
+sys.path[:0] = [str(Path(root) / 'src'), root]
 import backends, harness
 
 def out(x):

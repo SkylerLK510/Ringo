@@ -23,18 +23,16 @@ or secret and ask for a private reporting route.
 | --- | --- |
 | `cli/src/` | Rust terminal UI, agent sessions and native pipeline runtime |
 | `cli/tests/` | Engine, shell, runtime parity and scenario integration tests |
-| `ringo.py`, `harness.py`, `workflow.py`, `backends.py` | Python entrypoint, orchestration, file work and model execution |
-| `research.py`, `context.py`, `findings.py` | Source verification, review context and findings output |
-| `evaluate.py`, `improve.py`, `releases.py` | Evaluation, improvement search and release gates |
-| `turnrun*.py`, `cli/src/turn_policy.rs` | Experimental turn measurement, isolation and policy campaigns |
+| `install.sh`, `ringo.py` | Standalone prebuilt installer and Python entry point |
+| `src/` | Python runtime, release tooling and experimental turn runners |
+| `scripts/` | Standalone benchmarks and research utilities |
 | `plans/`, `prompts/` | Pipeline configuration and instructions |
 | `examples/`, `tests/` | Starter task specs and Python tests |
 | `docs/` | User documentation, technical references and experiment records |
 | `adapters/` | External benchmark integration |
 
-Root-level Python modules are part of the runtime layout. Keep structural refactors
-separate from presentation cleanup so imports, release inventories and entrypoints can
-be reviewed and tested together.
+Keep structural refactors separate from presentation cleanup so imports, release
+inventories and entry points can be reviewed and tested together.
 
 ## Work on a change
 
@@ -47,7 +45,7 @@ Run the checks that cover the change from the repository root:
 
 ```sh
 # Python runtime changes: offline suite, no provider inference
-python3 -m unittest discover -s tests -q
+python3 -m unittest discover -s tests -t . -q
 
 # Rust changes: engine, shell and parity/scenario gates
 cargo test --manifest-path cli/Cargo.toml --locked --all-features --no-fail-fast
@@ -78,7 +76,7 @@ the terminal, interactions and visual result.
   Running ordinary offline tests does not authorize inference.
 - Preserve protected checks, held-out splits, release integrity and human adoption gates.
 - Record measured improvements in `docs/improvements/log.json` with redacted, pinned
-  evidence, then run `python3 improvement_log.py --write`. The generated log must agree
+  evidence, then run `python3 src/improvement_log.py --write`. The generated log must agree
   with that evidence. Put non-improvements in their own experiment reports.
 
 ## Open a pull request

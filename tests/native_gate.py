@@ -26,7 +26,7 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(HERE))
+sys.path[:0] = [str(HERE / 'src'), str(HERE)]
 import releases  # noqa: E402
 from latency import sha  # noqa: E402
 

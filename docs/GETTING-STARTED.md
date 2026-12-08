@@ -3,8 +3,8 @@
 [Documentation](README.md) · [Project home](../README.md)
 
 Choose the terminal shell for interactive work, or the Python CLI for scripted pipelines.
-Both use the same repository. Keep the checkout available after installation: it contains
-the prompts, plans and Python runtime the installed binary uses.
+Prebuilt releases include the Python runtime, prompts and plans. Source builds use
+those files from the checkout, so keep it available after installing with Cargo.
 
 ## Install the terminal shell
 
@@ -77,7 +77,7 @@ brew install python git                    # Homebrew; or install Python from py
 git clone https://github.com/SkylerLK510/Ringo.git
 cd Ringo
 python3 --version                          # must print 3.11 or newer
-python3 -m unittest discover -s tests -q   # offline check: makes no model calls
+python3 -m unittest discover -s tests -t . -q   # offline check: makes no model calls
 python3 ringo.py --help
 ```
 
@@ -93,7 +93,7 @@ sudo apt update && sudo apt install -y python3 git   # Debian, Ubuntu
 git clone https://github.com/SkylerLK510/Ringo.git
 cd Ringo
 python3 --version                          # must print 3.11 or newer
-python3 -m unittest discover -s tests -q
+python3 -m unittest discover -s tests -t . -q
 python3 ringo.py --help
 ```
 

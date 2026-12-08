@@ -37,7 +37,7 @@ fn python_exe() -> &'static str {
 fn python(code: &str, input: &str) -> String {
     let prelude = format!(
         "import sys; sys.path.insert(0, {})\n",
-        pyjson::quote(&root().to_string_lossy())
+        pyjson::quote(&root().join("src").to_string_lossy())
     );
     let mut child = Command::new(python_exe())
         .args(["-B", "-c", &(prelude + code)])
@@ -1287,7 +1287,7 @@ fn run_case(case: &Case) -> (Seen, Seen) {
                 let mut c = Command::new(python_exe());
                 let prelude = format!(
                     "import sys; sys.path.insert(0, {})\n",
-                    pyjson::quote(&root().to_string_lossy())
+                    pyjson::quote(&root().join("src").to_string_lossy())
                 );
                 c.args(["-B", "-c", &(prelude + DRIVER_PY)]);
                 c

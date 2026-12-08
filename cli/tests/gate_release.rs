@@ -40,13 +40,14 @@ fn only_the_staged_releases_own_binary_runs_pinned() {
     let built = PathBuf::from(env!("CARGO_BIN_EXE_ringo"));
     // releases.py stages this build as a native release, with a passing gate report naming it
     let stage = format!(
-        "import json, sys; sys.path.insert(0, {home:?}); import releases, latency\n\
+        "import json, sys; sys.path.insert(0, {src:?}); import releases, latency\n\
          from pathlib import Path\n\
          binary = Path({built:?}); report = Path({tmp:?}) / 'gate.json'\n\
          report.write_text(json.dumps({{'version': 1, 'binary_sha256': releases.file_hash(binary),\n\
            'reference_sha256': latency.sha(releases.inventory(Path({home:?}))), 'tasks': ['t'], 'mismatches': []}}))\n\
          print(releases.stage(Path({home:?}), Path({state:?}), native=binary, gate=report))",
         home = home().to_str().unwrap(),
+        src = home().join("src").to_str().unwrap(),
         built = built.to_str().unwrap(),
         tmp = tmp.to_str().unwrap(),
         state = state.to_str().unwrap()
@@ -148,7 +149,7 @@ fn only_the_staged_releases_own_binary_runs_pinned() {
     // an active release: releases.py's records (canonical JSON and a newline, named by their hash) and pointer
     let activate = |release: &str| -> String {
         let script = format!(
-            "import sys; sys.path.insert(0, {home:?}); import latency\n\
+            "import sys; sys.path.insert(0, {src:?}); import latency\n\
              from pathlib import Path\n\
              state = Path({state:?}).resolve()\n\
              record = {{'version': 1, 'release': {release:?}, 'approved_by': 'gate test', 'latency': {{}},\n\
@@ -158,7 +159,7 @@ fn only_the_staged_releases_own_binary_runs_pinned() {
              (state / 'active.json').write_bytes(latency.canonical({{'version': 1,\n\
                'active': {{'release': {rid:?}, 'approval': aid}}, 'previous': None}}) + b'\\n')\n\
              print(aid)",
-            home = home().to_str().unwrap(),
+            src = home().join("src").to_str().unwrap(),
             state = state.to_str().unwrap(),
             release = release,
             rid = rid

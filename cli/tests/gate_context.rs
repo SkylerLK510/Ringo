@@ -19,7 +19,8 @@ fn root() -> PathBuf {
 /// (<module>, ringo.main, harness.main, task, repo_material, build), which decides where RecursionError starts.
 const ORACLE: &str = r#"
 import inspect, json, sys
-sys.path.insert(0, sys.argv[1])
+from os.path import join
+sys.path[:0] = [join(sys.argv[1], 'src'), sys.argv[1]]
 import context
 
 def conv(x):

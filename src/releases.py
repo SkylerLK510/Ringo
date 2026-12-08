@@ -20,6 +20,8 @@ RUNTIME = ('ringo.py', 'src/harness.py', 'src/taskreport.py', 'src/backends.py',
 # Files that joined the runtime after releases already existed. New bundles always include them; a bundle staged
 # before one joined still verifies without it, since that bundle has no feature that runs it.
 LATER_RUNTIME = {'src/spec_runner.py', 'src/research.py', 'src/taskreport.py'}
+REQUIRED_RUNTIME = set(RUNTIME) - LATER_RUNTIME
+LEGACY_REQUIRED_RUNTIME = {Path(name).name for name in REQUIRED_RUNTIME}
 IDENT = re.compile(r'[0-9a-f]{64}')
 # A release may also carry the Rust runtime (the `ringo` binary built from cli/), with the differential gate report
 # that proved it sends the same requests as this Python runtime. Then review, design and work run the bundled binary.
@@ -333,8 +335,11 @@ def verify(root, rid):
             or type(manifest['version']) is not int or manifest['version'] != 1 or sha(manifest) != rid \
             or not isinstance(manifest['files'], dict) or not isinstance(manifest['quality'], dict) \
             or not isinstance(manifest['default_review_sha256'], str) \
-            or not IDENT.fullmatch(manifest['default_review_sha256']) \
-            or not (set(RUNTIME) - LATER_RUNTIME).issubset(manifest['files']):
+            or not IDENT.fullmatch(manifest['default_review_sha256']):
+        raise ValueError('release manifest integrity failure')
+    # Already staged releases keep their original file paths and content hashes.
+    required = REQUIRED_RUNTIME if (bundle / 'src').is_dir() else LEGACY_REQUIRED_RUNTIME
+    if not required.issubset(manifest['files']):
         raise ValueError('release manifest integrity failure')
     if 'native' in manifest and (manifest['native'] != NATIVE or not set(NATIVE.values()).issubset(manifest['files'])):
         raise ValueError('release manifest integrity failure')

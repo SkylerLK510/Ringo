@@ -58,7 +58,7 @@ jobs:
           BIN: ${{ matrix.bin }}
         run: |
           python - <<'PY'
-          import hashlib, json, os, pathlib, subprocess, tarfile, tempfile, zipfile
+          import hashlib, json, os, pathlib, shutil, subprocess, tarfile, tempfile, zipfile
 
           target = os.environ["TARGET"]
           ext = os.environ["EXT"]
@@ -69,9 +69,10 @@ jobs:
           asset = dist / f"ringo-{target}.{ext}"
 
           tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "ringo.py", "src/",
-                                             "prompts/", "plans/", "local_worker/"])
+                                             "prompts/", "plans/", "local_worker/",
+                                             "scripts/bench_latency.py"])
           runtime = [pathlib.Path(os.fsdecode(name)) for name in tracked.split(b"\0") if name]
-          runtime = [p for p in runtime if p.as_posix() == "ringo.py" or
+          runtime = [p for p in runtime if p.as_posix() in {"ringo.py", "scripts/bench_latency.py"} or
                      p.parts[0] in {"src", "prompts", "plans", "local_worker"}]
           marker = dist / ".ringo-commit"
           marker.write_text(os.environ["GITHUB_SHA"] + "\n")
@@ -102,8 +103,25 @@ jobs:
               subprocess.run([exe, "review", "--help"], cwd=root, env=env, check=True)
               subprocess.run([exe, "release", "--help"], cwd=root, env=env, check=True)
 
-          marker.unlink()
           digest = hashlib.sha256(asset.read_bytes()).hexdigest()
+          if ext == "tar.gz":
+              with tempfile.TemporaryDirectory(prefix="ringo-install-") as tmp:
+                  root = pathlib.Path(tmp)
+                  feed = root / "feed"
+                  feed.mkdir()
+                  shutil.copyfile(asset, feed / asset.name)
+                  (feed / "manifest.json").write_text(json.dumps({
+                      "commit": os.environ["GITHUB_SHA"],
+                      "assets": {target: {"name": asset.name, "sha256": digest}},
+                  }))
+                  env = dict(os.environ, HOME=tmp, RINGO_RELEASE_HOME=str(root / "state"),
+                             RINGO_INSTALL_DIR=str(root / "bin"), RINGO_RELEASE_URL=f"file://{feed}")
+                  env.pop("RINGO_HOME", None)
+                  with open("install.sh") as installer:
+                      subprocess.run(["sh"], stdin=installer, cwd=root, env=env, check=True)
+                  subprocess.run([root / "bin" / bin_name, "release", "--help"], cwd=root, env=env, check=True)
+
+          marker.unlink()
           # Include the archive digest so retries leave any archive referenced by the live feed intact.
           named = dist / f"ringo-{target}-{os.environ['GITHUB_SHA'][:7]}-{digest[:12]}.{ext}"
           asset.rename(named)

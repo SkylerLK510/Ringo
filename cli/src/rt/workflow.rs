@@ -21,7 +21,7 @@ use crate::rt::{Error, Exc, Result, backends, pipelines, py, pyjson, terminal};
 use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const LIMIT: usize = 2_000_000;
 pub const MARK: &str = "@@@ ";
@@ -2979,7 +2979,7 @@ impl Work<'_> {
             Value::String(py::value_str(getitem(tests, "python")?)),
             "-I".into(),
             "-B".into(),
-            Value::String(path_text(&self.here.join("spec_runner.py"))),
+            Value::String(path_text(&python_source(&self.here, "spec_runner.py"))),
             Value::String(path_text(root)),
             Value::String(path_text(&suite.path)),
             "--json".into(),
@@ -3244,6 +3244,12 @@ fn json_loads(text: &str) -> Result<Value> {
     decoder.loads(text).map_err(|f| f.into_error(text))
 }
 
+// Prebuilt runtimes published before the layout change stored Python modules at the root.
+fn python_source(home: &Path, name: &str) -> PathBuf {
+    let src = home.join("src");
+    if src.is_dir() { src.join(name) } else { home.join(name) }
+}
+
 /// workflow.run: bounded artifact revision of the spec at spec_path into the new folder out. `implementation` is
 /// the identity rt::select chose for this binary (Python's run computes releases.identity(HERE)). Returns the
 /// report; ValueError and OSError before the run starts (an invalid spec or folder) propagate.
@@ -3276,7 +3282,7 @@ pub fn run_with_progress(
         write_json(&out.join("spec.json"), &spec)?;
         let mut identity = items_of(implementation)?.clone();
         identity.insert("effective_quality_claim".into(), Value::Null);
-        let source = here.join("workflow.py");
+        let source = python_source(&here, "workflow.py");
         let bytes = std::fs::read(&source).map_err(|e| py::path_error(&e, &source))?;
         let record = obj(vec![
             ("workflow_sha256", Value::String(crate::rt::sha256_hex(&bytes))),

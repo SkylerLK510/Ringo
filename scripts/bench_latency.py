@@ -17,6 +17,9 @@ import subprocess
 import sys
 import time
 
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+
 import latency
 import backends
 import releases
@@ -39,8 +42,11 @@ def baseline_setup(baseline=None, release_id=None, state=None, launcher=None):
     if launcher is not None:
         raise ValueError('a custom baseline launcher requires --baseline-release')
     baseline = Path(baseline).resolve()
+    runtime = releases.RUNTIME
+    if not (baseline / 'src' / 'harness.py').is_file():
+        runtime = tuple(Path(name).name for name in runtime)
     identity = 'checkout:' + latency.sha({name: releases.file_hash(baseline / name)
-                                        for name in releases.RUNTIME if (baseline / name).is_file()})
+                                        for name in runtime if (baseline / name).is_file()})
     return identity, releases.config_hash(releases.default_plan(baseline)), \
         [sys.executable, str(baseline / 'ringo.py')]
 
