@@ -101,16 +101,42 @@ impl Session {
                 else {
                     return None;
                 };
-                let task: String = j.title_full.split_whitespace().collect::<Vec<_>>().join(" ");
-                let task = match task.char_indices().nth(300) {
-                    Some((at, _)) => format!("{}…", &task[..at]),
-                    None => task,
+                let squash = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+                // the lines the owner steered it with are appended to its request (`steered`): told apart, so the
+                // request is not a run-on cut mid-word
+                let mut said = j.title_full.split("\n\nthen, while it worked: ");
+                let first = squash(said.next().unwrap_or_default());
+                let steered: Vec<String> = said.map(squash).collect();
+                // to `max` characters, marked "…", at a space when one is in the last fifth
+                let clip = |text: &str, max: usize| match text.char_indices().nth(max) {
+                    Some((at, _)) => {
+                        let head = &text[..at];
+                        let end = head.rfind(' ').filter(|&space| space >= at - at / 5).unwrap_or(at);
+                        format!("{}…", head[..end].trim_end())
+                    }
+                    None => text.to_string(),
+                };
+                let task = match steered.split_last() {
+                    None => match first.char_indices().nth(300) {
+                        Some((at, _)) => format!("\"{}…\"", &first[..at]),
+                        None => format!("\"{first}\""),
+                    },
+                    Some((latest, earlier)) => format!(
+                        "\"{}\"; the owner's latest line while it worked: \"{}\"{}",
+                        clip(&first, 200),
+                        clip(latest, 200),
+                        match earlier.len() {
+                            0 => String::new(),
+                            1 => " (1 earlier line left out)".to_string(),
+                            n => format!(" ({n} earlier lines left out)"),
+                        }
+                    ),
                 };
                 let edited = match j.touched.is_empty() {
                     true => String::new(),
                     false => format!("; edited so far: {}", files(&j.touched)),
                 };
-                (other != agent).then(|| format!("#{} {}, asked: \"{task}\"{edited}", j.id, other.name()))
+                (other != agent).then(|| format!("#{} {}, asked: {task}{edited}", j.id, other.name()))
             })
             .collect();
         (!busy.is_empty()).then(|| {
@@ -630,31 +656,21 @@ impl Session {
 
     /// A short anchor prepended to a fresh start's record (zero model calls). It never repeats the selected task's
     /// owner state: a fresh start always carries a complete task assignment (a new provider conversation gets the
-    /// full one), so the anchor points at it instead of copying it, and nothing required is ever cut here. It also
-    /// names the latest failed turn, so a fresh agent does not blindly repeat it. At most ANCHOR_BYTES, and the anchor
-    /// and the record share RECORD_BYTES (`fresh_record_full`).
-    pub(super) fn ground_truth_anchor(&self, turns: &[&Job]) -> String {
+    /// full one), so the anchor points at it instead of copying it, and nothing required is ever cut here. A failed
+    /// turn is not named here: the record keeps the newest turn, and tells how every failed one ended. At most
+    /// ANCHOR_BYTES, and the anchor and the record share RECORD_BYTES (`fresh_record_full`).
+    pub(super) fn ground_truth_anchor(&self) -> String {
         let mut items: Vec<String> = Vec::new();
         if let Ok(Some(task)) = self.selected_task() {
             items.push(format!("- Task {} at revision {}: its complete owner state (objective, constraints, decisions, \
                                 rejected approaches, next action, open issues) is the RINGO TASK ASSIGNMENT block of this \
                                 message; it is not repeated here.", task.id, task.revision));
         }
-        if let Some((fid, why)) = turns.iter().rev().find_map(|j| match &j.status {
-            Status::Failed(w) if !w.trim().is_empty() => Some((j.id, w.trim())),
-            _ => None,
-        }) {
-            let short = parse::short(why, 220);
-            items.push(format!("- Last failure (#{fid}, do not repeat blindly): {short}"));
-        }
         if items.is_empty() {
             return String::new();
         }
-        // already bounded by construction (an id, a number, 220 characters); the cut is the hard stop behind that
-        record_head(
-            &format!("### Ground truth (pinned across compaction)\n{}\n\n", items.join("\n")),
-            ANCHOR_BYTES,
-        )
+        // already bounded by construction (a task id and a number); the cut is the hard stop behind that
+        record_head(&format!("{GROUND_TRUTH_HEAD}{}\n\n", items.join("\n")), ANCHOR_BYTES)
     }
 
     /// `fresh_record` with its anchor, and whether the inline record holds everything the whole one does. The
@@ -676,7 +692,7 @@ impl Session {
         anchored: bool,
     ) -> (String, String, bool) {
         let anchor = if anchored {
-            self.ground_truth_anchor(turns)
+            self.ground_truth_anchor()
         } else {
             String::new()
         };
@@ -752,9 +768,11 @@ impl Session {
     }
 
     /// `record_full` within `limit` inline bytes instead of RECORD_BYTES (a fresh start's anchor takes the rest).
-    /// `limit` is RECORD_BYTES less an anchor of at most ANCHOR_BYTES, so every bound below keeps its slack.
+    /// `limit` is RECORD_BYTES less an anchor of at most ANCHOR_BYTES, so every bound below keeps its slack. The least
+    /// it is ever given: an adaptive record (MIN_ADAPTIVE_RECORD_BYTES) less the anchor, of which the turns before a
+    /// restart may take a third and the separator (70 bytes), and the 128 bytes held back for a notice.
     pub(super) fn record_within(&self, turns: &[&Job], cap: usize, limit: usize) -> (String, String, bool) {
-        debug_assert!((MIN_ADAPTIVE_RECORD_BYTES / 2 - ANCHOR_BYTES..=RECORD_BYTES).contains(&limit));
+        debug_assert!(((MIN_ADAPTIVE_RECORD_BYTES - ANCHOR_BYTES) * 2 / 3 - 128..=RECORD_BYTES).contains(&limit));
         let cut = |text: &str, n: usize| match text.char_indices().nth(n) {
             Some((at, _)) => format!("{}… (cut; the whole is in the record)", &text[..at]),
             None => text.to_string(),
@@ -789,7 +807,18 @@ impl Session {
                 // In a tight record, leave room for the reply even if the request is long or multibyte.
                 record_head(&cut(said, 4000), limit / 4)
             };
-            let mut part = format!("#{} · the owner to {who}: {owner}\n", j.id);
+            // a question another agent put through Ringo is not the owner's words
+            let asker = j
+                .asked_by
+                .as_ref()
+                .and_then(|(by, _)| match self.jobs.get(by.checked_sub(1)?)?.kind {
+                    Kind::Agent { agent, .. } => Some(agent.name()),
+                    Kind::Ringo { .. } => None,
+                });
+            let mut part = match asker {
+                Some(asker) => format!("#{} · {asker} asked {who} (relayed by Ringo): {owner}\n", j.id),
+                None => format!("#{} · the owner to {who}: {owner}\n", j.id),
+            };
             let reply = j.reply();
             // an earlier turn that changed files: its big code blocks go, in the inline record only (elide_code_blocks)
             let reply = match !full && !j.changed.is_empty() && turns.last().is_some_and(|last| last.id != j.id) {
@@ -797,11 +826,21 @@ impl Session {
                 false => reply.trim().to_string(),
             };
             let reply = reply.as_str();
+            // a reply is told as a finished turn's is: whole when full, to 6000 when whole, else its first paragraph
+            let form = match (full, whole) {
+                (true, _) => reply.to_string(),
+                (_, true) => cut(reply, 6000),
+                _ => cut(reply.split("\n\n").next().unwrap_or(""), 600),
+            };
             part += &match &j.status {
-                Status::Done if full => format!("{who}: {reply}\n"),
-                Status::Done if whole => format!("{who}: {}\n", cut(reply, 6000)),
-                Status::Done => format!("{who}: {}\n", cut(reply.split("\n\n").next().unwrap_or(""), 600)),
+                Status::Done => format!("{who}: {form}\n"),
+                // a turn that ended badly may have said its piece first (exit 143 after the answer)
+                Status::Failed(why) if !reply.is_empty() => {
+                    let why = if full { why.clone() } else { cut(why, 300) };
+                    format!("{who} (failed: {why}; what it said before it ended): {form}\n")
+                }
                 Status::Failed(why) => format!("{who}: (failed: {why})\n"),
+                _ if !reply.is_empty() => format!("{who} (stopped before it finished; what it said by then): {form}\n"),
                 _ => format!("{who}: (stopped before it finished)\n"),
             };
             // the failed steps, each told once: five different ones, not one failure run five times
@@ -816,7 +855,12 @@ impl Session {
                     j.steps
                         .iter()
                         .rev()
-                        .take(if whole { 5 } else { 0 })
+                        .take(match (whole, &j.status) {
+                            (true, _) => 5,
+                            (false, Status::Done) => 0,
+                            // an older turn that ended badly keeps the last steps it took
+                            _ => 3,
+                        })
                         .rev()
                         .map(String::as_str)
                         .filter(|s| !s.starts_with(parse::FAILED)),
@@ -885,7 +929,7 @@ impl Session {
                 let part = render(j, is_whole(i, j), false);
                 // Reserve space for an omission notice; count the join separators too. Even one turn can overflow
                 // through a huge file list, failure message or multibyte text, so the newest turn must also be bounded.
-                let part = record_head(&part, limit - 128);
+                let part = record_head(&part, limit.saturating_sub(128));
                 if used + part.len() + usize::from(!kept.is_empty()) > limit && !kept.is_empty() {
                     let first = if pinned { turns[1].id } else { turns[0].id };
                     let count = if pinned { i } else { i + 1 };
@@ -905,7 +949,7 @@ impl Session {
             }
             (kept, kept_turn, used, left_out)
         };
-        let (mut kept, mut kept_turn, mut used, left_out) = fill(limit - 128, false);
+        let (mut kept, mut kept_turn, mut used, left_out) = fill(limit.saturating_sub(128), false);
         if left_out && turns.len() > 1 {
             // The first turn is the owner's original request and the newest-first fill leaves it out first, so a long
             // session lost the very words everything after it builds on. Pin those words (to OWNER_PIN_BYTES) at the
@@ -923,7 +967,7 @@ impl Session {
                 OWNER_PIN_BYTES,
             );
             let pin = format!("{words}(the rest of #{} is in the whole record)\n", turns[0].id);
-            let (mut k, mut kt, u, _) = fill((limit - 128).saturating_sub(pin.len() + 1), true);
+            let (mut k, mut kt, u, _) = fill(limit.saturating_sub(128).saturating_sub(pin.len() + 1), true);
             k.push(pin.clone());
             kt.push(None);
             used = u + pin.len() + 1;
@@ -994,7 +1038,7 @@ impl Session {
             kept_turn.insert(at, None);
         }
         // The rich tier: the saving pays for the replies and steps the lean record cut.
-        let mut room = cap.min(limit - 128).saturating_sub(total(&kept));
+        let mut room = cap.min(limit.saturating_sub(128)).saturating_sub(total(&kept));
         for (at, i) in kept_turn.iter().enumerate().rev() {
             let Some(i) = *i else { continue };
             if room == 0 {
@@ -1004,7 +1048,7 @@ impl Session {
             if is_whole(i, j) {
                 continue;
             }
-            let richer = record_head(&render(j, true, false), limit - 128);
+            let richer = record_head(&render(j, true, false), limit.saturating_sub(128));
             if let Some(extra) = richer.len().checked_sub(kept[at].len()).filter(|extra| *extra <= room) {
                 room -= extra;
                 kept[at] = richer;
