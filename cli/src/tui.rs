@@ -339,10 +339,10 @@ const COMMANDS: &[CommandHelp] = &[
     },
     CommandHelp {
         name: "dev",
-        usage: "/dev",
-        description: "toggle prompt-assembly diagnostics",
+        usage: "/dev [log|clear]",
+        description: "toggle live diagnostics and inspect recorded internal/background failures",
         aliases: &[],
-        takes_args: false,
+        takes_args: true,
     },
     CommandHelp {
         name: "update",
@@ -560,18 +560,28 @@ fn load_history() -> Vec<String> {
     lines
 }
 
-fn save_history(line: &str) {
+fn save_history(line: &str) -> Result<(), String> {
     use std::io::Write;
     // a test's lines are not the owner's
     if cfg!(test) {
-        return;
+        return Ok(());
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    let path = history_file();
+    let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(history_file())
-    {
-        let _ = writeln!(file, "{}", serde_json::json!(line));
+        .open(&path)
+        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    writeln!(file, "{}", serde_json::json!(line)).map_err(|e| format!("could not append to {}: {e}", path.display()))
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
     }
 }
 
@@ -627,6 +637,13 @@ const TASK_USAGE: &str = "/task lists tasks; /task create OBJECTIVE; /task inspe
                           /task update artifact add|remove ...";
 
 #[derive(Debug, PartialEq)]
+pub enum DevCmd {
+    Toggle,
+    Log,
+    Clear,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Cmd {
     /// A plain line: for the agent the owner is talking to.
     Talk(String),
@@ -669,7 +686,7 @@ pub enum Cmd {
     Setup,
     Connect(String),
     Env(String),
-    Dev,
+    Dev(DevCmd),
     Doctor,
     Theme(Option<String>),
     /// `/update` (None) or `/update auto on|off`.
@@ -926,7 +943,12 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "setup" => Ok(Cmd::Setup),
             "connect" => Ok(Cmd::Connect(tail.into())),
             "env" => Ok(Cmd::Env(tail.into())),
-            "dev" => Ok(Cmd::Dev),
+            "dev" => match tail {
+                "" => Ok(Cmd::Dev(DevCmd::Toggle)),
+                "log" | "errors" | "status" => Ok(Cmd::Dev(DevCmd::Log)),
+                "clear" => Ok(Cmd::Dev(DevCmd::Clear)),
+                _ => Err("/dev toggles live diagnostics; /dev log shows recorded failures; /dev clear resets them".into()),
+            },
             "doctor" => Ok(Cmd::Doctor),
             "undo" => Ok(Cmd::Undo),
             "copy" => Ok(Cmd::Copy),
@@ -2583,6 +2605,8 @@ type Mark = (usize, usize, usize);
 /// How many entries the conversation keeps on screen before the oldest go (all of it is saved when the shell ends).
 const KEEP: usize = 20_000;
 
+type ReleaseCheck = (String, Option<crate::updates::Release>, Option<String>);
+
 type CapabilityProbe = (
     PathBuf,
     Instant,
@@ -2662,9 +2686,9 @@ struct App {
     /// `/update check` asked for a fresh background check of Ringo and connected agents.
     recheck: bool,
     update_ringo_now: bool,
-    /// The pipelines' release being checked or approved in the background (updates::check_release), and a checked
-    /// one waiting for `/update approve`.
-    releasing: Option<std::thread::JoinHandle<(String, Option<crate::updates::Release>)>>,
+    /// The pipelines' release being checked or approved in the background (updates::check_release_detailed), and a
+    /// checked one waiting for `/update approve`.
+    releasing: Option<std::thread::JoinHandle<ReleaseCheck>>,
     release: Option<crate::updates::Release>,
     /// Background `/status` / `/doctor` probe so subscription/environment checks never block the UI thread.
     doctor_job: Option<std::thread::JoinHandle<String>>,
@@ -2943,6 +2967,30 @@ impl App {
         self.last = 0;
     }
 
+    /// Records an internal or background failure so nothing fails silently; when `/dev` mode is on, prints it live.
+    fn record_failure(&mut self, source: &str, detail: impl Into<String>) {
+        self.s.record_diagnostic(source, detail);
+        self.drain_session_diagnostics();
+    }
+
+    /// Prints any newly queued `Session` diagnostics live into the conversation when `/dev` mode is on.
+    fn drain_session_diagnostics(&mut self) {
+        for d in self.s.drain_dev_diagnostics() {
+            let t = self.theme;
+            self.out.push(Out::Line(
+                Line::from(vec![
+                    Span::styled(
+                        format!("  [dev {:02}:{:02}] {}: ", d.at_secs / 60, d.at_secs % 60, d.source),
+                        t.warn,
+                    ),
+                    Span::styled(d.detail, t.dim),
+                ]),
+                4,
+            ));
+            self.last = 0;
+        }
+    }
+
     /// A blank line, unless the conversation just had one.
     fn gap(&mut self) {
         if self.out.last().is_some_and(|o| !o.blank()) {
@@ -3170,6 +3218,7 @@ impl App {
         if any {
             self.keep();
         }
+        self.drain_session_diagnostics();
     }
 
     /// Shows job `id`'s reply being written as it stands `age` after its last piece (see `steady`). True when what
@@ -4330,7 +4379,7 @@ impl App {
             );
         }
         self.s.hold = Some(CHECKING.into());
-        self.releasing = Some(std::thread::spawn(|| crate::updates::check_release(true)));
+        self.releasing = Some(std::thread::spawn(|| crate::updates::check_release_detailed(true)));
         Some(
             "  checking the pipelines' release against this Ringo: an offline speed check, no model calls, up to \
               3 minutes; jobs wait until it finishes"
@@ -4343,14 +4392,31 @@ impl App {
         if !self.releasing.as_ref().is_some_and(|h| h.is_finished()) {
             return false;
         }
-        let (line, ready) = self.releasing.take().and_then(|h| h.join().ok()).unwrap_or_default();
+        let Some(handle) = self.releasing.take() else {
+            return false;
+        };
         if self.s.hold.as_deref() == Some(CHECKING) {
             self.s.hold = None;
         }
-        if !line.is_empty() {
-            self.say(line);
+        match handle.join() {
+            Ok((line, ready, err)) => {
+                if let Some(err) = err {
+                    self.record_failure("release-check", err);
+                }
+                if !line.is_empty() {
+                    self.say(line);
+                }
+                self.release = ready;
+            }
+            Err(payload) => {
+                let msg = panic_message(payload.as_ref());
+                self.record_failure("release-check", format!("background worker panicked: {msg}"));
+                self.say(format!(
+                    "  the pipelines' release check failed unexpectedly (background worker panicked: {msg})"
+                ));
+                self.release = None;
+            }
         }
-        self.release = ready;
         true
     }
 
@@ -4364,8 +4430,12 @@ impl App {
                 self.say(report);
                 true
             }
-            Some(Err(_)) => {
-                self.say("  /doctor failed unexpectedly (background check panicked)");
+            Some(Err(payload)) => {
+                let msg = panic_message(payload.as_ref());
+                self.record_failure("doctor", format!("background check panicked: {msg}"));
+                self.say(format!(
+                    "  /doctor failed unexpectedly (background check panicked: {msg})"
+                ));
                 true
             }
             None => false,
@@ -4379,19 +4449,30 @@ impl App {
             .partition(|(_, _, h)| h.is_finished());
         self.plans = running;
         for (expected_agent, said, handle) in done {
-            let Ok((agent, result)) = handle.join() else {
-                if said {
-                    let (style, t) = (self.agent_style(expected_agent), self.theme);
-                    self.out.push(agent_head(
-                        expected_agent.name(),
-                        style,
-                        " · plan check failed unexpectedly (background worker panicked)",
-                        &t,
-                    ));
-                    self.last = 0;
+            let (agent, result) = match handle.join() {
+                Ok(v) => v,
+                Err(payload) => {
+                    let msg = panic_message(payload.as_ref());
+                    self.record_failure(
+                        "plan-limits",
+                        format!("{} plan check panicked: {msg}", expected_agent.name()),
+                    );
+                    if said {
+                        let (style, t) = (self.agent_style(expected_agent), self.theme);
+                        self.out.push(agent_head(
+                            expected_agent.name(),
+                            style,
+                            &format!(" · plan check failed unexpectedly (background worker panicked: {msg})"),
+                            &t,
+                        ));
+                        self.last = 0;
+                    }
+                    continue;
                 }
-                continue;
             };
+            if let Err(ref e) = result {
+                self.record_failure("plan-limits", format!("{}: {e}", agent.name()));
+            }
             let (style, t) = (self.agent_style(agent), self.theme);
             // Claude's own answer is experimental: a turn's last rate-limit event, when there is one, stands in. For
             // Codex the snapshot its turns' live rate-limit updates built does.
@@ -4596,11 +4677,17 @@ impl App {
         let Some((agent, read, said)) = self.listing.take_if(|(_, read, _)| read.is_finished()) else {
             return false;
         };
-        let read = read.join().unwrap_or_else(|_| Err("the read stopped".into()));
-        if let Ok(models) = &read
-            && !models.is_empty()
-        {
-            self.offered = models.clone();
+        let read = match read.join() {
+            Ok(r) => r,
+            Err(payload) => Err(format!(
+                "background worker panicked: {}",
+                panic_message(payload.as_ref())
+            )),
+        };
+        match &read {
+            Ok(models) if !models.is_empty() => self.offered = models.clone(),
+            Ok(_) => {}
+            Err(e) => self.record_failure("model-list", format!("{}: {e}", agent.name())),
         }
         if said {
             self.say_models(agent, read); // else it was read for the list under the input, which shows it
@@ -4654,9 +4741,20 @@ impl App {
         let Some((id, read)) = self.quota.take_if(|(_, read)| read.is_finished()) else {
             return false;
         };
-        let answer = read
-            .join()
-            .unwrap_or_else(|_| Ok((self.s.backend.clone(), String::new())));
+        let answer = match read.join() {
+            Ok(answer) => answer,
+            Err(payload) => {
+                let msg = panic_message(payload.as_ref());
+                self.record_failure(
+                    "ultra-quota",
+                    format!(
+                        "job #{id} quota check panicked: {msg}; falling back to {}",
+                        self.s.backend
+                    ),
+                );
+                Ok((self.s.backend.clone(), String::new()))
+            }
+        };
         if let Err(why) = &answer
             && self.s.job(id).is_ok_and(|j| j.running())
         {
@@ -4918,8 +5016,14 @@ impl App {
             });
             *entry = (program.clone(), Instant::now(), rx, None);
         }
-        if let Ok(answer) = entry.2.try_recv() {
-            entry.3 = Some(answer);
+        match entry.2.try_recv() {
+            Ok(answer) => entry.3 = Some(answer),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) if entry.3.is_none() => {
+                entry.3 = Some(ringo_cli::SignIn::No(
+                    "sign-in check failed unexpectedly (background worker disconnected)".into(),
+                ));
+            }
+            Err(_) => {}
         }
         let sign_in = entry.3.clone().unwrap_or_else(|| {
             ringo_cli::SignIn::No("checking sign-in in background; retry this command shortly".into())
@@ -5127,7 +5231,9 @@ impl App {
     /// Stops the turn running in this folder (or ultra's review of the last one); lines queued behind it go back into
     /// the input, to send or change. With a line being typed for another agent they are shown instead.
     fn stop(&mut self, id: usize) {
-        let _ = self.s.kill(id);
+        if let Err(e) = self.s.kill(id) {
+            self.record_failure("stop-job", format!("could not stop #{id}: {e}"));
+        }
         // the stopped agent's lines come back, the other agents' keep waiting for their own turns; ultra's review
         // held every line, so all of them come back when it stops
         let whose = self.s.job(id).ok().and_then(|j| match j.kind {
@@ -5207,7 +5313,9 @@ impl App {
             return;
         }
         if self.history.last() != Some(&line) {
-            save_history(&line);
+            if let Err(e) = save_history(&line) {
+                self.record_failure("save-history", e);
+            }
             self.history.push(line.clone());
         }
         self.hist = self.history.len();
@@ -5660,7 +5768,7 @@ impl App {
             Cmd::Approve => match self.release.take() {
                 None => Some("  nothing to approve: /update checks the pipelines' release first".into()),
                 Some(r) => {
-                    self.releasing = Some(std::thread::spawn(move || (crate::updates::approve(&r), None)));
+                    self.releasing = Some(std::thread::spawn(move || (crate::updates::approve(&r), None, None)));
                     Some("  moving the pipelines to the checked release".into())
                 }
             },
@@ -5708,13 +5816,26 @@ impl App {
                     &mut self.s.workspace,
                 )?)
             }
-            Cmd::Dev => {
+            Cmd::Dev(DevCmd::Toggle) => {
                 self.s.dev_mode = !self.s.dev_mode;
                 Some(if self.s.dev_mode {
-                    "  dev mode on: internal prompt-assembly diagnostics will print on each turn (/dev to hide)".into()
+                    let mut msg = "  dev mode on: live prompt-assembly and internal failure diagnostics enabled (/dev log to review, /dev to hide)".to_string();
+                    if !self.s.diagnostics.is_empty() {
+                        msg.push('\n');
+                        msg.push_str(&self.s.format_diagnostics());
+                    }
+                    msg
                 } else {
-                    "  dev mode off: internal prompt-assembly diagnostics hidden (/context still shows them)".into()
+                    "  dev mode off: live diagnostics hidden (failures are still recorded; /dev log to view)".into()
                 })
+            }
+            Cmd::Dev(DevCmd::Log) => Some(self.s.format_diagnostics()),
+            Cmd::Dev(DevCmd::Clear) => {
+                let cleared = self.s.clear_diagnostics();
+                Some(format!(
+                    "  cleared {cleared} recorded dev diagnostic{}",
+                    if cleared == 1 { "" } else { "s" }
+                ))
             }
             Cmd::Backend(spec) => {
                 ringo_cli::rt::harness::backend(&spec).map_err(|e| e.msg)?;
@@ -6937,7 +7058,17 @@ impl App {
             Tier::Standard => String::new(),
             t => format!("{} · ", t.name()),
         };
-        let tier = format!("{}{tier}", if self.s.separate { "separate · " } else { "" });
+        let dev = if self.s.dev_mode {
+            let errs = self.s.diagnostics.len();
+            if errs > 0 {
+                format!("dev ({errs} err) · ")
+            } else {
+                "dev · ".to_string()
+            }
+        } else {
+            String::new()
+        };
+        let tier = format!("{dev}{}{tier}", if self.s.separate { "separate · " } else { "" });
         // a tier other than standard (and /separate) is the last to go: it changes what each turn costs
         let right = [
             format!("{mode} mode · {tier}{tokens} tokens "),
@@ -7244,7 +7375,7 @@ impl App {
     }
 
     /// The conversation as plain text, saved in the session's folder when the shell ends.
-    fn save(&self) -> Option<PathBuf> {
+    fn save(&mut self) -> Option<PathBuf> {
         use sha2::{Digest, Sha256};
         // a reply still being written goes in whole: what the screen keeps back for now (see `steady`) was received
         let whole: std::collections::HashMap<usize, Out> = self
@@ -7274,15 +7405,22 @@ impl App {
         let path = self.s.dir.join("conversation.txt");
         // Keep the readable export for older versions. The sidecar retains Markdown and layout, and is bound to
         // that exact export so a crash between the two writes cannot restore a stale display.
-        std::fs::write(&path, &text).ok()?;
+        if let Err(e) = std::fs::write(&path, &text) {
+            self.record_failure("save-conversation", format!("could not write {}: {e}", path.display()));
+            return None;
+        }
         let snapshot = serde_json::json!({"version": 1, "text_sha256": format!("{:x}", Sha256::digest(text.as_bytes())),
                                           "entries": entries});
         let part = path.with_extension("json.part");
-        let saved = std::fs::write(&part, snapshot.to_string())
-            .and_then(|_| std::fs::rename(&part, path.with_extension("json")));
-        if saved.is_err() {
+        let sidecar = path.with_extension("json");
+        let saved = std::fs::write(&part, snapshot.to_string()).and_then(|_| std::fs::rename(&part, &sidecar));
+        if let Err(e) = saved {
+            self.record_failure(
+                "save-conversation",
+                format!("could not save sidecar {}: {e}", sidecar.display()),
+            );
             let _ = std::fs::remove_file(&part);
-            let _ = std::fs::remove_file(path.with_extension("json"));
+            let _ = std::fs::remove_file(&sidecar);
         }
         Some(path)
     }
@@ -7290,16 +7428,66 @@ impl App {
     /// Restore structured entries, recovering the display of text saved by a pre-sidecar shell too.
     fn restore_conversation(&mut self, path: &Path) {
         use sha2::{Digest, Sha256};
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        let snapshot = std::fs::read(path.with_extension("json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-        let entries = snapshot
-            .filter(|s| {
-                s["version"] == 1
-                    && s["text_sha256"].as_str() == Some(&format!("{:x}", Sha256::digest(text.as_bytes())))
-            })
-            .and_then(|s| serde_json::from_value::<Vec<Out>>(s["entries"].clone()).ok());
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    self.record_failure(
+                        "restore-conversation",
+                        format!("could not read {}: {e}", path.display()),
+                    );
+                }
+                String::new()
+            }
+        };
+        let sidecar = path.with_extension("json");
+        let entries = match std::fs::read(&sidecar) {
+            Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(s) => {
+                    let expected_sha = format!("{:x}", Sha256::digest(text.as_bytes()));
+                    if s["version"] == 1 && s["text_sha256"].as_str() == Some(expected_sha.as_str()) {
+                        match serde_json::from_value::<Vec<Out>>(s["entries"].clone()) {
+                            Ok(entries) => Some(entries),
+                            Err(e) => {
+                                self.record_failure(
+                                    "restore-conversation",
+                                    format!(
+                                        "invalid entries in {} (using plain text fallback): {e}",
+                                        sidecar.display()
+                                    ),
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        self.record_failure(
+                            "restore-conversation",
+                            format!(
+                                "{} checksum/version mismatch (using plain text fallback)",
+                                sidecar.display()
+                            ),
+                        );
+                        None
+                    }
+                }
+                Err(e) => {
+                    self.record_failure(
+                        "restore-conversation",
+                        format!("could not parse {} (using plain text fallback): {e}", sidecar.display()),
+                    );
+                    None
+                }
+            },
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    self.record_failure(
+                        "restore-conversation",
+                        format!("could not read {} (using plain text fallback): {e}", sidecar.display()),
+                    );
+                }
+                None
+            }
+        };
         self.out = entries.unwrap_or_else(|| text.lines().map(Out::text).collect());
         self.out = legacy::recover(std::mem::take(&mut self.out), path, &self.s.repo, &self.theme);
         if self.theme.name == "mono" {
@@ -7488,20 +7676,39 @@ pub fn run(start: Start) -> ExitCode {
     app.auto_retry_fresh = saved.get("auto_retry_fresh").and_then(|v| v.as_bool()).unwrap_or(true);
     let asked = app.plan_agents();
     app.read_limits(&asked, false); // for the side panel's gauges
-    app.releasing = Some(std::thread::spawn(|| crate::updates::check_release(false))); // are the pipelines behind?
+    app.releasing = Some(std::thread::spawn(|| crate::updates::check_release_detailed(false))); // are the pipelines behind?
     let (notes, news) = std::sync::mpsc::channel();
     let state = ringo_cli::state_root().join("engine-versions.json");
     let auto = saved.get("auto_update").and_then(|v| v.as_bool()).unwrap_or(false);
     let (check, check_agents, check_state) = (notes.clone(), app.agents.clone(), state.clone());
     std::thread::spawn(move || {
-        let _ = check.send((false, crate::updates::check(&check_agents, &check_state)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::updates::check(&check_agents, &check_state)
+        }))
+        .unwrap_or_else(|payload| {
+            (
+                vec![format!(
+                    "  agent update check panicked: {}",
+                    panic_message(payload.as_ref())
+                )],
+                Vec::new(),
+            )
+        });
+        let _ = check.send((false, result));
     });
     // Ringo's own update: when the shell opens, then hourly, one at a time
     let (updated, update_news) = std::sync::mpsc::channel();
-    // (the outcome, and whether the owner asked for it: a background check that could not finish says nothing)
+    // (the outcome, and whether the owner asked for it: a background failure is recorded for /dev)
     let update_ringo = |tx: std::sync::mpsc::Sender<(crate::updates::Outcome, bool)>, exe: PathBuf| {
         std::thread::spawn(move || {
-            let _ = tx.send((crate::updates::update_ringo(&exe), false));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::updates::update_ringo(&exe)))
+                .unwrap_or_else(|payload| {
+                    crate::updates::Outcome::Failed(format!(
+                        "  Ringo update check panicked: {}",
+                        panic_message(payload.as_ref())
+                    ))
+                });
+            let _ = tx.send((outcome, false));
         });
     };
     update_ringo(updated.clone(), exe.clone());
@@ -7654,7 +7861,19 @@ pub fn run(start: Start) -> ExitCode {
                 ));
                 let (done, state) = (notes.clone(), ringo_cli::state_root().join("engine-versions.json"));
                 std::thread::spawn(move || {
-                    let _ = done.send((true, crate::updates::apply_unattended(pending, &state)));
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::updates::apply_unattended(pending, &state)
+                    }))
+                    .unwrap_or_else(|payload| {
+                        (
+                            vec![format!(
+                                "  automatic agent update panicked: {}",
+                                panic_message(payload.as_ref())
+                            )],
+                            Vec::new(),
+                        )
+                    });
+                    let _ = done.send((true, result));
                 });
                 continue;
             } else if auto && pending.iter().any(|u| u.unattended_command.is_some()) {
@@ -7684,7 +7903,19 @@ pub fn run(start: Start) -> ExitCode {
             app.recheck = false;
             let (check, check_agents, check_state) = (notes.clone(), app.agents.clone(), state.clone());
             std::thread::spawn(move || {
-                let _ = check.send((false, crate::updates::check_fresh(&check_agents, &check_state, true)));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::updates::check_fresh(&check_agents, &check_state, true)
+                }))
+                .unwrap_or_else(|payload| {
+                    (
+                        vec![format!(
+                            "  agent update check panicked: {}",
+                            panic_message(payload.as_ref())
+                        )],
+                        Vec::new(),
+                    )
+                });
+                let _ = check.send((false, result));
             });
             if !updating {
                 (updating, updated_at) = (true, Instant::now());
@@ -7696,7 +7927,16 @@ pub fn run(start: Start) -> ExitCode {
             (updating, updated_at) = (true, Instant::now());
             let (tx, exe) = (updated.clone(), exe.clone());
             std::thread::spawn(move || {
-                let _ = tx.send((crate::updates::update_ringo_explicit(&exe), true));
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::updates::update_ringo_explicit(&exe)
+                }))
+                .unwrap_or_else(|payload| {
+                    crate::updates::Outcome::Failed(format!(
+                        "  Ringo update panicked: {}",
+                        panic_message(payload.as_ref())
+                    ))
+                });
+                let _ = tx.send((outcome, true));
             });
         }
         if let Ok((news, asked)) = update_news.try_recv() {
@@ -7705,8 +7945,19 @@ pub fn run(start: Start) -> ExitCode {
             let (line, bin) = match news {
                 Outcome::Staged(line, bin) => (Some(line), Some(bin).filter(|b| b.is_file())),
                 Outcome::Available(line) => (Some(line), None),
-                Outcome::Unavailable => (None, None),
-                Outcome::Failed(line) => (asked.then_some(line), None),
+                Outcome::Unavailable => {
+                    app.record_failure(
+                        "update-ringo",
+                        "update check unavailable (offline or release manifest unreachable)",
+                    );
+                    dirty = true;
+                    (None, None)
+                }
+                Outcome::Failed(line) => {
+                    app.record_failure("update-ringo", line.trim().to_string());
+                    dirty = true;
+                    (asked.then_some(line), None)
+                }
                 Outcome::Current => (asked.then(|| "  Ringo is up to date.".to_string()), None),
             };
             // the shell shows a line once, unless the owner asked again
@@ -7965,7 +8216,12 @@ mod tests {
         assert_eq!(parse("/env", Codex), Ok(Cmd::Env(String::new())));
         assert_eq!(parse("/env use staging", Codex), Ok(Cmd::Env("use staging".into())));
         assert_eq!(parse("/workspace local", Codex), Ok(Cmd::Env("local".into())));
-        assert_eq!(parse("/dev", Codex), Ok(Cmd::Dev));
+        assert_eq!(parse("/dev", Codex), Ok(Cmd::Dev(DevCmd::Toggle)));
+        assert_eq!(parse("/dev log", Codex), Ok(Cmd::Dev(DevCmd::Log)));
+        assert_eq!(parse("/dev errors", Codex), Ok(Cmd::Dev(DevCmd::Log)));
+        assert_eq!(parse("/dev status", Codex), Ok(Cmd::Dev(DevCmd::Log)));
+        assert_eq!(parse("/dev clear", Codex), Ok(Cmd::Dev(DevCmd::Clear)));
+        assert!(parse("/dev bogus", Codex).is_err());
         assert_eq!(
             parse("/design a cache for X", Codex),
             Ok(Cmd::Design("a cache for X".into()))
@@ -12058,6 +12314,115 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert!(!a.s.has_conversation(claude), "saved session still resets cleanly");
         assert!(a.auto_retry.is_none());
         assert!(a.queue.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn silent_background_failures_are_recorded_and_surfaced_in_dev_section() {
+        let dir = std::env::temp_dir().join(format!("ringo-dev-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+
+        let claude = Agent::from_name("claude").unwrap();
+        let codex = Agent::from_name("codex").unwrap();
+        let mut a = App::new(
+            Session::with_state(&repo, &state).unwrap(),
+            vec![claude, codex],
+            "repo".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
+
+        // 1. Background release check returns a quiet startup error (not printed in normal mode, recorded for /dev).
+        a.releasing = Some(std::thread::spawn(|| {
+            (String::new(), None, Some("release manifest offline".to_string()))
+        }));
+        while !a.release_done() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 2. Background release check panics -> surfaced immediately AND recorded in /dev.
+        a.releasing = Some(std::thread::spawn(|| {
+            panic!("release worker exploded");
+        }));
+        while !a.release_done() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 3. Background ultra quota check panics -> recorded in /dev while keeping fallback backend.
+        a.quota = Some((
+            1,
+            std::thread::spawn(|| -> Pick {
+                panic!("quota worker exploded");
+            }),
+        ));
+        while !a.quota_done() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(a.reviewer, Some((1, Ok(_)))));
+
+        // 4. Background /model fetch fails silently when said == false -> recorded in /dev.
+        a.listing = Some((
+            codex,
+            std::thread::spawn(|| Err("codex models exited 1".to_string())),
+            false,
+        ));
+        while !a.models_done() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 5. Background side-panel plan refresh fails when said == false -> recorded in /dev.
+        a.plans.push((
+            claude,
+            false,
+            std::thread::spawn(move || (claude, Err("rate limit endpoint 503".to_string()))),
+        ));
+        while !a.plans.iter().all(|(_, _, h)| h.is_finished()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        a.plans_done();
+
+        // Inspect via `/dev log`: every single failure is present with exact detail.
+        let log = a.run(Cmd::Dev(DevCmd::Log), "/dev log").unwrap().unwrap();
+        assert!(log.contains("release-check: release manifest offline"), "{log}");
+        assert!(log.contains("release worker exploded"), "{log}");
+        assert!(
+            log.contains("ultra-quota: job #1 quota check panicked: quota worker exploded"),
+            "{log}"
+        );
+        assert!(log.contains("model-list: codex: codex models exited 1"), "{log}");
+        assert!(log.contains("plan-limits: claude: rate limit endpoint 503"), "{log}");
+
+        // Toggling `/dev` on shows the recorded failures immediately and streams new ones live.
+        let toggled = a.run(Cmd::Dev(DevCmd::Toggle), "/dev").unwrap().unwrap();
+        assert!(a.s.dev_mode);
+        assert!(
+            toggled.contains("dev mode on") && toggled.contains("release manifest offline"),
+            "{toggled}"
+        );
+
+        let before = a.out.len();
+        a.record_failure("save-history", "permission denied");
+        let added: String = a.out[before..]
+            .iter()
+            .map(|o| match o {
+                Out::Line(l, _) => l.spans.iter().map(|s| s.content.as_ref()).collect::<String>(),
+                _ => String::new(),
+            })
+            .collect();
+        assert!(
+            added.contains("[dev") && added.contains("save-history: permission denied"),
+            "{added}"
+        );
+
+        // `/dev clear` resets the diagnostic log.
+        let cleared = a.run(Cmd::Dev(DevCmd::Clear), "/dev clear").unwrap().unwrap();
+        assert!(cleared.contains("cleared 6 recorded dev diagnostics"), "{cleared}");
+        assert!(a.s.diagnostics.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

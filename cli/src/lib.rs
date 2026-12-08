@@ -1009,9 +1009,24 @@ pub enum Said {
     Looked(&'static str, String),
 }
 
+/// Maximum number of internal/background failure diagnostics retained per session.
+const MAX_DIAGNOSTICS: usize = 100;
+
+/// One recorded internal or background failure so nothing fails silently (`/dev log` inspects these).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    /// Seconds elapsed since this session opened.
+    pub at_secs: u64,
+    /// Short subsystem label (e.g. `plan-limits`, `release-check`, `save-conversation`).
+    pub source: String,
+    /// Exact error or panic message.
+    pub detail: String,
+}
+
 pub enum Event {
     Note(usize, Note),
     Ended(usize, Status),
+    Diagnostic(String, String),
 }
 
 pub struct Session {
@@ -1108,8 +1123,16 @@ pub struct Session {
     pub paused_connectors: Vec<String>,
     /// Optional active remote workspace target (SSH, Docker, Podman, or Cloud) attached via `/env use`.
     pub workspace: Option<workspace::WorkspaceTarget>,
-    /// `/dev` toggle: when true, prints internal prompt-assembly byte breakdowns into the conversation log.
+    /// `/dev` toggle: when true, prints internal prompt-assembly byte breakdowns and live failure diagnostics.
     pub dev_mode: bool,
+    /// Bounded ring buffer of internal/background failures captured during this session (always recorded).
+    pub diagnostics: VecDeque<Diagnostic>,
+    /// Count of older diagnostics evicted once `diagnostics` reached `MAX_DIAGNOSTICS`.
+    pub diagnostics_dropped: usize,
+    /// Newly recorded diagnostics waiting to be printed live when `dev_mode` is on.
+    pending_dev_diagnostics: VecDeque<Diagnostic>,
+    /// Monotonic anchor for relative `mm:ss` timestamps in `/dev log`.
+    started_at: Instant,
     /// The model each agent's turns run on, where the owner chose one (`/model`): a name the agent's own program
     /// takes (Claude Code's `--model`, Codex's thread `model`). None for an agent: its own default.
     pub models: HashMap<Agent, String>,
@@ -2043,6 +2066,10 @@ impl Session {
             paused_connectors: Vec::new(),
             workspace: None,
             dev_mode: false,
+            diagnostics: VecDeque::new(),
+            diagnostics_dropped: 0,
+            pending_dev_diagnostics: VecDeque::new(),
+            started_at: Instant::now(),
             root: resolved(root),
             claude_limits: None,
             codex_limits: None,
@@ -2072,6 +2099,73 @@ impl Session {
 
     pub fn tokens(&self) -> u64 {
         self.jobs.iter().map(Job::tokens_so_far).sum()
+    }
+
+    /// Records an internal or background failure so `/dev log` (and live `/dev` mode) can surface exactly what failed.
+    pub fn record_diagnostic(&mut self, source: impl Into<String>, detail: impl Into<String>) -> Diagnostic {
+        let entry = Diagnostic {
+            at_secs: self.started_at.elapsed().as_secs(),
+            source: source.into(),
+            detail: detail.into(),
+        };
+        if self.diagnostics.len() >= MAX_DIAGNOSTICS {
+            self.diagnostics.pop_front();
+            self.diagnostics_dropped += 1;
+        }
+        self.diagnostics.push_back(entry.clone());
+        if self.dev_mode {
+            self.pending_dev_diagnostics.push_back(entry.clone());
+        }
+        entry
+    }
+
+    /// Drains diagnostics queued for live printing while `/dev` mode is on.
+    pub fn drain_dev_diagnostics(&mut self) -> Vec<Diagnostic> {
+        self.pending_dev_diagnostics.drain(..).collect()
+    }
+
+    /// Clears recorded session diagnostics, returning how many entries were removed.
+    pub fn clear_diagnostics(&mut self) -> usize {
+        let count = self.diagnostics.len();
+        self.diagnostics.clear();
+        self.pending_dev_diagnostics.clear();
+        self.diagnostics_dropped = 0;
+        count
+    }
+
+    /// Formats the `/dev` diagnostics log for display in the shell.
+    pub fn format_diagnostics(&self) -> String {
+        let mode = if self.dev_mode { "on" } else { "off" };
+        let mut lines = vec![format!(
+            "  dev diagnostics (live mode: {mode}, recorded: {}{})",
+            self.diagnostics.len(),
+            if self.diagnostics_dropped > 0 {
+                format!(", {} older evicted", self.diagnostics_dropped)
+            } else {
+                String::new()
+            }
+        )];
+        let unreadable = self.unreadable_usage_rows();
+        if unreadable > 0 {
+            lines.push(format!(
+                "  usage.jsonl: {unreadable} unreadable row{} skipped",
+                if unreadable == 1 { "" } else { "s" }
+            ));
+        }
+        if self.diagnostics.is_empty() {
+            lines.push("  no internal or background failures recorded in this session".into());
+        } else {
+            for d in &self.diagnostics {
+                lines.push(format!(
+                    "  [{:02}:{:02}] {}: {}",
+                    d.at_secs / 60,
+                    d.at_secs % 60,
+                    d.source,
+                    d.detail
+                ));
+            }
+        }
+        lines.join("\n")
     }
 
     pub fn job(&self, id: usize) -> Result<&Job, String> {
@@ -2401,9 +2495,23 @@ impl Session {
             let Some(agent) = Agent::from_name(&name).filter(|a| self.threads.get(a) == Some(&thread)) else {
                 continue;
             };
-            if let Ok(store) = self.task_store() {
-                let _ = task_assignment::AssignmentStore::new(&self.root, store.repository())
-                    .and_then(|assignments| assignments.invalidate_thread(agent.name(), &thread));
+            match self.task_store() {
+                Ok(store) => {
+                    if let Err(e) = task_assignment::AssignmentStore::new(&self.root, store.repository())
+                        .and_then(|assignments| assignments.invalidate_thread(agent.name(), &thread))
+                    {
+                        self.record_diagnostic(
+                            "task-assignment",
+                            format!("could not invalidate thread {thread} for {}: {e}", agent.name()),
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.record_diagnostic(
+                        "task-assignment",
+                        format!("could not open task store while invalidating thread {thread}: {e}"),
+                    );
+                }
             }
             self.compacted_threads.insert((agent, thread));
         }
@@ -2473,7 +2581,15 @@ impl Session {
             .and_then(|_| fs::rename(&part, &path))
             .map_err(|e| format!("{}: {e}", path.display()))?;
         if let Some(from) = self.source.as_deref().and_then(Path::parent).filter(|d| *d != self.dir) {
-            let _ = fs::rename(from.join(KEPT), from.join("resumed.json"));
+            let old_kept = from.join(KEPT);
+            if old_kept.exists()
+                && let Err(e) = fs::rename(&old_kept, from.join("resumed.json"))
+            {
+                let _ = self.tx.send(Event::Diagnostic(
+                    "resume-rename".into(),
+                    format!("could not archive {}: {e}", old_kept.display()),
+                ));
+            }
         }
         Ok(path)
     }
@@ -3192,7 +3308,12 @@ impl Session {
         }
         let id = self.new_job(Kind::Agent { agent, write }, prompt)?;
         let dir = self.jobs[id - 1].dir.clone();
-        let _ = fs::write(dir.join("prompt.txt"), prompt);
+        if let Err(e) = fs::write(dir.join("prompt.txt"), prompt) {
+            self.record_diagnostic(
+                "job-prompt",
+                format!("could not write {}: {e}", dir.join("prompt.txt").display()),
+            );
+        }
         if let Some(own) = &own
             && let Err(e) = fs::write(dir.join("agent.md"), own)
         {
@@ -4100,8 +4221,14 @@ impl Session {
                     ));
                 }
             }
-            if style != Style::Trace && !parser.reply().is_empty() {
-                let _ = fs::write(dir.join("reply.md"), parser.reply());
+            if style != Style::Trace
+                && !parser.reply().is_empty()
+                && let Err(e) = fs::write(dir.join("reply.md"), parser.reply())
+            {
+                let _ = tx.send(Event::Diagnostic(
+                    "job-reply".into(),
+                    format!("could not write {}: {e}", dir.join("reply.md").display()),
+                ));
             }
             // Claude may say the session it was asked to resume is gone on its stderr alone, and exit with no result:
             // only a failed turn that resumed one is told so.
@@ -4639,6 +4766,9 @@ impl Session {
                     }
                     self.end_with(id, status, reply);
                 }
+                Event::Diagnostic(source, detail) => {
+                    self.record_diagnostic(source, detail);
+                }
                 Event::Note(id, Note::Session(session)) => {
                     self.jobs[id - 1].task_thread = Some(session.clone());
                     if let Kind::Agent { agent, write: false } = self.jobs[id - 1].kind {
@@ -5158,12 +5288,19 @@ impl Session {
         };
         let record = serde_json::json!({"job": id, "agent": who, "tool": p.tool, "action": p.what, "rule": p.rule,
                                         "answer": said, "mode": self.mode.name()});
-        if let Ok(mut f) = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.dir.join("actions.jsonl"))
-        {
-            let _ = writeln!(f, "{record}");
+        let actions_path = self.dir.join("actions.jsonl");
+        match fs::OpenOptions::new().create(true).append(true).open(&actions_path) {
+            Ok(mut f) => {
+                if let Err(e) = writeln!(f, "{record}") {
+                    self.record_diagnostic(
+                        "actions-log",
+                        format!("could not append to {}: {e}", actions_path.display()),
+                    );
+                }
+            }
+            Err(e) => {
+                self.record_diagnostic("actions-log", format!("could not open {}: {e}", actions_path.display()));
+            }
         }
     }
 
@@ -8685,6 +8822,53 @@ mod tests {
         let sent2 = rx.try_recv().unwrap().unwrap();
         assert!(sent2.contains("supabase"), "{sent2}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_diagnostics_ring_buffer_formats_drains_and_clears() {
+        let dir = std::env::temp_dir().join(format!("ringo-diag-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        let state = dir.join("state");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        let mut s = Session::with_state(&repo, &state).unwrap();
+        assert!(
+            s.format_diagnostics()
+                .contains("no internal or background failures recorded")
+        );
+
+        // Recorded while dev_mode is off: kept in buffer, not queued for live drain.
+        s.record_diagnostic("plan-limits", "codex: timed out");
+        assert_eq!(s.diagnostics.len(), 1);
+        assert!(s.drain_dev_diagnostics().is_empty());
+        let report = s.format_diagnostics();
+        assert!(
+            report.contains("live mode: off") && report.contains("plan-limits: codex: timed out"),
+            "{report}"
+        );
+
+        // Recorded while dev_mode is on: also queued for live printing.
+        s.dev_mode = true;
+        s.record_diagnostic("release-check", "network unreachable");
+        let live = s.drain_dev_diagnostics();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].source, "release-check");
+        assert!(s.drain_dev_diagnostics().is_empty());
+
+        // Overflowing MAX_DIAGNOSTICS evicts oldest and tracks dropped count.
+        for i in 0..MAX_DIAGNOSTICS {
+            s.record_diagnostic("flood", format!("err {i}"));
+        }
+        assert_eq!(s.diagnostics.len(), MAX_DIAGNOSTICS);
+        assert_eq!(s.diagnostics_dropped, 2);
+        assert!(s.format_diagnostics().contains("2 older evicted"));
+
+        assert_eq!(s.clear_diagnostics(), MAX_DIAGNOSTICS);
+        assert!(s.diagnostics.is_empty());
+        assert_eq!(s.diagnostics_dropped, 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

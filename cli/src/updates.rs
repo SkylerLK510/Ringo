@@ -1341,13 +1341,22 @@ fn release(args: &[&str]) -> Result<serde_json::Value, String> {
 /// check, which only says whether that release is behind this Ringo. Returns the line to show (empty: nothing to
 /// say) and a release to approve.
 pub fn check_release(full: bool) -> (String, Option<Release>) {
+    let (line, ready, _) = check_release_detailed(full);
+    (line, ready)
+}
+
+/// Like `check_release`, also returning any suppressed background error detail so `/dev` diagnostics can record it.
+pub fn check_release_detailed(full: bool) -> (String, Option<Release>, Option<String>) {
     if !releases_on() {
-        return (String::new(), None);
+        return (String::new(), None, None);
     }
     match release(if full { &["update"] } else { &["update", "--check"] }) {
-        Ok(answer) => checked(&answer, full),
-        Err(e) if full => (format!("  the pipelines' release was not checked: {e}"), None),
-        Err(_) => (String::new(), None),
+        Ok(answer) => {
+            let (line, ready) = checked(&answer, full);
+            (line, ready, None)
+        }
+        Err(e) if full => (format!("  the pipelines' release was not checked: {e}"), None, Some(e)),
+        Err(e) => (String::new(), None, Some(e)),
     }
 }
 
