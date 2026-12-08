@@ -20,14 +20,15 @@ import time
 
 from turnrun import CampaignLock, clean_env, ledger_append, outside_repo, sha256_file, usage_of, USAGE_KEYS
 from turnrun_broker import WorkerEndpoint, unique_object, reject_constant
-from turnrun_campaign import Campaign, admission_schedule, digest, policy, validate_plan
+from turnrun_campaign import Campaign, PARSER_SOURCES, admission_schedule, digest, policy, validate_plan
 from turnrun_isolation import DockerSandbox, IMAGE, bundle
 from turnrun_native import NativeAttemptError, NativeBroker, prompt_fits
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = ('turnrun_live.py', 'turnrun_native.py', 'turnrun_native_bridge.py', 'turnrun_campaign.py',
            'turnrun_broker.py', 'turnrun_isolation.py', 'turnrun.py', 'cli/src/lib.rs',
-           'cli/src/parse.rs', 'cli/src/turn_policy.rs', 'cli/src/bin/scenariorun.rs')
+           'cli/src/conversation_record.rs', 'cli/src/trace.rs', 'cli/src/turn_policy.rs',
+           'cli/src/bin/scenariorun.rs', *PARSER_SOURCES)
 
 
 def policy_wire_hash(selected):

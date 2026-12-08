@@ -1,9 +1,9 @@
 # Structured stream invariants (Claude / Codex adapters)
 
 Scope: the stdout of `claude` / `codex app-server` children as read by `cli/src/lib.rs` (`Session::spawn`),
-`cli/src/framing.rs` and `cli/src/parse.rs`. This is an interface contract with tests, not a proof of isolation,
+`cli/src/framing.rs` and `cli/src/parse/`. This is an interface contract with tests, not a proof of isolation,
 safety or lower token use. Client versions exercised by the fixtures: Claude Code 2.1.316 shapes, Codex app-server
-shapes recorded in `parse.rs` tests. Live behavior of other versions is an assumption.
+shapes recorded in `cli/src/parse/tests.rs`. Live behavior of other versions is an assumption.
 
 | # | Invariant | Kind | Enforced / tested by |
 |---|-----------|------|----------------------|

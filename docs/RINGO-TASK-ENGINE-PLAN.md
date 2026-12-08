@@ -36,7 +36,7 @@ Inspect these before adding replacements:
 | Existing component | Location and intended reuse |
 | --- | --- |
 | Sessions, jobs, handoffs and agent launch | `cli/src/lib.rs`: `Session`, `Job`, launch and record logic |
-| Agent events and usage | `cli/src/parse.rs` and current adapter handling |
+| Agent events and usage | `cli/src/parse/` and current adapter handling |
 | Shell commands and display | `cli/src/tui.rs`, `cli/src/tui/`, `cli/src/main.rs` |
 | Agent-to-host connection | `serve_asks`, `ask`, `Session::take_asks` in `cli/src/lib.rs` |
 | Runtime and artifact checking | `cli/src/rt/`; reference `harness.py`, `workflow.py`, `context.py`, `backends.py` |
