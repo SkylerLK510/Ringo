@@ -2208,16 +2208,23 @@ impl Session {
             && !job.gate.lock().unwrap_or_else(|e| e.into_inner()).closed
     }
 
+    /// Whether `text` names an active (unpaused) built-in connector or configured MCP server.
+    pub fn wants_connectors(&self, text: &str) -> bool {
+        text.trim() != "/compact"
+            && base_prompt::names_connector_smart(text, &self.paused_connectors, &self.configured_mcps)
+    }
+
     pub fn steer(&mut self, id: usize, text: &str) -> bool {
         if !self.steerable(id) {
             return false;
         }
+        let needs_connectors = self.wants_connectors(text);
         let job = &mut self.jobs[id - 1];
         let Kind::Agent { agent, .. } = job.kind else {
             return false;
         };
         // a line that names a connector needs a turn started with them
-        if names_connector(text) && !job.connectors {
+        if needs_connectors && !job.connectors {
             return false;
         }
         let Ok(content) = images::content(agent.spec().adapter, text, text) else {
@@ -3242,7 +3249,7 @@ impl Session {
         // put back if the turn never starts: what the handoff took as heard, and the turns before a restart it took as told
         let (heard, untold) = (self.heard.get(&agent).cloned(), self.told.get(&agent).cloned());
         let connectors = prompt.trim() != "/compact"
-            && (base_prompt::names_connector_smart(prompt, &self.paused_connectors, &self.configured_mcps)
+            && (self.wants_connectors(prompt)
                 || (!write && self.paused_connectors.is_empty() && self.reached(agent, id)));
         // the bytes of Ringo's records inside `sent` (the handoff record, the turns before a restart): the report's
         // anchor/record component
@@ -8637,6 +8644,47 @@ mod tests {
         assert!(s.handoff_to(claude, claude).is_err(), "cannot handoff to same agent");
         s.separate = true;
         assert!(s.handoff_to(codex, claude).is_err(), "refuses handoff in separate mode");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn steer_shares_configured_mcp_and_paused_connector_policy_with_launch() {
+        let dir = std::env::temp_dir().join(format!("ringo-steer-conn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new(&dir).unwrap();
+        let claude = Agent::from_name("claude").unwrap();
+        s.configured_mcps = vec!["supabase".into()];
+        s.paused_connectors = vec!["jira".into()];
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let id = s
+            .new_job(
+                Kind::Agent {
+                    agent: claude,
+                    write: false,
+                },
+                "initial",
+            )
+            .unwrap();
+        s.jobs[id - 1].input = Some(tx);
+        s.jobs[id - 1].connectors = false;
+
+        // Custom configured MCP must refuse steering into a connector-free turn so it queues as a connector-enabled turn.
+        assert!(!s.steer(id, "query supabase for active users"));
+        // Active built-in connector also refuses steering into a connector-free turn.
+        assert!(!s.steer(id, "check my clickup board"));
+        // Paused built-in connector is allowed to steer into a connector-free turn (does not falsely bounce to queue).
+        assert!(s.steer(id, "what is in my jira sprint?"));
+        let sent = rx.try_recv().unwrap().unwrap();
+        assert!(sent.contains("jira"), "{sent}");
+
+        // Once connectors are mounted on the running job, custom MCP steers go through directly.
+        s.jobs[id - 1].connectors = true;
+        assert!(s.steer(id, "query supabase for active users"));
+        let sent2 = rx.try_recv().unwrap().unwrap();
+        assert!(sent2.contains("supabase"), "{sent2}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -104,8 +104,11 @@ impl BaseBreakdown {
         }
         let mut parts: Vec<String> = Vec::new();
         if let Some(base) = measured_base {
-            let vendor = base.saturating_sub(self.est_tokens());
-            parts.push(format!("vendor ~{}", fmt_k(vendor)));
+            if let Some(vendor) = base.checked_sub(self.est_tokens()).filter(|&v| v > 0) {
+                parts.push(format!("vendor ~{}", fmt_k(vendor)));
+            } else {
+                parts.push("vendor n/a (estimates overlap)".into());
+            }
         }
         if self.project_doc_bytes > 0 {
             let name = self.project_doc_name.as_deref().unwrap_or("project.md");
@@ -418,6 +421,18 @@ mod tests {
         assert!(detail.contains("rules.md ~0.3k"), "{detail}");
         assert!(detail.contains("env ~0.1k"), "{detail}");
         assert!(bd.heavy_doc_hint().is_none());
+
+        // When local instruction estimates meet or exceed the measured base, do not display a misleading `vendor ~0.0k`.
+        let at_base = bd.format_detail(Some(bd.est_tokens())).unwrap();
+        assert!(
+            at_base.contains("vendor n/a (estimates overlap)") && !at_base.contains("vendor ~0.0k"),
+            "{at_base}"
+        );
+        let below_base = bd.format_detail(Some(bd.est_tokens().saturating_sub(200))).unwrap();
+        assert!(
+            below_base.contains("vendor n/a (estimates overlap)") && !below_base.contains("vendor ~0.0k"),
+            "{below_base}"
+        );
 
         let heavy = BaseBreakdown {
             project_doc_name: Some("AGENTS.md".into()),

@@ -36,6 +36,25 @@ impl Source {
             Source::ClaudeAgent => "Claude Code agents",
         }
     }
+
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Source::ClaudeSkill => "claude-skill",
+            Source::ClaudeCommand => "claude-command",
+            Source::CodexSkill => "codex-skill",
+            Source::ClaudeAgent => "claude-agent",
+        }
+    }
+
+    pub fn from_prefix(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude-skill" | "claude-skills" => Some(Source::ClaudeSkill),
+            "claude-command" | "claude-commands" => Some(Source::ClaudeCommand),
+            "codex-skill" | "codex-skills" | "codex" => Some(Source::CodexSkill),
+            "claude-agent" | "claude-agents" => Some(Source::ClaudeAgent),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,10 +223,10 @@ pub fn discover(repo: &Path, home: &Path) -> Vec<Workflow> {
         scan_md_files(&home.join(".claude/agents"), Source::ClaudeAgent, Scope::User, &mut raw);
     }
 
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut seen: BTreeSet<(Source, String)> = BTreeSet::new();
     let mut out = Vec::new();
     for wf in raw {
-        let key = wf.name.to_ascii_lowercase();
+        let key = (wf.source, wf.name.to_ascii_lowercase());
         if seen.insert(key) {
             out.push(wf);
         }
@@ -220,12 +239,51 @@ pub fn discover(repo: &Path, home: &Path) -> Vec<Workflow> {
     out
 }
 
-/// Finds a discovered workflow by exact case-insensitive name.
-pub fn find(repo: &Path, home: &Path, name: &str) -> Option<Workflow> {
+/// Finds a discovered workflow by exact case-insensitive name or `SOURCE:NAME`.
+/// Returns a disambiguation error when a bare name matches multiple sources.
+pub fn find_checked(repo: &Path, home: &Path, name: &str) -> Result<Workflow, String> {
     let needle = name.trim().trim_start_matches('/');
-    discover(repo, home)
+    let all = discover(repo, home);
+    if let Some((prefix, rest)) = needle.split_once(':')
+        && let Some(source) = Source::from_prefix(prefix)
+    {
+        let target = rest.trim();
+        return all
+            .into_iter()
+            .find(|w| w.source == source && w.name.eq_ignore_ascii_case(target))
+            .ok_or_else(|| {
+                format!(
+                    "no {} workflow '{target}' found; run /use to list discovered Claude and Codex workflows",
+                    source.label()
+                )
+            });
+    }
+    let mut matches: Vec<Workflow> = all
         .into_iter()
-        .find(|w| w.name.eq_ignore_ascii_case(needle))
+        .filter(|w| w.name.eq_ignore_ascii_case(needle))
+        .collect();
+    match matches.len() {
+        0 => Err(format!(
+            "no workflow '{needle}' found; run /use to list discovered Claude and Codex workflows"
+        )),
+        1 => Ok(matches.remove(0)),
+        _ => {
+            let choices: Vec<String> = matches
+                .iter()
+                .map(|w| format!("{}:{}", w.source.prefix(), w.name))
+                .collect();
+            Err(format!(
+                "workflow '{needle}' exists in multiple sources; specify {}",
+                choices.join(" or ")
+            ))
+        }
+    }
+}
+
+/// Finds a discovered workflow by exact case-insensitive name (or `SOURCE:NAME`) when unambiguous.
+#[cfg(test)]
+pub fn find(repo: &Path, home: &Path, name: &str) -> Option<Workflow> {
+    find_checked(repo, home, name).ok()
 }
 
 /// Renders a workflow file + optional user task into a self-contained prompt that any connected subscription
@@ -262,6 +320,17 @@ pub fn format_list(workflows: &[Workflow]) -> String {
         return "  no Claude or Codex workflows found (.claude/skills, .claude/commands, .claude/agents, .codex/skills)\n  \
                 add a skill or command in any of those folders and Ringo picks it up automatically for all subscriptions".into();
     }
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for wf in workflows {
+        *counts.entry(wf.name.to_ascii_lowercase()).or_default() += 1;
+    }
+    let display_name = |wf: &Workflow| -> String {
+        if counts.get(&wf.name.to_ascii_lowercase()).copied().unwrap_or(0) > 1 {
+            format!("{}:{}", wf.source.prefix(), wf.name)
+        } else {
+            wf.name.clone()
+        }
+    };
     let mut lines = vec![format!(
         "  discovered {} workflow{} · run `/use NAME [TASK]` on any active subscription:",
         workflows.len(),
@@ -278,14 +347,15 @@ pub fn format_list(workflows: &[Workflow]) -> String {
             continue;
         }
         lines.push(format!("  {}:", source.heading()));
-        let pad = group.iter().map(|w| w.name.len()).max().unwrap_or(0).min(24);
-        for wf in group {
+        let names: Vec<String> = group.iter().map(|w| display_name(w)).collect();
+        let pad = names.iter().map(String::len).max().unwrap_or(0).min(32);
+        for (wf, shown) in group.into_iter().zip(names) {
             let desc = if wf.description.is_empty() {
                 String::new()
             } else {
                 format!(" — {}", wf.description)
             };
-            lines.push(format!("    {:<pad$}  ({}){desc}", wf.name, wf.scope.label()));
+            lines.push(format!("    {:<pad$}  ({}){desc}", shown, wf.scope.label()));
         }
     }
     lines.join("\n")
@@ -361,6 +431,48 @@ mod tests {
             listing.contains("Claude Code skills:")
                 && listing.contains("Codex skills:")
                 && listing.contains("release-notes"),
+            "{listing}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preserves_cross_source_collisions_and_qualifies_only_ambiguous_names() {
+        let root = std::env::temp_dir().join(format!("ringo-wf-collision-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let home = root.join("home");
+
+        fs::create_dir_all(repo.join(".claude/skills/review")).unwrap();
+        fs::write(repo.join(".claude/skills/review/SKILL.md"), "Claude review body").unwrap();
+        fs::create_dir_all(repo.join(".codex/skills/review")).unwrap();
+        fs::write(repo.join(".codex/skills/review/SKILL.md"), "Codex review body").unwrap();
+        fs::create_dir_all(repo.join(".claude/commands")).unwrap();
+        fs::write(repo.join(".claude/commands/unique.md"), "Unique command body").unwrap();
+
+        let all = discover(&repo, &home);
+        assert_eq!(all.len(), 3, "{all:#?}");
+
+        let err = find_checked(&repo, &home, "review").unwrap_err();
+        assert!(
+            err.contains("claude-skill:review") && err.contains("codex-skill:review"),
+            "{err}"
+        );
+        let claude = find_checked(&repo, &home, "claude-skill:review").unwrap();
+        assert_eq!(claude.source, Source::ClaudeSkill);
+        let codex = find_checked(&repo, &home, "codex-skill:review").unwrap();
+        assert_eq!(codex.source, Source::CodexSkill);
+        let codex_short = find_checked(&repo, &home, "codex:review").unwrap();
+        assert_eq!(codex_short.source, Source::CodexSkill);
+        let unique = find_checked(&repo, &home, "unique").unwrap();
+        assert_eq!(unique.source, Source::ClaudeCommand);
+
+        let listing = format_list(&all);
+        assert!(
+            listing.contains("claude-skill:review")
+                && listing.contains("codex-skill:review")
+                && listing.contains("    unique")
+                && !listing.contains("claude-command:unique"),
             "{listing}"
         );
         let _ = fs::remove_dir_all(&root);

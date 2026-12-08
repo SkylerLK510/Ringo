@@ -524,10 +524,10 @@ fn fill(form: &str, rng: &mut Rng) -> String {
 
 fn line(rng: &mut Rng) -> String {
     match rng.below(20) {
-        0..=4 => fill(rng.pick(HEADINGS), rng),
+        0..=4 => fill(rng.pick::<&str>(HEADINGS), rng),
         5..=6 => rng.pick(SECTIONS).to_string(),
         7..=8 => rng.pick(FENCES).to_string(),
-        9..=10 => fill(rng.pick(VERDICT_LINES), rng),
+        9..=10 => fill(rng.pick::<&str>(VERDICT_LINES), rng),
         _ => rng.pick(BODY).to_string(),
     }
 }
@@ -657,7 +657,7 @@ fn checker(rng: &mut Rng, items: &[(String, String)]) -> String {
         }
     }
     if rng.chance(20) {
-        lines.push(fill(rng.pick(VERDICT_LINES), rng));
+        lines.push(fill(rng.pick::<&str>(VERDICT_LINES), rng));
     }
     let sep = if rng.chance(10) { "\r\n" } else { "\n" };
     lines.join(sep)
@@ -803,17 +803,18 @@ fn fixtures() -> Vec<String> {
 fn unicode_classes_match_python() {
     // Every code point Python's re puts in \w, \s, \d against the classes the port spells out; and each
     // case-insensitive word with each letter swapped for every character whose case mapping touches ASCII.
+    const EXPECTED_UNICODE: &str = "16.0.0";
     let all: String = (0..0x110000u32)
         .filter_map(char::from_u32)
         .filter(|c| *c != '\n')
         .collect();
     let script = r#"
-import re, sys, json
+import json, platform, re, unicodedata
 s = ''.join(chr(c) for c in range(0x110000) if not 0xd800 <= c <= 0xdfff and c != 10)
 def runs(p):
     return [[m.start(), m.end()] for m in re.finditer(p, s)]
 cands = sorted({c for c in s if any(x.isascii() and x.isalpha() for x in c.lower() + c.upper() + c.casefold())})
-print(json.dumps([runs(r'\w+'), runs(r'\s+'), runs(r'\d+'), cands]))
+print(json.dumps([runs(r'\w+'), runs(r'\s+'), runs(r'\d+'), cands, unicodedata.unidata_version, platform.python_version()]))
 "#;
     let out = Command::new(ringo_cli::python())
         .arg("-I")
@@ -823,6 +824,19 @@ print(json.dumps([runs(r'\w+'), runs(r'\s+'), runs(r'\d+'), cands]))
         .unwrap();
     assert!(out.status.success());
     let want = pyjson::loads(&String::from_utf8(out.stdout).unwrap()).unwrap();
+    let py_unicode = st(&want[4]);
+    let py_version = st(&want[5]);
+    if py_unicode != EXPECTED_UNICODE {
+        let guidance = format!(
+            "Unicode parity tables in cli/src/rt/py.rs target Unicode {EXPECTED_UNICODE} (Python 3.14+), \
+             but selected Python {py_version} uses Unicode {py_unicode}; set RINGO_PYTHON=/path/to/python3.14 to run this check"
+        );
+        if std::env::var_os("CI").is_some() {
+            panic!("{guidance}");
+        }
+        eprintln!("skipping unicode_classes_match_python: {guidance}");
+        return;
+    }
     let runs = |p: &str| -> Value {
         let rx = regex::Regex::new(p).unwrap();
         let mut at = 0usize;

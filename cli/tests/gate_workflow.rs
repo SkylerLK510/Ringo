@@ -824,7 +824,7 @@ fn reply_text(r: &mut Rng) -> String {
         text = format!("{}{text}", r.pick(&["Sure.\n", "  \n", "\n\n", " "]));
     }
     if r.chance(40) {
-        text.push_str(r.pick(&["\n", "\n\n", "  ", "\r\n"]));
+        text.push_str(r.pick::<&str>(&["\n", "\n\n", "  ", "\r\n"]));
     }
     text
 }

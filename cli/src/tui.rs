@@ -2670,7 +2670,7 @@ struct App {
     doctor_job: Option<std::thread::JoinHandle<String>>,
     /// Plan reads under way, one thread an agent, each with whether its answer goes into the conversation (/usage)
     /// or only into `limits` (the side panel's gauges).
-    plans: Vec<(bool, std::thread::JoinHandle<PlanRead>)>,
+    plans: Vec<(Agent, bool, std::thread::JoinHandle<PlanRead>)>,
     /// /model's read of the models an agent's plan offers, under way (see `ringo_cli::models`).
     listing: Option<(Agent, Listing, bool)>,
     /// The models Codex's plan offers, as last read: /model's list to pick from. `asked`: read once for that list.
@@ -2692,6 +2692,8 @@ struct App {
     revision_id: Option<usize>,
     /// One-shot fresh retry queued after a resumed turn failed with zero work due to a lost/poisoned session.
     auto_retry: Option<String>,
+    /// Whether zero-work lost-session turns auto-retry once on a fresh session (opt-out via `auto_retry_fresh: false`).
+    auto_retry_fresh: bool,
     /// Explicit task starts never schedule automatic review or repair turns.
     task_turns: std::collections::HashSet<usize>,
     /// Ultra: the plan read a turn here started (the turn, the read), then its answer (see `reviewer`).
@@ -2850,6 +2852,7 @@ impl App {
             revision: None,
             revision_id: None,
             auto_retry: None,
+            auto_retry_fresh: true,
             task_turns: Default::default(),
             quota: None,
             reviewer: None,
@@ -3705,7 +3708,8 @@ impl App {
         // from Ringo's record and can never loop).
         // A turn another agent asked for is not retried: its question would go in as the owner's, and the asker has
         // already been told it failed.
-        if job.retry_fresh
+        if self.auto_retry_fresh
+            && job.retry_fresh
             && let Kind::Agent { agent, write: false } = job.kind
             && job.title_full.trim() != "/compact"
             && job.asked_by.is_none()
@@ -4300,6 +4304,7 @@ impl App {
         for &agent in agents {
             let program = self.s.program(agent);
             self.plans.push((
+                agent,
                 said,
                 std::thread::spawn(move || (agent, ringo_cli::plan(agent, &program))),
             ));
@@ -4354,21 +4359,39 @@ impl App {
         if !self.doctor_job.as_ref().is_some_and(|h| h.is_finished()) {
             return false;
         }
-        if let Some(Ok(report)) = self.doctor_job.take().map(|h| h.join()) {
-            self.say(report);
-            return true;
+        match self.doctor_job.take().map(|h| h.join()) {
+            Some(Ok(report)) => {
+                self.say(report);
+                true
+            }
+            Some(Err(_)) => {
+                self.say("  /doctor failed unexpectedly (background check panicked)");
+                true
+            }
+            None => false,
         }
-        false
     }
 
     /// The plan reads that have answered: kept for the side panel, and as gauges in the conversation for /usage.
     fn plans_done(&mut self) -> bool {
         let (done, running): (Vec<_>, Vec<_>) = std::mem::take(&mut self.plans)
             .into_iter()
-            .partition(|(_, h)| h.is_finished());
+            .partition(|(_, _, h)| h.is_finished());
         self.plans = running;
-        for (said, handle) in done {
-            let Ok((agent, result)) = handle.join() else { continue };
+        for (expected_agent, said, handle) in done {
+            let Ok((agent, result)) = handle.join() else {
+                if said {
+                    let (style, t) = (self.agent_style(expected_agent), self.theme);
+                    self.out.push(agent_head(
+                        expected_agent.name(),
+                        style,
+                        " · plan check failed unexpectedly (background worker panicked)",
+                        &t,
+                    ));
+                    self.last = 0;
+                }
+                continue;
+            };
             let (style, t) = (self.agent_style(agent), self.theme);
             // Claude's own answer is experimental: a turn's last rate-limit event, when there is one, stands in. For
             // Codex the snapshot its turns' live rate-limit updates built does.
@@ -5406,9 +5429,7 @@ impl App {
                     }
                     None => self.main,
                 };
-                let wf = crate::workflows::find(&self.s.repo, &self.s.home, &name).ok_or_else(|| {
-                    format!("no workflow '{name}' found; run /use to list discovered Claude and Codex workflows")
-                })?;
+                let wf = crate::workflows::find_checked(&self.s.repo, &self.s.home, &name)?;
                 let prompt = crate::workflows::render_prompt(&wf, &task)?;
                 return self.talk(agent, prompt, line.to_string());
             }
@@ -7464,6 +7485,7 @@ pub fn run(start: Start) -> ExitCode {
             }
         }
     }
+    app.auto_retry_fresh = saved.get("auto_retry_fresh").and_then(|v| v.as_bool()).unwrap_or(true);
     let asked = app.plan_agents();
     app.read_limits(&asked, false); // for the side panel's gauges
     app.releasing = Some(std::thread::spawn(|| crate::updates::check_release(false))); // are the pipelines behind?
@@ -7600,7 +7622,7 @@ pub fn run(start: Start) -> ExitCode {
             dirty = true;
         }
         dirty |= app.dispatch();
-        if app.plans.iter().any(|(_, h)| h.is_finished()) {
+        if app.plans.iter().any(|(_, _, h)| h.is_finished()) {
             app.plans_done();
             dirty = true;
         }
@@ -11903,6 +11925,139 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert_eq!(a.s.jobs[2].status, Status::Done);
         assert_eq!(a.s.jobs[2].reply(), "recovered fresh");
         assert!(a.auto_retry.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panicked_background_doctor_and_plan_workers_are_reported_and_preserve_cached_limits() {
+        let dir = std::env::temp_dir().join(format!("ringo-panic-workers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let claude = Agent::from_name("claude").unwrap();
+        let mut a = App::new(
+            Session::with_state(&dir, &dir).unwrap(),
+            vec![claude],
+            "test".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
+        let cached = ringo_cli::Plan {
+            name: "Pro".into(),
+            windows: Vec::new(),
+            notes: vec!["cached".into()],
+        };
+        a.limits.push((claude, cached.clone()));
+
+        a.doctor_job = Some(std::thread::spawn(|| panic!("boom doctor")));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !a.doctor_done() {
+            assert!(Instant::now() < deadline, "doctor panic worker did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(a.doctor_job.is_none());
+        let out_text = a
+            .out
+            .iter()
+            .filter_map(|o| match o {
+                Out::Line(l, _) => Some(l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            out_text.contains("/doctor failed unexpectedly"),
+            "expected doctor panic report in output: {out_text}"
+        );
+
+        a.plans.push((claude, true, std::thread::spawn(|| panic!("boom plan"))));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !a.plans_done() {
+            assert!(Instant::now() < deadline, "plan panic worker did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(a.limits.len(), 1, "cached plan limits must be preserved");
+        assert_eq!(a.limits[0].1.name, cached.name);
+        let out_text2 = a
+            .out
+            .iter()
+            .filter_map(|o| match o {
+                Out::Line(l, _) => Some(l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            out_text2.contains("plan check failed unexpectedly"),
+            "expected plan panic report in output: {out_text2}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_retry_fresh_opt_out_skips_replaying_failed_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ringo-retry-optout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (repo, state, bin) = (dir.join("repo"), dir.join("state"), dir.join("bin"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake_claude = bin.join("claude");
+        std::fs::write(
+            &fake_claude,
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+             head -n 1 > /dev/null\n\
+             if grep -qx -- --resume \"$0.argv\"; then\n\
+               echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-bad\",\"apiKeySource\":\"none\"}'\n\
+               echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"model_usage_since_last_result\":{}}'\n\
+               exit 0\n\
+             fi\n\
+             echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-good\",\"apiKeySource\":\"none\"}'\n\
+             echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"first ok\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let claude = Agent::from_name("claude").unwrap();
+        let mut a = App::new(
+            Session::with_state(&repo, &state).unwrap(),
+            vec![claude],
+            "repo".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
+        a.s.programs.insert(claude, fake_claude);
+        a.auto_retry_fresh = false;
+
+        // Turn 1 establishes a saved session.
+        assert_eq!(a.talk(claude, "hello".into(), "hello".into()), Ok(None));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while a.s.running() > 0 {
+            assert!(Instant::now() < deadline, "turn 1 did not finish");
+            a.s.pump();
+            a.feed();
+            a.dispatch();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(a.s.jobs.len(), 1);
+        assert!(a.s.has_conversation(claude));
+
+        // Turn 2 resumes and fails with empty reply -> resets session, but opt-out prevents automatic replay.
+        assert_eq!(a.talk(claude, "follow up".into(), "follow up".into()), Ok(None));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while a.s.running() > 0 {
+            assert!(Instant::now() < deadline, "turn 2 did not finish");
+            a.s.pump();
+            a.feed();
+            a.dispatch();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(a.s.jobs.len(), 2, "opt-out must not launch a 3rd auto-retry job");
+        assert!(a.s.jobs[1].retry_fresh);
+        assert!(!a.s.has_conversation(claude), "saved session still resets cleanly");
+        assert!(a.auto_retry.is_none());
+        assert!(a.queue.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

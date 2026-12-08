@@ -1852,7 +1852,10 @@ pub fn is_unresumable_session_error(text: &str) -> bool {
     }
     if lower.contains("unexpected `tool_use_id`")
         || lower.contains("unexpected tool_use_id")
-        || (lower.contains("tool_use") && lower.contains("tool_result"))
+        || lower.contains("`tool_use` ids were found without `tool_result`")
+        || lower.contains("tool_use ids were found without tool_result")
+        || (lower.contains("tool_use_id") && lower.contains("without a corresponding"))
+        || lower.contains("each `tool_use` block must have a corresponding `tool_result`")
     {
         return true;
     }
@@ -3645,6 +3648,8 @@ mod tests {
             "codex: no model work",
             "codex: stopped after compaction",
             "claude: usage limit reached — resets at 4:00 PM",
+            "syntax error while checking tool_use and tool_result docs",
+            "test_tool_use_and_tool_result failed on line 42",
             "fine",
         ] {
             assert!(
