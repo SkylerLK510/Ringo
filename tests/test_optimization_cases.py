@@ -30,8 +30,8 @@ class OptimizationCases(unittest.TestCase):
 
     def damage(self, case, kind):
         if kind in ('source', 'bytecode'):
-            path = case.bundle / 'harness.py' if kind == 'source' else next(
-                (case.bundle / '__pycache__').glob('harness.*.pyc'))
+            path = case.bundle / 'src/harness.py' if kind == 'source' else next(
+                (case.bundle / 'src/__pycache__').glob('harness.*.pyc'))
             path.chmod(0o644)
             path.write_bytes(path.read_bytes() + b'corrupt')
         elif kind == 'missing-prompt':
@@ -115,7 +115,7 @@ class OptimizationCases(unittest.TestCase):
         self.assertEqual(identity['approval'], state['active']['approval'])
         self.assertEqual(identity['bootstrap_sha256'], releases.sha({
             n: releases.file_hash(case.source / n)
-            for n in ('ringo.py', 'releases.py', 'latency.py')}))
+            for n in ('ringo.py', 'src/releases.py', 'src/latency.py')}))
         self.assertEqual(identity['plan_sha256'], case.manifest['default_review_sha256'])
 
     @unittest.skipUnless(hasattr(os, 'mkfifo'), 'POSIX special-file regression')
@@ -222,7 +222,7 @@ class OptimizationCases(unittest.TestCase):
 
     def test_harness_import_defers_thread_pool_and_logging(self):
         code = 'import sys, harness; print(sorted(m for m in ("concurrent.futures", "logging") if m in sys.modules))'
-        result = subprocess.run([fixtures.sys.executable, '-c', code], cwd=releases.HERE,
+        result = subprocess.run([fixtures.sys.executable, '-c', code], cwd=releases.HERE / 'src',
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), '[]')

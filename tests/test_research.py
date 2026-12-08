@@ -245,8 +245,8 @@ class PresetTest(unittest.TestCase):
                 harness.call(b, 'S', 'M', 30)
 
     def test_research_joins_the_runtime_and_older_bundles_still_verify(self):
-        self.assertIn('research.py', releases.RUNTIME)
-        self.assertIn('research.py', releases.LATER_RUNTIME)
+        self.assertIn('src/research.py', releases.RUNTIME)
+        self.assertIn('src/research.py', releases.LATER_RUNTIME)
 
 
 class ParseTest(unittest.TestCase):

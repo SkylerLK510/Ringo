@@ -24,9 +24,9 @@ from turnrun_campaign import Campaign, admission_schedule, digest, policy, valid
 from turnrun_isolation import DockerSandbox, IMAGE, bundle
 from turnrun_native import NativeAttemptError, NativeBroker, prompt_fits
 
-ROOT = Path(__file__).resolve().parent
-SOURCES = ('turnrun_live.py', 'turnrun_native.py', 'turnrun_native_bridge.py', 'turnrun_campaign.py',
-           'turnrun_broker.py', 'turnrun_isolation.py', 'turnrun.py', 'cli/src/lib.rs',
+ROOT = Path(__file__).resolve().parent.parent
+SOURCES = ('src/turnrun_live.py', 'src/turnrun_native.py', 'src/turnrun_native_bridge.py', 'src/turnrun_campaign.py',
+           'src/turnrun_broker.py', 'src/turnrun_isolation.py', 'src/turnrun.py', 'cli/src/lib.rs',
            'cli/src/parse.rs', 'cli/src/turn_policy.rs', 'cli/src/bin/scenariorun.rs')
 
 

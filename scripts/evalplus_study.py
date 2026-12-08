@@ -45,7 +45,9 @@ import tokenize
 import urllib.request
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent.parent
+if str(HERE / 'src') not in sys.path:
+    sys.path.insert(0, str(HERE / 'src'))
 # HumanEval/32 (find_zero): the dataset's own reference fails EvalPlus's root check on 6 of its 888 inputs, so no
 # floating-point answer can be relied on to pass; it would grade noise.
 DATASETS = {

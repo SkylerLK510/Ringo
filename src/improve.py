@@ -53,7 +53,7 @@ import evaluate
 import harness
 import pipelines
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent.parent
 CAMPAIGN_DEFAULTS = {'backend': 'claude', 'proposer': 'claude', 'graders': ['claude', 'codex'], 'max_proposals': 10, 'dev_sample': 12,
                      'dev_runs': 1, 'validation_runs': 2, 'max_prompt_growth': 1.25,
                      'allowance': [1.1, 0.4], 'budget_usd': 50, 'min_groups': 10, 'margins': {'U': 0.5, 'W': 0.25},

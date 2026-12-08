@@ -1,6 +1,22 @@
+# Python
 __pycache__/
-*.report.json
+*.py[cod]
 .venv/
+.pytest_cache/
+
+# Ringo local outputs & scratch
+*.report.json
 *.jsonl
 *.tmp
+FIXES-PROGRESS.md
+
+# Secrets / local env
+.env
+.env.local
+
+# Rust build artifacts
 cli/target/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db

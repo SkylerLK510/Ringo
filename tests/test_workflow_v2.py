@@ -372,7 +372,7 @@ class SpecTestLoopTest(unittest.TestCase):
 
     def test_the_example_specs_load_and_their_check_passes_a_correct_solution(self):
         import subprocess
-        examples = Path(workflow.__file__).parent / 'examples'
+        examples = Path(workflow.__file__).resolve().parent.parent / 'examples'
         for name in ('v3-codex.json', 'v3-claude.json'):
             spec = workflow.load_spec(examples / name)
             self.assertEqual(spec['checks'][0]['argv'][0], sys.executable)
