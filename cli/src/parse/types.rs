@@ -189,6 +189,9 @@ pub enum Note {
     /// How much of the model's window the conversation fills, as its latest call read and wrote it: past
     /// `Session::handoff_at`, the agent's next turn starts fresh from Ringo's record of the conversation.
     Context(u64),
+    /// The model's whole context window, as the agent's own CLI reports it (Claude Code's `modelUsage`, Codex's
+    /// `modelContextWindow`): what the side panel measures a conversation against.
+    Window(u64),
     /// One model call finished (Ringo pipelines report these).
     Call,
     /// One model call's input side: what it read, cached or not; the fixed/carry/growth split.

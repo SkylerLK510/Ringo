@@ -346,6 +346,14 @@ impl Parser {
                 if let Some(last) = p.pointer("/tokenUsage/last") {
                     notes.push(Note::Context(u(last, "inputTokens") + u(last, "outputTokens")));
                 }
+                // codex-cli 0.174.0: gpt-6.2-sol reports 475,000
+                if let Some(window) = p
+                    .pointer("/tokenUsage/modelContextWindow")
+                    .and_then(Value::as_u64)
+                    .filter(|w| *w > 0)
+                {
+                    notes.push(Note::Window(window));
+                }
             }
             ("turn/completed", _) => {
                 let other = s(p.get("turn").unwrap_or(&NULL), "id");

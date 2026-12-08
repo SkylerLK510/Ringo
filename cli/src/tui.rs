@@ -22,7 +22,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 use ratatui::{DefaultTerminal, Frame, Terminal};
 use ringo_cli::routing::Role;
-use ringo_cli::task::{ArtifactRef, DecisionStatus, Task, TaskUpdate};
+use ringo_cli::task::{Task, TaskUpdate};
 use ringo_cli::{Agent, Decision, JobUsage, Kind, Mode, Said, Session, Status, Tier, is_wsl, routing};
 use std::collections::VecDeque;
 use std::io::stdout;
@@ -32,10 +32,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
 
-mod legacy;
 mod commands;
+mod legacy;
+use commands::menu;
 pub use commands::{Cmd, DevCmd, OwnAgent, TaskCmd, parse};
-use commands::{COMMANDS, menu};
 mod markdown;
 use markdown::{cols, fit, markdown_cached};
 #[cfg(test)]
@@ -189,7 +189,6 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-
 /// How many times each agent speaks in a talk (/discuss) at most, a line of the owner's aside: with `n` agents a talk
 /// is at most `n * TALK_ROUNDS` turns.
 const TALK_ROUNDS: usize = 2;
@@ -249,10 +248,9 @@ fn fmt_until(secs: u64) -> String {
 /// How old the side panel's plan gauges may get before a turn's end reads them again.
 const LIMITS_FRESH: Duration = Duration::from_secs(600);
 
-/// The side panel's turn gauge: eight cells of the context the agent fills now against the size past which its next
-/// turn starts fresh (`ctx` of `limit`), or of the turn's fresh tokens at 12,500 a cell when no context is measured;
-/// whether it warns; its label; and the line under it, which tells only what the label does not (fresh tokens apart
-/// from cache reads, so a turn re-reading its cached context a call does not look like 100k of new tokens).
+/// The side panel's turn gauge: eight cells of the context the agent fills now against its model's window as its CLI
+/// reports it. With no reported window, use the handoff threshold. With no context measurement, use the turn's
+/// fresh tokens at 12,500 a cell. The line below the gauge distinguishes fresh tokens from cache reads.
 fn turn_gauge(fresh: u64, cached: u64, ctx: u64, limit: u64) -> (usize, bool, String, Option<String>) {
     let measured = ctx > 0 && limit > 0;
     let (cells, warn, label) = if measured {
@@ -760,7 +758,6 @@ fn vertical(input: &[char], cursor: usize, up: bool) -> Option<usize> {
         Some(next + col.min(end(next) - next))
     }
 }
-
 
 /// The terminal, full screen: raw mode, the alternate screen, the mouse (the wheel scrolls, a drag selects), bracketed
 /// paste, and Shift-Enter where the terminal can report it.
@@ -5540,8 +5537,11 @@ impl App {
                 + job.live.output;
             let cached = job.tokens.cache_read + job.live.cache_read;
             let (ctx, limit) = match job.kind {
-                Kind::Agent { agent, .. } => self.s.context_fill(agent),
-                Kind::Ringo { .. } => (0, 0),
+                Kind::Agent { agent, write: false } => {
+                    let (ctx, threshold) = self.s.context_fill(agent);
+                    (ctx, self.s.context_window(agent).unwrap_or(threshold))
+                }
+                _ => (0, 0),
             };
             let (cells, warn, label, breakdown) = turn_gauge(fresh, cached, ctx, limit);
             let gauge = format!("{}{}", "▰".repeat(cells), "▱".repeat(8 - cells));
@@ -5560,11 +5560,10 @@ impl App {
             {
                 out.push(Line::styled(fit("next turn: compact (adaptive)"), t.ok));
             }
-            if let Kind::Agent { agent, .. } = job.kind {
-                let cov = self.s.coverage_for(agent);
-                if cov.total_lane_turns > 0 || cov.active_thread.is_some() {
-                    out.push(Line::styled(fit(&cov.short_label()), t.dim));
-                }
+            if let Kind::Agent { agent, .. } = job.kind
+                && let Some(thread) = self.s.trace_thread(agent)
+            {
+                out.push(Line::styled(fit(&format!("thread {thread}")), t.dim));
             }
             if job.running() {
                 out.push(Line::styled(fit(&job.activity), t.dim));
@@ -6685,7 +6684,9 @@ fn restart(exe: &Path, kept: &Path) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use super::commands::COMMANDS;
     use super::*;
+    use ringo_cli::task::{ArtifactRef, DecisionStatus};
 
     #[test]
     fn clip_takes_only_ascii_and_wsl_adds_windows_clip() {
@@ -11151,7 +11152,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
     }
 
     #[test]
-    fn trace_command_and_side_panel_show_lineage_and_coverage() {
+    fn trace_command_shows_recorded_turns() {
         let dir = std::env::temp_dir().join(format!("ringo-tui-trace-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let repo = dir.join("repo");
@@ -11182,19 +11183,16 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             compacted_by_provider: false,
         };
         let sdir = s.dir.clone();
-        s.trace.record_turn(trace_turn.clone(), &sdir);
+        s.trace.record_turn(trace_turn.clone(), &sdir).unwrap();
         trace_turn.uid = "e1-#2".into();
         trace_turn.shell_id = 2;
         trace_turn.agent = "codex".into();
         trace_turn.thread_id = Some("thr-codex999".into());
-        s.trace.record_turn(trace_turn, &sdir);
+        s.trace.record_turn(trace_turn, &sdir).unwrap();
 
         let mut app = App::new(
             s,
-            vec![
-                Agent::from_name("claude").unwrap(),
-                Agent::from_name("codex").unwrap(),
-            ],
+            vec![Agent::from_name("claude").unwrap(), Agent::from_name("codex").unwrap()],
             "repo".into(),
             Theme::mono(),
             Vec::new(),
@@ -11203,7 +11201,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert!(out.contains("Thread trace & conversation coverage"), "{out}");
         assert!(out.contains("e1-#1 · claude"), "{out}");
         assert!(out.contains("e1-#2 · codex"), "{out}");
-        assert!(out.contains("100% coverage"), "{out}");
+        assert!(out.contains("0/2 recorded lane turns on this thread"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

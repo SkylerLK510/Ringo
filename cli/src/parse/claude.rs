@@ -15,6 +15,8 @@ pub(super) struct ClaudeState {
     pub(super) seen: Vec<(String, Tokens)>,
     /// Claude reported a compaction (`/compact`), whose result may carry no text.
     pub(super) compacted: bool,
+    /// The session model whose window is reported in the result.
+    pub(super) model: String,
     /// Whether a result came after the last steered user message.
     pub(super) answered: bool,
     /// Whether the turn's opening user message has been replayed.
@@ -75,6 +77,9 @@ impl Parser {
                     notes.push(Note::CliVersion(s(e, "claude_code_version").to_string()));
                 }
                 if !s(e, "model").is_empty() {
+                    if parent.is_none() {
+                        self.claude.model = s(e, "model").to_string();
+                    }
                     notes.push(Note::Model(s(e, "model").to_string()));
                 }
             }
@@ -289,6 +294,17 @@ impl Parser {
                         .map(|(_, _, text, _)| Note::Step(format!("{UNFINISHED}{text}"))),
                 );
                 notes.extend(claude_tokens(e));
+                // the session model's window (Claude Code 2.1.339: claude-opus-5-5 reports 1,000,000), not a
+                // subagent model's that may sit beside it
+                if let Some(window) = e
+                    .get("modelUsage")
+                    .and_then(|m| m.get(&self.claude.model))
+                    .and_then(|m| m.get("contextWindow"))
+                    .and_then(Value::as_u64)
+                    .filter(|w| *w > 0)
+                {
+                    notes.push(Note::Window(window));
+                }
                 if let Some(text) = e.get("result").and_then(Value::as_str) {
                     self.reply = text.to_string();
                 }

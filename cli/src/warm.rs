@@ -423,8 +423,9 @@ impl Reader {
             return;
         };
         let mut frames = framing::FrameReader::new(BufReader::new(stdout), framing::MAX_FRAME);
+        let mut claude_model = String::new();
         while let Ok(turn) = turn_rx.recv() {
-            if !self.turn(&mut frames, turn) {
+            if !self.turn(&mut frames, turn, &mut claude_model) {
                 return;
             }
         }
@@ -434,9 +435,15 @@ impl Reader {
     }
 
     /// Reads one turn to its end. True when the process stays warm for the next one.
-    fn turn<R: std::io::BufRead>(&self, frames: &mut framing::FrameReader<R>, mut turn: WarmTurn) -> bool {
+    fn turn<R: std::io::BufRead>(
+        &self,
+        frames: &mut framing::FrameReader<R>,
+        mut turn: WarmTurn,
+        claude_model: &mut String,
+    ) -> bool {
         let (pid, stdin_tx) = (self.pid, &self.stdin);
         let style = turn.parser.style();
+        turn.parser.swap_claude_model(claude_model);
         let from = std::fs::metadata(&self.stderr).map_or(0, |m| m.len());
         let mut events = EventLog::new(
             std::fs::OpenOptions::new()
@@ -556,6 +563,7 @@ impl Reader {
         }
         let still_running = matches!(self.child.lock().ok().and_then(|mut c| c.try_wait().ok()), Some(None));
         if reusable && still_running {
+            turn.parser.swap_claude_model(claude_model);
             turn_stderr(&self.stderr, from, &turn.dir);
             turn.watch.lock().unwrap_or_else(|e| e.into_inner()).done = true;
             *self.last_wall.lock().unwrap_or_else(|e| e.into_inner()) = SystemTime::now();
@@ -699,8 +707,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ringo-warm-pool-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = r#"while IFS= read -r line; do
-printf '%s\n' '{"type":"system","subtype":"init","session_id":"s1"}'
-printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1"}'
+if [ "$line" = 'first' ]; then
+  printf '%s\n' '{"type":"system","subtype":"init","session_id":"s1","model":"claude-example"}'
+fi
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1","modelUsage":{"claude-example":{"contextWindow":1000000}}}'
 done"#;
         let (tx, rx) = channel();
         let turn = |id: usize| WarmTurn {
@@ -712,10 +722,14 @@ done"#;
             cancel: Arc::default(),
             tx: tx.clone(),
         };
-        let ended = |rx: &Receiver<Event>, id: usize| loop {
-            match rx.recv_timeout(Duration::from_secs(10)).expect("the turn ends") {
-                Event::Ended(n, status) if n == id => break status,
-                _ => {}
+        let ended = |rx: &Receiver<Event>, id: usize| {
+            let mut window = None;
+            loop {
+                match rx.recv_timeout(Duration::from_secs(10)).expect("the turn ends") {
+                    Event::Note(n, Note::Window(tokens)) if n == id => window = Some(tokens),
+                    Event::Ended(n, status) if n == id => break (status, window),
+                    _ => {}
+                }
             }
         };
         let agent = Agent::from_name("claude").unwrap();
@@ -723,12 +737,12 @@ done"#;
         let mut pool = WarmPool::new();
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script]);
-        let (pid, _) = pool.spawn(key.clone(), cmd, "{}\n".into(), turn(1)).unwrap();
-        assert_eq!(ended(&rx, 1), Status::Done);
+        let (pid, _) = pool.spawn(key.clone(), cmd, "first\n".into(), turn(1)).unwrap();
+        assert_eq!(ended(&rx, 1), (Status::Done, Some(1_000_000)));
         let Ok((again, _)) = pool.try_reuse(&key, Some("s1"), "{}\n".into(), turn(2)) else {
             panic!("not reused")
         };
-        assert_eq!((again, ended(&rx, 2)), (pid, Status::Done));
+        assert_eq!((again, ended(&rx, 2)), (pid, (Status::Done, Some(1_000_000))));
         let other = pool
             .try_reuse(&key, Some("s2"), "{}\n".into(), turn(3))
             .expect_err("another conversation");
@@ -736,8 +750,8 @@ done"#;
         assert!(pool.slots.is_empty(), "and the process is retired");
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script]);
-        pool.spawn(key.clone(), cmd, "{}\n".into(), turn(4)).unwrap();
-        assert_eq!(ended(&rx, 4), Status::Done);
+        pool.spawn(key.clone(), cmd, "first\n".into(), turn(4)).unwrap();
+        assert_eq!(ended(&rx, 4), (Status::Done, Some(1_000_000)));
         let changed = WarmKey { agent, launch: 2 };
         let err = pool
             .try_reuse(&changed, Some("s1"), "{}\n".into(), turn(5))

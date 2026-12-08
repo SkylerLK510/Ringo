@@ -13,8 +13,7 @@ mod trace;
 mod types;
 
 pub use types::{
-    FAILED, Note, Permission, RESUME_GONE, STARTED, STEER_ID, StepKind, StepMeta, StepStatus, Style, Tokens,
-    UNFINISHED,
+    FAILED, Note, Permission, RESUME_GONE, STARTED, STEER_ID, StepKind, StepMeta, StepStatus, Style, Tokens, UNFINISHED,
 };
 
 use crate::limits::{self, Clock, Limit};
@@ -266,6 +265,11 @@ pub(super) fn bare_command(command: &str) -> &str {
 }
 
 impl Parser {
+    /// A warm Claude process can emit `init` once for several turns, each with its own parser.
+    pub(crate) fn swap_claude_model(&mut self, model: &mut String) {
+        std::mem::swap(&mut self.claude.model, model);
+    }
+
     pub(super) fn refused(&mut self, output: &Value) -> Option<Note> {
         if self.refused || !output.to_string().contains("Operation not permitted") {
             return None;
@@ -309,9 +313,7 @@ impl Parser {
 
     /// Codex: since when it has been reporting `willRetry` errors with no progress between them, and the last of them.
     pub fn retry_state(&self) -> Option<(std::time::Instant, String)> {
-        self.codex
-            .retrying
-            .map(|since| (since, self.codex.retry_last.clone()))
+        self.codex.retrying.map(|since| (since, self.codex.retry_last.clone()))
     }
 
     /// Codex: the effort to send in the turn/start when the request has none, given the thread's model.

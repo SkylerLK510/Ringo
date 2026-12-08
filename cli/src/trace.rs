@@ -6,7 +6,7 @@
 //!
 //! This gives Ringo:
 //! 1. Durable, inspectable thread traceability (`/trace` and `/context`).
-//! 2. Exact per-agent conversation coverage (live thread vs. carried history vs. unheard peer turns).
+//! 2. Per-agent counts of recorded turns, native-thread turns and pending peer turns.
 //! 3. Structured metadata for compaction handoffs (`<thread_lineage>` and `<coverage_index>`) so
 //!    omitted middle turns stay navigable without fragile prose parsing.
 
@@ -14,7 +14,7 @@ use crate::parse::short;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
 
 pub const TRACE_FILE: &str = "trace.jsonl";
@@ -80,36 +80,25 @@ pub struct CoverageSummary {
     pub thread_generations: usize,
     pub total_lane_turns: usize,
     pub live_thread_turns: usize,
-    pub carried_turns: usize,
     pub unheard_peer_turns: usize,
-    pub coverage_pct: u8,
 }
 
 impl CoverageSummary {
     pub fn short_label(&self) -> String {
-        let thread = self
-            .active_thread
-            .as_deref()
-            .map(short_thread_id)
-            .unwrap_or("fresh");
+        let thread = self.active_thread.as_deref().map(short_thread_id).unwrap_or("fresh");
         let gens = if self.thread_generations > 1 {
-            format!(" gen {}", self.thread_generations)
+            format!(" · {} recorded threads", self.thread_generations)
         } else {
             String::new()
         };
-        if self.total_lane_turns == 0 {
-            return format!("thread {thread}{gens} · 0 turns");
-        }
         let unheard = if self.unheard_peer_turns > 0 {
-            format!(" · {} unheard", self.unheard_peer_turns)
+            format!(" · {} peer turns pending this shell", self.unheard_peer_turns)
         } else {
             String::new()
         };
         format!(
-            "thread {thread}{gens} · {}% coverage ({}/{} turns{unheard})",
-            self.coverage_pct,
-            self.total_lane_turns.saturating_sub(self.unheard_peer_turns),
-            self.total_lane_turns
+            "thread {thread}{gens} · {}/{} recorded lane turns on this thread{unheard}",
+            self.live_thread_turns, self.total_lane_turns
         )
     }
 }
@@ -142,59 +131,53 @@ impl TraceLog {
         format!("e{}-#{shell_id}", self.epoch.max(1))
     }
 
-    /// Upserts a turn trace in memory and appends it to `dir/trace.jsonl`.
-    pub fn record_turn(&mut self, trace: TurnTrace, dir: &Path) {
-        if let Some(slot) = self.turns.iter_mut().find(|t| t.uid == trace.uid) {
-            *slot = trace.clone();
+    /// Upserts a turn trace in memory and appends it to the session journal.
+    pub fn record_turn(&mut self, trace: TurnTrace, dir: &Path) -> io::Result<()> {
+        let saved = append(dir, &trace);
+        self.upsert_turn(trace);
+        saved
+    }
+
+    fn upsert_turn(&mut self, trace: TurnTrace) {
+        self.epoch = self.epoch.max(trace.epoch);
+        if let Some(slot) = self.turns.iter_mut().rev().find(|t| t.uid == trace.uid) {
+            *slot = trace;
         } else {
-            self.turns.push(trace.clone());
-        }
-        let path = dir.join(TRACE_FILE);
-        if let Ok(line) = serde_json::to_string(&trace)
-            && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path)
-        {
-            let _ = writeln!(f, "{line}");
+            self.turns.push(trace);
         }
     }
 
-    pub fn record_split(
-        &mut self,
-        agent: &str,
-        from_thread: Option<String>,
-        to_thread: Option<String>,
-        at_turn_uid: String,
-        reason: impl Into<String>,
-    ) {
-        let reason = reason.into();
-        if self.edges.last().is_some_and(|e| {
-            e.agent == agent && e.at_turn_uid == at_turn_uid && e.reason == reason && e.from_thread == from_thread
-        }) {
+    pub fn record_split(&mut self, edge: ThreadEdge, dir: &Path) -> io::Result<()> {
+        if self.edges.last() == Some(&edge) {
+            return Ok(());
+        }
+        let saved = append(dir, &edge);
+        self.edges.push(edge);
+        saved
+    }
+
+    /// Replay the session journal over the kept snapshot, including entries written since the last snapshot.
+    pub fn replay(&mut self, dir: &Path) {
+        let Ok(text) = fs::read_to_string(dir.join(TRACE_FILE)) else {
             return;
-        }
-        self.edges.push(ThreadEdge {
-            agent: agent.to_string(),
-            from_thread,
-            to_thread,
-            at_turn_uid,
-            reason,
-        });
-    }
-
-    /// Loads persisted turn traces from `dir/trace.jsonl` if present.
-    pub fn load_from_dir(dir: &Path) -> Option<Self> {
-        let text = fs::read_to_string(dir.join(TRACE_FILE)).ok()?;
-        let mut log = Self::new();
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        };
+        for line in text.lines() {
             if let Ok(turn) = serde_json::from_str::<TurnTrace>(line) {
-                log.epoch = log.epoch.max(turn.epoch);
-                if let Some(slot) = log.turns.iter_mut().find(|t| t.uid == turn.uid) {
-                    *slot = turn;
-                } else {
-                    log.turns.push(turn);
+                self.upsert_turn(turn);
+            } else if let Ok(edge) = serde_json::from_str::<ThreadEdge>(line) {
+                if let Some(epoch) = edge
+                    .at_turn_uid
+                    .strip_prefix('e')
+                    .and_then(|id| id.split_once('-'))
+                    .and_then(|(epoch, _)| epoch.parse::<u32>().ok())
+                {
+                    self.epoch = self.epoch.max(epoch);
+                }
+                if !self.edges.contains(&edge) {
+                    self.edges.push(edge);
                 }
             }
         }
-        (!log.turns.is_empty()).then_some(log)
     }
 
     /// Returns all recorded turns belonging to `agent`'s lane (shared + own when `!separate`, own only when `separate`).
@@ -218,73 +201,44 @@ impl TraceLog {
         let mut threads: BTreeSet<&str> = BTreeSet::new();
         let mut live_thread_turns = 0usize;
         for t in &lane {
-            if t.agent == agent {
-                if let Some(tid) = t.thread_id.as_deref() {
-                    threads.insert(tid);
-                    if active_thread == Some(tid) {
-                        live_thread_turns += 1;
-                    }
+            if t.agent == agent
+                && let Some(tid) = t.thread_id.as_deref()
+            {
+                threads.insert(tid);
+                if active_thread == Some(tid) {
+                    live_thread_turns += 1;
                 }
             }
         }
         if let Some(tid) = active_thread {
             threads.insert(tid);
         }
-        let splits = self.edges.iter().filter(|e| e.agent == agent).count();
-        let thread_generations = threads.len().max(if active_thread.is_some() { 1 } else { 0 }).max(splits);
-        let carried_turns = total_lane_turns.saturating_sub(live_thread_turns + unheard_peer_turns);
-        let covered = total_lane_turns.saturating_sub(unheard_peer_turns);
-        let coverage_pct = if total_lane_turns == 0 {
-            100
-        } else {
-            ((covered * 100) / total_lane_turns).min(100) as u8
-        };
+        let thread_generations = threads.len();
         CoverageSummary {
             agent: agent.to_string(),
             active_thread: active_thread.map(str::to_string),
             thread_generations,
             total_lane_turns,
             live_thread_turns,
-            carried_turns,
             unheard_peer_turns,
-            coverage_pct,
         }
     }
 
-    /// Compact, model-readable `<thread_lineage>` block prepended to fresh handoff records.
-    pub fn render_lineage_header(
-        &self,
-        agent: &str,
-        active_thread: Option<&str>,
-        separate: bool,
-        inline_turn_count: usize,
-        omitted_turn_count: usize,
-    ) -> String {
-        let cov = self.coverage_for(agent, active_thread, separate, 0);
-        let mode = if separate { "separate" } else { "shared" };
-        let mut lines = vec![format!(
-            "<thread_lineage epoch=\"{}\" lane=\"{mode}\" agent=\"{agent}\" generations=\"{}\" turns_total=\"{}\" inline=\"{inline_turn_count}\" omitted=\"{omitted_turn_count}\">",
-            self.epoch.max(1),
-            cov.thread_generations.max(1),
-            cov.total_lane_turns.max(inline_turn_count + omitted_turn_count),
-        )];
-        let recent_edges: Vec<&ThreadEdge> = self
-            .edges
+    pub fn current_turn(&self, shell_id: usize) -> Option<&TurnTrace> {
+        self.turns
             .iter()
-            .filter(|e| e.agent == agent || !separate)
             .rev()
-            .take(4)
-            .collect();
-        for edge in recent_edges.into_iter().rev() {
-            let from = edge.from_thread.as_deref().map(short_thread_id).unwrap_or("none");
-            let to = edge.to_thread.as_deref().map(short_thread_id).unwrap_or("fresh");
-            lines.push(format!(
-                "  split at {}: {} {} -> {} ({})",
-                edge.at_turn_uid, edge.agent, from, to, edge.reason
-            ));
-        }
-        lines.push("</thread_lineage>".into());
-        lines.join("\n")
+            .take_while(|turn| turn.epoch == self.epoch)
+            .find(|turn| turn.shell_id == shell_id)
+    }
+
+    /// Describe the source lane without implying all its turns fit in the handoff.
+    pub fn render_lineage_header(&self, agent: &str, separate: bool, source_turns: usize) -> String {
+        let mode = if separate { "separate" } else { "shared" };
+        format!(
+            "<thread_lineage epoch=\"{}\" lane=\"{mode}\" agent=\"{agent}\" source_turns=\"{source_turns}\" />",
+            self.epoch.max(1)
+        )
     }
 
     /// Formats a bounded 1-line-per-turn `<coverage_index>` for omitted turns so models never hit an opaque gap.
@@ -298,12 +252,7 @@ impl TraceLog {
         let mut used = header.len() + footer.len();
         let mut shown = 0usize;
         for &id in omitted_shell_ids {
-            let Some(t) = self
-                .turns
-                .iter()
-                .rev()
-                .find(|t| t.epoch == self.epoch && t.shell_id == id)
-            else {
+            let Some(t) = self.current_turn(id) else {
                 continue;
             };
             let changed = if t.files_changed.is_empty() {
@@ -395,7 +344,11 @@ impl TraceLog {
                 let changed = if t.files_changed.is_empty() {
                     String::new()
                 } else {
-                    format!(" · {} file{}", t.files_changed.len(), if t.files_changed.len() == 1 { "" } else { "s" })
+                    format!(
+                        " · {} file{}",
+                        t.files_changed.len(),
+                        if t.files_changed.len() == 1 { "" } else { "s" }
+                    )
                 };
                 lines.push(format!(
                     "    {} · {} ({tid}){fresh} · {}{subs}{changed} · \"{}\"",
@@ -410,12 +363,18 @@ impl TraceLog {
     }
 }
 
+fn append(dir: &Path, entry: &impl Serialize) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(entry)?;
+    bytes.push(b'\n');
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(TRACE_FILE))?;
+    file.write_all(&bytes)
+}
+
 pub fn short_thread_id(id: &str) -> &str {
-    if id.len() <= 10 {
-        id
-    } else {
-        &id[..10]
-    }
+    id.char_indices().nth(10).map_or(id, |(end, _)| &id[..end])
 }
 
 #[cfg(test)]
@@ -448,37 +407,46 @@ mod tests {
     }
 
     #[test]
-    fn coverage_tracks_live_carried_and_unheard_turns_across_splits() {
+    fn trace_counts_native_thread_and_pending_peer_turns() {
         let dir = std::env::temp_dir().join(format!("ringo-trace-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let mut log = TraceLog::new();
-        log.record_turn(sample_turn(1, 1, "claude", "thr-1111111111", "add tracing"), &dir);
-        log.record_turn(sample_turn(1, 2, "codex", "thr-codex-1", "review tracing"), &dir);
+        log.record_turn(sample_turn(1, 1, "claude", "thr-1111111111", "add tracing"), &dir)
+            .unwrap();
+        log.record_turn(sample_turn(1, 2, "codex", "thr-codex-1", "review tracing"), &dir)
+            .unwrap();
         log.record_split(
-            "claude",
-            Some("thr-1111111111".into()),
-            Some("thr-2222222222".into()),
-            "e1-#3".into(),
-            "adaptive_compaction",
-        );
+            ThreadEdge {
+                agent: "claude".into(),
+                from_thread: Some("thr-1111111111".into()),
+                to_thread: Some("thr-2222222222".into()),
+                at_turn_uid: "e1-#3".into(),
+                reason: "adaptive_compaction".into(),
+            },
+            &dir,
+        )
+        .unwrap();
         let mut t3 = sample_turn(1, 3, "claude", "thr-2222222222", "polish compaction");
         t3.parent_thread_id = Some("thr-1111111111".into());
         t3.started_fresh = true;
-        log.record_turn(t3, &dir);
+        log.record_turn(t3, &dir).unwrap();
 
         let cov = log.coverage_for("claude", Some("thr-2222222222"), false, 1);
         assert_eq!(cov.total_lane_turns, 3);
         assert_eq!(cov.live_thread_turns, 1);
         assert_eq!(cov.unheard_peer_turns, 1);
         assert_eq!(cov.thread_generations, 2);
-        assert_eq!(cov.coverage_pct, 66);
+        assert!(cov.short_label().contains("1/3 recorded lane turns on this thread"));
 
         let index = log.render_coverage_index(&[1, 2], 1000);
         assert!(index.contains("<coverage_index"));
         assert!(index.contains("e1-#1 (claude, done)"));
         assert!(index.contains("e1-#2 (codex, done)"));
 
-        let loaded = TraceLog::load_from_dir(&dir).expect("trace.jsonl should reload");
+        let mut loaded = TraceLog::new();
+        loaded.replay(&dir);
+        loaded.replay(&dir);
+        assert_eq!(loaded.edges, log.edges);
         assert_eq!(loaded.turns.len(), 3);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -488,20 +456,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ringo-trace-view-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let mut log = TraceLog::new();
-        log.record_turn(sample_turn(1, 1, "claude", "abcdef1234567890", "fix parser"), &dir);
+        log.record_turn(sample_turn(1, 1, "claude", "abcdef1234567890", "fix parser"), &dir)
+            .unwrap();
         log.record_split(
-            "claude",
-            Some("abcdef1234567890".into()),
-            None,
-            "e1-#2".into(),
-            "manual_compact",
-        );
+            ThreadEdge {
+                agent: "claude".into(),
+                from_thread: Some("abcdef1234567890".into()),
+                to_thread: None,
+                at_turn_uid: "e1-#2".into(),
+                reason: "manual_compact".into(),
+            },
+            &dir,
+        )
+        .unwrap();
         let mut active = HashMap::new();
         active.insert("claude", "abcdef1234567890");
         let unheard = HashMap::new();
         let view = log.format_trace_view(&["claude"], &active, &unheard, false);
         assert!(view.contains("Thread trace & conversation coverage"));
-        assert!(view.contains("100% coverage"));
+        assert!(view.contains("1/1 recorded lane turns on this thread"));
         assert!(view.contains("manual_compact"));
         let _ = fs::remove_dir_all(&dir);
     }

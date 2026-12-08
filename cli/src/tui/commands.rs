@@ -423,7 +423,6 @@ pub(super) fn menu(before: &str, agents: &[(&str, bool)]) -> Vec<(String, String
     entries
 }
 
-
 /// `/agent add NAME [FILE] [BASE] [skills]` and `/agent remove NAME`.
 #[derive(Debug, PartialEq)]
 pub enum OwnAgent {
@@ -929,10 +928,7 @@ mod tests {
 
     #[test]
     fn trace_and_coverage_aliases_parse_and_appear_in_menu() {
-        let agents = vec![
-            Agent::from_name("claude").unwrap(),
-            Agent::from_name("codex").unwrap(),
-        ];
+        let agents = vec![Agent::from_name("claude").unwrap(), Agent::from_name("codex").unwrap()];
         assert_eq!(parse("/trace", &agents), Ok(Cmd::Trace));
         assert_eq!(parse("/coverage", &agents), Ok(Cmd::Trace));
         assert!(parse("/trace extra", &agents).is_err());
@@ -940,4 +936,3 @@ mod tests {
         assert!(items.iter().any(|(to, usage, _)| to == "/trace" && usage == "/trace"));
     }
 }
-

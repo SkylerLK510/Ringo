@@ -23,9 +23,8 @@ pub(super) fn fit(line: &Line<'static>, width: usize, indent: usize) -> Vec<Line
         }
     }
     let indent = indent.min(width / 2);
-    let mut cells: Vec<(char, Style)> = Vec::with_capacity(
-        line.spans.iter().map(|s| s.content.len()).sum::<usize>().min(512),
-    );
+    let mut cells: Vec<(char, Style)> =
+        Vec::with_capacity(line.spans.iter().map(|s| s.content.len()).sum::<usize>().min(512));
     for s in &line.spans {
         let style = line.style.patch(s.style);
         for c in s.content.chars().filter(|c| *c != '\u{FE0F}') {

@@ -1079,6 +1079,9 @@ pub struct Session {
     reached_before: HashSet<Agent>,
     /// How full each agent's conversation is, in tokens, as its latest call read it (see `handoff`).
     context: HashMap<Agent, u64>,
+    /// Each agent's model window, as its CLI last reported it (`Note::Window`); kept across `/clear`, as it is the
+    /// model's, not the conversation's.
+    windows: HashMap<Agent, u64>,
     /// The other agents' turns each agent's conversation has been told, by job id (see `unheard`).
     heard: HashMap<Agent, BTreeSet<usize>>,
     /// Past this, an agent's next turn starts fresh from Ringo's record instead (tests lower it).
@@ -1481,7 +1484,7 @@ fn read_line(files: &[&str], max: usize) -> (String, usize) {
 /// most half of that (`3/8 * (fills - base)` tokens, 4 bytes each). The decision is made on the lean record and the
 /// handoff takes this cap less the text it adds around the record, so the whole text sent stays within it and cannot
 /// trip the half-size guard (`about * 2 <= fills`) or the cost model's cover condition. When the cost model decided,
-/// the handoff also keeps the cap to `context_policy::record_room` (its margin), so the text sent is fresh by the same
+/// the handoff also keeps the cap to `context_policy::record_room` (its per-call bar), so the text sent is fresh by the same
 /// rule. With no measured base, half of the conversation is assumed to be the fixed base.
 fn record_cap(fills: u64, base: Option<u64>) -> usize {
     4 * (fills.saturating_sub(base.unwrap_or(fills / 2)) * 3 / 8) as usize
@@ -2074,6 +2077,7 @@ impl Session {
             about: String::new(),
             reached_before: HashSet::new(),
             context: HashMap::new(),
+            windows: HashMap::new(),
             heard: HashMap::new(),
             handoff_at: HANDOFF_AT,
             handoff_pinned: false,
@@ -2258,9 +2262,13 @@ impl Session {
                 context_policy::fmt_window(self.handoff_at)
             ),
             // RINGO_CONTEXT=static, or an evaluation's policy: the size test alone, the agents' own compaction held off
+            (Mode::Static, None) if self.handoff_pinned => format!(
+                "static: a conversation past {} starts fresh from Ringo's record",
+                fmt_k(self.handoff_at)
+            ),
             (Mode::Static, None) => format!(
-                "static: a conversation past {}k starts fresh from Ringo's record",
-                self.handoff_at / 1000
+                "static: handoff at 80% of the reported model window ({} until reported)",
+                fmt_k(self.handoff_at)
             ),
             (Mode::Off, _) => "off: each agent compacts its conversation on its own".into(),
         }
@@ -2547,11 +2555,12 @@ impl Session {
             }
             self.compacted_threads.insert((agent, thread));
         }
-        if let Ok(prior) = serde_json::from_value::<trace::TraceLog>(kept["trace"].clone()) {
-            self.trace = prior.next_epoch();
-        } else if let Some(prior) = path.parent().and_then(trace::TraceLog::load_from_dir) {
-            self.trace = prior.next_epoch();
+        let mut prior =
+            serde_json::from_value::<trace::TraceLog>(kept["trace"].clone()).unwrap_or_else(|_| trace::TraceLog::new());
+        if let Some(dir) = path.parent() {
+            prior.replay(dir);
         }
+        self.trace = prior.next_epoch();
         self.source = Some(path.to_path_buf());
         self.about = kept["about"].as_str().unwrap_or_default().to_string();
         self.separate = kept["separate"].as_bool().unwrap_or(false);
@@ -2676,8 +2685,7 @@ impl Session {
             return Err(format!("{} has no conversation here to compact yet", agent.name()));
         }
         let next_uid = self.trace.turn_uid(self.jobs.len() + 1);
-        self.trace
-            .record_split(agent.name(), prior_thread, None, next_uid, "manual_compact");
+        self.record_trace_split(agent, prior_thread, None, next_uid, "manual_compact".into());
         self.compactions += 1;
         self.context_saved = self.context_saved.saturating_add(before_fill.saturating_sub(base));
         let fill_note = if before_fill > 0 {
@@ -2717,8 +2725,8 @@ impl Session {
         let prior_thread = self.threads.get(&to).cloned();
         if self.start_over(to) {
             let next_uid = self.trace.turn_uid(self.jobs.len() + 1);
-            self.trace.record_split(
-                to.name(),
+            self.record_trace_split(
+                to,
                 prior_thread,
                 None,
                 next_uid,
@@ -2735,12 +2743,18 @@ impl Session {
         ))
     }
 
-    /// Current context fill and handoff threshold for `agent` (used by the side panel gauge).
+    /// Current context fill and handoff threshold for `agent` (the running turn's warning).
     pub fn context_fill(&self, agent: Agent) -> (u64, u64) {
         (
             self.context.get(&agent).copied().unwrap_or(0),
             self.static_threshold(agent),
         )
+    }
+
+    /// `agent`'s model window as its own CLI reports it (Claude Code 2.1.339: 1,000,000 for claude-opus-5-5; codex-cli
+    /// 0.174.0: 475,000 for gpt-6.2-sol), or None before its first report this session (agy reports none).
+    pub fn context_window(&self, agent: Agent) -> Option<u64> {
+        self.windows.get(&agent).copied()
     }
 
     /// Pure preview of what Ringo's adaptive compaction policy will do on `agent`'s next turn (zero I/O, zero model calls).
@@ -2760,15 +2774,6 @@ impl Session {
             .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
             .collect();
         let last = mine.last();
-        let mut calls: Vec<u64> = mine
-            .iter()
-            .rev()
-            .filter(|j| j.calls > 0)
-            .take(5)
-            .map(|j| j.calls as u64)
-            .collect();
-        calls.sort_unstable();
-        let calls = calls.get(calls.len() / 2).copied();
         let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
         let ttl_s = if agent.spec().adapter == Adapter::Claude {
             context_policy::CLAUDE_TTL_S
@@ -2777,7 +2782,7 @@ impl Session {
         };
         let cold = idle_s.is_some_and(|i| i > ttl_s);
         // Estimate lean handoff record size without running git diff; bounded conservatively at 1.5k tokens if unknown.
-        let record_est = if fills > threshold || context_policy::could_start_fresh(fills, base, calls, cold) {
+        let record_est = if fills > threshold || context_policy::could_start_fresh(fills, base, cold) {
             Some(
                 self.last_assembly
                     .get(&agent)
@@ -2792,7 +2797,6 @@ impl Session {
             fills,
             base,
             record: record_est,
-            calls,
             idle_s,
             ttl_s,
             previous_ended_badly: last.is_some_and(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled)),
@@ -2840,7 +2844,11 @@ impl Session {
                 "{}{base_detail}",
                 base.map(fmt_k).unwrap_or_else(|| "unmeasured".into())
             );
-            let pct = (fills * 100).checked_div(threshold).unwrap_or(0);
+            let window = self.context_window(agent);
+            let pct = fills
+                .saturating_mul(100)
+                .checked_div(window.unwrap_or(threshold))
+                .unwrap_or(0);
             let status = if !active {
                 "fresh next turn".to_string()
             } else {
@@ -2856,11 +2864,24 @@ impl Session {
                     Some(_) => " · next turn: resume".into(),
                     None => String::new(),
                 };
-                format!(
-                    "{} / {} ceiling ({pct}%) · base {base_str} · cache {warmth}{next_note}",
-                    fmt_k(fills),
-                    fmt_k(threshold)
-                )
+                let size = match window {
+                    Some(w) if self.context_mode == context_policy::Mode::Off => {
+                        format!(
+                            "{} of its {} window ({pct}%)",
+                            fmt_k(fills),
+                            context_policy::fmt_window(w)
+                        )
+                    }
+                    Some(w) => format!(
+                        "{} of its {} window ({pct}%) · handoff threshold {}",
+                        fmt_k(fills),
+                        context_policy::fmt_window(w),
+                        fmt_k(threshold)
+                    ),
+                    None if self.context_mode == context_policy::Mode::Off => format!("{} context", fmt_k(fills)),
+                    None => format!("{} context · handoff threshold {}", fmt_k(fills), fmt_k(threshold)),
+                };
+                format!("{size} · base {base_str} · cache {warmth}{next_note}")
             };
             lines.push(format!("    {:<8} {status}", agent.name()));
             if let Some(hint) = base_parts.and_then(|b| b.heavy_doc_hint()) {
@@ -3082,14 +3103,20 @@ impl Session {
         })
     }
 
-    /// The between-turn size past which `agent`'s next turn starts fresh from the record: `handoff_at`, for every
-    /// agent, as before the cost model. For Codex that is at its in-turn compaction limit, so in the default mode it
-    /// does not start a resumed thread fresh between turns: a fresh start turns cached carry (0.05x in plan credits)
-    /// into an uncached record, and the offline replay of the owner's traces found an earlier Codex threshold (48k)
-    /// cutting raw input by about 3% while raising credit-weighted cost. A turn policy's `handoff_at` sets an earlier
-    /// one; `RINGO_CONTEXT=adaptive` uses the cost model.
-    fn static_threshold(&self, _agent: Agent) -> u64 {
-        self.handoff_at
+    /// The between-turn size past which `agent`'s next turn starts fresh from the record. The static mode with no
+    /// window of the owner's takes four fifths of the window the agent's CLI reports, as `/compaction <window>` does
+    /// with the owner's (160k until a report, four fifths of the 200k it used to assume for every model). Otherwise
+    /// `handoff_at`: the owner's window, a turn policy's number, or in the adaptive mode the size past which a
+    /// conversation is too large to keep for continuity's sake (`Signals::continuity_guard`); the cost model starts
+    /// one fresh well before it.
+    fn static_threshold(&self, agent: Agent) -> u64 {
+        let own = self.handoff_pinned || self.compaction_window.is_some();
+        match self.windows.get(&agent) {
+            Some(&window) if self.context_mode == context_policy::Mode::Static && !own => {
+                context_policy::Compaction::handoff_at(window)
+            }
+            _ => self.handoff_at,
+        }
     }
 
     fn codex_told_to_use_ringo(&self) -> bool {
@@ -3365,6 +3392,7 @@ impl Session {
                 .is_some_and(|previous| previous != &effective_model)
             {
                 self.start_over(agent);
+                self.windows.remove(&agent);
             }
             self.thread_models.insert(agent, effective_model);
         }
@@ -4645,7 +4673,12 @@ impl Session {
         self.record_turn_trace(id);
     }
 
-    /// Computes structured thread & conversation coverage for `agent`.
+    /// The current provider thread, shortened for the side panel.
+    pub fn trace_thread(&self, agent: Agent) -> Option<&str> {
+        self.threads.get(&agent).map(|thread| trace::short_thread_id(thread))
+    }
+
+    /// Computes recorded lane, native thread and pending peer counts for `agent`.
     pub fn coverage_for(&self, agent: Agent) -> trace::CoverageSummary {
         let lane = self.lane(agent, self.jobs.len() + 1);
         let unheard = self.unheard(agent, &lane).len();
@@ -4679,33 +4712,37 @@ impl Session {
         if job.title_full.trim() == "/compact" {
             return;
         }
-        // A turn refused before dispatch (zero calls, zero tokens, zero steps, empty reply) never entered the thread.
-        if matches!(job.status, Status::Failed(_))
+        // A turn refused before dispatch never entered the thread. A lost resume still contributes a split.
+        let no_work = matches!(job.status, Status::Failed(_))
             && job.calls == 0
             && job.tokens_so_far() == 0
             && job.steps.is_empty()
-            && job.reply().trim().is_empty()
-        {
-            return;
-        }
+            && job.reply().trim().is_empty();
         let uid = self.trace.turn_uid(id);
         let thread_id = job.task_thread.clone().or_else(|| self.threads.get(&agent).cloned());
-        let parent_thread_id = job.fresh_rollback.as_ref().map(|(old, ..)| old.clone());
-        let split_reason = if job.resume_lost {
+        let parent_thread_id = if job.resume_lost {
+            job.task_resume.clone()
+        } else {
+            job.fresh_rollback.as_ref().map(|(old, ..)| old.clone())
+        };
+        let split_reason: Option<String> = if job.resume_lost {
             Some("lost_session".into())
         } else if job.started_fresh && parent_thread_id.is_some() {
             Some("compaction_handoff".into())
         } else {
             None
         };
-        if let Some(reason) = split_reason.clone() {
-            self.trace.record_split(
-                agent.name(),
-                parent_thread_id.clone(),
-                thread_id.clone(),
-                uid.clone(),
-                reason,
-            );
+        let edge = split_reason.as_ref().map(|reason| trace::ThreadEdge {
+            agent: agent.name().to_string(),
+            from_thread: parent_thread_id.clone(),
+            to_thread: if job.resume_lost { None } else { thread_id.clone() },
+            at_turn_uid: uid.clone(),
+            reason: reason.clone(),
+        });
+        let split_saved = edge.map_or(Ok(()), |edge| self.trace.record_split(edge, &self.dir));
+        if no_work {
+            self.trace_diagnostic(split_saved);
+            return;
         }
         let steps_failed = job
             .steps
@@ -4737,9 +4774,7 @@ impl Session {
         } else {
             job.touched.iter().cloned().collect()
         };
-        let compacted_by_provider = thread_id
-            .as_ref()
-            .is_some_and(|t| self.compacted_threads.contains(&(agent, t.clone())));
+        let compacted_by_provider = job.compactions > 0;
         let trace_entry = trace::TurnTrace {
             uid,
             epoch: self.trace.epoch,
@@ -4762,8 +4797,39 @@ impl Session {
             tokens: job.tokens_so_far(),
             compacted_by_provider,
         };
-        let dir = self.dir.clone();
-        self.trace.record_turn(trace_entry, &dir);
+        let turn_saved = self.trace.record_turn(trace_entry, &self.dir);
+        self.trace_diagnostic(split_saved);
+        self.trace_diagnostic(turn_saved);
+    }
+
+    fn record_trace_split(
+        &mut self,
+        agent: Agent,
+        from_thread: Option<String>,
+        to_thread: Option<String>,
+        at_turn_uid: String,
+        reason: String,
+    ) {
+        let result = self.trace.record_split(
+            trace::ThreadEdge {
+                agent: agent.name().to_string(),
+                from_thread,
+                to_thread,
+                at_turn_uid,
+                reason,
+            },
+            &self.dir,
+        );
+        self.trace_diagnostic(result);
+    }
+
+    fn trace_diagnostic(&mut self, result: std::io::Result<()>) {
+        if let Err(e) = result {
+            self.record_diagnostic(
+                "thread-trace",
+                format!("could not write {}: {e}", self.dir.join(trace::TRACE_FILE).display()),
+            );
+        }
     }
 
     /// Acknowledge a prepared task assignment after provider-backed activity. A process spawn, thread initialization or
@@ -5132,6 +5198,11 @@ impl Session {
                                 };
                                 job.push_log(format!("⚠ {who}'s turn has used {} tokens so far and goes on. /kill {} stops it if it is wandering; the next warning is at {}.",
                                                      fmt_k(so_far), job.id, fmt_k(line * 2)));
+                            }
+                        }
+                        Note::Window(n) => {
+                            if let Kind::Agent { agent, write: false } = job.kind {
+                                self.windows.insert(agent, n);
                             }
                         }
                         Note::Context(n) => {
@@ -7628,15 +7699,14 @@ mod tests {
         // Review finding: a record filled to the cap, plus the text around it, read as over half the saving, so the
         // cost model kept a conversation the lean record would have replaced. Now the decision is on the lean record
         // and the detail is added after it, within the cap less the text around the record.
-        // With 2 calls a turn, warm, the margin binds too (Ringo review): 2 x saving must stay >= 32k.
-        for calls in [5u32, 2] {
-            let (fills, base) = (48_000u64, 13_000u64);
+        // On a small saving, warm, the per-call bar binds too (Ringo review): the saving must stay >= 6.4k a call.
+        let base = 13_000u64;
+        for fills in [48_000u64, 29_000] {
             let (mut s, agent) = ctx_session("codex", fills);
             s.context_mode = context_policy::Mode::Adaptive;
             s.bases.insert(agent, VecDeque::from([base]));
-            s.jobs[0].calls = calls;
             for n in 0..30 {
-                let id = ctx_turn(&mut s, agent, Status::Done, calls);
+                let id = ctx_turn(&mut s, agent, Status::Done, 5);
                 fs::write(
                     s.jobs[id - 1].dir.join("reply.md"),
                     two_paragraphs(&format!("t{n}"), 3_000),
@@ -7666,17 +7736,16 @@ mod tests {
                 "{sent} bytes over {}",
                 record_cap(fills, Some(base))
             );
-            let room = context_policy::record_room(fills, base, Some(calls as u64), false);
+            let room = context_policy::record_room(fills, base, false);
             assert!(
                 sent as u64 / 4 <= room,
-                "calls {calls}: {} tokens over a room of {room}",
+                "fills {fills}: {} tokens over a room of {room}",
                 sent / 4
             );
             let rich = context_policy::Signals {
                 fills,
                 base: Some(base),
                 record: Some(sent as u64 / 4),
-                calls: Some(calls as u64),
                 idle_s: Some(0),
                 ttl_s: context_policy::CODEX_TTL_S,
                 previous_ended_badly: false,
@@ -7686,7 +7755,7 @@ mod tests {
             assert_eq!(
                 context_policy::decide(&rich, 48_000).action,
                 context_policy::Action::Fresh,
-                "calls {calls}: the text sent is fresh by the same rule"
+                "fills {fills}: the text sent is fresh by the same rule"
             );
         }
     }
@@ -8126,20 +8195,20 @@ mod tests {
             "{log}"
         );
         assert!(
-            log.contains("calls~5") && log.contains("save~") && log.contains("idle 0m (warm)"),
+            log.contains("/call") && !log.contains("calls~") && log.contains("idle 0m (warm)"),
             "{log}"
         );
-        // a short turn behind a small conversation resumes, and the line says why
-        let (mut s, agent) = ctx_session("codex", 30_000);
-        s.jobs[0].calls = 1;
+        // a small conversation resumes, however many calls its turns made, and the line says why
+        let (mut s, agent) = ctx_session("codex", 20_000);
+        s.jobs[0].calls = 40;
         s.context_mode = context_policy::Mode::Adaptive;
         s.bases.insert(agent, VecDeque::from([13_000]));
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
         assert!(
-            !fresh && log.contains("ctx codex: resume — fills 30.0k base 13.0k"),
+            !fresh && log.contains("ctx codex: resume — fills 20.0k base 13.0k: cannot pay even with an empty record"),
             "{log}"
         );
-        // adaptive acts below the static threshold too: 40k, a long turn behind it, cold
+        // adaptive acts below the static threshold too: 40k, cold
         let (mut s, agent) = ctx_session("codex", 40_000);
         s.context_mode = context_policy::Mode::Adaptive;
         s.bases.insert(agent, VecDeque::from([13_000]));
@@ -8395,7 +8464,7 @@ mod tests {
 
     #[test]
     fn the_shadow_line_appears_only_when_the_verdicts_differ() {
-        // static resumes at 50k (under 160k); five calls per turn, warm, the cost model says fresh: differ
+        // static resumes at 50k (under 160k); warm, 27.75k a call less the record clears the bar: differ
         let (mut s, agent) = ctx_session("codex", 50_000);
         s.context_mode = context_policy::Mode::Static;
         s.bases.insert(agent, VecDeque::from([13_000]));
@@ -8411,12 +8480,11 @@ mod tests {
         s.bases.insert(agent, VecDeque::from([13_000]));
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
         assert!(fresh && !log.contains("shadow"), "{log}");
-        // both say resume
-        let (mut s, agent) = ctx_session("codex", 30_000);
-        s.jobs[0].calls = 1;
+        // both say resume: 5.25k a call is under the bar
+        let (mut s, agent) = ctx_session("codex", 20_000);
         s.bases.insert(agent, VecDeque::from([13_000]));
         assert!(!ctx_next(&mut s, agent, "fix the failing tests").1.contains("shadow"));
-        // static resumes at 40k, adaptive would start fresh (cold, long turns): differ
+        // static resumes at 40k, adaptive would start fresh (cold): differ
         let (mut s, agent) = ctx_session("codex", 40_000);
         s.bases.insert(agent, VecDeque::from([13_000]));
         if age(&mut s, 3 * 3600) {
@@ -8440,6 +8508,67 @@ mod tests {
             }
             None => false,
         }
+    }
+
+    #[test]
+    fn the_static_size_follows_the_window_the_agents_own_cli_reports() {
+        use context_policy::{Compaction, Mode};
+        let (mut s, agent) = ctx_session("claude", 50_000); // the static mode
+        let codex = Agent::from_name("codex").unwrap();
+        assert_eq!(
+            s.static_threshold(agent),
+            HANDOFF_AT,
+            "160k until the CLI reports a window"
+        );
+        let id = s.new_job(Kind::Agent { agent, write: false }, "hello").unwrap();
+        s.jobs[id - 1].status = Status::Done;
+        s.tx.send(Event::Note(id, Note::Window(1_000_000))).unwrap();
+        s.pump();
+        assert_eq!(s.context_window(agent), Some(1_000_000));
+        // four fifths of the model's own window, as `/compaction 1m` takes of the owner's
+        assert_eq!(s.static_threshold(agent), 800_000);
+        let isolated = s.new_job(Kind::Agent { agent, write: true }, "isolated edit").unwrap();
+        s.tx.send(Event::Note(isolated, Note::Window(200_000))).unwrap();
+        s.pump();
+        assert_eq!(s.static_threshold(agent), 800_000);
+        assert_eq!(
+            s.static_threshold(codex),
+            HANDOFF_AT,
+            "an agent with no report keeps the old size"
+        );
+        let report = s.context_report(&[agent]);
+        assert!(
+            report.contains("50.0k of its 1m window (5%) · handoff threshold 800.0k"),
+            "{report}"
+        );
+        // a window the owner chose wins, and so does a turn policy's number
+        s.set_compaction(Compaction::Window(400_000));
+        assert_eq!(s.static_threshold(agent), 320_000);
+        s.set_compaction(Compaction::Adaptive);
+        s.set_turn_policy(turn_policy::TurnPolicy::from_json(&serde_json::json!({"handoff_at": 48000})).unwrap());
+        s.context_mode = Mode::Static;
+        assert_eq!(s.static_threshold(agent), 48_000);
+        // the adaptive mode keeps its bound for an oversized conversation: the cost model starts one fresh far sooner
+        s.set_turn_policy(turn_policy::TurnPolicy::default());
+        s.set_compaction(Compaction::Adaptive);
+        assert_eq!(s.static_threshold(agent), HANDOFF_AT);
+        // the window is the model's, not the conversation's
+        s.forget();
+        assert_eq!(s.context_window(agent), Some(1_000_000));
+    }
+
+    #[test]
+    fn agy_uses_reported_context_for_automatic_handoffs() {
+        let (mut s, agent) = ctx_session("agy", 0);
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.tx.send(Event::Note(1, Note::Context(HANDOFF_AT + 1))).unwrap();
+        s.pump();
+
+        s.set_compaction(context_policy::Compaction::Off);
+        assert!(!ctx_next(&mut s, agent, "review these changes").0);
+
+        s.set_compaction(context_policy::Compaction::Adaptive);
+        assert!(ctx_next(&mut s, agent, "review these changes").0);
     }
 
     #[test]
@@ -9064,17 +9193,17 @@ mod tests {
     }
 
     #[test]
-    fn compaction_handoff_emits_lineage_coverage_index_and_prunes_old_done_failures() {
+    fn compaction_handoff_preserves_failures_and_indexes_omitted_turns() {
         let mut s = record_session();
         let claude = Agent::from_name("claude").unwrap();
         let sdir = s.dir.clone();
-        for i in 1..=4usize {
+        for i in 1..=20usize {
             let id = record_turn(&mut s, &format!("task {i}"));
             s.jobs[id - 1].kind = Kind::Agent {
                 agent: claude,
                 write: false,
             };
-            let reply = if i <= 3 {
+            let reply = if i < 20 {
                 format!("Reply {i}: {}", "x".repeat(3_500))
             } else {
                 "Latest reply".into()
@@ -9084,45 +9213,46 @@ mod tests {
                 s.jobs[id - 1].steps.push("✗ $ cargo test · exit 101".into());
                 s.jobs[id - 1].steps.push("$ cargo test".into());
             }
-            s.trace.record_turn(
-                trace::TurnTrace {
-                    uid: format!("e1-#{id}"),
-                    epoch: 1,
-                    shell_id: id,
-                    agent: "claude".into(),
-                    model: None,
-                    lane: "shared".into(),
-                    thread_id: Some("thr-1".into()),
-                    parent_thread_id: None,
-                    started_fresh: i == 1,
-                    split_reason: None,
-                    asked_by: None,
-                    subagents: Vec::new(),
-                    status: "done".into(),
-                    owner_intent: format!("task {i} intent"),
-                    files_read: Vec::new(),
-                    files_changed: vec![format!("src/f{i}.rs")],
-                    steps_total: 2,
-                    steps_failed: usize::from(i == 2),
-                    tokens: 5_000,
-                    compacted_by_provider: false,
-                },
-                &sdir,
-            );
+            s.trace
+                .record_turn(
+                    trace::TurnTrace {
+                        uid: format!("e1-#{id}"),
+                        epoch: 1,
+                        shell_id: id,
+                        agent: "claude".into(),
+                        model: None,
+                        lane: "shared".into(),
+                        thread_id: Some("thr-1".into()),
+                        parent_thread_id: None,
+                        started_fresh: i == 1,
+                        split_reason: None,
+                        asked_by: None,
+                        subagents: Vec::new(),
+                        status: "done".into(),
+                        owner_intent: format!("task {i} intent"),
+                        files_read: Vec::new(),
+                        files_changed: vec![format!("src/f{i}.rs")],
+                        steps_total: 2,
+                        steps_failed: usize::from(i == 2),
+                        tokens: 5_000,
+                        compacted_by_provider: false,
+                    },
+                    &sdir,
+                )
+                .unwrap();
         }
 
         let lane = s.lane(claude, s.jobs.len() + 1);
         let (inline, whole, _complete) = s.fresh_record_full(claude, &lane, 0);
         assert!(inline.contains("<thread_lineage "), "{inline}");
-        // Older Done turn #2's resolved failed step is pruned inline, but kept in the whole archive.
-        assert!(!inline.contains("✗ $ cargo test · exit 101"), "{inline}");
+        // A successful final reply can still leave a failed check unresolved.
+        assert!(inline.contains("✗ $ cargo test · exit 101"), "{inline}");
         assert!(whole.contains("✗ $ cargo test · exit 101"), "{whole}");
 
         // Under a tighter budget that omits middle turns, <coverage_index> lists omitted turn metadata.
-        let (tight, _, _) = s.record_within(&lane, 0, 8_000);
-        if tight.contains("earlier turns, are in the whole record") {
-            assert!(tight.contains("<coverage_index "), "{tight}");
-        }
+        let (tight, _, _) = s.record_within(&lane, 0, 8_150);
+        assert!(tight.contains("earlier turns, are in the whole record"), "{tight}");
+        assert!(tight.contains("<coverage_index "), "{tight}");
     }
 
     #[test]

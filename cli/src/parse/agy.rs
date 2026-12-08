@@ -77,9 +77,16 @@ impl Parser {
                     }
                     ("agent_response", "DONE") => {
                         if let Some(usage) = step.get("usage") {
-                            self.agy.total.add(agy_tokens(usage));
+                            let call = agy_tokens(usage);
+                            self.agy.total.add(call);
                             notes.push(Note::Call);
                             notes.push(Note::Live(self.agy.total));
+                            // How full the conversation is, as this call read and wrote it: what it read uncached and
+                            // cached, and what it wrote. Without it agy's fill stayed 0, so no compaction setting ever
+                            // started an agy conversation fresh (the 2026-12-08 pilot: its calls passed 150k).
+                            if call.total() > 0 {
+                                notes.push(Note::Context(call.total()));
+                            }
                         }
                     }
                     _ => {}

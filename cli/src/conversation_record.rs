@@ -283,16 +283,6 @@ impl Session {
                 .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
                 .collect();
             let last = mine.last();
-            // a turn that made no call (it failed first) says nothing about how long turns run
-            let mut calls: Vec<u64> = mine
-                .iter()
-                .rev()
-                .filter(|j| j.calls > 0)
-                .take(5)
-                .map(|j| j.calls as u64)
-                .collect();
-            calls.sort_unstable();
-            let calls = calls.get(calls.len() / 2).copied();
             let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
             let ttl_s = if agent.spec().adapter == Adapter::Claude {
                 context_policy::CLAUDE_TTL_S
@@ -303,7 +293,6 @@ impl Session {
                 fills,
                 base,
                 record: base.is_none().then_some(0),
-                calls,
                 idle_s,
                 ttl_s,
                 previous_ended_badly: last.is_some_and(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled)),
@@ -313,7 +302,7 @@ impl Session {
             // Rendering includes a git diff, so skip it when continuity or the economics already say resume.
             if fills > threshold
                 || (signals.continuity_guard(threshold).is_none()
-                    && context_policy::could_start_fresh(fills, base, calls, signals.cold()))
+                    && context_policy::could_start_fresh(fills, base, signals.cold()))
             {
                 fresh_built = build(true, 0, RECORD_BYTES);
             }
@@ -336,7 +325,7 @@ impl Session {
             let mut v = context_policy::decide(&signals, threshold);
             let adaptive = mode == context_policy::Mode::Adaptive;
             let adaptive_cap = if let Some(base) = base.filter(|_| v.saving.is_some()) {
-                let room = context_policy::record_room(fills, base, calls, signals.without_margin(threshold));
+                let room = context_policy::record_room(fills, base, signals.without_margin(threshold));
                 cap.min(room.saturating_sub(extra_tokens).saturating_mul(4) as usize)
             } else {
                 cap
@@ -696,14 +685,10 @@ impl Session {
         } else {
             String::new()
         };
-        if anchored && (!self.trace.turns.is_empty() || !self.trace.edges.is_empty()) {
-            let lineage = self.trace.render_lineage_header(
-                agent.name(),
-                self.threads.get(&agent).map(String::as_str),
-                self.separate,
-                turns.len(),
-                0,
-            );
+        if anchored && turns.iter().any(|job| self.trace.current_turn(job.id).is_some()) {
+            let lineage = self
+                .trace
+                .render_lineage_header(agent.name(), self.separate, turns.len());
             let max_lineage = ANCHOR_BYTES.saturating_sub(anchor.len()).min(768);
             if !lineage.is_empty() && lineage.len() + 2 <= max_lineage {
                 anchor.push_str(&lineage);
@@ -735,13 +720,9 @@ impl Session {
             (_, true) => a.trim_end().to_string(),
             _ => format!("{}{separator}{b}", a.trim_end()),
         };
-        // Cap pre-restart history to at most half the inline budget when newer turns exist so fresh work is never crowded out.
-        let before_cap = if turns.is_empty() {
-            limit
-        } else {
-            limit.saturating_sub(lean.len() + separator.len()).min(limit / 2)
-        };
-        let kept = carried_excerpt(before, before_cap);
+        // The turns before the restart keep the room the lean record leaves them (the owner's earlier words are
+        // worth more than the later paragraphs of newer replies); the rich tier gets only what is left of the cap.
+        let kept = carried_excerpt(before, limit.saturating_sub(lean.len() + separator.len()));
         let reserved = anchor.len()
             + if kept.trim_end().is_empty() {
                 0
@@ -861,14 +842,13 @@ impl Session {
                 _ if !reply.is_empty() => format!("{who} (stopped before it finished; what it said by then): {form}\n"),
                 _ => format!("{who}: (stopped before it finished)\n"),
             };
-            // Keep failed steps for the newest/whole turn and failed/stopped turns; omit resolved failures on older Done turns.
-            let keep_failed = full || whole || j.status != Status::Done;
+            // Keep distinct failures: a completed reply does not establish that each failure was resolved.
             let mut failed = BTreeSet::new();
             let picked: Vec<&str> = j
                 .steps
                 .iter()
                 .map(String::as_str)
-                .filter(|s| keep_failed && parse::StepMeta::from_display(s).is_failed() && failed.insert(*s))
+                .filter(|s| parse::StepMeta::from_display(s).is_failed() && failed.insert(*s))
                 .take(5)
                 .chain(
                     j.steps
