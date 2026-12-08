@@ -339,10 +339,10 @@ const COMMANDS: &[CommandHelp] = &[
     },
     CommandHelp {
         name: "dev",
-        usage: "/dev",
-        description: "toggle prompt-assembly diagnostics",
+        usage: "/dev [log|clear]",
+        description: "toggle live diagnostics and inspect recorded internal/background failures",
         aliases: &[],
-        takes_args: false,
+        takes_args: true,
     },
     CommandHelp {
         name: "update",
@@ -550,28 +550,47 @@ fn history_file() -> PathBuf {
 /// How many earlier lines Up reaches.
 const HISTORY: usize = 1000;
 
-/// The last HISTORY lines. The file is only ever appended to, so shells open at once never lose each other's lines;
-/// ceiling: it grows by a few MB a year at heavy use, read whole at every start.
+/// The last HISTORY lines. The file is only ever appended to, so shells open at once never lose each other's lines.
+/// Parses only from the tail so a multi-year history file only JSON-parses at most `HISTORY` entries at startup.
 fn load_history() -> Vec<String> {
-    let text = std::fs::read_to_string(history_file()).unwrap_or_default();
-    let mut lines: Vec<String> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
-    let extra = lines.len().saturating_sub(HISTORY);
-    lines.drain(..extra);
+    load_history_from(&history_file())
+}
+
+fn load_history_from(path: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<String> = text
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<String>(l).ok())
+        .take(HISTORY)
+        .collect();
+    lines.reverse();
     lines
 }
 
-fn save_history(line: &str) {
+fn save_history(line: &str) -> Result<(), String> {
     use std::io::Write;
     // a test's lines are not the owner's
     if cfg!(test) {
-        return;
+        return Ok(());
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    let path = history_file();
+    let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(history_file())
-    {
-        let _ = writeln!(file, "{}", serde_json::json!(line));
+        .open(&path)
+        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    writeln!(file, "{}", serde_json::json!(line)).map_err(|e| format!("could not append to {}: {e}", path.display()))
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
     }
 }
 
@@ -627,6 +646,13 @@ const TASK_USAGE: &str = "/task lists tasks; /task create OBJECTIVE; /task inspe
                           /task update artifact add|remove ...";
 
 #[derive(Debug, PartialEq)]
+pub enum DevCmd {
+    Toggle,
+    Log,
+    Clear,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Cmd {
     /// A plain line: for the agent the owner is talking to.
     Talk(String),
@@ -669,7 +695,7 @@ pub enum Cmd {
     Setup,
     Connect(String),
     Env(String),
-    Dev,
+    Dev(DevCmd),
     Doctor,
     Theme(Option<String>),
     /// `/update` (None) or `/update auto on|off`.
@@ -926,7 +952,12 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "setup" => Ok(Cmd::Setup),
             "connect" => Ok(Cmd::Connect(tail.into())),
             "env" => Ok(Cmd::Env(tail.into())),
-            "dev" => Ok(Cmd::Dev),
+            "dev" => match tail {
+                "" => Ok(Cmd::Dev(DevCmd::Toggle)),
+                "log" | "errors" | "status" => Ok(Cmd::Dev(DevCmd::Log)),
+                "clear" => Ok(Cmd::Dev(DevCmd::Clear)),
+                _ => Err("/dev toggles live diagnostics; /dev log shows recorded failures; /dev clear resets them".into()),
+            },
             "doctor" => Ok(Cmd::Doctor),
             "undo" => Ok(Cmd::Undo),
             "copy" => Ok(Cmd::Copy),
@@ -1732,14 +1763,54 @@ fn safe_markdown_split(text: &str) -> Option<usize> {
     last
 }
 
-/// Cached wrapper around `markdown()` that memoizes completed top-level prefix blocks during streaming: a frame
-/// re-lays only the blocks after the split, though it still parses the text and compares the prefix (linear, not
-/// constant, per frame).
+/// Cached wrapper around `markdown()` that incrementally memoizes completed top-level prefix blocks during
+/// streaming: when a cached prefix matches the start of `text` (and no link reference definition `]:` appears),
+/// only the newly appended suffix is parsed and laid out instead of re-parsing the entire document on every delta.
 fn markdown_cached(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     use std::cell::RefCell;
     type CachedPrefix = (usize, &'static str, String, Vec<Line<'static>>);
     thread_local! {
         static PREFIX_CACHE: RefCell<Vec<CachedPrefix>> = const { RefCell::new(Vec::new()) };
+    }
+    if text.len() < 1024 || text.contains("]:") {
+        return markdown(text, width, theme);
+    }
+    let append_rows = |dst: &mut Vec<Line<'static>>, more: Vec<Line<'static>>| {
+        if !dst.is_empty() && !more.is_empty() && !dst.last().is_some_and(|l| l.spans.is_empty()) {
+            dst.push(Line::default());
+        }
+        dst.extend(more);
+    };
+    // Fast path: extend an existing cached prefix without re-parsing `0..p.len()`.
+    let hit = PREFIX_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        let idx = cache
+            .iter()
+            .rposition(|(w, name, p, _)| *w == width && *name == theme.name && text.starts_with(p.as_str()))?;
+        let prefix_len = cache[idx].2.len();
+        let rest = &text[prefix_len..];
+        if rest.trim_start_matches('\n').is_empty() {
+            return None;
+        }
+        if let Some(sub_split) = safe_markdown_split(rest) {
+            let middle = &rest[..sub_split];
+            let tail = rest[sub_split..].trim_start_matches('\n');
+            if !tail.is_empty() {
+                let middle_rows = markdown(middle, width, theme);
+                let entry = &mut cache[idx];
+                entry.2.push_str(middle);
+                append_rows(&mut entry.3, middle_rows);
+                let mut out = entry.3.clone();
+                append_rows(&mut out, markdown(tail, width, theme));
+                return Some(out);
+            }
+        }
+        let mut out = cache[idx].3.clone();
+        append_rows(&mut out, markdown(rest.trim_start_matches('\n'), width, theme));
+        Some(out)
+    });
+    if let Some(out) = hit {
+        return out;
     }
     let Some(split) = safe_markdown_split(text) else {
         return markdown(text, width, theme);
@@ -1749,31 +1820,16 @@ fn markdown_cached(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>
     if tail.is_empty() {
         return markdown(text, width, theme);
     }
-    let mut out = PREFIX_CACHE
-        .with(|c| {
-            let cache = c.borrow();
-            cache
-                .iter()
-                .rev()
-                .find(|(w, name, p, _)| *w == width && *name == theme.name && p == prefix)
-                .map(|(_, _, _, rows)| rows.clone())
-        })
-        .unwrap_or_else(|| {
-            let rendered = markdown(prefix, width, theme);
-            PREFIX_CACHE.with(|c| {
-                let mut cache = c.borrow_mut();
-                if cache.len() >= 16 {
-                    cache.remove(0);
-                }
-                cache.push((width, theme.name, prefix.to_string(), rendered.clone()));
-            });
-            rendered
-        });
-    let tail_rows = markdown(tail, width, theme);
-    if !out.is_empty() && !tail_rows.is_empty() && !out.last().is_some_and(|l| l.spans.is_empty()) {
-        out.push(Line::default());
-    }
-    out.extend(tail_rows);
+    let rendered = markdown(prefix, width, theme);
+    PREFIX_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push((width, theme.name, prefix.to_string(), rendered.clone()));
+    });
+    let mut out = rendered;
+    append_rows(&mut out, markdown(tail, width, theme));
     out
 }
 
@@ -2583,6 +2639,8 @@ type Mark = (usize, usize, usize);
 /// How many entries the conversation keeps on screen before the oldest go (all of it is saved when the shell ends).
 const KEEP: usize = 20_000;
 
+type ReleaseCheck = (String, Option<crate::updates::Release>, Option<String>);
+
 type CapabilityProbe = (
     PathBuf,
     Instant,
@@ -2610,6 +2668,9 @@ struct App {
     out: Vec<Out>,
     fitted: Vec<Vec<Line<'static>>>,
     fitted_w: usize,
+    /// Incremental width-100 plain-text export cache for `App::save()`, so completed turns are never re-rendered.
+    saved_rows: Vec<Vec<String>>,
+    saved_theme: &'static str,
     /// Rows scrolled up from the end (0: following it), where the conversation showed in the last frame and its
     /// first row there, and the text selected with the mouse (from, to) and whether a drag is under way.
     scroll: usize,
@@ -2662,15 +2723,15 @@ struct App {
     /// `/update check` asked for a fresh background check of Ringo and connected agents.
     recheck: bool,
     update_ringo_now: bool,
-    /// The pipelines' release being checked or approved in the background (updates::check_release), and a checked
-    /// one waiting for `/update approve`.
-    releasing: Option<std::thread::JoinHandle<(String, Option<crate::updates::Release>)>>,
+    /// The pipelines' release being checked or approved in the background (updates::check_release_detailed), and a
+    /// checked one waiting for `/update approve`.
+    releasing: Option<std::thread::JoinHandle<ReleaseCheck>>,
     release: Option<crate::updates::Release>,
     /// Background `/status` / `/doctor` probe so subscription/environment checks never block the UI thread.
     doctor_job: Option<std::thread::JoinHandle<String>>,
     /// Plan reads under way, one thread an agent, each with whether its answer goes into the conversation (/usage)
     /// or only into `limits` (the side panel's gauges).
-    plans: Vec<(bool, std::thread::JoinHandle<PlanRead>)>,
+    plans: Vec<(Agent, bool, std::thread::JoinHandle<PlanRead>)>,
     /// /model's read of the models an agent's plan offers, under way (see `ringo_cli::models`).
     listing: Option<(Agent, Listing, bool)>,
     /// The models Codex's plan offers, as last read: /model's list to pick from. `asked`: read once for that list.
@@ -2692,6 +2753,8 @@ struct App {
     revision_id: Option<usize>,
     /// One-shot fresh retry queued after a resumed turn failed with zero work due to a lost/poisoned session.
     auto_retry: Option<String>,
+    /// Whether zero-work lost-session turns auto-retry once on a fresh session (opt-out via `auto_retry_fresh: false`).
+    auto_retry_fresh: bool,
     /// Explicit task starts never schedule automatic review or repair turns.
     task_turns: std::collections::HashSet<usize>,
     /// Ultra: the plan read a turn here started (the turn, the read), then its answer (see `reviewer`).
@@ -2798,6 +2861,8 @@ impl App {
             out: Vec::new(),
             fitted: Vec::new(),
             fitted_w: 0,
+            saved_rows: Vec::new(),
+            saved_theme: theme.name,
             scroll: 0,
             scrolled: 0,
             anchor: None,
@@ -2850,6 +2915,7 @@ impl App {
             revision: None,
             revision_id: None,
             auto_retry: None,
+            auto_retry_fresh: true,
             task_turns: Default::default(),
             quota: None,
             reviewer: None,
@@ -2938,6 +3004,30 @@ impl App {
             self.out.push(Out::text(line));
         }
         self.last = 0;
+    }
+
+    /// Records an internal or background failure so nothing fails silently; when `/dev` mode is on, prints it live.
+    fn record_failure(&mut self, source: &str, detail: impl Into<String>) {
+        self.s.record_diagnostic(source, detail);
+        self.drain_session_diagnostics();
+    }
+
+    /// Prints any newly queued `Session` diagnostics live into the conversation when `/dev` mode is on.
+    fn drain_session_diagnostics(&mut self) {
+        for d in self.s.drain_dev_diagnostics() {
+            let t = self.theme;
+            self.out.push(Out::Line(
+                Line::from(vec![
+                    Span::styled(
+                        format!("  [dev {:02}:{:02}] {}: ", d.at_secs / 60, d.at_secs % 60, d.source),
+                        t.warn,
+                    ),
+                    Span::styled(d.detail, t.dim),
+                ]),
+                4,
+            ));
+            self.last = 0;
+        }
     }
 
     /// A blank line, unless the conversation just had one.
@@ -3108,6 +3198,7 @@ impl App {
                         Some(s) if s.at < self.out.len() => {
                             self.out[s.at] = Out::Reply(clean(&text));
                             self.fitted.truncate(s.at);
+                            self.saved_rows.truncate(s.at);
                             self.gap();
                         }
                         _ => self.reply(&text),
@@ -3122,6 +3213,7 @@ impl App {
                             Some(Out::Looked(n)) if self.last == id => {
                                 n[at] += 1;
                                 self.fitted.truncate(self.out.len() - 1);
+                                self.saved_rows.truncate(self.out.len() - 1);
                             }
                             _ => {
                                 let mut n = [0; 3];
@@ -3167,6 +3259,7 @@ impl App {
         if any {
             self.keep();
         }
+        self.drain_session_diagnostics();
     }
 
     /// Shows job `id`'s reply being written as it stands `age` after its last piece (see `steady`). True when what
@@ -3183,6 +3276,7 @@ impl App {
         }
         self.out[s.at] = Out::Reply(text);
         self.fitted.truncate(s.at);
+        self.saved_rows.truncate(s.at);
         true
     }
 
@@ -3705,7 +3799,8 @@ impl App {
         // from Ringo's record and can never loop).
         // A turn another agent asked for is not retried: its question would go in as the owner's, and the asker has
         // already been told it failed.
-        if job.retry_fresh
+        if self.auto_retry_fresh
+            && job.retry_fresh
             && let Kind::Agent { agent, write: false } = job.kind
             && job.title_full.trim() != "/compact"
             && job.asked_by.is_none()
@@ -4300,6 +4395,7 @@ impl App {
         for &agent in agents {
             let program = self.s.program(agent);
             self.plans.push((
+                agent,
                 said,
                 std::thread::spawn(move || (agent, ringo_cli::plan(agent, &program))),
             ));
@@ -4325,7 +4421,7 @@ impl App {
             );
         }
         self.s.hold = Some(CHECKING.into());
-        self.releasing = Some(std::thread::spawn(|| crate::updates::check_release(true)));
+        self.releasing = Some(std::thread::spawn(|| crate::updates::check_release_detailed(true)));
         Some(
             "  checking the pipelines' release against this Ringo: an offline speed check, no model calls, up to \
               3 minutes; jobs wait until it finishes"
@@ -4338,14 +4434,31 @@ impl App {
         if !self.releasing.as_ref().is_some_and(|h| h.is_finished()) {
             return false;
         }
-        let (line, ready) = self.releasing.take().and_then(|h| h.join().ok()).unwrap_or_default();
+        let Some(handle) = self.releasing.take() else {
+            return false;
+        };
         if self.s.hold.as_deref() == Some(CHECKING) {
             self.s.hold = None;
         }
-        if !line.is_empty() {
-            self.say(line);
+        match handle.join() {
+            Ok((line, ready, err)) => {
+                if let Some(err) = err {
+                    self.record_failure("release-check", err);
+                }
+                if !line.is_empty() {
+                    self.say(line);
+                }
+                self.release = ready;
+            }
+            Err(payload) => {
+                let msg = panic_message(payload.as_ref());
+                self.record_failure("release-check", format!("background worker panicked: {msg}"));
+                self.say(format!(
+                    "  the pipelines' release check failed unexpectedly (background worker panicked: {msg})"
+                ));
+                self.release = None;
+            }
         }
-        self.release = ready;
         true
     }
 
@@ -4354,21 +4467,54 @@ impl App {
         if !self.doctor_job.as_ref().is_some_and(|h| h.is_finished()) {
             return false;
         }
-        if let Some(Ok(report)) = self.doctor_job.take().map(|h| h.join()) {
-            self.say(report);
-            return true;
+        match self.doctor_job.take().map(|h| h.join()) {
+            Some(Ok(report)) => {
+                self.say(report);
+                true
+            }
+            Some(Err(payload)) => {
+                let msg = panic_message(payload.as_ref());
+                self.record_failure("doctor", format!("background check panicked: {msg}"));
+                self.say(format!(
+                    "  /doctor failed unexpectedly (background check panicked: {msg})"
+                ));
+                true
+            }
+            None => false,
         }
-        false
     }
 
     /// The plan reads that have answered: kept for the side panel, and as gauges in the conversation for /usage.
     fn plans_done(&mut self) -> bool {
         let (done, running): (Vec<_>, Vec<_>) = std::mem::take(&mut self.plans)
             .into_iter()
-            .partition(|(_, h)| h.is_finished());
+            .partition(|(_, _, h)| h.is_finished());
         self.plans = running;
-        for (said, handle) in done {
-            let Ok((agent, result)) = handle.join() else { continue };
+        for (expected_agent, said, handle) in done {
+            let (agent, result) = match handle.join() {
+                Ok(v) => v,
+                Err(payload) => {
+                    let msg = panic_message(payload.as_ref());
+                    self.record_failure(
+                        "plan-limits",
+                        format!("{} plan check panicked: {msg}", expected_agent.name()),
+                    );
+                    if said {
+                        let (style, t) = (self.agent_style(expected_agent), self.theme);
+                        self.out.push(agent_head(
+                            expected_agent.name(),
+                            style,
+                            &format!(" · plan check failed unexpectedly (background worker panicked: {msg})"),
+                            &t,
+                        ));
+                        self.last = 0;
+                    }
+                    continue;
+                }
+            };
+            if let Err(ref e) = result {
+                self.record_failure("plan-limits", format!("{}: {e}", agent.name()));
+            }
             let (style, t) = (self.agent_style(agent), self.theme);
             // Claude's own answer is experimental: a turn's last rate-limit event, when there is one, stands in. For
             // Codex the snapshot its turns' live rate-limit updates built does.
@@ -4573,11 +4719,17 @@ impl App {
         let Some((agent, read, said)) = self.listing.take_if(|(_, read, _)| read.is_finished()) else {
             return false;
         };
-        let read = read.join().unwrap_or_else(|_| Err("the read stopped".into()));
-        if let Ok(models) = &read
-            && !models.is_empty()
-        {
-            self.offered = models.clone();
+        let read = match read.join() {
+            Ok(r) => r,
+            Err(payload) => Err(format!(
+                "background worker panicked: {}",
+                panic_message(payload.as_ref())
+            )),
+        };
+        match &read {
+            Ok(models) if !models.is_empty() => self.offered = models.clone(),
+            Ok(_) => {}
+            Err(e) => self.record_failure("model-list", format!("{}: {e}", agent.name())),
         }
         if said {
             self.say_models(agent, read); // else it was read for the list under the input, which shows it
@@ -4631,9 +4783,20 @@ impl App {
         let Some((id, read)) = self.quota.take_if(|(_, read)| read.is_finished()) else {
             return false;
         };
-        let answer = read
-            .join()
-            .unwrap_or_else(|_| Ok((self.s.backend.clone(), String::new())));
+        let answer = match read.join() {
+            Ok(answer) => answer,
+            Err(payload) => {
+                let msg = panic_message(payload.as_ref());
+                self.record_failure(
+                    "ultra-quota",
+                    format!(
+                        "job #{id} quota check panicked: {msg}; falling back to {}",
+                        self.s.backend
+                    ),
+                );
+                Ok((self.s.backend.clone(), String::new()))
+            }
+        };
         if let Err(why) = &answer
             && self.s.job(id).is_ok_and(|j| j.running())
         {
@@ -4895,8 +5058,14 @@ impl App {
             });
             *entry = (program.clone(), Instant::now(), rx, None);
         }
-        if let Ok(answer) = entry.2.try_recv() {
-            entry.3 = Some(answer);
+        match entry.2.try_recv() {
+            Ok(answer) => entry.3 = Some(answer),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) if entry.3.is_none() => {
+                entry.3 = Some(ringo_cli::SignIn::No(
+                    "sign-in check failed unexpectedly (background worker disconnected)".into(),
+                ));
+            }
+            Err(_) => {}
         }
         let sign_in = entry.3.clone().unwrap_or_else(|| {
             ringo_cli::SignIn::No("checking sign-in in background; retry this command shortly".into())
@@ -5104,7 +5273,9 @@ impl App {
     /// Stops the turn running in this folder (or ultra's review of the last one); lines queued behind it go back into
     /// the input, to send or change. With a line being typed for another agent they are shown instead.
     fn stop(&mut self, id: usize) {
-        let _ = self.s.kill(id);
+        if let Err(e) = self.s.kill(id) {
+            self.record_failure("stop-job", format!("could not stop #{id}: {e}"));
+        }
         // the stopped agent's lines come back, the other agents' keep waiting for their own turns; ultra's review
         // held every line, so all of them come back when it stops
         let whose = self.s.job(id).ok().and_then(|j| match j.kind {
@@ -5184,7 +5355,9 @@ impl App {
             return;
         }
         if self.history.last() != Some(&line) {
-            save_history(&line);
+            if let Err(e) = save_history(&line) {
+                self.record_failure("save-history", e);
+            }
             self.history.push(line.clone());
         }
         self.hist = self.history.len();
@@ -5315,6 +5488,7 @@ impl App {
                 self.s.forget();
                 self.out.clear();
                 self.fitted.clear();
+                self.saved_rows.clear();
                 self.streams.clear();
                 self.scroll = 0;
                 self.sel = None;
@@ -5406,9 +5580,7 @@ impl App {
                     }
                     None => self.main,
                 };
-                let wf = crate::workflows::find(&self.s.repo, &self.s.home, &name).ok_or_else(|| {
-                    format!("no workflow '{name}' found; run /use to list discovered Claude and Codex workflows")
-                })?;
+                let wf = crate::workflows::find_checked(&self.s.repo, &self.s.home, &name)?;
                 let prompt = crate::workflows::render_prompt(&wf, &task)?;
                 return self.talk(agent, prompt, line.to_string());
             }
@@ -5564,6 +5736,7 @@ impl App {
                     Some(theme) => {
                         self.theme = theme;
                         self.fitted.clear(); // the conversation in the new colours
+                        self.saved_rows.clear();
                         match crate::theme::save(theme.name) {
                             Ok(()) => Some(format!("  theme: {} (saved for next time)", theme.name)),
                             Err(e) => Some(format!("  theme: {} (not saved: {e})", theme.name)),
@@ -5639,7 +5812,7 @@ impl App {
             Cmd::Approve => match self.release.take() {
                 None => Some("  nothing to approve: /update checks the pipelines' release first".into()),
                 Some(r) => {
-                    self.releasing = Some(std::thread::spawn(move || (crate::updates::approve(&r), None)));
+                    self.releasing = Some(std::thread::spawn(move || (crate::updates::approve(&r), None, None)));
                     Some("  moving the pipelines to the checked release".into())
                 }
             },
@@ -5687,13 +5860,26 @@ impl App {
                     &mut self.s.workspace,
                 )?)
             }
-            Cmd::Dev => {
+            Cmd::Dev(DevCmd::Toggle) => {
                 self.s.dev_mode = !self.s.dev_mode;
                 Some(if self.s.dev_mode {
-                    "  dev mode on: internal prompt-assembly diagnostics will print on each turn (/dev to hide)".into()
+                    let mut msg = "  dev mode on: live prompt-assembly and internal failure diagnostics enabled (/dev log to review, /dev to hide)".to_string();
+                    if !self.s.diagnostics.is_empty() {
+                        msg.push('\n');
+                        msg.push_str(&self.s.format_diagnostics());
+                    }
+                    msg
                 } else {
-                    "  dev mode off: internal prompt-assembly diagnostics hidden (/context still shows them)".into()
+                    "  dev mode off: live diagnostics hidden (failures are still recorded; /dev log to view)".into()
                 })
+            }
+            Cmd::Dev(DevCmd::Log) => Some(self.s.format_diagnostics()),
+            Cmd::Dev(DevCmd::Clear) => {
+                let cleared = self.s.clear_diagnostics();
+                Some(format!(
+                    "  cleared {cleared} recorded dev diagnostic{}",
+                    if cleared == 1 { "" } else { "s" }
+                ))
             }
             Cmd::Backend(spec) => {
                 ringo_cli::rt::harness::backend(&spec).map_err(|e| e.msg)?;
@@ -6409,6 +6595,7 @@ impl App {
             let extra = self.out.len() - KEEP;
             self.out.drain(..extra);
             self.fitted.drain(..extra.min(self.fitted.len()));
+            self.saved_rows.drain(..extra.min(self.saved_rows.len()));
             self.streams
                 .retain(|_, s| s.at.checked_sub(extra).map(|n| s.at = n).is_some());
             self.anchor = self
@@ -6916,7 +7103,17 @@ impl App {
             Tier::Standard => String::new(),
             t => format!("{} · ", t.name()),
         };
-        let tier = format!("{}{tier}", if self.s.separate { "separate · " } else { "" });
+        let dev = if self.s.dev_mode {
+            let errs = self.s.diagnostics.len();
+            if errs > 0 {
+                format!("dev ({errs} err) · ")
+            } else {
+                "dev · ".to_string()
+            }
+        } else {
+            String::new()
+        };
+        let tier = format!("{dev}{}{tier}", if self.s.separate { "separate · " } else { "" });
         // a tier other than standard (and /separate) is the last to go: it changes what each turn costs
         let right = [
             format!("{mode} mode · {tier}{tokens} tokens "),
@@ -7223,45 +7420,70 @@ impl App {
     }
 
     /// The conversation as plain text, saved in the session's folder when the shell ends.
-    fn save(&self) -> Option<PathBuf> {
+    fn save(&mut self) -> Option<PathBuf> {
         use sha2::{Digest, Sha256};
+        let render_entry = |o: &Out, theme: &Theme| -> Vec<String> {
+            o.rows(100, theme)
+                .into_iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        };
+        if self.saved_theme != self.theme.name {
+            self.saved_rows.clear();
+            self.saved_theme = self.theme.name;
+        }
         // a reply still being written goes in whole: what the screen keeps back for now (see `steady`) was received
         let whole: std::collections::HashMap<usize, Out> = self
             .streams
             .values()
             .map(|s| (s.at, Out::Reply(closed(clean(&s.raw)))))
             .collect();
+        let cache_limit = self.streams.values().map(|s| s.at).min().unwrap_or(self.out.len());
+        if self.saved_rows.len() > cache_limit {
+            self.saved_rows.truncate(cache_limit);
+        }
+        while self.saved_rows.len() < cache_limit {
+            let idx = self.saved_rows.len();
+            self.saved_rows.push(render_entry(&self.out[idx], &self.theme));
+        }
         let entries: Vec<&Out> = self
             .out
             .iter()
             .enumerate()
             .map(|(i, o)| whole.get(&i).unwrap_or(o))
             .collect();
-        let text: Vec<String> = entries
-            .iter()
-            .flat_map(|o| o.rows(100, &self.theme))
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string()
-            })
-            .collect();
+        let mut text: Vec<String> = self.saved_rows.iter().flat_map(|rows| rows.iter().cloned()).collect();
+        for (i, o) in entries.iter().enumerate().skip(cache_limit) {
+            text.extend(render_entry(o, &self.theme));
+            let _ = i;
+        }
         let text = text.join("\n") + "\n";
         let path = self.s.dir.join("conversation.txt");
         // Keep the readable export for older versions. The sidecar retains Markdown and layout, and is bound to
         // that exact export so a crash between the two writes cannot restore a stale display.
-        std::fs::write(&path, &text).ok()?;
+        if let Err(e) = std::fs::write(&path, &text) {
+            self.record_failure("save-conversation", format!("could not write {}: {e}", path.display()));
+            return None;
+        }
         let snapshot = serde_json::json!({"version": 1, "text_sha256": format!("{:x}", Sha256::digest(text.as_bytes())),
                                           "entries": entries});
         let part = path.with_extension("json.part");
-        let saved = std::fs::write(&part, snapshot.to_string())
-            .and_then(|_| std::fs::rename(&part, path.with_extension("json")));
-        if saved.is_err() {
+        let sidecar = path.with_extension("json");
+        let saved = std::fs::write(&part, snapshot.to_string()).and_then(|_| std::fs::rename(&part, &sidecar));
+        if let Err(e) = saved {
+            self.record_failure(
+                "save-conversation",
+                format!("could not save sidecar {}: {e}", sidecar.display()),
+            );
             let _ = std::fs::remove_file(&part);
-            let _ = std::fs::remove_file(path.with_extension("json"));
+            let _ = std::fs::remove_file(&sidecar);
         }
         Some(path)
     }
@@ -7269,16 +7491,66 @@ impl App {
     /// Restore structured entries, recovering the display of text saved by a pre-sidecar shell too.
     fn restore_conversation(&mut self, path: &Path) {
         use sha2::{Digest, Sha256};
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        let snapshot = std::fs::read(path.with_extension("json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-        let entries = snapshot
-            .filter(|s| {
-                s["version"] == 1
-                    && s["text_sha256"].as_str() == Some(&format!("{:x}", Sha256::digest(text.as_bytes())))
-            })
-            .and_then(|s| serde_json::from_value::<Vec<Out>>(s["entries"].clone()).ok());
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    self.record_failure(
+                        "restore-conversation",
+                        format!("could not read {}: {e}", path.display()),
+                    );
+                }
+                String::new()
+            }
+        };
+        let sidecar = path.with_extension("json");
+        let entries = match std::fs::read(&sidecar) {
+            Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(s) => {
+                    let expected_sha = format!("{:x}", Sha256::digest(text.as_bytes()));
+                    if s["version"] == 1 && s["text_sha256"].as_str() == Some(expected_sha.as_str()) {
+                        match serde_json::from_value::<Vec<Out>>(s["entries"].clone()) {
+                            Ok(entries) => Some(entries),
+                            Err(e) => {
+                                self.record_failure(
+                                    "restore-conversation",
+                                    format!(
+                                        "invalid entries in {} (using plain text fallback): {e}",
+                                        sidecar.display()
+                                    ),
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        self.record_failure(
+                            "restore-conversation",
+                            format!(
+                                "{} checksum/version mismatch (using plain text fallback)",
+                                sidecar.display()
+                            ),
+                        );
+                        None
+                    }
+                }
+                Err(e) => {
+                    self.record_failure(
+                        "restore-conversation",
+                        format!("could not parse {} (using plain text fallback): {e}", sidecar.display()),
+                    );
+                    None
+                }
+            },
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    self.record_failure(
+                        "restore-conversation",
+                        format!("could not read {} (using plain text fallback): {e}", sidecar.display()),
+                    );
+                }
+                None
+            }
+        };
         self.out = entries.unwrap_or_else(|| text.lines().map(Out::text).collect());
         self.out = legacy::recover(std::mem::take(&mut self.out), path, &self.s.repo, &self.theme);
         if self.theme.name == "mono" {
@@ -7299,6 +7571,7 @@ impl App {
             }
         }
         self.fitted.clear();
+        self.saved_rows.clear();
         self.spoke = !self.out.is_empty();
     }
 }
@@ -7464,22 +7737,42 @@ pub fn run(start: Start) -> ExitCode {
             }
         }
     }
+    app.auto_retry_fresh = saved.get("auto_retry_fresh").and_then(|v| v.as_bool()).unwrap_or(true);
     let asked = app.plan_agents();
     app.read_limits(&asked, false); // for the side panel's gauges
-    app.releasing = Some(std::thread::spawn(|| crate::updates::check_release(false))); // are the pipelines behind?
+    app.releasing = Some(std::thread::spawn(|| crate::updates::check_release_detailed(false))); // are the pipelines behind?
     let (notes, news) = std::sync::mpsc::channel();
     let state = ringo_cli::state_root().join("engine-versions.json");
     let auto = saved.get("auto_update").and_then(|v| v.as_bool()).unwrap_or(false);
     let (check, check_agents, check_state) = (notes.clone(), app.agents.clone(), state.clone());
     std::thread::spawn(move || {
-        let _ = check.send((false, crate::updates::check(&check_agents, &check_state)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::updates::check(&check_agents, &check_state)
+        }))
+        .unwrap_or_else(|payload| {
+            (
+                vec![format!(
+                    "  agent update check panicked: {}",
+                    panic_message(payload.as_ref())
+                )],
+                Vec::new(),
+            )
+        });
+        let _ = check.send((false, result));
     });
     // Ringo's own update: when the shell opens, then hourly, one at a time
     let (updated, update_news) = std::sync::mpsc::channel();
-    // (the outcome, and whether the owner asked for it: a background check that could not finish says nothing)
+    // (the outcome, and whether the owner asked for it: a background failure is recorded for /dev)
     let update_ringo = |tx: std::sync::mpsc::Sender<(crate::updates::Outcome, bool)>, exe: PathBuf| {
         std::thread::spawn(move || {
-            let _ = tx.send((crate::updates::update_ringo(&exe), false));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::updates::update_ringo(&exe)))
+                .unwrap_or_else(|payload| {
+                    crate::updates::Outcome::Failed(format!(
+                        "  Ringo update check panicked: {}",
+                        panic_message(payload.as_ref())
+                    ))
+                });
+            let _ = tx.send((outcome, false));
         });
     };
     update_ringo(updated.clone(), exe.clone());
@@ -7600,7 +7893,7 @@ pub fn run(start: Start) -> ExitCode {
             dirty = true;
         }
         dirty |= app.dispatch();
-        if app.plans.iter().any(|(_, h)| h.is_finished()) {
+        if app.plans.iter().any(|(_, _, h)| h.is_finished()) {
             app.plans_done();
             dirty = true;
         }
@@ -7632,7 +7925,19 @@ pub fn run(start: Start) -> ExitCode {
                 ));
                 let (done, state) = (notes.clone(), ringo_cli::state_root().join("engine-versions.json"));
                 std::thread::spawn(move || {
-                    let _ = done.send((true, crate::updates::apply_unattended(pending, &state)));
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::updates::apply_unattended(pending, &state)
+                    }))
+                    .unwrap_or_else(|payload| {
+                        (
+                            vec![format!(
+                                "  automatic agent update panicked: {}",
+                                panic_message(payload.as_ref())
+                            )],
+                            Vec::new(),
+                        )
+                    });
+                    let _ = done.send((true, result));
                 });
                 continue;
             } else if auto && pending.iter().any(|u| u.unattended_command.is_some()) {
@@ -7662,7 +7967,19 @@ pub fn run(start: Start) -> ExitCode {
             app.recheck = false;
             let (check, check_agents, check_state) = (notes.clone(), app.agents.clone(), state.clone());
             std::thread::spawn(move || {
-                let _ = check.send((false, crate::updates::check_fresh(&check_agents, &check_state, true)));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::updates::check_fresh(&check_agents, &check_state, true)
+                }))
+                .unwrap_or_else(|payload| {
+                    (
+                        vec![format!(
+                            "  agent update check panicked: {}",
+                            panic_message(payload.as_ref())
+                        )],
+                        Vec::new(),
+                    )
+                });
+                let _ = check.send((false, result));
             });
             if !updating {
                 (updating, updated_at) = (true, Instant::now());
@@ -7674,7 +7991,16 @@ pub fn run(start: Start) -> ExitCode {
             (updating, updated_at) = (true, Instant::now());
             let (tx, exe) = (updated.clone(), exe.clone());
             std::thread::spawn(move || {
-                let _ = tx.send((crate::updates::update_ringo_explicit(&exe), true));
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::updates::update_ringo_explicit(&exe)
+                }))
+                .unwrap_or_else(|payload| {
+                    crate::updates::Outcome::Failed(format!(
+                        "  Ringo update panicked: {}",
+                        panic_message(payload.as_ref())
+                    ))
+                });
+                let _ = tx.send((outcome, true));
             });
         }
         if let Ok((news, asked)) = update_news.try_recv() {
@@ -7683,8 +8009,19 @@ pub fn run(start: Start) -> ExitCode {
             let (line, bin) = match news {
                 Outcome::Staged(line, bin) => (Some(line), Some(bin).filter(|b| b.is_file())),
                 Outcome::Available(line) => (Some(line), None),
-                Outcome::Unavailable => (None, None),
-                Outcome::Failed(line) => (asked.then_some(line), None),
+                Outcome::Unavailable => {
+                    app.record_failure(
+                        "update-ringo",
+                        "update check unavailable (offline or release manifest unreachable)",
+                    );
+                    dirty = true;
+                    (None, None)
+                }
+                Outcome::Failed(line) => {
+                    app.record_failure("update-ringo", line.trim().to_string());
+                    dirty = true;
+                    (asked.then_some(line), None)
+                }
                 Outcome::Current => (asked.then(|| "  Ringo is up to date.".to_string()), None),
             };
             // the shell shows a line once, unless the owner asked again
@@ -7943,7 +8280,12 @@ mod tests {
         assert_eq!(parse("/env", Codex), Ok(Cmd::Env(String::new())));
         assert_eq!(parse("/env use staging", Codex), Ok(Cmd::Env("use staging".into())));
         assert_eq!(parse("/workspace local", Codex), Ok(Cmd::Env("local".into())));
-        assert_eq!(parse("/dev", Codex), Ok(Cmd::Dev));
+        assert_eq!(parse("/dev", Codex), Ok(Cmd::Dev(DevCmd::Toggle)));
+        assert_eq!(parse("/dev log", Codex), Ok(Cmd::Dev(DevCmd::Log)));
+        assert_eq!(parse("/dev errors", Codex), Ok(Cmd::Dev(DevCmd::Log)));
+        assert_eq!(parse("/dev status", Codex), Ok(Cmd::Dev(DevCmd::Log)));
+        assert_eq!(parse("/dev clear", Codex), Ok(Cmd::Dev(DevCmd::Clear)));
+        assert!(parse("/dev bogus", Codex).is_err());
         assert_eq!(
             parse("/design a cache for X", Codex),
             Ok(Cmd::Design("a cache for X".into()))
@@ -11903,6 +12245,342 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert_eq!(a.s.jobs[2].status, Status::Done);
         assert_eq!(a.s.jobs[2].reply(), "recovered fresh");
         assert!(a.auto_retry.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panicked_background_doctor_and_plan_workers_are_reported_and_preserve_cached_limits() {
+        let dir = std::env::temp_dir().join(format!("ringo-panic-workers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let claude = Agent::from_name("claude").unwrap();
+        let mut a = App::new(
+            Session::with_state(&dir, &dir).unwrap(),
+            vec![claude],
+            "test".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
+        let cached = ringo_cli::Plan {
+            name: "Pro".into(),
+            windows: Vec::new(),
+            notes: vec!["cached".into()],
+        };
+        a.limits.push((claude, cached.clone()));
+
+        a.doctor_job = Some(std::thread::spawn(|| panic!("boom doctor")));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !a.doctor_done() {
+            assert!(Instant::now() < deadline, "doctor panic worker did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(a.doctor_job.is_none());
+        let out_text = a
+            .out
+            .iter()
+            .filter_map(|o| match o {
+                Out::Line(l, _) => Some(l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            out_text.contains("/doctor failed unexpectedly"),
+            "expected doctor panic report in output: {out_text}"
+        );
+
+        a.plans.push((claude, true, std::thread::spawn(|| panic!("boom plan"))));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !a.plans_done() {
+            assert!(Instant::now() < deadline, "plan panic worker did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(a.limits.len(), 1, "cached plan limits must be preserved");
+        assert_eq!(a.limits[0].1.name, cached.name);
+        let out_text2 = a
+            .out
+            .iter()
+            .filter_map(|o| match o {
+                Out::Line(l, _) => Some(l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            out_text2.contains("plan check failed unexpectedly"),
+            "expected plan panic report in output: {out_text2}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_retry_fresh_opt_out_skips_replaying_failed_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ringo-retry-optout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (repo, state, bin) = (dir.join("repo"), dir.join("state"), dir.join("bin"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake_claude = bin.join("claude");
+        std::fs::write(
+            &fake_claude,
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+             head -n 1 > /dev/null\n\
+             if grep -qx -- --resume \"$0.argv\"; then\n\
+               echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-bad\",\"apiKeySource\":\"none\"}'\n\
+               echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"model_usage_since_last_result\":{}}'\n\
+               exit 0\n\
+             fi\n\
+             echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-good\",\"apiKeySource\":\"none\"}'\n\
+             echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"first ok\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let claude = Agent::from_name("claude").unwrap();
+        let mut a = App::new(
+            Session::with_state(&repo, &state).unwrap(),
+            vec![claude],
+            "repo".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
+        a.s.programs.insert(claude, fake_claude);
+        a.auto_retry_fresh = false;
+
+        // Turn 1 establishes a saved session.
+        assert_eq!(a.talk(claude, "hello".into(), "hello".into()), Ok(None));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while a.s.running() > 0 {
+            assert!(Instant::now() < deadline, "turn 1 did not finish");
+            a.s.pump();
+            a.feed();
+            a.dispatch();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(a.s.jobs.len(), 1);
+        assert!(a.s.has_conversation(claude));
+
+        // Turn 2 resumes and fails with empty reply -> resets session, but opt-out prevents automatic replay.
+        assert_eq!(a.talk(claude, "follow up".into(), "follow up".into()), Ok(None));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while a.s.running() > 0 {
+            assert!(Instant::now() < deadline, "turn 2 did not finish");
+            a.s.pump();
+            a.feed();
+            a.dispatch();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(a.s.jobs.len(), 2, "opt-out must not launch a 3rd auto-retry job");
+        assert!(a.s.jobs[1].retry_fresh);
+        assert!(!a.s.has_conversation(claude), "saved session still resets cleanly");
+        assert!(a.auto_retry.is_none());
+        assert!(a.queue.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn silent_background_failures_are_recorded_and_surfaced_in_dev_section() {
+        let dir = std::env::temp_dir().join(format!("ringo-dev-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+
+        let claude = Agent::from_name("claude").unwrap();
+        let codex = Agent::from_name("codex").unwrap();
+        let mut a = App::new(
+            Session::with_state(&repo, &state).unwrap(),
+            vec![claude, codex],
+            "repo".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
+
+        // 1. Background release check returns a quiet startup error (not printed in normal mode, recorded for /dev).
+        a.releasing = Some(std::thread::spawn(|| {
+            (String::new(), None, Some("release manifest offline".to_string()))
+        }));
+        while !a.release_done() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 2. Background release check panics -> surfaced immediately AND recorded in /dev.
+        a.releasing = Some(std::thread::spawn(|| {
+            panic!("release worker exploded");
+        }));
+        while !a.release_done() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 3. Background ultra quota check panics -> recorded in /dev while keeping fallback backend.
+        a.quota = Some((
+            1,
+            std::thread::spawn(|| -> Pick {
+                panic!("quota worker exploded");
+            }),
+        ));
+        while !a.quota_done() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(a.reviewer, Some((1, Ok(_)))));
+
+        // 4. Background /model fetch fails silently when said == false -> recorded in /dev.
+        a.listing = Some((
+            codex,
+            std::thread::spawn(|| Err("codex models exited 1".to_string())),
+            false,
+        ));
+        while !a.models_done() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 5. Background side-panel plan refresh fails when said == false -> recorded in /dev.
+        a.plans.push((
+            claude,
+            false,
+            std::thread::spawn(move || (claude, Err("rate limit endpoint 503".to_string()))),
+        ));
+        while !a.plans.iter().all(|(_, _, h)| h.is_finished()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        a.plans_done();
+
+        // Inspect via `/dev log`: every single failure is present with exact detail.
+        let log = a.run(Cmd::Dev(DevCmd::Log), "/dev log").unwrap().unwrap();
+        assert!(log.contains("release-check: release manifest offline"), "{log}");
+        assert!(log.contains("release worker exploded"), "{log}");
+        assert!(
+            log.contains("ultra-quota: job #1 quota check panicked: quota worker exploded"),
+            "{log}"
+        );
+        assert!(log.contains("model-list: codex: codex models exited 1"), "{log}");
+        assert!(log.contains("plan-limits: claude: rate limit endpoint 503"), "{log}");
+
+        // Toggling `/dev` on shows the recorded failures immediately and streams new ones live.
+        let toggled = a.run(Cmd::Dev(DevCmd::Toggle), "/dev").unwrap().unwrap();
+        assert!(a.s.dev_mode);
+        assert!(
+            toggled.contains("dev mode on") && toggled.contains("release manifest offline"),
+            "{toggled}"
+        );
+
+        let before = a.out.len();
+        a.record_failure("save-history", "permission denied");
+        let added: String = a.out[before..]
+            .iter()
+            .map(|o| match o {
+                Out::Line(l, _) => l.spans.iter().map(|s| s.content.as_ref()).collect::<String>(),
+                _ => String::new(),
+            })
+            .collect();
+        assert!(
+            added.contains("[dev") && added.contains("save-history: permission denied"),
+            "{added}"
+        );
+
+        // `/dev clear` resets the diagnostic log.
+        let cleared = a.run(Cmd::Dev(DevCmd::Clear), "/dev clear").unwrap().unwrap();
+        assert!(cleared.contains("cleared 6 recorded dev diagnostics"), "{cleared}");
+        assert!(a.s.diagnostics.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_streaming_markdown_cached_matches_full_markdown_render() {
+        let theme = Theme::named("mono", crate::theme::Depth::Mono).unwrap();
+        let mut doc = String::new();
+        for i in 0..8 {
+            doc.push_str(&format!(
+                "## Section {i}\n\nParagraph {i} with **bold**, `inline_code`, and enough text to push past the \
+                 512-byte streaming prefix split boundary cleanly.\n\n```rust\nfn step_{i}() -> usize {{ {i} }}\n```\n\n\
+                 - item {i}.1\n- item {i}.2\n\n"
+            ));
+        }
+        // Stream in 190-byte increments and assert exact parity at every frame.
+        let mut end = 200;
+        while end < doc.len() {
+            while !doc.is_char_boundary(end) {
+                end += 1;
+            }
+            let slice = &doc[..end];
+            assert_eq!(
+                markdown_cached(slice, 80, &theme),
+                markdown(slice, 80, &theme),
+                "mismatch at prefix len {end}"
+            );
+            end += 190;
+        }
+        assert_eq!(markdown_cached(&doc, 80, &theme), markdown(&doc, 80, &theme));
+        // Link reference definition appended later must still match full markdown render.
+        let with_ref = format!("{doc}\nSee [home][h].\n\n[h]: https://example.com\n");
+        assert_eq!(markdown_cached(&with_ref, 80, &theme), markdown(&with_ref, 80, &theme));
+    }
+
+    #[test]
+    fn incremental_save_cache_matches_fresh_render_across_turns_and_clear() {
+        let dir = std::env::temp_dir().join(format!("ringo-save-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+
+        let claude = Agent::from_name("claude").unwrap();
+        let mut a = App::new(
+            Session::with_state(&repo, &state).unwrap(),
+            vec![claude],
+            "repo".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
+        a.echo("first prompt");
+        a.reply("# Heading\n\nFirst **markdown** reply.");
+        let p1 = a.save().unwrap();
+        assert_eq!(a.saved_rows.len(), a.out.len());
+        let first_text = std::fs::read_to_string(&p1).unwrap();
+
+        a.echo("second prompt");
+        a.reply("Second reply with `code`.");
+        let p2 = a.save().unwrap();
+        assert_eq!(a.saved_rows.len(), a.out.len());
+        let cached_text = std::fs::read_to_string(&p2).unwrap();
+        assert!(cached_text.starts_with(&first_text));
+
+        // Clearing saved_rows forces a full fresh render and must match byte-for-byte.
+        a.saved_rows.clear();
+        let p3 = a.save().unwrap();
+        let fresh_text = std::fs::read_to_string(&p3).unwrap();
+        assert_eq!(cached_text, fresh_text);
+
+        // `/clear` clears saved_rows too.
+        let _ = a.run(Cmd::Clear, "/clear").unwrap();
+        assert!(a.saved_rows.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_history_from_reads_tail_and_skips_invalid_lines() {
+        let dir = std::env::temp_dir().join(format!("ringo-hist-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shell-history.jsonl");
+        let mut body = String::new();
+        for i in 0..(HISTORY + 25) {
+            body.push_str(&format!("{}\n", serde_json::json!(format!("cmd-{i}"))));
+            if i == HISTORY + 10 {
+                body.push_str("corrupt-line\n\n");
+            }
+        }
+        std::fs::write(&path, body).unwrap();
+        let loaded = load_history_from(&path);
+        assert_eq!(loaded.len(), HISTORY);
+        assert_eq!(loaded.first().unwrap(), "cmd-25");
+        assert_eq!(loaded.last().unwrap(), &format!("cmd-{}", HISTORY + 24));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

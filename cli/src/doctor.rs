@@ -134,7 +134,8 @@ fn probe_one(agent: Agent, configured: bool, include_limits: bool) -> Subscripti
                     };
                     Some(format!("{prefix}{}", parts.join(", ")))
                 }
-                _ => None,
+                Ok(_) => None,
+                Err(e) => Some(format!("limits unavailable: {e}")),
             }
         } else {
             None
@@ -166,9 +167,52 @@ pub fn probe_subscriptions(configured: &[Agent], include_limits: bool) -> Vec<Su
     }
     let handles: Vec<_> = targets
         .into_iter()
-        .map(|(agent, is_cfg)| std::thread::spawn(move || probe_one(agent, is_cfg, include_limits)))
+        .map(|(agent, is_cfg)| {
+            (
+                agent,
+                is_cfg,
+                std::thread::spawn(move || probe_one(agent, is_cfg, include_limits)),
+            )
+        })
         .collect();
-    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    collect_subscription_probes(handles)
+}
+
+fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+fn collect_subscription_probes(
+    handles: Vec<(Agent, bool, std::thread::JoinHandle<SubscriptionCheck>)>,
+) -> Vec<SubscriptionCheck> {
+    handles
+        .into_iter()
+        .map(|(agent, configured, handle)| match handle.join() {
+            Ok(check) => check,
+            Err(payload) => {
+                let spec = agent.spec();
+                let msg = panic_detail(payload.as_ref());
+                SubscriptionCheck {
+                    name: spec.name.clone(),
+                    company: spec.company.clone(),
+                    configured,
+                    installed: ringo_cli::installed(&PathBuf::from(&spec.program)),
+                    version: None,
+                    compatibility: crate::updates::compatibility(agent, None),
+                    signed_in: Some(false),
+                    sign_in_detail: format!("probe panicked: {msg}"),
+                    fix: Some("re-run /doctor or inspect the agent binary".into()),
+                    plan_summary: None,
+                }
+            }
+        })
+        .collect()
 }
 
 /// Whether `needle` is in `text` as a word of its own: "429" in "HTTP 429", not in "pid 14290".
@@ -594,5 +638,24 @@ mod tests {
         assert!(failure_hint(claude, "exit 1: line 4011 is bad", &both).is_none());
         let net = failure_hint(claude, "exit 1: Error: connect ECONNREFUSED 127.0.0.1:443", &both).unwrap();
         assert!(net.contains("network"), "{net}");
+    }
+
+    #[test]
+    fn collect_subscription_probes_surfaces_panicked_worker_instead_of_dropping_agent() {
+        let claude = Agent::from_name("claude").unwrap();
+        let panicking = std::thread::spawn(|| -> SubscriptionCheck {
+            panic!("simulated probe crash");
+        });
+        let results = collect_subscription_probes(vec![(claude, true, panicking)]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "claude");
+        assert_eq!(results[0].signed_in, Some(false));
+        assert!(
+            results[0]
+                .sign_in_detail
+                .contains("probe panicked: simulated probe crash"),
+            "{}",
+            results[0].sign_in_detail
+        );
     }
 }

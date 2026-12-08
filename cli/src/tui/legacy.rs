@@ -299,7 +299,7 @@ mod tests {
         buffer
     }
 
-    fn old_save(app: &App) -> PathBuf {
+    fn old_save(app: &mut App) -> PathBuf {
         let path = app.save().unwrap();
         std::fs::remove_file(path.with_extension("json")).unwrap();
         path
@@ -332,7 +332,7 @@ mod tests {
         let mut app = fixture("upgrade");
         let reply = sample(&mut app);
         let before = app.out.clone();
-        let path = old_save(&app);
+        let path = old_save(&mut app);
         app.restore_conversation(&path);
         assert!(app.out.iter().any(|o| matches!(o, Out::Reply(s) if s == &reply)));
         for width in [30, 80, 100, 180] {
@@ -359,7 +359,7 @@ mod tests {
     fn plain_history_already_carried_in_a_sidecar_is_recovered_too() {
         let mut app = fixture("carried");
         sample(&mut app);
-        let path = old_save(&app);
+        let path = old_save(&mut app);
         // This is what #68 did on its first restart after installation: plain legacy lines, later saved in JSON.
         let text = std::fs::read_to_string(&path).unwrap();
         app.out = text.lines().map(Out::text).collect();

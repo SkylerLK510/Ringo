@@ -1027,7 +1027,13 @@ fn repair_runtime(
         return Outcome::Current;
     }
     let Some(asset) = target.and_then(|t| manifest.assets.get(t)) else {
-        return Outcome::Current;
+        let platform = target.map_or_else(|| "this platform".to_string(), str::to_string);
+        return Outcome::Failed(format!(
+            "  Ringo {} runtime files are missing in {} and the release has no prebuilt for {platform}; \
+             reinstall with install.sh or build from source (`cargo install --locked --path cli`)",
+            &manifest.commit[..manifest.commit.len().min(7)],
+            dir.display()
+        ));
     };
     match stage_prebuilt(manifest, asset, base_url, install, "") {
         Outcome::Staged(..) => Outcome::Current, // the same binary: nothing to restart into
@@ -1335,13 +1341,22 @@ fn release(args: &[&str]) -> Result<serde_json::Value, String> {
 /// check, which only says whether that release is behind this Ringo. Returns the line to show (empty: nothing to
 /// say) and a release to approve.
 pub fn check_release(full: bool) -> (String, Option<Release>) {
+    let (line, ready, _) = check_release_detailed(full);
+    (line, ready)
+}
+
+/// Like `check_release`, also returning any suppressed background error detail so `/dev` diagnostics can record it.
+pub fn check_release_detailed(full: bool) -> (String, Option<Release>, Option<String>) {
     if !releases_on() {
-        return (String::new(), None);
+        return (String::new(), None, None);
     }
     match release(if full { &["update"] } else { &["update", "--check"] }) {
-        Ok(answer) => checked(&answer, full),
-        Err(e) if full => (format!("  the pipelines' release was not checked: {e}"), None),
-        Err(_) => (String::new(), None),
+        Ok(answer) => {
+            let (line, ready) = checked(&answer, full);
+            (line, ready, None)
+        }
+        Err(e) if full => (format!("  the pipelines' release was not checked: {e}"), None, Some(e)),
+        Err(e) => (String::new(), None, Some(e)),
     }
 }
 
@@ -2372,6 +2387,32 @@ mod tests {
         fs::remove_file(release_home.join(PREBUILT)).unwrap();
         assert_eq!(check(&release_home), Outcome::Current);
         assert!(!release_home.join(PREBUILT).exists());
+
+        // 6. A binary-only managed install dir whose target has no prebuilt asset in the manifest must fail
+        // rather than silently claiming Current.
+        fs::remove_file(release_home.join("ringo.py")).unwrap();
+        let empty_assets_manifest = ReleaseManifest {
+            tag: "latest".into(),
+            commit: new_commit.into(),
+            assets: HashMap::new(),
+        };
+        fs::write(
+            release_dir.join("manifest.json"),
+            serde_json::to_vec(&empty_assets_manifest).unwrap(),
+        )
+        .unwrap();
+        let missing_asset = check(&release_home);
+        assert!(
+            matches!(
+                missing_asset,
+                Outcome::Failed(ref line)
+                    if line.contains("runtime files are missing")
+                        && line.contains(target)
+                        && line.contains("install.sh")
+            ),
+            "{missing_asset:?}"
+        );
+
         fs::remove_file(release_dir.join("manifest.json")).unwrap();
         assert!(matches!(
             update_to_release(
