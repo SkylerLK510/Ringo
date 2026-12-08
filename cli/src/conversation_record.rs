@@ -4,23 +4,43 @@ use super::*;
 /// Leave room for the original request and recent turns before shortening an adaptive handoff.
 const MIN_ADAPTIVE_RECORD_BYTES: usize = 8_000;
 
-/// A carried record can already contain an omission notice. Preserve its oldest owner request as well
-/// as the newest turns when it has to be shortened again.
+/// A carried record can already contain an omission notice. Preserve its oldest owner request (all of the owner's
+/// message, to a bound) as well as the newest turns when it has to be shortened again.
 pub(super) fn carried_excerpt(record: &str, room: usize) -> String {
     if record.len() <= room {
         return record.to_string();
     }
-    let Some(request) = record
-        .lines()
-        .find(|line| line.starts_with('#') && line.contains(" · the owner to "))
-    else {
+    let mut start = 0;
+    let mut owner = None;
+    for line in record.split_inclusive('\n') {
+        owner = line
+            .split_once(" · the owner to ")
+            .filter(|_| line.starts_with('#'))
+            .and_then(|(_, rest)| rest.split_once(':'))
+            .map(|(who, _)| who.to_string());
+        if owner.is_some() {
+            break;
+        }
+        start += line.len();
+    }
+    let Some(who) = owner else {
         return newest(record, room);
     };
-    let pin = record_head(request, OWNER_PIN_BYTES.min(room / 3));
+    // the owner's message runs to the agent's reply, or the next turn
+    let mut end = start;
+    for (n, line) in record[start..].split_inclusive('\n').enumerate() {
+        if n > 0 && (starts_turn(line) || line.starts_with(&format!("{who}:")) || line.starts_with(&format!("{who} (")))
+        {
+            break;
+        }
+        end += line.len();
+    }
+    let pin = record_head(record[start..end].trim_end(), OWNER_PIN_BYTES.min(room / 3));
     if pin.is_empty() {
         return newest(record, room);
     }
-    let tail = newest(record, room - pin.len() - 1);
+    let marker = "(the rest of that turn, and the turns after it up to the ones below, are cut here; the whole record has them)\n";
+    let tail = newest_with(&record[end..], room - pin.len() - 1, marker);
     format!("{pin}\n{tail}")
 }
 
@@ -158,7 +178,7 @@ impl Session {
                 _ => span,
             };
             let (record, whole, complete) = if fresh {
-                self.fresh_record_within(agent, turns, rich, limit)
+                self.fresh_record_within(agent, turns, rich, limit, true)
             } else {
                 self.record_full(turns, 0)
             };
@@ -601,9 +621,10 @@ impl Session {
     }
 
     /// Ringo's record for `agent`'s fresh start: the turns before a /restart that its conversation held, if any, then
-    /// `turns`, as `record` gives them; the older turns are cut first.
+    /// `turns`, as `record` gives them; the older turns are cut first. It has no anchor: this is the record a restart
+    /// carries, and the fresh start it ends in puts its own anchor on top (`fresh_record_full`), so anchors never stack.
     pub(super) fn fresh_record(&self, agent: Agent, turns: &[&Job], cap: usize) -> (String, String) {
-        let (record, whole, _) = self.fresh_record_full(agent, turns, cap);
+        let (record, whole, _) = self.fresh_record_within(agent, turns, cap, RECORD_BYTES, false);
         (record, whole)
     }
 
@@ -636,15 +657,29 @@ impl Session {
         )
     }
 
-    /// `fresh_record`, and whether the inline record holds everything the whole one does (no pointer needed). The
+    /// `fresh_record` with its anchor, and whether the inline record holds everything the whole one does. The
     /// anchor and the inline record together stay within RECORD_BYTES: the record is built within what the anchor
     /// leaves (`record_within`), so prepending it never breaks the record's own bound.
+    #[cfg(test)]
     pub(super) fn fresh_record_full(&self, agent: Agent, turns: &[&Job], cap: usize) -> (String, String, bool) {
-        self.fresh_record_within(agent, turns, cap, RECORD_BYTES)
+        self.fresh_record_within(agent, turns, cap, RECORD_BYTES, true)
     }
 
-    fn fresh_record_within(&self, agent: Agent, turns: &[&Job], cap: usize, limit: usize) -> (String, String, bool) {
-        let anchor = self.ground_truth_anchor(turns);
+    /// `fresh_record_full` within `limit`. `anchored`: whether the record starts with the anchor (a fresh start does;
+    /// the record a restart carries does not).
+    fn fresh_record_within(
+        &self,
+        agent: Agent,
+        turns: &[&Job],
+        cap: usize,
+        limit: usize,
+        anchored: bool,
+    ) -> (String, String, bool) {
+        let anchor = if anchored {
+            self.ground_truth_anchor(turns)
+        } else {
+            String::new()
+        };
         let bounded = limit < RECORD_BYTES;
         let limit = limit - anchor.len();
         let prepend = |text: String| {

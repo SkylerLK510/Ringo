@@ -36,6 +36,12 @@ CONTRACTS = {
         ("rust", ["--lib"], [
             "a_native_compaction_makes_the_next_assignment_on_the_same_thread_a_full_refresh",
             "codex_compactions_reset_context_without_resetting_consumption",
+            "a_carried_record_has_no_anchor_and_a_resume_drops_the_ones_an_earlier_version_carried",
+            "restarts_in_a_row_never_stack_anchors_even_with_a_failed_turn_each_time",
+            "a_restart_with_no_new_turns_hands_on_the_carried_text_unchanged_and_writes_no_file",
+            "a_restart_excerpt_pins_the_whole_opening_message_and_resumes_at_a_turn",
+            "a_cut_record_resumes_at_a_turn_header_a_separator_or_a_pointer",
+            "adaptive_handoff_shortens_a_large_record_and_keeps_recovery_evidence",
         ]),
         ("rust", ["--bin", "ringo"], ["a_queued_compaction_checks_its_conversation_again"]),
         ("rust", ["--test", "gate_scenarios"], [

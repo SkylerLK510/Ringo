@@ -1355,20 +1355,64 @@ fn list_names(v: &serde_json::Value) -> impl Iterator<Item = &str> {
     v.as_array().into_iter().flatten().filter_map(|n| n.as_str())
 }
 
-/// The newest `room` bytes of `record` at most, from a line's start, saying so when the earliest are cut.
-fn newest(record: &str, room: usize) -> String {
+/// The first line of the ground-truth anchor (`ground_truth_anchor`), which a carried record may still begin with.
+const GROUND_TRUTH_HEAD: &str = "### Ground truth (pinned across compaction)\n";
+
+/// Whether a line of a record starts a turn: its header (the owner's, or another agent's question that Ringo
+/// relayed), a restart separator or a pointer to the uncut turns.
+fn starts_turn(line: &str) -> bool {
+    let header = line.strip_prefix('#').is_some_and(|rest| {
+        let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let head = after.strip_prefix(" · ").filter(|_| after.len() < rest.len());
+        head.is_some_and(|head| {
+            head.starts_with("the owner to ")
+                || head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_once(" (relayed by Ringo): "))
+                    .is_some_and(|(who, _)| who.contains(" asked "))
+        })
+    });
+    header || line.starts_with("(Ringo restarted here") || line.starts_with("(these turns uncut:")
+}
+
+/// Where a tail of `text` cut at byte `at` begins: the first line start from `at` that starts a turn (`starts_turn`),
+/// so the tail never opens mid-turn. With none, the line after the one `at` is in.
+fn turn_start(text: &str, at: usize) -> usize {
+    let next = |from: usize| text[from..].find('\n').map_or(text.len(), |i| from + i + 1);
+    let fallback = next(at);
+    let mut line = if at == 0 || text.as_bytes()[at - 1] == b'\n' {
+        at
+    } else {
+        fallback
+    };
+    while line < text.len() {
+        if starts_turn(&text[line..]) {
+            return line;
+        }
+        line = next(line);
+    }
+    fallback
+}
+
+/// The newest `room` bytes of `record` at most, from a turn's start where it has one (else a line's), saying so with
+/// `marker` when the earliest are cut.
+fn newest_with(record: &str, room: usize, marker: &str) -> String {
     if record.len() <= room {
         return record.to_string();
     }
-    let marker = "(the earliest turns before the restart are cut)\n";
     if room < marker.len() {
         return String::new();
     }
     let at = (record.len() - (room - marker.len())..record.len())
         .find(|&i| record.is_char_boundary(i))
         .unwrap_or(record.len());
-    let kept = record[at..].split_once('\n').map_or("", |(_, rest)| rest);
-    format!("{marker}{kept}")
+    format!("{marker}{}", &record[turn_start(record, at)..])
+}
+
+/// The newest `room` bytes of `record` at most, from a turn's start, saying so when the earliest are cut.
+fn newest(record: &str, room: usize) -> String {
+    newest_with(record, room, "(the earliest turns before the restart are cut)\n")
 }
 
 /// The inline record's line of files the turns read, newest first (`files` are in that order, none repeated): at most
@@ -2249,7 +2293,16 @@ impl Session {
                 let fills = self.context.get(&agent).copied().unwrap_or(0);
                 // lean: the next shell gives the turns before the restart only the room its own record leaves, and the
                 // owner's earlier words are worth more there than later paragraphs (the uncut file is linked below)
-                let (record, whole) = self.fresh_record(agent, &self.lane(agent, self.jobs.len() + 1), 0);
+                let lane = self.lane(agent, self.jobs.len() + 1);
+                // no turn since the restart: what it carried goes on as it is, still pointing at its own uncut file
+                // (a second copy would link to a record that is no more complete)
+                if lane.is_empty()
+                    && let Some(carried) = self.carried(agent)
+                {
+                    return (fills > 0 || !carried.trim().is_empty())
+                        .then(|| (agent.name().to_string(), fills, carried.clone()));
+                }
+                let (record, whole) = self.fresh_record(agent, &lane, 0);
                 let file = self.dir.join(format!("record-{}.md", agent.name()));
                 let record = match record.is_empty() || fs::write(&file, whole).is_err() {
                     true => record,
@@ -2292,8 +2345,13 @@ impl Session {
             if *fills > 0 {
                 self.context.insert(agent, *fills);
             }
-            if !record.trim().is_empty() {
-                self.before.insert(agent, record.clone());
+            // an earlier version carried the anchor in the record: it is the record's alone to put on top
+            let mut kept = record.as_str();
+            while let Some(rest) = kept.strip_prefix(GROUND_TRUTH_HEAD) {
+                kept = rest.split_once("\n\n").map_or("", |(_, rest)| rest);
+            }
+            if !kept.trim().is_empty() {
+                self.before.insert(agent, kept.to_string());
             }
         }
     }
@@ -6678,6 +6736,131 @@ mod tests {
         assert_eq!(read.iter().filter(|r| **r == rel(100)).count(), 1);
     }
 
+    /// A selected task, so the fresh start's anchor has something to say.
+    fn anchored_session() -> Session {
+        let mut s = record_session();
+        let task = s.task_store().unwrap().create("anchor-create", "objective").unwrap();
+        s.select_task(&task.id).unwrap();
+        s
+    }
+
+    fn failed_turn(s: &mut Session, task: &str, why: &str, reply: &str) -> usize {
+        let id = record_turn(s, task);
+        s.jobs[id - 1].status = Status::Failed(why.to_string());
+        fs::write(s.jobs[id - 1].dir.join("reply.md"), reply).unwrap();
+        id
+    }
+
+    const ANCHOR_HEAD: &str = "### Ground truth (pinned across compaction)";
+
+    #[test]
+    fn a_carried_record_has_no_anchor_and_a_resume_drops_the_ones_an_earlier_version_carried() {
+        let mut s = anchored_session();
+        let agent = Agent::from_name("codex").unwrap();
+        failed_turn(&mut s, "first task", "exit 2", "");
+        let legacy = format!(
+            "{}#1 · the owner to codex: old task\ncodex: ok\n",
+            format!("{ANCHOR_HEAD}\n- Task t-x at revision 1: pointer.\n\n").repeat(3)
+        );
+        s.resume(&[], &[], &[("codex".into(), 0, legacy)]);
+        assert_eq!(
+            s.before.get(&agent).map(String::as_str),
+            Some("#1 · the owner to codex: old task\ncodex: ok\n"),
+            "the legacy anchors are dropped on the way in"
+        );
+        let lane = s.lane(agent, s.jobs.len() + 1);
+        let (record, whole) = s.fresh_record(agent, &lane, 0);
+        assert!(!record.contains(ANCHOR_HEAD) && !whole.contains(ANCHOR_HEAD));
+        // the fresh start puts its one anchor on top, carried text and all
+        let (start, _, _) = s.fresh_record_full(agent, &lane, 0);
+        assert_eq!(start.matches(ANCHOR_HEAD).count(), 1, "{start}");
+        // neither what a restart hands on nor the uncut file has one
+        for (_, _, carried) in s.carry_record() {
+            assert!(!carried.contains(ANCHOR_HEAD), "{carried}");
+        }
+        for entry in fs::read_dir(&s.dir).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("record-") {
+                assert!(!fs::read_to_string(entry.path()).unwrap().contains(ANCHOR_HEAD));
+            }
+        }
+    }
+
+    #[test]
+    fn restarts_in_a_row_never_stack_anchors_even_with_a_failed_turn_each_time() {
+        let mut s = anchored_session();
+        let agent = Agent::from_name("codex").unwrap();
+        for n in 0..5 {
+            failed_turn(&mut s, &format!("task {n}"), "exit 143", &format!("reply {n}"));
+            let records = s.carry_record();
+            assert!(records.iter().all(|(_, _, r)| !r.contains(ANCHOR_HEAD)), "cycle {n}");
+            s.resume(&[], &[], &records);
+            let lane = s.lane(agent, s.jobs.len() + 1);
+            let (start, _, _) = s.fresh_record_full(agent, &lane, 0);
+            assert_eq!(start.matches(ANCHOR_HEAD).count(), 1, "cycle {n}: {start}");
+        }
+    }
+
+    #[test]
+    fn a_restart_with_no_new_turns_hands_on_the_carried_text_unchanged_and_writes_no_file() {
+        let mut s = record_session();
+        let carried = "#1 · the owner to codex: old task\ncodex: ok\n\n(these turns uncut: /somewhere/record-codex.md)"
+            .to_string();
+        s.resume(&[], &[], &[("codex".into(), 5_000, carried.clone())]);
+        for _ in 0..2 {
+            let records = s.carry_record();
+            assert_eq!(records, vec![("codex".to_string(), 5_000, carried.clone())]);
+            s.resume(&[], &[], &records);
+        }
+        assert!(!s.dir.join("record-codex.md").exists(), "no second copy");
+        // a turn since the restart does write one
+        record_turn(&mut s, "new task");
+        let records = s.carry_record();
+        assert!(records[0].2.contains("#1 · the owner to codex: new task"));
+        assert!(s.dir.join("record-codex.md").exists());
+    }
+
+    #[test]
+    fn a_restart_excerpt_pins_the_whole_opening_message_and_resumes_at_a_turn() {
+        let opening = "#1 · the owner to codex: line one\nline two\nline three\ncodex: reply\n";
+        let turns: String = (2..400)
+            .map(|n| {
+                format!("#{n} · the owner to codex: ask {n}\ncodex: said {n}\nsteps (2 in all): a | b\nchanged: f.rs\n")
+            })
+            .collect();
+        let record = format!("{opening}{turns}");
+        let room = 3_000;
+        let kept = conversation_record::carried_excerpt(&record, room);
+        assert!(kept.len() <= room, "{} bytes", kept.len());
+        assert!(
+            kept.starts_with("#1 · the owner to codex: line one\nline two\nline three\n"),
+            "{kept}"
+        );
+        let marker = "(the rest of that turn, and the turns after it up to the ones below, are cut here; the whole record has them)\n";
+        let after = kept.split_once(marker).expect("its own marker").1;
+        assert!(starts_turn(after), "{after}");
+        assert!(after.contains("ask 399"));
+        // with the reply inside the opening and no later turn header in the tail, it falls back to a line
+        assert_eq!(conversation_record::carried_excerpt("short", 100), "short");
+    }
+
+    #[test]
+    fn a_cut_record_resumes_at_a_turn_header_a_separator_or_a_pointer() {
+        let record = "(old notice)\n#1 · the owner to codex: a\ncodex: x\nsteps (3 in all): s1 | s2 | s3\nchanged: f.rs\n\
+             #2 · the owner to codex: b\ncodex: y\nsteps (3 in all): t1 | t2 | t3\n\n\
+             (Ringo restarted here; the turns since are numbered from #1 again)\n\n#1 · the owner to claude: c\nclaude: z\n";
+        let marker = "(the earliest turns before the restart are cut)\n";
+        // from a room that holds the newest turn's header, a tail opens on a turn
+        for room in marker.len() + 40..record.len() {
+            let kept = newest(record, room);
+            assert!(kept.len() <= room);
+            if let Some(rest) = kept.strip_prefix(marker) {
+                assert!(rest.is_empty() || starts_turn(rest), "room {room}: {rest:?}");
+            }
+        }
+        assert!(starts_turn("(these turns uncut: /x/record-codex.md)") && !starts_turn("steps (1 in all): a"));
+        assert!(starts_turn("#12 · claude asked codex (relayed by Ringo): q") && !starts_turn("# not a turn"));
+    }
+
     #[test]
     fn a_cap_of_zero_is_the_lean_record_exactly() {
         let mut s = record_session();
@@ -7437,7 +7620,7 @@ mod tests {
             s.before.insert(
                 agent,
                 format!(
-                    "#1 · the owner to claude: Original objective before restart\n{}",
+                    "#1 · the owner to claude: Original objective before restart\nand its second line\nand its third\n{}",
                     "older detail\n".repeat(5_000)
                 ),
             );
@@ -7459,6 +7642,10 @@ mod tests {
                 assert!(resume.is_none());
                 assert!(prompt.len() < 41_000, "{} bytes", prompt.len());
                 assert!(prompt.contains("Original objective before restart"));
+                assert!(
+                    prompt.contains("and its second line\nand its third"),
+                    "the whole opening message"
+                );
                 assert!(prompt.contains("Original objective in this shell"));
                 assert!(prompt.contains("Owner constraint 23") && prompt.contains("an earlier reply"));
                 assert!(prompt.contains("The whole record, uncut, is in"));
