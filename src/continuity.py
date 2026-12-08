@@ -44,6 +44,7 @@ CONTRACTS = {
             "an_older_failed_or_stopped_turn_keeps_its_last_three_steps",
             "a_restart_excerpt_pins_the_whole_opening_message_and_resumes_at_a_turn",
             "a_cut_record_resumes_at_a_turn_header_a_separator_or_a_pointer",
+            "a_cut_restart_excerpt_keeps_recent_reply_text_before_the_archive_pointer",
             "adaptive_handoff_shortens_a_large_record_and_keeps_recovery_evidence",
         ]),
         ("rust", ["--bin", "ringo"], ["a_queued_compaction_checks_its_conversation_again"]),
@@ -71,6 +72,7 @@ CONTRACTS = {
             "an_asked_turn_is_told_as_the_agents_question_not_the_owners_words",
             "what_is_still_at_work_tells_the_first_request_and_the_latest_steered_line",
             "an_agents_private_files_and_ringos_state_are_not_files_read",
+            "home_folder_hides_private_reads_and_write_worktree_keeps_project_reads",
         ]),
         ("rust", ["--test", "engine"], [
             "every_turn_reports_its_assembly_and_an_opt_in_ceiling_refuses_before_any_model_call",

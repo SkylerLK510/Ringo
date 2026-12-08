@@ -931,9 +931,9 @@ keep their room. It carries no ground-truth anchor (the fresh start that uses it
 up across restarts), and an agent that took no turn since the restart hands on what it carried as it was, with its
 earlier pointer, and writes no second copy. When the carried part has to be shortened again, the excerpt keeps the
 whole opening message of the oldest turn (to 2,000 bytes, or a third of the room if less), then says the rest of that
-turn and the turns after it up to the newest are cut, and resumes at a turn's header, so the tail never starts in the
-middle of a turn. The older turns kept by `/restart` carry (the turns an agent was owed) are cut the same way, from a
-turn's start, with the notice `(the earliest turns before the restart are cut)`. A record is "cut" (and links the whole record) by what it leaves out, as the record is built: a turn left
+turn and the turns after it up to the newest are cut. The tail starts at a turn boundary when one fits and keeps
+recent reply text when the newest turn is too long to fit. The turns an agent was still owed at `/restart` are
+shortened the same way, with the notice `(the earliest turns before the restart are cut)`. A record is "cut" (and links the whole record) by what it leaves out, as the record is built: a turn left
 out or shown short of its whole form, a files-read line that does not name every file read (or was left out for lack
 of room), a cut diff, or turns from before a restart that did not all fit. Its files-read line alone (one line inline,
 a `read:` line per turn in the whole record) is not a cut. The cap never takes the record past its 60,000 bytes, never

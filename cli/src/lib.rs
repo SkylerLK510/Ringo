@@ -1357,6 +1357,7 @@ fn list_names(v: &serde_json::Value) -> impl Iterator<Item = &str> {
 
 /// The first line of the ground-truth anchor (`ground_truth_anchor`), which a carried record may still begin with.
 const GROUND_TRUTH_HEAD: &str = "### Ground truth (pinned across compaction)\n";
+const RECORD_POINTER_HEAD: &str = "(these turns uncut:";
 
 /// Whether a line of a record starts a turn: its header (the owner's, or another agent's question that Ringo
 /// relayed), a restart separator or a pointer to the uncut turns.
@@ -1373,26 +1374,30 @@ fn starts_turn(line: &str) -> bool {
                     .is_some_and(|(who, _)| who.contains(" asked "))
         })
     });
-    header || line.starts_with("(Ringo restarted here") || line.starts_with("(these turns uncut:")
+    header || line.starts_with("(Ringo restarted here") || line.starts_with(RECORD_POINTER_HEAD)
 }
 
-/// Where a tail of `text` cut at byte `at` begins: the first line start from `at` that starts a turn (`starts_turn`),
-/// so the tail never opens mid-turn. With none, the line after the one `at` is in.
+/// Prefer a turn boundary after the cut. If the last turn does not fit, keep its recent text before the archive link.
 fn turn_start(text: &str, at: usize) -> usize {
     let next = |from: usize| text[from..].find('\n').map_or(text.len(), |i| from + i + 1);
-    let fallback = next(at);
-    let mut line = if at == 0 || text.as_bytes()[at - 1] == b'\n' {
-        at
-    } else {
-        fallback
-    };
+    let cut_line = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let fallback = if cut_line == at { at } else { next(at) };
+    let mut line = fallback;
     while line < text.len() {
-        if starts_turn(&text[line..]) {
+        let rest = &text[line..];
+        if starts_turn(rest) && !rest.starts_with(RECORD_POINTER_HEAD) {
             return line;
         }
         line = next(line);
     }
-    fallback
+    // If there is no complete line of reply left, keep the suffix of the cut line. A partial pointer is unusable.
+    if (fallback == text.len() || text[fallback..].starts_with(RECORD_POINTER_HEAD))
+        && !text[cut_line..].starts_with(RECORD_POINTER_HEAD)
+    {
+        at
+    } else {
+        fallback
+    }
 }
 
 /// The newest `room` bytes of `record` at most, from a turn's start where it has one (else a line's), saying so with
@@ -4837,14 +4842,16 @@ impl Session {
                             let path = Path::new(&path);
                             // The agents' own session files and Ringo's state say nothing of the work (/tmp stays).
                             let at = resolved(&cwd.join(path));
-                            let private = [
+                            let provider_state = [
                                 self.home.join(".claude").join("projects"),
                                 self.codex_home.join("sessions"),
-                                self.root.clone(),
                             ]
                             .iter()
                             .any(|dir| at.starts_with(resolved(dir)));
-                            if !private || at.starts_with(resolved(&cwd)) {
+                            // Write jobs keep their project worktree under the state root.
+                            let ringo_state = at.starts_with(resolved(&self.root))
+                                && !job.worktree.as_ref().is_some_and(|wt| at.starts_with(resolved(wt)));
+                            if !provider_state && !ringo_state {
                                 let rel = path
                                     .strip_prefix(&cwd)
                                     .or_else(|_| path.strip_prefix(cwd.canonicalize().unwrap_or_default()))
@@ -6985,6 +6992,36 @@ mod tests {
     }
 
     #[test]
+    fn home_folder_hides_private_reads_and_write_worktree_keeps_project_reads() {
+        let (mut s, agent) = ctx_session("codex", 0);
+        let home = s.repo.clone();
+        s.home = home.clone();
+        s.root = home.join(".local/share/ringo");
+        s.codex_home = home.join(".codex");
+        let read_turn = ctx_turn(&mut s, agent, Status::Running, 0);
+        let write_turn = ctx_turn(&mut s, agent, Status::Running, 0);
+        let worktree = s.root.join("shell/session/jobs/4/wt");
+        s.jobs[write_turn - 1].worktree = Some(worktree.clone());
+        let send = |id, path: &Path| {
+            s.tx.send(Event::Note(id, Note::Read(path.to_string_lossy().into_owned())))
+                .unwrap();
+        };
+        for path in [
+            ".claude/projects/project/session.jsonl",
+            ".codex/sessions/session.jsonl",
+            ".local/share/ringo/usage.jsonl",
+            "notes.md",
+        ] {
+            send(read_turn, Path::new(path));
+        }
+        send(write_turn, &worktree.join("project.md"));
+        send(write_turn, &s.root.join("usage.jsonl"));
+        s.pump();
+        assert_eq!(s.jobs[read_turn - 1].read, ["notes.md"]);
+        assert_eq!(s.jobs[write_turn - 1].read, ["project.md"]);
+    }
+
+    #[test]
     fn a_restart_excerpt_pins_the_whole_opening_message_and_resumes_at_a_turn() {
         let opening = "#1 · the owner to codex: line one\nline two\nline three\ncodex: reply\n";
         let turns: String = (2..400)
@@ -7024,6 +7061,27 @@ mod tests {
         }
         assert!(starts_turn("(these turns uncut: /x/record-codex.md)") && !starts_turn("steps (1 in all): a"));
         assert!(starts_turn("#12 · claude asked codex (relayed by Ringo): q") && !starts_turn("# not a turn"));
+    }
+
+    #[test]
+    fn a_cut_restart_excerpt_keeps_recent_reply_text_before_the_archive_pointer() {
+        let pointer = "(these turns uncut: /tmp/record-claude.md)";
+        let record = format!(
+            "#1 · the owner to claude: Preserve this goal\nclaude: acknowledged\n\
+             #2 · the owner to claude: Latest request\nclaude: {}\nLATEST REPLY DETAIL\n{pointer}",
+            "line of reply\n".repeat(200)
+        );
+        let kept = conversation_record::carried_excerpt(&record, 300);
+        assert!(kept.len() <= 300);
+        assert!(kept.contains("Preserve this goal"), "{kept}");
+        assert!(kept.contains("LATEST REPLY DETAIL"), "{kept}");
+        assert!(kept.ends_with(pointer), "{kept}");
+
+        let one_line = format!("claude: {} LAST DETAIL\n{pointer}", "界".repeat(200));
+        let marker = "(the earliest turns before the restart are cut)\n";
+        let kept = newest(&one_line, marker.len() + pointer.len() + 48);
+        assert!(kept.contains("LAST DETAIL"), "{kept}");
+        assert!(kept.ends_with(pointer), "{kept}");
     }
 
     #[test]

@@ -14,12 +14,71 @@ share related fixed evidence only within the cap, and report withheld copies. Th
 not measured improvements. No new summarizer call, default adaptive policy, protected evaluator change or release
 activation accompanies this implementation.
 
-`python3 continuity.py --report /outside/checkout/continuity.json` runs the actual focused Python and Rust contracts,
+`python3 src/continuity.py --report /outside/checkout/continuity.json` runs the focused Python and Rust contracts,
 including restart/failure, owner correction, Unicode/required overflow, scoped recovery and structural/batch parity.
 It writes per-contract JSON, fails missing Rust tests even after exit 0, and uses Cargo `--offline --locked`; populate
 the dependency cache beforehand. It makes no model calls, installs nothing, and refuses report paths inside the
 checkout. Unset `RINGO_CHILD` and `RINGO_PIPELINE_CHILD` when running it. These development tests do not establish
 review recall or efficiency; that requires the existing protected evaluation and a human adoption decision.
+
+## Benchmark protocol for long Codex tasks
+
+Compare what survives compaction, what the agent actually does with it, and how many tokens it spends to finish.
+Use the same Codex model and shell integration in both arms so the comparison measures the compaction policy.
+
+| Arm | Configuration | Verify in the trace |
+|---|---|---|
+| Ringo-managed | `RINGO_CONTEXT=adaptive`, with no explicit window or Codex compaction override | A between-turn fresh handoff with a Ringo record. Count any Codex native compaction as a crossover. |
+| Codex-native | `RINGO_CONTEXT=off`, with Codex's default native compaction settings | A Codex native compaction on the continuing thread. Count any unplanned Ringo fresh handoff as a crossover. |
+
+Pin the Ringo commit, Codex CLI version, requested and delivered model, effort, connectors, approval mode, tool access,
+fixture revision and owner message schedule. Give each run its own workspace and fresh conversation. Alternate which arm
+runs first for each task and repetition. Keep pacing the same in both arms. Include active sessions and sessions with a
+planned idle period, and report these cohorts separately because cache warmth affects both token cost and Ringo's decision.
+Record differences in timing, provider limits, retries and cache state. Keep standalone Codex as a separate optional
+comparison since its prompts and tool setup can differ from the shell's.
+
+### Tasks and checkpoints
+
+Start with a private pilot to verify the workload lasts through repeated compactions in both arms and that usage is
+observable. Use a separate set of fixtures for the scored runs. Include a coding task checked by tests, an investigation
+with facts grounded in files or logs, and a multi-stage task with an owner correction that supersedes an earlier decision.
+Predeclare the repeat count, turn schedule, idle gaps, token and wall-time budgets, and acceptable quality trade-offs
+before scoring. Keep briefs, answer keys, checks, and raw traces outside the repository.
+
+For each task, keep a private checklist of the goal, acceptance criteria, constraints, decisions, superseded instructions,
+evidence references and next actions. Mark which items are critical and when each item was introduced. Include items that
+exist only in the conversation as well as items recoverable from files. In the primary comparison, leave Ringo's selected
+task assignment unset so an automatic owner-state refresh cannot answer a recall probe. Measure selected-task recovery or
+an explicit shell restart separately if those workflows matter.
+
+Use the same neutral prompts at fixed milestones in both arms, including before the expected compacting period, several
+later milestones and final delivery. Score the first ordinary response and work after each observed compaction as a
+separate event-relative view, because the policies may compact at different turns. Avoid supplying the checklist in a
+prompt or repeating a missed item. Space explicit recall probes out, since each answer can refresh the conversation.
+Record which details were retained, recovered through tools, omitted, contradicted or incorrectly invented. Judge the
+final artifact with the same hidden checks in both arms. Use exact checks where possible and blind the arm labels for
+semantic scoring.
+
+### Measurement and reporting
+
+| Measure | Record |
+|---|---|
+| Information transfer | Correct checklist items out of those applicable at each checkpoint, critical items missed, contradictions, and reappearance of a superseded instruction. Report conversational recall and tool-assisted recovery separately where the trace supports the distinction. |
+| Context stability | Per-task recall at each checkpoint, lowest checkpoint score, first loss and later recovery of critical items, and whether the final artifact still satisfies the original goal and latest constraints. Report the number and timing of compactions alongside these results. |
+| Token cost | Total and per-turn uncached input, cache reads, cache writes and output. Include retries, recovery reads, and any reported native compaction usage. Report total tokens both including and excluding cache reads. Report credits or dollars separately only when observed or based on a disclosed pricing model. |
+| Task outcome | Hidden-check pass rate, completion and timeout rates, elapsed time, and tokens per successful task alongside the cost of failed attempts. |
+
+Use shell `usage.jsonl` for consumption and per-job `decisions.jsonl` and event logs to identify handoffs and native
+compactions. Report missing usage as unknown. If Codex reports aggregate usage without identifying native compaction's
+share, keep the aggregate and mark the compaction-only cost unknown. Record inline handoff bytes and context fill as
+diagnostics. Use provider usage for token totals.
+
+Report paired results by task and repetition, with the spread across tasks and a paired confidence interval when the
+sample supports it. Keep failed, crossover, and no-compaction runs in the overall policy comparison with explicit outcome
+labels. Report the compaction-verified subset separately, with denominators, so a failed trigger cannot appear as
+successful retention. A cost improvement needs both lower end-to-end cost and retention and task completion within the
+predeclared tolerances. The offline continuity tests cover mechanics. This protocol has no live comparison results yet.
 
 ## Historical research and offline measurements
 
