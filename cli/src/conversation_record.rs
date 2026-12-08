@@ -680,11 +680,21 @@ impl Session {
         limit: usize,
         anchored: bool,
     ) -> (String, String, bool) {
-        let anchor = if anchored {
+        let mut anchor = if anchored {
             self.ground_truth_anchor()
         } else {
             String::new()
         };
+        if anchored && turns.iter().any(|job| self.trace.current_turn(job.id).is_some()) {
+            let lineage = self
+                .trace
+                .render_lineage_header(agent.name(), self.separate, turns.len());
+            let max_lineage = ANCHOR_BYTES.saturating_sub(anchor.len()).min(768);
+            if !lineage.is_empty() && lineage.len() + 2 <= max_lineage {
+                anchor.push_str(&lineage);
+                anchor.push_str("\n\n");
+            }
+        }
         let bounded = limit < RECORD_BYTES;
         let limit = limit - anchor.len();
         let prepend = |text: String| {
@@ -832,13 +842,13 @@ impl Session {
                 _ if !reply.is_empty() => format!("{who} (stopped before it finished; what it said by then): {form}\n"),
                 _ => format!("{who}: (stopped before it finished)\n"),
             };
-            // the failed steps, each told once: five different ones, not one failure run five times
+            // Keep distinct failures: a completed reply does not establish that each failure was resolved.
             let mut failed = BTreeSet::new();
             let picked: Vec<&str> = j
                 .steps
                 .iter()
                 .map(String::as_str)
-                .filter(|s| s.starts_with(parse::FAILED) && failed.insert(*s))
+                .filter(|s| parse::StepMeta::from_display(s).is_failed() && failed.insert(*s))
                 .take(5)
                 .chain(
                     j.steps
@@ -852,7 +862,7 @@ impl Session {
                         })
                         .rev()
                         .map(String::as_str)
-                        .filter(|s| !s.starts_with(parse::FAILED)),
+                        .filter(|s| !parse::StepMeta::from_display(s).is_failed()),
                 )
                 .collect();
             // when the pick holds every step, they are told in the order they ran, as the whole record tells them
@@ -920,12 +930,19 @@ impl Session {
                 // through a huge file list, failure message or multibyte text, so the newest turn must also be bounded.
                 let part = record_head(&part, limit.saturating_sub(128));
                 if used + part.len() + usize::from(!kept.is_empty()) > limit && !kept.is_empty() {
-                    let first = if pinned { turns[1].id } else { turns[0].id };
-                    let count = if pinned { i } else { i + 1 };
-                    let omitted = format!(
+                    let first_idx = usize::from(pinned);
+                    let first = turns[first_idx].id;
+                    let count = i + 1 - first_idx;
+                    let mut omitted = format!(
                         "(#{first} to #{}, {count} earlier turns, are in the whole record)\n",
                         j.id
                     );
+                    let omitted_ids: Vec<usize> = turns[first_idx..=i].iter().map(|t| t.id).collect();
+                    let index_budget = limit.saturating_sub(used + omitted.len() + 1).min(limit / 5).min(4_000);
+                    let cov_index = self.trace.render_coverage_index(&omitted_ids, index_budget);
+                    if !cov_index.is_empty() {
+                        omitted.push_str(&cov_index);
+                    }
                     used += omitted.len() + 1;
                     kept.push(omitted);
                     kept_turn.push(None);

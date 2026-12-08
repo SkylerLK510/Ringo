@@ -1,0 +1,248 @@
+//! Core parser domain types and structured step classification.
+
+use crate::limits::Limit;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// How a step's display text starts when it failed, and when the turn ended before its result came.
+pub const FAILED: &str = "✗ ";
+pub const UNFINISHED: &str = "◌ ";
+/// A step whose start is all its agent reports (an agy tool, a Codex edit): shown without a claim about its outcome.
+pub const STARTED: &str = "· ";
+
+/// What Claude says when the session a turn resumes is not in its store any more (Claude Code 2.1.330).
+pub const RESUME_GONE: &str = "No conversation found with session ID";
+
+/// The id of the owner's first `turn/steer` request for a running Codex turn; the nth is STEER_ID + n.
+pub const STEER_ID: u64 = 100;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tokens {
+    pub input: u64,
+    pub cache_write: u64,
+    pub cache_read: u64,
+    pub output: u64,
+}
+
+impl Tokens {
+    pub fn total(&self) -> u64 {
+        self.input + self.cache_write + self.cache_read + self.output
+    }
+    pub fn add(&mut self, other: Tokens) {
+        self.input += other.input;
+        self.cache_write += other.cache_write;
+        self.cache_read += other.cache_read;
+        self.output += other.output;
+    }
+    /// What was added since `before`, a total the same conversation reported earlier.
+    pub fn since(self, before: Tokens) -> Tokens {
+        Tokens {
+            input: self.input.saturating_sub(before.input),
+            cache_write: self.cache_write.saturating_sub(before.cache_write),
+            cache_read: self.cache_read.saturating_sub(before.cache_read),
+            output: self.output.saturating_sub(before.output),
+        }
+    }
+}
+
+/// Structured status of a parsed tool/command step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Ok,
+    Failed,
+    Unfinished,
+    Started,
+}
+
+/// Structured category of a parsed tool/command step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepKind {
+    Command,
+    Edit,
+    Write,
+    Delete,
+    Search,
+    Connector,
+    Other,
+}
+
+/// Structured representation of a step parsed from an adapter stream.
+/// Decouples downstream consumers (`trace`, `conversation_record`, `tui`) from ad-hoc string prefix checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepMeta {
+    pub status: StepStatus,
+    pub kind: StepKind,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+}
+
+impl StepMeta {
+    /// Classifies a display step line (its first line, without diff preview rows) into typed fields.
+    pub fn from_display(step: &str) -> Self {
+        let first_line = step.lines().next().unwrap_or("");
+        let (status, body) = if let Some(b) = first_line.strip_prefix(FAILED) {
+            (StepStatus::Failed, b)
+        } else if let Some(b) = first_line.strip_prefix(UNFINISHED) {
+            (StepStatus::Unfinished, b)
+        } else if let Some(b) = first_line.strip_prefix(STARTED) {
+            (StepStatus::Started, b)
+        } else {
+            (StepStatus::Ok, first_line)
+        };
+        let (summary, outcome) = match body.rsplit_once(" · ") {
+            Some((head, tail)) => (head.to_string(), Some(tail.to_string())),
+            None => (body.to_string(), None),
+        };
+        let kind = if summary.starts_with("$ ") || summary.starts_with("run ") {
+            StepKind::Command
+        } else if summary.starts_with("Edit ") || summary.starts_with("edit ") {
+            StepKind::Edit
+        } else if summary.starts_with("Write ") {
+            StepKind::Write
+        } else if summary.starts_with("Delete ") {
+            StepKind::Delete
+        } else if summary.starts_with("search ") || summary.starts_with("Grep ") || summary.starts_with("Glob ") {
+            StepKind::Search
+        } else if summary.starts_with("mcp__") || summary.contains('.') && !summary.contains(' ') {
+            StepKind::Connector
+        } else {
+            StepKind::Other
+        };
+        Self {
+            status,
+            kind,
+            summary,
+            outcome,
+        }
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.status == StepStatus::Failed
+    }
+}
+
+/// An agent asking before it acts (Claude's `can_use_tool` control request; verified with Claude Code 2.1.316).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Permission {
+    /// The id the answer must carry.
+    pub id: String,
+    pub tool: String,
+    /// The tool's input exactly as sent: an allow answer returns it unchanged.
+    pub input: Value,
+    /// What it wants to do, for the prompt: the command, the file, the address, or the connector tool and input.
+    pub what: String,
+    /// The permission rule an "allow for this session" answer adds, as Claude writes rules: `Bash(git status)`, a
+    /// tool name.
+    pub rule: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Note {
+    /// The id that resumes this conversation.
+    Session(String),
+    /// What the agent (node None) or one of its subagents is doing now.
+    Activity {
+        node: Option<String>,
+        text: String,
+    },
+    /// A line for the job's log, shown as it is.
+    Log(String),
+    /// The agent's own words: its reply, as markdown.
+    /// A piece of the reply as it is written (Claude's text deltas, agy's); the whole Reply replaces them.
+    Partial(String),
+    Reply(String),
+    /// A step the agent took (a tool call or a command) and, once known, what came of it. An edit's step carries its
+    /// changed lines after the first line, each starting with `-` or `+` (see `preview`).
+    Step(String),
+    /// A step that only looked (read a file, searched, listed a folder) and went through: the shell counts these
+    /// instead of giving each a line. `kind` is read, search or list; `text` is the step as a log line.
+    Looked {
+        kind: &'static str,
+        text: String,
+    },
+    Subagent {
+        id: String,
+        label: String,
+    },
+    SubagentEnd {
+        id: String,
+        ok: bool,
+    },
+    Tokens(Tokens),
+    /// The conversation's running total where a turn's own count is not reported (Claude Code before 2.1.316 on a
+    /// resumed session): the job counts what it adds to the total before it.
+    TokensSoFar(Tokens),
+    /// The model the agent says it runs, for the usage record.
+    Model(String),
+    /// The version of the agent's own CLI, read for free from what it already sends (Codex's `initialize` answer,
+    /// Claude's `system/init`), for the usage record: a CLI upgrade that adds tools shows up as a rise in the fixed
+    /// base of the rows that name it.
+    CliVersion(String),
+    /// A finished model call that reported no token count (a Ringo pipeline's): unknown, not zero.
+    Uncounted,
+    /// What a running turn has used so far, as its messages report it (Claude): shown until the turn's own count
+    /// (`Tokens`) arrives, and kept if it never does (a stopped turn).
+    Live(Tokens),
+    /// How much of the model's window the conversation fills, as its latest call read and wrote it: past
+    /// `Session::handoff_at`, the agent's next turn starts fresh from Ringo's record of the conversation.
+    Context(u64),
+    /// The model's whole context window, as the agent's own CLI reports it (Claude Code's `modelUsage`, Codex's
+    /// `modelContextWindow`): what the side panel measures a conversation against.
+    Window(u64),
+    /// One model call finished (Ringo pipelines report these).
+    Call,
+    /// One model call's input side: what it read, cached or not; the fixed/carry/growth split.
+    CallInput(u64),
+    /// The agent is editing this file (as the agent reported it, usually an absolute path).
+    Touched(String),
+    /// The agent read this file (as the agent reported it, usually an absolute path): the working set of the turn.
+    Read(String),
+    /// The agent ran a shell command, which may have written files it does not report (see `Session::end_with`).
+    Ran,
+    /// The agent called one of the owner's connectors (an MCP tool): the conversation's next turn keeps them.
+    Connector,
+    /// The turn cannot succeed; the runner stops the job.
+    Fail(String),
+    /// The agent waits for the owner's answer before it acts.
+    Permission(Permission),
+    /// A control request Ringo does not serve (its id): it is refused at once, so the turn never waits on it.
+    Unserved(String),
+    /// Codex: the thread and the turn now running, which a `turn/steer` names.
+    Turn {
+        thread: String,
+        turn: String,
+    },
+    /// Codex refused the owner's nth line for the running turn (it had ended): the line goes next instead.
+    Refused(usize),
+    /// Claude's `rate_limit_event` (its `rate_limit_info`): how much of the owner's plan is used, for /usage.
+    Limits(Value),
+    /// Codex's rate-limit snapshot as live `account/rateLimits/updated` notifications have built it so far (only its
+    /// own `codex` limit): the job's plan snapshot, which /usage shows when a read of the plan fails.
+    CodexLimits(Value),
+    /// The turn ran into a limit of the owner's plan or the provider's (see `limits`): the job keeps it, and the
+    /// usage record says it. The failure that follows names it plainly.
+    Limit(Limit),
+    /// Claude's saved conversation is gone ("No conversation found with session ID"): the next turn starts fresh from
+    /// Ringo's record instead of resuming it again.
+    ResumeLost,
+    /// The provider finished compacting the root conversation in place (Claude's `compact_boundary` with no parent
+    /// tool use; Codex's completed `contextCompaction` item on this turn's own thread).
+    Compacted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    /// `codex app-server` JSON-RPC messages.
+    Codex,
+    /// `claude -p --output-format stream-json --verbose` events.
+    Claude,
+    /// `agy --input-format stream-json --output-format stream-json` events.
+    Agy,
+    /// Plain text: every line is reply text.
+    Plain,
+    /// A Ringo trace.jsonl, read as it grows.
+    Trace,
+}

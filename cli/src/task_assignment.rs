@@ -1655,10 +1655,18 @@ mod tests {
                 provenance: "owner".into()
             }]))
         );
-        assert!(
-            !fresh.text.contains("9090") && !fresh.text.contains("8080"),
-            "{}",
-            fresh.text
+        let constraints = fresh
+            .text
+            .split_once("OWNER CONSTRAINTS (exact):\n")
+            .unwrap()
+            .1
+            .split_once("\n\n")
+            .unwrap()
+            .0;
+        let rendered: serde_json::Value = serde_json::from_str(constraints).unwrap();
+        assert_eq!(
+            rendered,
+            serde_json::json!({"complete": [{"text": "Use port 7070 🌍.", "provenance": "owner"}]})
         );
     }
 

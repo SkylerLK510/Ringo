@@ -1,0 +1,511 @@
+//! Agent output parsers, modularized by adapter (`codex`, `claude`, `agy`, `trace`).
+//!
+//! Each adapter turns one stdout line into notes for the panel and decides, at the end, whether the
+//! turn succeeded. They fail closed: a line that is not JSON, a failed turn, a missing completion record or an
+//! empty final reply makes the job fail, never succeed.
+
+mod agy;
+mod claude;
+mod codex;
+#[cfg(test)]
+mod tests;
+mod trace;
+mod types;
+
+pub use types::{
+    FAILED, Note, Permission, RESUME_GONE, STARTED, STEER_ID, StepKind, StepMeta, StepStatus, Style, Tokens, UNFINISHED,
+};
+
+use crate::limits::{self, Clock, Limit};
+use agy::AgyState;
+use claude::ClaudeState;
+use codex::CodexState;
+use serde_json::Value;
+
+pub(super) type DefaultEffort = dyn Fn(Option<&str>) -> Option<String> + Send;
+
+/// What a missing field reads as: borrowed, so no event payload is copied just to be read.
+pub(super) static NULL: Value = Value::Null;
+
+pub(super) const PREVIEW: usize = 8;
+pub(super) const NEW_FILE_PREVIEW: usize = 4;
+
+pub struct Parser {
+    style: Style,
+    line_number: usize,
+    pub(super) reply: String,
+    pub(super) failure: Option<String>,
+    pub(super) completed: u32,
+    pub(super) subagents: Vec<String>,
+    refused: bool,
+    pub(super) writes: Vec<String>,
+    pub(super) steered: usize,
+    pub(super) clock: Clock,
+    pub(super) limit: Option<Limit>,
+    pub(super) lost_seen: bool,
+    pub(super) resumed: bool,
+    /// Live reasoning/thinking text buffered during the current thinking block for the frontend status line.
+    pub(super) thought: String,
+    /// Per-adapter encapsulated state.
+    codex: CodexState,
+    claude: ClaudeState,
+    agy: AgyState,
+}
+
+pub(super) fn u(v: &Value, key: &str) -> u64 {
+    v.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+pub(super) fn s<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// The version in a Codex `userAgent` ("codex_cli_rs/0.170.0 (Ubuntu 22.04; x86_64) ..."): what follows the first slash
+/// up to the next space, when it starts with a digit.
+pub(super) fn version_of(user_agent: &str) -> Option<String> {
+    let after = user_agent.split_once('/')?.1;
+    let word: String = after.chars().take_while(|c| !c.is_whitespace()).collect();
+    word.starts_with(|c: char| c.is_ascii_digit()).then_some(word)
+}
+
+/// A count as the shell says it: 950, 12.3k, 1.25M. A k count that would itself round to 1000.0k (999,950 and up)
+/// reads as M instead, so nothing just under a million shows as 1000.0k.
+pub fn fmt_tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..999_950 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.2}M", n as f64 / 1e6),
+    }
+}
+
+/// The first line of text, at most `n` characters.
+pub fn short(text: &str, n: usize) -> String {
+    let line = text.trim().lines().next().unwrap_or("");
+    if line.chars().count() > n {
+        format!("{}…", line.chars().take(n.saturating_sub(1)).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
+/// The line of a program's stderr that says what went wrong: the last one that is not blank and not a stack frame or
+/// a runtime's footer.
+pub fn stderr_gist(text: &str) -> Option<String> {
+    let noise = |l: &str| {
+        l.starts_with("at ")
+            || l.starts_with("File \"")
+            || l.starts_with("Traceback (")
+            || l.starts_with("Node.js v")
+            || l.starts_with("note: run with `RUST_BACKTRACE")
+            || l.starts_with("(Use `node --trace")
+            || l.starts_with("note: Some details are omitted")
+            || l.chars().all(|c| matches!(c, '^' | '~' | ' '))
+    };
+    let frame = |l: &str| {
+        l.split_once(": ")
+            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let mut trace = false;
+    let mut kept: Vec<&str> = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line == "stack backtrace:" {
+            trace = true;
+        } else if !(trace && (frame(line) || line.starts_with("at "))) {
+            trace = false;
+            kept.push(line);
+        }
+    }
+    kept.into_iter().rev().find(|l| !noise(l)).map(str::to_string)
+}
+
+/// Formats a live reasoning/thinking stream buffer into a concise frontend status line.
+pub(super) fn format_thinking(buf: &str) -> String {
+    let clean_line = |raw: &str| -> String {
+        raw.trim()
+            .trim_start_matches(['#', '*', '-', '•', '>', '`', ' '])
+            .trim_end_matches(['*', '`', ' '])
+            .replace("**", "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let latest = buf.lines().rev().map(clean_line).find(|l| !l.is_empty());
+    match latest {
+        Some(line) => format!("thinking · {}", short(&line, 72)),
+        None => "thinking".into(),
+    }
+}
+
+/// What a tool call came to, for its line: an error's first line; how much a search or a read found.
+pub(super) fn outcome(tool: &str, result: &Value, ok: bool) -> String {
+    let text = match result.get("content") {
+        Some(Value::String(t)) => t.clone(),
+        Some(Value::Array(parts)) => parts.iter().map(|p| s(p, "text")).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    };
+    let text = text.replace("<tool_use_error>", "").replace("</tool_use_error>", "");
+    let (first, n) = (text.trim().lines().next().unwrap_or(""), text.trim().lines().count());
+    let lines = |what: &str| format!(" · {n} {what}{}", if n == 1 { "" } else { "s" });
+    match tool {
+        _ if !ok => format!(" · {}", short(&text, 120)),
+        "Grep" | "Glob" if first.starts_with("Found ") || first.starts_with("No ") => {
+            match first.split_once(" limit: ") {
+                Some((found, limit)) => format!(" · {found} (limit {})", limit.split(',').next().unwrap_or(limit)),
+                None => format!(" · {}", short(first, 60)),
+            }
+        }
+        "Grep" => lines("line"),
+        "Glob" => lines("file"),
+        "Read"
+            if result
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|p| p.iter().any(|p| s(p, "type") == "image")) =>
+        {
+            " · image".into()
+        }
+        "Read" => lines("line"),
+        _ => String::new(),
+    }
+}
+
+pub(super) fn base_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The kind of looking a tool does, for a step the shell counts instead of showing (`Note::Looked`).
+pub(super) fn looked(tool: &str) -> Option<&'static str> {
+    match tool {
+        "Read" | "NotebookRead" => Some("read"),
+        "Grep" | "Glob" | "ToolSearch" => Some("search"),
+        "LS" => Some("list"),
+        _ => None,
+    }
+}
+
+pub(super) fn preview(rows: &[(char, String)], limit: usize) -> String {
+    let shown = &rows[..rows.len().min(limit)];
+    let indent = shown
+        .iter()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(_, l)| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    let mut out: String = shown
+        .iter()
+        .map(|(sign, l)| format!("\n{sign} {}", l.get(indent..).unwrap_or(l.trim_start())))
+        .collect();
+    if rows.len() > limit {
+        out += &format!(
+            "\n… {} more line{}",
+            rows.len() - limit,
+            if rows.len() - limit == 1 { "" } else { "s" }
+        );
+    }
+    out
+}
+
+pub(super) fn edit_rows(old: &str, new: &str) -> Vec<(char, String)> {
+    let (o, n): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let head = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+    let tail = o[head..]
+        .iter()
+        .rev()
+        .zip(n[head..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    o[head..o.len() - tail]
+        .iter()
+        .map(|l| ('-', l.to_string()))
+        .chain(n[head..n.len() - tail].iter().map(|l| ('+', l.to_string())))
+        .collect()
+}
+
+pub(super) fn diff_rows(diff: &str) -> Vec<(char, String)> {
+    let mut in_hunk = false;
+    diff.lines()
+        .filter_map(|l| {
+            in_hunk |= l.starts_with("@@");
+            match l.as_bytes().first() {
+                _ if !in_hunk && (l.starts_with("+++") || l.starts_with("---")) => None,
+                Some(b'+') => Some(('+', l[1..].to_string())),
+                Some(b'-') => Some(('-', l[1..].to_string())),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+pub(super) fn edit_step(file: &str, rows: &[(char, String)]) -> (String, String) {
+    if rows.is_empty() {
+        return (format!("Edit {file}"), String::new());
+    }
+    let added = rows.iter().filter(|(sign, _)| *sign == '+').count();
+    (
+        format!("Edit {file} · +{added} −{}", rows.len() - added),
+        preview(rows, PREVIEW),
+    )
+}
+
+pub(super) fn bare_command(command: &str) -> &str {
+    let inner = [
+        "/bin/zsh -lc ",
+        "/bin/bash -lc ",
+        "/bin/sh -c ",
+        "bash -lc ",
+        "zsh -lc ",
+    ]
+    .iter()
+    .find_map(|shell| command.strip_prefix(shell))
+    .unwrap_or(command);
+    match (inner.strip_prefix('\''), inner.strip_suffix('\'')) {
+        (Some(_), Some(_)) if inner.len() >= 2 => &inner[1..inner.len() - 1],
+        _ => inner,
+    }
+}
+
+impl Parser {
+    /// A warm Claude process can emit `init` once for several turns, each with its own parser.
+    pub(crate) fn swap_claude_model(&mut self, model: &mut String) {
+        std::mem::swap(&mut self.claude.model, model);
+    }
+
+    pub(super) fn refused(&mut self, output: &Value) -> Option<Note> {
+        if self.refused || !output.to_string().contains("Operation not permitted") {
+            return None;
+        }
+        self.refused = true;
+        Some(Note::Log(
+            "a read there was refused (Operation not permitted, macOS's privacy protection on a Mac): what \
+                        it could not read may still be there"
+                .into(),
+        ))
+    }
+
+    pub fn new(style: Style) -> Parser {
+        Parser {
+            style,
+            line_number: 0,
+            reply: String::new(),
+            failure: None,
+            completed: 0,
+            subagents: Vec::new(),
+            refused: false,
+            writes: Vec::new(),
+            steered: 0,
+            clock: Clock::now(),
+            limit: None,
+            lost_seen: false,
+            resumed: false,
+            thought: String::new(),
+            codex: CodexState::default(),
+            claude: ClaudeState::default(),
+            agy: AgyState::default(),
+        }
+    }
+
+    /// A Codex parser that sends `turn` (a turn/start request without its threadId) once the thread is known.
+    pub fn with_turn(mut self, turn: Value) -> Parser {
+        self.codex.turn = Some(turn);
+        self.codex.sends_turn = true;
+        self
+    }
+
+    /// Codex: since when it has been reporting `willRetry` errors with no progress between them, and the last of them.
+    pub fn retry_state(&self) -> Option<(std::time::Instant, String)> {
+        self.codex.retrying.map(|since| (since, self.codex.retry_last.clone()))
+    }
+
+    /// Codex: the effort to send in the turn/start when the request has none, given the thread's model.
+    pub fn with_effort_default(mut self, default: impl Fn(Option<&str>) -> Option<String> + Send + 'static) -> Parser {
+        self.codex.effort_default = Some(Box::new(default));
+        self
+    }
+
+    /// Says the turn resumes a saved conversation, which is what "No conversation found" can be about.
+    pub fn resuming(mut self, resumed: bool) -> Parser {
+        self.resumed = resumed;
+        self
+    }
+
+    /// A resumed turn's result frame said the saved conversation is gone, error or not.
+    pub fn lost_session_seen(&self) -> bool {
+        self.lost_seen
+    }
+
+    pub fn was_resumed(&self) -> bool {
+        self.resumed
+    }
+
+    pub fn style(&self) -> Style {
+        self.style
+    }
+
+    /// What the agent must be sent now, one JSON message a line.
+    pub fn take_writes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.writes)
+    }
+
+    /// The final reply text so far.
+    pub fn reply(&self) -> &str {
+        &self.reply
+    }
+
+    /// Whether the turn's completion record has arrived.
+    pub fn completed(&self) -> bool {
+        self.completed > 0
+    }
+
+    /// Whether the turn is over with all `sent` of the owner's lines for it taken in, so its stdin may close.
+    pub fn settled(&self, sent: usize) -> bool {
+        self.completed() && self.steered >= sent && (self.style != Style::Claude || self.claude.answered)
+    }
+
+    /// How many of the owner's lines for the running turn it has taken in (or, Codex, answered).
+    pub fn taken(&self) -> usize {
+        self.steered
+    }
+
+    pub fn line(&mut self, line: &str) -> Vec<Note> {
+        self.line_at(line, Clock::now())
+    }
+
+    pub fn line_at(&mut self, line: &str, clock: Clock) -> Vec<Note> {
+        self.clock = clock;
+        self.line_number += 1;
+        if line.trim().is_empty() {
+            return Vec::new();
+        }
+        if self.style == Style::Plain {
+            self.reply.push_str(line);
+            self.reply.push('\n');
+            return vec![
+                Note::Log(line.to_string()),
+                Note::Activity {
+                    node: None,
+                    text: "writing".into(),
+                },
+            ];
+        }
+        let event: Value = match serde_json::from_str(line) {
+            Ok(v @ Value::Object(_)) => v,
+            _ if self.style == Style::Trace => return Vec::new(),
+            _ => {
+                const PREVIEW_CHARS: usize = 96;
+                let mut chars = line.chars();
+                let preview: String = chars
+                    .by_ref()
+                    .take(PREVIEW_CHARS)
+                    .flat_map(char::escape_default)
+                    .collect();
+                let suffix = if chars.next().is_some() { "…" } else { "" };
+                let adapter = match self.style {
+                    Style::Claude => "claude",
+                    Style::Codex => "codex",
+                    Style::Agy => "agy",
+                    _ => unreachable!("plain and trace streams are handled above"),
+                };
+                return self.fail(format!(
+                    "{adapter} line {} is not a JSON event: \"{preview}{suffix}\"",
+                    self.line_number
+                ));
+            }
+        };
+        match self.style {
+            Style::Codex => self.codex(&event),
+            Style::Claude => self.claude(&event),
+            Style::Agy => self.agy(&event),
+            _ => self.trace(&event),
+        }
+    }
+
+    pub fn failed_explicitly(&self) -> bool {
+        self.failure.is_some()
+    }
+
+    pub fn violation(&mut self, reason: String) -> Vec<Note> {
+        self.fail(reason)
+    }
+
+    pub(super) fn fail(&mut self, reason: String) -> Vec<Note> {
+        self.failure.get_or_insert(reason.clone());
+        vec![Note::Fail(reason)]
+    }
+
+    pub(super) fn limit_hit(&mut self, limit: Limit) -> Vec<Note> {
+        let limit = match &self.limit {
+            Some(before) => before.refined_by(limit),
+            None => limit,
+        };
+        self.limit = Some(limit.clone());
+        let reason = format!(
+            "{}: {}",
+            limit.agent,
+            limit.describe_at(self.clock.unix, limits::local_offset(self.clock.unix))
+        );
+        let mut notes = vec![Note::Limit(limit)];
+        notes.extend(self.fail(reason));
+        notes
+    }
+
+    /// What the stream left unsaid when it ended: a Codex turn that failed or was stopped before turn/completed still
+    /// used what its last usage update says.
+    pub fn leftover(&mut self) -> Vec<Note> {
+        match self.style == Style::Codex && !self.codex.counted && self.codex.usage.is_object() {
+            true => vec![self.codex_tokens()],
+            false => Vec::new(),
+        }
+    }
+
+    /// Ok when the turn completed with a reply; the reason otherwise.
+    pub fn finish(&self) -> Result<(), String> {
+        if let Some(reason) = &self.failure {
+            return Err(reason.clone());
+        }
+        match self.style {
+            Style::Codex if self.completed != 1 => Err(format!("{} turn/completed messages", self.completed)),
+            Style::Claude if self.completed == 0 => Err("no result event".into()),
+            Style::Agy if self.completed != 1 => Err("no result event".into()),
+            Style::Codex | Style::Claude | Style::Agy | Style::Plain if self.reply.trim().is_empty() => {
+                Err("no final reply".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Whether text says a resumed Claude conversation is gone from its store.
+pub fn mentions_lost_session(text: &str) -> bool {
+    text.contains(RESUME_GONE)
+}
+
+/// Whether an error message from a resumed turn indicates the provider's saved session can no longer
+/// be continued and must be reset to start fresh from Ringo's record.
+pub fn is_unresumable_session_error(text: &str) -> bool {
+    if mentions_lost_session(text) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("prompt is too long")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("input is too long")
+        || lower.contains("exceeds the context window")
+        || lower.contains("request too large")
+    {
+        return true;
+    }
+    if lower.contains("unexpected `tool_use_id`")
+        || lower.contains("unexpected tool_use_id")
+        || lower.contains("`tool_use` ids were found without `tool_result`")
+        || lower.contains("tool_use ids were found without tool_result")
+        || (lower.contains("tool_use_id") && lower.contains("without a corresponding"))
+        || lower.contains("each `tool_use` block must have a corresponding `tool_result`")
+    {
+        return true;
+    }
+    if lower.contains("thread/resume failed") || lower.contains("no rollout") {
+        return true;
+    }
+    false
+}

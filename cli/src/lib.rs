@@ -23,6 +23,7 @@ pub mod task_assignment;
 pub mod task_check;
 
 pub mod images;
+pub mod trace;
 pub mod turn_policy;
 pub mod warm;
 pub mod workspace;
@@ -1062,6 +1063,8 @@ pub struct Session {
     /// Why no job may start now (an agent update is replacing a program), if one may not.
     pub hold: Option<String>,
     threads: HashMap<Agent, String>,
+    /// Structured thread lineage, subagent spans, and per-agent conversation coverage across epochs.
+    pub trace: trace::TraceLog,
     /// What each agent is told on its first turn after a /restart: Ringo's record of the turns it had not heard.
     told: HashMap<Agent, String>,
     /// Ringo's record of the turns before a /restart that each agent's conversation holds: a fresh start here begins
@@ -2067,6 +2070,7 @@ impl Session {
             programs,
             hold: None,
             threads: HashMap::new(),
+            trace: trace::TraceLog::new(),
             told: HashMap::new(),
             before: HashMap::new(),
             source: None,
@@ -2551,6 +2555,12 @@ impl Session {
             }
             self.compacted_threads.insert((agent, thread));
         }
+        let mut prior =
+            serde_json::from_value::<trace::TraceLog>(kept["trace"].clone()).unwrap_or_else(|_| trace::TraceLog::new());
+        if let Some(dir) = path.parent() {
+            prior.replay(dir);
+        }
+        self.trace = prior.next_epoch();
         self.source = Some(path.to_path_buf());
         self.about = kept["about"].as_str().unwrap_or_default().to_string();
         self.separate = kept["separate"].as_bool().unwrap_or(false);
@@ -2610,7 +2620,7 @@ impl Session {
         let kept = serde_json::json!({"threads": self.threads(), "told": self.carry(), "records": self.carry_record(),
                                       "separate": self.separate, "reached": reached, "usage": usage, "refresh": refresh,
                                       "conversation": conversation, "folder": self.repo, "about": about, "saved": saved,
-                                      "task": self.selected_task});
+                                      "task": self.selected_task, "trace": self.trace});
         let (path, part) = (self.dir.join(KEPT), self.dir.join(format!("{KEPT}.part")));
         // written whole, then renamed: a crash mid-write leaves the last one
         fs::write(&part, kept.to_string())
@@ -2670,9 +2680,12 @@ impl Session {
     pub fn compact_fresh(&mut self, agent: Agent) -> Result<String, String> {
         let before_fill = self.context.get(&agent).copied().unwrap_or(0);
         let base = self.base_median(agent).unwrap_or(0);
+        let prior_thread = self.threads.get(&agent).cloned();
         if !self.start_over(agent) {
             return Err(format!("{} has no conversation here to compact yet", agent.name()));
         }
+        let next_uid = self.trace.turn_uid(self.jobs.len() + 1);
+        self.record_trace_split(agent, prior_thread, None, next_uid, "manual_compact".into());
         self.compactions += 1;
         self.context_saved = self.context_saved.saturating_add(before_fill.saturating_sub(base));
         let fill_note = if before_fill > 0 {
@@ -2709,7 +2722,16 @@ impl Session {
         }
         let prior_fill = self.context.get(&to).copied().unwrap_or(0);
         let base = self.base_median(to).unwrap_or(0);
+        let prior_thread = self.threads.get(&to).cloned();
         if self.start_over(to) {
+            let next_uid = self.trace.turn_uid(self.jobs.len() + 1);
+            self.record_trace_split(
+                to,
+                prior_thread,
+                None,
+                next_uid,
+                format!("handoff_from_{}", from.name()),
+            );
             self.compactions += 1;
             self.context_saved = self.context_saved.saturating_add(prior_fill.saturating_sub(base));
         }
@@ -2889,6 +2911,10 @@ impl Session {
                     "             compacted in place by the provider: the next turn re-sends the full task assignment"
                         .into(),
                 );
+            }
+            let cov = self.coverage_for(agent);
+            if cov.total_lane_turns > 0 || cov.active_thread.is_some() {
+                lines.push(format!("             trace: {}", cov.short_label()));
             }
         }
         if self.compactions > 0 {
@@ -4643,6 +4669,166 @@ impl Session {
             if let Some(note) = protected_note {
                 job.push_log(note);
             }
+        }
+        self.record_turn_trace(id);
+    }
+
+    /// The current provider thread, shortened for the side panel.
+    pub fn trace_thread(&self, agent: Agent) -> Option<&str> {
+        self.threads.get(&agent).map(|thread| trace::short_thread_id(thread))
+    }
+
+    /// Computes recorded lane, native thread and pending peer counts for `agent`.
+    pub fn coverage_for(&self, agent: Agent) -> trace::CoverageSummary {
+        let lane = self.lane(agent, self.jobs.len() + 1);
+        let unheard = self.unheard(agent, &lane).len();
+        let active = self.threads.get(&agent).map(String::as_str);
+        self.trace.coverage_for(agent.name(), active, self.separate, unheard)
+    }
+
+    /// Formatted `/trace` report showing thread lineage, compaction/handoff splits, and per-agent coverage.
+    pub fn trace_report(&self, agents: &[Agent]) -> String {
+        let names: Vec<&str> = agents.iter().map(|a| a.name()).collect();
+        let mut active: HashMap<&str, &str> = HashMap::new();
+        let mut unheard: HashMap<&str, usize> = HashMap::new();
+        for &agent in agents {
+            if let Some(t) = self.threads.get(&agent) {
+                active.insert(agent.name(), t.as_str());
+            }
+            let lane = self.lane(agent, self.jobs.len() + 1);
+            unheard.insert(agent.name(), self.unheard(agent, &lane).len());
+        }
+        self.trace.format_trace_view(&names, &active, &unheard, self.separate)
+    }
+
+    /// Persists a structured `TurnTrace` for completed/failed/stopped agent job `id`.
+    fn record_turn_trace(&mut self, id: usize) {
+        let Some(job) = self.jobs.get(id.saturating_sub(1)) else {
+            return;
+        };
+        let Kind::Agent { agent, write: false } = job.kind else {
+            return;
+        };
+        if job.title_full.trim() == "/compact" {
+            return;
+        }
+        // A turn refused before dispatch never entered the thread. A lost resume still contributes a split.
+        let no_work = matches!(job.status, Status::Failed(_))
+            && job.calls == 0
+            && job.tokens_so_far() == 0
+            && job.steps.is_empty()
+            && job.reply().trim().is_empty();
+        let uid = self.trace.turn_uid(id);
+        let thread_id = job.task_thread.clone().or_else(|| self.threads.get(&agent).cloned());
+        let parent_thread_id = if job.resume_lost {
+            job.task_resume.clone()
+        } else {
+            job.fresh_rollback.as_ref().map(|(old, ..)| old.clone())
+        };
+        let split_reason: Option<String> = if job.resume_lost {
+            Some("lost_session".into())
+        } else if job.started_fresh && parent_thread_id.is_some() {
+            Some("compaction_handoff".into())
+        } else {
+            None
+        };
+        let edge = split_reason.as_ref().map(|reason| trace::ThreadEdge {
+            agent: agent.name().to_string(),
+            from_thread: parent_thread_id.clone(),
+            to_thread: if job.resume_lost { None } else { thread_id.clone() },
+            at_turn_uid: uid.clone(),
+            reason: reason.clone(),
+        });
+        let split_saved = edge.map_or(Ok(()), |edge| self.trace.record_split(edge, &self.dir));
+        if no_work {
+            self.trace_diagnostic(split_saved);
+            return;
+        }
+        let steps_failed = job
+            .steps
+            .iter()
+            .filter(|s| parse::StepMeta::from_display(s).is_failed())
+            .count();
+        let status = match &job.status {
+            Status::Done => "done",
+            Status::Failed(_) => "failed",
+            Status::Cancelled => "stopped",
+            Status::Running => "running",
+        }
+        .to_string();
+        let lane = match job.lane {
+            Some(a) => format!("separate:{}", a.name()),
+            None => "shared".into(),
+        };
+        let subagents = job
+            .subs
+            .iter()
+            .map(|s| trace::SubagentTrace {
+                id: s.id.clone(),
+                label: s.label.clone(),
+                ok: s.ended,
+            })
+            .collect();
+        let files_changed = if !job.changed.is_empty() {
+            job.changed.clone()
+        } else {
+            job.touched.iter().cloned().collect()
+        };
+        let compacted_by_provider = job.compactions > 0;
+        let trace_entry = trace::TurnTrace {
+            uid,
+            epoch: self.trace.epoch,
+            shell_id: id,
+            agent: agent.name().to_string(),
+            model: job.model.clone(),
+            lane,
+            thread_id,
+            parent_thread_id,
+            started_fresh: job.started_fresh,
+            split_reason,
+            asked_by: job.asked_by.as_ref().map(|(by, _)| *by),
+            subagents,
+            status,
+            owner_intent: parse::short(job.title_full.trim(), 180),
+            files_read: job.read.iter().take(24).cloned().collect(),
+            files_changed,
+            steps_total: job.steps.len(),
+            steps_failed,
+            tokens: job.tokens_so_far(),
+            compacted_by_provider,
+        };
+        let turn_saved = self.trace.record_turn(trace_entry, &self.dir);
+        self.trace_diagnostic(split_saved);
+        self.trace_diagnostic(turn_saved);
+    }
+
+    fn record_trace_split(
+        &mut self,
+        agent: Agent,
+        from_thread: Option<String>,
+        to_thread: Option<String>,
+        at_turn_uid: String,
+        reason: String,
+    ) {
+        let result = self.trace.record_split(
+            trace::ThreadEdge {
+                agent: agent.name().to_string(),
+                from_thread,
+                to_thread,
+                at_turn_uid,
+                reason,
+            },
+            &self.dir,
+        );
+        self.trace_diagnostic(result);
+    }
+
+    fn trace_diagnostic(&mut self, result: std::io::Result<()>) {
+        if let Err(e) = result {
+            self.record_diagnostic(
+                "thread-trace",
+                format!("could not write {}: {e}", self.dir.join(trace::TRACE_FILE).display()),
+            );
         }
     }
 
@@ -9004,6 +9190,69 @@ mod tests {
         assert!(s.diagnostics.is_empty());
         assert_eq!(s.diagnostics_dropped, 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_handoff_preserves_failures_and_indexes_omitted_turns() {
+        let mut s = record_session();
+        let claude = Agent::from_name("claude").unwrap();
+        let sdir = s.dir.clone();
+        for i in 1..=20usize {
+            let id = record_turn(&mut s, &format!("task {i}"));
+            s.jobs[id - 1].kind = Kind::Agent {
+                agent: claude,
+                write: false,
+            };
+            let reply = if i < 20 {
+                format!("Reply {i}: {}", "x".repeat(3_500))
+            } else {
+                "Latest reply".into()
+            };
+            fs::write(s.jobs[id - 1].dir.join("reply.md"), &reply).unwrap();
+            if i == 2 {
+                s.jobs[id - 1].steps.push("✗ $ cargo test · exit 101".into());
+                s.jobs[id - 1].steps.push("$ cargo test".into());
+            }
+            s.trace
+                .record_turn(
+                    trace::TurnTrace {
+                        uid: format!("e1-#{id}"),
+                        epoch: 1,
+                        shell_id: id,
+                        agent: "claude".into(),
+                        model: None,
+                        lane: "shared".into(),
+                        thread_id: Some("thr-1".into()),
+                        parent_thread_id: None,
+                        started_fresh: i == 1,
+                        split_reason: None,
+                        asked_by: None,
+                        subagents: Vec::new(),
+                        status: "done".into(),
+                        owner_intent: format!("task {i} intent"),
+                        files_read: Vec::new(),
+                        files_changed: vec![format!("src/f{i}.rs")],
+                        steps_total: 2,
+                        steps_failed: usize::from(i == 2),
+                        tokens: 5_000,
+                        compacted_by_provider: false,
+                    },
+                    &sdir,
+                )
+                .unwrap();
+        }
+
+        let lane = s.lane(claude, s.jobs.len() + 1);
+        let (inline, whole, _complete) = s.fresh_record_full(claude, &lane, 0);
+        assert!(inline.contains("<thread_lineage "), "{inline}");
+        // A successful final reply can still leave a failed check unresolved.
+        assert!(inline.contains("✗ $ cargo test · exit 101"), "{inline}");
+        assert!(whole.contains("✗ $ cargo test · exit 101"), "{whole}");
+
+        // Under a tighter budget that omits middle turns, <coverage_index> lists omitted turn metadata.
+        let (tight, _, _) = s.record_within(&lane, 0, 8_150);
+        assert!(tight.contains("earlier turns, are in the whole record"), "{tight}");
+        assert!(tight.contains("<coverage_index "), "{tight}");
     }
 
     #[test]

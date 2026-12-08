@@ -74,7 +74,7 @@ Not enforced, and why live runs stay refused:
 ## Accounting
 
 A run's usage is `input + cache_write + cache_read + output`, the same as `Tokens::total`
-(`cli/src/parse.rs`). Codex's raw input includes its cached tokens. Ringo subtracts them, so
+(`cli/src/parse/`). Codex's raw input includes its cached tokens. Ringo subtracts them, so
 nothing is counted twice. The ledger also reports the total without cache reads, so a run can be
 compared with earlier figures that left them out (for example Stage C2's in+cw+out). Both
 figures are always labelled.

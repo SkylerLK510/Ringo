@@ -24,6 +24,13 @@ BLOCKERS = ['native subscription broker is not certified',
             'live controls have not run', 'live campaigns cannot launch inside a Ringo child']
 
 
+# Explicit paths keep source pinning fail-closed if any runtime module is missing.
+PARSER_SOURCES = (
+    'cli/src/parse/mod.rs', 'cli/src/parse/types.rs', 'cli/src/parse/claude.rs',
+    'cli/src/parse/codex.rs', 'cli/src/parse/agy.rs', 'cli/src/parse/trace.rs',
+)
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
                                      allow_nan=False).encode()).hexdigest()
@@ -127,7 +134,8 @@ def code_identity():
             'src/turnrun_broker.py', 'src/turnrun_certify.py', 'src/turnrun_live.py',
             'src/turnrun_native.py', 'src/turnrun_native_bridge.py',
             'src/turnrun.py', 'cli/src/turn_policy.rs', 'cli/src/bin/scenariorun.rs',
-            'cli/src/bin/turnrun.rs', 'cli/src/lib.rs', 'cli/src/parse.rs', 'cli/src/context_policy.rs')}
+            'cli/src/bin/turnrun.rs', 'cli/src/lib.rs', 'cli/src/conversation_record.rs',
+            'cli/src/trace.rs', 'cli/src/context_policy.rs', *PARSER_SOURCES)}
 
 
 def demonstration_plan():
