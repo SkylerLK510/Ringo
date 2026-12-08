@@ -148,7 +148,7 @@ proof of authenticity. Use the existing usage row's `job` reference together wit
 | `policy_revision` | the revision of the cost model's formula and assumed parameters. Never pool rows of different ones; the number is a label, not evidence |
 | `repo_scope` | SHA-256 of the repository's path, to group rows of one repository without storing the path. It is local, and a guessed path can be checked against it: not anonymization |
 | `agent`, `mode`, `control`, `eligible` | `control` is what decided: `pinned`, `off`, `size_only`, `static` or `adaptive` |
-| `proposal` | the cost model's verdict (`saving_est` is an estimate); with `shadow: true` it decided nothing |
+| `proposal` | the cost model's verdict (`saving_est` is estimated tokens saved per call). With `shadow: true`, the verdict did not control the decision |
 | `selected`, `refused` | what Ringo chose, and why a wanted fresh start was not chosen (`half_size`, `no_record`) |
 | `signals` | what was known when deciding. `*_est` are estimates and `cache_ttl_assumed_s` is an assumption, not measurements |
 | `record_inline_bytes`, `record_whole_bytes` | on a selected fresh start, the planned inline and whole record as built; neither proves dispatch, delivery or file persistence. Unlike the usage row's key of the same name, the first leaves out Ringo's text around the record |

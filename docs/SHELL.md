@@ -818,7 +818,14 @@ each turn is told once and none is missed. A turn that starts while another agen
 line each, what that turn was asked and which files it has edited so far, so it leaves that work alone; it hears how
 the turn ended at its next turn. For Claude and Codex, Ringo uses the active compaction policy to decide
 when to resume the provider thread or start with the conversation record. The turn log records the decision and
-the size of the record. agy reports no context, so its growth cannot trigger an automatic fresh start.
+the size of the record. agy has no cost model: its conversation starts fresh past the size test below, measured
+from each call's own count (uncached input, cache reads and output).
+
+Claude Code reports the model window in `modelUsage`, and Codex reports it as `modelContextWindow`. The side panel
+compares the current conversation's context with that window. `/context` also shows Ringo's handoff threshold when
+automatic handoffs are enabled. agy uses the handoff threshold for its gauge. `RINGO_CONTEXT=static` with no explicit
+window starts fresh at four fifths of the reported window, or above 160k before the first report. Adaptive keeps 160k
+as the default threshold above which the continuity guards stop applying. Its cost model can start fresh earlier.
 
 An offline replay of an earlier Codex policy examined 53 turns and about 1,040 calls. It estimated that
 moving the cutoff from 64k to 48k reduced raw input by about 3% and increased credit-weighted cost by 0.3% to
@@ -846,18 +853,20 @@ threads that can be resumed:
   fills 50.0k base 13.0k ...`. It never changes the turn; the lines are evidence for the evaluation.
 - unset or `adaptive` (the default): the cost model replaces the size test. With the thread's fills `f`, the agent's fixed base `B`
   (the first call of a fresh conversation, less what was sent, median of the last three), the record's size `R`
-  (bytes / 4, the exact text a fresh start would send) and `N`, the median model calls of the agent's last five read
-  turns that made any (5 until it has one; Codex counts a call per new token total, Claude per message): the saving per call is `0.75 (f - B) - R`, and the thread starts fresh when that is at least `R` (the record costs
-  at most half of the gross saving `0.75 (f - B)`; a start that only just pays throws the conversation away for
-  nothing) and `N` times it is at least 32,000 tokens. The margin drops to zero above `handoff_at` or once idle time
-  exceeds the assumed cache life (30 minutes for Codex, 1 hour for Claude). Worked: f = 30k, N = 5, cold, B = 13k, R = 10k saves 12.75k - 10k = 2.75k, less
-  than R, so the thread resumes; f = 40k, N = 2, cold saves 20.25k - 10k = 10.25k, at least R, so it starts fresh, and
-  warm (2 x 10.25k < 32k) it resumes; f = 56k, N = 5, warm starts fresh. When only this condition fails, the log line
-  ends `: the saving does not cover twice the record`. Until a base is measured it is the size test (the guards below still come first), with one exception: idle compaction. With no base, a cache that has gone cold (idle past the assumed life above) and fills over 24,000 tokens (twice the 12,000 `IDLE_COMPACT_MIN_CARRY`), the thread starts fresh with no saving estimated, and the log line says `idle compaction`; the record is still held to the half-size rule below. The
+  (bytes / 4, the exact text a fresh start would send): the saving per call is `0.75 (f - B) - R`, and the thread
+  starts fresh when that is at least `R` (the record costs at most half of the gross saving `0.75 (f - B)`; a start
+  that only just pays throws the conversation away for nothing) and at least 6,400 tokens. Revision 4 replaces the
+  call-count forecast with a fixed per-call threshold. The 6,400 estimate comes from dividing the original 32,000-token
+  margin by its baseline of five calls. The threshold drops to zero above `handoff_at` or once
+  idle time exceeds the assumed cache life (30 minutes for Codex, 1 hour for Claude). Worked, with B = 13k and
+  R = 10k: f = 30k saves 12.75k - 10k = 2.75k a call, less than R, so the thread resumes; f = 40k saves 20.25k - 10k
+  = 10.25k, at least R and the bar, so it starts fresh; with R = 2k, f = 23k saves 5.5k, at least R but under the bar,
+  so it resumes while the cache is warm and starts fresh once it is cold. When only the record condition fails, the
+  log line ends `: the saving does not cover twice the record`. Until a base is measured it is the size test (the guards below still come first), with one exception: idle compaction. With no base, a cache that has gone cold (idle past the assumed life above) and fills over 24,000 tokens (twice the 12,000 `IDLE_COMPACT_MIN_CARRY`), the thread starts fresh with no saving estimated, and the log line says `idle compaction`; the record is still held to the half-size rule below. The
   base includes the first call's own output (usually about a hundred tokens), so it reads slightly high. A Codex call
-  is counted only once the turn is known: a resumed thread first replays its previous turn's usage. The constants (0.25 re-read, 32,000 margin,
+  is counted only once the turn is known: a resumed thread first replays its previous turn's usage. The constants (0.25 re-read, the 6,400 bar,
   the cache lives) are assumptions from the proposal, not measurements. The log says what it did: `ctx codex: fresh —
-  fills 56.0k base 13.0k record 10.0k calls~5 save~111.2k idle 41m (cold)` (5 × (0.75 × 43.0k − 10.0k)). When the
+  fills 56.0k base 13.0k record 10.0k save~22.2k/call idle 41m (cold)` (0.75 × 43.0k − 10.0k). When the
   model says fresh but the half-size rule below stops it, the line says so and keeps the inputs.
   At or below `handoff_at`, adaptive resumes after a failed or stopped turn, after a fresh start, or for an explicit
   continuation such as "continue". Above that size, adaptive evaluates the handoff even in those cases. If the standard
@@ -873,7 +882,7 @@ mode is part of the policy's digest; `turnrun` runs scrub `RINGO_CONTEXT` from t
 - anything else: the default mode, with one log line naming the value.
 
 The decision is made once, as a read turn starts, from what the shell already holds: no model call, no timer. The bases
-and call history are kept in memory only, so after `/restart` the adaptive rule uses the size test until a fresh
+are kept in memory only, so after `/restart` the adaptive rule uses the size test until a fresh
 conversation measures a base. The policy estimates savings from recorded inputs and uses no model calls to make a
 handoff. Each decision is also written to `decisions.jsonl` in the job's folder. Its
 fields and what it does not cover are in [TOKEN-USAGE.md](TOKEN-USAGE.md#handoff-decisions).
@@ -922,9 +931,9 @@ is left of the cap, a turn that does not fit being skipped for an older one. The
 (`B` the measured base, or half of `f` before one is measured): the cost model counts `0.75 (f - B)` tokens saved per
 call, and the record may spend at most half of that. On a fresh start the cap is taken less what the text sent adds
 around the record (its opening sentence, the pointer to the whole record, any handoff instruction), so all of it stays
-within `3/8 (f - B)` tokens. When the cost model made the decision, the cap is also kept to what leaves `N` times the
-saving at the 32,000 margin (`0.75 (f - B) - ceil(32,000 / N)` tokens; no margin when cold), so the text sent is fresh by
-the same rule (f = 50k, B = 13k, N = 2, warm: 11,750 tokens, not 13,875). At f = 48k and B = 13k that is 52,500 bytes. Turns from
+within `3/8 (f - B)` tokens. When the cost model made the decision, the cap is also kept to what leaves the saving at the
+6,400 bar (`0.75 (f - B) - 6,400` tokens; no bar when cold), so the text sent is fresh by the same rule (f = 28k,
+B = 13k, warm: 4,850 tokens, not 5,625). At f = 48k and B = 13k that is 52,500 bytes. Turns from
 before a `/restart` keep the room the lean record leaves them, and the rich tier gets only what is left of the cap; the
 record `/restart` hands on is the lean one (with the path of the uncut one), so the next shell's oldest carried turns
 keep their room. It carries no ground-truth anchor (the fresh start that uses it adds its own, so anchors never pile

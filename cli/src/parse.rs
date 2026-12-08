@@ -99,6 +99,9 @@ pub enum Note {
     /// How much of the model's window the conversation fills, as its latest call read and wrote it: past
     /// `Session::handoff_at`, the agent's next turn starts fresh from Ringo's record of the conversation.
     Context(u64),
+    /// The model's whole context window, as the agent's own CLI reports it (Claude Code's `modelUsage`, Codex's
+    /// `modelContextWindow`): what the side panel measures a conversation against.
+    Window(u64),
     /// One model call finished (Ringo pipelines report these).
     Call,
     /// One model call's input side: what it read, cached or not; the fixed/carry/growth split.
@@ -188,6 +191,8 @@ pub struct Parser {
     /// usage (tagged with that turn's id), which is no model call of this turn.
     /// Claude reported a compaction (`/compact`), whose result may carry no text.
     compacted: bool,
+    /// Claude: the session's model (`init`), whose window is the one in the result's `modelUsage`.
+    model: String,
     /// agy's model calls' counts so far (`step_update` usage): the running turn's own total, told live.
     total: Tokens,
     /// A step's read was refused (see `refused`), said once a turn.
@@ -485,6 +490,11 @@ fn bare_command(command: &str) -> &str {
 }
 
 impl Parser {
+    /// A warm Claude process can emit `init` once for several turns, each with its own parser.
+    pub(crate) fn swap_claude_model(&mut self, model: &mut String) {
+        std::mem::swap(&mut self.model, model);
+    }
+
     /// A line for the owner when a step's output says a read was refused: agents take macOS's privacy protection
     /// ("Operation not permitted" on another app's data or a personal folder) for the thing being missing, as one said
     /// a browser extension was not set up (11/03). Shown to the owner only, so no agent reads it: no tokens.
@@ -511,6 +521,7 @@ impl Parser {
             calls: Vec::new(),
             seen: Vec::new(),
             compacted: false,
+            model: String::new(),
             refused: false,
             turn: None,
             thread: String::new(),
@@ -997,6 +1008,14 @@ impl Parser {
                     // the latest call alone; its input counts the cached part
                     notes.push(Note::Context(u(last, "inputTokens") + u(last, "outputTokens")));
                 }
+                // codex-cli 0.174.0: gpt-6.2-sol reports 475,000
+                if let Some(window) = p
+                    .pointer("/tokenUsage/modelContextWindow")
+                    .and_then(Value::as_u64)
+                    .filter(|w| *w > 0)
+                {
+                    notes.push(Note::Window(window));
+                }
             }
             ("turn/completed", _) => {
                 // Only the requested turn's own completion counts. One before this parser even sent its turn/start
@@ -1199,6 +1218,7 @@ impl Parser {
                     notes.push(Note::CliVersion(s(e, "claude_code_version").to_string()));
                 }
                 if !s(e, "model").is_empty() {
+                    self.model = s(e, "model").to_string();
                     notes.push(Note::Model(s(e, "model").to_string()));
                 }
             }
@@ -1436,6 +1456,17 @@ impl Parser {
                         .map(|(_, _, text, _)| Note::Step(format!("{UNFINISHED}{text}"))),
                 );
                 notes.extend(claude_tokens(e));
+                // the session model's window (Claude Code 2.1.339: claude-opus-5-5 reports 1,000,000), not a
+                // subagent model's that may sit beside it
+                if let Some(window) = e
+                    .get("modelUsage")
+                    .and_then(|m| m.get(&self.model))
+                    .and_then(|m| m.get("contextWindow"))
+                    .and_then(Value::as_u64)
+                    .filter(|w| *w > 0)
+                {
+                    notes.push(Note::Window(window));
+                }
                 if let Some(text) = e.get("result").and_then(Value::as_str) {
                     self.reply = text.to_string();
                 }
@@ -1715,9 +1746,16 @@ impl Parser {
                         // total: in 24 real agy turns (2026-11-14) they matched the final result on a fresh
                         // conversation, and what it added on a resumed one.
                         if let Some(usage) = step.get("usage") {
-                            self.total.add(agy_tokens(usage));
+                            let call = agy_tokens(usage);
+                            self.total.add(call);
                             notes.push(Note::Call);
                             notes.push(Note::Live(self.total));
+                            // How full the conversation is, as this call read and wrote it: what it read uncached and
+                            // cached, and what it wrote. Without it agy's fill stayed 0, so no compaction setting ever
+                            // started an agy conversation fresh (the 2026-12-08 pilot: its calls passed 150k).
+                            if call.total() > 0 {
+                                notes.push(Note::Context(call.total()));
+                            }
                         }
                     }
                     _ => {}
@@ -2989,6 +3027,47 @@ mod tests {
             })),
             "compaction reduces future context; already-consumed cached input is still counted"
         );
+    }
+
+    #[test]
+    fn agy_reports_how_full_its_conversation_is() {
+        // The latest call's read (uncached and cached) and its output, as the other adapters report theirs: before,
+        // agy sent no fill at all, so its conversation was never started fresh whatever compaction was set.
+        let events = [
+            r#"{"event":"init","conversation_id":"c","init":{"cwd":"/w"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":1,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":3047,"cache_read_tokens":56462,"output_tokens":507}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":2,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":39498,"cache_read_tokens":99021,"output_tokens":4420,"thinking_tokens":1909,"total_tokens":43918}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":3,"state":"DONE","step_type":"agent_response","usage":{}}}"#,
+        ];
+        let context: Vec<u64> = run(Style::Agy, &events)
+            .1
+            .iter()
+            .filter_map(|n| if let Note::Context(n) = n { Some(*n) } else { None })
+            .collect();
+        assert_eq!(context, [3_047 + 56_462 + 507, 39_498 + 99_021 + 4_420]);
+    }
+
+    #[test]
+    fn claude_and_codex_report_their_model_window() {
+        let init =
+            r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-opus-5-5","apiKeySource":"none"}"#;
+        // Claude Code 2.1.339: the session model's window, not a subagent model's beside it
+        let result = r#"{"type":"result","subtype":"success","result":"ok","modelUsage":{"claude-haiku-5-5":{"inputTokens":9,"outputTokens":9,"contextWindow":200000},"claude-opus-5-5":{"inputTokens":20,"outputTokens":8407,"contextWindow":1000000,"maxOutputTokens":128000}}}"#;
+        let windows = |notes: Vec<Note>| -> Vec<u64> {
+            notes
+                .into_iter()
+                .filter_map(|n| if let Note::Window(w) = n { Some(w) } else { None })
+                .collect()
+        };
+        assert_eq!(windows(run(Style::Claude, &[init, result]).1), [1_000_000]);
+        assert!(
+            windows(run(Style::Claude, &[result]).1).is_empty(),
+            "no session model named: no guess"
+        );
+        // codex-cli 0.174.0, thread/tokenUsage/updated
+        let usage = CODEX[12].replace(r#""last":{"#, r#""modelContextWindow":475000,"last":{"#);
+        assert_eq!(windows(run(Style::Codex, &[usage.as_str()]).1), [475_000]);
+        assert!(windows(run(Style::Codex, &[CODEX[12]]).1).is_empty());
     }
 
     #[test]
