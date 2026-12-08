@@ -9064,6 +9064,68 @@ mod tests {
     }
 
     #[test]
+    fn compaction_handoff_emits_lineage_coverage_index_and_prunes_old_done_failures() {
+        let mut s = record_session();
+        let claude = Agent::from_name("claude").unwrap();
+        let sdir = s.dir.clone();
+        for i in 1..=4usize {
+            let id = record_turn(&mut s, &format!("task {i}"));
+            s.jobs[id - 1].kind = Kind::Agent {
+                agent: claude,
+                write: false,
+            };
+            let reply = if i <= 3 {
+                format!("Reply {i}: {}", "x".repeat(3_500))
+            } else {
+                "Latest reply".into()
+            };
+            fs::write(s.jobs[id - 1].dir.join("reply.md"), &reply).unwrap();
+            if i == 2 {
+                s.jobs[id - 1].steps.push("✗ $ cargo test · exit 101".into());
+                s.jobs[id - 1].steps.push("$ cargo test".into());
+            }
+            s.trace.record_turn(
+                trace::TurnTrace {
+                    uid: format!("e1-#{id}"),
+                    epoch: 1,
+                    shell_id: id,
+                    agent: "claude".into(),
+                    model: None,
+                    lane: "shared".into(),
+                    thread_id: Some("thr-1".into()),
+                    parent_thread_id: None,
+                    started_fresh: i == 1,
+                    split_reason: None,
+                    asked_by: None,
+                    subagents: Vec::new(),
+                    status: "done".into(),
+                    owner_intent: format!("task {i} intent"),
+                    files_read: Vec::new(),
+                    files_changed: vec![format!("src/f{i}.rs")],
+                    steps_total: 2,
+                    steps_failed: usize::from(i == 2),
+                    tokens: 5_000,
+                    compacted_by_provider: false,
+                },
+                &sdir,
+            );
+        }
+
+        let lane = s.lane(claude, s.jobs.len() + 1);
+        let (inline, whole, _complete) = s.fresh_record_full(claude, &lane, 0);
+        assert!(inline.contains("<thread_lineage "), "{inline}");
+        // Older Done turn #2's resolved failed step is pruned inline, but kept in the whole archive.
+        assert!(!inline.contains("✗ $ cargo test · exit 101"), "{inline}");
+        assert!(whole.contains("✗ $ cargo test · exit 101"), "{whole}");
+
+        // Under a tighter budget that omits middle turns, <coverage_index> lists omitted turn metadata.
+        let (tight, _, _) = s.record_within(&lane, 0, 8_000);
+        if tight.contains("earlier turns, are in the whole record") {
+            assert!(tight.contains("<coverage_index "), "{tight}");
+        }
+    }
+
+    #[test]
     fn read_usage_rows_cache_invalidates_on_append() {
         let dir = std::env::temp_dir().join(format!("ringo-usage-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
