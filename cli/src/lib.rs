@@ -1355,20 +1355,69 @@ fn list_names(v: &serde_json::Value) -> impl Iterator<Item = &str> {
     v.as_array().into_iter().flatten().filter_map(|n| n.as_str())
 }
 
-/// The newest `room` bytes of `record` at most, from a line's start, saying so when the earliest are cut.
-fn newest(record: &str, room: usize) -> String {
+/// The first line of the ground-truth anchor (`ground_truth_anchor`), which a carried record may still begin with.
+const GROUND_TRUTH_HEAD: &str = "### Ground truth (pinned across compaction)\n";
+const RECORD_POINTER_HEAD: &str = "(these turns uncut:";
+
+/// Whether a line of a record starts a turn: its header (the owner's, or another agent's question that Ringo
+/// relayed), a restart separator or a pointer to the uncut turns.
+fn starts_turn(line: &str) -> bool {
+    let header = line.strip_prefix('#').is_some_and(|rest| {
+        let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let head = after.strip_prefix(" · ").filter(|_| after.len() < rest.len());
+        head.is_some_and(|head| {
+            head.starts_with("the owner to ")
+                || head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_once(" (relayed by Ringo): "))
+                    .is_some_and(|(who, _)| who.contains(" asked "))
+        })
+    });
+    header || line.starts_with("(Ringo restarted here") || line.starts_with(RECORD_POINTER_HEAD)
+}
+
+/// Prefer a turn boundary after the cut. If the last turn does not fit, keep its recent text before the archive link.
+fn turn_start(text: &str, at: usize) -> usize {
+    let next = |from: usize| text[from..].find('\n').map_or(text.len(), |i| from + i + 1);
+    let cut_line = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let fallback = if cut_line == at { at } else { next(at) };
+    let mut line = fallback;
+    while line < text.len() {
+        let rest = &text[line..];
+        if starts_turn(rest) && !rest.starts_with(RECORD_POINTER_HEAD) {
+            return line;
+        }
+        line = next(line);
+    }
+    // If there is no complete line of reply left, keep the suffix of the cut line. A partial pointer is unusable.
+    if (fallback == text.len() || text[fallback..].starts_with(RECORD_POINTER_HEAD))
+        && !text[cut_line..].starts_with(RECORD_POINTER_HEAD)
+    {
+        at
+    } else {
+        fallback
+    }
+}
+
+/// The newest `room` bytes of `record` at most, from a turn's start where it has one (else a line's), saying so with
+/// `marker` when the earliest are cut.
+fn newest_with(record: &str, room: usize, marker: &str) -> String {
     if record.len() <= room {
         return record.to_string();
     }
-    let marker = "(the earliest turns before the restart are cut)\n";
     if room < marker.len() {
         return String::new();
     }
     let at = (record.len() - (room - marker.len())..record.len())
         .find(|&i| record.is_char_boundary(i))
         .unwrap_or(record.len());
-    let kept = record[at..].split_once('\n').map_or("", |(_, rest)| rest);
-    format!("{marker}{kept}")
+    format!("{marker}{}", &record[turn_start(record, at)..])
+}
+
+/// The newest `room` bytes of `record` at most, from a turn's start, saying so when the earliest are cut.
+fn newest(record: &str, room: usize) -> String {
+    newest_with(record, room, "(the earliest turns before the restart are cut)\n")
 }
 
 /// The inline record's line of files the turns read, newest first (`files` are in that order, none repeated): at most
@@ -2249,7 +2298,16 @@ impl Session {
                 let fills = self.context.get(&agent).copied().unwrap_or(0);
                 // lean: the next shell gives the turns before the restart only the room its own record leaves, and the
                 // owner's earlier words are worth more there than later paragraphs (the uncut file is linked below)
-                let (record, whole) = self.fresh_record(agent, &self.lane(agent, self.jobs.len() + 1), 0);
+                let lane = self.lane(agent, self.jobs.len() + 1);
+                // no turn since the restart: what it carried goes on as it is, still pointing at its own uncut file
+                // (a second copy would link to a record that is no more complete)
+                if lane.is_empty()
+                    && let Some(carried) = self.carried(agent)
+                {
+                    return (fills > 0 || !carried.trim().is_empty())
+                        .then(|| (agent.name().to_string(), fills, carried.clone()));
+                }
+                let (record, whole) = self.fresh_record(agent, &lane, 0);
                 let file = self.dir.join(format!("record-{}.md", agent.name()));
                 let record = match record.is_empty() || fs::write(&file, whole).is_err() {
                     true => record,
@@ -2292,8 +2350,13 @@ impl Session {
             if *fills > 0 {
                 self.context.insert(agent, *fills);
             }
-            if !record.trim().is_empty() {
-                self.before.insert(agent, record.clone());
+            // an earlier version carried the anchor in the record: it is the record's alone to put on top
+            let mut kept = record.as_str();
+            while let Some(rest) = kept.strip_prefix(GROUND_TRUTH_HEAD) {
+                kept = rest.split_once("\n\n").map_or("", |(_, rest)| rest);
+            }
+            if !kept.trim().is_empty() {
+                self.before.insert(agent, kept.to_string());
             }
         }
     }
@@ -2659,7 +2722,7 @@ impl Session {
         if self.compactions > 0 {
             let s = if self.compactions == 1 { "" } else { "s" };
             lines.push(format!(
-                "  Ringo handoffs this session: {} compaction{s}, ~{} context tokens shed (0 model calls)",
+                "  Ringo handoffs this session: {} compaction{s}, ~{} context tokens shed, before the record each next turn sends (0 model calls)",
                 self.compactions,
                 fmt_k(self.context_saved)
             ));
@@ -4777,16 +4840,29 @@ impl Session {
                         Note::Read(path) => {
                             let cwd = job.worktree.clone().unwrap_or_else(|| self.repo.clone());
                             let path = Path::new(&path);
-                            let rel = path
-                                .strip_prefix(&cwd)
-                                .or_else(|_| path.strip_prefix(cwd.canonicalize().unwrap_or_default()))
-                                .unwrap_or(path)
-                                .to_string_lossy()
-                                .into_owned();
-                            job.read.retain(|r| *r != rel);
-                            job.read.push(rel);
-                            if job.read.len() > READ_FILES {
-                                job.read.remove(0);
+                            // The agents' own session files and Ringo's state say nothing of the work (/tmp stays).
+                            let at = resolved(&cwd.join(path));
+                            let provider_state = [
+                                self.home.join(".claude").join("projects"),
+                                self.codex_home.join("sessions"),
+                            ]
+                            .iter()
+                            .any(|dir| at.starts_with(resolved(dir)));
+                            // Write jobs keep their project worktree under the state root.
+                            let ringo_state = at.starts_with(resolved(&self.root))
+                                && !job.worktree.as_ref().is_some_and(|wt| at.starts_with(resolved(wt)));
+                            if !provider_state && !ringo_state {
+                                let rel = path
+                                    .strip_prefix(&cwd)
+                                    .or_else(|_| path.strip_prefix(cwd.canonicalize().unwrap_or_default()))
+                                    .unwrap_or(path)
+                                    .to_string_lossy()
+                                    .into_owned();
+                                job.read.retain(|r| *r != rel);
+                                job.read.push(rel);
+                                if job.read.len() > READ_FILES {
+                                    job.read.remove(0);
+                                }
                             }
                         }
                         Note::Ran => job.ran = true,
@@ -6519,7 +6595,7 @@ mod tests {
         s.jobs[last - 1].status = Status::Failed(format!("broke {}", "💥".repeat(10_000)));
         s.before.insert(agent, "carried constraint 🌍\n".repeat(10_000));
         for cap in [0, 20_000, usize::MAX] {
-            let anchor = s.ground_truth_anchor(&s.lane(agent, last + 1));
+            let anchor = s.ground_truth_anchor();
             assert!(anchor.len() <= ANCHOR_BYTES, "anchor {} bytes", anchor.len());
             assert!(
                 anchor.contains(&format!("Task {} at revision {}", task.id, task.revision)),
@@ -6530,7 +6606,10 @@ mod tests {
                 !anchor.contains("制約") && !anchor.contains("目標"),
                 "the task's text is not copied into the anchor"
             );
-            assert!(anchor.contains("Last failure"), "{anchor}");
+            assert!(
+                !anchor.contains("Last failure"),
+                "a failed turn is told by the record: {anchor}"
+            );
             let (inline, whole, _) = s.fresh_record_full(agent, &s.lane(agent, last + 1), cap);
             assert!(
                 inline.len() <= RECORD_BYTES,
@@ -6676,6 +6755,333 @@ mod tests {
         assert_eq!(&read[..2], [rel(6), rel(7)], "the oldest five are dropped");
         assert_eq!(&read[198..], [rel(100), "/elsewhere/g.rs".to_string()]);
         assert_eq!(read.iter().filter(|r| **r == rel(100)).count(), 1);
+    }
+
+    /// A selected task, so the fresh start's anchor has something to say.
+    fn anchored_session() -> Session {
+        let mut s = record_session();
+        let task = s.task_store().unwrap().create("anchor-create", "objective").unwrap();
+        s.select_task(&task.id).unwrap();
+        s
+    }
+
+    fn failed_turn(s: &mut Session, task: &str, why: &str, reply: &str) -> usize {
+        let id = record_turn(s, task);
+        s.jobs[id - 1].status = Status::Failed(why.to_string());
+        fs::write(s.jobs[id - 1].dir.join("reply.md"), reply).unwrap();
+        id
+    }
+
+    const ANCHOR_HEAD: &str = "### Ground truth (pinned across compaction)";
+
+    #[test]
+    fn a_carried_record_has_no_anchor_and_a_resume_drops_the_ones_an_earlier_version_carried() {
+        let mut s = anchored_session();
+        let agent = Agent::from_name("codex").unwrap();
+        failed_turn(&mut s, "first task", "exit 2", "");
+        let legacy = format!(
+            "{}#1 · the owner to codex: old task\ncodex: ok\n",
+            format!("{ANCHOR_HEAD}\n- Task t-x at revision 1: pointer.\n\n").repeat(3)
+        );
+        s.resume(&[], &[], &[("codex".into(), 0, legacy)]);
+        assert_eq!(
+            s.before.get(&agent).map(String::as_str),
+            Some("#1 · the owner to codex: old task\ncodex: ok\n"),
+            "the legacy anchors are dropped on the way in"
+        );
+        let lane = s.lane(agent, s.jobs.len() + 1);
+        let (record, whole) = s.fresh_record(agent, &lane, 0);
+        assert!(!record.contains(ANCHOR_HEAD) && !whole.contains(ANCHOR_HEAD));
+        // the fresh start puts its one anchor on top, carried text and all
+        let (start, _, _) = s.fresh_record_full(agent, &lane, 0);
+        assert_eq!(start.matches(ANCHOR_HEAD).count(), 1, "{start}");
+        // neither what a restart hands on nor the uncut file has one
+        for (_, _, carried) in s.carry_record() {
+            assert!(!carried.contains(ANCHOR_HEAD), "{carried}");
+        }
+        for entry in fs::read_dir(&s.dir).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("record-") {
+                assert!(!fs::read_to_string(entry.path()).unwrap().contains(ANCHOR_HEAD));
+            }
+        }
+    }
+
+    #[test]
+    fn restarts_in_a_row_never_stack_anchors_even_with_a_failed_turn_each_time() {
+        let mut s = anchored_session();
+        let agent = Agent::from_name("codex").unwrap();
+        for n in 0..5 {
+            failed_turn(&mut s, &format!("task {n}"), "exit 143", &format!("reply {n}"));
+            let records = s.carry_record();
+            assert!(records.iter().all(|(_, _, r)| !r.contains(ANCHOR_HEAD)), "cycle {n}");
+            s.resume(&[], &[], &records);
+            let lane = s.lane(agent, s.jobs.len() + 1);
+            let (start, _, _) = s.fresh_record_full(agent, &lane, 0);
+            assert_eq!(start.matches(ANCHOR_HEAD).count(), 1, "cycle {n}: {start}");
+        }
+    }
+
+    #[test]
+    fn a_failed_turn_in_the_middle_is_not_named_by_the_anchor() {
+        let mut s = record_session();
+        let agent = Agent::from_name("codex").unwrap();
+        record_turn(&mut s, "one");
+        failed_turn(&mut s, "two", "boom", "");
+        record_turn(&mut s, "three");
+        assert_eq!(s.ground_truth_anchor(), "", "no task selected, nothing to point at");
+        let (inline, _, _) = s.fresh_record_full(agent, &s.lane(agent, 4), 0);
+        assert!(
+            inline.starts_with("#1 · ") && inline.contains("(failed: boom)"),
+            "{inline}"
+        );
+    }
+
+    #[test]
+    fn a_restart_with_no_new_turns_hands_on_the_carried_text_unchanged_and_writes_no_file() {
+        let mut s = record_session();
+        let carried = "#1 · the owner to codex: old task\ncodex: ok\n\n(these turns uncut: /somewhere/record-codex.md)"
+            .to_string();
+        s.resume(&[], &[], &[("codex".into(), 5_000, carried.clone())]);
+        for _ in 0..2 {
+            let records = s.carry_record();
+            assert_eq!(records, vec![("codex".to_string(), 5_000, carried.clone())]);
+            s.resume(&[], &[], &records);
+        }
+        assert!(!s.dir.join("record-codex.md").exists(), "no second copy");
+        // a turn since the restart does write one
+        record_turn(&mut s, "new task");
+        let records = s.carry_record();
+        assert!(records[0].2.contains("#1 · the owner to codex: new task"));
+        assert!(s.dir.join("record-codex.md").exists());
+    }
+
+    #[test]
+    fn a_failed_turn_tells_the_reply_it_saved_and_a_turn_with_none_reads_as_before() {
+        let mut s = record_session();
+        let agent = Agent::from_name("codex").unwrap();
+        failed_turn(&mut s, "one", "exit 143", "ANSWER-P1.\n\nANSWER-P2");
+        record_turn(&mut s, "two");
+        let id = failed_turn(&mut s, "three", "exit 1", "");
+        s.jobs[id - 1].status = Status::Cancelled;
+        let id = record_turn(&mut s, "four");
+        fs::write(s.jobs[id - 1].dir.join("reply.md"), "done").unwrap();
+        let (inline, whole) = s.record(&s.lane(agent, 5));
+        assert!(
+            inline.contains("codex (failed: exit 143; what it said before it ended): ANSWER-P1."),
+            "{inline}"
+        );
+        assert!(!inline.contains("ANSWER-P2"), "an older turn tells its first paragraph");
+        assert!(whole.contains("ANSWER-P1.\n\nANSWER-P2"));
+        assert!(
+            inline.contains("codex: (stopped before it finished)\n"),
+            "no reply, as before: {inline}"
+        );
+        // the newest turn tells the whole reply
+        let (inline, _) = s.record(&s.lane(agent, 2));
+        assert!(inline.contains("ANSWER-P1.\n\nANSWER-P2"), "{inline}");
+        // a stopped turn with a reply, and a long reason, cut inline
+        let id = record_turn(&mut s, "five");
+        s.jobs[id - 1].status = Status::Cancelled;
+        fs::write(s.jobs[id - 1].dir.join("reply.md"), "HALF-DONE").unwrap();
+        let id = failed_turn(&mut s, "six", &"w".repeat(1_000), "partial");
+        record_turn(&mut s, "seven");
+        let (inline, whole) = s.record(&s.lane(agent, 8));
+        assert!(inline.contains("codex (stopped before it finished; what it said by then): HALF-DONE"));
+        assert!(inline.contains(&format!("{}… (cut", "w".repeat(300))) && !inline.contains(&"w".repeat(301)));
+        assert!(whole.contains(&"w".repeat(1_000)), "#{id}");
+    }
+
+    #[test]
+    fn an_older_failed_or_stopped_turn_keeps_its_last_three_steps() {
+        let mut s = record_session();
+        let agent = Agent::from_name("codex").unwrap();
+        let id = failed_turn(&mut s, "one", "exit 1", "");
+        s.jobs[id - 1].steps = (1..=6).map(|n| format!("step-{n}")).collect();
+        let id = record_turn(&mut s, "two");
+        s.jobs[id - 1].steps = (1..=6).map(|n| format!("done-step-{n}")).collect();
+        record_turn(&mut s, "three");
+        let (inline, _) = s.record(&s.lane(agent, 4));
+        assert!(
+            inline.contains("step-4 | step-5 | step-6") && !inline.contains("step-3"),
+            "{inline}"
+        );
+        assert!(!inline.contains("done-step"), "an older finished turn is as before");
+    }
+
+    #[test]
+    fn an_asked_turn_is_told_as_the_agents_question_not_the_owners_words() {
+        let mut s = record_session();
+        let agent = Agent::from_name("claude").unwrap();
+        let asker = s.new_job(Kind::Agent { agent, write: false }, "build it").unwrap();
+        s.jobs[asker - 1].status = Status::Done;
+        let asked = record_turn(
+            &mut s,
+            "codex is in the middle of a turn for me and asks you:\n\nIs x safe?",
+        );
+        s.jobs[asked - 1].asked_by = Some((asker, PathBuf::new()));
+        let (inline, _) = s.record(&s.lane(agent, 3));
+        assert!(inline.contains("#1 · the owner to claude: build it"));
+        assert!(
+            inline.contains("#2 · claude asked codex (relayed by Ringo): codex is in the middle"),
+            "{inline}"
+        );
+        assert!(!inline.contains("#2 · the owner"));
+    }
+
+    #[test]
+    fn what_is_still_at_work_tells_the_first_request_and_the_latest_steered_line() {
+        let mut s = record_session();
+        let (codex, claude) = (Agent::from_name("codex").unwrap(), Agent::from_name("claude").unwrap());
+        let id = record_turn(&mut s, "first");
+        s.jobs[id - 1].status = Status::Running;
+        let new = record_turn(&mut s, "x");
+        s.jobs[new - 1].status = Status::Done;
+        let told = |s: &Session| s.in_flight(new, claude).unwrap();
+        // no steered line: as it was
+        assert!(told(&s).contains("#1 codex, asked: \"first\"\n"), "{}", told(&s));
+        s.jobs[id - 1].title_full = "first\n\nthen, while it worked: second\n\nthen, while it worked: third".into();
+        let line = told(&s);
+        assert!(
+            line.contains("#1 codex, asked: \"first\"; the owner's latest line while it worked: \"third\" (1 earlier line left out)\n"),
+            "{line}"
+        );
+        s.jobs[id - 1].title_full = "first\n\nthen, while it worked: second".into();
+        let line = told(&s);
+        assert!(
+            line.contains("while it worked: \"second\"\n") && !line.contains("earlier"),
+            "{line}"
+        );
+        // a long request and a multibyte line are cut on a character, at a space when one is near
+        s.jobs[id - 1].title_full = format!(
+            "{} END\n\nthen, while it worked: {}",
+            "word ".repeat(80),
+            "界".repeat(300)
+        );
+        let line = told(&s);
+        assert!(line.contains("word…\""), "{line}");
+        assert!(line.contains(&format!("\"{}…\"", "界".repeat(200))), "{line}");
+        assert!(!line.contains("END"));
+        // no steered line and a 300-character cap, with no look for a space
+        s.jobs[id - 1].title_full = "界".repeat(400);
+        assert!(told(&s).contains(&format!("\"{}…\"", "界".repeat(300))));
+        let _ = codex;
+    }
+
+    #[test]
+    fn an_agents_private_files_and_ringos_state_are_not_files_read() {
+        let (mut s, agent) = ctx_session("codex", 0);
+        let id = ctx_turn(&mut s, agent, Status::Running, 0);
+        let (repo, home, codex_home, root) = (s.repo.clone(), s.home.clone(), s.codex_home.clone(), s.root.clone());
+        let send = |s: &Session, path: PathBuf| {
+            s.tx.send(Event::Note(id, Note::Read(path.to_string_lossy().into_owned())))
+                .unwrap()
+        };
+        send(&s, home.join(".claude/projects/x/session.jsonl"));
+        send(&s, codex_home.join("sessions/2026/rollout.jsonl"));
+        send(&s, root.join("usage.jsonl"));
+        send(&s, repo.join("src/a.rs"));
+        send(&s, "/tmp/notes.txt".into());
+        s.pump();
+        assert_eq!(
+            s.jobs[id - 1].read,
+            [
+                "src/a.rs".to_string().replace('/', std::path::MAIN_SEPARATOR_STR),
+                "/tmp/notes.txt".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn home_folder_hides_private_reads_and_write_worktree_keeps_project_reads() {
+        let (mut s, agent) = ctx_session("codex", 0);
+        let home = s.repo.clone();
+        s.home = home.clone();
+        s.root = home.join(".local/share/ringo");
+        s.codex_home = home.join(".codex");
+        let read_turn = ctx_turn(&mut s, agent, Status::Running, 0);
+        let write_turn = ctx_turn(&mut s, agent, Status::Running, 0);
+        let worktree = s.root.join("shell/session/jobs/4/wt");
+        s.jobs[write_turn - 1].worktree = Some(worktree.clone());
+        let send = |id, path: &Path| {
+            s.tx.send(Event::Note(id, Note::Read(path.to_string_lossy().into_owned())))
+                .unwrap();
+        };
+        for path in [
+            ".claude/projects/project/session.jsonl",
+            ".codex/sessions/session.jsonl",
+            ".local/share/ringo/usage.jsonl",
+            "notes.md",
+        ] {
+            send(read_turn, Path::new(path));
+        }
+        send(write_turn, &worktree.join("project.md"));
+        send(write_turn, &s.root.join("usage.jsonl"));
+        s.pump();
+        assert_eq!(s.jobs[read_turn - 1].read, ["notes.md"]);
+        assert_eq!(s.jobs[write_turn - 1].read, ["project.md"]);
+    }
+
+    #[test]
+    fn a_restart_excerpt_pins_the_whole_opening_message_and_resumes_at_a_turn() {
+        let opening = "#1 · the owner to codex: line one\nline two\nline three\ncodex: reply\n";
+        let turns: String = (2..400)
+            .map(|n| {
+                format!("#{n} · the owner to codex: ask {n}\ncodex: said {n}\nsteps (2 in all): a | b\nchanged: f.rs\n")
+            })
+            .collect();
+        let record = format!("{opening}{turns}");
+        let room = 3_000;
+        let kept = conversation_record::carried_excerpt(&record, room);
+        assert!(kept.len() <= room, "{} bytes", kept.len());
+        assert!(
+            kept.starts_with("#1 · the owner to codex: line one\nline two\nline three\n"),
+            "{kept}"
+        );
+        let marker = "(the rest of that turn, and the turns after it up to the ones below, are cut here; the whole record has them)\n";
+        let after = kept.split_once(marker).expect("its own marker").1;
+        assert!(starts_turn(after), "{after}");
+        assert!(after.contains("ask 399"));
+        // with the reply inside the opening and no later turn header in the tail, it falls back to a line
+        assert_eq!(conversation_record::carried_excerpt("short", 100), "short");
+    }
+
+    #[test]
+    fn a_cut_record_resumes_at_a_turn_header_a_separator_or_a_pointer() {
+        let record = "(old notice)\n#1 · the owner to codex: a\ncodex: x\nsteps (3 in all): s1 | s2 | s3\nchanged: f.rs\n\
+             #2 · the owner to codex: b\ncodex: y\nsteps (3 in all): t1 | t2 | t3\n\n\
+             (Ringo restarted here; the turns since are numbered from #1 again)\n\n#1 · the owner to claude: c\nclaude: z\n";
+        let marker = "(the earliest turns before the restart are cut)\n";
+        // from a room that holds the newest turn's header, a tail opens on a turn
+        for room in marker.len() + 40..record.len() {
+            let kept = newest(record, room);
+            assert!(kept.len() <= room);
+            if let Some(rest) = kept.strip_prefix(marker) {
+                assert!(rest.is_empty() || starts_turn(rest), "room {room}: {rest:?}");
+            }
+        }
+        assert!(starts_turn("(these turns uncut: /x/record-codex.md)") && !starts_turn("steps (1 in all): a"));
+        assert!(starts_turn("#12 · claude asked codex (relayed by Ringo): q") && !starts_turn("# not a turn"));
+    }
+
+    #[test]
+    fn a_cut_restart_excerpt_keeps_recent_reply_text_before_the_archive_pointer() {
+        let pointer = "(these turns uncut: /tmp/record-claude.md)";
+        let record = format!(
+            "#1 · the owner to claude: Preserve this goal\nclaude: acknowledged\n\
+             #2 · the owner to claude: Latest request\nclaude: {}\nLATEST REPLY DETAIL\n{pointer}",
+            "line of reply\n".repeat(200)
+        );
+        let kept = conversation_record::carried_excerpt(&record, 300);
+        assert!(kept.len() <= 300);
+        assert!(kept.contains("Preserve this goal"), "{kept}");
+        assert!(kept.contains("LATEST REPLY DETAIL"), "{kept}");
+        assert!(kept.ends_with(pointer), "{kept}");
+
+        let one_line = format!("claude: {} LAST DETAIL\n{pointer}", "界".repeat(200));
+        let marker = "(the earliest turns before the restart are cut)\n";
+        let kept = newest(&one_line, marker.len() + pointer.len() + 48);
+        assert!(kept.contains("LAST DETAIL"), "{kept}");
+        assert!(kept.ends_with(pointer), "{kept}");
     }
 
     #[test]
@@ -7437,7 +7843,7 @@ mod tests {
             s.before.insert(
                 agent,
                 format!(
-                    "#1 · the owner to claude: Original objective before restart\n{}",
+                    "#1 · the owner to claude: Original objective before restart\nand its second line\nand its third\n{}",
                     "older detail\n".repeat(5_000)
                 ),
             );
@@ -7459,6 +7865,10 @@ mod tests {
                 assert!(resume.is_none());
                 assert!(prompt.len() < 41_000, "{} bytes", prompt.len());
                 assert!(prompt.contains("Original objective before restart"));
+                assert!(
+                    prompt.contains("and its second line\nand its third"),
+                    "the whole opening message"
+                );
                 assert!(prompt.contains("Original objective in this shell"));
                 assert!(prompt.contains("Owner constraint 23") && prompt.contains("an earlier reply"));
                 assert!(prompt.contains("The whole record, uncut, is in"));

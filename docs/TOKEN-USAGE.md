@@ -206,35 +206,36 @@ opts in, and makes one review call by default.
 
 ## Long conversations
 
-The shell's default handoff threshold remains 64,000 reported context tokens.
-Between turns it starts a fresh native conversation only when the inline record
-is estimated to be at most half the previous context. This does not interrupt or
-bound a long agent turn already in progress.
-
-For Codex that is also its in-turn compaction limit, so by default a resumed Codex thread is rarely started fresh
-between turns (only when a large tool result overshoots the limit before Codex compacts). An earlier build used 48,000 for Codex; an offline replay of the owner's traces (an estimate) found it
-cut raw input by about 3% but raised credit-weighted cost, since a fresh start trades cached carry for an uncached
-record. A turn policy's `handoff_at` is used exactly. `adaptive` (the default, chosen with `/compaction` or
-`RINGO_CONTEXT`) replaces the size test with a token cost model at the start of each read turn, `static` (or a
-`/compaction` window) uses the size test and logs a `ctx ... (shadow)` line when the cost model would have decided
-differently, and `off` never starts an existing thread fresh. None of these adds a model call. See
+The shell's default handoff threshold (`handoff_at`) is 160,000 reported context tokens, four fifths of a 200k
+window. Between turns, a conversation is started fresh from Ringo's record only when the inline record is estimated
+to be at most half the previous context. This does not interrupt or bound a long agent turn already in progress. A
+turn policy's `handoff_at` is used exactly. `adaptive` (the default, chosen with `/compaction` or `RINGO_CONTEXT`)
+replaces the size test with a token cost model at the start of each read turn, `static` (or a `/compaction` window)
+uses the size test and logs a `ctx ... (shadow)` line when the cost model would have decided differently, and `off`
+never starts an existing thread fresh. None of these adds a model call. See
 [One conversation](SHELL.md#one-conversation-and-a-fresh-start).
+
+An earlier build started Codex fresh at 48,000. An offline replay of the owner's traces (an estimate) found that cut raw input by
+about 3% but raised credit-weighted cost, since a fresh start trades cached carry for an uncached record.
 
 The record a fresh start sends names the files the turns read (one line of paths, no contents) and, for a conversation
 that is being replaced, keeps older replies and steps in their whole form up to a byte cap of half the cost model's
 saving (`4 x 3/8 x (f - B)` bytes), never past the record's 60,000 bytes. The cost model also resumes when the saving
 does not cover twice the record. The effect on quality or cost is not measured.
 
-Within a running turn, Codex now receives
-`model_auto_compact_token_limit=64000`; Claude receives
-`CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000`, its minimum supported window. Previously
-both defaults were 200,000. Claude subtracts output reserve and compaction
-headroom from its window, so the two settings are not identical trigger points.
-These native controls summarize history as the agent works, including history
-being re-read from cache. They apply to new and resumed conversations. Explicit
-Codex config or a Claude window environment variable takes precedence; native
-settings disabling compaction are not overridden. agy's compaction remains under
-its own control.
+Within a running turn, the agents' own compaction is set by the mode:
+
+- `adaptive` and `static` (without a window): Ringo's record replaces native compaction. Claude Code gets
+  `DISABLE_AUTO_COMPACT=1` and Codex gets `model_auto_compact_token_limit=1000000`.
+- a `/compaction` window `W`: Claude Code gets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=W` instead and Codex
+  `model_auto_compact_token_limit` at 9W/10, so an agent compacts a turn that outgrows the window mid-way, and Ringo
+  starts the next turn fresh at four fifths of `W`.
+- `off`: Ringo sets nothing, and each agent compacts on its own.
+
+An owner's own setting takes precedence in every mode: Codex's `model_auto_compact_token_limit` in its config, or
+Claude's `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `DISABLE_AUTO_COMPACT` in the environment. agy's compaction remains
+under its own control. These controls summarize history as the agent works, including history being re-read from
+cache.
 
 The threshold applies to context size, not the accumulated cache-read counter.
 Compaction cannot erase tokens already consumed or cap total task usage. It also
@@ -242,8 +243,7 @@ has its own token and latency cost, and a large tool result can overshoot the
 threshold before the next native compaction boundary. Ringo keeps provider usage
 totals across compactions and clears stale context sizes when compaction completes
 so a later handoff does not discard the native summary based on its old size.
-These defaults reduce the context allowed to accumulate; savings and task quality
-still require matched task measurements.
+The effect of these settings on savings and task quality still requires matched task measurements.
 
 The inline **record body** has a hard 60,000 UTF-8 byte budget shared by turns,
 file lists, diffs, cut notices, restart separators and saved-record pointers.

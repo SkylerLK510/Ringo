@@ -3945,7 +3945,7 @@ impl App {
                     Span::styled("  ringo savings", t.ok.add_modifier(Modifier::BOLD)),
                     Span::styled(
                         format!(
-                            " · ~{} context tokens shed across {} handoff{s} (0 model calls)",
+                            " · ~{} context tokens shed across {} handoff{s}, before the record each next turn sends (0 model calls)",
                             fmt_tokens(self.s.context_saved),
                             self.s.compactions
                         ),
