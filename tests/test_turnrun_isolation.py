@@ -159,10 +159,12 @@ class DockerTest(unittest.TestCase):
 
     @unittest.skipIf(os.name == 'nt', 'Unix kill behavior; Docker lease still bounds Windows workers')
     def test_watchdog_removes_worker_after_controller_is_killed(self):
-        code = ('import time\nfrom turnrun_isolation import DockerSandbox\n'
+        code = ('import sys, time\nsys.path.insert(0, sys.argv[1])\n'
+                'from turnrun_isolation import DockerSandbox\n'
                 f'with DockerSandbox({self.image!r}, lifetime=30) as w:\n'
                 ' print(w.id, flush=True)\n time.sleep(30)\n')
-        proc = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE, text=True)
+        module_dir = Path(isolation.__file__).resolve().parent
+        proc = subprocess.Popen([sys.executable, '-c', code, str(module_dir)], stdout=subprocess.PIPE, text=True)
         identity = keeper = volume = None
         try:
             identity = proc.stdout.readline().strip()
