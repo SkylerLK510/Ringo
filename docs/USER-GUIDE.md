@@ -46,7 +46,7 @@ add a dark mode switch to the settings page
   reply, the steps taken, the files changed and the change itself. No extra call writes it, and the turn's log says
   when it happens. Within one turn, the agents' own compaction is held off, since Ringo's record replaces it,
   unless `/compaction` names a window, which they then compact within. Your explicit native overrides (Claude's
-  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `DISABLE_AUTO_COMPACT`, Codex's `model_auto_compact_token_limit`) take precedence. `/compact` compacts any agent with zero model calls (starting a fresh thread from Ringo's ground-truth handoff; `/compact llm` runs Claude's native summary), `/handoff @AGENT` hands the conversation over to another agent with full context at zero model cost, and `/context` shows live fill, cache warmth, adaptive next-turn status, and session savings.
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `DISABLE_AUTO_COMPACT`, Codex's `model_auto_compact_token_limit`) take precedence. `/compact` compacts any agent with zero model calls (starting a fresh thread from Ringo's ground-truth handoff; `/compact llm` runs Claude's native summary), `/handoff @AGENT` hands the conversation over to another agent with Ringo's record of it (bounded, with the whole record linked) at zero model cost, and `/context` shows live fill, cache warmth, adaptive next-turn status, and session savings.
 - `/use [NAME] [TASK]` (also `/skills` or `/workflows`) auto-discovers your existing Claude Code skills (`.claude/skills`), commands (`.claude/commands`), agents (`.claude/agents`), and Codex skills (`.codex/skills`)—both project-local and user-home—and lets you run any of them on any connected subscription (e.g. `/use @codex my-claude-skill fix auth`).
 - To give every Claude turn your own rules (how you push, what never to do), write them in `rules.md` in Ringo's
   state folder (`~/.local/share/ringo/rules.md`). Keep it short: every line is read on every call.
@@ -387,7 +387,7 @@ after every turn, so a crash loses at most the turn it cut short.
 Long conversations start fresh from Ringo's record between turns, and `/compaction` chooses when:
 
 - `adaptive`, the default: Ringo's cost model starts one fresh when that saves more than the record costs, and soon
-  after the provider's cache has gone cold. Until it has measured an agent, a conversation past 160k starts fresh.
+  after the provider's cache has gone cold. Until it has measured an agent, a conversation past 160k starts fresh, and so does one over 24k whose cache has gone cold.
 - a window, as Claude Code offers one: `200k`, `400k`, `600k`, `800k` or `1m`, or any size between (`350k`). A
   conversation past four fifths of it starts fresh (160k for 200k, 800k for 1m), and the agents are told the window
   too, so a single turn that outgrows it is compacted by the agent within it. An agent caps a window larger than its

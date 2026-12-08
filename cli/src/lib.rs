@@ -2717,7 +2717,7 @@ impl Session {
         if self.compactions > 0 {
             let s = if self.compactions == 1 { "" } else { "s" };
             lines.push(format!(
-                "  Ringo handoffs this session: {} compaction{s}, ~{} context tokens shed (0 model calls)",
+                "  Ringo handoffs this session: {} compaction{s}, ~{} context tokens shed, before the record each next turn sends (0 model calls)",
                 self.compactions,
                 fmt_k(self.context_saved)
             ));

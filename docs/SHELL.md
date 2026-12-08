@@ -777,8 +777,8 @@ tool results can push usage past a context threshold before the next compaction 
 active `/compaction` policy for Claude and Codex, and explicit provider settings take precedence. A provider
 compaction can take a minute or more (82 seconds for 171k tokens in one run), and its job row says
 "compacting the conversation" while it runs. The provider keeps the system prompt and summarizes the history.
-`/compact` starts a fresh thread from Ringo's record immediately, and `/compact llm` asks Claude for a native
-summary. Use a separate write job (`@codex!`) or `/separate` for an unrelated task.
+`/compact` resets the thread, and the next turn starts fresh from Ringo's record; and
+`/compact llm` asks Claude for a native summary. Use a separate write job (`@codex!`) or `/separate` for an unrelated task.
 
 agy's floor is its own: it declares 60 tools, about 20 of them for the browser, whatever the deny rules, mode or
 sandbox. Its startup event lists them, and no setting Ringo can pass removes them. Nor does Ringo set where agy
@@ -853,7 +853,7 @@ threads that can be resumed:
   exceeds the assumed cache life (30 minutes for Codex, 1 hour for Claude). Worked: f = 30k, N = 5, cold, B = 13k, R = 10k saves 12.75k - 10k = 2.75k, less
   than R, so the thread resumes; f = 40k, N = 2, cold saves 20.25k - 10k = 10.25k, at least R, so it starts fresh, and
   warm (2 x 10.25k < 32k) it resumes; f = 56k, N = 5, warm starts fresh. When only this condition fails, the log line
-  ends `: the saving does not cover twice the record`. Until a base is measured it is the size test (the guards below still come first). The
+  ends `: the saving does not cover twice the record`. Until a base is measured it is the size test (the guards below still come first), with one exception: idle compaction. With no base, a cache that has gone cold (idle past the assumed life above) and fills over 24,000 tokens (twice the 12,000 `IDLE_COMPACT_MIN_CARRY`), the thread starts fresh with no saving estimated, and the log line says `idle compaction`; the record is still held to the half-size rule below. The
   base includes the first call's own output (usually about a hundred tokens), so it reads slightly high. A Codex call
   is counted only once the turn is known: a resumed thread first replays its previous turn's usage. The constants (0.25 re-read, 32,000 margin,
   the cache lives) are assumptions from the proposal, not measurements. The log says what it did: `ctx codex: fresh —
@@ -881,11 +881,17 @@ fields and what it does not cover are in [TOKEN-USAGE.md](TOKEN-USAGE.md#handoff
 Ringo's own code writes the record, from what it keeps of each turn, with no model call, and rebuilds it from the
 originals every time, so it is never a summary of a summary:
 
-- the owner's message, word for word (one past 4,000 characters is cut, and the cut said);
-- the agent's reply: the newest whole (to 6,000 characters), older ones' first paragraph (to 600). In an older turn
+- the owner's message, word for word (one past 4,000 characters is cut, and the cut said). A turn another agent
+  asked for through Ringo is headed `#N · claude asked codex (relayed by Ringo): ...`, since those are not the owner's
+  words;
+- the agent's reply: the newest whole (to 6,000 characters), older ones' first paragraph (to 600). A turn that failed
+  or was stopped tells the reply it had saved by then in the same forms: `codex (failed: exit 143; what it said
+  before it ended): ...` or `codex (stopped before it finished; what it said by then): ...`, the reason cut to 300
+  characters inline; with no reply it reads `(failed: why)` or `(stopped before it finished)`. In an older turn
   that changed files, a fenced code block past 40 lines or 1,600 bytes is left out, with a line saying so: that
   code is mostly on disk now, perhaps changed since, and the whole record keeps the reply as it was;
-- the steps it took: every failed one (up to five different ones) and, for the newest turn, its last five. Each
+- the steps it took: every failed one (up to five different ones) and, for the newest turn, its last five (an older
+  turn that failed or was stopped, its last three). Each
   step keeps a head (to 160 characters — what ran; the step's whole text is in the job's events file), a failed one
   its end within that (` · exit 2`, or the tool's error), so a cut never hides why it failed; and a step run more
   than once is told once, with how many times the turn ran it (`(3 times)`). Measured 2026-11-14: in two real 11-turn
@@ -893,7 +899,8 @@ originals every time, so it is never a summary of a summary:
   took about a fifth off the record uncut where the echoes dominated;
 - the files it changed, and whether `/undo` took them back; where git cannot say (a folder with no `/undo`, such as
   the home folder, or another turn at work here that ran commands), the files it said it edited;
-- the files the turns read, in one line before the diff: `files read (newest first; re-open what you need, they may
+- the files the turns read, in one line before the diff (not the agents' own session files or Ringo's state; /tmp
+  files count): `files read (newest first; re-open what you need, they may
   have changed since): a, b, c`. Paths only, no contents: the agents' reads and searches are otherwise only counted. It
   is the union over the turns, newest read first, without the files a turn changed (already listed), at most 40 paths
   and 3,000 bytes, ending ` and N more (in the whole record)` when cut, and it is left out when nothing was read or
@@ -920,7 +927,13 @@ saving at the 32,000 margin (`0.75 (f - B) - ceil(32,000 / N)` tokens; no margin
 the same rule (f = 50k, B = 13k, N = 2, warm: 11,750 tokens, not 13,875). At f = 48k and B = 13k that is 52,500 bytes. Turns from
 before a `/restart` keep the room the lean record leaves them, and the rich tier gets only what is left of the cap; the
 record `/restart` hands on is the lean one (with the path of the uncut one), so the next shell's oldest carried turns
-keep their room. A record is "cut" (and links the whole record) by what it leaves out, as the record is built: a turn left
+keep their room. It carries no ground-truth anchor (the fresh start that uses it adds its own, so anchors never pile
+up across restarts), and an agent that took no turn since the restart hands on what it carried as it was, with its
+earlier pointer, and writes no second copy. When the carried part has to be shortened again, the excerpt keeps the
+whole opening message of the oldest turn (to 2,000 bytes, or a third of the room if less), then says the rest of that
+turn and the turns after it up to the newest are cut, and resumes at a turn's header, so the tail never starts in the
+middle of a turn. The older turns kept by `/restart` carry (the turns an agent was owed) are cut the same way, from a
+turn's start, with the notice `(the earliest turns before the restart are cut)`. A record is "cut" (and links the whole record) by what it leaves out, as the record is built: a turn left
 out or shown short of its whole form, a files-read line that does not name every file read (or was left out for lack
 of room), a cut diff, or turns from before a restart that did not all fit. Its files-read line alone (one line inline,
 a `read:` line per turn in the whole record) is not a cut. The cap never takes the record past its 60,000 bytes, never
