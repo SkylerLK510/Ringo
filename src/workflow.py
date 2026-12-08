@@ -35,7 +35,7 @@ from pathlib import Path, PurePosixPath
 import backends
 import harness
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent.parent
 LIMIT = 2_000_000
 # Aggregate prompt caps, off by default: None keeps every prompt byte for byte (the golden tests pin this).
 # Soft limits reduce verbose feedback or partition review evidence. Required evidence may exceed a limit;
@@ -1094,7 +1094,7 @@ def run(spec_path, out, call_fn=harness.call, *, progress='auto',
         folder = folder / 'spec-tests'
         folder.mkdir()
         result_path = folder / 'result.json'
-        argv = [spec['spec_tests']['python'], '-I', '-B', str(HERE / 'spec_runner.py'), str(root), str(spec_suite['path']),
+        argv = [spec['spec_tests']['python'], '-I', '-B', str(HERE / 'src/spec_runner.py'), str(root), str(spec_suite['path']),
                 '--json', str(result_path)]
         observed = checks({'checks': [{'name': 'spec tests', 'argv': argv, 'timeout_s': spec['spec_tests']['timeout_s']}]},
                           root, folder, remaining)[0]

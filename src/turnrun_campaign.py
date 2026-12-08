@@ -122,11 +122,11 @@ def admission_schedule(value):
 
 
 def code_identity():
-    root = Path(__file__).resolve().parent
-    return {name: sha256_file(root / name) for name in ('turnrun_campaign.py', 'turnrun_isolation.py',
-            'turnrun_broker.py', 'turnrun_certify.py', 'turnrun_live.py',
-            'turnrun_native.py', 'turnrun_native_bridge.py',
-            'turnrun.py', 'cli/src/turn_policy.rs', 'cli/src/bin/scenariorun.rs',
+    root = Path(__file__).resolve().parent.parent
+    return {name: sha256_file(root / name) for name in ('src/turnrun_campaign.py', 'src/turnrun_isolation.py',
+            'src/turnrun_broker.py', 'src/turnrun_certify.py', 'src/turnrun_live.py',
+            'src/turnrun_native.py', 'src/turnrun_native_bridge.py',
+            'src/turnrun.py', 'cli/src/turn_policy.rs', 'cli/src/bin/scenariorun.rs',
             'cli/src/bin/turnrun.rs', 'cli/src/lib.rs', 'cli/src/parse.rs', 'cli/src/context_policy.rs')}
 
 

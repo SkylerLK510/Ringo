@@ -53,7 +53,7 @@ import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent
+REPO = Path(__file__).resolve().parent.parent
 EXE = '.exe' if os.name == 'nt' else ''
 DEFAULT_BINARY = REPO / 'cli' / 'target' / 'debug' / f'turnrun{EXE}'
 SHA = re.compile(r'[0-9a-f]{40}')

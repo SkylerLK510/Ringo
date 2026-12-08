@@ -71,8 +71,8 @@ import backends
 import harness
 import pipelines
 
-HERE = Path(__file__).resolve().parent
-CODE = ('backends.py', 'harness.py', 'pipelines.py', 'evaluate.py', 'prompts/grade.md')
+HERE = Path(__file__).resolve().parent.parent
+CODE = ('src/backends.py', 'src/harness.py', 'src/pipelines.py', 'src/evaluate.py', 'prompts/grade.md')
 SPLITS = ('dev', 'validation', 'test')
 RANK = {'dev': 0, 'validation': 1, 'test': 2}  # a case only ever moves toward dev
 METRICS = ('T', 'W', 'U', 'R')  # gold defects found, invalid findings, T - W, recall; per review
