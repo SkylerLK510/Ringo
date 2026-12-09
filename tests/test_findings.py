@@ -125,6 +125,32 @@ class AnchorTest(unittest.TestCase):
             self.assertEqual(findings.anchor(skill, repo, head)[1], skill)
             self.assertEqual(findings.anchor(skill, repo, head, base)[0][0]['file'], 'skills/SKILL.md')
 
+    def test_anchor_does_not_retain_blob_bytes_in_objects_cache(self):
+        import context
+        seen_caches = []
+        real_objects = context.Objects
+
+        class TrackingObjects(real_objects):
+            def __init__(self, repo, cache=True):
+                super().__init__(repo, cache=cache)
+                seen_caches.append(self)
+
+        with tempfile.TemporaryDirectory() as d:
+            repo, _, head = make_repo(d)
+            items = [{'file': 'src/pool.py', 'start_line': 1, 'end_line': 2, 'message': 'm'},
+                     {'file': 'README.md', 'start_line': 1, 'end_line': 1, 'message': 'm'}]
+            with mock.patch.object(context, 'Objects', TrackingObjects):
+                kept, dropped = findings.anchor(items, repo, head)
+            self.assertEqual((len(kept), len(dropped)), (2, 0))
+            self.assertEqual(len(seen_caches), 1)
+            self.assertIsNone(seen_caches[0].cache)
+
+    def test_body_anchor_ignores_prose_slashes_when_real_file_follows(self):
+        review = '### 1. Race condition\n- Problem: read/write contention in src/pool.py.\n'
+        parsed = findings.parse(review)
+        self.assertEqual([(f['file'], f['start_line'], f['end_line']) for f in parsed],
+                         [('src/pool.py', 1, 1)])
+
     def test_contract_json_shape(self):
         data = findings.reviewbench(findings.parse(REVIEW)[:1], {'repo': 'https://github.com/o/r', 'pr_number': '12',
                                                                 'base': 'b' * 40, 'head': 'h' * 40, 'title': 't'}, 'me')
