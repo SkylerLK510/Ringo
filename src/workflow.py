@@ -61,14 +61,18 @@ def strict_json(text):
 
 
 def file_map(files, label):
-    if not isinstance(files, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
+    if not isinstance(files, dict):
         raise ValueError(f'{label} must map relative paths to complete UTF-8 text')
+    total = 0
     for name, content in files.items():
-        path = PurePosixPath(name)
-        if not name or str(path) != name or path.is_absolute() or '\\' in name \
-                or any(p.startswith('.') for p in path.parts) or len(content.encode()) > LIMIT:
+        if not isinstance(name, str) or not isinstance(content, str):
+            raise ValueError(f'{label} must map relative paths to complete UTF-8 text')
+        size = len(content) if content.isascii() else len(content.encode())
+        if not name or name[0] == '/' or name[-1] == '/' or '//' in name or '\\' in name \
+                or any(p.startswith('.') for p in name.split('/')) or size > LIMIT:
             raise ValueError(f'unsafe or oversized file: {name}')
-    if sum(len(v.encode()) for v in files.values()) > LIMIT:
+        total += size
+    if total > LIMIT:
         raise ValueError('file material exceeds 2 MB')
     return files
 
@@ -180,7 +184,7 @@ def text_of(files):
 
 def bytes_of(text):
     """A prompt part's UTF-8 byte size; this is not a provider token count."""
-    return len(text.encode())
+    return len(text) if text.isascii() else len(text.encode())
 
 
 def component_sizes(parts):
@@ -193,9 +197,15 @@ def failure_line(stdout, stderr):
     messages end, or of its stdout when there is no stderr. Kept verbatim even when the excerpt around it is
     trimmed, so the writer always sees what failed, not a summary of it."""
     text = stderr or stdout
-    for line in reversed(text.splitlines()):
-        if line.strip():
-            return line
+    end = len(text)
+    while end > 0:
+        nl = text.rfind('\n', 0, end)
+        chunk = text[nl + 1:end]
+        if chunk and not chunk.isspace():
+            for line in reversed(chunk.splitlines()):
+                if line.strip():
+                    return line
+        end = nl
     return ''
 
 
@@ -276,16 +286,21 @@ def render_feedback(feedback, bounded=False):
     return '\n\n'.join(out) or 'None.'
 
 
-def _bounded_excerpt(text, failure, budget):
+def _bounded_excerpt(text, failure, budget, *, _text_bytes=None, _raw=None, _prefix=None, _prefix_bytes=None):
     """A failing excerpt within budget bytes: the exact failure line first, then as much of the output's tail
     (where tracebacks end) as fits. Byte arithmetic, so the bound holds whatever the text contains."""
-    if bytes_of(text) <= budget:
+    text_bytes = bytes_of(text) if _text_bytes is None else _text_bytes
+    if text_bytes <= budget:
         return text
-    room = budget - bytes_of(failure + '\n...\n')
+    prefix = failure + '\n...\n' if _prefix is None else _prefix
+    prefix_bytes = bytes_of(prefix) if _prefix_bytes is None else _prefix_bytes
+    room = budget - prefix_bytes
     if room < 0:
         return failure
-    raw = text.encode()
-    return failure + '\n...\n' + raw[len(raw) - room:].decode('utf-8', 'ignore')
+    if text.isascii():
+        return prefix + (text[len(text) - room:] if room else '')
+    raw = text.encode() if _raw is None else _raw
+    return prefix + (raw[len(raw) - room:].decode('utf-8', 'ignore') if room else '')
 
 
 def _excerpt_slots(feedback):
@@ -326,27 +341,25 @@ def bound_feedback(feedback, cap, text_protocol=True):
         rendered = render_feedback(value, bounded=True) if text_protocol else json.dumps(value, ensure_ascii=False)
         return bytes_of(rendered)
 
-    def with_excerpts(source, budget_for):
+    def encoded_excerpt_size(text):
+        return bytes_of(text) if text_protocol else bytes_of(json.dumps(text, ensure_ascii=False))
+
+    def with_excerpts(source, excerpt_for):
         out = dict(source)
         checks = source.get('checks') or []
-        out['checks'] = [_excerpted(f'check:{i}:{c["name"]}', c, budget_for) for i, c in enumerate(checks, 1)]
+        out['checks'] = [c if c['status'] == 'pass' else {**c, 'stdout': '', 'stderr': excerpt_for[f'check:{i}:{c["name"]}']}
+                         for i, c in enumerate(checks, 1)]
         reg = source.get('regression')
         if isinstance(reg, dict) and reg.get('checks'):
-            out['regression'] = {**reg, 'checks': [_excerpted(f'regression:{i}:{c["name"]}', c, budget_for)
-                                                   for i, c in enumerate(reg['checks'], 1)]}
+            out['regression'] = {
+                **reg,
+                'checks': [c if c['status'] == 'pass' else {**c, 'stdout': '', 'stderr': excerpt_for[f'regression:{i}:{c["name"]}']}
+                           for i, c in enumerate(reg['checks'], 1)],
+            }
         script = source.get('script')
         if isinstance(script, dict):
-            stdout, stderr = script['stdout'], script['stderr']
-            out['script'] = {**script, 'stdout': '', 'stderr': _bounded_excerpt(
-                stdout + stderr, failure_line(stdout, stderr), budget_for.get('script', 0))}
+            out['script'] = {**script, 'stdout': '', 'stderr': excerpt_for['script']}
         return out
-
-    def _excerpted(slot, c, budget_for):
-        if c['status'] == 'pass':
-            return c
-        stdout, stderr = c['stdout'], c['stderr']
-        return {**c, 'stdout': '', 'stderr': _bounded_excerpt(stdout + stderr, failure_line(stdout, stderr),
-                                                              budget_for.get(slot, 0))}
 
     def components(source):
         sizes = {}
@@ -387,35 +400,60 @@ def bound_feedback(feedback, cap, text_protocol=True):
                 report['dropped'][label] = dropped
                 left = size(out)
                 if left <= cap:
-                    report['total_after'] = size(out)
+                    report['total_after'] = left
                     return out, report
     slots = _excerpt_slots(out)
     if slots:
-        fixed = size(with_excerpts(out, {slot: 0 for slot, _ in slots}))
+        prepared = []
+        zero_excerpts = {}
+        for slot, text in slots:
+            stdout, stderr = _slot_part(out, slot)
+            fail = failure_line(stdout, stderr)
+            text_bytes = bytes_of(text)
+            raw = None if text.isascii() else text.encode()
+            prefix = fail + '\n...\n'
+            prefix_bytes = bytes_of(prefix)
+            base = bytes_of(fail)
+            zero_ex = _bounded_excerpt(text, fail, 0, _text_bytes=text_bytes, _raw=raw,
+                                       _prefix=prefix, _prefix_bytes=prefix_bytes)
+            zero_excerpts[slot] = zero_ex
+            prepared.append((slot, text, text_bytes, raw, fail, prefix, prefix_bytes, base, zero_ex))
+        zero_out = with_excerpts(out, zero_excerpts)
+        fixed = size(zero_out)
         slack = cap - fixed
         if slack <= 0:  # even failure lines alone overflow: keep them all, and say by how much the cap is short
-            out = with_excerpts(out, {slot: 0 for slot, _ in slots})
             report.update(total_after=fixed, unreduced=fixed - cap)
-            return out, report
+            return zero_out, report
         # Measure the encoded result as well: JSON quoting can expand an excerpt beyond its raw bytes.
-        best = with_excerpts(out, {slot: 0 for slot, _ in slots})
-        bases = {slot: bytes_of(failure_line(*_slot_part(out, slot))) for slot, _ in slots}
+        envelope = fixed - sum(encoded_excerpt_size(item[8]) for item in prepared)
+        best_excerpts = zero_excerpts
+        best_total = fixed
+        n_slots = len(prepared)
         low, high = 0, slack
         while low <= high:
             extra = (low + high) // 2
-            candidate = with_excerpts(out, {slot: base + extra // len(slots) for slot, base in bases.items()})
-            if size(candidate) <= cap:
-                best, low = candidate, extra + 1
+            share = extra // n_slots
+            cand_excerpts = {}
+            cand_total = envelope
+            for slot, text, text_bytes, raw, fail, prefix, prefix_bytes, base, _ in prepared:
+                ex = _bounded_excerpt(text, fail, base + share, _text_bytes=text_bytes, _raw=raw,
+                                      _prefix=prefix, _prefix_bytes=prefix_bytes)
+                cand_excerpts[slot] = ex
+                cand_total += encoded_excerpt_size(ex)
+            if cand_total <= cap:
+                best_excerpts, best_total, low = cand_excerpts, cand_total, extra + 1
             else:
                 high = extra - 1
-        out = best
+        out = with_excerpts(out, best_excerpts)
+        report['total_after'] = best_total
+        report['unreduced'] = max(0, best_total - cap)
+        for slot, text, text_bytes, *_ in prepared:
+            saved = text_bytes - bytes_of(best_excerpts[slot])
+            if saved > 0:
+                report['dropped'][slot] = saved
+        return out, report
     report['total_after'] = size(out)
     report['unreduced'] = max(0, report['total_after'] - cap)
-    for slot, text in slots:
-        stdout, stderr = _slot_part(out, slot)
-        saved = bytes_of(text) - bytes_of(stdout + stderr)
-        if saved > 0:
-            report['dropped'][slot] = saved
     return out, report
 
 
@@ -597,9 +635,13 @@ def load_spec(path, overrides=None):
     file_map(spec.setdefault('fixtures', {}), 'fixtures')
     if not spec['files'] or set(spec['files']) & set(spec['fixtures']):
         raise ValueError('editable files must be nonempty and disjoint from fixtures')
-    names = sorted([*spec['files'], *spec['fixtures']])
-    if any(str(parent) in names for name in names for parent in PurePosixPath(name).parents):
-        raise ValueError('a file cannot also be a directory')
+    names = set(spec['files']) | set(spec['fixtures'])
+    for name in names:
+        idx = name.rfind('/')
+        while idx > 0:
+            if name[:idx] in names:
+                raise ValueError('a file cannot also be a directory')
+            idx = name.rfind('/', 0, idx)
     for key, default in (('max_rounds', 3), ('max_seconds', 600), ('timeout_s', 120)):
         positive(spec.setdefault(key, default), key, integer=key == 'max_rounds')
     if council:

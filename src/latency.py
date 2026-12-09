@@ -35,18 +35,21 @@ def number(value):
         return False
 
 
-def percentile(values, q):
-    ordered = sorted(values)
+def _percentile_sorted(ordered, q):
     index = (len(ordered) - 1) * q
     a = int(index)
     return ordered[a] + (ordered[min(a + 1, len(ordered) - 1)] - ordered[a]) * (index - a)
 
 
+def percentile(values, q):
+    return _percentile_sorted(sorted(values), q)
+
+
 def measure(a, b):
     avg_a, avg_b = math.fsum(a) / len(a), math.fsum(b) / len(b)
+    p95_a, p95_b = percentile(a, .95), percentile(b, .95)
     return [(avg_b - avg_a) * 1000, avg_b / avg_a - 1,
-            (percentile(b, .95) - percentile(a, .95)) * 1000,
-            percentile(b, .95) / percentile(a, .95) - 1]
+            (p95_b - p95_a) * 1000, p95_b / p95_a - 1]
 
 
 def assess(data, policy):
@@ -56,6 +59,7 @@ def assess(data, policy):
     one report describes one fixed workload/protocol. CI is a local bootstrap
     estimate, not a hardware-independent guarantee or an RRSI superiority test.
     """
+    import heapq
     import random
     if not isinstance(policy, dict) or set(policy) != {'absolute_ms', 'relative', 'min_pairs', 'resamples', 'seed'}:
         raise ValueError('policy needs absolute_ms,relative,min_pairs,resamples,seed')
@@ -97,14 +101,43 @@ def assess(data, policy):
         failed_a += not row['baseline_ok']
         failed_b += not row['candidate_ok']
     point = measure(a, b)
-    rng, draws = random.Random(policy['seed']), []
+    rng = random.Random(policy['seed'])
+    randrange = rng.randrange
+    fsum = math.fsum
+    nlargest = heapq.nlargest
+    p95_index = (count - 1) * .95
+    p95_lo = int(p95_index)
+    p95_frac = p95_index - p95_lo
+    p95_top = count - p95_lo  # nlargest(p95_top, ...) ends with [hi, lo] (or [lo] when count == 1)
+    d0, d1, d2, d3 = [], [], [], []
+    a0, a1, a2, a3 = d0.append, d1.append, d2.append, d3.append
+    r_count = range(count)
     for _ in range(policy['resamples']):
-        indices = [rng.randrange(count) for _ in range(count)]
-        draws.append(measure([a[i] for i in indices], [b[i] for i in indices]))
+        sa = []
+        sb = []
+        sa_add, sb_add = sa.append, sb.append
+        for _ in r_count:
+            i = randrange(count)
+            sa_add(a[i])
+            sb_add(b[i])
+        avg_a, avg_b = fsum(sa) / count, fsum(sb) / count
+        if p95_top >= 2:
+            ta = nlargest(p95_top, sa)
+            p95_a = ta[-1] + (ta[-2] - ta[-1]) * p95_frac
+            tb = nlargest(p95_top, sb)
+            p95_b = tb[-1] + (tb[-2] - tb[-1]) * p95_frac
+        else:
+            p95_a, p95_b = sa[0], sb[0]
+        a0((avg_b - avg_a) * 1000)
+        a1(avg_b / avg_a - 1)
+        a2((p95_b - p95_a) * 1000)
+        a3(p95_b / p95_a - 1)
     # Bonferroni simultaneous intervals for four comparisons, two-sided 95% family confidence.
     tail = .05 / (2 * 4)
-    bounds = [[percentile([d[j] for d in draws], tail),
-               percentile([d[j] for d in draws], 1 - tail)] for j in range(4)]
+    bounds = []
+    for col in (d0, d1, d2, d3):
+        col.sort()
+        bounds.append([_percentile_sorted(col, tail), _percentile_sorted(col, 1 - tail)])
     limits = [policy['absolute_ms'], policy['relative']] * 2
     if failed_b > failed_a:
         status, reason = 'slower', 'candidate adds failed attempts; fast failures cannot pass'
@@ -116,7 +149,9 @@ def assess(data, policy):
         status, reason = 'negligible', 'all upper confidence bounds fit the declared budgets on this workload'
     else:
         status, reason = 'uncertain', 'confidence bounds overlap a declared budget'
-    dist = lambda values: {f'p{q}': percentile(values, q / 100) * 1000 for q in (50, 95, 99)}
+    def dist(values):
+        ordered = sorted(values)
+        return {f'p{q}': _percentile_sorted(ordered, q / 100) * 1000 for q in (50, 95, 99)}
     return {'version': 1, 'status': status, 'reason': reason, 'measurement': data, 'policy': policy,
             'measurement_sha256': sha(data), 'policy_sha256': sha(policy),
             'assessor_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
