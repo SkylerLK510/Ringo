@@ -419,12 +419,22 @@ def bound_feedback(feedback, cap, text_protocol=True):
     return out, report
 
 
+def strip_fence(text):
+    """Unwrap one Markdown code fence around the whole reply, if present."""
+    stripped = text.strip()
+    lines = stripped.splitlines()
+    if len(lines) >= 2 and lines[0].startswith('```') and lines[-1].strip() == '```':
+        return '\n'.join(lines[1:-1]).strip()
+    return stripped
+
+
 def parse_text_reply(text):
     """{'rationale', 'files', 'edits', 'disputes', 'script'} from the @@@ block reply (prompts/work-code.md). A reply that
     is a JSON object is read with the JSON protocol instead, so either form is accepted."""
     stripped = text.strip()
-    if stripped.startswith('{'):
-        reply = strict_json(stripped)
+    unwrapped = strip_fence(stripped)
+    if unwrapped.startswith('{'):
+        reply = strict_json(unwrapped)
         if isinstance(reply, dict):
             return {'rationale': reply.get('rationale', ''), 'files': reply.get('files', {}),
                     'edits': reply.get('edits', []), 'disputes': reply.get('disputes', {}), 'script': None}
@@ -495,11 +505,7 @@ def materialize_text(current, declared, reply):
 def parse_plan(text, spec, builders):
     """The planner's plan, normalized: {'summary', 'steps', 'parts', 'risks'}. Parts name disjoint editable files, at
     most `builders` of them; editable files no part names join part 1. ValueError when the reply is not such a plan."""
-    stripped = text.strip()
-    lines = stripped.splitlines()
-    if lines and lines[0].startswith('```') and lines[-1].strip() == '```':  # a fence around the whole reply
-        stripped = '\n'.join(lines[1:-1])
-    plan = strict_json(stripped)
+    plan = strict_json(strip_fence(text))
     keys = {'summary', 'steps', 'parts', 'risks'}
     if not isinstance(plan, dict) or set(plan) != keys:
         raise ValueError('a plan is one object with summary, steps, parts and risks')
@@ -1160,7 +1166,7 @@ def run(spec_path, out, call_fn=harness.call, *, progress='auto',
             if text_protocol:
                 candidate = parse_text_reply(text)
                 return candidate, materialize_text(current, declared, candidate)
-            candidate = strict_json(text)
+            candidate = strict_json(strip_fence(text))
             return candidate, materialize(current, declared, candidate)
 
         def evaluate(folder, files):
@@ -1253,18 +1259,18 @@ def run(spec_path, out, call_fn=harness.call, *, progress='auto',
 
                 def ask_part(i):
                     return call(f'writer-{n}.p{i}', spec['writer'], writer_prompt, part_messages[i - 1], role=role)
-                if spec.get('max_cost') is None:
+                if spec.get('max_cost') is None and spec.get('max_tokens') is None:
                     import concurrent.futures
                     with concurrent.futures.ThreadPoolExecutor(len(split)) as pool:
                         texts = list(pool.map(ask_part, range(1, len(split) + 1)))
-                else:  # under a cost cap, calls run one at a time
+                else:  # under a cost or token cap, calls run one at a time
                     texts = [ask_part(i) for i in range(1, len(split) + 1)]
             elif k == 1:
                 texts = [call(f'writer-{n}', spec['writer'], writer_prompt, message, role=role)]
             else:  # round 1 draws k independent candidates from the same input and keeps the best by execution
                 def ask(i):
                     return call(f'writer-{n}.{i}', spec['writer'], writer_prompt, message, role=role)
-                if spec.get('max_cost') is None:
+                if spec.get('max_cost') is None and spec.get('max_tokens') is None:
                     import concurrent.futures  # deferred: only candidates > 1 uses it (about 10 ms of imports)
                     with concurrent.futures.ThreadPoolExecutor(k) as pool:
                         texts = list(pool.map(ask, range(1, k + 1)))

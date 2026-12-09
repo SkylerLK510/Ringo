@@ -61,7 +61,7 @@ pub static FINDING_ID: LazyLock<Regex> = LazyLock::new(|| re(r"(?:\A|[^\p{L}\p{N
 /// `^[^\w\n]*(ID\.\d+)[^\w\n]+CUT\b[^\w\n"]*"(.+)"[^\w\n]*$` with re.M (the `\b` always holds when the rest matches).
 pub static CUT: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r#"(?m)^[^\p{L}\p{N}_\n]*([A-Za-z][\p{L}\p{N}_-]*\.\d+)[^\p{L}\p{N}_\n]+CUT[^\p{L}\p{N}_\n"]*"(.+?)"(?:\s*[-–—:]\s*[^\n]*)?[^\p{L}\p{N}_\n]*$"#,
+        r#"(?m)^[^\p{L}\p{N}_\n]*([A-Za-z][\p{L}\p{N}_-]*\.\d+)[^\p{L}\p{N}_\n]+CUT[^\p{L}\p{N}_\n"]*"(.+)"(?:\s*[-–—:]\s*[^"\n]*)?[^\p{L}\p{N}_\n]*$"#,
     )
 });
 /// `^\W*no defects found\b` with re.M | re.I. Use it for `is_match` only: the trailing `\b` consumes a character.
@@ -690,13 +690,28 @@ pub fn scope_verdicts(text: &str, ids: &[String]) -> String {
 /// The message asking the checker again for the findings in need.
 pub fn repair_request(plan: &Value, p: &Value, replies: &Replies, need: &NeedVerdicts) -> String {
     let items = all_findings(plan, replies);
+    let (verdict, _) = verdicts(replies.get(field(p, "id")).map_or("", String::as_str));
+    let kept: Vec<String> = verdict
+        .iter()
+        .filter_map(|(fid, (v, _))| {
+            (v == "KEEP")
+                .then(|| items.get(fid))
+                .flatten()
+                .map(|body| format!("{fid}: {}", first_line(body).trim_start_matches(['#', '*', ' '])))
+        })
+        .collect();
+    let targets = if kept.is_empty() {
+        String::new()
+    } else {
+        format!("\nKept findings, for DUP targets:\n{}", kept.join("\n"))
+    };
     let listing: Vec<String> = need
         .ids
         .iter()
         .filter_map(|fid| items.get(fid).map(|body| format!("[{fid}]\n{body}")))
         .collect();
     format!(
-        "{}\n\nThese findings still need a verdict ({}). Judge each on its own merits; give DUP only for a finding that repeats one you KEEP.\n\n=== Findings ===\n{}",
+        "{}\n\nThese findings still need a verdict ({}). Judge each on its own merits; give DUP only for a finding that repeats one you KEEP.{targets}\n\n=== Findings ===\n{}",
         instruction(plan, p, replies),
         need.reason,
         listing.join("\n\n")
@@ -727,7 +742,7 @@ pub fn verdicts(text: &str) -> (Verdicts, Cuts) {
     (out, cuts)
 }
 
-/// Python's `re.finditer(rf'(?<!\S){re.escape(sentence)}(?!\S)', body)` spans.
+/// Python's `re.finditer(rf'(?<!\w){re.escape(sentence)}(?!\w)', body)` spans.
 fn whole_hits(body: &str, sentence: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     if sentence.is_empty() {
@@ -736,12 +751,29 @@ fn whole_hits(body: &str, sentence: &str) -> Vec<(usize, usize)> {
     let mut from = 0;
     while let Some(i) = body[from..].find(sentence).map(|i| i + from) {
         let j = i + sentence.len();
-        if body[..i].chars().next_back().is_none_or(py::isspace) && body[j..].chars().next().is_none_or(py::isspace) {
+        if body[..i].chars().next_back().is_none_or(|c| !py::is_word(c))
+            && body[j..].chars().next().is_none_or(|c| !py::is_word(c))
+        {
             out.push((i, j));
             from = j;
         } else {
             from = i + body[i..].chars().next().map_or(1, char::len_utf8);
         }
+    }
+    out
+}
+
+/// Python's `re.finditer(re.escape(sentence), body)` spans.
+fn raw_hits(body: &str, sentence: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if sentence.is_empty() {
+        return out;
+    }
+    let mut from = 0;
+    while let Some(i) = body[from..].find(sentence).map(|i| i + from) {
+        let j = i + sentence.len();
+        out.push((i, j));
+        from = j;
     }
     out
 }
@@ -824,7 +856,10 @@ pub fn assemble(plan: &Value, replies: &Replies) -> Result<(String, Value)> {
         if v == "KEEP" {
             let mut body = body.clone();
             for sentence in cuts.get(fid).into_iter().flatten() {
-                let hits = whole_hits(&body, sentence);
+                let mut hits = whole_hits(&body, sentence);
+                if hits.len() != 1 {
+                    hits = raw_hits(&body, sentence);
+                }
                 let &[(i, mut j)] = hits.as_slice() else {
                     uncut += 1;
                     continue;

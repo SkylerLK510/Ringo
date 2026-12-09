@@ -162,17 +162,26 @@ pub type Entries = Vec<Map<String, Value>>;
 /// One anchor: (file, start, end).
 pub type Anchor = (String, Line, Line);
 
+const BARE_NAMES: [&str; 5] = ["Dockerfile", "Makefile", "Gemfile", "Rakefile", "Procfile"];
+
 /// [(file, start, end)] anchors in text, first one per file; a file without a line gets line 1. need_line keeps
-/// only anchors with a line number or a directory, which prose mentions such as `d.db` rarely have. named: text is
-/// a stated location, so NAMED's bare names count.
+/// only anchors with a line number or a directory path whose filename has an extension or is a known bare name,
+/// which prose mentions such as `d.db` or `read/write` rarely have. named: text is a stated location, so NAMED's
+/// bare names count.
 pub fn locations(text: &str, need_line: bool, named: bool) -> Result<Vec<Anchor>> {
     let (mut out, mut seen) = (Vec::new(), HashSet::new());
     let pattern: &Fancy = if named { &NAMED } else { &LOC };
     for m in pattern.captures_iter(text) {
         let m = m.map_err(|e| Error::value(e.to_string()))?;
         let path = clean(m.get(1).map_or("", |g| g.as_str()));
+        let base = path.rsplit('/').next().unwrap_or("");
         let (g2, g3) = (m.get(2).map(|g| g.as_str()), m.get(3).map(|g| g.as_str()));
-        if path.is_empty() || seen.contains(&path) || (need_line && g2.is_none() && !path.contains('/')) {
+        if path.is_empty()
+            || seen.contains(&path)
+            || (need_line
+                && g2.is_none()
+                && (!path.contains('/') || (!base.contains('.') && !BARE_NAMES.contains(&base))))
+        {
             continue;
         }
         seen.insert(path.clone());
@@ -190,20 +199,27 @@ pub fn locations(text: &str, need_line: bool, named: bool) -> Result<Vec<Anchor>
 }
 
 /// Anchors in a heading: those in its trailing parentheses, else backticked spans in it that have a line or a
-/// directory (a bare `name.ext` in a title is as often code, such as `d.db`, as a file).
+/// directory (a bare `name.ext` in a title is as often code, such as `d.db` or `self.lock`, as a file).
 pub fn heading_anchors(title: &str) -> Result<Vec<Anchor>> {
-    let found = match TRAILING.captures(title) {
-        Some(m) => locations(m.get(1).map_or("", |g| g.as_str()), false, true)?,
-        None => Vec::new(),
+    let (found, strong) = match TRAILING.captures(title) {
+        Some(m) => {
+            let inner = m.get(1).map_or("", |g| g.as_str());
+            (
+                locations(inner, false, true)?,
+                !locations(inner, true, true)?.is_empty(),
+            )
+        }
+        None => (Vec::new(), false),
     };
-    if !found.is_empty() {
+    if strong {
         return Ok(found);
     }
     let spans: Vec<&str> = TICKS
         .captures_iter(title)
         .filter_map(|c| c.get(1).map(|g| g.as_str()))
         .collect();
-    locations(&spans.join(" "), true, false)
+    let ticks = locations(&spans.join(" "), true, false)?;
+    Ok(if ticks.is_empty() { found } else { ticks })
 }
 
 /// The value of the `- <name>:` bullet in body (re.M | re.I), or None when there is none or it is empty.

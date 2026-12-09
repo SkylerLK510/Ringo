@@ -44,7 +44,7 @@ READMES = ('README.md', 'README.rst', 'README.txt', 'README')
 PROSE = {'.md', '.markdown', '.rst', '.txt', '.adoc'}  # changed prose names no symbols ('the function above...')
 NOISE_DIRS = {'node_modules', 'dist', 'build', 'vendor', '__snapshots__', '.venv', 'venv'}
 NOISE_FILES = {'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'Cargo.lock', 'poetry.lock',
-               'composer.lock', 'Gemfile.lock', 'uv.lock'}
+               'composer.lock', 'Gemfile.lock', 'uv.lock', 'Pipfile.lock'}
 NOISE_SUFFIXES = ('.min.js', '.min.css', '.map', '.snap')
 # GIT_LITERAL_PATHSPECS: a changed path such as 'pages/[id].tsx' or ':x' names that file, never a glob or magic.
 ENV = {'GIT_NO_LAZY_FETCH': '1', 'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0', 'GIT_LITERAL_PATHSPECS': '1'}
@@ -572,7 +572,7 @@ def generated_kind(path, text, base_text, deleted, existed):
     if text is None:
         return None
     name = PurePosixPath(path).name
-    if name in LOCK_NAMES or name.endswith(GENERATED_SUFFIXES):
+    if name in LOCK_NAMES or name.endswith(GENERATED_SUFFIXES) or is_noise(path):
         return 'lock'
     if not deleted and has_mark(text) and (not existed or (base_text is not None and has_mark(base_text))):
         return 'marked'
@@ -726,7 +726,7 @@ def generated_kind_of(repo, mb, head, old, new, objects):
     try:
         base_text = blob(repo, mb, old, objects) if old else None
     except ContextError:
-        base_text, existed = None, False
+        base_text = None
     return generated_kind(new or old, blob(repo, head, new, objects) if new else base_text, base_text, new is None, existed)
 
 

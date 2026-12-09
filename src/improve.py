@@ -64,6 +64,7 @@ CAMPAIGN_DEFAULTS = {'backend': 'claude', 'proposer': 'claude', 'graders': ['cla
                      'max_token_ratio': None}
 CONTROL_PROMPTS = {'grade.md', 'improve.md'}
 NGRAM = 8  # a proposal may not share any run of this many words with a dev answer key
+MIN_SHORT_PHRASE = 4
 
 
 def load_campaign(path):
@@ -115,28 +116,31 @@ def redact_paths(text, paths):
 
 def evidence(store, d, arm):
     """Dev-only evidence for the proposer from a graded dev experiment: per case, what the arm's reviews found,
-    which known defects they missed, and which findings were judged wrong (first grader)."""
+    which known defects they missed, and which findings were judged wrong (every grader)."""
     store = Path(store)
     spec = evaluate.checked(store, d)
     if spec['split'] != 'dev':
         raise evaluate.EvalError('evidence comes from dev experiments only')
     key = json.loads((store / 'keys' / f'{d}.json').read_text(encoding='utf-8'))
-    gdir = store / 'runs' / d / 'grades' / evaluate.sha(spec['graders'][0])[:12]
     out = []
-    for cid in evaluate.split_cases(store, 'dev', spec):
-        path = gdir / f'{cid}.json'
-        if not path.exists():
-            continue
-        entries = {e['id']: e for e in evaluate.gold_entries(store, cid)}
-        paths = {e['path'] for e in entries.values() if e['path']}
-        for rid, gr in json.loads(path.read_text(encoding='utf-8')).items():
-            if key[rid].split('/')[1].split('.')[0] != arm:
+    multi = len(spec['graders']) > 1
+    for g_idx, grader in enumerate(spec['graders'], 1):
+        gdir = store / 'runs' / d / 'grades' / evaluate.sha(grader)[:12]
+        tag = f' (grader {g_idx})' if multi else ''
+        for cid in evaluate.split_cases(store, 'dev', spec):
+            path = gdir / f'{cid}.json'
+            if not path.exists():
                 continue
-            missed = [entries[g] for g in entries if g not in gr['found']]
-            out.append(f'--- dev case {len(out) + 1}: found {len(gr["found"])} of {len(entries)} known defects; '
-                       f'{len(gr["invalid"])} wrong findings\n'
-                       + ''.join(f"missed ({e['note'] or ''}): {redact_paths(e['message'], paths)}\n" for e in missed)
-                       + ''.join(f'judged wrong: {redact_paths(w, paths)}\n' for w in gr['invalid']))
+            entries = {e['id']: e for e in evaluate.gold_entries(store, cid)}
+            paths = {e['path'] for e in entries.values() if e['path']}
+            for rid, gr in json.loads(path.read_text(encoding='utf-8')).items():
+                if key[rid].split('/')[1].split('.')[0] != arm:
+                    continue
+                missed = [entries[g] for g in entries if g not in gr['found']]
+                out.append(f'--- dev case {len(out) + 1}{tag}: found {len(gr["found"])} of {len(entries)} known defects; '
+                           f'{len(gr["invalid"])} wrong findings\n'
+                           + ''.join(f"missed ({e['note'] or ''}): {redact_paths(e['message'], paths)}\n" for e in missed)
+                           + ''.join(f'judged wrong: {redact_paths(w, paths)}\n' for w in gr['invalid']))
     return '\n'.join(out)
 
 
@@ -266,7 +270,7 @@ def contamination_reasons(store, text, dev_ids):
             matches.update(('text', gram) for k in range(len(w) - NGRAM + 1)
                            if (gram := ' '.join(w[k:k + NGRAM])) in grams)
             # Short descriptions must be checked as a complete phrase, not an eight-word window.
-            if 1 < len(w) < NGRAM:
+            if MIN_SHORT_PHRASE <= len(w) < NGRAM:
                 if f' {" ".join(w)} ' in f' {flat} ':
                     matches.add(('text', ' '.join(w)))
             if entry['path']:
@@ -461,7 +465,7 @@ def _campaign(store, camp, ws, call_fn):
                 log.append({**entry, 'result': 'rejected', 'why': ['it repeats an earlier candidate of this campaign']})
                 continue
             tried.add(key)
-            estimate, reserve = estimated_experiment(store, digests[-1], len(evaluate.split_cases(store, 'dev')[:camp['dev_sample']]), 2, camp['dev_runs'])
+            estimate, reserve = estimated_experiment(store, d0, len(evaluate.split_cases(store, 'dev')[:camp['dev_sample']]), 2, camp['dev_runs'])
             if left() < estimate:
                 log.append({**entry, 'stopped': 'budget', 'needed': estimate, 'left': max(0, left())})
                 break

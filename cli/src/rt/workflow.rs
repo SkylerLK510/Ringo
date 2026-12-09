@@ -651,12 +651,22 @@ pub fn render_feedback(feedback: &Value) -> Result<String> {
     })
 }
 
+fn strip_fence(text: &str) -> String {
+    let stripped = py::strip(text);
+    let lines = py::splitlines(stripped, false);
+    if lines.len() >= 2 && lines[0].starts_with("```") && py::strip(lines[lines.len() - 1]) == "```" {
+        return py::strip(&lines[1..lines.len() - 1].join("\n")).to_string();
+    }
+    stripped.to_string()
+}
+
 /// {'rationale', 'files', 'edits', 'disputes', 'script'} from the @@@ block reply (prompts/work-code.md). A reply
 /// that is a JSON object is read with the JSON protocol instead, so either form is accepted.
 pub fn parse_text_reply(text: &str) -> Result<Value> {
     let stripped = py::strip(text);
-    if stripped.starts_with('{') {
-        let mut reply = Guard(strict_json(stripped)?);
+    let unwrapped = strip_fence(stripped);
+    if unwrapped.starts_with('{') {
+        let mut reply = Guard(strict_json(&unwrapped)?);
         if let Value::Object(m) = &mut reply.0 {
             let mut out = Map::new();
             out.insert(
@@ -883,14 +893,7 @@ pub fn materialize_text(current: &Files, declared: &Files, reply: &Value) -> Res
 /// The planner's plan, normalized: {summary, steps, parts, risks}. Parts name disjoint editable files, at most
 /// `builders` of them; editable files no part names join part 1. ValueError when the reply is not such a plan.
 pub fn parse_plan(text: &str, spec: &Value, builders: i128) -> Result<Value> {
-    let mut stripped = py::strip(text).to_string();
-    let lines = py::splitlines(&stripped, false);
-    if lines.first().is_some_and(|l| l.starts_with("```")) && lines.last().is_some_and(|l| py::strip(l) == "```") {
-        // a fence around the whole reply
-        stripped = lines
-            .get(1..lines.len() - 1)
-            .map_or_else(String::new, |inner| inner.join("\n")); // one line: Python's lines[1:-1] is empty
-    }
+    let stripped = strip_fence(text);
     let plan = Guard(strict_json(&stripped)?);
     let plan = &plan.0;
     let shape = plan.as_object().filter(|m| {
@@ -3066,7 +3069,7 @@ impl Work<'_> {
         let candidate = Guard(if self.text_protocol {
             parse_text_reply(text)?
         } else {
-            strict_json(text)?
+            strict_json(&strip_fence(text))?
         });
         let files = if self.text_protocol {
             materialize_text(&self.current, declared, &candidate.0)?
@@ -3096,13 +3099,9 @@ impl Work<'_> {
         // Checks may execute candidate code. Refuse changed/symlinked submitted files or fixtures, including
         // mutations that would falsify a test pass. The bytes are compared: read as text, a file with a carriage
         // return came back with its line ends changed, and the file as written counted as mutated.
-        let above = root.parent().map(Path::to_path_buf);
         for (name, original) in &expected {
             let path = root.join(name);
-            let linked = path
-                .ancestors()
-                .filter(|p| Some(p.to_path_buf()) != above)
-                .any(|p| p.is_symlink());
+            let linked = path.ancestors().take_while(|p| *p != root).any(|p| p.is_symlink());
             if linked || !path.is_file() || Value::String(py::read_exact_text(&path)?) != *original {
                 return Err(Error::value("a check mutated a submitted file or protected fixture"));
             }
@@ -3640,7 +3639,9 @@ impl Work<'_> {
                     Some(role),
                 )
             };
-            if this.spec_get("max_cost").is_none_or(Value::is_null) {
+            if this.spec_get("max_cost").is_none_or(Value::is_null)
+                && this.spec_get("max_tokens").is_none_or(Value::is_null)
+            {
                 let results: Vec<Result<String>> = std::thread::scope(|s| {
                     let handles: Vec<_> = (1..=split.len()).map(|i| s.spawn(move || ask(i))).collect();
                     handles
@@ -3673,7 +3674,9 @@ impl Work<'_> {
                     Some(role),
                 )
             };
-            if this.spec_get("max_cost").is_none_or(Value::is_null) {
+            if this.spec_get("max_cost").is_none_or(Value::is_null)
+                && this.spec_get("max_tokens").is_none_or(Value::is_null)
+            {
                 let results: Vec<Result<String>> = std::thread::scope(|s| {
                     let handles: Vec<_> = (1..=k).map(|i| s.spawn(move || ask(i))).collect();
                     handles

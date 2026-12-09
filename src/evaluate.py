@@ -72,7 +72,7 @@ import harness
 import pipelines
 
 HERE = Path(__file__).resolve().parent.parent
-CODE = ('src/backends.py', 'src/harness.py', 'src/pipelines.py', 'src/evaluate.py', 'prompts/grade.md')
+CODE = ('src/backends.py', 'src/context.py', 'src/findings.py', 'src/harness.py', 'src/pipelines.py', 'src/evaluate.py', 'prompts/grade.md')
 SPLITS = ('dev', 'validation', 'test')
 RANK = {'dev': 0, 'validation': 1, 'test': 2}  # a case only ever moves toward dev
 METRICS = ('T', 'W', 'U', 'R')  # gold defects found, invalid findings, T - W, recall; per review
@@ -1231,8 +1231,8 @@ def import_reviewbench(store, corpus, clones, max_chars=140_000, languages=None)
             if subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', rev], capture_output=True).returncode:
                 git(repo, 'fetch', '-q', 'origin', rev)
         try:
-            diff = git(repo, 'diff', t['base'], t['head'])
-            files = [f for f in git(repo, 'diff', '--name-only', '-z', '--diff-filter=d', t['base'], t['head']).split('\0') if f]
+            diff = git(repo, 'diff', f"{t['base']}...{t['head']}")
+            files = [f for f in git(repo, 'diff', '--name-only', '-z', '--diff-filter=d', f"{t['base']}...{t['head']}").split('\0') if f]
             parts = [f"=== PR description ===\n# {t['title']}\n\n{t.get('body') or ''}", f'=== change.diff ===\n{diff}']
             head = t['head']
             parts += [f'=== {f} (after the change) ===\n' + git(repo, 'show', f'{head}:{f}') for f in files]

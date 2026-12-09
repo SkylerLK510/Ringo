@@ -1113,7 +1113,7 @@ const NOISE_DIRS: [&str; 7] = [
     ".venv",
     "venv",
 ];
-const NOISE_FILES: [&str; 8] = [
+const NOISE_FILES: [&str; 9] = [
     "package-lock.json",
     "yarn.lock",
     "pnpm-lock.yaml",
@@ -1121,6 +1121,7 @@ const NOISE_FILES: [&str; 8] = [
     "poetry.lock",
     "composer.lock",
     "Gemfile.lock",
+    "uv.lock",
     "Pipfile.lock",
 ];
 const NOISE_SUFFIXES: [&str; 4] = [".min.js", ".min.css", ".map", ".snap"];
@@ -1550,7 +1551,7 @@ pub fn generated_kind(
 ) -> Option<&'static str> {
     let text = text?;
     let name = parts(path).last().copied().unwrap_or("");
-    if LOCK_NAMES.contains(&name) || GENERATED_SUFFIXES.iter().any(|s| name.ends_with(s)) {
+    if LOCK_NAMES.contains(&name) || GENERATED_SUFFIXES.iter().any(|s| name.ends_with(s)) || is_noise(path) {
         return Some("lock");
     }
     (!deleted && has_mark(text) && (!existed || base_text.is_some_and(has_mark))).then_some("marked")
@@ -1568,14 +1569,11 @@ fn generated_kind_of(
 ) -> Result<Option<&'static str>> {
     let old = old.filter(|p| !p.is_empty());
     let new = new.filter(|p| !p.is_empty());
-    let mut existed = old.is_some();
+    let existed = old.is_some();
     let base_text = match old {
         Some(o) => match blob(repo, mb, o, Some(objects)) {
             Ok(t) => t,
-            Err(e) if e.is(Exc::Context) => {
-                existed = false;
-                None
-            }
+            Err(e) if e.is(Exc::Context) => None,
             Err(e) => return Err(e),
         },
         None => None,
