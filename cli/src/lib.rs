@@ -829,7 +829,7 @@ pub struct Job {
     task_resume: Option<String>,
     /// The native conversation state a fresh handoff replaced this turn. Restored when the turn fails before any
     /// provider call, so a refused launch leaves the conversation available for retry.
-    fresh_rollback: Option<(String, Option<Tokens>, Option<u64>)>,
+    fresh_rollback: Option<(String, Option<Tokens>, Option<u64>, u64)>,
     /// A read turn that began a new native conversation (no thread was resumed), and the bytes of the text sent to
     /// it: its first context report, less this text, measures the agent's fixed base (`Session::bases`).
     fresh_thread: bool,
@@ -2565,6 +2565,15 @@ impl Session {
         self.about = kept["about"].as_str().unwrap_or_default().to_string();
         self.separate = kept["separate"].as_bool().unwrap_or(false);
         self.reached_before = list_names(&kept["reached"]).filter_map(Agent::from_name).collect();
+        self.windows.clear();
+        let windows: Vec<(String, u64)> = serde_json::from_value(kept["windows"].clone()).unwrap_or_default();
+        for (name, window) in windows {
+            if window > 0
+                && let Some(agent) = Agent::from_name(&name)
+            {
+                self.windows.insert(agent, window);
+            }
+        }
         self.selected_task = None;
         self.selected_task_error = None;
         if let Some(id) = kept["task"].as_str()
@@ -2617,10 +2626,17 @@ impl Session {
             .map(|(agent, thread)| (agent.name(), thread.as_str()))
             .collect();
         refresh.sort();
+        let mut windows: Vec<(&str, u64)> = self
+            .windows
+            .iter()
+            .filter(|&(_, &w)| w > 0)
+            .map(|(&agent, &w)| (agent.name(), w))
+            .collect();
+        windows.sort();
         let kept = serde_json::json!({"threads": self.threads(), "told": self.carry(), "records": self.carry_record(),
                                       "separate": self.separate, "reached": reached, "usage": usage, "refresh": refresh,
-                                      "conversation": conversation, "folder": self.repo, "about": about, "saved": saved,
-                                      "task": self.selected_task, "trace": self.trace});
+                                      "windows": windows, "conversation": conversation, "folder": self.repo,
+                                      "about": about, "saved": saved, "task": self.selected_task, "trace": self.trace});
         let (path, part) = (self.dir.join(KEPT), self.dir.join(format!("{KEPT}.part")));
         // written whole, then renamed: a crash mid-write leaves the last one
         fs::write(&part, kept.to_string())

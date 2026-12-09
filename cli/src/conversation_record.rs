@@ -558,12 +558,11 @@ impl Session {
             self.usage_synced.remove(&(agent, old.clone()));
             let context = self.context.remove(&agent);
             self.threads.remove(&agent);
+            let saved = fills.saturating_sub(base.unwrap_or(0).saturating_add(about));
             self.compactions += 1;
-            self.context_saved = self
-                .context_saved
-                .saturating_add(fills.saturating_sub(base.unwrap_or(0).saturating_add(about)));
+            self.context_saved = self.context_saved.saturating_add(saved);
             // Stashed on the job so a failure before dispatch can put the conversation back.
-            self.jobs[id - 1].fresh_rollback = Some((old, usage, context));
+            self.jobs[id - 1].fresh_rollback = Some((old, usage, context, saved));
         }
         Some((text, note, body))
     }
@@ -606,7 +605,7 @@ impl Session {
         if let Some(untold) = untold {
             self.told.insert(agent, untold);
         }
-        if let Some((old, usage, context)) = self.jobs[id - 1].fresh_rollback.take() {
+        if let Some((old, usage, context, saved)) = self.jobs[id - 1].fresh_rollback.take() {
             if let Some(usage) = usage {
                 self.usage_so_far.insert((agent, old.clone()), usage);
             }
@@ -614,6 +613,8 @@ impl Session {
             if let Some(context) = context {
                 self.context.insert(agent, context);
             }
+            self.compactions = self.compactions.saturating_sub(1);
+            self.context_saved = self.context_saved.saturating_sub(saved);
         }
     }
 
