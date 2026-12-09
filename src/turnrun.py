@@ -416,7 +416,7 @@ def runner_command(binary):
 def driver_identity():
     try:
         commit = git(REPO, 'rev-parse', 'HEAD')
-        dirty = bool(git(REPO, 'status', '--porcelain', '--', 'turnrun.py'))
+        dirty = bool(git(REPO, 'status', '--porcelain', '--', str(Path(__file__).resolve().relative_to(REPO))))
     except (RuntimeError, OSError):
         commit, dirty = None, None
     return {'commit': commit, 'turnrun_py_dirty': dirty, 'sha256': sha256_file(Path(__file__))}

@@ -1592,6 +1592,10 @@ impl Run {
     pub fn set_progress(&self, progress: Option<Arc<terminal::Progress>>) {
         *lock(&self.progress) = progress;
     }
+
+    pub fn has_max_tokens(&self) -> bool {
+        lock(&self.totals).max_tokens.is_some()
+    }
 }
 
 fn summary_of(t: &Totals, elapsed: f64) -> Map<String, Value> {
@@ -2270,6 +2274,11 @@ pub fn probe(
         out.insert("reason".into(), "a cost cap is set".into());
         return Ok(out);
     }
+    if run.has_max_tokens() {
+        out.insert("status".into(), "skipped".into());
+        out.insert("reason".into(), "a token cap is set".into());
+        return Ok(out);
+    }
     let real = CallFn::real();
     let f = call_fn.unwrap_or(&real);
     run.reserve()?;
@@ -2670,7 +2679,7 @@ impl Plan<'_> {
             lock(&self.replies).insert(id, String::new()); // a checker with no findings to check
             return Ok(());
         }
-        let texts = if messages.len() == 1 || self.run.max_cost.is_some() {
+        let texts = if messages.len() == 1 || self.run.max_cost.is_some() || self.run.has_max_tokens() {
             // under a dollar cap, one call at a time
             let mut texts = Vec::new();
             for (k, m) in messages.iter().enumerate() {
@@ -2751,7 +2760,7 @@ pub fn run_plan(
     );
     let state = Plan { system, ..state };
     for wave in pipelines::waves(plan)? {
-        if wave.len() == 1 || run.max_cost.is_some() {
+        if wave.len() == 1 || run.max_cost.is_some() || run.has_max_tokens() {
             for p in wave {
                 state.step(p)?;
             }

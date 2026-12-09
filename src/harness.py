@@ -674,6 +674,8 @@ def probe(run, backend, label, call_fn=None, stop=None):
     calls run one at a time and an unpriced probe would stop every later call."""
     if run.max_cost is not None:
         return {'status': 'skipped', 'reason': 'a cost cap is set'}
+    if run.max_tokens is not None:
+        return {'status': 'skipped', 'reason': 'a token cap is set'}
     fn = call_fn or call
     step = f'{label}.probe'
     run.reserve()
@@ -1201,7 +1203,7 @@ def run_plan(plan, material, backend_spec, run, call_fn=call, timeout_s=TIMEOUT_
             if not messages:  # a checker with no findings to check
                 replies[p['id']] = ''
                 return
-        if len(messages) == 1 or run.max_cost is not None:  # under a dollar cap, one call at a time
+        if len(messages) == 1 or run.max_cost is not None or run.max_tokens is not None:  # under a cap, one call at a time
             texts = [one(p['id'] if len(messages) == 1 else f"{p['id']}.batch-{k + 1}", p, m) for k, m in enumerate(messages)]
         else:
             texts = parallel(lambda km: one(f"{p['id']}.batch-{km[0] + 1}", p, km[1]),
@@ -1210,7 +1212,7 @@ def run_plan(plan, material, backend_spec, run, call_fn=call, timeout_s=TIMEOUT_
             replies[p['id']] = pipelines.combine(plan, p, replies, texts)
 
     for wave in pipelines.waves(plan):
-        if len(wave) == 1 or run.max_cost is not None:  # under a dollar cap, one call at a time
+        if len(wave) == 1 or run.max_cost is not None or run.max_tokens is not None:  # under a cap, one call at a time
             for p in wave:
                 step(p)
         else:

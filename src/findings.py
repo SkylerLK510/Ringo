@@ -39,14 +39,21 @@ def clean(path):
     return path.lstrip('/')
 
 
+BARE_NAMES = frozenset({'Dockerfile', 'Makefile', 'Gemfile', 'Rakefile', 'Procfile'})
+
+
 def locations(text, need_line=False, named=False):
     """[(file, start, end)] anchors in text, first one per file; a file without a line gets line 1. need_line keeps
-    only anchors with a line number or a directory, which prose mentions such as `d.db` rarely have. named: text is
-    a stated location, so NAMED's bare names count."""
+    only anchors with a line number or a directory path whose filename has an extension or is a known bare name,
+    which prose mentions such as `d.db` or `read/write` rarely have. named: text is a stated location, so NAMED's
+    bare names count."""
     out, seen = [], set()
     for m in (NAMED if named else LOC).finditer(text):
         path = clean(m.group(1))
-        if not path or path in seen or (need_line and not m.group(2) and '/' not in path):
+        base = path.rsplit('/', 1)[-1]
+        if not path or path in seen or (
+            need_line and not m.group(2) and ('/' not in path or ('.' not in base and base not in BARE_NAMES))
+        ):
             continue
         seen.add(path)
         start = max(1, int(m.group(2) or 1))
@@ -56,10 +63,16 @@ def locations(text, need_line=False, named=False):
 
 def heading_anchors(title):
     """Anchors in a heading: those in its trailing parentheses, else backticked spans in it that have a line or a
-    directory (a bare `name.ext` in a title is as often code, such as `d.db`, as a file)."""
+    directory (a bare `name.ext` in a title is as often code, such as `d.db` or `self.lock`, as a file)."""
     m = TRAILING.search(title)
-    found = locations(m.group(1), named=True) if m else []
-    return found or locations(' '.join(re.findall(r'`([^`\n]+)`', title)), need_line=True)
+    if m:
+        inner = m.group(1)
+        found = locations(inner, named=True)
+        if locations(inner, need_line=True, named=True):
+            return found
+    else:
+        found = []
+    return locations(' '.join(re.findall(r'`([^`\n]+)`', title)), need_line=True) or found
 
 
 def field(body, name):

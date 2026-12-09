@@ -45,7 +45,7 @@ SECTION = re.compile(r'^#{2,4}[ \t]*\**[ \t]*(open questions|not checked)'
                      r'(?:[ \t]*\([^\n)]*\))?[ \t]*\**[ \t]*:?[ \t]*$', re.M | re.I)
 VERDICT = re.compile(rf'^[^\w\n]*({ID}\.\d+)[^\w\n]+(KEEP|REFUTED|DUP|OPEN)\b(.*)$', re.M)
 FINDING_ID = re.compile(rf'\b{ID}\.\d+')
-CUT = re.compile(rf'^[^\w\n]*({ID}\.\d+)[^\w\n]+CUT\b[^\w\n"]*"(.+?)"(?:\s*[-–—:]\s*[^\n]*)?[^\w\n]*$', re.M)
+CUT = re.compile(rf'^[^\w\n]*({ID}\.\d+)[^\w\n]+CUT\b[^\w\n"]*"(.+)"(?:\s*[-–—:]\s*[^"\n]*)?[^\w\n]*$', re.M)
 
 
 class NeedVerdicts(Exception):
@@ -267,9 +267,13 @@ def scope_verdicts(text, ids):
 def repair_request(plan, p, replies, need):
     """The message asking the checker again for the findings in need (a NeedVerdicts)."""
     items = all_findings(plan, replies)
+    verdict = verdicts(replies.get(p['id'], ''))[0]
+    kept = [f'{fid}: {items[fid].splitlines()[0].lstrip("#* ")}'
+            for fid, (v, _) in verdict.items() if v == 'KEEP' and fid in items]
+    targets = '\nKept findings, for DUP targets:\n' + '\n'.join(kept) if kept else ''
     listing = '\n\n'.join(f'[{fid}]\n{items[fid]}' for fid in need.ids if fid in items)
     return (f'{instruction(plan, p, replies)}\n\nThese findings still need a verdict ({need.reason}). Judge each on its own merits; '
-            f'give DUP only for a finding that repeats one you KEEP.\n\n=== Findings ===\n{listing}')
+            f'give DUP only for a finding that repeats one you KEEP.{targets}\n\n=== Findings ===\n{listing}')
 
 
 def verdicts(text):
