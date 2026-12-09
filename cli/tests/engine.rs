@@ -6602,3 +6602,93 @@ fn an_unresumable_tool_use_or_prompt_too_long_error_resets_resumed_session() {
         assert!(!resumed, "{name}: next turn must start fresh");
     }
 }
+
+#[test]
+fn reported_context_window_survives_keep_and_go_on() {
+    let r = repo("window-persist");
+    let claude = fake(
+        &root(),
+        "claude-window-1m",
+        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+         head -n 1 > \"$0.stdin\"\n\
+         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-1m\",\"model\":\"claude-opus-4-6\",\"apiKeySource\":\"none\"}'\n\
+         echo '{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"input_tokens\":180000,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":20}}}'\n\
+         echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\",\
+           \"usage\":{\"input_tokens\":180000,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":20},\
+           \"modelUsage\":{\"claude-opus-4-6\":{\"inputTokens\":180000,\"outputTokens\":20,\"contextWindow\":1000000}}}'\n",
+    );
+    let mut s = session(&r, agent("claude"), &claude);
+    said(&mut s, "claude", "first");
+    assert_eq!(s.context_window(agent("claude")), Some(1_000_000));
+    assert_eq!(s.context_fill(agent("claude")).1, 800_000);
+
+    let kept = s.keep(None).unwrap();
+    let mut restarted = session(&r, agent("claude"), &claude);
+    assert!(restarted.go_on(&kept).is_some());
+    assert_eq!(restarted.context_window(agent("claude")), Some(1_000_000));
+    assert_eq!(restarted.context_fill(agent("claude")).1, 800_000);
+
+    // 180k fill is below 800k (80% of 1M), so the resumed session must continue instead of handing off at 160k.
+    said(&mut restarted, "claude", "second");
+    let (_, resumed) = claude_heard(&claude);
+    assert!(
+        resumed,
+        "restarted 1M session at 180k fill must resume, not hand off at 160k"
+    );
+
+    // Older resume files without a `windows` key still load cleanly.
+    let mut legacy: serde_json::Value = serde_json::from_str(&fs::read_to_string(&kept).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("windows");
+    let legacy_path = kept.with_file_name("legacy-resume.json");
+    fs::write(&legacy_path, serde_json::to_string(&legacy).unwrap()).unwrap();
+    let mut older = session(&r, agent("claude"), &claude);
+    assert!(older.go_on(&legacy_path).is_some());
+    assert_eq!(older.context_window(agent("claude")), None);
+}
+
+#[test]
+fn refused_fresh_handoff_rolls_back_compaction_counters() {
+    let r = repo("rollback-compactions");
+    let claude = fake(
+        &root(),
+        "claude-rollback-compactions",
+        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+         head -n 1 > \"$0.stdin\"\n\
+         n=0; [ -f \"$0.n\" ] && n=$(cat \"$0.n\"); n=$((n + 1)); echo \"$n\" > \"$0.n\"\n\
+         in_tok=10000; [ \"$n\" -ge 2 ] && in_tok=170000\n\
+         echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-big\",\"apiKeySource\":\"none\"}'\n\
+         echo \"{\\\"type\\\":\\\"assistant\\\",\\\"parent_tool_use_id\\\":null,\\\"message\\\":{\\\"id\\\":\\\"m$n\\\",\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"ok\\\"}],\\\"usage\\\":{\\\"input_tokens\\\":$in_tok,\\\"cache_creation_input_tokens\\\":0,\\\"cache_read_input_tokens\\\":0,\\\"output_tokens\\\":10}}}\"\n\
+         echo \"{\\\"type\\\":\\\"result\\\",\\\"subtype\\\":\\\"success\\\",\\\"is_error\\\":false,\\\"result\\\":\\\"ok\\\",\\\"usage\\\":{\\\"input_tokens\\\":$in_tok,\\\"cache_creation_input_tokens\\\":0,\\\"cache_read_input_tokens\\\":0,\\\"output_tokens\\\":10}}\"\n",
+    );
+    let mut s = session(&r, agent("claude"), &claude);
+    // Turn 1 establishes base context (~10k); turn 2 grows past the 160k handoff threshold (~170k).
+    said(&mut s, "claude", "first");
+    said(&mut s, "claude", "second");
+    assert!(s.has_conversation(agent("claude")));
+    assert_eq!(s.compactions, 0);
+    assert_eq!(s.context_saved, 0);
+
+    // At 170k fill (> 160k default threshold, well above 10k base), the next turn prepares a fresh handoff
+    // with non-zero context_saved, then refuses before dispatch because prompt_ceiling is too small.
+    s.prompt_ceiling = Some(10);
+    let err = s
+        .launch_agent(agent("claude"), false, "third turn over ceiling")
+        .unwrap_err();
+    assert!(err.contains("over RINGO_PROMPT_MAX_BYTES=10"), "{err}");
+    assert_eq!(s.compactions, 0, "refused handoff must not increment compactions");
+    assert_eq!(s.context_saved, 0, "refused handoff must not inflate context_saved");
+    assert!(
+        s.has_conversation(agent("claude")),
+        "refused handoff must restore the prior thread"
+    );
+
+    // Once the ceiling is lifted, the real handoff dispatches and increments once with non-zero savings.
+    s.prompt_ceiling = None;
+    said(&mut s, "claude", "third turn fits");
+    assert_eq!(s.compactions, 1);
+    assert!(
+        s.context_saved > 100_000,
+        "expected >100k saved, got {}",
+        s.context_saved
+    );
+}

@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCES = ('turnrun_live.py', 'turnrun_native.py', 'turnrun_native_bridge.py', 'turnrun_campaign.py',
            'turnrun_broker.py', 'turnrun_isolation.py', 'turnrun.py', 'cli/src/lib.rs',
            'cli/src/conversation_record.rs', 'cli/src/trace.rs', 'cli/src/turn_policy.rs',
-           'cli/src/bin/scenariorun.rs', *PARSER_SOURCES)
+           'cli/src/context_policy.rs', 'cli/src/bin/scenariorun.rs', *PARSER_SOURCES)
 
 
 def policy_wire_hash(selected):

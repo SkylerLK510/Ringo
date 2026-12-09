@@ -251,7 +251,9 @@ class PreparationTest(unittest.TestCase):
         report = live.prepare(self.config, self.work)
         self.assertFalse(report['spending_authorized'])
         self.assertEqual(report['budget']['maximum_attempts'], 76)
-        live.frozen(self.work)
+        _, manifest, _ = live.frozen(self.work)
+        self.assertIn('cli/src/context_policy.rs', live.SOURCES)
+        self.assertIn('cli/src/context_policy.rs', manifest['sources'])
         (self.root / 'fixture/main.py').write_text('changed')
         with self.assertRaisesRegex(ValueError, 'changed'):
             live.frozen(self.work)
