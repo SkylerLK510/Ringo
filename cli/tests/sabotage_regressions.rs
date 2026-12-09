@@ -43,6 +43,7 @@ fn findings_rejects_prose_slashes_and_prefers_backticked_heading_anchor() {
 }
 
 #[test]
+#[cfg(unix)] // pipelines::validate is native-only: on Windows it returns rt::NATIVE_ONLY
 fn pipelines_cut_repair_targets_and_word_boundary_fallback() {
     let (_, cuts) = pipelines::verdicts("a.1 CUT \"The call to \"foo\" fails.\" - unsupported\n");
     assert_eq!(cuts["a.1"], vec!["The call to \"foo\" fails."]);
