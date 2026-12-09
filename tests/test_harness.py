@@ -1131,6 +1131,16 @@ class AuditFixTest(unittest.TestCase):
         self.assertEqual((stats['kept'], stats['cuts_not_found']), (1, 0))
         self.assertNotIn('Side claim here.', text)
 
+    def test_cut_overlapping_literal_fallback_matches_non_overlapping_unique_hit(self):
+        p = plan([{'id': 'a', 'prompt': 'a.md', 'reply': 'findings'},
+                  {'id': 'k', 'prompt': 'k.md', 'reply': 'verdicts'}])
+        review = '### 1. Bug (`a.py:1`)\n- Problem: banana.\n'
+        replies = {'a': review, 'k': 'a.1 KEEP - verified\na.1 CUT "ana"\n'}
+        text, stats = pl.assemble(p, replies)
+        self.assertEqual((stats['kept'], stats['cuts_not_found']), (1, 0))
+        self.assertIn('bna.', text)
+        self.assertNotIn('banana', text)
+
 
 if __name__ == '__main__':
     unittest.main()

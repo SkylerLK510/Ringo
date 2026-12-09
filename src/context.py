@@ -115,8 +115,8 @@ class Objects:
     file cost about 25 ms, which dominated large changes. A path containing a newline cannot go through the
     line-based protocol, so it is read on its own."""
 
-    def __init__(self, repo):
-        self.repo, self.cache, self.proc = repo, {}, None
+    def __init__(self, repo, cache=True):
+        self.repo, self.cache, self.proc = repo, ({} if cache else None), None
 
     def __enter__(self):
         return self
@@ -129,6 +129,8 @@ class Objects:
 
     def read(self, rev, path):
         """(type, bytes) of rev:path, or None when it does not resolve to an object in this repository."""
+        if self.cache is None:
+            return self._single(rev, path) if '\n' in path else self._batch(rev, path)
         key = (rev, path)
         if key not in self.cache:
             self.cache[key] = self._single(rev, path) if '\n' in path else self._batch(rev, path)

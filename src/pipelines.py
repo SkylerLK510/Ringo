@@ -132,52 +132,89 @@ def waves(plan):
     return out
 
 
+_OPENING = re.compile(r'^[ \t]{0,3}(`{3,}|~{3,})[^\n]*$', re.M)
+_CLOSE_CACHE = {}
+
+
+def _fence_spans(value):
+    cursor = 0
+    out = []
+    while match := _OPENING.search(value, cursor):
+        marker = match.group(1)
+        key = (marker[0], len(marker))
+        close = _CLOSE_CACHE.get(key)
+        if close is None:
+            close = _CLOSE_CACHE[key] = re.compile(
+                r'^[ \t]{0,3}' + re.escape(marker[0]) + '{' + str(len(marker)) + r',}[ \t]*$', re.M)
+        end = close.search(value, match.end() + 1)
+        if end:
+            out.append((match.start(), match.end(), end.start(), end.end(), True))
+            cursor = end.end()
+        else:
+            out.append((match.start(), match.end(), len(value), len(value), False))
+            break
+    return out
+
+
 def unfenced(text):
     """Unwrap one closed whole-reply fence; mask inner fences through their close or EOF."""
-    opening = re.compile(r'^[ \t]{0,3}(`{3,}|~{3,})[^\n]*$', re.M)
-    def spans(value):
-        cursor = 0
-        while match := opening.search(value, cursor):
-            marker = match.group(1)
-            close = re.compile(r'^[ \t]{0,3}' + re.escape(marker[0]) + '{' + str(len(marker)) + r',}[ \t]*$', re.M)
-            end = close.search(value, match.end() + 1)
-            if end:
-                yield match.start(), match.end(), end.start(), end.end(), True
-                cursor = end.end()
-            else:
-                yield match.start(), match.end(), len(value), len(value), False
-                break
     text = text.strip()
-    blocks = list(spans(text))
+    if '```' not in text and '~~~' not in text:
+        return text, text
+    blocks = _fence_spans(text)
     if blocks and blocks[0][0] == 0 and blocks[0][3] == len(text) and blocks[0][4]:
         text = text[blocks[0][1]:blocks[0][2]].strip('\n')
-    masked = list(text)
-    for start, _, _, end, _ in spans(text):
-        masked[start:end] = ['\n' if c == '\n' else ' ' for c in text[start:end]]
-    return text, ''.join(masked)
+        if '```' not in text and '~~~' not in text:
+            return text, text
+        blocks = _fence_spans(text)
+    if not blocks:
+        return text, text
+    parts, pos = [], 0
+    for start, _, _, end, _ in blocks:
+        if start > pos:
+            parts.append(text[pos:start])
+        seg = text[start:end]
+        parts.append('\n'.join(' ' * len(line) for line in seg.split('\n')))
+        pos = end
+    if pos < len(text):
+        parts.append(text[pos:])
+    return text, ''.join(parts)
+
+
+def _findings_from(pid, text, masked, marks=None):
+    if marks is None:
+        marks = list(HEAD.finditer(masked))
+    if marks:
+        heading = marks[0].group()
+        first_depth = len(heading) - len(heading.lstrip('#'))
+        terminal = [m for m in SECTION.finditer(masked)
+                    if (len(m.group()) - len(m.group().lstrip('#'))) <= first_depth]
+    else:
+        terminal = list(SECTION.finditer(masked))
+    ends = [m.start() for m in terminal]
+    if ends:
+        first_end = ends[0]
+        marks = [m for m in marks if m.start() < first_end]
+    found = {}
+    n_marks = len(marks)
+    first_end = ends[0] if ends else len(text)
+    for k, m in enumerate(marks):
+        stop = marks[k + 1].start() if k + 1 < n_marks else first_end
+        found[f'{pid}.{k + 1}'] = text[m.start():stop].strip()
+    sections = {}
+    n_ends = len(ends)
+    for k, m in enumerate(terminal):
+        nxt = ends[k + 1] if k + 1 < n_ends else len(text)
+        sections[m.group(1).lower()] = text[m.end():nxt].strip()
+    stop = marks[0].start() if marks else first_end
+    return text[:stop].strip(), found, sections
 
 
 def findings(pid, text):
     """(preamble, {'<pid>.<n>': finding text}, sections) for a findings reply; n counts headings in order, so the
     model's own numbering never collides across passes. sections holds the open-questions and not-checked text."""
     text, masked = unfenced(text)
-    marks = list(HEAD.finditer(masked))
-    def depth(match):
-        heading = match.group()
-        return len(heading) - len(heading.lstrip('#'))
-    terminal = [m for m in SECTION.finditer(masked) if not marks or depth(m) <= depth(marks[0])]
-    ends = [m.start() for m in terminal]
-    marks = [m for m in marks if not ends or m.start() < ends[0]]
-    found = {}
-    for k, m in enumerate(marks):
-        stop = min([s for s in ends if s > m.start()] + ([marks[k + 1].start()] if k + 1 < len(marks) else [len(text)]))
-        found[f'{pid}.{k + 1}'] = text[m.start():stop].strip()
-    sections = {}
-    for m in terminal:
-        nxt = min([s for s in ends if s > m.start()] + [h.start() for h in marks if h.start() > m.start()] + [len(text)])
-        sections[m.group(1).lower()] = text[m.end():nxt].strip()
-    stop = min([m.start() for m in marks[:1]] + ends + [len(text)])
-    return text[:stop].strip(), found, sections
+    return _findings_from(pid, text, masked)
 
 
 def all_findings(plan, replies):
@@ -203,9 +240,9 @@ def check_reply(plan, p, text):
         raise ValueError(f'pass {p["id"]}: no verdict lines')
     checked = any(q['reply'] == 'verdicts' for q in plan['passes'])
     if p['reply'] == 'findings' and checked:
-        masked = unfenced(text)[1]
+        unwrapped, masked = unfenced(text)
         headings = list(HEAD.finditer(masked))
-        if len(findings(p['id'], text)[1]) != len(headings):
+        if len(_findings_from(p['id'], unwrapped, masked, headings)[1]) != len(headings):
             raise ValueError(f'pass {p["id"]}: finding headings appear after a terminal section')
         if not headings and not NO_DEFECTS.search(masked):
             raise ValueError(f'pass {p["id"]}: no finding headings and no "No defects found" line')
@@ -322,18 +359,26 @@ def assemble(plan, replies):
         v = verdict[fid][0]
         if v == 'KEEP':
             for sentence in cuts.get(fid, []):
-                hits = list(re.finditer(rf'(?<!\w){re.escape(sentence)}(?!\w)', body))
-                if len(hits) != 1:
-                    hits = list(re.finditer(re.escape(sentence), body))
-                if len(hits) != 1:
+                pos = body.find(sentence)
+                if pos < 0:
                     uncut += 1
                     continue
-                i, j = hits[0].span()
+                if body.find(sentence, pos + 1) < 0:
+                    i, j = pos, pos + len(sentence)
+                else:
+                    hits = list(re.finditer(rf'(?<!\w){re.escape(sentence)}(?!\w)', body))
+                    if len(hits) != 1:
+                        hits = list(re.finditer(re.escape(sentence), body))
+                    if len(hits) != 1:
+                        uncut += 1
+                        continue
+                    i, j = hits[0].span()
                 j += body[i - 1:i] == ' ' and body[j:j + 1] == ' '
                 body = body[:i] + body[j:]
             kept.append(body)
         elif v == 'OPEN':
-            opened.append(HEAD.match(body).group(2).strip() if HEAD.match(body) else body.splitlines()[0])
+            m = HEAD.match(body)
+            opened.append(m.group(2).strip() if m else body.splitlines()[0])
     if kept and NO_DEFECTS.search(pre):
         pre = '\n'.join(line for line in pre.splitlines() if not NO_DEFECTS.search(line))
     out = [pre, ''] if pre else []
