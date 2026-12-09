@@ -260,20 +260,22 @@ fn posix_suffix(p: &str) -> &str {
 // Files, edits and replies
 
 fn check_files(files: &Map<String, Value>, label: &str) -> Result<()> {
-    if !files.values().all(Value::is_string) {
-        return Err(Error::value(format!(
-            "{label} must map relative paths to complete UTF-8 text"
-        )));
-    }
     let mut total = 0;
+    // one entry at a time, like Python: the first bad entry decides which error is raised
     for (name, content) in files {
-        let size = content.as_str().map_or(0, str::len);
-        let (root, parts) = posix_parse(name);
+        let Some(content) = content.as_str() else {
+            return Err(Error::value(format!(
+                "{label} must map relative paths to complete UTF-8 text"
+            )));
+        };
+        let size = content.len();
+        let (root, _) = posix_parse(name);
         if name.is_empty()
             || py::path_str(name) != *name
             || !root.is_empty()
             || name.contains('\\')
-            || parts.iter().any(|p| p.starts_with('.'))
+            // raw components, as Python splits them: posix_parse drops "." and would accept a file named "."
+            || name.split('/').any(|p| p.starts_with('.'))
             || size > LIMIT
         {
             return Err(Error::value(format!("unsafe or oversized file: {name}")));
