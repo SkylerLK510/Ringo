@@ -1495,6 +1495,10 @@ fn weighted_cases(base: &Path) -> Vec<Value> {
         Some("\"gpt-6.1-sol\""),
         Some("\"gpt-6-luna\""),
         Some("\"gpt-7\""),
+        Some("\"claude-opus-5-5\""),
+        Some("\"claude-fable-5-2\""),
+        Some("\"claude-haiku-5-5\""),
+        Some("\"claude-x\""),
         Some("\"\""),
     ];
     let mut cases = vec![];
@@ -1527,8 +1531,9 @@ fn weighted_cases(base: &Path) -> Vec<Value> {
         );
         cases.push(v(&text));
     }
-    // fixed cases: one unit, two units, an unknown Codex model, no backend, and a sum past the limit
+    // fixed cases: one unit, two units, unknown Codex and Claude models, Claude tiers, no backend, and a sum past the limit
     let u = r#"{"input": 1000000, "cache_write": 0, "cache_read": 2000000, "output": 100000}"#;
+    let cu = r#"{"input": 1000, "cache_write": 2000, "cache_read": 10000, "output": 500}"#;
     let huge = r#"{"input": 850705917302346158658436518579420529, "cache_write": 0, "cache_read": 0, "output": 0}"#;
     let rec = |backend: &str, model: &str, usage: &str, n: u32| {
         format!(
@@ -1539,16 +1544,19 @@ fn weighted_cases(base: &Path) -> Vec<Value> {
         format!(r#"[{{"op": "new", "trace": "t"}}, {}, {}, {{"op": "summary"}}, {{"op": "task_report", "status": "done"}}]"#,
                 rec("\"codex-chatgpt@gpt-6.1-sol\"", ", \"model\": \"gpt-6.1-sol\"", u, 1), rec("\"codex@gpt-6-luna/low\"", ", \"model\": \"gpt-6-luna\"", u, 2)),
         format!(r#"[{{"op": "new", "trace": "t"}}, {}, {}, {{"op": "summary"}}, {{"op": "task_report", "status": "done"}}]"#,
-                rec("\"claude\"", "", u, 1), rec("\"codex\"", ", \"model\": \"gpt-6.1-sol\"", u, 2)),
+                rec("\"claude\"", ", \"model\": \"claude-opus-5-5\"", u, 1), rec("\"codex\"", ", \"model\": \"gpt-6.1-sol\"", u, 2)),
         format!(r#"[{{"op": "new", "trace": "t"}}, {}, {}, {{"op": "summary"}}, {{"op": "task_report", "status": "done"}}]"#,
                 rec("\"codex\"", ", \"model\": \"gpt-7\"", u, 1), rec("\"codex\"", "", u, 2)),
+        format!(r#"[{{"op": "new", "trace": "t"}}, {}, {}, {{"op": "summary"}}, {{"op": "task_report", "status": "done"}}]"#,
+                rec("\"claude\"", ", \"model\": \"claude-x\"", cu, 1), rec("\"claude\"", "", cu, 2)),
         format!(r#"[{{"op": "new", "trace": "t"}}, {}, {{"op": "summary"}}]"#, rec("\"codex\"", ", \"model\": \"gpt-6-luna\"", huge, 1)),
         format!(r#"[{{"op": "new", "trace": "t"}}, {}, {}, {{"op": "summary"}}, {{"op": "task_report", "status": "done"}}]"#,
-                rec("\"claude\"", "", u, 1), rec("\"ollama:q\"", "", u, 2)),
+                rec("\"claude\"", ", \"model\": \"claude-opus-5-5\"", u, 1), rec("\"ollama:q\"", "", u, 2)),
         format!(r#"[{{"op": "new", "trace": "t"}}, {}, {{"op": "summary"}}]"#, rec("\"codex\"", ", \"model\": \"gpt-6.1-sol\"", u, 1)),
         format!(r#"[{{"op": "new", "trace": "t"}}, {}, {{"op": "summary"}}]"#, rec("\"codex\"", ", \"model\": \"gpt-6-luna\"", u, 1)),
-        format!(r#"[{{"op": "new", "trace": "t"}}, {}, {{"op": "summary"}}]"#,
-                rec("\"claude\"", "", r#"{"input": 1000, "cache_write": 2000, "cache_read": 10000, "output": 500}"#, 1)),
+        format!(r#"[{{"op": "new", "trace": "t"}}, {}, {{"op": "summary"}}]"#, rec("\"claude\"", ", \"model\": \"claude-opus-5-5\"", cu, 1)),
+        format!(r#"[{{"op": "new", "trace": "t"}}, {}, {{"op": "summary"}}]"#, rec("\"claude\"", ", \"model\": \"claude-fable-5-2\"", cu, 1)),
+        format!(r#"[{{"op": "new", "trace": "t"}}, {}, {{"op": "summary"}}]"#, rec("\"claude\"", ", \"model\": \"claude-haiku-5-5\"", cu, 1)),
     ].iter().enumerate() {
         cases.push(v(&format!(r#"{{"base": {}, "ops": {ops}}}"#, pyjson::quote(&base.join(format!("wf{i}")).to_string_lossy()))));
     }
@@ -1577,9 +1585,12 @@ fn weighted_summary_and_tags_match_python() {
         r#""unit": "mixed""#,
         r#""unknown_models": ["(not named)""#,
         r#""unknown_models": ["gpt-7""#,
+        r#""unknown_models": ["(not named)", "claude-x"]"#,
         r#""value": 80.0"#,
         r#""value": 4.25"#,
         r#""value": 8000.0"#,
+        r#""value": 7750.0"#,
+        r#""value": 8500.0"#,
         r#""unweighted_calls": 1"#,
     ] {
         assert!(py.iter().any(|l| l.contains(needle)), "no case covers {needle}");
@@ -2166,7 +2177,18 @@ fn small_helpers_match_python() {
     let sums = r#"{"input": 400000000000000000000000000000000000, "cache_write": 400000000000000000000000000000000000, "cache_read": 0, "output": 0}"#;
     let counts = r#"{"input": 1000000, "cache_write": 0, "cache_read": 2000000, "output": 100000}"#;
     for surface in ["cli:codex", "cli:claude", "cli:agy", "plain"] {
-        for model in ["null", "\"gpt-6.1-sol\"", "\"gpt-6-luna\"", "\"gpt-7\"", "\"\"", "5"] {
+        for model in [
+            "null",
+            "\"gpt-6.1-sol\"",
+            "\"gpt-6-luna\"",
+            "\"gpt-7\"",
+            "\"claude-opus-5-5\"",
+            "\"claude-fable-5-2\"",
+            "\"claude-haiku-5-5\"",
+            "\"claude-x\"",
+            "\"\"",
+            "5",
+        ] {
             for usage in USAGES.iter().chain([&counts, &huge, &edge, &sums]) {
                 cases.push(json!(["weigh", [surface, v(model), v(usage)]]));
             }

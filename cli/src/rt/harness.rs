@@ -47,12 +47,27 @@ pub const PAID_STATUSES: [&str; 3] = ["ok", "malformed", "error"];
 // Cost weights (W): integers over a per-unit divisor, mirroring harness.py exactly.
 pub const WEIGHT_KEYS: [&str; 4] = ["input", "cache_read", "cache_write", "output"];
 /// (unit, divisor), in report order.
-pub const WEIGHT_UNITS: [(&str, i128); 2] = [("codex_credits", 4_000_000), ("claude_weighted_tokens", 20)];
+pub const WEIGHT_UNITS: [(&str, i128); 2] = [("codex_credits", 4_000_000), ("claude_weighted_tokens", 40)];
 /// Quarter-credits per million tokens, in WEIGHT_KEYS order (docs/EXPERIMENTS.md "Cost").
 pub const CODEX_CREDITS: [(&str, [i128; 4]); 2] =
     [("gpt-6.1-sol", [200, 10, 200, 1000]), ("gpt-6-luna", [10, 1, 10, 50])];
-/// Twentieths: 1 / 0.05 / 2.0 / 5.
-pub const CLAUDE_WEIGHTS: [i128; 4] = [20, 1, 40, 100];
+/// Fortieths of uncached input: 1 / (0.05|0.025|0.10) / 2.0 / 5.
+pub const CLAUDE_WEIGHTS: [(&str, [i128; 4]); 14] = [
+    ("claude-opus-5-5", [40, 2, 80, 200]),
+    ("claude-sonnet-5-5", [40, 2, 80, 200]),
+    ("claude-fable-5-1", [40, 1, 80, 200]),
+    ("claude-fable-5-2", [40, 1, 80, 200]),
+    ("claude-mythos-5-1", [40, 1, 80, 200]),
+    ("claude-mythos-5-2", [40, 1, 80, 200]),
+    ("claude-opus-5", [40, 4, 80, 200]),
+    ("claude-sonnet-5", [40, 4, 80, 200]),
+    ("claude-haiku-5-5", [40, 4, 80, 200]),
+    ("claude-opus-4-6", [40, 4, 80, 200]),
+    ("claude-sonnet-4-6", [40, 4, 80, 200]),
+    ("claude-opus-4-5", [40, 4, 80, 200]),
+    ("claude-sonnet-4-5", [40, 4, 80, 200]),
+    ("claude-haiku-4-5", [40, 4, 80, 200]),
+];
 // A sum at or past 2^127 is unknown in both runtimes: Python compares against WEIGHT_LIMIT, here checked
 // arithmetic on i128 (whose bound is 2^127 - 1) returns None.
 
@@ -88,22 +103,20 @@ pub fn weigh(
     model: Option<&Value>,
     usage: Option<&Value>,
 ) -> (Option<&'static str>, Option<i128>, Option<String>) {
-    let (unit, rates, unknown): (&'static str, Option<[i128; 4]>, Option<String>) = match surface {
-        "cli:claude" => ("claude_weighted_tokens", Some(CLAUDE_WEIGHTS), None),
-        "cli:codex" => {
-            let name = match model {
-                Some(Value::String(s)) => Some(s.as_str()),
-                _ => None,
-            };
-            let rates = name.and_then(|n| CODEX_CREDITS.iter().find(|(m, _)| *m == n).map(|(_, r)| *r));
-            let unknown = if rates.is_some() {
-                None
-            } else {
-                Some(name.filter(|n| !n.is_empty()).unwrap_or("(not named)").to_string())
-            };
-            ("codex_credits", rates, unknown)
-        }
+    let (unit, table): (&'static str, &[(&str, [i128; 4])]) = match surface {
+        "cli:claude" => ("claude_weighted_tokens", &CLAUDE_WEIGHTS),
+        "cli:codex" => ("codex_credits", &CODEX_CREDITS),
         _ => return (None, None, None),
+    };
+    let name = match model {
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    let rates = name.and_then(|n| table.iter().find(|(m, _)| *m == n).map(|(_, r)| *r));
+    let unknown = if rates.is_some() {
+        None
+    } else {
+        Some(name.filter(|n| !n.is_empty()).unwrap_or("(not named)").to_string())
     };
     let counts = match usage {
         Some(Value::Object(m)) => {
@@ -160,7 +173,15 @@ pub fn weights_table() -> Value {
                 .collect(),
         ),
     );
-    m.insert("claude".into(), rates(&CLAUDE_WEIGHTS));
+    m.insert(
+        "claude".into(),
+        Value::Object(
+            CLAUDE_WEIGHTS
+                .iter()
+                .map(|(n, r)| ((*n).to_string(), rates(r)))
+                .collect(),
+        ),
+    );
     m.insert("limit".into(), Value::String((1u128 << 127).to_string()));
     Value::Object(m)
 }

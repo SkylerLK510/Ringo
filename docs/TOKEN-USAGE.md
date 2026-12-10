@@ -46,18 +46,23 @@ held as integers over a divisor so both runtimes add exactly the same numbers.
 |---|---|---|---|---|---|
 | Codex, GPT-6.1 Sol | 50 | 2.5 | 50 | 250 | credits per million tokens |
 | Codex, GPT-6 Luna | 2.5 | 0.25 | 2.5 | 12.5 | credits per million tokens |
-| Claude (any model) | 1 | 0.05 | 2.0 | 5 | weighted tokens: multiples of the uncached input price |
+| Claude Opus 5.5, Sonnet 5.5 | 1 | 0.05 | 2.0 | 5 | weighted tokens: multiples of the uncached input price |
+| Claude Fable 5.1–5.2, Mythos 5.1–5.2 | 1 | 0.025 | 2.0 | 5 | weighted tokens: multiples of the uncached input price |
+| Claude Opus 4.5–5, Sonnet 4.5–5, Haiku 4.5 / 5.5 | 1 | 0.10 | 2.0 | 5 | weighted tokens: multiples of the uncached input price |
 
-- The Codex rates are the published ones in [EXPERIMENTS.md](EXPERIMENTS.md) ("Cost"). OpenAI publishes no cache-write
-  rate, so a Codex `cache_write` (normally 0) is charged at the uncached rate.
-- The Claude weights are relative to each model's own uncached input price, so they do not depend on the model. The
-  cache write uses the 1-hour figure (2.0, not the 5-minute 1.25) because the code already assumes a 1-hour cache for
-  Claude Code subscriptions (`CLAUDE_TTL_S = 3600` in the context policy). Reasoning tokens are already inside `output`.
-- The model is matched exactly. In a pipeline it is the one Ringo asked for (`--model`, `codex-chatgpt@MODEL`); a call
-  on the CLI default names none. A shell row's model is the one the agent itself reports, when it reports one (Codex
-  does, so shell Codex rows carry their default model). A Codex model not in the table, or a call that names none,
-  makes W **unknown**: it is `null` and the model is listed (`"(not named)"` for none). Ringo never guesses a price. A call without complete counts is
-  unknown too.
+- The Codex rates are the published subscription credit rates in [EXPERIMENTS.md](EXPERIMENTS.md) ("Cost"). OpenAI API
+  docs publish cache-write tiers (`1.25×` for 30m and `2.5×` for 12h on GPT-5.6+), but Codex plan credit tables publish
+  no separate cache-write credit rate, so a Codex `cache_write` (normally 0) is charged at the uncached credit rate.
+- The Claude weights are relative to each model's own uncached input price, with per-model cache-read multipliers
+  (`0.05×` on Opus 5.5 / Sonnet 5.5, `0.025×` on Fable / Mythos 5.1–5.2, and `0.10×` on earlier Opus/Sonnet and Haiku
+  models). The cache write uses the 1-hour figure (2.0, not the 5-minute 1.25) because the code already assumes a
+  1-hour cache for Claude Code subscriptions (`CLAUDE_TTL_S = 3600` in the context policy). Reasoning tokens are already
+  inside `output`.
+- The model is matched exactly for both Codex and Claude. In a pipeline it is the one Ringo asked for (`--model`,
+  `codex-chatgpt@MODEL`, `claude@MODEL`); a call on the CLI default names none. A shell row's model is the one the agent
+  itself reports, when it reports one (Codex and Claude both do). A model not in the table, or a call that names none,
+  makes W **unknown**: it is `null` and the model is listed (`"(not named)"` for none). Ringo never guesses a price. A
+  call without complete counts is unknown too.
 - W is in credits (Codex) or weighted tokens (Claude), never in dollars, and never summed across providers: a run
   that used both reports `unit: "mixed"` with `value: null` and keeps each in `by_unit`.
 

@@ -972,24 +972,32 @@ class WeightedUsageTest(unittest.TestCase):
 
     def test_weighted_claude_tokens(self):
         usage = {'input': 1000, 'cache_read': 10000, 'cache_write': 2000, 'output': 500}
-        w = self.run_of(('claude', usage, None))
+        w = self.run_of(('claude', usage, 'claude-opus-5-5'))
         self.assertEqual((w['unit'], w['value']), ('claude_weighted_tokens', 8000.0))  # 1000 + 500 + 4000 + 2500
+        w = self.run_of(('claude', usage, 'claude-fable-5-2'))
+        self.assertEqual((w['unit'], w['value']), ('claude_weighted_tokens', 7750.0))  # 1000 + 250 + 4000 + 2500
+        w = self.run_of(('claude', usage, 'claude-haiku-5-5'))
+        self.assertEqual((w['unit'], w['value']), ('claude_weighted_tokens', 8500.0))  # 1000 + 1000 + 4000 + 2500
 
     def test_unknown_codex_model_is_null_and_named(self):
         w = self.run_of(('codex', self.SOL, None))
         self.assertEqual((w['value'], w['unknown_models']), (None, ['(not named)']))
         w = self.run_of(('codex', self.SOL, 'gpt-7'), ('codex', self.SOL, 'gpt-6-luna'))
         self.assertEqual((w['unit'], w['value'], w['unknown_models']), ('codex_credits', None, ['gpt-7']))
+        w = self.run_of(('claude', self.SOL, None))
+        self.assertEqual((w['unit'], w['value'], w['unknown_models']), ('claude_weighted_tokens', None, ['(not named)']))
+        w = self.run_of(('claude', self.SOL, 'claude-x'), ('claude', self.SOL, 'claude-opus-5-5'))
+        self.assertEqual((w['unit'], w['value'], w['unknown_models']), ('claude_weighted_tokens', None, ['claude-x']))
 
     def test_providers_are_never_summed(self):
-        w = self.run_of(('claude', self.SOL, None), ('codex', self.SOL, 'gpt-6.1-sol'))
+        w = self.run_of(('claude', self.SOL, 'claude-opus-5-5'), ('codex', self.SOL, 'gpt-6.1-sol'))
         self.assertEqual((w['unit'], w['value']), ('mixed', None))
         self.assertEqual(w['by_unit'], {'codex_credits': 80.0, 'claude_weighted_tokens': 1_600_000.0})
 
     def test_untokened_or_unweighted_calls(self):
         w = self.run_of(('codex', None, 'gpt-6.1-sol'))
         self.assertEqual((w['unit'], w['value']), ('codex_credits', None))
-        w = self.run_of(('claude', self.SOL, None), ('mytool', self.SOL, None))
+        w = self.run_of(('claude', self.SOL, 'claude-opus-5-5'), ('mytool', self.SOL, None))
         self.assertEqual((w['unit'], w['value'], w['unweighted_calls']), ('claude_weighted_tokens', 1_600_000.0, 1))
         self.assertEqual(self.run_of(('mytool', self.SOL, None))['unit'], None)
 

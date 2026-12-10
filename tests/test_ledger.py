@@ -61,7 +61,7 @@ class ReportTest(unittest.TestCase):
         job = self.d / name
         (job / 'trace').mkdir(parents=True)
         (job / 'trace' / 'trace.jsonl').write_text(lines(
-            {'step': 'a', 'attempt': 1, 'backend': 'claude', 'status': 'ok', 'usage': {'input': 1000, 'cache_read': 10000, 'cache_write': 2000, 'output': 500, 'surface': 'cli:claude'}},
+            {'step': 'a', 'attempt': 1, 'backend': 'claude', 'model': 'claude-opus-5-5', 'status': 'ok', 'usage': {'input': 1000, 'cache_read': 10000, 'cache_write': 2000, 'output': 500, 'surface': 'cli:claude'}},
             {'step': 'b', 'attempt': 1, 'backend': 'codex-chatgpt@gpt-6-luna', 'model': 'gpt-6-luna', 'status': 'ok', 'usage': SOL},
             {'step': 'c', 'attempt': 1, 'backend': 'claude', 'status': 'started'}), encoding='utf-8')
         return str(job)
@@ -81,7 +81,7 @@ class ReportTest(unittest.TestCase):
             {'at': NOW - 100, 'agent': 'codex', 'job': '/j/1', 'model': 'gpt-6.1-sol', **SOL, 'surface': 'cli:codex', 'billing': 'subscription',
              'calls': 3, 'ctx_base': 10000, 'ctx_fixed': 29000, 'ctx_carry': 4000, 'ctx_growth': 3000},
             {'at': NOW - 200, 'agent': 'codex', 'job': '/j/2', 'model': 'gpt-7', 'input': 10, 'cache_read': 20, 'cache_write': 0, 'output': 5},
-            {'at': NOW - 3 * 86400, 'agent': 'claude', 'job': '/j/3', 'model': 'claude-x', 'input': 1000, 'cache_read': 10000,
+            {'at': NOW - 3 * 86400, 'agent': 'claude', 'job': '/j/3', 'model': 'claude-opus-5-5', 'input': 1000, 'cache_read': 10000,
              'cache_write': 2000, 'output': 500, 'surface': 'cli:claude', 'calls': 2},
             {'at': NOW - 50, 'agent': 'agy', 'job': '/j/4', 'input': 7, 'cache_read': 0, 'cache_write': 0, 'output': 3},
             {'at': NOW - 10, 'agent': 'claude', 'job': '/j/5', 'unknown': True, 'surface': 'cli:claude'},
@@ -92,12 +92,12 @@ class ReportTest(unittest.TestCase):
         self.assertEqual((code, err), (0, ''))
         doc = json.loads(out)
         agy = group('agy', 'cli:agy', None, 1, 0, 1, counts(7, 0, 0, 3), None, None)
-        claude_unknown = group('claude', 'cli:claude', None, 1, 0, 1, counts(), 'claude_weighted_tokens', None, unknown_jobs=1)
-        claude = group('claude', 'cli:claude', 'claude-x', 1, 2, 0, counts(1000, 10000, 2000, 500), 'claude_weighted_tokens', 8000.0)
+        claude_unknown = group('claude', 'cli:claude', None, 1, 0, 1, counts(), 'claude_weighted_tokens', None, ['(not named)'], unknown_jobs=1)
+        claude = group('claude', 'cli:claude', 'claude-opus-5-5', 1, 2, 0, counts(1000, 10000, 2000, 500), 'claude_weighted_tokens', 8000.0)
         sol = group('codex', 'cli:codex', 'gpt-6.1-sol', 1, 3, 0, counts(1_000_000, 2_000_000, 0, 100_000), 'codex_credits', 80.0,
                     ctx={'base': 10000, 'fixed': 29000, 'carry': 4000, 'growth': 3000})
         gpt7 = group('codex', 'cli:codex', 'gpt-7', 1, 0, 1, counts(10, 20, 0, 5), 'codex_credits', None, ['gpt-7'])
-        p_claude = group('ringo', 'cli:claude', None, 1, 1, 0, counts(1000, 10000, 2000, 500), 'claude_weighted_tokens', 8000.0)
+        p_claude = group('ringo', 'cli:claude', 'claude-opus-5-5', 1, 1, 0, counts(1000, 10000, 2000, 500), 'claude_weighted_tokens', 8000.0)
         p_luna = group('ringo', 'cli:codex', 'gpt-6-luna', 1, 1, 0, counts(1_000_000, 2_000_000, 0, 100_000), 'codex_credits', 4.25)
         self.assertEqual(doc['source'], {'path': str(self.d / 'usage.jsonl'), 'rows': 6, 'skipped_lines': 1, 'traces_expanded': 1})
         self.assertEqual([w['window'] for w in doc['windows']], ['24h', '7d', 'all'])
@@ -120,7 +120,7 @@ class ReportTest(unittest.TestCase):
         usage = self.usage({'at': NOW - 5, 'agent': 'ringo', 'job': job, 'input': 9, 'cache_read': 9, 'cache_write': 9, 'output': 9})
         doc = json.loads(run('report', '--usage', usage, '--now', str(NOW), '--window', 'all', '--json')[1])
         groups = doc['windows'][0]['groups']
-        self.assertEqual([(g['surface'], g['model'], g['calls']) for g in groups], [('cli:claude', None, 1), ('cli:codex', 'gpt-6-luna', 1)],
+        self.assertEqual([(g['surface'], g['model'], g['calls']) for g in groups], [('cli:claude', 'claude-opus-5-5', 1), ('cli:codex', 'gpt-6-luna', 1)],
                          'one entry per paid attempt: the started record is not one')
         self.assertEqual(sum(g['T'] for g in groups), 13_500 + 3_100_000, 'the row'"'"'s own counts are replaced, not added')
 
@@ -139,12 +139,14 @@ class ReportTest(unittest.TestCase):
     def test_w_unknown_for_unknown_model_and_missing_counts(self):
         rows = [{'at': NOW - 1, 'agent': 'codex', 'job': '/a', **SOL},  # no model named
                 {'at': NOW - 1, 'agent': 'codex', 'job': '/b', 'model': 'gpt-6.1-sol', 'input': 5},  # no complete counts
-                {'at': NOW - 1, 'agent': 'codex', 'job': '/c', 'model': 'gpt-6.1-sol', **SOL}]
+                {'at': NOW - 1, 'agent': 'codex', 'job': '/c', 'model': 'gpt-6.1-sol', **SOL},
+                {'at': NOW - 1, 'agent': 'claude', 'job': '/d', 'model': 'claude-x', **SOL}]
         doc = json.loads(run('report', '--usage', self.usage(*rows), '--now', str(NOW), '--window', 'all', '--json')[1])
         by = {g['model']: g for g in doc['windows'][0]['groups']}
         self.assertEqual(by[None]['W'], {'unit': 'codex_credits', 'value': None, 'unknown_models': ['(not named)']})
         self.assertEqual(by['gpt-6.1-sol']['W'], {'unit': 'codex_credits', 'value': None, 'unknown_models': []},
                          'one job without complete counts makes the whole group unknown, never a partial sum')
+        self.assertEqual(by['claude-x']['W'], {'unit': 'claude_weighted_tokens', 'value': None, 'unknown_models': ['claude-x']})
 
     def test_bad_arguments_and_missing_files_exit_2(self):
         self.assertEqual(run('report', '--usage', str(self.d / 'none.jsonl'))[0], 2)

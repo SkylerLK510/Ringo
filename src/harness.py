@@ -260,12 +260,27 @@ PAID_STATUSES = ('ok', 'malformed', 'error')  # every attempt is paid for, a fai
 # Cost weights (W), integers over a per-unit divisor so Python and the Rust mirror agree exactly. See
 # docs/TOKEN-USAGE.md "Cost-weighted usage (W) and the ledger".
 WEIGHT_KEYS = ('input', 'cache_read', 'cache_write', 'output')
-WEIGHT_UNITS = {'codex_credits': 4_000_000, 'claude_weighted_tokens': 20}   # divisor; dict order = report order
+WEIGHT_UNITS = {'codex_credits': 4_000_000, 'claude_weighted_tokens': 40}   # divisor; dict order = report order
 CODEX_CREDITS = {   # quarter-credits per million tokens; docs/EXPERIMENTS.md "Cost" (lines 24-25)
     'gpt-6.1-sol': {'input': 200, 'cache_read': 10, 'cache_write': 200, 'output': 1000},  # 50 / 2.5 / 50 / 250
     'gpt-6-luna': {'input': 10, 'cache_read': 1, 'cache_write': 10, 'output': 50},        # 2.5 / 0.25 / 2.5 / 12.5
 }
-CLAUDE_WEIGHTS = {'input': 20, 'cache_read': 1, 'cache_write': 40, 'output': 100}  # twentieths: 1 / 0.05 / 2.0 / 5
+CLAUDE_WEIGHTS = {  # fortieths of uncached input: 1 / (0.05|0.025|0.10) / 2.0 / 5
+    'claude-opus-5-5': {'input': 40, 'cache_read': 2, 'cache_write': 80, 'output': 200},
+    'claude-sonnet-5-5': {'input': 40, 'cache_read': 2, 'cache_write': 80, 'output': 200},
+    'claude-fable-5-1': {'input': 40, 'cache_read': 1, 'cache_write': 80, 'output': 200},
+    'claude-fable-5-2': {'input': 40, 'cache_read': 1, 'cache_write': 80, 'output': 200},
+    'claude-mythos-5-1': {'input': 40, 'cache_read': 1, 'cache_write': 80, 'output': 200},
+    'claude-mythos-5-2': {'input': 40, 'cache_read': 1, 'cache_write': 80, 'output': 200},
+    'claude-opus-5': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
+    'claude-sonnet-5': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
+    'claude-haiku-5-5': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
+    'claude-opus-4-6': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
+    'claude-sonnet-4-6': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
+    'claude-opus-4-5': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
+    'claude-sonnet-4-5': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
+    'claude-haiku-4-5': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
+}
 WEIGHT_LIMIT = 1 << 127   # a sum at or past this is unknown (Rust's i128 bound), in both runtimes
 
 
@@ -294,13 +309,13 @@ def billing(backend):
 def weigh(where, model, usage):
     """(unit or None for a surface without weights, integer units or None when unknown, unknown-model label or None)."""
     if where == 'cli:claude':
-        unit, rates, unknown = 'claude_weighted_tokens', CLAUDE_WEIGHTS, None
+        unit, table = 'claude_weighted_tokens', CLAUDE_WEIGHTS
     elif where == 'cli:codex':
-        unit = 'codex_credits'
-        rates = CODEX_CREDITS.get(model) if isinstance(model, str) else None
-        unknown = None if rates else (model if isinstance(model, str) and model else '(not named)')
+        unit, table = 'codex_credits', CODEX_CREDITS
     else:
         return None, None, None
+    rates = table.get(model) if isinstance(model, str) else None
+    unknown = None if rates else (model if isinstance(model, str) and model else '(not named)')
     if rates is None or not isinstance(usage, dict) or not all(type(usage.get(k)) is int and usage[k] >= 0 for k in WEIGHT_KEYS):
         return unit, None, unknown
     units = sum(rates[k] * usage[k] for k in WEIGHT_KEYS)
