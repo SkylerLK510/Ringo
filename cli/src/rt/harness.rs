@@ -104,10 +104,8 @@ pub fn billing(backend: &str) -> &'static str {
 /// A Claude model id without a context suffix ("claude-opus-4-6[1m]") or snapshot date ("claude-opus-4-5-20251101").
 pub fn claude_id(name: &str) -> String {
     let mut s: Vec<char> = name.chars().collect();
-    if s.last() == Some(&']') {
-        if let Some(i) = s.iter().rposition(|c| *c == '[') {
-            s.truncate(i);
-        }
+    if let (Some(']'), Some(i)) = (s.last().copied(), s.iter().rposition(|c| *c == '[')) {
+        s.truncate(i);
     }
     let n = s.len();
     if n > 9 && s[n - 9] == '-' && s[n - 8..].iter().all(|c| c.is_ascii_digit()) {
