@@ -25,9 +25,10 @@ review recall or efficiency; that requires the existing protected evaluation and
 
 ### What changed
 
-- When the inline record leaves turns out, it now keeps the owner's words from those turns, exact. Each is cut at
-  1,000 characters. They are chosen newest first into a reserved budget of min(limit/5, 12,000) bytes, then shown
-  oldest first after the omission notice. Before, only the first request was pinned in full. The left-out turns kept
+- When a fresh or resumed handoff's inline record leaves turns out, it keeps excerpts of the owner's words.
+  Each excerpt is limited to 1,000 characters and the available space in the reserved budget of
+  min(limit/5, 12,000) bytes. The record selects excerpts newest first and shows them oldest first after the
+  omission notice. Before, only the first request was pinned in full. The left-out turns kept
   100 characters of intent in the coverage index, and that index dropped the newest left-out turns first.
 - The files-read line is now built before the diff, so a large diff can no longer push it out. The diff gets what is
   left.

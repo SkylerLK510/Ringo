@@ -1565,20 +1565,21 @@ fn read_usage_rows(path: &Path) -> std::sync::Arc<(Vec<serde_json::Value>, usize
     parsed
 }
 
+const RECORD_CUT: &str = "… (cut; the whole is in the record)";
+
 /// A prefix within a byte budget, with the notice inside that budget and no split UTF-8 codepoint.
 fn record_head(text: &str, room: usize) -> String {
     if text.len() <= room {
         return text.to_string();
     }
-    let marker = "… (cut; the whole is in the record)";
-    if room < marker.len() {
+    if room < RECORD_CUT.len() {
         return String::new();
     }
-    let mut at = room - marker.len();
+    let mut at = room - RECORD_CUT.len();
     while !text.is_char_boundary(at) {
         at -= 1;
     }
-    format!("{}{marker}", &text[..at])
+    format!("{}{RECORD_CUT}", &text[..at])
 }
 
 /// Files as Ringo's record names them: the first 20, then how many more.
@@ -7022,6 +7023,52 @@ mod tests {
         assert!(
             inline.find(&cut_line(k - 1)) < inline.find(&cut_line(k)),
             "told oldest first"
+        );
+    }
+
+    #[test]
+    fn pinning_the_first_request_can_evict_a_correction_that_still_needs_an_excerpt() {
+        let mut s = record_session();
+        let agent = Agent::from_name("codex").unwrap();
+        let tasks = [
+            "x".repeat(3000),
+            "short correction".into(),
+            format!("newest correction {}", "x".repeat(700)),
+            "last request".into(),
+        ];
+        for (task, len) in tasks.iter().zip([2000, 1500, 1500, 2800]) {
+            let id = record_turn(&mut s, task);
+            s.jobs[id - 1].talk = true;
+            fs::write(s.jobs[id - 1].dir.join("reply.md"), "r".repeat(len)).unwrap();
+        }
+        let (inline, _, _) = s.record_within(&s.lane(agent, 5), 0, 6000);
+        assert!(inline.contains("#2 to #3"), "{}", &inline[..inline.len().min(2300)]);
+        assert!(
+            inline.contains("newest correction"),
+            "the newest omitted correction vanished"
+        );
+    }
+
+    #[test]
+    fn an_oversized_omitted_message_keeps_its_opening() {
+        let mut s = record_session();
+        let agent = Agent::from_name("codex").unwrap();
+        let tasks = [
+            "initial request".into(),
+            "keep this short correction".into(),
+            format!("newest correction {}", "界".repeat(800)),
+            "last request".into(),
+        ];
+        for task in tasks {
+            let id = record_turn(&mut s, &task);
+            s.jobs[id - 1].talk = true;
+            fs::write(s.jobs[id - 1].dir.join("reply.md"), "r".repeat(5000)).unwrap();
+        }
+        let (inline, _, _) = s.record_within(&s.lane(agent, 5), 0, 6000);
+        assert!(inline.contains("#2 to #3"));
+        assert!(
+            inline.contains("newest correction") && inline.contains("… (cut; the whole is in the record)"),
+            "oversized newest entry erased the entire excerpt"
         );
     }
 

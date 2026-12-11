@@ -815,21 +815,17 @@ impl Session {
             let mut used = head.len();
             let mut lines = Vec::new();
             for j in omitted.iter().rev().filter(|j| asker(j).is_none()) {
-                let line = format!(
-                    "#{} · the owner to {}: {}\n",
-                    j.id,
-                    who(j),
-                    cut(j.title_full.trim(), OWNER_WORDS_CHARS)
-                );
-                if used + line.len() > room {
-                    if lines.is_empty() && room > used + 1 {
-                        let clipped = record_head(line.trim_end_matches('\n'), room - used - 1);
-                        if !clipped.is_empty() {
-                            lines.push(format!("{clipped}\n"));
-                        }
-                    }
-                    break;
+                let prefix = format!("#{} · the owner to {}: ", j.id, who(j));
+                let text = cut(j.title_full.trim(), OWNER_WORDS_CHARS);
+                if text.is_empty() {
+                    continue;
                 }
+                let room = room.saturating_sub(used + prefix.len() + 1);
+                let shown = record_head(&text, room);
+                if shown.is_empty() || (shown == RECORD_CUT && shown != text) {
+                    continue;
+                }
+                let line = format!("{prefix}{shown}\n");
                 used += line.len();
                 lines.push(line);
             }
@@ -949,13 +945,14 @@ impl Session {
         let is_whole = |i: usize, j: &Job| i + 1 == turns.len() || j.talk || j.asked_by.is_some();
         // Fill the inline record newest first within `limit`. With `pinned` the first turn is not a candidate (its
         // owner words are pinned by the caller), so the omission notice names #2 to #k and is followed by the owner's
-        // words in those turns, in `words` bytes past `limit`. Returns the pieces, the turn each renders (None: a
-        // notice), and whether a turn was left out.
-        let fill = |limit: usize, pinned: bool, words: usize| {
+        // words in those turns. Returns the pieces, the turn each renders (None: a notice), and any additional
+        // space the owner excerpts still need after using the space left by the kept turns.
+        let fill = |limit: usize, pinned: bool, reserved: usize, words_limit: usize| {
             let mut kept: Vec<String> = Vec::new();
             let mut kept_turn: Vec<Option<usize>> = Vec::new();
             let mut used = 0;
             let mut left_out = false;
+            let mut shortfall = 0;
             for (i, j) in turns.iter().enumerate().rev() {
                 if pinned && i == 0 {
                     break;
@@ -973,9 +970,16 @@ impl Session {
                         j.id
                     );
                     let omitted_ids: Vec<usize> = turns[first_idx..=i].iter().map(|t| t.id).collect();
-                    let index_budget = limit.saturating_sub(used + omitted.len() + 1).min(limit / 5).min(4_000);
+                    let excerpts = owner_words(&turns[first_idx..=i], words_limit);
+                    shortfall = excerpts
+                        .len()
+                        .saturating_sub((limit + reserved + 128).saturating_sub(used + omitted.len() + 1));
+                    let index_budget = (limit + reserved)
+                        .saturating_sub(used + omitted.len() + excerpts.len() + 1)
+                        .min(limit / 5)
+                        .min(4_000);
                     let cov_index = self.trace.render_coverage_index(&omitted_ids, index_budget);
-                    omitted.push_str(&owner_words(&turns[first_idx..=i], words));
+                    omitted.push_str(&excerpts);
                     omitted.push_str(&cov_index);
                     kept.push(omitted);
                     kept_turn.push(None);
@@ -986,9 +990,9 @@ impl Session {
                 kept.push(part);
                 kept_turn.push(Some(i));
             }
-            (kept, kept_turn, left_out)
+            (kept, kept_turn, left_out, shortfall)
         };
-        let (mut kept, mut kept_turn, left_out) = fill(limit.saturating_sub(128), false, 0);
+        let (mut kept, mut kept_turn, left_out, _) = fill(limit.saturating_sub(128), false, 0, 0);
         if left_out && turns.len() > 1 {
             // The first turn is the owner's original request and the newest-first fill leaves it out first, so a long
             // session lost the very words everything after it builds on. Pin those words (to OWNER_PIN_BYTES) at the
@@ -1003,23 +1007,17 @@ impl Session {
                 OWNER_PIN_BYTES,
             );
             let pin = format!("{words}(the rest of #{} is in the whole record)\n", turns[0].id);
-            // The owner's words in the turns left out after pinning #1 keep room of their own, never more than
-            // they take and at most min(limit / 5, OWNER_WORDS_BYTES). Refill until the reserved room covers
-            // every omitted turn or reaches the cap, so pinning #1 or reserving room cannot silently drop them.
-            let after_pin = limit.saturating_sub(128).saturating_sub(pin.len() + 1);
-            let max_room = (limit / 5).min(OWNER_WORDS_BYTES);
-            let (mut k, mut kt, mut more_left_out) = fill(after_pin, true, 0);
-            let mut room = 0;
-            while more_left_out && room < max_room {
-                let oldest_kept = kt.iter().flatten().min().copied().unwrap_or(turns.len());
-                let need = owner_words(&turns[1..oldest_kept], usize::MAX).len().min(max_room);
-                if need <= room {
-                    break;
-                }
-                room = need;
-                (k, kt, more_left_out) = fill(after_pin.saturating_sub(room), true, room);
+            let pinned_limit = limit.saturating_sub(128 + pin.len() + 1);
+            let words_limit = (limit / 5).min(OWNER_WORDS_BYTES);
+            let (mut k, mut kt, _, mut shortfall) = fill(pinned_limit, true, 0, words_limit);
+            let mut reserved = 0;
+            // Try the space already left by the kept turns first. Only shrink the turn budget when the excerpt
+            // needs more space. A refill can expose more omitted turns and their excerpts.
+            while shortfall > 0 {
+                reserved += shortfall;
+                (k, kt, _, shortfall) = fill(pinned_limit.saturating_sub(reserved), true, reserved, words_limit);
             }
-            k.push(pin.clone());
+            k.push(pin);
             kt.push(None);
             kept = k;
             kept_turn = kt;
@@ -1129,9 +1127,10 @@ mod tests {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::SeqCst)
         ));
-        fs::create_dir_all(&path).unwrap();
-        git(&path, &["init", "-q"]).unwrap();
-        Session::new(&path).unwrap()
+        let repo = path.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        Session::with_state(&repo, &path.join("state")).unwrap()
     }
 
     fn add_turn(s: &mut Session, task: &str) -> usize {
@@ -1194,5 +1193,27 @@ mod tests {
             inline.contains("TIGHT-5-MARKER") || inline.contains("TIGHT-4-MARKER"),
             "expected newest omitted turn marker:\n{inline}"
         );
+    }
+
+    #[test]
+    fn owner_excerpt_uses_spare_bytes_before_cutting_the_latest_reply() {
+        let mut s = test_session();
+        let agent = Agent::from_name("codex").unwrap();
+        for (task, reply) in [
+            ("A".repeat(1_800), "r".repeat(1_500)),
+            ("use the flat schema".into(), "r".repeat(1_500)),
+            (
+                "last question".into(),
+                format!("{}END-OF-LATEST-REPLY", "r".repeat(3_815)),
+            ),
+        ] {
+            let id = add_turn(&mut s, &task);
+            s.jobs[id - 1].talk = true;
+            fs::write(s.jobs[id - 1].dir.join("reply.md"), reply).unwrap();
+        }
+        let (inline, _, _) = s.record_within(&s.lane(agent, 4), 0, 6_000);
+        assert!(inline.contains("#2 to #2") && inline.contains("use the flat schema"));
+        assert!(inline.contains("END-OF-LATEST-REPLY"));
+        assert!(inline.len() <= 6_000);
     }
 }
