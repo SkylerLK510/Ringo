@@ -137,13 +137,16 @@ fn clean_line(raw: &str) -> String {
 }
 
 /// The headlines in reasoning text: lines that are wholly bold (`**Planning the fix**`, how Codex's summaries and
-/// Claude's open each step) or a markdown heading.
+/// Claude's open each step) or a markdown ATX heading (`#`..`######` followed by whitespace).
 fn headlines(buf: &str) -> Vec<String> {
     buf.lines()
         .map(str::trim)
         .filter(|l| {
-            (l.len() > 4 && l.starts_with("**") && l.ends_with("**") && !l[2..l.len() - 2].contains("**"))
-                || l.starts_with('#')
+            let bold = l.len() > 4 && l.starts_with("**") && l.ends_with("**") && !l[2..l.len() - 2].contains("**");
+            let hashes = l.bytes().take_while(|&b| b == b'#').count();
+            let heading =
+                (1..=6).contains(&hashes) && l.as_bytes().get(hashes).is_some_and(|b| b.is_ascii_whitespace());
+            bold || heading
         })
         .map(clean_line)
         .filter(|l| !l.is_empty())
@@ -539,13 +542,17 @@ impl Parser {
         notes
     }
 
-    /// What the stream left unsaid when it ended: a Codex turn that failed or was stopped before turn/completed still
-    /// used what its last usage update says.
+    /// What the stream left unsaid when it ended: any open thinking block still belongs in the transcript, and a
+    /// Codex turn that failed or was stopped before turn/completed still used what its last usage update says.
     pub fn leftover(&mut self) -> Vec<Note> {
-        match self.style == Style::Codex && !self.codex.counted && self.codex.usage.is_object() {
-            true => vec![self.codex_tokens()],
-            false => Vec::new(),
+        let mut notes = Vec::new();
+        if let Some(thought) = self.end_thinking() {
+            notes.push(thought);
         }
+        if self.style == Style::Codex && !self.codex.counted && self.codex.usage.is_object() {
+            notes.push(self.codex_tokens());
+        }
+        notes
     }
 
     /// Ok when the turn completed with a reply; the reason otherwise.
@@ -599,4 +606,47 @@ pub fn is_unresumable_session_error(text: &str) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod thinking_edge_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn headlines_require_atx_heading_whitespace_and_depth() {
+        let buf = "\
+#150 is failing
+#tag without space
+####### seven hashes
+# First heading
+###### Sixth heading
+**Bold step**
+";
+        assert_eq!(headlines(buf), vec!["First heading", "Sixth heading", "Bold step"]);
+    }
+
+    #[test]
+    fn leftover_flushes_open_thinking_block_once() {
+        let t0 = Instant::now();
+        let mut p = Parser::new(Style::Claude);
+        p.clock = Clock { mono: t0, unix: 1_000 };
+        let _ = p.begin_thinking();
+        p.clock = Clock {
+            mono: t0 + Duration::from_secs(4),
+            unix: 1_004,
+        };
+        let _ = p.more_thinking("**Inspecting parser**\nchecking leftover", Some(250));
+
+        let notes = p.leftover();
+        assert_eq!(
+            notes,
+            vec![Note::Thought(Thought {
+                secs: 4,
+                tokens: 250,
+                summary: "Inspecting parser".into(),
+            })]
+        );
+        assert!(p.leftover().is_empty(), "flushed once");
+    }
 }
