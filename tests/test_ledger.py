@@ -61,7 +61,8 @@ class ReportTest(unittest.TestCase):
         job = self.d / name
         (job / 'trace').mkdir(parents=True)
         (job / 'trace' / 'trace.jsonl').write_text(lines(
-            {'step': 'a', 'attempt': 1, 'backend': 'claude', 'model': 'claude-opus-5-5', 'status': 'ok', 'usage': {'input': 1000, 'cache_read': 10000, 'cache_write': 2000, 'output': 500, 'surface': 'cli:claude'}},
+            {'step': 'a', 'attempt': 1, 'backend': 'claude@opus', 'model': 'opus', 'status': 'ok',  # an alias; Claude reports the id
+             'usage': {'input': 1000, 'cache_read': 10000, 'cache_write': 2000, 'output': 500, 'surface': 'cli:claude', 'models': ['claude-opus-5-5']}},
             {'step': 'b', 'attempt': 1, 'backend': 'codex-chatgpt@gpt-6-luna', 'model': 'gpt-6-luna', 'status': 'ok', 'usage': SOL},
             {'step': 'c', 'attempt': 1, 'backend': 'claude', 'status': 'started'}), encoding='utf-8')
         return str(job)

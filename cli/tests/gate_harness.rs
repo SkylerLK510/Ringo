@@ -194,6 +194,8 @@ def pure(fn, a):
         return harness.billing(a[0])
     if fn == 'weigh':
         return list(harness.weigh(a[0], a[1], a[2]))
+    if fn == 'claude_id':
+        return harness.claude_id(a[0])
     if fn == 'weights_table':
         return harness.weights_table()
     if fn == 'stop_reason':
@@ -1027,6 +1029,16 @@ fn claude_usage_matches_python() {
 // ---------------------------------------------------------------------------------------------------------------
 // Run: scripted sequences of attempts, budget refusals and failures
 
+// Claude usages that report the models that ran (modelUsage keys): one, aliases of one, several, and junk entries.
+const REPORTED: &[&str] = &[
+    r#"{"input": 3, "cache_write": 7, "cache_read": 90, "output": 4, "models": ["claude-sonnet-5-5"]}"#,
+    r#"{"input": 3, "cache_write": 7, "cache_read": 90, "output": 4, "models": ["claude-opus-5-5", "claude-opus-5-5[1m]"]}"#,
+    r#"{"input": 3, "cache_write": 7, "cache_read": 90, "output": 4, "models": ["claude-opus-5-5[1m]", "claude-haiku-5-5-20260101"]}"#,
+    r#"{"input": 3, "cache_write": 7, "cache_read": 90, "output": 4, "models": ["claude-opus-4-8", "claude-sonnet-5-5", "claude-sonnet-4-6"]}"#,
+    r#"{"input": 3, "cache_write": 7, "cache_read": 90, "output": 4, "models": [5, "", "[1m]", null, "claude-fable-5"]}"#,
+    r#"{"input": 3, "cache_write": 7, "cache_read": 90, "output": 4, "models": "claude-opus-5-5"}"#,
+    r#"{"input": 3, "cache_write": 7, "cache_read": 90, "output": 4, "models": []}"#,
+];
 const USAGES: &[&str] = &[
     r#"{"input": 2, "cache_write": 100, "cache_read": 0, "output": 10, "cost_usd": 0.01}"#,
     r#"{"input": 3, "cache_write": 7, "cache_read": 90, "output": 4, "cost_usd": 0.02, "models": ["claude-x"]}"#,
@@ -1499,6 +1511,8 @@ fn weighted_cases(base: &Path) -> Vec<Value> {
         Some("\"claude-fable-5-2\""),
         Some("\"claude-haiku-5-5\""),
         Some("\"claude-x\""),
+        Some("\"sonnet\""),
+        Some("\"claude-opus-4-7\""),
         Some("\"\""),
     ];
     let mut cases = vec![];
@@ -1534,6 +1548,9 @@ fn weighted_cases(base: &Path) -> Vec<Value> {
     // fixed cases: one unit, two units, unknown Codex and Claude models, Claude tiers, no backend, and a sum past the limit
     let u = r#"{"input": 1000000, "cache_write": 0, "cache_read": 2000000, "output": 100000}"#;
     let cu = r#"{"input": 1000, "cache_write": 2000, "cache_read": 10000, "output": 500}"#;
+    let cs =
+        r#"{"input": 1000, "cache_write": 2000, "cache_read": 10000, "output": 500, "models": ["claude-sonnet-5-5"]}"#;
+    let cm = r#"{"input": 1000, "cache_write": 2000, "cache_read": 10000, "output": 500, "models": ["claude-haiku-5-5", "claude-opus-5-5[1m]"]}"#;
     let huge = r#"{"input": 850705917302346158658436518579420529, "cache_write": 0, "cache_read": 0, "output": 0}"#;
     let rec = |backend: &str, model: &str, usage: &str, n: u32| {
         format!(
@@ -1557,6 +1574,10 @@ fn weighted_cases(base: &Path) -> Vec<Value> {
         format!(r#"[{{"op": "new", "trace": "t"}}, {}, {{"op": "summary"}}]"#, rec("\"claude\"", ", \"model\": \"claude-opus-5-5\"", cu, 1)),
         format!(r#"[{{"op": "new", "trace": "t"}}, {}, {{"op": "summary"}}]"#, rec("\"claude\"", ", \"model\": \"claude-fable-5-2\"", cu, 1)),
         format!(r#"[{{"op": "new", "trace": "t"}}, {}, {{"op": "summary"}}]"#, rec("\"claude\"", ", \"model\": \"claude-haiku-5-5\"", cu, 1)),
+        // the alias Ringo asked for, priced on the model Claude reports; several models, picked by the alias or unknown
+        format!(r#"[{{"op": "new", "trace": "t"}}, {}, {}, {{"op": "summary"}}]"#,
+                rec("\"claude\"", ", \"model\": \"sonnet\"", cs, 1), rec("\"claude\"", ", \"model\": \"opus\"", cm, 2)),
+        format!(r#"[{{"op": "new", "trace": "t"}}, {}, {{"op": "summary"}}]"#, rec("\"claude\"", ", \"model\": \"sonnet\"", cm, 1)),
     ].iter().enumerate() {
         cases.push(v(&format!(r#"{{"base": {}, "ops": {ops}}}"#, pyjson::quote(&base.join(format!("wf{i}")).to_string_lossy()))));
     }
@@ -1586,6 +1607,8 @@ fn weighted_summary_and_tags_match_python() {
         r#""unknown_models": ["(not named)""#,
         r#""unknown_models": ["gpt-7""#,
         r#""unknown_models": ["(not named)", "claude-x"]"#,
+        r#""unknown_models": ["claude-haiku-5-5 + claude-opus-5-5"]"#,
+        r#""value": 16000.0"#,
         r#""value": 80.0"#,
         r#""value": 4.25"#,
         r#""value": 8000.0"#,
@@ -1930,6 +1953,7 @@ fn rust_pure(fn_name: &str, a: &Value, roots: &[PathBuf]) -> Value {
                 unknown
             ]))
         }
+        "claude_id" => Ok(json!(h::claude_id(s(0)))),
         "weights_table" => Ok(h::weights_table()),
         "stop_reason" => {
             let exc = match s(0) {
@@ -2186,15 +2210,44 @@ fn small_helpers_match_python() {
             "\"claude-fable-5-2\"",
             "\"claude-haiku-5-5\"",
             "\"claude-x\"",
+            "\"claude-opus-4-8\"",
+            "\"claude-mythos-5\"",
+            "\"claude-opus-5-5[1m]\"",
+            "\"claude-sonnet-4-5-20250929\"",
+            "\"sonnet\"",
+            "\"opus\"",
+            "\"opus[1m]\"",
             "\"\"",
             "5",
         ] {
-            for usage in USAGES.iter().chain([&counts, &huge, &edge, &sums]) {
+            for usage in USAGES
+                .iter()
+                .chain([&counts, &huge, &edge, &sums])
+                .chain(REPORTED.iter())
+            {
                 cases.push(json!(["weigh", [surface, v(model), v(usage)]]));
             }
         }
     }
     cases.push(json!(["weights_table", []]));
+    for id in [
+        "",
+        "claude-opus-4-6[1m]",
+        "claude-opus-4-5-20251101",
+        "claude-sonnet-4-5-20250929[1m]",
+        "claude-x[1m]-20250929",
+        "[1m]",
+        "-12345678",
+        "a-12345678",
+        "x-1234567",
+        "x-1234567a",
+        "x-\u{661}\u{662}\u{663}\u{664}\u{665}\u{666}\u{667}\u{668}",
+        "\u{e9}\u{4e2d}-20250101",
+        "opus]",
+        "a[b]c]",
+    ] {
+        cases.push(json!(["claude_id", [id]]));
+    }
     for cls in ["Stopped", "TimeoutExpired", "JudgeError", "ValueError"] {
         for limit in ["null", "true", "false", "1", "0", "\"\""] {
             for watched in [true, false] {

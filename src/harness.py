@@ -272,9 +272,13 @@ CLAUDE_WEIGHTS = {  # fortieths of uncached input: 1 / (0.05|0.025|0.10) / 2.0 /
     'claude-fable-5-2': {'input': 40, 'cache_read': 1, 'cache_write': 80, 'output': 200},
     'claude-mythos-5-1': {'input': 40, 'cache_read': 1, 'cache_write': 80, 'output': 200},
     'claude-mythos-5-2': {'input': 40, 'cache_read': 1, 'cache_write': 80, 'output': 200},
+    'claude-fable-5': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
+    'claude-mythos-5': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
     'claude-opus-5': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
     'claude-sonnet-5': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
     'claude-haiku-5-5': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
+    'claude-opus-4-8': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
+    'claude-opus-4-7': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
     'claude-opus-4-6': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
     'claude-sonnet-4-6': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
     'claude-opus-4-5': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
@@ -306,16 +310,45 @@ def billing(backend):
     return 'unknown'  # the `codex` preset keeps API keys if set; claude:/codex:/plain commands are the person's own
 
 
+def claude_id(name):
+    """A Claude model id without a context suffix ('claude-opus-4-6[1m]') or snapshot date ('claude-opus-4-5-20251101')."""
+    if name.endswith(']') and '[' in name:
+        name = name[:name.rindex('[')]
+    if len(name) > 9 and name[-9] == '-' and all(c in '0123456789' for c in name[-8:]):
+        name = name[:-9]
+    return name
+
+
+def claude_priced(model, usage):
+    """The Claude model a call is priced on: the one Claude reports running (usage 'models', from its modelUsage) over
+    the name Ringo asked for, which is often an alias ('sonnet'). When several models ran, the one the asked name
+    picks out: the same id, or the one alias family ('sonnet' picks claude-sonnet-*). Otherwise a ' + '-joined name
+    that no table holds, so the call stays unknown. '(not named)' when nothing names a model."""
+    named = claude_id(model) if isinstance(model, str) else ''
+    models = usage.get('models') if isinstance(usage, dict) else None
+    reported = sorted({claude_id(m) for m in models if isinstance(m, str)} - {''}) if isinstance(models, list) else []
+    if len(reported) == 1:
+        return reported[0]
+    if reported:
+        if named in reported:
+            return named
+        family = [r for r in reported if r.startswith(f'claude-{named}-')] if named and '-' not in named else []
+        return family[0] if len(family) == 1 else ' + '.join(reported)
+    return named or '(not named)'
+
+
 def weigh(where, model, usage):
     """(unit or None for a surface without weights, integer units or None when unknown, unknown-model label or None)."""
     if where == 'cli:claude':
-        unit, table = 'claude_weighted_tokens', CLAUDE_WEIGHTS
+        unit, name = 'claude_weighted_tokens', claude_priced(model, usage)
+        rates = CLAUDE_WEIGHTS.get(name)
+        unknown = None if rates else name
     elif where == 'cli:codex':
-        unit, table = 'codex_credits', CODEX_CREDITS
+        unit = 'codex_credits'
+        rates = CODEX_CREDITS.get(model) if isinstance(model, str) else None
+        unknown = None if rates else (model if isinstance(model, str) and model else '(not named)')
     else:
         return None, None, None
-    rates = table.get(model) if isinstance(model, str) else None
-    unknown = None if rates else (model if isinstance(model, str) and model else '(not named)')
     if rates is None or not isinstance(usage, dict) or not all(type(usage.get(k)) is int and usage[k] >= 0 for k in WEIGHT_KEYS):
         return unit, None, unknown
     units = sum(rates[k] * usage[k] for k in WEIGHT_KEYS)

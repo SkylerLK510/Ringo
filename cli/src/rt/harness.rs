@@ -52,16 +52,20 @@ pub const WEIGHT_UNITS: [(&str, i128); 2] = [("codex_credits", 4_000_000), ("cla
 pub const CODEX_CREDITS: [(&str, [i128; 4]); 2] =
     [("gpt-6.1-sol", [200, 10, 200, 1000]), ("gpt-6-luna", [10, 1, 10, 50])];
 /// Fortieths of uncached input: 1 / (0.05|0.025|0.10) / 2.0 / 5.
-pub const CLAUDE_WEIGHTS: [(&str, [i128; 4]); 14] = [
+pub const CLAUDE_WEIGHTS: [(&str, [i128; 4]); 18] = [
     ("claude-opus-5-5", [40, 2, 80, 200]),
     ("claude-sonnet-5-5", [40, 2, 80, 200]),
     ("claude-fable-5-1", [40, 1, 80, 200]),
     ("claude-fable-5-2", [40, 1, 80, 200]),
     ("claude-mythos-5-1", [40, 1, 80, 200]),
     ("claude-mythos-5-2", [40, 1, 80, 200]),
+    ("claude-fable-5", [40, 4, 80, 200]),
+    ("claude-mythos-5", [40, 4, 80, 200]),
     ("claude-opus-5", [40, 4, 80, 200]),
     ("claude-sonnet-5", [40, 4, 80, 200]),
     ("claude-haiku-5-5", [40, 4, 80, 200]),
+    ("claude-opus-4-8", [40, 4, 80, 200]),
+    ("claude-opus-4-7", [40, 4, 80, 200]),
     ("claude-opus-4-6", [40, 4, 80, 200]),
     ("claude-sonnet-4-6", [40, 4, 80, 200]),
     ("claude-opus-4-5", [40, 4, 80, 200]),
@@ -97,26 +101,94 @@ pub fn billing(backend: &str) -> &'static str {
     }
 }
 
+/// A Claude model id without a context suffix ("claude-opus-4-6[1m]") or snapshot date ("claude-opus-4-5-20251101").
+pub fn claude_id(name: &str) -> String {
+    let mut s: Vec<char> = name.chars().collect();
+    if s.last() == Some(&']') {
+        if let Some(i) = s.iter().rposition(|c| *c == '[') {
+            s.truncate(i);
+        }
+    }
+    let n = s.len();
+    if n > 9 && s[n - 9] == '-' && s[n - 8..].iter().all(|c| c.is_ascii_digit()) {
+        s.truncate(n - 9);
+    }
+    s.into_iter().collect()
+}
+
+/// The Claude model a call is priced on, as harness.py claude_priced: the one Claude reports running (usage "models")
+/// over the asked name; among several, the one the asked name picks out (same id, or the one alias family); otherwise
+/// a " + "-joined name no table holds; "(not named)" when nothing names a model.
+pub fn claude_priced(model: Option<&Value>, usage: Option<&Value>) -> String {
+    let named = match model {
+        Some(Value::String(s)) => claude_id(s),
+        _ => String::new(),
+    };
+    let reported: Vec<String> = match usage {
+        Some(Value::Object(m)) => match m.get("models") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| v.as_str().map(claude_id))
+                .filter(|id| !id.is_empty())
+                .collect::<std::collections::BTreeSet<String>>()
+                .into_iter()
+                .collect(),
+            _ => vec![],
+        },
+        _ => vec![],
+    };
+    if reported.len() == 1 {
+        return reported[0].clone();
+    }
+    if !reported.is_empty() {
+        if reported.contains(&named) {
+            return named;
+        }
+        let family: Vec<&String> = if !named.is_empty() && !named.contains('-') {
+            let prefix = format!("claude-{named}-");
+            reported.iter().filter(|r| r.starts_with(&prefix)).collect()
+        } else {
+            vec![]
+        };
+        return if family.len() == 1 {
+            family[0].clone()
+        } else {
+            reported.join(" + ")
+        };
+    }
+    if named.is_empty() { "(not named)".into() } else { named }
+}
+
 /// (unit or None for a surface without weights, integer units or None when unknown, unknown-model label or None).
 pub fn weigh(
     surface: &str,
     model: Option<&Value>,
     usage: Option<&Value>,
 ) -> (Option<&'static str>, Option<i128>, Option<String>) {
-    let (unit, table): (&'static str, &[(&str, [i128; 4])]) = match surface {
-        "cli:claude" => ("claude_weighted_tokens", &CLAUDE_WEIGHTS),
-        "cli:codex" => ("codex_credits", &CODEX_CREDITS),
+    let (unit, rates, unknown): (&'static str, Option<[i128; 4]>, Option<String>) = match surface {
+        "cli:claude" => {
+            let name = claude_priced(model, usage);
+            let rates = CLAUDE_WEIGHTS.iter().find(|(m, _)| *m == name).map(|(_, r)| *r);
+            (
+                "claude_weighted_tokens",
+                rates,
+                if rates.is_some() { None } else { Some(name) },
+            )
+        }
+        "cli:codex" => {
+            let name = match model {
+                Some(Value::String(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            let rates = name.and_then(|n| CODEX_CREDITS.iter().find(|(m, _)| *m == n).map(|(_, r)| *r));
+            let unknown = if rates.is_some() {
+                None
+            } else {
+                Some(name.filter(|n| !n.is_empty()).unwrap_or("(not named)").to_string())
+            };
+            ("codex_credits", rates, unknown)
+        }
         _ => return (None, None, None),
-    };
-    let name = match model {
-        Some(Value::String(s)) => Some(s.as_str()),
-        _ => None,
-    };
-    let rates = name.and_then(|n| table.iter().find(|(m, _)| *m == n).map(|(_, r)| *r));
-    let unknown = if rates.is_some() {
-        None
-    } else {
-        Some(name.filter(|n| !n.is_empty()).unwrap_or("(not named)").to_string())
     };
     let counts = match usage {
         Some(Value::Object(m)) => {

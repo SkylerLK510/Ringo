@@ -979,6 +979,31 @@ class WeightedUsageTest(unittest.TestCase):
         w = self.run_of(('claude', usage, 'claude-haiku-5-5'))
         self.assertEqual((w['unit'], w['value']), ('claude_weighted_tokens', 8500.0))  # 1000 + 1000 + 4000 + 2500
 
+    def test_claude_is_priced_on_the_model_it_reports(self):
+        usage = {'input': 1000, 'cache_read': 10000, 'cache_write': 2000, 'output': 500}
+        def reported(*models):
+            return {**usage, 'models': list(models)}
+        w = self.run_of(('claude', reported('claude-sonnet-5-5'), 'sonnet'))  # the default preset asks for an alias
+        self.assertEqual((w['value'], w['unknown_models']), (8000.0, []))
+        w = self.run_of(('claude', reported('claude-opus-4-8', 'claude-haiku-5-5'), 'opus'))  # the alias picks the main one
+        self.assertEqual((w['value'], w['unknown_models']), (8500.0, []))
+        w = self.run_of(('claude', reported('claude-opus-5-5', 'claude-haiku-5-5'), 'sonnet'))
+        self.assertEqual((w['value'], w['unknown_models']), (None, ['claude-haiku-5-5 + claude-opus-5-5']))
+        w = self.run_of(('claude', reported('claude-fable-5-2'), 'claude-opus-5-5'))  # what ran wins over what was asked
+        self.assertEqual(w['value'], 7750.0)
+        w = self.run_of(('claude', usage, 'claude-opus-5-5[1m]'), ('claude', usage, 'claude-sonnet-4-5-20250929'))
+        self.assertEqual((w['value'], w['unknown_models']), (16500.0, []))
+        w = self.run_of(('claude', usage, 'sonnet'))  # an alias with nothing reported stays unknown, never guessed
+        self.assertEqual((w['value'], w['unknown_models']), (None, ['sonnet']))
+        for model in ('claude-opus-4-8', 'claude-opus-4-7', 'claude-fable-5', 'claude-mythos-5'):
+            self.assertEqual(self.run_of(('claude', usage, model))['value'], 8500.0, model)
+
+    def test_claude_id_drops_context_suffix_and_snapshot_date(self):
+        for given, want in (('claude-opus-4-6[1m]', 'claude-opus-4-6'), ('claude-opus-4-5-20251101', 'claude-opus-4-5'),
+                            ('claude-sonnet-4-5-20250929[1m]', 'claude-sonnet-4-5'), ('opus', 'opus'),
+                            ('x-1234567', 'x-1234567'), ('x-\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668', 'x-\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668')):
+            self.assertEqual(harness.claude_id(given), want)
+
     def test_unknown_codex_model_is_null_and_named(self):
         w = self.run_of(('codex', self.SOL, None))
         self.assertEqual((w['value'], w['unknown_models']), (None, ['(not named)']))
