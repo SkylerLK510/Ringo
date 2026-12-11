@@ -81,6 +81,11 @@ const RECORD_BYTES: usize = 60_000;
 const ANCHOR_BYTES: usize = 2_048;
 /// The most of the owner's first message the inline record pins at its top when a long session leaves turn #1 out.
 const OWNER_PIN_BYTES: usize = 2_000;
+/// When a long session leaves turns out, the owner's words in them stay inline (a correction in a middle turn is
+/// what the next agent most needs): each to OWNER_WORDS_CHARS, newest first, in at most a fifth of the record and
+/// OWNER_WORDS_BYTES. Codex CLI keeps prior user messages the same way when it compacts (20k tokens, newest first).
+const OWNER_WORDS_CHARS: usize = 1_000;
+const OWNER_WORDS_BYTES: usize = 12_000;
 /// Files a job remembers it read (the working set the record names), the oldest dropped.
 const READ_FILES: usize = 200;
 /// The inline record's one line of files read: at most this many paths and bytes (the rest are in the whole record).
@@ -6923,7 +6928,13 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        assert!(inline.contains(&format!("#{}", k + 1)) && !inline.contains(&format!("#{k} · the owner")));
+        // #k is left out: its owner words stay (in the block after the notice), its reply does not
+        let k_turn = format!("#{k} · the owner to codex: turn-{}: {}\n", k - 1, "界".repeat(700));
+        assert!(inline.contains(&format!("#{}", k + 1)) && !inline.contains(&format!("{k_turn}codex:")));
+        assert!(
+            inline.contains(&k_turn),
+            "the newest left-out turn's owner words are kept"
+        );
         assert!(
             inline.contains(&format!(", {} earlier turns", k - 1)),
             "the count is #2..=#k: {}",
@@ -6931,6 +6942,114 @@ mod tests {
         );
         assert!(inline.contains("turn-59:"));
         assert!(whole.contains(&"x".repeat(5000)), "the whole record keeps all of it");
+    }
+
+    #[test]
+    fn an_owner_correction_in_a_left_out_turn_stays_in_the_inline_record_word_for_word() {
+        let mut s = record_session();
+        let agent = Agent::from_name("codex").unwrap();
+        let correction = "actually, don't use the CORRECTION-SQLITE store; keep everything in plain JSON files";
+        for n in 1..=40 {
+            let task = if n == 5 {
+                correction.to_string()
+            } else {
+                format!("task {n}")
+            };
+            let id = record_turn(&mut s, &task);
+            s.jobs[id - 1].talk = true;
+            fs::write(
+                s.jobs[id - 1].dir.join("reply.md"),
+                format!("REPLY-{n} {}", "r".repeat(3000)),
+            )
+            .unwrap();
+        }
+        let (inline, whole) = s.fresh_record(agent, &s.lane(agent, s.jobs.len() + 1), 0);
+        assert!(inline.len() <= RECORD_BYTES, "{} bytes", inline.len());
+        assert!(inline.contains("earlier turns, are in the whole record"));
+        assert!(
+            !inline.contains("REPLY-5 ") && whole.contains("REPLY-5 "),
+            "turn #5 itself is left out"
+        );
+        assert!(
+            inline.contains(&format!("#5 · the owner to codex: {correction}\n")),
+            "{inline}"
+        );
+        assert!(inline.contains("REPLY-40 "));
+    }
+
+    #[test]
+    fn owner_words_over_their_budget_keep_the_newest_left_out_turns_and_the_record_its_bound() {
+        let mut s = record_session();
+        let agent = Agent::from_name("codex").unwrap();
+        let said = |n: usize| format!("WORDS-{n}-START {}", "w".repeat(1500));
+        for n in 1..=60 {
+            let id = record_turn(&mut s, &said(n));
+            s.jobs[id - 1].talk = true;
+            fs::write(s.jobs[id - 1].dir.join("reply.md"), "r".repeat(3000)).unwrap();
+        }
+        let lane = s.lane(agent, s.jobs.len() + 1);
+        for limit in [3_840, 8_000, 20_000, RECORD_BYTES] {
+            for cap in [0, RECORD_BYTES] {
+                let (inline, _, complete) = s.record_within(&lane, cap, limit);
+                assert!(
+                    inline.len() <= limit,
+                    "limit {limit}, cap {cap}: {} bytes",
+                    inline.len()
+                );
+                assert!(!complete);
+            }
+        }
+        let (inline, _, _) = s.record_within(&lane, 0, RECORD_BYTES);
+        let k: usize = inline
+            .split("(#2 to #")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .and_then(|k| k.parse().ok())
+            .expect("a notice naming #2 to #k");
+        // each kept message is cut to its bound, marked as cut
+        let cut_line = |n: usize| {
+            let words: String = said(n).chars().take(OWNER_WORDS_CHARS).collect();
+            format!("#{n} · the owner to codex: {words}… (cut; the whole is in the record)\n")
+        };
+        assert!(
+            inline.contains(&cut_line(k)) && inline.contains(&cut_line(k - 1)),
+            "{inline}"
+        );
+        assert!(
+            !inline.contains("WORDS-2-START"),
+            "the oldest left-out turn's words are dropped first"
+        );
+        assert!(
+            inline.find(&cut_line(k - 1)) < inline.find(&cut_line(k)),
+            "told oldest first"
+        );
+    }
+
+    #[test]
+    fn a_big_diff_leaves_the_files_read_line_its_room() {
+        let mut s = record_session();
+        let agent = Agent::from_name("codex").unwrap();
+        for n in 1..=9 {
+            let id = record_turn(&mut s, &format!("task {n}"));
+            s.jobs[id - 1].talk = true;
+            s.jobs[id - 1].read = vec![format!("src/read-{n}.rs")];
+            fs::write(s.jobs[id - 1].dir.join("reply.md"), "r".repeat(5000)).unwrap();
+        }
+        fs::write(s.repo.join("x.txt"), "old\n").unwrap();
+        git(&s.repo, &["add", "-A"]).unwrap();
+        let before = git(&s.repo, &["write-tree"]).unwrap();
+        fs::write(s.repo.join("x.txt"), "new line\n".repeat(20_000)).unwrap();
+        git(&s.repo, &["add", "-A"]).unwrap();
+        let after = git(&s.repo, &["write-tree"]).unwrap();
+        (s.jobs[8].before, s.jobs[8].after, s.jobs[8].changed) = (Some(before), Some(after), vec!["x.txt".into()]);
+        let (inline, whole, complete) = s.record_full(&s.lane(agent, 10), 0);
+        assert!(inline.len() <= RECORD_BYTES, "{} bytes", inline.len());
+        assert!(!inline.contains("earlier turns"), "every turn is kept");
+        let read = inline.find(READ_LINE_PREFIX).expect("the files-read line is there");
+        let diff = inline.find("The change these turns made").expect("so is the diff, cut");
+        assert!(read < diff);
+        assert!(inline.contains("src/read-9.rs") && inline.contains("src/read-1.rs"));
+        assert!(whole.contains(&"+new line\n".repeat(20_000)) && !complete);
     }
 
     #[test]
@@ -9266,7 +9385,7 @@ mod tests {
         assert!(whole.contains("✗ $ cargo test · exit 101"), "{whole}");
 
         // Under a tighter budget that omits middle turns, <coverage_index> lists omitted turn metadata.
-        let (tight, _, _) = s.record_within(&lane, 0, 8_150);
+        let (tight, _, _) = s.record_within(&lane, 0, 8_000);
         assert!(tight.contains("earlier turns, are in the whole record"), "{tight}");
         assert!(tight.contains("<coverage_index "), "{tight}");
     }

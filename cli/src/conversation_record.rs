@@ -795,11 +795,46 @@ impl Session {
                 None => upto(step, STEP_CHARS),
             }
         };
+        let who = |j: &Job| match j.kind {
+            Kind::Agent { agent, .. } => agent.name(),
+            Kind::Ringo { .. } => "ringo",
+        };
+        // a question another agent put through Ringo is not the owner's words
+        let asker = |j: &Job| {
+            j.asked_by
+                .as_ref()
+                .and_then(|(by, _)| match self.jobs.get(by.checked_sub(1)?)?.kind {
+                    Kind::Agent { agent, .. } => Some(agent.name()),
+                    Kind::Ringo { .. } => None,
+                })
+        };
+        // The owner's words in left-out turns, newest first into `room` bytes, told oldest first. A relayed question
+        // is not the owner's, so it is not here (the coverage index still names its turn).
+        let owner_words = |omitted: &[&Job], room: usize| {
+            let head = "The owner's words in those turns, exact (newest kept when cut):\n";
+            let mut used = head.len();
+            let mut lines = Vec::new();
+            for j in omitted.iter().rev().filter(|j| asker(j).is_none()) {
+                let line = format!(
+                    "#{} · the owner to {}: {}\n",
+                    j.id,
+                    who(j),
+                    cut(j.title_full.trim(), OWNER_WORDS_CHARS)
+                );
+                if used + line.len() > room {
+                    break;
+                }
+                used += line.len();
+                lines.push(line);
+            }
+            lines.reverse();
+            match lines.is_empty() {
+                true => String::new(),
+                false => format!("{head}{}", lines.concat()),
+            }
+        };
         let render = |j: &Job, whole: bool, full: bool| {
-            let who = match j.kind {
-                Kind::Agent { agent, .. } => agent.name(),
-                Kind::Ringo { .. } => "ringo",
-            };
+            let who = who(j);
             let said = j.title_full.trim();
             let owner = if full {
                 said.to_string()
@@ -807,15 +842,7 @@ impl Session {
                 // In a tight record, leave room for the reply even if the request is long or multibyte.
                 record_head(&cut(said, 4000), limit / 4)
             };
-            // a question another agent put through Ringo is not the owner's words
-            let asker = j
-                .asked_by
-                .as_ref()
-                .and_then(|(by, _)| match self.jobs.get(by.checked_sub(1)?)?.kind {
-                    Kind::Agent { agent, .. } => Some(agent.name()),
-                    Kind::Ringo { .. } => None,
-                });
-            let mut part = match asker {
+            let mut part = match asker(j) {
                 Some(asker) => format!("#{} · {asker} asked {who} (relayed by Ringo): {owner}\n", j.id),
                 None => format!("#{} · the owner to {who}: {owner}\n", j.id),
             };
@@ -915,9 +942,10 @@ impl Session {
         };
         let is_whole = |i: usize, j: &Job| i + 1 == turns.len() || j.talk || j.asked_by.is_some();
         // Fill the inline record newest first within `limit`. With `pinned` the first turn is not a candidate (its
-        // owner words are pinned by the caller), so the omission notice names #2 to #k. Returns the pieces, the turn
-        // each renders (None: a notice), the bytes used, and whether a turn was left out.
-        let fill = |limit: usize, pinned: bool| {
+        // owner words are pinned by the caller), so the omission notice names #2 to #k and is followed by the owner's
+        // words in those turns, in `words` bytes past `limit`. Returns the pieces, the turn each renders (None: a
+        // notice), and whether a turn was left out.
+        let fill = |limit: usize, pinned: bool, words: usize| {
             let mut kept: Vec<String> = Vec::new();
             let mut kept_turn: Vec<Option<usize>> = Vec::new();
             let mut used = 0;
@@ -941,10 +969,8 @@ impl Session {
                     let omitted_ids: Vec<usize> = turns[first_idx..=i].iter().map(|t| t.id).collect();
                     let index_budget = limit.saturating_sub(used + omitted.len() + 1).min(limit / 5).min(4_000);
                     let cov_index = self.trace.render_coverage_index(&omitted_ids, index_budget);
-                    if !cov_index.is_empty() {
-                        omitted.push_str(&cov_index);
-                    }
-                    used += omitted.len() + 1;
+                    omitted.push_str(&owner_words(&turns[first_idx..=i], words));
+                    omitted.push_str(&cov_index);
                     kept.push(omitted);
                     kept_turn.push(None);
                     left_out = true;
@@ -954,66 +980,44 @@ impl Session {
                 kept.push(part);
                 kept_turn.push(Some(i));
             }
-            (kept, kept_turn, used, left_out)
+            (kept, kept_turn, left_out)
         };
-        let (mut kept, mut kept_turn, mut used, left_out) = fill(limit.saturating_sub(128), false);
+        let (mut kept, mut kept_turn, left_out) = fill(limit.saturating_sub(128), false, 0);
         if left_out && turns.len() > 1 {
             // The first turn is the owner's original request and the newest-first fill leaves it out first, so a long
             // session lost the very words everything after it builds on. Pin those words (to OWNER_PIN_BYTES) at the
             // top and fill the rest in what is left. A session that fits whole never gets here, so it is unchanged.
-            let who = match turns[0].kind {
-                Kind::Agent { agent, .. } => agent.name(),
-                Kind::Ringo { .. } => "ringo",
-            };
             let words = record_head(
                 &format!(
-                    "#{} · the owner to {who}: {}\n",
+                    "#{} · the owner to {}: {}\n",
                     turns[0].id,
+                    who(turns[0]),
                     turns[0].title_full.trim()
                 ),
                 OWNER_PIN_BYTES,
             );
             let pin = format!("{words}(the rest of #{} is in the whole record)\n", turns[0].id);
-            let (mut k, mut kt, u, _) = fill(limit.saturating_sub(128).saturating_sub(pin.len() + 1), true);
+            // The owner's words in the turns this fill left out (after #1) keep room of their own, never more than
+            // they take; a refill that leaves out more gives the newer ones that room first.
+            let oldest_kept = kept_turn.iter().flatten().min().copied().unwrap_or(1);
+            let room = owner_words(&turns[1..oldest_kept], usize::MAX)
+                .len()
+                .min(limit / 5)
+                .min(OWNER_WORDS_BYTES);
+            let (mut k, mut kt, _) = fill(
+                limit.saturating_sub(128).saturating_sub(pin.len() + 1 + room),
+                true,
+                room,
+            );
             k.push(pin.clone());
             kt.push(None);
-            used = u + pin.len() + 1;
             kept = k;
             kept_turn = kt;
         }
         kept.reverse();
         kept_turn.reverse();
-        let mut whole: Vec<String> = turns.iter().map(|j| render(j, true, true)).collect();
-        let mut diff_cut = false;
-        // The change the turns made: from before the first to after the one that ended last (agents work side by
-        // side, so that need not be the last in the list), in their files only.
-        // ceiling: a file one of these turns changed that a turn left out of them (its agent's own) changed too
-        // shows that turn's lines as well.
-        let files: BTreeSet<&str> = turns
-            .iter()
-            .flat_map(|j| j.changed.iter().map(String::as_str))
-            .collect();
-        let first = turns.iter().find_map(|j| j.before.as_deref());
-        let last = turns
-            .iter()
-            .filter(|j| j.after.is_some())
-            .max_by_key(|j| j.started + j.age())
-            .and_then(|j| j.after.as_deref());
-        if let (Some(first), Some(last), false) = (first, last, files.is_empty()) {
-            let mut args = vec!["diff", first, last, "--"];
-            args.extend(&files);
-            if let Ok(diff) = run_git(self.folder(), &args).map(|d| String::from_utf8_lossy(&d).into_owned()) {
-                let label = "The change these turns made, as git shows it:\n";
-                let room = limit.saturating_sub(used + label.len() + 1).min(16_000);
-                let shown = record_head(&diff, room);
-                diff_cut = shown.len() != diff.len();
-                if !shown.is_empty() {
-                    kept.push(format!("{label}{shown}"));
-                }
-                whole.push(format!("{label}{diff}"));
-            }
-        }
-        // The files the turns read, in one line before the diff: only if it fits what the turns and the diff left.
+        // The files the turns read, in one line before the diff: only if it fits what the turns left, and before the
+        // diff takes its share (a big diff used to leave the line nothing).
         let total = |kept: &[String]| kept.iter().map(String::len).sum::<usize>() + kept.len().saturating_sub(1);
         // only the files a changed or edited line names (`files` names 20): one past them is still told as read
         let changed: BTreeSet<&str> = turns
@@ -1036,13 +1040,38 @@ impl Session {
         let (line, named) = read_line(&read, READ_LINE_BYTES.min(limit.saturating_sub(total(&kept) + 1)));
         let mut complete = named == read.len();
         if !line.is_empty() {
-            let at = kept.len()
-                - usize::from(
-                    kept.last()
-                        .is_some_and(|k| k.starts_with("The change these turns made")),
-                );
-            kept.insert(at, line);
-            kept_turn.insert(at, None);
+            kept.push(line);
+            kept_turn.push(None);
+        }
+        let mut whole: Vec<String> = turns.iter().map(|j| render(j, true, true)).collect();
+        let mut diff_cut = false;
+        // The change the turns made: from before the first to after the one that ended last (agents work side by
+        // side, so that need not be the last in the list), in their files only.
+        // ceiling: a file one of these turns changed that a turn left out of them (its agent's own) changed too
+        // shows that turn's lines as well.
+        let files: BTreeSet<&str> = turns
+            .iter()
+            .flat_map(|j| j.changed.iter().map(String::as_str))
+            .collect();
+        let first = turns.iter().find_map(|j| j.before.as_deref());
+        let last = turns
+            .iter()
+            .filter(|j| j.after.is_some())
+            .max_by_key(|j| j.started + j.age())
+            .and_then(|j| j.after.as_deref());
+        if let (Some(first), Some(last), false) = (first, last, files.is_empty()) {
+            let mut args = vec!["diff", first, last, "--"];
+            args.extend(&files);
+            if let Ok(diff) = run_git(self.folder(), &args).map(|d| String::from_utf8_lossy(&d).into_owned()) {
+                let label = "The change these turns made, as git shows it:\n";
+                let room = limit.saturating_sub(total(&kept) + label.len() + 1).min(16_000);
+                let shown = record_head(&diff, room);
+                diff_cut = shown.len() != diff.len();
+                if !shown.is_empty() {
+                    kept.push(format!("{label}{shown}"));
+                }
+                whole.push(format!("{label}{diff}"));
+            }
         }
         // The rich tier: the saving pays for the replies and steps the lean record cut.
         let mut room = cap.min(limit.saturating_sub(128)).saturating_sub(total(&kept));
