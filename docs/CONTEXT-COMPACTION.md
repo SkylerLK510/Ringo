@@ -21,6 +21,52 @@ the dependency cache beforehand. It makes no model calls, installs nothing, and 
 checkout. Unset `RINGO_CHILD` and `RINGO_PIPELINE_CHILD` when running it. These development tests do not establish
 review recall or efficiency; that requires the existing protected evaluation and a human adoption decision.
 
+## Handoff record: research basis, 2026-12-11
+
+### What changed
+
+- When the inline record leaves turns out, it now keeps the owner's words from those turns, exact. Each is cut at
+  1,000 characters. They are chosen newest first into a reserved budget of min(limit/5, 12,000) bytes, then shown
+  oldest first after the omission notice. Before, only the first request was pinned in full. The left-out turns kept
+  100 characters of intent in the coverage index, and that index dropped the newest left-out turns first.
+- The files-read line is now built before the diff, so a large diff can no longer push it out. The diff gets what is
+  left.
+
+Both are deterministic changes with no model call. Their effect on task outcomes is not measured in Ringo. The
+benchmark protocol below is how to measure it.
+
+### Evidence
+
+Each figure is the source's own. None was reproduced here.
+
+| Source | Finding | Caveat |
+|---|---|---|
+| Kirste and Kropiunig, "What Compression Preserves: Instruction Survival in Long-Horizon LLM Agents" ([NeurIPS 2026](https://neurips.cc/virtual/2026/176246)) | Requirements whose only cue is an early user message fall from 82% and 87% without compaction to 22% and 32% with it (tau-bench retail and AppWorld, 1,175 trajectories). Compaction lowers task success by 24.7 to 33.6 points. One mid-trajectory restatement raises tau-bench adherence by 5.6 points (95% CI +0.9 to +10.1). Further restatements add nothing. | Not coding tasks. |
+| OpenAI Codex CLI ([compact.rs](https://github.com/openai/codex/blob/main/codex-rs/core/src/compact.rs)) | When it compacts, it keeps earlier user messages newest first up to `COMPACT_USER_MESSAGE_MAX_TOKENS = 20_000`. It replaces assistant and tool output with the summary. | Source code, not a measured result. |
+| CliffCompaction ([arXiv 2609.26779](https://arxiv.org/abs/2609.26779)) | It only truncates or drops, never rephrases, and never compacts a compaction. It keeps the system prompt and the first user message in full, plus the last K turns. It drops tool results over 500 characters and cuts agent thoughts to 300. Terminal-Bench 2.0 with Kimi K2.6: 61.42% at a 16K budget against 59.16% with full context. SWE-bench Verified: 71.87% at 16K against 73.87% with full context, so it costs about 2 points there. | Single preprint. |
+| JetBrains, "The Complexity Trap" ([arXiv 2508.21433](https://arxiv.org/abs/2508.21433)) | Masking old observations (window M=10) matched LLM summaries on solve rate, and both about halved cost against the raw agent. Qwen3-Coder 480B: masking 54.8% at $0.61, summary 53.8% at $0.64, raw 53.4% at $1.29. Summaries led to longer trajectories. | Not everywhere. Gemini 2.5 Flash thinking: masking 36.4%, raw 40.4%. |
+| Factory.ai, "Evaluating context compression" ([post](https://factory.ai/news/evaluating-compression)) | The "artifact trail" (which files were read or changed) is the weakest dimension for every method tested, at 2.19 to 2.45 out of 5. | Vendor benchmark scored by an LLM judge. |
+| Anthropic, "Effective context engineering for AI agents" ([post](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)) | Calls tool-result clearing "one of the safest lightest touch forms of compaction". Recommends keeping lightweight identifiers such as file paths. | Guidance, not a measurement. |
+| Manus, "Context Engineering for AI Agents" ([post](https://manus.im/blog/Context-Engineering-for-AI-Agents-Lessons-from-Building-Manus)) | Leave wrong turns in the context so the model avoids repeating them. Keep compression restorable: drop content only when its path or URL stays. | Practitioner report, no numbers. |
+
+The first row is why the owner's words matter. The CliffCompaction and Codex rows show the same choice from two
+directions: keep the user's text, drop the rest. The Factory row is why the files-read line now comes before the diff.
+
+### Where Ringo already matches
+
+- Steps are kept as heads only, with the full text in the job's events file. This is observation masking, or
+  tool-result clearing.
+- Distinct failed steps are kept (Manus).
+- There is no model call, and a summary is never summarized again. CliffCompaction reports the same rule.
+- The first owner request is pinned (CliffCompaction, and OpenHands `keep_first`).
+- The whole record is on disk, and the handoff carries a path to it. This is restorable compression.
+
+### Not adopted
+
+- An LLM summarizer. It breaks the volume rule in the historical section below.
+- A second restatement of constraints at the tail. One restatement is the measured gain. A selected task already
+  resends its full owner state on a fresh start.
+
 ## Benchmark protocol for long Codex tasks
 
 Compare what survives compaction, what the agent actually does with it, and how many tokens it spends to finish.
