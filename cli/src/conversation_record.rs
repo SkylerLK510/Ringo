@@ -822,6 +822,12 @@ impl Session {
                     cut(j.title_full.trim(), OWNER_WORDS_CHARS)
                 );
                 if used + line.len() > room {
+                    if lines.is_empty() && room > used + 1 {
+                        let clipped = record_head(line.trim_end_matches('\n'), room - used - 1);
+                        if !clipped.is_empty() {
+                            lines.push(format!("{clipped}\n"));
+                        }
+                    }
                     break;
                 }
                 used += line.len();
@@ -997,18 +1003,22 @@ impl Session {
                 OWNER_PIN_BYTES,
             );
             let pin = format!("{words}(the rest of #{} is in the whole record)\n", turns[0].id);
-            // The owner's words in the turns this fill left out (after #1) keep room of their own, never more than
-            // they take; a refill that leaves out more gives the newer ones that room first.
-            let oldest_kept = kept_turn.iter().flatten().min().copied().unwrap_or(1);
-            let room = owner_words(&turns[1..oldest_kept], usize::MAX)
-                .len()
-                .min(limit / 5)
-                .min(OWNER_WORDS_BYTES);
-            let (mut k, mut kt, _) = fill(
-                limit.saturating_sub(128).saturating_sub(pin.len() + 1 + room),
-                true,
-                room,
-            );
+            // The owner's words in the turns left out after pinning #1 keep room of their own, never more than
+            // they take and at most min(limit / 5, OWNER_WORDS_BYTES). Refill until the reserved room covers
+            // every omitted turn or reaches the cap, so pinning #1 or reserving room cannot silently drop them.
+            let after_pin = limit.saturating_sub(128).saturating_sub(pin.len() + 1);
+            let max_room = (limit / 5).min(OWNER_WORDS_BYTES);
+            let (mut k, mut kt, mut more_left_out) = fill(after_pin, true, 0);
+            let mut room = 0;
+            while more_left_out && room < max_room {
+                let oldest_kept = kt.iter().flatten().min().copied().unwrap_or(turns.len());
+                let need = owner_words(&turns[1..oldest_kept], usize::MAX).len().min(max_room);
+                if need <= room {
+                    break;
+                }
+                room = need;
+                (k, kt, more_left_out) = fill(after_pin.saturating_sub(room), true, room);
+            }
             k.push(pin.clone());
             kt.push(None);
             kept = k;
@@ -1105,5 +1115,84 @@ impl Session {
             complete &= kept[at] == bare;
         }
         (kept.join("\n"), whole.join("\n"), complete)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_session() -> Session {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ringo-conv-record-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        git(&path, &["init", "-q"]).unwrap();
+        Session::new(&path).unwrap()
+    }
+
+    fn add_turn(s: &mut Session, task: &str) -> usize {
+        let agent = Agent::from_name("codex").unwrap();
+        let id = s.new_job(Kind::Agent { agent, write: false }, task).unwrap();
+        s.jobs[id - 1].status = Status::Done;
+        id
+    }
+
+    #[test]
+    fn owner_words_survive_when_pinning_turn_one_pushes_turn_two_out() {
+        let mut s = test_session();
+        let agent = Agent::from_name("codex").unwrap();
+        let id1 = add_turn(&mut s, &"A".repeat(1_800));
+        s.jobs[id1 - 1].talk = true;
+        fs::write(s.jobs[id1 - 1].dir.join("reply.md"), "r".repeat(2_000)).unwrap();
+
+        let turn2_words = "TURN-2-CORRECTION: keep the JSON schema flat";
+        let id2 = add_turn(&mut s, turn2_words);
+        s.jobs[id2 - 1].talk = true;
+        fs::write(s.jobs[id2 - 1].dir.join("reply.md"), "r".repeat(2_600)).unwrap();
+
+        let id3 = add_turn(&mut s, "task 3");
+        s.jobs[id3 - 1].talk = true;
+        fs::write(s.jobs[id3 - 1].dir.join("reply.md"), "r".repeat(2_600)).unwrap();
+
+        let id4 = add_turn(&mut s, "task 4");
+        s.jobs[id4 - 1].talk = true;
+        fs::write(s.jobs[id4 - 1].dir.join("reply.md"), "r".repeat(2_600)).unwrap();
+
+        // Limit fits #2..#4 (~8 KB) without #1 (~3.8 KB), so pass 1 omits only #1;
+        // pinning #1 (~1.8 KB) then pushes #2 out, and #2's owner words must still stay inline.
+        let limit = 9_000;
+        let (inline, _, complete) = s.record_within(&s.lane(agent, s.jobs.len() + 1), 0, limit);
+        assert!(inline.len() <= limit, "{} bytes", inline.len());
+        assert!(!complete);
+        assert!(inline.contains("(#2 to #2, 1 earlier turns, are in the whole record)"));
+        assert!(inline.contains(turn2_words), "turn #2's owner words dropped:\n{inline}");
+    }
+
+    #[test]
+    fn owner_words_clip_instead_of_dropping_all_under_tight_limit() {
+        let mut s = test_session();
+        let agent = Agent::from_name("codex").unwrap();
+        for n in 1..=6 {
+            let msg = format!("TIGHT-{n}-MARKER {}", "w".repeat(1_200));
+            let id = add_turn(&mut s, &msg);
+            s.jobs[id - 1].talk = true;
+            fs::write(s.jobs[id - 1].dir.join("reply.md"), "r".repeat(1_500)).unwrap();
+        }
+        let limit = 3_840;
+        let (inline, _, complete) = s.record_within(&s.lane(agent, s.jobs.len() + 1), 0, limit);
+        assert!(inline.len() <= limit, "{} bytes", inline.len());
+        assert!(!complete);
+        assert!(
+            inline.contains("The owner's words in those turns, exact (newest kept when cut):\n"),
+            "oversized newest omitted turn emptied owner_words:\n{inline}"
+        );
+        assert!(
+            inline.contains("TIGHT-5-MARKER") || inline.contains("TIGHT-4-MARKER"),
+            "expected newest omitted turn marker:\n{inline}"
+        );
     }
 }
