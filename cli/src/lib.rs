@@ -6658,6 +6658,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_turn_stopped_for_a_reason_says_it_once() {
+        let mut s = record_session();
+        let agent = Agent::from_name("claude").unwrap();
+        let id = s.new_job(Kind::Agent { agent, write: false }, "a Claude turn").unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "read -r prompt; echo 'not json at all'; sleep 5"]);
+        s.spawn(id, cmd, Parser::new(Style::Claude), Some("prompt\n".into()), None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.jobs[id - 1].running() && Instant::now() < deadline {
+            s.pump();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let job = &s.jobs[id - 1];
+        let Status::Failed(reason) = &job.status else {
+            panic!("{:?}", job.status)
+        };
+        assert!(reason.contains("is not a JSON event"), "{reason}");
+        let told: Vec<&String> = job.log.iter().filter(|l| l.contains("is not a JSON event")).collect();
+        assert_eq!(
+            told,
+            [&format!("stopping: {reason}")],
+            "the end row says it failed; the reason is told once"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn claude_keeps_a_completed_reply_when_shutdown_ends_with_sigterm() {
         let mut s = record_session();
         let agent = Agent::from_name("claude").unwrap();
