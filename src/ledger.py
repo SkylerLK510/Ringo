@@ -94,8 +94,11 @@ def trace_entries(path, at=None, job=None):
         if not isinstance(surface, str):
             surface = harness.surface(rec['backend']) if isinstance(rec.get('backend'), str) else 'unknown'
         when = at if at is not None else (rec.get('started') if isinstance(rec.get('started'), (int, float)) else None)
-        found.append(entry(int(when) if when is not None else None, 'ringo', surface,
-                           rec.get('model') if isinstance(rec.get('model'), str) else None, 1, counts_of(usage),
+        model = rec.get('model') if isinstance(rec.get('model'), str) else None
+        if surface == 'cli:claude':  # the model Claude reports running, not the alias asked for (harness.claude_priced)
+            priced = harness.claude_priced(model, usage)
+            model = None if priced == '(not named)' else priced
+        found.append(entry(int(when) if when is not None else None, 'ringo', surface, model, 1, counts_of(usage),
                            job or str(path)))
     return found
 
