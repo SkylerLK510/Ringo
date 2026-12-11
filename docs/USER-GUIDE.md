@@ -30,8 +30,14 @@ add a dark mode switch to the settings page
   tests"), and each edit shows the lines it changed: removed in red, added in green. Reading and searching files are
   counted on one line ("read 6 files, searched 4 times"); `/show N` lists each one.
 - While it works, the row above the box (or the side panel, in a wide window) shows its time, the tokens it has used
-  and what it is doing now, as it happens: "thinking (~1.3k tokens)" while Claude thinks, the tool it is calling as
-  soon as it starts one, and a big file's size as Claude writes it. Press Esc to stop it.
+  and what it is doing now, as it happens: "thinking · Planning the fix · ~1.3k tokens" while it thinks (the
+  headline of its reasoning when the agent shows one, as Codex does), the tool it is calling as soon as it starts one,
+  and a big file's size as Claude writes it. Press Esc to stop it.
+- Its reasoning stays in the conversation: each stretch of thinking that says something, or takes 3 seconds or more,
+  leaves a row such as "✻ thought for 12s · Reading the parser → Planning the fix", and the turn's last row adds up
+  its thinking ("thought 40s"). Claude Code shows no reasoning text to programs that drive it, so Claude's rows say
+  only how long it thought and about how many tokens it spent. Under `/tier quick` or `/tier deep` the turn's header
+  names the effort the agent was asked for ("xhigh effort").
 - "a read there was refused" under a step means the agent could not look somewhere (on a Mac, its privacy protection
   keeps apps out of other apps' data and some personal folders). What it could not see may still be there, so check
   before you believe "it isn't set up".

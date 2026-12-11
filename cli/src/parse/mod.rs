@@ -13,7 +13,8 @@ mod trace;
 mod types;
 
 pub use types::{
-    FAILED, Note, Permission, RESUME_GONE, STARTED, STEER_ID, StepKind, StepMeta, StepStatus, Style, Tokens, UNFINISHED,
+    FAILED, Note, Permission, RESUME_GONE, STARTED, STEER_ID, StepKind, StepMeta, StepStatus, Style, Thought, Tokens,
+    UNFINISHED,
 };
 
 use crate::limits::{self, Clock, Limit};
@@ -44,8 +45,10 @@ pub struct Parser {
     pub(super) limit: Option<Limit>,
     pub(super) lost_seen: bool,
     pub(super) resumed: bool,
-    /// Live reasoning/thinking text buffered during the current thinking block for the frontend status line.
+    /// The reasoning text shown so far in the current thinking block (capped at `THOUGHT_CAP` bytes).
     pub(super) thought: String,
+    /// The current thinking block: when it began, and about how many tokens it has spent so far (0: not told).
+    pub(super) thinking: Option<(std::time::Instant, u64)>,
     /// Per-adapter encapsulated state.
     codex: CodexState,
     claude: ClaudeState,
@@ -118,21 +121,108 @@ pub fn stderr_gist(text: &str) -> Option<String> {
     kept.into_iter().rev().find(|l| !noise(l)).map(str::to_string)
 }
 
-/// Formats a live reasoning/thinking stream buffer into a concise frontend status line.
-pub(super) fn format_thinking(buf: &str) -> String {
-    let clean_line = |raw: &str| -> String {
-        raw.trim()
-            .trim_start_matches(['#', '*', '-', '•', '>', '`', ' '])
-            .trim_end_matches(['*', '`', ' '])
-            .replace("**", "")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let latest = buf.lines().rev().map(clean_line).find(|l| !l.is_empty());
-    match latest {
-        Some(line) => format!("thinking · {}", short(&line, 72)),
-        None => "thinking".into(),
+/// How much reasoning text a block keeps: enough for every headline of a long Codex summary.
+const THOUGHT_CAP: usize = 16_384;
+
+/// A line of reasoning text without its markdown marks and extra spaces.
+fn clean_line(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches(['#', '*', '-', '•', '>', '`', ' '])
+        .trim_end_matches(['*', '`', ' '])
+        .replace("**", "")
+        .replace('`', "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The headlines in reasoning text: lines that are wholly bold (`**Planning the fix**`, how Codex's summaries and
+/// Claude's open each step) or a markdown heading.
+fn headlines(buf: &str) -> Vec<String> {
+    buf.lines()
+        .map(str::trim)
+        .filter(|l| {
+            (l.len() > 4 && l.starts_with("**") && l.ends_with("**") && !l[2..l.len() - 2].contains("**"))
+                || l.starts_with('#')
+        })
+        .map(clean_line)
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// A duration in whole seconds as a person says it: 12s, 1m 05s.
+pub fn fmt_secs(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        _ => format!("{}m {:02}s", secs / 60, secs % 60),
+    }
+}
+
+/// The turn's activity while it reasons: its latest headline (else its latest line) and the tokens spent so far.
+pub(super) fn format_thinking(buf: &str, tokens: u64) -> String {
+    let latest = headlines(buf)
+        .pop()
+        .or_else(|| buf.lines().rev().map(clean_line).find(|l| !l.is_empty()));
+    let mut line = "thinking".to_string();
+    if let Some(what) = latest {
+        line += &format!(" · {}", short(&what, 72));
+    }
+    if tokens > 0 {
+        line += &format!(" · ~{} tokens", fmt_tokens(tokens));
+    }
+    line
+}
+
+impl Parser {
+    /// A thinking block began: the turn's activity says so, and the block is timed from now.
+    pub(super) fn begin_thinking(&mut self) -> Note {
+        self.thought.clear();
+        self.thinking = Some((self.clock.mono, 0));
+        Note::Activity {
+            node: None,
+            text: "thinking".into(),
+        }
+    }
+
+    /// More reasoning text, or a newer token estimate, for the open block: the turn's activity follows it.
+    pub(super) fn more_thinking(&mut self, text: &str, tokens: Option<u64>) -> Note {
+        if self.thought.len() < THOUGHT_CAP {
+            self.thought.push_str(text);
+        }
+        let spent = match (self.thinking.as_mut(), tokens) {
+            (Some((_, n)), Some(t)) => {
+                *n = (*n).max(t);
+                *n
+            }
+            (Some((_, n)), None) => *n,
+            (None, t) => t.unwrap_or(0),
+        };
+        Note::Activity {
+            node: None,
+            text: format_thinking(&self.thought, spent),
+        }
+    }
+
+    /// The open thinking block ended: what it came to, for the transcript. Nothing when no block is open.
+    pub(super) fn end_thinking(&mut self) -> Option<Note> {
+        let (began, tokens) = self.thinking.take()?;
+        let summary = match headlines(&self.thought) {
+            h if h.is_empty() => self
+                .thought
+                .lines()
+                .rev()
+                .map(clean_line)
+                .find(|l| !l.is_empty())
+                .map(|l| short(&l, 120))
+                .unwrap_or_default(),
+            h => h.join(" → "),
+        };
+        self.thought.clear();
+        Some(Note::Thought(Thought {
+            secs: (self.clock.mono.saturating_duration_since(began).as_millis() as u64 + 500) / 1000,
+            tokens,
+            summary,
+        }))
     }
 }
 
@@ -298,6 +388,7 @@ impl Parser {
             lost_seen: false,
             resumed: false,
             thought: String::new(),
+            thinking: None,
             codex: CodexState::default(),
             claude: ClaudeState::default(),
             agy: AgyState::default(),

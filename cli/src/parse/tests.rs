@@ -766,7 +766,7 @@ fn the_row_says_what_claude_does_before_a_block_is_whole() {
         [
             "thinking",
             "thinking",
-            "thinking (~1.3k tokens)",
+            "thinking · ~1.3k tokens",
             "Write",
             "Write (1.2k characters so far)"
         ],
@@ -1726,7 +1726,11 @@ fn live_thinking_deltas_surface_concise_reasoning_headlines_for_claude_and_codex
             _ => None,
         })
         .collect();
-    assert_eq!(acts, ["thinking", "thinking · Checking recent commits in cli/src"]);
+    assert_eq!(
+        acts,
+        ["thinking", "thinking · Inspecting git status"],
+        "the headline, not the line under it"
+    );
 
     // Codex item/reasoning/summaryTextDelta
     let mut cp = Parser::new(Style::Codex);
@@ -1743,6 +1747,200 @@ fn live_thinking_deltas_surface_concise_reasoning_headlines_for_claude_and_codex
         })
         .collect();
     assert_eq!(c_acts, ["thinking", "thinking · Auditing compaction thresholds"]);
+}
+
+/// The thoughts in `notes`, in order.
+fn thoughts(notes: &[Note]) -> Vec<Thought> {
+    notes
+        .iter()
+        .filter_map(|n| match n {
+            Note::Thought(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_claude_thinking_block_is_kept_as_one_thought_with_its_headlines_time_and_tokens() {
+    let se = |ev: &str| format!(r#"{{"type":"stream_event","parent_tool_use_id":null,"event":{ev}}}"#);
+    let delta = |text: &str| {
+        se(&format!(
+            r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"thinking_delta","thinking":{}}}}}"#,
+            serde_json::Value::from(text)
+        ))
+    };
+    let lines = [
+        (0, se(r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#)),
+        (1, delta("**Reading the parser**\n\nRanges are parsed in calc.py.")),
+        (4, delta("\n\n**Planning the fix**\n\nThe loop needs <=.")),
+        (
+            5,
+            r#"{"type":"system","subtype":"thinking_tokens","estimated_tokens":1300,"estimated_tokens_delta":150}"#
+                .to_string(),
+        ),
+        (12, se(r#"{"type":"content_block_stop","index":0}"#)),
+        // its message after the stop: the block is not counted twice
+        (
+            12,
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"thinking","thinking":"x"}]},"parent_tool_use_id":null}"#
+                .to_string(),
+        ),
+    ];
+    let (_, notes) = run_at(
+        Style::Claude,
+        &lines.iter().map(|(t, l)| (*t, l.as_str())).collect::<Vec<_>>(),
+    );
+    let acts: Vec<&str> = notes
+        .iter()
+        .filter_map(|n| match n {
+            Note::Activity { node: None, text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        acts,
+        [
+            "thinking",
+            "thinking · Reading the parser",
+            "thinking · Planning the fix",
+            "thinking · Planning the fix · ~1.3k tokens",
+            "thinking"
+        ],
+        "the live row follows the headlines and keeps them when the token estimate comes"
+    );
+    let want = Thought {
+        secs: 12,
+        tokens: 1300,
+        summary: "Reading the parser → Planning the fix".into(),
+    };
+    assert_eq!(thoughts(&notes), std::slice::from_ref(&want));
+    assert_eq!(
+        want.line(),
+        "thought for 12s · Reading the parser → Planning the fix · ~1.3k tokens"
+    );
+    assert!(want.worth_a_row());
+}
+
+#[test]
+fn a_claude_thought_with_no_text_says_how_long_and_a_short_one_takes_no_row() {
+    let se =
+        |ev: &str, parent: &str| format!(r#"{{"type":"stream_event","parent_tool_use_id":{parent},"event":{ev}}}"#);
+    let start = r#"{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}"#;
+    let stop = r#"{"type":"content_block_stop","index":1}"#;
+    let lines = [
+        (0, se(start, "null")),
+        (65, se(stop, "null")),
+        (70, se(start, "null")),
+        (71, se(r#"{"type":"content_block_stop","index":0}"#, "null")), // another block's stop: still thinking
+        // a subagent's thinking is its own, not the turn's
+        (71, se(start, "\"tu1\"")),
+        (
+            72,
+            r#"{"type":"assistant","message":{"id":"m2","content":[{"type":"tool_use","id":"t","name":"Read","input":{"file_path":"a.rs"}}]},"parent_tool_use_id":null}"#
+                .to_string(),
+        ),
+        (80, se(stop, "\"tu1\"")),
+    ];
+    let (_, notes) = run_at(
+        Style::Claude,
+        &lines.iter().map(|(t, l)| (*t, l.as_str())).collect::<Vec<_>>(),
+    );
+    let got = thoughts(&notes);
+    assert_eq!(
+        got,
+        [
+            Thought {
+                secs: 65,
+                tokens: 0,
+                summary: String::new()
+            },
+            Thought {
+                secs: 2,
+                tokens: 0,
+                summary: String::new()
+            }
+        ],
+        "a block ends at its own stop, or at the next message of the turn"
+    );
+    assert_eq!(got[0].line(), "thought for 1m 05s");
+    assert!(got[0].worth_a_row() && !got[1].worth_a_row());
+}
+
+#[test]
+fn a_codex_reasoning_summary_becomes_a_thought_part_by_part() {
+    let n = |m: &str, params: &str| format!(r#"{{"method":"{m}","params":{params}}}"#);
+    let lines = [
+        (0, n("item/started", r#"{"item":{"type":"reasoning","id":"r1"}}"#)),
+        (
+            1,
+            n(
+                "item/reasoning/summaryTextDelta",
+                r#"{"delta":"**Auditing compaction thresholds**\n\nLooking at"}"#,
+            ),
+        ),
+        (1, n("item/reasoning/summaryTextDelta", r#"{"delta":" the policy."}"#)),
+        (2, n("item/reasoning/summaryPartAdded", r#"{"summaryIndex":1}"#)),
+        (
+            3,
+            n(
+                "item/reasoning/summaryTextDelta",
+                r#"{"delta":"**Checking the tests**"}"#,
+            ),
+        ),
+        (
+            4,
+            n(
+                "item/completed",
+                r#"{"item":{"type":"reasoning","id":"r1","summary":["ignored"]}}"#,
+            ),
+        ),
+        // a summary that only arrives whole, at the end
+        (5, n("item/started", r#"{"item":{"type":"reasoning","id":"r2"}}"#)),
+        (
+            9,
+            n(
+                "item/completed",
+                r#"{"item":{"type":"reasoning","id":"r2","summary":["**Writing the fix**\n\nOne line."]}}"#,
+            ),
+        ),
+    ];
+    let (_, notes) = run_at(
+        Style::Codex,
+        &lines.iter().map(|(t, l)| (*t, l.as_str())).collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        thoughts(&notes),
+        [
+            Thought {
+                secs: 4,
+                tokens: 0,
+                summary: "Auditing compaction thresholds → Checking the tests".into()
+            },
+            Thought {
+                secs: 4,
+                tokens: 0,
+                summary: "Writing the fix".into()
+            }
+        ]
+    );
+}
+
+#[test]
+fn a_thought_without_headlines_is_told_by_its_last_line() {
+    let n = |m: &str, params: &str| format!(r#"{{"method":"{m}","params":{params}}}"#);
+    let lines = [
+        n("item/started", r#"{"item":{"type":"reasoning","id":"r1"}}"#),
+        n(
+            "item/reasoning/summaryTextDelta",
+            r#"{"delta":"The user wants a fix.\nI will read *calc.py* and then run `pytest`."}"#,
+        ),
+        n("item/completed", r#"{"item":{"type":"reasoning","id":"r1"}}"#),
+    ];
+    let (_, notes) = run(Style::Codex, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(
+        thoughts(&notes)[0].summary,
+        "I will read *calc.py* and then run pytest."
+    );
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 use super::{
     DefaultEffort, FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, STEER_ID, Tokens, bare_command, base_name, diff_rows,
-    edit_step, format_thinking, preview, s, short, u, version_of,
+    edit_step, preview, s, short, u, version_of,
 };
 use crate::limits::{self, Limit, LimitKind};
 use serde_json::Value;
@@ -188,15 +188,20 @@ impl Parser {
                 notes.push(Note::Reply(self.reply.clone()));
             }
             ("item/started", "reasoning") => {
-                self.thought.clear();
-                notes.push(activity("thinking".into()));
+                notes.extend(self.end_thinking());
+                notes.push(self.begin_thinking());
             }
-            ("item/reasoning/summaryTextDelta", _) => {
-                let delta = s(p, "delta");
-                if !delta.is_empty() && self.thought.len() < 4096 {
-                    self.thought.push_str(delta);
+            ("item/reasoning/summaryTextDelta", _) => notes.push(self.more_thinking(s(p, "delta"), None)),
+            // each part of a summary opens with its own bold headline
+            ("item/reasoning/summaryPartAdded", _) if !self.thought.is_empty() => {
+                notes.push(self.more_thinking("\n\n", None));
+            }
+            ("item/completed", "reasoning") => {
+                if self.thought.trim().is_empty() {
+                    let parts = item.get("summary").and_then(Value::as_array).into_iter().flatten();
+                    self.thought = parts.filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n");
                 }
-                notes.push(activity(format_thinking(&self.thought)));
+                notes.extend(self.end_thinking());
             }
             ("item/started", "commandExecution") => {
                 notes.push(activity(format!("$ {}", short(bare_command(s(item, "command")), 80))))

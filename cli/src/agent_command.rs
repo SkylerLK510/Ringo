@@ -617,8 +617,8 @@ impl Session {
                 }
                 // agy's default model has low, medium and high only: given xhigh, every turn failed at once (agy
                 // 1.4.12, gemini-3.8-flash; still true on 1.5.8). ceiling: a model of agy's that has xhigh still gets high.
-                if let Some(effort) = self.tier.effort() {
-                    cmd.args(["--effort", if effort == "xhigh" { "high" } else { effort }]);
+                if let Some(effort) = self.tier.effort_for(Adapter::Agy) {
+                    cmd.args(["--effort", effort]);
                 }
                 if let Some(conversation) = resume {
                     cmd.args(["--conversation", conversation]);

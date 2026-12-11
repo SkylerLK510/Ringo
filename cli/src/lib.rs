@@ -466,6 +466,16 @@ impl Tier {
             Tier::Deep | Tier::Ultra => Some("xhigh"),
         }
     }
+
+    /// The effort an agent of `adapter` is asked for: agy's default model tops out at high, so it gets high where
+    /// the others get xhigh; a plain agent is given none.
+    pub fn effort_for(self, adapter: Adapter) -> Option<&'static str> {
+        match (adapter, self.effort()) {
+            (Adapter::Plain, _) => None,
+            (Adapter::Agy, Some("xhigh")) => Some("high"),
+            (_, effort) => effort,
+        }
+    }
 }
 
 /// The owner's answer to an agent that asks before it acts.
@@ -737,6 +747,8 @@ pub struct Job {
     pub elapsed: Option<Duration>,
     /// Time from job start until the first streamed text token arrived (zero-overhead clock read).
     pub first_token: Option<Duration>,
+    /// Whole seconds the agent spent reasoning, its thinking blocks added up (see `Note::Thought`).
+    pub thought_secs: u64,
     pub activity: String,
     pub tokens: Tokens,
     /// What the running turn has used so far by its own messages' counts, until its final count is in `tokens`.
@@ -895,7 +907,9 @@ impl Job {
     }
 
     fn push(&mut self, said: Said) {
-        let (Said::Reply(text) | Said::Step(text) | Said::Line(text) | Said::Looked(_, text)) = &said else {
+        let (Said::Reply(text) | Said::Thought(text) | Said::Step(text) | Said::Line(text) | Said::Looked(_, text)) =
+            &said
+        else {
             self.fresh.push(said); // a piece of the reply: the log takes the whole reply when it comes
             return;
         };
@@ -1002,6 +1016,8 @@ pub enum Said {
     /// A piece of the reply as it is written; the Reply that follows replaces the pieces.
     Partial(String),
     Reply(String),
+    /// A stretch of its reasoning, as `Thought::line` tells it.
+    Thought(String),
     /// A step it took (a tool call or a command) and what came of it.
     Step(String),
     /// A line shown as it is: a plain agent's output, or Ringo's note about the job.
@@ -3260,6 +3276,7 @@ impl Session {
             tier: self.tier,
             elapsed: None,
             first_token: None,
+            thought_secs: 0,
             activity: "starting".into(),
             tokens: Tokens::default(),
             live: Tokens::default(),
@@ -4406,7 +4423,12 @@ impl Session {
             Status::Failed(reason) => reason.clone(),
             _ => String::new(),
         };
-        if let Status::Failed(reason) = &status {
+        // a turn stopped for its reason has said it already ("stopping: ..."): its end row says it failed
+        if let Status::Failed(reason) = &status
+            && !job
+                .log
+                .contains(&format!("stopping: {}", reason.lines().next().unwrap_or("")))
+        {
             job.push_log(format!("failed: {reason}"));
         }
         // What it used, kept for /usage's last day and week (a stopped turn's messages' own counts included).
@@ -5093,6 +5115,12 @@ impl Session {
                                 job.first_token = Some(job.started.elapsed());
                             }
                             job.push(Said::Partial(text));
+                        }
+                        Note::Thought(thought) => {
+                            job.thought_secs += thought.secs;
+                            if thought.worth_a_row() {
+                                job.push(Said::Thought(thought.line()));
+                            }
                         }
                         Note::Step(text) => job.push(Said::Step(text)),
                         Note::Looked { kind, text } => job.push(Said::Looked(kind, text)),
