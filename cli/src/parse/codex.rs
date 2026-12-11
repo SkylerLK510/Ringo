@@ -199,7 +199,12 @@ impl Parser {
             ("item/completed", "reasoning") => {
                 if self.thought.trim().is_empty() {
                     let parts = item.get("summary").and_then(Value::as_array).into_iter().flatten();
-                    self.thought = parts.filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n");
+                    for (i, part) in parts.filter_map(Value::as_str).enumerate() {
+                        if i > 0 {
+                            self.append_thinking("\n\n");
+                        }
+                        self.append_thinking(part);
+                    }
                 }
                 notes.extend(self.end_thinking());
             }
@@ -374,12 +379,14 @@ impl Parser {
                     return self.fail("codex: more than one turn/completed".into());
                 }
                 self.completed += 1;
+                notes.extend(self.end_thinking());
                 let turn = p.get("turn").unwrap_or(&NULL);
                 if s(turn, "status") == "failed" {
                     let error = turn.get("error").cloned().unwrap_or(Value::Null);
-                    return self.codex_failure(&error, "the turn failed");
+                    notes.extend(self.codex_failure(&error, "the turn failed"));
+                } else {
+                    notes.push(self.codex_tokens());
                 }
-                notes.push(self.codex_tokens());
             }
             ("error", _) if p.get("willRetry").and_then(Value::as_bool) == Some(true) => {
                 let why = short(p.pointer("/error/message").and_then(Value::as_str).unwrap_or(""), 200);

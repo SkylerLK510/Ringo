@@ -1894,7 +1894,7 @@ impl App {
             .first_token
             .map(|d| format!(" · {} first token", fmt_ttft(d)))
             .unwrap_or_default();
-        let thought = match job.thought_secs {
+        let thought = match ringo_cli::parse::rounded_secs(job.thought_time) {
             0 => String::new(),
             n => format!(" · thought {}", ringo_cli::parse::fmt_secs(n)),
         };
@@ -7622,7 +7622,7 @@ mod tests {
         a.s.tier = Tier::Deep;
         a.talk(a.main, "fix it".into(), "fix it".into()).unwrap();
         a.s.jobs[0].model = Some("claude-opus-4".into());
-        a.s.jobs[0].thought_secs = 75;
+        a.s.jobs[0].thought_time = std::time::Duration::from_secs(75);
         a.s.jobs[0].fresh = vec![
             Said::Thought("thought for 12s · Reading the parser → Planning the fix · ~1.3k tokens".into()),
             Said::Step("Read calc.py · 2 lines".into()),

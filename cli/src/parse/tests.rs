@@ -570,7 +570,7 @@ fn a_codex_turn_that_fails_or_stops_still_counts_what_it_used() {
         let (mut p, notes) = run(Style::Codex, lines);
         assert!(!notes.iter().any(|n| matches!(n, Note::Tokens(_))));
         assert_eq!(
-            p.leftover(),
+            p.leftover(Clock::now()),
             [Note::Tokens(Tokens {
                 input: 3396,
                 cache_read: 35456,
@@ -578,11 +578,11 @@ fn a_codex_turn_that_fails_or_stops_still_counts_what_it_used() {
                 output: 671
             })]
         );
-        assert!(p.leftover().is_empty(), "counted once");
+        assert!(p.leftover(Clock::now()).is_empty(), "counted once");
     }
     let (mut p, _) = run(Style::Codex, CODEX);
     assert!(
-        p.leftover().is_empty(),
+        p.leftover(Clock::now()).is_empty(),
         "a completed turn was counted at turn/completed"
     );
 }
@@ -1408,7 +1408,7 @@ fn a_framing_violation_fails_the_turn_and_keeps_known_usage() {
             .any(|n| matches!(n, Note::Fail(_)))
     );
     assert!(p.finish().is_err());
-    assert!(p.leftover().contains(&Note::Tokens(Tokens {
+    assert!(p.leftover(Clock::now()).contains(&Note::Tokens(Tokens {
         input: 7,
         cache_read: 0,
         cache_write: 0,
@@ -1809,7 +1809,7 @@ fn a_claude_thinking_block_is_kept_as_one_thought_with_its_headlines_time_and_to
         "the live row follows the headlines and keeps them when the token estimate comes"
     );
     let want = Thought {
-        secs: 12,
+        duration: std::time::Duration::from_secs(12),
         tokens: 1300,
         summary: "Reading the parser → Planning the fix".into(),
     };
@@ -1850,12 +1850,12 @@ fn a_claude_thought_with_no_text_says_how_long_and_a_short_one_takes_no_row() {
         got,
         [
             Thought {
-                secs: 65,
+                duration: std::time::Duration::from_secs(65),
                 tokens: 0,
                 summary: String::new()
             },
             Thought {
-                secs: 2,
+                duration: std::time::Duration::from_secs(2),
                 tokens: 0,
                 summary: String::new()
             }
@@ -1912,12 +1912,12 @@ fn a_codex_reasoning_summary_becomes_a_thought_part_by_part() {
         thoughts(&notes),
         [
             Thought {
-                secs: 4,
+                duration: std::time::Duration::from_secs(4),
                 tokens: 0,
                 summary: "Auditing compaction thresholds → Checking the tests".into()
             },
             Thought {
-                secs: 4,
+                duration: std::time::Duration::from_secs(4),
                 tokens: 0,
                 summary: "Writing the fix".into()
             }
@@ -2006,4 +2006,96 @@ fn step_meta_classifies_status_kind_and_outcome() {
     let started = StepMeta::from_display("· mcp_server.query");
     assert_eq!(started.status, StepStatus::Started);
     assert_eq!(started.kind, StepKind::Connector);
+}
+
+#[test]
+fn interrupted_reasoning_uses_the_end_time_and_flushes_once() {
+    let (mut parser, _) = run_at(
+        Style::Codex,
+        &[
+            (
+                0,
+                r#"{"method":"item/started","params":{"item":{"type":"reasoning","id":"r1"}}}"#,
+            ),
+            (
+                4,
+                r#"{"method":"item/reasoning/summaryTextDelta","params":{"delta":"**Reading the parser**"}}"#,
+            ),
+        ],
+    );
+    let end = parser.clock.plus(std::time::Duration::from_secs(2));
+    let got = thoughts(&parser.leftover(end));
+    assert_eq!(got[0].duration, std::time::Duration::from_secs(6));
+    assert_eq!(got[0].summary, "Reading the parser");
+    assert!(parser.leftover(end).is_empty());
+}
+
+#[test]
+fn thought_time_is_rounded_only_after_aggregation() {
+    let mut parser = Parser::new(Style::Codex);
+    let mut total = std::time::Duration::ZERO;
+    for _ in 0..10 {
+        parser.begin_thinking();
+        parser.clock.mono += std::time::Duration::from_millis(490);
+        let Some(Note::Thought(thought)) = parser.end_thinking() else {
+            panic!("missing thought")
+        };
+        assert!(!thought.worth_a_row());
+        total += thought.duration;
+    }
+    assert_eq!(super::rounded_secs(total), 5);
+    let thought = Thought {
+        duration: std::time::Duration::from_millis(2_500),
+        ..Thought::default()
+    };
+    assert!(!thought.worth_a_row());
+}
+
+#[test]
+fn claude_closes_thinking_at_root_tool_start() {
+    let (_, notes) = run_at(
+        Style::Claude,
+        &[
+            (
+                0,
+                r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}}"#,
+            ),
+            (
+                4,
+                r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","name":"Write"}}}"#,
+            ),
+            (
+                9,
+                r#"{"type":"stream_event","event":{"type":"content_block_stop","index":0}}"#,
+            ),
+        ],
+    );
+    let got = thoughts(&notes);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].duration, std::time::Duration::from_secs(4));
+    assert!(matches!(&notes[1], Note::Thought(_)));
+}
+
+#[test]
+fn streamed_and_completed_reasoning_respect_the_same_utf8_cap() {
+    let limit = super::THOUGHT_CAP;
+    let headline = format!("# {}", "界".repeat(limit));
+    let start = r#"{"method":"item/started","params":{"item":{"type":"reasoning","id":"r1"}}}"#;
+    let completed = serde_json::json!({"method":"item/completed","params":{"item":{"type":"reasoning","id":"r1","summary":[headline]}}}).to_string();
+    let delta = serde_json::json!({"method":"item/reasoning/summaryTextDelta","params":{"delta":headline}}).to_string();
+
+    let (mut parser, _) = run_at(Style::Codex, &[(0, start), (3, &delta)]);
+    assert!(parser.thought.len() <= limit);
+    assert!(headline.starts_with(&parser.thought));
+    let end = parser.clock;
+    let stream = thoughts(&parser.leftover(end));
+    let (_, notes) = run_at(Style::Codex, &[(0, start), (3, &completed)]);
+    assert_eq!(thoughts(&notes), stream);
+
+    parser.begin_thinking();
+    let prefix = "a".repeat(limit - 1);
+    parser.append_thinking(&prefix);
+    parser.append_thinking("界");
+    parser.append_thinking("b");
+    assert_eq!(parser.thought, prefix);
 }

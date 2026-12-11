@@ -240,7 +240,7 @@ pub enum Note {
 /// print mode does not).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Thought {
-    pub secs: u64,
+    pub duration: std::time::Duration,
     pub tokens: u64,
     pub summary: String,
 }
@@ -249,12 +249,12 @@ impl Thought {
     /// Whether it earns a row in the transcript: it says what the agent thought, or it took a while. A short
     /// stretch with no text (Claude's between two tool calls) is counted in the turn's total instead.
     pub fn worth_a_row(&self) -> bool {
-        !self.summary.is_empty() || self.secs >= 3
+        !self.summary.is_empty() || self.duration >= std::time::Duration::from_secs(3)
     }
 
     /// Its transcript row: `thought for 12s · Reading the parser → Planning the fix · ~1.3k tokens`.
     pub fn line(&self) -> String {
-        let mut line = match self.secs {
+        let mut line = match super::rounded_secs(self.duration) {
             0 => "thought".to_string(),
             n => format!("thought for {}", super::fmt_secs(n)),
         };

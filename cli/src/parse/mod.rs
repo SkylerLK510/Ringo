@@ -47,6 +47,7 @@ pub struct Parser {
     pub(super) resumed: bool,
     /// The reasoning text shown so far in the current thinking block (capped at `THOUGHT_CAP` bytes).
     pub(super) thought: String,
+    thought_truncated: bool,
     /// The current thinking block: when it began, and about how many tokens it has spent so far (0: not told).
     pub(super) thinking: Option<(std::time::Instant, u64)>,
     /// Per-adapter encapsulated state.
@@ -137,20 +138,26 @@ fn clean_line(raw: &str) -> String {
 }
 
 /// The headlines in reasoning text: lines that are wholly bold (`**Planning the fix**`, how Codex's summaries and
-/// Claude's open each step) or a markdown ATX heading (`#`..`######` followed by whitespace).
+/// Claude's open each step) or a markdown heading.
 fn headlines(buf: &str) -> Vec<String> {
     buf.lines()
         .map(str::trim)
         .filter(|l| {
-            let bold = l.len() > 4 && l.starts_with("**") && l.ends_with("**") && !l[2..l.len() - 2].contains("**");
-            let hashes = l.bytes().take_while(|&b| b == b'#').count();
-            let heading =
-                (1..=6).contains(&hashes) && l.as_bytes().get(hashes).is_some_and(|b| b.is_ascii_whitespace());
-            bold || heading
+            (l.len() > 4 && l.starts_with("**") && l.ends_with("**") && !l[2..l.len() - 2].contains("**")) || {
+                let hashes = l.bytes().take_while(|&b| b == b'#').count();
+                (1..=6).contains(&hashes) && matches!(l.as_bytes().get(hashes), Some(b' ' | b'\t'))
+            }
         })
         .map(clean_line)
         .filter(|l| !l.is_empty())
         .collect()
+}
+
+/// Round a duration to whole seconds for the transcript.
+pub fn rounded_secs(duration: std::time::Duration) -> u64 {
+    duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_millis() >= 500))
 }
 
 /// A duration in whole seconds as a person says it: 12s, 1m 05s.
@@ -180,6 +187,7 @@ impl Parser {
     /// A thinking block began: the turn's activity says so, and the block is timed from now.
     pub(super) fn begin_thinking(&mut self) -> Note {
         self.thought.clear();
+        self.thought_truncated = false;
         self.thinking = Some((self.clock.mono, 0));
         Note::Activity {
             node: None,
@@ -189,9 +197,7 @@ impl Parser {
 
     /// More reasoning text, or a newer token estimate, for the open block: the turn's activity follows it.
     pub(super) fn more_thinking(&mut self, text: &str, tokens: Option<u64>) -> Note {
-        if self.thought.len() < THOUGHT_CAP {
-            self.thought.push_str(text);
-        }
+        self.append_thinking(text);
         let spent = match (self.thinking.as_mut(), tokens) {
             (Some((_, n)), Some(t)) => {
                 *n = (*n).max(t);
@@ -204,6 +210,19 @@ impl Parser {
             node: None,
             text: format_thinking(&self.thought, spent),
         }
+    }
+
+    /// Append as much text as fits without splitting a UTF-8 character.
+    pub(super) fn append_thinking(&mut self, text: &str) {
+        if self.thought_truncated {
+            return;
+        }
+        let mut end = text.len().min(THOUGHT_CAP - self.thought.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.thought.push_str(&text[..end]);
+        self.thought_truncated = end < text.len();
     }
 
     /// The open thinking block ended: what it came to, for the transcript. Nothing when no block is open.
@@ -222,7 +241,7 @@ impl Parser {
         };
         self.thought.clear();
         Some(Note::Thought(Thought {
-            secs: (self.clock.mono.saturating_duration_since(began).as_millis() as u64 + 500) / 1000,
+            duration: self.clock.mono.saturating_duration_since(began),
             tokens,
             summary,
         }))
@@ -391,6 +410,7 @@ impl Parser {
             lost_seen: false,
             resumed: false,
             thought: String::new(),
+            thought_truncated: false,
             thinking: None,
             codex: CodexState::default(),
             claude: ClaudeState::default(),
@@ -542,13 +562,12 @@ impl Parser {
         notes
     }
 
-    /// What the stream left unsaid when it ended: any open thinking block still belongs in the transcript, and a
-    /// Codex turn that failed or was stopped before turn/completed still used what its last usage update says.
-    pub fn leftover(&mut self) -> Vec<Note> {
+    /// What the stream left unsaid when it ended: a Codex turn that failed or was stopped before turn/completed still
+    /// used what its last usage update says.
+    pub fn leftover(&mut self, at: Clock) -> Vec<Note> {
+        self.clock = at;
         let mut notes = Vec::new();
-        if let Some(thought) = self.end_thinking() {
-            notes.push(thought);
-        }
+        notes.extend(self.end_thinking());
         if self.style == Style::Codex && !self.codex.counted && self.codex.usage.is_object() {
             notes.push(self.codex_tokens());
         }
@@ -618,6 +637,7 @@ mod thinking_edge_tests {
         let buf = "\
 #150 is failing
 #tag without space
+\x23\x0cform feed is not a heading separator
 ####### seven hashes
 # First heading
 ###### Sixth heading
@@ -638,15 +658,15 @@ mod thinking_edge_tests {
         };
         let _ = p.more_thinking("**Inspecting parser**\nchecking leftover", Some(250));
 
-        let notes = p.leftover();
+        let notes = p.leftover(p.clock);
         assert_eq!(
             notes,
             vec![Note::Thought(Thought {
-                secs: 4,
+                duration: Duration::from_secs(4),
                 tokens: 250,
                 summary: "Inspecting parser".into(),
             })]
         );
-        assert!(p.leftover().is_empty(), "flushed once");
+        assert!(p.leftover(p.clock).is_empty(), "flushed once");
     }
 }

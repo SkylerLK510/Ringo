@@ -747,8 +747,9 @@ pub struct Job {
     pub elapsed: Option<Duration>,
     /// Time from job start until the first streamed text token arrived (zero-overhead clock read).
     pub first_token: Option<Duration>,
-    /// Whole seconds the agent spent reasoning, its thinking blocks added up (see `Note::Thought`).
-    pub thought_secs: u64,
+    /// Unrounded total time the agent spent reasoning (see `Note::Thought`).
+    pub thought_time: Duration,
+    announced_stops: HashSet<String>,
     pub activity: String,
     pub tokens: Tokens,
     /// What the running turn has used so far by its own messages' counts, until its final count is in `tokens`.
@@ -886,6 +887,11 @@ pub fn attribute(contexts: &[u64], b: u64) -> Option<(u64, u64, u64)> {
 }
 
 impl Job {
+    fn announce_stop(&mut self, reason: String) {
+        self.push_log(format!("stopping: {reason}"));
+        self.announced_stops.insert(reason);
+    }
+
     /// Tokens used so far: the final counts, plus what a running (or stopped) turn's messages reported.
     pub fn tokens_so_far(&self) -> u64 {
         self.tokens.total() + self.live.total()
@@ -3276,7 +3282,8 @@ impl Session {
             tier: self.tier,
             elapsed: None,
             first_token: None,
-            thought_secs: 0,
+            thought_time: Duration::ZERO,
+            announced_stops: HashSet::new(),
             activity: "starting".into(),
             tokens: Tokens::default(),
             live: Tokens::default(),
@@ -4271,7 +4278,7 @@ impl Session {
             for n in taken.min(sent)..sent {
                 let _ = tx.send(Event::Note(id, Note::Refused(n)));
             }
-            for note in parser.leftover() {
+            for note in parser.leftover(limits::Clock::now()) {
                 let _ = tx.send(Event::Note(id, note));
             }
             // Set under the watch's lock before the process is reaped: the runner signals under the same lock, so it
@@ -4425,9 +4432,7 @@ impl Session {
         };
         // a turn stopped for its reason has said it already ("stopping: ..."): its end row says it failed
         if let Status::Failed(reason) = &status
-            && !job
-                .log
-                .contains(&format!("stopping: {}", reason.lines().next().unwrap_or("")))
+            && !job.announced_stops.contains(reason)
         {
             job.push_log(format!("failed: {reason}"));
         }
@@ -5022,7 +5027,7 @@ impl Session {
                 }
             };
             if let Some(message) = stalled {
-                job.push_log(format!("stopping: {message}"));
+                job.announce_stop(message);
             }
         }
     }
@@ -5117,7 +5122,7 @@ impl Session {
                             job.push(Said::Partial(text));
                         }
                         Note::Thought(thought) => {
-                            job.thought_secs += thought.secs;
+                            job.thought_time += thought.duration;
                             if thought.worth_a_row() {
                                 job.push(Said::Thought(thought.line()));
                             }
@@ -5323,7 +5328,7 @@ impl Session {
                                 self.returned.push((id, agent, text));
                             }
                         }
-                        Note::Fail(reason) => job.push_log(format!("stopping: {reason}")),
+                        Note::Fail(reason) => job.announce_stop(reason),
                         Note::Limits(info) => self.claude_limits = Some(info),
                         Note::CodexLimits(snapshot) => {
                             job.rate_limits = Some(snapshot.clone());

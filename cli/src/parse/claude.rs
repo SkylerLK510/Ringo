@@ -126,11 +126,17 @@ impl Parser {
                         let delta = event.pointer("/delta/thinking").and_then(Value::as_str).unwrap_or("");
                         notes.push(self.more_thinking(delta, None));
                     }
-                    ("content_block_start", _, "text") => notes.push(Note::Activity {
-                        node: None,
-                        text: "writing".into(),
-                    }),
+                    ("content_block_start", _, "text") => {
+                        self.claude.thinking_at = None;
+                        notes.extend(self.end_thinking());
+                        notes.push(Note::Activity {
+                            node: None,
+                            text: "writing".into(),
+                        });
+                    }
                     ("content_block_start", _, "tool_use") => {
+                        self.claude.thinking_at = None;
+                        notes.extend(self.end_thinking());
                         self.claude.writing = Some((s(block, "name").to_string(), 0));
                         notes.push(Note::Activity {
                             node: None,
@@ -287,6 +293,8 @@ impl Parser {
                 }
             }
             ("result", subtype) => {
+                self.claude.thinking_at = None;
+                notes.extend(self.end_thinking());
                 self.completed += 1;
                 self.claude.answered = true;
                 self.claude.seen.clear();
