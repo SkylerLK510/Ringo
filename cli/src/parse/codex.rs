@@ -2,7 +2,7 @@
 
 use super::{
     DefaultEffort, FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, STEER_ID, Tokens, bare_command, base_name, diff_rows,
-    edit_step, format_thinking, preview, s, short, u, version_of,
+    edit_step, preview, s, short, u, version_of,
 };
 use crate::limits::{self, Limit, LimitKind};
 use serde_json::Value;
@@ -188,15 +188,27 @@ impl Parser {
                 notes.push(Note::Reply(self.reply.clone()));
             }
             ("item/started", "reasoning") => {
-                self.thought.clear();
-                notes.push(activity("thinking".into()));
+                notes.extend(self.end_thinking());
+                notes.push(self.begin_thinking());
             }
-            ("item/reasoning/summaryTextDelta", _) => {
-                let delta = s(p, "delta");
-                if !delta.is_empty() && self.thought.len() < 4096 {
-                    self.thought.push_str(delta);
+            ("item/reasoning/summaryTextDelta", _) => notes.push(self.more_thinking(s(p, "delta"), None)),
+            // each part of a summary opens with its own bold headline
+            ("item/reasoning/summaryPartAdded", _) if !self.thought.is_empty() => {
+                notes.push(self.more_thinking("\n\n", None));
+            }
+            ("item/completed", "reasoning") => {
+                if self.thought.trim().is_empty() {
+                    self.thought.clear();
+                    self.thought_truncated = false;
+                    let parts = item.get("summary").and_then(Value::as_array).into_iter().flatten();
+                    for (i, part) in parts.filter_map(Value::as_str).enumerate() {
+                        if i > 0 {
+                            self.append_thinking("\n\n");
+                        }
+                        self.append_thinking(part);
+                    }
                 }
-                notes.push(activity(format_thinking(&self.thought)));
+                notes.extend(self.end_thinking());
             }
             ("item/started", "commandExecution") => {
                 notes.push(activity(format!("$ {}", short(bare_command(s(item, "command")), 80))))
@@ -369,12 +381,14 @@ impl Parser {
                     return self.fail("codex: more than one turn/completed".into());
                 }
                 self.completed += 1;
+                notes.extend(self.end_thinking());
                 let turn = p.get("turn").unwrap_or(&NULL);
                 if s(turn, "status") == "failed" {
                     let error = turn.get("error").cloned().unwrap_or(Value::Null);
-                    return self.codex_failure(&error, "the turn failed");
+                    notes.extend(self.codex_failure(&error, "the turn failed"));
+                } else {
+                    notes.push(self.codex_tokens());
                 }
-                notes.push(self.codex_tokens());
             }
             ("error", _) if p.get("willRetry").and_then(Value::as_bool) == Some(true) => {
                 let why = short(p.pointer("/error/message").and_then(Value::as_str).unwrap_or(""), 200);

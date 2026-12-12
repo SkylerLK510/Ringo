@@ -2,7 +2,7 @@
 
 use super::{
     FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, Permission, Tokens, UNFINISHED, base_name, edit_rows, edit_step,
-    fmt_tokens, format_thinking, looked, mentions_lost_session, outcome, preview, s, short, u,
+    fmt_tokens, looked, mentions_lost_session, outcome, preview, s, short, u,
 };
 use crate::limits::{self, Limit, LimitKind};
 use serde_json::Value;
@@ -23,6 +23,8 @@ pub(super) struct ClaudeState {
     pub(super) heard: bool,
     /// Claude: the tool call whose input is being written (tool, characters so far).
     pub(super) writing: Option<(String, usize)>,
+    /// Claude: the index of the thinking block now streaming, whose stop ends it.
+    pub(super) thinking_at: Option<u64>,
 }
 
 /// Claude's tokens for this run, every model and subagent included.
@@ -96,8 +98,7 @@ impl Parser {
                 });
             }
             ("system", "thinking_tokens") if parent.is_none() => {
-                let text = format!("thinking (~{} tokens)", fmt_tokens(u(e, "estimated_tokens")));
-                notes.push(Note::Activity { node: None, text });
+                notes.push(self.more_thinking("", Some(u(e, "estimated_tokens"))));
             }
             ("stream_event", _) if parent.is_none() => {
                 let event = e.get("event").unwrap_or(&NULL);
@@ -117,27 +118,25 @@ impl Parser {
                         ));
                     }
                     ("content_block_start", _, "thinking") => {
-                        self.thought.clear();
-                        notes.push(Note::Activity {
-                            node: None,
-                            text: "thinking".into(),
-                        });
+                        notes.extend(self.end_thinking());
+                        self.claude.thinking_at = Some(u(event, "index"));
+                        notes.push(self.begin_thinking());
                     }
                     ("content_block_delta", "thinking_delta", _) => {
                         let delta = event.pointer("/delta/thinking").and_then(Value::as_str).unwrap_or("");
-                        if !delta.is_empty() && self.thought.len() < 4096 {
-                            self.thought.push_str(delta);
-                        }
+                        notes.push(self.more_thinking(delta, None));
+                    }
+                    ("content_block_start", _, "text") => {
+                        self.claude.thinking_at = None;
+                        notes.extend(self.end_thinking());
                         notes.push(Note::Activity {
                             node: None,
-                            text: format_thinking(&self.thought),
+                            text: "writing".into(),
                         });
                     }
-                    ("content_block_start", _, "text") => notes.push(Note::Activity {
-                        node: None,
-                        text: "writing".into(),
-                    }),
                     ("content_block_start", _, "tool_use") => {
+                        self.claude.thinking_at = None;
+                        notes.extend(self.end_thinking());
                         self.claude.writing = Some((s(block, "name").to_string(), 0));
                         notes.push(Note::Activity {
                             node: None,
@@ -159,7 +158,13 @@ impl Parser {
                             }
                         }
                     }
-                    ("content_block_stop", _, _) => self.claude.writing = None,
+                    ("content_block_stop", _, _) => {
+                        self.claude.writing = None;
+                        if self.claude.thinking_at == Some(u(event, "index")) {
+                            self.claude.thinking_at = None;
+                            notes.extend(self.end_thinking());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -196,6 +201,10 @@ impl Parser {
                 }
             }
             ("assistant", _) => {
+                // a block's message can come before its stop event: the reasoning ended with it
+                if parent.is_none() && self.claude.thinking_at.take().is_some() {
+                    notes.extend(self.end_thinking());
+                }
                 if s(e, "error") == "rate_limit" {
                     notes.extend(self.claude_limit(LimitKind::Usage, None, "rate_limit".into()));
                 }
@@ -284,6 +293,8 @@ impl Parser {
                 }
             }
             ("result", subtype) => {
+                self.claude.thinking_at = None;
+                notes.extend(self.end_thinking());
                 self.completed += 1;
                 self.claude.answered = true;
                 self.claude.seen.clear();

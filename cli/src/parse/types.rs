@@ -154,6 +154,8 @@ pub enum Note {
     /// A piece of the reply as it is written (Claude's text deltas, agy's); the whole Reply replaces them.
     Partial(String),
     Reply(String),
+    /// A stretch of the agent's own reasoning (not a subagent's), once it ends.
+    Thought(Thought),
     /// A step the agent took (a tool call or a command) and, once known, what came of it. An edit's step carries its
     /// changed lines after the first line, each starting with `-` or `+` (see `preview`).
     Step(String),
@@ -231,6 +233,39 @@ pub enum Note {
     /// The provider finished compacting the root conversation in place (Claude's `compact_boundary` with no parent
     /// tool use; Codex's completed `contextCompaction` item on this turn's own thread).
     Compacted,
+}
+
+/// A stretch of reasoning, as its agent shows it: how long it took, about how many tokens it spent (0: not told), and
+/// its headlines, or its last line when it has none (empty when the agent shows no reasoning text, as Claude Code's
+/// print mode does not).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Thought {
+    pub duration: std::time::Duration,
+    pub tokens: u64,
+    pub summary: String,
+}
+
+impl Thought {
+    /// Whether it earns a row in the transcript: it says what the agent thought, or it took a while. A short
+    /// stretch with no text (Claude's between two tool calls) is counted in the turn's total instead.
+    pub fn worth_a_row(&self) -> bool {
+        !self.summary.is_empty() || self.duration >= std::time::Duration::from_secs(3)
+    }
+
+    /// Its transcript row: `thought for 12s · Reading the parser → Planning the fix · ~1.3k tokens`.
+    pub fn line(&self) -> String {
+        let mut line = match super::rounded_secs(self.duration) {
+            0 => "thought".to_string(),
+            n => format!("thought for {}", super::fmt_secs(n)),
+        };
+        if !self.summary.is_empty() {
+            line += &format!(" · {}", self.summary);
+        }
+        if self.tokens > 0 {
+            line += &format!(" · ~{} tokens", super::fmt_tokens(self.tokens));
+        }
+        line
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

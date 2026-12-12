@@ -815,6 +815,8 @@ enum Out {
     Line(#[serde(with = "saved_line")] Line<'static>, usize),
     /// An agent's reply, as markdown, two columns in.
     Reply(String),
+    /// A stretch of an agent's reasoning (`Thought::line`), on one row under its job.
+    Thought(String),
     /// A step an agent took, on one row under its job; an edit's changed lines follow it, one row each.
     Step(String),
     /// A run of steps that only looked, counted: files read, searches, folders listed.
@@ -882,6 +884,13 @@ impl Out {
                 }));
                 rows
             }
+            Out::Thought(text) => vec![Line::from(vec![
+                Span::styled("  ✻ ", theme.running),
+                Span::styled(
+                    cut(text, width.saturating_sub(4)),
+                    theme.dim.add_modifier(Modifier::ITALIC),
+                ),
+            ])],
             Out::Looked(n) => {
                 let parts: Vec<String> = [
                     (n[0], "read", "file"),
@@ -1686,10 +1695,14 @@ impl App {
             if !fresh.is_empty() && self.last != id {
                 self.gap();
                 // with the model at work, as its agent reports it: which model does what is on screen, not assumed
-                let model = self.s.jobs[i]
-                    .model
-                    .as_ref()
-                    .map_or(String::new(), |m| format!(" · {m}"));
+                let job = &self.s.jobs[i];
+                let mut model = job.model.as_ref().map_or(String::new(), |m| format!(" · {m}"));
+                // and how hard the tier asked it to think, when the tier asks (standard leaves each agent's own)
+                if let Kind::Agent { agent, .. } = job.kind
+                    && let Some(effort) = job.tier.effort_for(agent.spec().adapter)
+                {
+                    model += &format!(" · {effort} effort");
+                }
                 self.out.push(Out::Line(
                     Line::from(vec![
                         Span::styled(
@@ -1759,6 +1772,7 @@ impl App {
                         }
                         _ => self.reply(&text),
                     },
+                    Said::Thought(text) => self.out.push(Out::Thought(clean(&text))),
                     Said::Step(text) => {
                         self.out.push(Out::Step(clean(&text)));
                     }
@@ -1880,8 +1894,12 @@ impl App {
             .first_token
             .map(|d| format!(" · {} first token", fmt_ttft(d)))
             .unwrap_or_default();
+        let thought = match ringo_cli::parse::rounded_secs(job.thought_time) {
+            0 => String::new(),
+            n => format!(" · thought {}", ringo_cli::parse::fmt_secs(n)),
+        };
         let mut tail = format!(
-            " · {}{ttft} · {} tokens{calls}",
+            " · {}{thought}{ttft} · {} tokens{calls}",
             fmt_age(job.age()),
             fmt_tokens(job.tokens_so_far())
         );
@@ -4020,6 +4038,7 @@ impl App {
                             md.push_str(text);
                             md.push_str("\n\n");
                         }
+                        Out::Thought(thought) => md.push_str(&format!("> _{thought}_\n\n")),
                         Out::Step(step) => {
                             md.push_str(&format!("- `{step}`\n"));
                         }
@@ -7589,6 +7608,61 @@ mod tests {
             30,
             "a long step keeps to one row"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_shows_its_effort_its_thoughts_and_how_long_it_thought() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut a = app(&["claude"]);
+        let fake = std::env::temp_dir().join(format!("ringo-tui-thinking-claude-{}", std::process::id()));
+        std::fs::write(&fake, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        a.s.programs.insert(a.main, fake);
+        a.s.tier = Tier::Deep;
+        a.talk(a.main, "fix it".into(), "fix it".into()).unwrap();
+        a.s.jobs[0].model = Some("claude-opus-4".into());
+        a.s.jobs[0].thought_time = std::time::Duration::from_secs(75);
+        a.s.jobs[0].fresh = vec![
+            Said::Thought("thought for 12s · Reading the parser → Planning the fix · ~1.3k tokens".into()),
+            Said::Step("Read calc.py · 2 lines".into()),
+        ];
+        a.feed();
+        a.s.kill(1).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while a.s.jobs[0].running() && Instant::now() < deadline {
+            a.s.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        a.feed();
+        let rows = screen(&mut a, 140, 20);
+        let has = |want: &str| rows.iter().any(|r| r.contains(want));
+        assert!(has("claude  #1 · claude-opus-4 · xhigh effort"), "{rows:#?}");
+        assert!(
+            has("  ✻ thought for 12s · Reading the parser → Planning the fix · ~1.3k tokens"),
+            "{rows:#?}"
+        );
+        assert!(
+            has(" · thought 1m 15s · "),
+            "the turn's end row adds up its thinking: {rows:#?}"
+        );
+        assert_eq!(
+            (
+                Tier::Deep.effort_for(ringo_cli::Adapter::Agy),
+                Tier::Deep.effort_for(ringo_cli::Adapter::Plain)
+            ),
+            (Some("high"), None),
+            "the header names the effort the agent is asked for, which agy and a plain agent take differently"
+        );
+        // a narrow pane cuts the thought to one row rather than wrapping it
+        let narrow = screen(&mut a, 40, 20);
+        assert!(
+            narrow
+                .iter()
+                .any(|r| r.contains("✻ thought for 12s · Reading") && r.contains('…')),
+            "{narrow:#?}"
+        );
+        a.s.shutdown();
     }
 
     #[cfg(unix)]

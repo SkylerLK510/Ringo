@@ -471,6 +471,16 @@ impl Tier {
             Tier::Deep | Tier::Ultra => Some("xhigh"),
         }
     }
+
+    /// The effort an agent of `adapter` is asked for: agy's default model tops out at high, so it gets high where
+    /// the others get xhigh; a plain agent is given none.
+    pub fn effort_for(self, adapter: Adapter) -> Option<&'static str> {
+        match (adapter, self.effort()) {
+            (Adapter::Plain, _) => None,
+            (Adapter::Agy, Some("xhigh")) => Some("high"),
+            (_, effort) => effort,
+        }
+    }
 }
 
 /// The owner's answer to an agent that asks before it acts.
@@ -742,6 +752,9 @@ pub struct Job {
     pub elapsed: Option<Duration>,
     /// Time from job start until the first streamed text token arrived (zero-overhead clock read).
     pub first_token: Option<Duration>,
+    /// Unrounded total time the agent spent reasoning (see `Note::Thought`).
+    pub thought_time: Duration,
+    announced_stops: HashSet<String>,
     pub activity: String,
     pub tokens: Tokens,
     /// What the running turn has used so far by its own messages' counts, until its final count is in `tokens`.
@@ -879,6 +892,20 @@ pub fn attribute(contexts: &[u64], b: u64) -> Option<(u64, u64, u64)> {
 }
 
 impl Job {
+    fn request_cancel(&self) {
+        self.retry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped_at
+            .get_or_insert_with(Instant::now);
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    fn announce_stop(&mut self, reason: String) {
+        self.push_log(format!("stopping: {reason}"));
+        self.announced_stops.insert(reason);
+    }
+
     /// Tokens used so far: the final counts, plus what a running (or stopped) turn's messages reported.
     pub fn tokens_so_far(&self) -> u64 {
         self.tokens.total() + self.live.total()
@@ -900,7 +927,9 @@ impl Job {
     }
 
     fn push(&mut self, said: Said) {
-        let (Said::Reply(text) | Said::Step(text) | Said::Line(text) | Said::Looked(_, text)) = &said else {
+        let (Said::Reply(text) | Said::Thought(text) | Said::Step(text) | Said::Line(text) | Said::Looked(_, text)) =
+            &said
+        else {
             self.fresh.push(said); // a piece of the reply: the log takes the whole reply when it comes
             return;
         };
@@ -987,8 +1016,19 @@ pub(crate) struct RetryWatch {
     pub(crate) since: Option<Instant>,
     pub(crate) last: String,
     pub(crate) stalled: Option<String>,
+    stopped_at: Option<Instant>,
     /// The output thread is about to reap the process: from here on its pid may be reused, so nothing may signal it.
     pub(crate) done: bool,
+}
+
+impl RetryWatch {
+    pub(crate) fn stream_end(&self) -> limits::Clock {
+        let mut clock = limits::Clock::now();
+        if let Some(stopped_at) = self.stopped_at {
+            clock.mono = stopped_at.min(clock.mono);
+        }
+        clock
+    }
 }
 
 /// How many of the owner's lines went to a running turn, and whether its stdin has closed: the sender and the reader
@@ -1007,6 +1047,8 @@ pub enum Said {
     /// A piece of the reply as it is written; the Reply that follows replaces the pieces.
     Partial(String),
     Reply(String),
+    /// A stretch of its reasoning, as `Thought::line` tells it.
+    Thought(String),
     /// A step it took (a tool call or a command) and what came of it.
     Step(String),
     /// A line shown as it is: a plain agent's output, or Ringo's note about the job.
@@ -3266,6 +3308,8 @@ impl Session {
             tier: self.tier,
             elapsed: None,
             first_token: None,
+            thought_time: Duration::ZERO,
+            announced_stops: HashSet::new(),
             activity: "starting".into(),
             tokens: Tokens::default(),
             live: Tokens::default(),
@@ -4260,7 +4304,8 @@ impl Session {
             for n in taken.min(sent)..sent {
                 let _ = tx.send(Event::Note(id, Note::Refused(n)));
             }
-            for note in parser.leftover() {
+            let end = watch.lock().unwrap_or_else(|e| e.into_inner()).stream_end();
+            for note in parser.leftover(end) {
                 let _ = tx.send(Event::Note(id, note));
             }
             // Set under the watch's lock before the process is reaped: the runner signals under the same lock, so it
@@ -4412,7 +4457,10 @@ impl Session {
             Status::Failed(reason) => reason.clone(),
             _ => String::new(),
         };
-        if let Status::Failed(reason) = &status {
+        // a turn stopped for its reason has said it already ("stopping: ..."): its end row says it failed
+        if let Status::Failed(reason) = &status
+            && !job.announced_stops.contains(reason)
+        {
             job.push_log(format!("failed: {reason}"));
         }
         // What it used, kept for /usage's last day and week (a stopped turn's messages' own counts included).
@@ -4998,6 +5046,7 @@ impl Session {
                     {
                         let message = limits::retry_stall_message(&w.last);
                         w.stalled = Some(message.clone());
+                        w.stopped_at.get_or_insert(now);
                         // still under the lock: the process cannot have been reaped, so its pid is still its own
                         stop_group(pid, Duration::from_secs(3), false);
                         Some(message)
@@ -5006,7 +5055,7 @@ impl Session {
                 }
             };
             if let Some(message) = stalled {
-                job.push_log(format!("stopping: {message}"));
+                job.announce_stop(message);
             }
         }
     }
@@ -5099,6 +5148,12 @@ impl Session {
                                 job.first_token = Some(job.started.elapsed());
                             }
                             job.push(Said::Partial(text));
+                        }
+                        Note::Thought(thought) => {
+                            job.thought_time += thought.duration;
+                            if thought.worth_a_row() {
+                                job.push(Said::Thought(thought.line()));
+                            }
                         }
                         Note::Step(text) => job.push(Said::Step(text)),
                         Note::Looked { kind, text } => job.push(Said::Looked(kind, text)),
@@ -5301,7 +5356,7 @@ impl Session {
                                 self.returned.push((id, agent, text));
                             }
                         }
-                        Note::Fail(reason) => job.push_log(format!("stopping: {reason}")),
+                        Note::Fail(reason) => job.announce_stop(reason),
                         Note::Limits(info) => self.claude_limits = Some(info),
                         Note::CodexLimits(snapshot) => {
                             job.rate_limits = Some(snapshot.clone());
@@ -5611,7 +5666,7 @@ impl Session {
             .pid
             .filter(|_| job.running())
             .ok_or(format!("#{id} is not running"))?;
-        job.cancel.store(true, Ordering::SeqCst);
+        job.request_cancel();
         stop_group(pid, Duration::from_secs(3), matches!(job.kind, Kind::Ringo { .. }));
         Ok(())
     }
@@ -5749,7 +5804,7 @@ impl Session {
         self.warm.shutdown_all();
         for job in self.jobs.iter().filter(|j| j.running()) {
             if let Some(pid) = job.pid {
-                job.cancel.store(true, Ordering::SeqCst);
+                job.request_cancel();
                 stop_group(pid, Duration::from_millis(1500), matches!(job.kind, Kind::Ringo { .. }));
             }
         }
@@ -6632,6 +6687,34 @@ mod tests {
         assert!(error.contains("true"), "{error}");
         assert!(matches!(s.jobs[id - 1].status, Status::Failed(_)));
         assert!(!s.jobs[id - 1].running());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_stopped_for_a_reason_says_it_once() {
+        let mut s = record_session();
+        let agent = Agent::from_name("claude").unwrap();
+        let id = s.new_job(Kind::Agent { agent, write: false }, "a Claude turn").unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "read -r prompt; echo 'not json at all'; sleep 5"]);
+        s.spawn(id, cmd, Parser::new(Style::Claude), Some("prompt\n".into()), None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.jobs[id - 1].running() && Instant::now() < deadline {
+            s.pump();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let job = &s.jobs[id - 1];
+        let Status::Failed(reason) = &job.status else {
+            panic!("{:?}", job.status)
+        };
+        assert!(reason.contains("is not a JSON event"), "{reason}");
+        let told: Vec<&String> = job.log.iter().filter(|l| l.contains("is not a JSON event")).collect();
+        assert_eq!(
+            told,
+            [&format!("stopping: {reason}")],
+            "the end row says it failed; the reason is told once"
+        );
     }
 
     #[cfg(unix)]
