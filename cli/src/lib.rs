@@ -9431,8 +9431,8 @@ mod tests {
         assert!(inline.contains("✗ $ cargo test · exit 101"), "{inline}");
         assert!(whole.contains("✗ $ cargo test · exit 101"), "{whole}");
 
-        // Under a tighter budget that omits middle turns, <coverage_index> lists omitted turn metadata.
-        let (tight, _, _) = s.record_within(&lane, 0, 8_000);
+        // The tight record omits middle turns with space left for coverage metadata after the owner excerpts.
+        let (tight, _, _) = s.record_within(&lane, 0, 8_200);
         assert!(tight.contains("earlier turns, are in the whole record"), "{tight}");
         assert!(tight.contains("<coverage_index "), "{tight}");
     }

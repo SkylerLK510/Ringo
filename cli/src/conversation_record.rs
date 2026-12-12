@@ -971,13 +971,15 @@ impl Session {
                     );
                     let omitted_ids: Vec<usize> = turns[first_idx..=i].iter().map(|t| t.id).collect();
                     let excerpts = owner_words(&turns[first_idx..=i], words_limit);
-                    shortfall = excerpts
-                        .len()
-                        .saturating_sub((limit + reserved + 128).saturating_sub(used + omitted.len() + 1));
-                    let index_budget = (limit + reserved)
-                        .saturating_sub(used + omitted.len() + excerpts.len() + 1)
-                        .min(limit / 5)
-                        .min(4_000);
+                    let spare = (limit + reserved + 128).saturating_sub(used + omitted.len() + 1);
+                    shortfall = excerpts.len().saturating_sub(spare);
+                    if shortfall > 0 {
+                        // Jump past budgets that keep the same turns at the same lengths. With one turn, only
+                        // clipping that reply can free space. With more, the oldest kept turn can be dropped.
+                        let unchanged = if kept.len() == 1 { 128 + used } else { used };
+                        shortfall += limit.saturating_sub(unchanged);
+                    }
+                    let index_budget = spare.saturating_sub(excerpts.len()).min(limit / 5).min(4_000);
                     let cov_index = self.trace.render_coverage_index(&omitted_ids, index_budget);
                     omitted.push_str(&excerpts);
                     omitted.push_str(&cov_index);
@@ -1204,7 +1206,7 @@ mod tests {
             ("use the flat schema".into(), "r".repeat(1_500)),
             (
                 "last question".into(),
-                format!("{}END-OF-LATEST-REPLY", "r".repeat(3_815)),
+                format!("{}END-OF-LATEST-REPLY", "r".repeat(3_780)),
             ),
         ] {
             let id = add_turn(&mut s, &task);
