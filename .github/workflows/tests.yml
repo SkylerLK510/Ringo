@@ -96,6 +96,10 @@ jobs:
         run: python -m unittest tests.test_turnrun_live -v
         env:
           RINGO_SCENARIO_BINARY: ${{ github.workspace }}/cli/target/debug/scenariorun
+      - name: Build handoff-bench prompts through the real Session
+        run: python -m unittest tests.test_handoffbench -v
+        env:
+          RINGO_SCENARIO_BINARY: ${{ github.workspace }}/cli/target/debug/scenariorun
 
   unittest:
     runs-on: ${{ matrix.os }}
