@@ -537,7 +537,8 @@ impl Reader {
         for n in taken.min(sent)..sent {
             let _ = turn.tx.send(Event::Note(turn.id, Note::Refused(n)));
         }
-        for note in turn.parser.leftover(crate::limits::Clock::now()) {
+        let end = turn.watch.lock().unwrap_or_else(|e| e.into_inner()).stream_end();
+        for note in turn.parser.leftover(end) {
             let _ = turn.tx.send(Event::Note(turn.id, note));
         }
 

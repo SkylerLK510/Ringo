@@ -198,6 +198,8 @@ impl Parser {
             }
             ("item/completed", "reasoning") => {
                 if self.thought.trim().is_empty() {
+                    self.thought.clear();
+                    self.thought_truncated = false;
                     let parts = item.get("summary").and_then(Value::as_array).into_iter().flatten();
                     for (i, part) in parts.filter_map(Value::as_str).enumerate() {
                         if i > 0 {

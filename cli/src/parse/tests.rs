@@ -2099,3 +2099,12 @@ fn streamed_and_completed_reasoning_respect_the_same_utf8_cap() {
     parser.append_thinking("b");
     assert_eq!(parser.thought, prefix);
 }
+
+#[test]
+fn completed_reasoning_replaces_a_blank_stream_even_after_the_cap() {
+    let start = r#"{"method":"item/started","params":{"item":{"type":"reasoning","id":"r1"}}}"#;
+    let delta = serde_json::json!({"method":"item/reasoning/summaryTextDelta","params":{"delta":" ".repeat(super::THOUGHT_CAP + 1)}}).to_string();
+    let completed = r#"{"method":"item/completed","params":{"item":{"type":"reasoning","id":"r1","summary":["**Planning the fix**"]}}}"#;
+    let (_, notes) = run_at(Style::Codex, &[(0, start), (1, &delta), (2, completed)]);
+    assert_eq!(thoughts(&notes)[0].summary, "Planning the fix");
+}

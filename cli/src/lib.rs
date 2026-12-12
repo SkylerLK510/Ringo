@@ -887,6 +887,15 @@ pub fn attribute(contexts: &[u64], b: u64) -> Option<(u64, u64, u64)> {
 }
 
 impl Job {
+    fn request_cancel(&self) {
+        self.retry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped_at
+            .get_or_insert_with(Instant::now);
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
     fn announce_stop(&mut self, reason: String) {
         self.push_log(format!("stopping: {reason}"));
         self.announced_stops.insert(reason);
@@ -1002,8 +1011,19 @@ pub(crate) struct RetryWatch {
     pub(crate) since: Option<Instant>,
     pub(crate) last: String,
     pub(crate) stalled: Option<String>,
+    stopped_at: Option<Instant>,
     /// The output thread is about to reap the process: from here on its pid may be reused, so nothing may signal it.
     pub(crate) done: bool,
+}
+
+impl RetryWatch {
+    pub(crate) fn stream_end(&self) -> limits::Clock {
+        let mut clock = limits::Clock::now();
+        if let Some(stopped_at) = self.stopped_at {
+            clock.mono = stopped_at.min(clock.mono);
+        }
+        clock
+    }
 }
 
 /// How many of the owner's lines went to a running turn, and whether its stdin has closed: the sender and the reader
@@ -4278,7 +4298,8 @@ impl Session {
             for n in taken.min(sent)..sent {
                 let _ = tx.send(Event::Note(id, Note::Refused(n)));
             }
-            for note in parser.leftover(limits::Clock::now()) {
+            let end = watch.lock().unwrap_or_else(|e| e.into_inner()).stream_end();
+            for note in parser.leftover(end) {
                 let _ = tx.send(Event::Note(id, note));
             }
             // Set under the watch's lock before the process is reaped: the runner signals under the same lock, so it
@@ -5019,6 +5040,7 @@ impl Session {
                     {
                         let message = limits::retry_stall_message(&w.last);
                         w.stalled = Some(message.clone());
+                        w.stopped_at.get_or_insert(now);
                         // still under the lock: the process cannot have been reaped, so its pid is still its own
                         stop_group(pid, Duration::from_secs(3), false);
                         Some(message)
@@ -5638,7 +5660,7 @@ impl Session {
             .pid
             .filter(|_| job.running())
             .ok_or(format!("#{id} is not running"))?;
-        job.cancel.store(true, Ordering::SeqCst);
+        job.request_cancel();
         stop_group(pid, Duration::from_secs(3), matches!(job.kind, Kind::Ringo { .. }));
         Ok(())
     }
@@ -5776,7 +5798,7 @@ impl Session {
         self.warm.shutdown_all();
         for job in self.jobs.iter().filter(|j| j.running()) {
             if let Some(pid) = job.pid {
-                job.cancel.store(true, Ordering::SeqCst);
+                job.request_cancel();
                 stop_group(pid, Duration::from_millis(1500), matches!(job.kind, Kind::Ringo { .. }));
             }
         }
