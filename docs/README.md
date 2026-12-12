@@ -37,6 +37,7 @@ Start with a task you want to do. The references and research notes can wait unt
 | [Improvement log](IMPROVEMENT-LOG.md) | Generated results backed by committed, pinned evidence |
 | [HarBenchmark](../HarBenchmark.md) | Public development cases and an offline scorer |
 | [Benchmark gaps](BENCHMARK-GAPS.md) | Where present evaluation falls short |
+| [Handoff bench](HANDOFF-BENCH.md) | One-turn trials of the handoff record and turn-policy instructions, with a spend cap |
 | [Overfitting guardrails](OVERFITTING-GUARDRAILS.md) | Held-out data rules and remaining limits |
 
 The experiment summaries describe the configurations that were measured. They do not
