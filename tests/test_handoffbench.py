@@ -158,12 +158,24 @@ class LiveLayerTest(unittest.TestCase):
             self.assertTrue(r['read_record'])
             self.assertEqual(r['usage']['cache_read'], 5000)
         self.assertEqual(rows[0]['survived'], {'good-morning': True})
+        self.assertTrue(all(r['record_file'] for r in rows))
         record = self.runs / 'w001' / '.ringo' / 'jobs' / '51' / 'record.md'
         self.assertTrue(record.is_file())
         self.assertNotIn('{RECORD}', (self.runs / 'w001' / 'agent.out').read_text().replace(str(record), ''))
         self.assertTrue((self.runs / 'w001' / 'frontdesk' / '.git').is_dir())
         self.run_cli('--budget-usd', '5', '--trial-usd', '0.5')
         self.assertEqual(len(hb.ledger(self.runs)), 2, 'a ledgered trial never runs again')
+
+    def test_without_the_record_file_the_agent_gets_only_the_prompt(self):
+        self.run_cli('--budget-usd', '5', '--trial-usd', '0.5', '--no-record-file')
+        rows = hb.ledger(self.runs)
+        self.assertEqual(len(rows), 2)
+        for r in rows:
+            self.assertIs(r['record_file'], False)
+            self.assertIs(r['read_record'], False)
+        self.assertFalse((self.runs / 'w001' / '.ringo' / 'jobs' / '51' / 'record.md').exists())
+        with self.assertRaisesRegex(SystemExit, 'other record-file condition'):
+            self.run_cli('--budget-usd', '5', '--trial-usd', '0.5')
 
     def test_budget_stops_before_a_trial_that_might_not_fit(self):
         out = self.run_cli('--budget-usd', '0.6', '--trial-usd', '0.5')

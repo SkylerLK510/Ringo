@@ -71,7 +71,8 @@ commits; compare an instruction by giving the same binary two policies:
 ```
 
 Effort and model are `run` options (`--effort`, `--model`), so a thinking-effort comparison is two `run`s into two
-run folders over the same build.
+run folders over the same build. `--no-record-file` leaves `record.md` off disk, so the agent has only the text it is sent;
+a run folder holds one record-file condition, and `run` refuses to mix them.
 
 ## Budget
 
@@ -82,8 +83,8 @@ cap. On a subscription the dollar figure is Claude Code's API-equivalent price, 
 
 Expected size, from list prices: a prompt is about 15k tokens plus the CLI's own system prompt, and a trial is about
 10 to 15 tool calls on a cached prefix. That is roughly $0.15 to $0.30 per trial on Sonnet 5.5 and twice that on
-Opus 5.5. Five tasks, three arms and two repetitions is 30 trials, about $5 to $10 on Sonnet. These are estimates until
-a pilot measures them.
+Opus 5.5. Five tasks, three arms and two repetitions is 30 trials, about $5 to $10 on Sonnet. The pilot below measured
+77k to 84k tokens a trial, all at most about $0.26 on Sonnet 5.5.
 
 ## Tasks
 
@@ -124,6 +125,40 @@ deterministic: two builds gave byte-identical prompts for all 15 task and arm pa
 - **Past the horizon, the agent has to read `record.md`.** The prompt says the whole record is on disk. Whether the
   agent opens it is what the live layer measures (`read_record` in the ledger), and is where a turn-policy instruction
   can help.
+
+## Second result: a live pilot (2026-12-12)
+
+25 one-turn trials on Sonnet 5.5, the five dev tasks, one repetition. The candidate turns were run as fresh
+Claude Code subagents (general-purpose agent, no shared context) given the built prompt, not through `run`'s
+`claude -p` command line, because the cloud container that ran them has no signed-in CLI. Grading, the ledger and
+the record-read signal (file access time) were the same. Cost is an upper estimate: every token at $3.25 per
+million. Trials used 77k to 84k tokens each, so about $0.26 each and $6.49 in all.
+
+| Condition | Arm | Rule checks passed | Trials passing every check |
+| --- | --- | --- | --- |
+| `record.md` on disk | before #150 | 35/35 | 5/5 |
+| `record.md` on disk | main | 35/35 | 4/5 |
+| `record.md` on disk | main + recall instruction | 35/35 | 4/5 |
+| No record file (`--no-record-file`) | before #150 | 14/35 | 1/5 |
+| No record file (`--no-record-file`) | main | 17/35 | 2/5 |
+
+"Rule checks" leave out the one check per task that only asks for tests; the two misses in the first block were that
+check.
+
+- **With the record file on disk, the bench is at ceiling.** Every agent opened `record.md` (15 of 15) and read the
+  owner's rules from it, so all three arms got every rule. At this record size (a 60,000-byte prompt and a record
+  about the same size) reading the whole file is cheap for the agent, and what the prompt itself carries does not
+  matter. The recall instruction had nothing left to fix.
+- **Without the file, the prompt is all the agent has, and the bench separates.** Main got 3 more rule checks than
+  before #150 (paired mean difference 0.08 of a task's checks, from two of the five tasks) and one more full pass.
+  That is the direction the offline survival count predicts (20 against 12 of 31), but with five pairs it is inside
+  any reasonable noise band: a repetition is needed before calling it.
+- **Where both arms lost the rule, agents did one of two things.** Most implemented the stale spec from the folder
+  and said so. Two stopped and asked for the missing turns instead of guessing; the checks score that as a fail,
+  which is right for the measurement but worth reporting separately.
+
+So the hard condition for comparing records is `--no-record-file` (or a record too long to read whole), and the
+turn-policy comparison needs a task where the agent has a reason not to read the whole file.
 
 ## Limits
 

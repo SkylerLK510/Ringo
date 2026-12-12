@@ -455,6 +455,9 @@ def cmd_run(a):
         die('RINGO_CHILD is set: do not start this from inside a Ringo turn')
     runs.mkdir(parents=True, exist_ok=True)
     log = runs / 'ledger.jsonl'
+    record_file = not a.no_record_file
+    if any(r.get('record_file', True) != record_file for r in ledger(runs)):
+        die('this run folder holds trials of the other record-file condition; use a new run folder')
     done = {(r['task'], r['arm'], r['rep'], r['agent'], r.get('model')) for r in ledger(runs)}
     for t, arm, rep in plan_trials(tasks, arms, a.reps):
         key = (t['id'], arm, rep, a.agent, a.model)
@@ -474,7 +477,7 @@ def cmd_run(a):
         git_snapshot(t['dir'] / 'repo', workdir)
         record_dir = trial / '.ringo' / 'jobs' / str(t['session']['length'] + 1)
         record_dir.mkdir(parents=True)
-        if (src / 'record.md').exists():
+        if record_file and (src / 'record.md').exists():
             shutil.copy(src / 'record.md', record_dir / 'record.md')
         prompt = prompt.replace('{RECORD}', str(record_dir / 'record.md'))
         cmd = agent_command(a.agent, record_dir, workdir, a.model, a.effort, a.trial_usd)
@@ -502,8 +505,8 @@ def cmd_run(a):
                'check_error': checks if isinstance(checks, str) else None,
                'prompt_sha256': sha256(prompt.replace(str(record_dir / 'record.md'), '{RECORD}')),
                'survived': json.loads((src / 'meta.json').read_text())['survived'],
-               'check_probes': t.get('check_probes', {}),
-               'read_record': record_read(stdout, a.agent)}
+               'check_probes': t.get('check_probes', {}), 'record_file': record_file,
+               'read_record': record_read(stdout, a.agent) if record_file else False}
         with log.open('a') as f:
             f.write(json.dumps(row) + '\n')
         passed = isinstance(checks, dict) and all(checks.values())
@@ -635,6 +638,8 @@ def main(argv=None):
     r.add_argument('--model')
     r.add_argument('--effort')
     r.add_argument('--timeout', type=int, default=900)
+    r.add_argument('--no-record-file', action='store_true',
+                   help='leave record.md off disk, so the agent has only the text it is sent')
     rp = sub.add_parser('report')
     rp.add_argument('--runs', required=True)
     rp.add_argument('--json', action='store_true')
