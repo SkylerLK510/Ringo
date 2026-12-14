@@ -15,8 +15,8 @@ from turnrun_native_bridge import Bridge, FRAME_BYTES
 CLI = '/opt/codex'
 MODEL = 'gpt-6-luna'
 DISABLED = ('shell_tool', 'apps', 'plugins', 'hooks', 'multi_agent', 'multi_agent_v2',
-            'model_catalog_lookup', 'code_mode', 'code_mode_only', 'code_mode_host',
-            'image_generation', 'view_image', 'goals', 'memories', 'browser_use', 'computer_use',
+            'code_mode', 'code_mode_only', 'code_mode_host', 'image_generation',
+            'view_image', 'goals', 'memories', 'browser_use', 'computer_use',
             'default_mode_request_user_input', 'request_permissions_tool', 'tool_suggest',
             'skill_search', 'token_budget', 'current_time_reminder', 'sleep_tool',
             'send_message_to_user_async', 'enable_request_compression', 'shell_snapshot')

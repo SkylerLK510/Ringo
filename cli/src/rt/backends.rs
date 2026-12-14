@@ -41,7 +41,7 @@ pub const JUDGE_PRESETS: [(&str, &str); 4] = [
          --disable hooks --disable shell_tool --disable unified_exec --disable skill_search \
          --enable skip_host_skill_discovery --disable unbounded_connection_retries \
          --disable sleep_tool --disable goals --disable view_image --disable image_generation \
-         --disable default_mode_request_user_input --disable multi_agent --disable model_catalog_lookup \
+         --disable default_mode_request_user_input --disable multi_agent \
          -c agents.enabled=false -c tools.experimental_request_user_input.enabled=false \
          -c include_environment_context=false \
          -c include_permissions_instructions=false -c skills.include_instructions=false \
@@ -57,7 +57,7 @@ pub const JUDGE_PRESETS: [(&str, &str); 4] = [
          --disable hooks --disable shell_tool --disable unified_exec --disable skill_search \
          --enable skip_host_skill_discovery --disable unbounded_connection_retries \
          --disable sleep_tool --disable goals --disable view_image --disable image_generation \
-         --disable default_mode_request_user_input --disable multi_agent --disable model_catalog_lookup \
+         --disable default_mode_request_user_input --disable multi_agent \
          -c agents.enabled=false -c tools.experimental_request_user_input.enabled=false \
          -c include_environment_context=false \
          -c include_permissions_instructions=false -c skills.include_instructions=false \
