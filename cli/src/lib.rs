@@ -1022,6 +1022,10 @@ pub(crate) struct RetryWatch {
 }
 
 impl RetryWatch {
+    pub(crate) fn record_stop(&mut self, at: Instant) {
+        self.stopped_at.get_or_insert(at);
+    }
+
     pub(crate) fn stream_end(&self) -> limits::Clock {
         let mut clock = limits::Clock::now();
         if let Some(stopped_at) = self.stopped_at {
@@ -4208,6 +4212,7 @@ impl Session {
                 events.write(line);
                 for note in parser.line(line) {
                     if matches!(note, Note::Fail(_)) && style != Style::Trace {
+                        watch.lock().unwrap_or_else(|e| e.into_inner()).record_stop(Instant::now());
                         stop_group(pid, Duration::from_secs(3), false); // fail closed: stop the turn now
                     }
                     let _ = tx.send(Event::Note(id, note));
@@ -4256,6 +4261,7 @@ impl Session {
                             );
                             for note in parser.violation(reason) {
                                 if style != Style::Trace {
+                                    watch.lock().unwrap_or_else(|e| e.into_inner()).record_stop(Instant::now());
                                     stop_group(pid, Duration::from_secs(3), false);
                                 }
                                 let _ = tx.send(Event::Note(id, note));
@@ -4265,6 +4271,7 @@ impl Session {
                             violated = true;
                             for note in parser.violation("a protocol frame that is not valid UTF-8".into()) {
                                 if style != Style::Trace {
+                                    watch.lock().unwrap_or_else(|e| e.into_inner()).record_stop(Instant::now());
                                     stop_group(pid, Duration::from_secs(3), false);
                                 }
                                 let _ = tx.send(Event::Note(id, note));
@@ -6812,6 +6819,47 @@ mod tests {
             Status::Failed(why) => assert!(why.contains("output line over the"), "{why}"),
             other => panic!("expected a failed job, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fail_closed_stop_caps_leftover_thought_duration_before_shutdown_drain() {
+        let mut s = record_session();
+        let agent = Agent::from_name("claude").unwrap();
+        let id = s
+            .new_job(Kind::Agent { agent, write: false }, "fail closed while thinking")
+            .unwrap();
+        // Open a thinking block, then trigger a fail-closed parse error while trapping SIGTERM
+        // for ~1s so stdout stays open during shutdown drain.
+        let script = r#"trap 'sleep 1; exit 0' TERM
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"**Checking state**"}}}'
+printf '%s\n' 'not valid json'
+sleep 10 & wait $!"#;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        let start = Instant::now();
+        s.spawn(id, cmd, Parser::new(Style::Claude), None, None).unwrap();
+        while s.jobs[id - 1].running() && start.elapsed() < Duration::from_secs(10) {
+            s.pump();
+            thread::sleep(Duration::from_millis(20));
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(s.jobs[id - 1].status, Status::Failed(_)),
+            "expected failed status, got {:?}",
+            s.jobs[id - 1].status
+        );
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "expected SIGTERM drain delay (~1s) to occur, elapsed={elapsed:?}"
+        );
+        assert!(
+            s.jobs[id - 1].thought_time < Duration::from_millis(750),
+            "thought_time {:?} was inflated by post-failure shutdown drain (elapsed {:?})",
+            s.jobs[id - 1].thought_time,
+            elapsed
+        );
     }
 
     #[test]
