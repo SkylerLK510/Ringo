@@ -52,6 +52,8 @@ inventories and entry points can be reviewed and tested together.
 - Rust is formatted by `rustfmt` with [`cli/rustfmt.toml`](cli/rustfmt.toml) and linted by
   `clippy -D warnings`; CI pins the toolchain it uses for both (see the `rust-style` job).
 - Python keeps to the standard library at runtime and to the style of the surrounding code.
+  CI runs `ruff check` with [`ruff.toml`](ruff.toml), which enforces pyflakes errors only
+  (undefined names, unused imports and variables); run `ruff check .` before pushing.
 - Documentation pages are named in `UPPER-KEBAB-CASE.md` and live in the `docs/` folder
   that fits them; [the documentation index](docs/README.md#adding-a-document) explains each folder.
 

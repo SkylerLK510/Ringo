@@ -607,7 +607,8 @@ def grade_all(out):
 
 def seed_all(out, limit, jobs, reviewer=None):
     import workflow
-    data, chosen = dataset(out), []
+    dataset(out)  # fetch and verify the pinned dataset before seeding any run
+    chosen = []
     for run in run_folders(out / 'runs'):
         if limit and len(chosen) >= limit:
             break
