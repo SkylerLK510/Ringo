@@ -71,7 +71,7 @@ class GitWorktreeWorkspaceTests(unittest.TestCase):
         before = self._worktrees()
         workspace = GitWorktreeWorkspace(assignment, self.config, self.repo, self.private)
         with self.assertRaises(WorkspaceError):
-            with workspace as root:
+            with workspace:
                 self.fail("workspace should not have been prepared")
         self.assertEqual(
             self._worktrees(), before, "a git worktree leaked after failed preimage verification"

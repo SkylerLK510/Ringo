@@ -23,7 +23,7 @@ name = "ringo_cli"
 name = "ringo"
 path = "src/main.rs"
 
-# The offline measurement runner (docs/TURN-RUNNER.md). Off by default, so `cargo install` and the
+# The offline measurement runner (docs/evaluation/TURN-RUNNER.md). Off by default, so `cargo install` and the
 # updater's release build make only `ringo`; CI builds and tests it with --all-features.
 [features]
 turnrun = []

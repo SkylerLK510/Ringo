@@ -3,7 +3,7 @@
 One row per run folder (it holds report.json and spec.json):
 - regime: a hash of the harness configuration: the exact implementation, writer prompt, artifact kind, backends,
   roles and loop settings, never the task. Rows from different regimes are never pooled; a model, prompt or release
-  change starts a new regime (docs/AGCL.md, "declared drift").
+  change starts a new regime (docs/research/AGCL.md, "declared drift").
 - eligible: round 1 passed every check, so a policy that stops on passing checks could have stopped there.
 - identical: the delivered editable files are byte-identical to round 1's, so stopping would have delivered the same
   files. A run whose files never change cannot be harmed by stopping, so the change rate bounds the harm rate.
@@ -13,7 +13,7 @@ One row per run folder (it holds report.json and spec.json):
 
 The summary gives, per regime, exact one-sided upper bounds (Clopper-Pearson) on the change rate among the eligible
 runs and on the harm rate among eligible graded runs. Every run here ran the full baseline: the stop rule these labels
-were collected for was measured and rejected (docs/AGCL.md), so no run skips its review.
+were collected for was measured and rejected (docs/research/AGCL.md), so no run skips its review.
 
 usage: python3 shadow_labels.py RUN_OR_FOLDER... [--jsonl OUT] [--alpha 0.05]
 """

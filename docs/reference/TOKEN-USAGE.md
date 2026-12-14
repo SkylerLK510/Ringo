@@ -50,7 +50,7 @@ held as integers over a divisor so both runtimes add exactly the same numbers.
 | Claude Fable 5.1–5.2, Mythos 5.1–5.2 | 1 | 0.025 | 2.0 | 5 | weighted tokens: multiples of the uncached input price |
 | Claude Opus 4.5–4.8 / 5, Sonnet 4.5–4.6 / 5, Haiku 4.5 / 5.5, Fable 5, Mythos 5 | 1 | 0.10 | 2.0 | 5 | weighted tokens: multiples of the uncached input price |
 
-- The Codex rates are the published subscription credit rates in [EXPERIMENTS.md](EXPERIMENTS.md) ("Cost"). OpenAI API
+- The Codex rates are the published subscription credit rates in [EXPERIMENTS.md](../research/EXPERIMENTS.md) ("Cost"). OpenAI API
   docs publish cache-write tiers (`1.25×` for 30m and `2.5×` for 12h on GPT-5.6+), but Codex plan credit tables publish
   no separate cache-write credit rate, so a Codex `cache_write` (normally 0) is charged at the uncached credit rate.
 - The Claude weights are relative to each model's own uncached input price, with per-model cache-read multipliers
@@ -203,7 +203,7 @@ what a native CLI does inside its own turn. Protected grading and the release ru
 Two blocks of the stock Codex request are no use in a shell turn, and the shell turns them off: its skills list and
 its question tool (codex-cli 0.170.0, 2026-11-23, one trivial `codex exec` turn, input tokens: 13,793 with the shell's
 earlier flags; 13,318 without the skills list; 13,368 without the question tool; 12,893 without both, 900 fewer).
-`tools.update_plan.enabled=false` changed nothing (13,793) and is not set. See `docs/SHELL.md`, **Tools a Ringo turn
+`tools.update_plan.enabled=false` changed nothing (13,793) and is not set. See `docs/reference/SHELL.md`, **Tools a Ringo turn
 never needs**. One trivial turn is one measurement, not a claim about a long turn's cost.
 
 A native Codex call carries more than Ringo's prompt. In codex-cli 0.164 the
@@ -211,8 +211,8 @@ stock request added the Codex agent prompt, code-mode and multi-agent tool
 schemas, skills, permission and environment blocks to every call, about 52 KB per
 request and roughly ten thousand input tokens, before Ringo's own text. A work
 round with one writer and six judges paid it seven times. The `codex-chatgpt`
-preset now removes it (see `docs/HARNESS.md`, **Codex children**); the measured
-effect is in the [improvement log](IMPROVEMENT-LOG.md). The remaining cost of a
+preset now removes it (see `docs/reference/HARNESS.md`, **Codex children**); the measured
+effect is in the [improvement log](../evaluation/IMPROVEMENT-LOG.md). The remaining cost of a
 Council round is Ringo's own evidence, sent whole to each judge; `work` now runs the Council only when a task
 opts in, and makes one review call by default.
 

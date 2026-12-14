@@ -8,7 +8,7 @@ The normal local release store now selects release `e777d95353ba6de294a3deec5f2e
 
 New invocations through the stable `ringo.py` launcher use that local release. The optimized verifier remains part of the stable bootstrap and its separate hash is recorded in run provenance. Local activation does not deploy the runtime to other machines. Source publication includes the matching runtime and tests without changing the already approved local bundle.
 
-The later [overfitting and guardrail audit](OVERFITTING-GUARDRAILS.md) records
+The later [overfitting and guardrail audit](../evaluation/OVERFITTING-GUARDRAILS.md) records
 additional metadata/evidence fixes and their separate latency comparison. The
 component speedup below remains the earlier traversal experiment; do not
 attribute the follow-up fixes to those measurements.
@@ -62,6 +62,6 @@ The actual Ringo review reported no defects. Its performance open question is an
 
 ## Evidence and publication scope
 
-Raw paired samples, warmups, commands, stderr, source snapshots and private fixture states remain outside the repository. Runtime sources and matching tests are published alongside these summaries. The preserved patch is against the local pre-optimization prototype and must not be applied again to the current source. The [optimization regression cases](OPTIMIZE-CASES.md) extend offline correctness coverage without changing these measurements or adding normal-path work.
+Raw paired samples, warmups, commands, stderr, source snapshots and private fixture states remain outside the repository. Runtime sources and matching tests are published alongside these summaries. The preserved patch is against the local pre-optimization prototype and must not be applied again to the current source. The [optimization regression cases](../evaluation/OPTIMIZE-CASES.md) extend offline correctness coverage without changing these measurements or adding normal-path work.
 
 Do not compare unpaired absolute numbers from the [earlier feature-overhead study](LATENCY-RESULTS.md) to infer this change's effect. That study compared release features with the prior checkout; this study compares the same feature set immediately before and after the verifier optimization. The [optimization-options note](LATENCY-OPTIMIZATION.md) remains the historical component profile and proposal context.

@@ -89,12 +89,12 @@ Include any model-based scoring of the standalone arm in the same accounting
 boundary; free assessment overhead would make the comparison misleading.
 Keep failures in the denominator and report their resource use. Token savings
 are useful only while required quality and completion hold. See
-[token accounting](TOKEN-USAGE.md).
+[token accounting](../reference/TOKEN-USAGE.md).
 
 ## Current limits and implementation sequence
 
-The protected [evaluator](../evaluate.py) accepts review tasks only. Existing
-guarded improvement searches review prompts/plans. [HarBenchmark](../HarBenchmark.md)
+The protected [evaluator](../../src/evaluate.py) accepts review tasks only. Existing
+guarded improvement searches review prompts/plans. [HarBenchmark](HARBENCHMARK.md)
 has narrow repair-expression and design-arithmetic development fixtures; its
 scores do not establish repository implementation, interaction design or
 architecture quality. Do not relabel those results as coverage of this objective.

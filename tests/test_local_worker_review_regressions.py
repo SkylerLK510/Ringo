@@ -1,5 +1,4 @@
 """Regression coverage for worker review findings; no live inference."""
-import json
 import os
 import subprocess
 import socket

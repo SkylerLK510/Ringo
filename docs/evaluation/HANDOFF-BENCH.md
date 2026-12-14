@@ -4,7 +4,7 @@ A small benchmark for two kinds of harness change: what Ringo's handoff record k
 (compaction), and what a turn-policy instruction does to how the agent works (thinking). It is built so one trial costs
 one agent turn and a trial can still fail for a real reason.
 
-Driver: [`src/handoffbench.py`](../src/handoffbench.py). Tests: `tests/test_handoffbench.py`, with a format example in
+Driver: [`src/handoffbench.py`](../../src/handoffbench.py). Tests: `tests/test_handoffbench.py`, with a format example in
 `tests/handoffbench_example/`. The measured task set is private (see [Tasks](#tasks)).
 
 ## Why it is cheap

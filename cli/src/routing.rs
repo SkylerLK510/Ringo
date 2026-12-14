@@ -215,7 +215,7 @@ pub fn local_worker_capability(ringo_home: &Path) -> Capability {
             reason: "live generation is refused until server-side cancellation is verified against a real runtime"
                 .into(),
             corrective: "use a subscription agent for now; local execution needs its own certification deliverable \
-                         (docs/LOCAL-WORKER.md)"
+                         (docs/reference/LOCAL-WORKER.md)"
                 .into(),
         }
     };

@@ -1,7 +1,7 @@
 # How to use Ringo
 
 Type `/usrman` (or `/help`) in Ringo to see this guide again, or `?` for just the keys. The full reference, with what each mode
-allows and what it was measured to cost, is [docs/SHELL.md](SHELL.md).
+allows and what it was measured to cost, is [docs/reference/SHELL.md](../reference/SHELL.md).
 
 ## Start
 
@@ -402,7 +402,7 @@ Long conversations start fresh from Ringo's record between turns, and `/compacti
 
 The choice applies from the next turn and is kept for the next shell; `/context` shows it beside each agent's fill.
 `RINGO_CONTEXT=adaptive|static|off`, set before starting Ringo, overrides the saved choice for that shell. See
-[One conversation](SHELL.md#one-conversation-and-a-fresh-start).
+[One conversation](../reference/SHELL.md#one-conversation-and-a-fresh-start).
 
 When a newer Ringo is there, the top line says so until you have it: `↑ update ready · /restart` when Ringo has
 built it for you, or `↑ update available · /update` when your copy is one you update yourself, and `/update` then
@@ -435,4 +435,4 @@ says how.
 
 Task checks retain at most 512 KiB per output stream. `/task progress` reports
 truncation, missing output, stale source and unfinished records after restart.
-A pass never accepts the task. See [task check limits](SHARED-TASK-TOOLS.md#task-checks-status).
+A pass never accepts the task. See [task check limits](../reference/SHARED-TASK-TOOLS.md#task-checks-status).

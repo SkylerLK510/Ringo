@@ -1,6 +1,6 @@
 # Getting started
 
-[Documentation](README.md) · [Project home](../README.md)
+[Documentation](../README.md) · [Project home](../../README.md)
 
 Choose the terminal shell for interactive work, or the Python CLI for scripted pipelines.
 Prebuilt releases include the Python runtime, prompts and plans. Source builds use
@@ -50,7 +50,7 @@ checkout, set `RINGO_HOME` to its new absolute path.
 ## Use a prebuilt binary
 
 On macOS (Apple silicon) or Linux (x86-64), the installer in the
-[project README](../README.md#quick-start) is the simplest route. It downloads the
+[project README](../../README.md#quick-start) is the simplest route. It downloads the
 latest release, verifies its SHA-256, puts `ringo` in `~/.local/bin` and its runtime
 in `~/.local/share/ringo`, and that copy keeps itself up to date.
 
@@ -106,7 +106,7 @@ have so far been run only on macOS.
 
 - Native Windows refuses `.cmd` and `.bat` backend and check programs. Call the underlying executable directly, for
   example `node.exe` with the CLI's JavaScript entry point.
-- Private folders are locked to your Windows account. [Portability](EXPERIMENTS.md#9-portability) explains
+- Private folders are locked to your Windows account. [Portability](../research/EXPERIMENTS.md#9-portability) explains
   what that covers and what it doesn't.
 - `/copy` keeps Unicode text intact: text with a non-ASCII letter goes to PowerShell's `Set-Clipboard`, which takes
   it, rather than `clip`, which reads the console codepage and garbles it.
@@ -138,9 +138,9 @@ Install and sign in to at least one supported CLI using its official instruction
 | Ollama | [Official download](https://ollama.com/download) | `ollama:MODEL` |
 
 The shell also supports Antigravity, Grok and custom agents; see the
-[shell reference](SHELL.md#first-run). Ollama is a pipeline backend.
+[shell reference](../reference/SHELL.md#first-run). Ollama is a pipeline backend.
 The shell uses subscription sign-ins. For pipeline authentication and custom commands,
-see [backends](CLI.md#backends).
+see [backends](../reference/CLI.md#backends).
 
 ### First run
 

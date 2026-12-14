@@ -11,7 +11,7 @@ finance specialization remains to be selected.
 This document defines a target, not implemented capabilities or a quality claim.
 Ringo currently runs review/design pipelines, searches review prompts/plans, and
 runs bounded checked and reviewed artifact work (`ringo.py work`, described in the
-[work guide](COUNCIL-WORKFLOW.md)). It has not demonstrated
+[work guide](../reference/COUNCIL-WORKFLOW.md)). It has not demonstrated
 end-to-end scientific or financial research reliability.
 
 ## Selected direction

@@ -3,7 +3,7 @@
 Updated 2026-10-25. The optimized release implementation, latency runner and
 matching tests are now included in the repository source. The owner has already
 adopted the exact measured runtime locally; cloning this repository does not
-activate a release on another machine. See [release management](RELEASES.md).
+activate a release on another machine. See [release management](../reference/RELEASES.md).
 
 This continuation adds offline regression cases for the latency/performance work.
 They exercise observable correctness and accounting. They are not new latency
@@ -40,7 +40,7 @@ no work to normal Ringo invocations. The runtime still hashes complete bundle
 contents on every launch; approval receipts and persistent workers remain future
 options requiring separate assessment.
 
-The [verifier study](VERIFIER-OPTIMIZATION.md) remains the measured evidence:
+The [verifier study](../research/VERIFIER-OPTIMIZATION.md) remains the measured evidence:
 2,000 component pairs and 900 CLI pairs. Its whole-command tail uncertainty is
 unchanged. The [overfitting audit](OVERFITTING-GUARDRAILS.md) adds evidence-binding and
 statistical-gate regressions. The earlier code-review recall validation is still incomplete; no

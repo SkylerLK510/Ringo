@@ -31,8 +31,8 @@ fits on restart, and how much context a later turn needs to retrieve.
 The shell now distinguishes a root-provider in-place compaction from a fresh-thread handoff. Claude and Codex
 compaction events invalidate acknowledged task baselines on that same native conversation; required owner state is
 resent in full, then later changes use deltas again. The saved conversation preserves this obligation across normal restart and invalidation failures. Owner rejections and retractions remain negative evidence. Prompt bytes are accounted for
-before dispatch, with optional fail-closed host admission. See [SHELL.md](SHELL.md#context-continuity-and-prompt-admission)
-and [SHARED-TASK-TOOLS.md](SHARED-TASK-TOOLS.md) for behavior, bounds and recovery.
+before dispatch, with optional fail-closed host admission. See [SHELL.md](../reference/SHELL.md#context-continuity-and-prompt-admission)
+and [SHARED-TASK-TOOLS.md](../reference/SHARED-TASK-TOOLS.md) for behavior, bounds and recovery.
 
 Repository review adds explicit experimental `structured` mode, retaining enclosing Python units while reporting
 fallbacks and clipping; `auto` does not choose it. Review batching helpers keep each diff with its complete file,

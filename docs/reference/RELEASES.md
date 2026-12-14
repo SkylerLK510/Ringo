@@ -143,7 +143,7 @@ python3 bench_latency.py --baseline-release ACTIVE_RELEASE_ID --baseline-state /
 For a bootstrap/verifier code change, also supply
 `--baseline-launcher /PRIVATE/BASELINE/ringo.py` with `--baseline-release` and
 `--baseline-state`. Selecting an old bundle through the new launcher would time
-the new bootstrap in both arms. The [verifier study](VERIFIER-OPTIMIZATION.md)
+the new bootstrap in both arms. The [verifier study](../research/VERIFIER-OPTIMIZATION.md)
 used separate before/after launchers and records that distinction.
 
 The runner uses randomized paired fresh CLI processes for startup, review,

@@ -1,0 +1,8 @@
+# Python lint settings. CI runs `ruff check` with the version pinned in .github/workflows/tests.yml.
+# Only pyflakes rules (F) are enforced: undefined names, unused imports and variables, and similar
+# correctness errors. Formatting is left to the surrounding code's style.
+target-version = "py311"
+line-length = 120
+
+[lint]
+select = ["F"]

@@ -8,7 +8,7 @@ pipelines with them, and watch every job and subagent as it runs.
 
 The shell is a small Rust program (`cli/`). Its `/review`, `/design` and `/work` start the same binary, which runs
 Ringo's pipelines natively, sending the same requests as the Python runtime (see the
-[native runtime notes](NATIVE-RUNTIME.md)), or hands them to `ringo.py` when your release
+[native runtime notes](../architecture/NATIVE-RUNTIME.md)), or hands them to `ringo.py` when your release
 state says so.
 
 ## Install
@@ -412,7 +412,7 @@ terminal: after every turn and at the end, the shell keeps what /restart hands o
 it has yet to hear, its size and Ringo's record, whether /separate is on, and which agent's last turn called a
 connector, so a follow-up keeps them) in `resume.json`, written whole and then renamed. The list shows the
 newest ten for this folder by the owner's latest message. Once the shell that went on keeps its own, the old file is
-renamed `resumed.json`, so one conversation is listed once. /restart goes through the same file. The manual, the step-by-step [user guide](USER-GUIDE.md), is not on screen until you ask for it: `/help` (or
+renamed `resumed.json`, so one conversation is listed once. /restart goes through the same file. The manual, the step-by-step [user guide](../guides/USER-GUIDE.md), is not on screen until you ask for it: `/help` (or
 `/usrman`) prints it into the conversation, followed by the settings in force, and `?` prints just its keys.
 
 | You type | What happens |
@@ -1001,9 +1001,9 @@ has no xhigh, and given it every turn failed at once (agy 1.4.12, gemini-3.8-fla
 
 `ultra` builds on the one extra spend Ringo measured to raise quality. On COMPLEX-01, checks alone passed 3 of 11
 seeded candidates, and one review plus one revision passed 11 of 11. On the
-[26-test code task](EXPERIMENTS.md#2-where-the-tokens-go-one-code-task-with-26-hidden-tests-one-run-per-arm-all-2626),
+[26-test code task](../research/EXPERIMENTS.md#2-where-the-tokens-go-one-code-task-with-26-hidden-tests-one-run-per-arm-all-2626),
 high effort used 54,275 tokens and low effort used 21,754. Both passed all 26 tests, as did the Council variants.
-The [held-out v2 study](EXPERIMENTS.md#5-v2-on-the-held-out-tasks-phase-2) also found the first drafts already passed
+The [held-out v2 study](../research/EXPERIMENTS.md#5-v2-on-the-held-out-tasks-phase-2) also found the first drafts already passed
 all hidden tests in the 36 runs examined. After a turn in the folder that changed files, the shell runs
 `/review #N` (the review
 pipeline, one call, about 70k tokens of material at the median). Outside a git project the turn's before and after

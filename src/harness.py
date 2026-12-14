@@ -258,10 +258,10 @@ TOKEN_KEYS = ('input', 'cache_write', 'cache_read', 'output')
 PAID_STATUSES = ('ok', 'malformed', 'error')  # every attempt is paid for, a failed one too
 
 # Cost weights (W), integers over a per-unit divisor so Python and the Rust mirror agree exactly. See
-# docs/TOKEN-USAGE.md "Cost-weighted usage (W) and the ledger".
+# docs/reference/TOKEN-USAGE.md "Cost-weighted usage (W) and the ledger".
 WEIGHT_KEYS = ('input', 'cache_read', 'cache_write', 'output')
 WEIGHT_UNITS = {'codex_credits': 4_000_000, 'claude_weighted_tokens': 40}   # divisor; dict order = report order
-CODEX_CREDITS = {   # quarter-credits per million tokens; docs/EXPERIMENTS.md "Cost" (lines 24-25)
+CODEX_CREDITS = {   # quarter-credits per million tokens; docs/research/EXPERIMENTS.md "Cost" (lines 24-25)
     'gpt-6.1-sol': {'input': 200, 'cache_read': 10, 'cache_write': 200, 'output': 1000},  # 50 / 2.5 / 50 / 250
     'gpt-6-luna': {'input': 10, 'cache_read': 1, 'cache_write': 10, 'output': 50},        # 2.5 / 0.25 / 2.5 / 12.5
 }
@@ -1474,7 +1474,7 @@ def main(argv=None, *, prog='harness.py'):
         if args.repo and args.context_mode is None:
             args.context_mode = 'auto'
     if args.max_calls is not None:
-        parser.error('--max-calls was removed: the plan sets the number of calls (docs/HARNESS.md)')
+        parser.error('--max-calls was removed: the plan sets the number of calls (docs/reference/HARNESS.md)')
     return task(args, args.command)
 
 

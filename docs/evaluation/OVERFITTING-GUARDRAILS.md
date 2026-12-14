@@ -78,9 +78,9 @@ also needs human verification. [NIST examples](https://www.nist.gov/caissi/cheat
 | Stale pass transferred to new behavior | Checked input digest, normalized plan binding, staged evaluated-code match, activation recheck, scoped backend/checker/default-plan claim | Only the frozen evaluation scope is covered; design, work, overrides, remote provider drift and external resources are not certified |
 | Fast failures or latency tuning | Complete paired schedule, failure-rate checks, per-workload mean/p95 absolute/relative limits, exact launcher identity | Synthetic workloads and a single host do not establish live-provider, cold-cache, concurrency or IDE performance |
 
-The implementation links are [evaluation](../evaluate.py),
-[improvement](../improve.py), [release management](../releases.py),
-[latency assessment](../latency.py) and [experiment runner](../bench_latency.py).
+The implementation links are [evaluation](../../src/evaluate.py),
+[improvement](../../src/improve.py), [release management](../../src/releases.py),
+[latency assessment](../../src/latency.py) and [experiment runner](../../scripts/bench_latency.py).
 
 ## New adversarial cases
 

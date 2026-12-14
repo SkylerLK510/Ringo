@@ -11,7 +11,7 @@ Two layers:
 - `run` (live, budgeted): one agent turn per trial on a copy of the task's folder, graded by the
   task's hidden check. One turn per trial, not a replayed session, is what keeps it cheap.
 
-See docs/HANDOFF-BENCH.md.
+See docs/evaluation/HANDOFF-BENCH.md.
 
 Commands:
   build --tasks DIR --arms FILE --out DIR [--ids a,b]
@@ -40,7 +40,7 @@ FIXED_IDENTITY = {'GIT_AUTHOR_NAME': 'dev', 'GIT_AUTHOR_EMAIL': 'dev@example.inv
                   'GIT_AUTHOR_DATE': '2026-01-05T09:00:00Z', 'GIT_COMMITTER_DATE': '2026-01-05T09:00:00Z'}
 SCRUB = ('RINGO_CHILD', 'RINGO_HOME', 'CODEX_HOME', 'RINGO_CONTEXT', 'RINGO_PROMPT_MAX_BYTES',
          'CLAUDE_CONFIG_DIR')
-# Candidate-visible names never say what is measured (docs/HANDOFF-BENCH.md, blinding).
+# Candidate-visible names never say what is measured (docs/evaluation/HANDOFF-BENCH.md, blinding).
 LEAKY = re.compile(r'bench|eval|judge|experiment|rubric|score|candidate|arena|hidden.?test|probe', re.I)
 
 # The stand-in agent: Codex's app-server protocol, one turn per launch, replaying a scripted reply.

@@ -52,8 +52,8 @@ second one to check the explanation.
 
 Sending work uses the selected agent's account allowance. By default, the shell
 starts in `ask` mode, which lets agents read and edit project files. The
-[setup guide](docs/GETTING-STARTED.md) covers platform details and troubleshooting.
-See the [user guide](docs/USER-GUIDE.md#choose-how-much-agents-may-do) to choose
+[setup guide](docs/guides/GETTING-STARTED.md) covers platform details and troubleshooting.
+See the [user guide](docs/guides/USER-GUIDE.md#choose-how-much-agents-may-do) to choose
 what agents can do.
 
 ## Run a pipeline
@@ -68,19 +68,19 @@ python3 ringo.py work --spec examples/v3-codex.json --out ~/ringo-runs/first-run
 Ringo asks Codex to implement a small `slugify` function, runs the example's checks,
 and reviews the result. Use a fresh output directory outside the checkout for each
 run. Look in `report.json` for checks and usage and in `final/` for files that passed
-the checks. The [first-run guide](docs/GETTING-STARTED.md#first-run) also has a Claude
+the checks. The [first-run guide](docs/guides/GETTING-STARTED.md#first-run) also has a Claude
 Code example.
 
 ## Experiments
 
-See the [research and experiments guide](docs/RESEARCH.md#experiments) for results,
+See the [research and experiments guide](docs/research/RESEARCH.md#experiments) for results,
 failed ideas and what still needs testing.
 
 ## Learn more
 
-- [User guide](docs/USER-GUIDE.md) for handoffs, permissions, images, undo and session recovery.
-- [Pipeline reference](docs/CLI.md) for commands, backends, limits and accounting.
-- [Documentation](docs/README.md), [roadmap](ROADMAP.md) and [contributing](CONTRIBUTING.md).
+- [User guide](docs/guides/USER-GUIDE.md) for handoffs, permissions, images, undo and session recovery.
+- [Pipeline reference](docs/reference/CLI.md) for commands, backends, limits and accounting.
+- [Documentation](docs/README.md), [roadmap](ROADMAP.md), [contributing](CONTRIBUTING.md) and [security policy](SECURITY.md).
 
 Ringo is named after one of my three beloved cats.
 

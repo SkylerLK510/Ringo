@@ -20,3 +20,6 @@ cli/target/
 # OS & editor junk
 .DS_Store
 Thumbs.db
+
+# Release packaging output
+dist/

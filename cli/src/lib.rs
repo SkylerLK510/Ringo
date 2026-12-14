@@ -4517,7 +4517,7 @@ impl Session {
             if let Kind::Ringo { command } = &job.kind {
                 record["command"] = command.as_str().into();
             }
-            // What the usage is of, for the ledger (docs/TOKEN-USAGE.md): the surface and how it is billed, the model calls
+            // What the usage is of, for the ledger (docs/reference/TOKEN-USAGE.md): the surface and how it is billed, the model calls
             // it made when it reported them, how its context splits into fixed, carried and growth, and the sizes of the
             // record a fresh start began from. Additive: older rows lack these and every reader ignores unknown keys.
             let (surface, billing) = match &job.kind {

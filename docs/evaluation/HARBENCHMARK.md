@@ -6,7 +6,7 @@
 
 HarBenchmark v0.1 is Ringo's runnable **public development benchmark**. It checks
 bounded answers across six areas using Python 3.11+ and the standard library.
-The implementation and public cases live in [harbenchmark.py](harbenchmark.py).
+The implementation and public cases live in [harbenchmark.py](../../scripts/harbenchmark.py).
 It makes no model calls and adds no work to Ringo's review/design/work execution.
 
 **Status:** twelve cases implemented; scorer verified with reference fixtures.
@@ -182,5 +182,5 @@ different gold selection and grading and is deliberately not pooled with it.
 
 For benchmark blind spots, proposed harder cases, unresolved research questions
 and the no-added-interactive-wait requirement, see
-[BENCHMARK-GAPS.md](docs/BENCHMARK-GAPS.md) and
-[SECURITY-CI-BOT-RESEARCH.md](docs/SECURITY-CI-BOT-RESEARCH.md).
+[BENCHMARK-GAPS.md](BENCHMARK-GAPS.md) and
+[SECURITY-CI-BOT-RESEARCH.md](../research/SECURITY-CI-BOT-RESEARCH.md).

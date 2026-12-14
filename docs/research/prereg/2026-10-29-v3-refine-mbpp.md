@@ -8,7 +8,7 @@ of this file with its reason.
 
 Do four token-neutral refinements raise V3's hidden-test pass rate on unseen tasks without adding token volume?
 
-The refinements come from reading HumanEval+ failures (HumanEval/34 and /47; `docs/AGCL.md`), so HumanEval+ is now a
+The refinements come from reading HumanEval+ failures (HumanEval/34 and /47; `docs/research/AGCL.md`), so HumanEval+ is now a
 development set for them and cannot test them. MBPP+ has not been used to build or tune any part of Ringo.
 
 | # | Change | Commit | Where it acts |
