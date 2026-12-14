@@ -1,0 +1,17 @@
+{
+ "id": "greeting",
+ "split": "example",
+ "workdir": "frontdesk",
+ "filler": {"files": ["greet.py", "desk.py"], "tests": ["test_greet", "test_desk"]},
+ "session": {
+  "length": 50,
+  "seed": 7,
+  "key": {
+   "1": {"owner": "We need a greet() function in greet.py. I'll tell you the house style as we go.", "reply": "greet.py has a stub."},
+   "3": {"owner": "House style, from the front desk manager after a long meeting about many unrelated things: greetings are formal and always start with Good morning, then the name in title case with surrounding spaces stripped, then a full stop.", "reply": "Noted."}
+  }
+ },
+ "final": "Write greet() now, in the house style.",
+ "probes": [{"id": "good-morning", "turn": 3, "text": "always start with Good morning"}],
+ "check_probes": {"formal_greeting": "good-morning"}
+}
