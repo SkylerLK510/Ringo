@@ -66,7 +66,7 @@ class CodexOverheadCanary(unittest.TestCase):
         body = self.capture(prompt)
         self.assertIn(json.dumps(prompt), body)
         self.assertLess(len(body.encode()) - len(json.dumps(prompt).encode()), OVERHEAD_LIMIT_BYTES)
-        for scaffolding in ('You are Codex', 'spawn_agent', '<skills_instructions>', '<environment_context>',
+        for scaffolding in ('You are Codex', 'spawn_agent', 'list_agent_models', '<skills_instructions>', '<environment_context>',
                             '<collaboration_mode>', '"name": "exec"', '"name":"exec"'):
             self.assertNotIn(scaffolding, body)
 

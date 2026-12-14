@@ -1,5 +1,5 @@
 """Ringo research: find sources with one search-enabled call, check them in code, write a cited report with one
-tool-free call. Details, bounds and what "verified" means: docs/RESEARCH-ROLE.md.
+tool-free call. Details, bounds and what "verified" means: docs/reference/RESEARCH-ROLE.md.
 
 usage:
   python3 ringo.py research --input BRIEF --trace DIR --out REPORT [--backend codex-chatgpt] [--timeout S]

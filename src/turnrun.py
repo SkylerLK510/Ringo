@@ -3,11 +3,11 @@
 The runner binary (`cli/src/bin/turnrun.rs`, built with `cargo build --features turnrun`) runs one
 shell turn through the real `Session` and writes one JSON record. This module is the campaign layer
 around it. It makes no model call of its own and takes no improvement decision. See
-docs/TURN-RUNNER.md.
+docs/evaluation/TURN-RUNNER.md.
 
 The task inventory is private. Its briefs, and above all its checks, are what a task agent must not
 see, so it lives outside this repository and is named with --tasks DIR (or TURNRUN_TASKS):
-DIR/tasks.json plus the checks it names. The protocol a check follows is in docs/TURN-RUNNER.md.
+DIR/tasks.json plus the checks it names. The protocol a check follows is in docs/evaluation/TURN-RUNNER.md.
 
 Commands:
   inventory                                  validate the inventory against the source history
