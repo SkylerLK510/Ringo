@@ -1,5 +1,31 @@
 # Context compaction: current behavior and historical research
 
+## Experimental repeated lines in Adaptive handoffs
+
+Set `RINGO_COMPACT_REPEATS=1` when starting a build containing this experiment to try it
+with Claude or Codex in Adaptive mode. Leave it unset for the original renderer.
+No default, provider setting or model call is added. Use fresh, separate sessions
+for comparisons. Unsetting the variable does not rewrite a previously saved record.
+
+When an older owner turn is omitted and its excerpt would be clipped, Ringo can
+show an identical run of adjacent nonblank lines once with a bracketed total.
+The total includes the displayed line. The count is Ringo metadata. Read the
+original record before using an excerpt as literal input. The original request
+remains in the full record for that handoff.
+
+Ringo only substitutes the counted version if the entire message fits in the
+excerpt, including later instructions, and the labeled result is shorter in
+bytes. It skips messages over 64 KiB and ones containing its count marker.
+It reserves the ordinary excerpt size when selecting other turns, files and
+diffs. This keeps a smaller excerpt from automatically funding a larger reply
+in that record. Content that cannot be folded still uses the original clipping
+rules. A correction near the end of unique text may still require recovery.
+
+Run `cargo test --offline --locked --manifest-path cli/Cargo.toml --lib conversation_record::`
+for the fixed-budget controls. Compare actual handoff decisions separately.
+Record size can influence when Adaptive changes threads, how much earlier history
+fits on restart, and how much context a later turn needs to retrieve.
+
 ## Current implementation, 2026-12-01
 
 The shell now distinguishes a root-provider in-place compaction from a fresh-thread handoff. Claude and Codex
