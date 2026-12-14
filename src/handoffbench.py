@@ -189,6 +189,19 @@ def git_snapshot(src, dest):
         subprocess.run(['git', *args], cwd=dest, env=env, check=True, capture_output=True)
 
 
+def folder_changed(workdir):
+    """Did the agent change anything in its folder? An agent that stops to ask leaves it as the snapshot.
+
+    Byte-code caches don't count: running the existing tests is not a change."""
+    env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
+    p = subprocess.run(['git', 'status', '--porcelain', '--untracked-files=all'], cwd=workdir, env=env,
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        return None
+    paths = [line[3:] for line in p.stdout.splitlines() if line.strip()]
+    return any('__pycache__/' not in x and not x.endswith('.pyc') for x in paths)
+
+
 def build_one(task, arm, binary, out):
     """Replay the session through scenariorun, start fresh, send the final message; return what was sent."""
     turns = session(task)
@@ -497,6 +510,7 @@ def cmd_run(a):
         usage, cost = parse_usage(a.agent, stdout)
         if code not in (0, None):
             status = 'failed'
+        changed = folder_changed(workdir)
         checks = run_check(t, workdir)
         row = {'n': n, 'task': t['id'], 'split': t.get('split', 'dev'), 'arm': arm, 'rep': rep, 'agent': a.agent,
                'model': a.model, 'effort': a.effort, 'status': status, 'exit': code, 'seconds': seconds,
@@ -506,6 +520,7 @@ def cmd_run(a):
                'prompt_sha256': sha256(prompt.replace(str(record_dir / 'record.md'), '{RECORD}')),
                'survived': json.loads((src / 'meta.json').read_text())['survived'],
                'check_probes': t.get('check_probes', {}), 'record_file': record_file,
+               'changed': changed,
                'read_record': record_read(stdout, a.agent) if record_file else False}
         with log.open('a') as f:
             f.write(json.dumps(row) + '\n')
@@ -553,7 +568,8 @@ def summarize(rows):
                             'check_rate': sum(score) / len(rs), 'cost_known_usd': round(sum(known), 4),
                             'cost_unknown_trials': len(rs) - len(known),
                             'mean_cost_usd': round(sum(known) / len(known), 4) if known else None,
-                            'mean_seconds': round(sum(r['seconds'] for r in rs) / len(rs), 1)}
+                            'mean_seconds': round(sum(r['seconds'] for r in rs) / len(rs), 1),
+                            'unchanged': sum(1 for r in rs if r.get('changed') is False)}
     base = arms[0] if arms else None
     for arm in arms[1:]:
         diffs = []
@@ -566,7 +582,8 @@ def summarize(rows):
             if x is not None and y is not None:
                 diffs.append(y - x)
         ci = bootstrap_ci(diffs)
-        out['pairs'][f'{arm} - {base}'] = {'tasks': len(diffs),
+        out['pairs'][f'{arm} - {base}'] = {'tasks': len(diffs), 'better': sum(d > 0 for d in diffs),
+                                           'worse': sum(d < 0 for d in diffs), 'same': sum(d == 0 for d in diffs),
                                            'mean_check_rate_diff': round(sum(diffs) / len(diffs), 4) if diffs else None,
                                            'ci95': [round(v, 4) for v in ci] if ci else None}
     # Noise band: the same arm's repeats on the same task (an A/A comparison). RRSI's delta.
@@ -601,13 +618,18 @@ def cmd_report(a):
     if a.json:
         print(json.dumps(s, indent=1))
         return
-    print('arm'.ljust(16) + 'trials  pass  check-rate  $known  $/trial  unknown-cost  secs')
+    print('arm'.ljust(16) + 'trials  pass  check-rate  $known  $/trial  unknown-cost  secs  unchanged')
     for arm, v in s['arms'].items():
         print(f'{arm[:15]:16}{v["trials"]:6}{v["pass"]:6}{v["check_rate"]:12.2f}{v["cost_known_usd"]:8.2f}'
-              f'{(v["mean_cost_usd"] or float("nan")):9.3f}{v["cost_unknown_trials"]:14}{v["mean_seconds"]:6}')
+              f'{(v["mean_cost_usd"] or float("nan")):9.3f}{v["cost_unknown_trials"]:14}{v["mean_seconds"]:6}'
+              f'{v["unchanged"]:11}')
     for k, v in s['pairs'].items():
-        print(f'{k}: {v["mean_check_rate_diff"]} over {v["tasks"]} tasks, 95% CI {v["ci95"]}')
-    print(f'noise band (same arm, same task, max-min check rate): {s["noise_band"]}')
+        print(f'{k}: {v["mean_check_rate_diff"]} over {v["tasks"]} tasks ({v["better"]} better, {v["worse"]} worse, '
+              f'{v["same"]} same), 95% CI {v["ci95"]}')
+    if s['noise_band'] is None:
+        print('noise band: not measured; run --reps 2 or more before reading any difference above')
+    else:
+        print(f'noise band (same arm, same task, max-min check rate): {s["noise_band"]}')
     for k, v in s['rule_checks'].items():
         print(f'rule checks where the rule {k.replace("_", " ")}: honored {v["honored"]}/{v["of"]}')
     print(f'trials that opened the whole record: {s["record_reads"]}')

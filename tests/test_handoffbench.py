@@ -85,20 +85,21 @@ class PlanAndReportTest(unittest.TestCase):
         self.assertAlmostEqual(hb.committed_usd(rows, 0.5), 0.6)
 
     def test_summary_pairs_arms_by_task_and_explains_rule_failures(self):
-        def row(task, arm, ok, survived, read=False, cost=0.1):
-            return {'task': task, 'arm': arm, 'seconds': 10, 'cost_usd': cost, 'read_record': read,
+        def row(task, arm, ok, survived, read=False, cost=0.1, changed=True):
+            return {'task': task, 'arm': arm, 'seconds': 10, 'cost_usd': cost, 'read_record': read, 'changed': changed,
                     'checks': {'rule': ok, 'other': True}, 'survived': {'p': survived},
                     'check_probes': {'rule': 'p'}}
         rows = [row('t1', 'old', False, False), row('t1', 'new', True, True),
                 row('t2', 'old', True, True), row('t2', 'new', True, True),
-                row('t2', 'new', False, False, read=True, cost=None)]
+                row('t2', 'new', False, False, read=True, cost=None, changed=False)]
         s = hb.summarize(rows)
         self.assertEqual(s['arms']['old'], {'trials': 2, 'pass': 1, 'pass_rate': 0.5, 'check_rate': 0.75,
                                             'cost_known_usd': 0.2, 'cost_unknown_trials': 0,
-                                            'mean_cost_usd': 0.1, 'mean_seconds': 10.0})
+                                            'mean_cost_usd': 0.1, 'mean_seconds': 10.0, 'unchanged': 0})
+        self.assertEqual(s['arms']['new']['unchanged'], 1)
         self.assertEqual(s['arms']['new']['cost_unknown_trials'], 1)
         pair = s['pairs']['new - old']
-        self.assertEqual(pair['tasks'], 2)
+        self.assertEqual((pair['tasks'], pair['better'], pair['worse'], pair['same']), (2, 1, 1, 0))
         self.assertAlmostEqual(pair['mean_check_rate_diff'], (0.5 + (0.75 - 1)) / 2, places=4)
         self.assertEqual(s['noise_band'], 0.5)
         self.assertEqual(s['rule_checks'], {'survived': {'honored': 3, 'of': 3},
@@ -158,7 +159,7 @@ class LiveLayerTest(unittest.TestCase):
             self.assertTrue(r['read_record'])
             self.assertEqual(r['usage']['cache_read'], 5000)
         self.assertEqual(rows[0]['survived'], {'good-morning': True})
-        self.assertTrue(all(r['record_file'] for r in rows))
+        self.assertTrue(all(r['record_file'] and r['changed'] for r in rows))
         record = self.runs / 'w001' / '.ringo' / 'jobs' / '51' / 'record.md'
         self.assertTrue(record.is_file())
         self.assertNotIn('{RECORD}', (self.runs / 'w001' / 'agent.out').read_text().replace(str(record), ''))
@@ -189,6 +190,7 @@ class LiveLayerTest(unittest.TestCase):
         self.assertIsNone(rows[0]['cost_usd'])
         self.assertEqual(rows[0]['reserved_usd'], 0.5)
         self.assertEqual(rows[0]['checks'], {'formal_greeting': False, 'returns_text': False})
+        self.assertIs(rows[0]['changed'], False, 'an agent that wrote nothing is told apart from one that got it wrong')
 
     def test_run_folders_inside_the_repository_or_naming_the_measurement_are_refused(self):
         self.runs = ROOT / 'tmp-runs'

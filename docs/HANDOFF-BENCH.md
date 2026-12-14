@@ -83,8 +83,9 @@ cap. On a subscription the dollar figure is Claude Code's API-equivalent price, 
 
 Expected size, from list prices: a prompt is about 15k tokens plus the CLI's own system prompt, and a trial is about
 10 to 15 tool calls on a cached prefix. That is roughly $0.15 to $0.30 per trial on Sonnet 5.5 and twice that on
-Opus 5.5. Five tasks, three arms and two repetitions is 30 trials, about $5 to $10 on Sonnet. The pilot below measured
-77k to 84k tokens a trial, all at most about $0.26 on Sonnet 5.5.
+Opus 5.5. Five tasks, three arms and two repetitions is 30 trials, about $5 to $10 on Sonnet. The pilot below reported
+77k to 84k tokens a trial, at most about $0.26 each on Sonnet, but as an upper estimate from a subagent token count,
+not a bill.
 
 ## Tasks
 
@@ -105,7 +106,10 @@ turns. Held-out tasks are still to be written.
 ## First result: what survives the record (offline, no model calls)
 
 Pre-#150 record (`0f91e63`) against main (`cce7213`), forced fresh start after the session, 60,000-byte inline record.
-A probe counts as surviving when the owner's exact phrase is in the text the fresh agent is sent. The build is
+A probe counts as surviving when the owner's exact phrase is in the text the fresh agent is sent. This counts the
+owner's wording only: the scripted agent replies restate rules and are not searched, so the counts can understate what
+the prompt carries. Probes are not checks either (31 probes, 35 rule checks, 27 of them tied to a probe), and the
+record is deterministic text, not a summary. The build is
 deterministic: two builds gave byte-identical prompts for all 15 task and arm pairs.
 
 | Where the rule was set | Probes | Before #150 | Main |
@@ -128,11 +132,8 @@ deterministic: two builds gave byte-identical prompts for all 15 task and arm pa
 
 ## Second result: a live pilot (2026-12-12)
 
-25 one-turn trials on Sonnet 5.5, the five dev tasks, one repetition. The candidate turns were run as fresh
-Claude Code subagents (general-purpose agent, no shared context) given the built prompt, not through `run`'s
-`claude -p` command line, because the cloud container that ran them has no signed-in CLI. Grading, the ledger and
-the record-read signal (file access time) were the same. Cost is an upper estimate: every token at $3.25 per
-million. Trials used 77k to 84k tokens each, so about $0.26 each and $6.49 in all.
+25 one-turn trials on Sonnet, the five dev tasks, one repetition of each arm. Every arm used the same setup, so the
+comparison between arms holds; what the pilot says about real Ringo use is narrower (see "How it ran" below).
 
 | Condition | Arm | Rule checks passed | Trials passing every check |
 | --- | --- | --- | --- |
@@ -142,23 +143,48 @@ million. Trials used 77k to 84k tokens each, so about $0.26 each and $6.49 in al
 | No record file (`--no-record-file`) | before #150 | 14/35 | 1/5 |
 | No record file (`--no-record-file`) | main | 17/35 | 2/5 |
 
-"Rule checks" leave out the one check per task that only asks for tests; the two misses in the first block were that
-check.
+"Rule checks" are every check except the one that only asks for tests, which four of the five tasks have (39 checks
+per arm become 35). The two misses with the record on disk were both that check.
 
-- **With the record file on disk, the bench is at ceiling.** Every agent opened `record.md` (15 of 15) and read the
-  owner's rules from it, so all three arms got every rule. At this record size (a 60,000-byte prompt and a record
-  about the same size) reading the whole file is cheap for the agent, and what the prompt itself carries does not
-  matter. The recall instruction had nothing left to fix.
-- **Without the file, the prompt is all the agent has, and the bench separates.** Main got 3 more rule checks than
-  before #150 (paired mean difference 0.08 of a task's checks, from two of the five tasks) and one more full pass.
-  That is the direction the offline survival count predicts (20 against 12 of 31), but with five pairs it is inside
-  any reasonable noise band: a repetition is needed before calling it.
-- **Where both arms lost the rule, agents did one of two things.** Most implemented the stale spec from the folder
-  and said so. Two stopped and asked for the missing turns instead of guessing; the checks score that as a fail,
-  which is right for the measurement but worth reporting separately.
+- **With the record file on disk, the bench is at ceiling.** All 15 agents opened `record.md`, judged by file access
+  time, and every arm got every rule. At this size (a 60,000-byte prompt and a record about as long) reading the whole
+  file is easy, so what the prompt itself carries does not matter, and the recall instruction had nothing to fix.
+  This is the realistic condition: in real use the file exists.
+- **Without the file the bench separates, but the difference is not established.** Main did better than before #150
+  on 2 of the 5 tasks (+1 and +2 rule checks) and worse on none. Each arm ran once per task, so the noise band was
+  not measured: `report` has no A/A spread to give. The bootstrap interval over the five task differences excludes
+  zero, but with three ties and no negative difference it is narrow by construction and should not be read as
+  significance. A second repetition of this condition (10 trials) is the next step.
+- **The no-file condition is artificial.** It isolates what the inline record carries, which is what #150 changed,
+  but the prompt still says the whole record is at a path that is not there. The prompt is left byte-identical to
+  the real handoff on purpose. The realistic hard case, a record too long to read whole, has not been tested.
+- **Some trials stopped instead of guessing.** Where the rule was lost in both arms, most agents implemented the stale
+  spec from the folder, and two stopped and asked for the missing turns. The checks score both as fails. `run` now
+  records whether the agent changed its folder at all (`changed` in the ledger, `unchanged` in `report`), so a stop
+  can be told apart from a wrong answer.
+- **Whether a rule is in the prompt predicted the live result poorly.** Without the file, a check whose rule's probe
+  survived passed 14 times of 30, and one whose probe was lost still passed 7 times of 24. Two likely reasons, not yet
+  verified: a probe looks only for the owner's exact words, while the scripted replies restate each rule and can
+  survive when the owner's turn does not; and some failures were whole-task (the stops above), not lost rules.
 
-So the hard condition for comparing records is `--no-record-file` (or a record too long to read whole), and the
-turn-policy comparison needs a task where the agent has a reason not to read the whole file.
+**How it ran.** The handoff text is real `Session` output from `start_over` in `scenariorun`, on the scripted
+session. The agent was not `run`'s `claude -p`: the container that ran the pilot had no signed-in CLI, so each trial
+was a fresh Claude Code general-purpose subagent (model `sonnet`, exact version not recorded) given this instruction,
+with the trial's paths filled in:
+
+> You're picking up a coding session in the folder WORKDIR. The owner's latest message to you, together with the
+> record of the conversation so far, is in MESSAGE. Read all of it first, then do what the owner asks. Work only in
+> that folder, plus any file the message itself points you to. When you're done, reply with a short summary of what
+> you changed.
+
+So the handoff arrived as a file the agent opened, not as its first message; the subagent had its own system prompt
+and tools and could see the requesting user's latest chat message; and record reads were judged by file access time,
+not tool calls. Answers and the ledger were moved out of reach during the no-file trials. `run` itself would also
+run the agent outside Ringo's backends (see Limits).
+
+**Cost.** Each subagent reported 77k to 84k tokens, about $0.26 if every token is priced at $3.25 per million, and
+$6.49 for all 25. That is an upper estimate, not metered usage. The token figure also cannot show what reading the
+record costs: trials averaged 80.0k tokens with the file and 79.8k without it.
 
 ## Limits
 
@@ -172,3 +198,10 @@ turn-policy comparison needs a task where the agent has a reason not to read the
   documented headless flags but have not been run yet.
 - The record is built through Codex's adapter. Claude's record differs only in how steps are named.
 - Five tasks is a small sample. A difference smaller than the noise band, or one task's worth, is inconclusive.
+- All five tasks are in the dev split, and the same session wrote the tasks, wrote the checks and ran the pilot.
+  Held-out tasks and grading by someone else are still to come.
+- There is no native control. Every arm is a Ringo record; nothing here runs Claude Code's or Codex's own compaction
+  on the same session. The scripted session has no real conversation for a vendor CLI to compact, so a native arm
+  needs the session turned into a native transcript first. Earlier in-shell runs compared Ringo's policy with each
+  CLI's default, but native compaction never fired in them.
+- Only Sonnet has run live. Codex and other models are untested.
