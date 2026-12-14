@@ -393,7 +393,8 @@ after every turn, so a crash loses at most the turn it cut short.
 Long conversations start fresh from Ringo's record between turns, and `/compaction` chooses when:
 
 - `adaptive`, the default: Ringo's cost model starts one fresh when that saves more than the record costs, and soon
-  after the provider's cache has gone cold. Until it has measured an agent, a conversation past 160k starts fresh, and so does one over 24k whose cache has gone cold.
+  after the provider's cache has gone cold. It weighs tokens by price: while the cache is warm, carrying a
+  conversation is cheap, so a warm one mostly resumes until it nears the size limit. Until it has measured an agent, a conversation past 160k starts fresh, and so does one over 24k whose cache has gone cold.
 - a window, as Claude Code offers one: `200k`, `400k`, `600k`, `800k` or `1m`, or any size between (`350k`). A
   conversation past four fifths of it starts fresh (160k for 200k, 800k for 1m), and the agents are told the window
   too, so a single turn that outgrows it is compacted by the agent within it. An agent caps a window larger than its

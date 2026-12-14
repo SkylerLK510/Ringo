@@ -862,7 +862,20 @@ threads that can be resumed:
   R = 10k: f = 30k saves 12.75k - 10k = 2.75k a call, less than R, so the thread resumes; f = 40k saves 20.25k - 10k
   = 10.25k, at least R and the bar, so it starts fresh; with R = 2k, f = 23k saves 5.5k, at least R but under the bar,
   so it resumes while the cache is warm and starts fresh once it is cold. When only the record condition fails, the
-  log line ends `: the saving does not cover twice the record`. Until a base is measured it is the size test (the guards below still come first), with one exception: idle compaction. With no base, a cache that has gone cold (idle past the assumed life above) and fills over 24,000 tokens (twice the 12,000 `IDLE_COMPACT_MIN_CARRY`), the thread starts fresh with no saving estimated, and the log line says `idle compaction`; the record is still held to the half-size rule below. The
+  log line ends `: the saving does not cover twice the record`.
+  Revision 5 adds a price test while the cache is warm and the thread is at or below `handoff_at`: the tokens above
+  are counted as if a cached token cost as much as an uncached one, which it does not. Over five calls, resuming pays
+  `5 r f` (`r` the cache-read price as a share of uncached input); a fresh start pays, once and outside any cache, the
+  base less the share a new conversation still finds cached, the record and the quarter of the carried context the
+  fresh agent reads back, each at `w`, then four calls of the smaller context at `r`. It starts fresh only when that
+  is cheaper. The prices are `context_policy::Price`: Codex `r` 0.05, `w` 1 (a new Codex thread reads none of its
+  base from cache), Claude `r` 0.05, `w` 2.0 (the one-hour cache write; about 70% of the base is shared across
+  sessions). At these prices a warm thread under `handoff_at` resumes (`: cached tokens cost less than the rebuild`),
+  and fresh starts come from a cold cache or the size. In ringo-bench's 2026-12-09 runs revision 4 started warm
+  Codex threads fresh at 26-44k: 32% fewer tokens than Codex's own compaction, 14% more cost at list prices, all
+  three repeats. An offline replay of those traces (an estimate, not a live run) puts revision 5 at the native cost
+  when the owner never pauses, and 23% under it (Codex) and 32% under it (Claude) with three pauses past the cache
+  life. Until a base is measured it is the size test (the guards below still come first), with one exception: idle compaction. With no base, a cache that has gone cold (idle past the assumed life above) and fills over 24,000 tokens (twice the 12,000 `IDLE_COMPACT_MIN_CARRY`), the thread starts fresh with no saving estimated, and the log line says `idle compaction`; the record is still held to the half-size rule below. The
   base includes the first call's own output (usually about a hundred tokens), so it reads slightly high. A Codex call
   is counted only once the turn is known: a resumed thread first replays its previous turn's usage. The constants (0.25 re-read, the 6,400 bar,
   the cache lives) are assumptions from the proposal, not measurements. The log says what it did: `ctx codex: fresh —
@@ -933,7 +946,7 @@ call, and the record may spend at most half of that. On a fresh start the cap is
 around the record (its opening sentence, the pointer to the whole record, any handoff instruction), so all of it stays
 within `3/8 (f - B)` tokens. When the cost model made the decision, the cap is also kept to what leaves the saving at the
 6,400 bar (`0.75 (f - B) - 6,400` tokens; no bar when cold), so the text sent is fresh by the same rule (f = 28k,
-B = 13k, warm: 4,850 tokens, not 5,625). At f = 48k and B = 13k that is 52,500 bytes. Turns from
+B = 13k, warm: 4,850 tokens, not 5,625), and while warm to what still passes the price test (`warm_record_room`). At f = 48k and B = 13k that is 52,500 bytes. Turns from
 before a `/restart` keep the room the lean record leaves them, and the rich tier gets only what is left of the cap; the
 record `/restart` hands on is the lean one (with the path of the uncut one), so the next shell's oldest carried turns
 keep their room. It carries no ground-truth anchor (the fresh start that uses it adds its own, so anchors never pile

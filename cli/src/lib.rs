@@ -1139,6 +1139,9 @@ pub struct Session {
     pub context_mode: context_policy::Mode,
     /// The window `/compaction` chose (the mode is then static): the agents are told it too. None: no window chosen.
     pub compaction_window: Option<u64>,
+    /// The prices the cost model weighs a fresh start by, for every agent. None: each agent's own
+    /// (`context_policy::Price::CODEX` or `CLAUDE`); tests set `Price::TOKENS` to check the token rule alone.
+    pub context_price: Option<context_policy::Price>,
     /// Number of zero-token Ringo handoff compactions performed in this session.
     pub compactions: u32,
     /// Cumulative context tokens shed across Ringo handoff compactions in this session.
@@ -2131,6 +2134,7 @@ impl Session {
             handoff_pinned: false,
             context_mode,
             compaction_window: None,
+            context_price: None,
             compactions: 0,
             context_saved: 0,
             context_note,
@@ -2821,6 +2825,16 @@ impl Session {
         self.windows.get(&agent).copied()
     }
 
+    /// What the cost model takes `agent`'s tokens to cost (see `context_policy::Price`).
+    pub fn price_of(&self, agent: Agent) -> context_policy::Price {
+        self.context_price
+            .unwrap_or(if agent.spec().adapter == Adapter::Claude {
+                context_policy::Price::CLAUDE
+            } else {
+                context_policy::Price::CODEX
+            })
+    }
+
     /// Pure preview of what Ringo's adaptive compaction policy will do on `agent`'s next turn (zero I/O, zero model calls).
     pub fn adaptive_preview(&self, agent: Agent) -> Option<context_policy::Verdict> {
         if self.context_mode != context_policy::Mode::Adaptive || !self.has_conversation(agent) {
@@ -2845,8 +2859,9 @@ impl Session {
             context_policy::CODEX_TTL_S
         };
         let cold = idle_s.is_some_and(|i| i > ttl_s);
+        let price = self.price_of(agent);
         // Estimate lean handoff record size without running git diff; bounded conservatively at 1.5k tokens if unknown.
-        let record_est = if fills > threshold || context_policy::could_start_fresh(fills, base, cold) {
+        let record_est = if fills > threshold || context_policy::could_start_fresh(fills, base, cold, price) {
             Some(
                 self.last_assembly
                     .get(&agent)
@@ -2863,6 +2878,7 @@ impl Session {
             record: record_est,
             idle_s,
             ttl_s,
+            price,
             previous_ended_badly: last.is_some_and(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled)),
             continuation: false,
             fresh_last_turn: last.is_some_and(|j| j.started_fresh),
@@ -8001,7 +8017,7 @@ mod tests {
                 "{sent} bytes over {}",
                 record_cap(fills, Some(base))
             );
-            let room = context_policy::record_room(fills, base, false);
+            let room = context_policy::record_room(fills, base, false, context_policy::Price::TOKENS);
             assert!(
                 sent as u64 / 4 <= room,
                 "fills {fills}: {} tokens over a room of {room}",
@@ -8013,6 +8029,7 @@ mod tests {
                 record: Some(sent as u64 / 4),
                 idle_s: Some(0),
                 ttl_s: context_policy::CODEX_TTL_S,
+                price: context_policy::Price::TOKENS,
                 previous_ended_badly: false,
                 continuation: false,
                 fresh_last_turn: false,
@@ -8339,6 +8356,8 @@ mod tests {
     fn ctx_session(name: &str, fills: u64) -> (Session, Agent) {
         let mut s = record_session();
         s.context_mode = context_policy::Mode::Static;
+        // the token rule alone; `warm_codex_resumes_at_its_own_prices_and_starts_fresh_cold` checks the prices
+        s.context_price = Some(context_policy::Price::TOKENS);
         s.codex_home = s.dir.join("codex-home");
         fs::create_dir_all(&s.codex_home).unwrap();
         let agent = Agent::from_name(name).unwrap();
@@ -8447,6 +8466,28 @@ mod tests {
             let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
             assert!(!fresh && !log.contains("ctx agy"), "{log}");
         }
+    }
+
+    #[test]
+    fn warm_codex_resumes_at_its_own_prices_and_starts_fresh_cold() {
+        // 56k carried over a 13k base: revision 4's token rule started fresh here; priced, the cached carry is cheaper
+        let (mut s, agent) = ctx_session("codex", 56_000);
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.context_price = None;
+        s.bases.insert(agent, VecDeque::from([13_000]));
+        let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
+        assert!(
+            !fresh && log.contains("ctx codex: resume — fills 56.0k base 13.0k: cannot pay even with an empty record"),
+            "{log}"
+        );
+        // the same thread after an hour away: its cache has expired, so the record is the cheaper start
+        let (mut s, agent) = ctx_session("codex", 56_000);
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.context_price = None;
+        s.bases.insert(agent, VecDeque::from([13_000]));
+        s.jobs[0].started = Instant::now() - Duration::from_secs(2 * 3600);
+        let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
+        assert!(fresh && log.contains("(cold)"), "{log}");
     }
 
     #[test]
