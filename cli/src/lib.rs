@@ -14,10 +14,13 @@ pub mod gateway;
 pub mod guardrails;
 pub mod imports;
 pub mod limits;
+pub mod local_agent;
 pub mod parse;
 pub mod routing;
 pub mod rt;
+pub mod session_evidence;
 pub mod state_file;
+pub mod state_ledger;
 pub mod task;
 pub mod task_assignment;
 pub mod task_check;
@@ -117,6 +120,8 @@ pub enum Adapter {
     Claude,
     /// `agy --input-format stream-json --output-format stream-json`, the prompt on stdin.
     Agy,
+    /// `ringo local-worker`: native OpenAI-compatible local model worker with Tier-0 folding.
+    Local,
     /// Any other program: its own command line, the reply as plain text, write turns only.
     Plain,
 }
@@ -297,8 +302,9 @@ impl Spec {
             "codex" => Adapter::Codex,
             "claude" => Adapter::Claude,
             "agy" => Adapter::Agy,
+            "local" => Adapter::Local,
             "plain" => Adapter::Plain,
-            other => return Err(format!("{name}: no adapter `{other}` (codex, claude, agy or plain)")),
+            other => return Err(format!("{name}: no adapter `{other}` (codex, claude, agy, local or plain)")),
         };
         let read = v.get("read").and_then(|b| b.as_bool()).unwrap_or(false);
         if read && adapter == Adapter::Plain {
@@ -2826,7 +2832,7 @@ impl Session {
         if self.context_mode != context_policy::Mode::Adaptive || !self.has_conversation(agent) {
             return None;
         }
-        if !matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude) {
+        if !matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude | Adapter::Local) {
             return None;
         }
         let fills = self.context.get(&agent).copied().unwrap_or(0);
@@ -2839,10 +2845,10 @@ impl Session {
             .collect();
         let last = mine.last();
         let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-        let ttl_s = if agent.spec().adapter == Adapter::Claude {
-            context_policy::CLAUDE_TTL_S
-        } else {
-            context_policy::CODEX_TTL_S
+        let ttl_s = match agent.spec().adapter {
+            Adapter::Claude => context_policy::CLAUDE_TTL_S,
+            Adapter::Local => context_policy::LOCAL_TTL_S,
+            _ => context_policy::CODEX_TTL_S,
         };
         let cold = idle_s.is_some_and(|i| i > ttl_s);
         // Estimate lean handoff record size without running git diff; bounded conservatively at 1.5k tokens if unknown.
@@ -2870,6 +2876,19 @@ impl Session {
         Some(context_policy::decide(&signals, threshold))
     }
 
+    /// Whether this session has folded evidence, a non-empty state ledger, or explicit `RINGO_CONTEXT_MCP=1`,
+    /// warranting mounting the session-scoped `ringo context-server` MCP server.
+    pub fn has_session_context(&self) -> bool {
+        if std::env::var("RINGO_CONTEXT_MCP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+        {
+            return true;
+        }
+        session_evidence::SessionEvidenceStore::open(&self.dir).has_entries()
+            || !state_ledger::StateLedger::load(&self.dir).is_empty()
+    }
+
     /// Live context & compaction inspector for `/context`: shows active policy mode, per-agent context fill,
     /// measured fixed base, cache warmth, and next-turn handoff verdict.
     pub fn context_report(&self, agents: &[Agent]) -> String {
@@ -2889,10 +2908,10 @@ impl Session {
                 .collect();
             let last = mine.last();
             let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-            let ttl_s = if agent.spec().adapter == Adapter::Claude {
-                context_policy::CLAUDE_TTL_S
-            } else {
-                context_policy::CODEX_TTL_S
+            let ttl_s = match agent.spec().adapter {
+                Adapter::Claude => context_policy::CLAUDE_TTL_S,
+                Adapter::Local => context_policy::LOCAL_TTL_S,
+                _ => context_policy::CODEX_TTL_S,
             };
             let warmth = match idle_s {
                 Some(i) if i > ttl_s => format!("cold ({}m idle)", i / 60),
@@ -4509,6 +4528,7 @@ impl Session {
                     Adapter::Codex => ("cli:codex", "subscription"),
                     Adapter::Claude => ("cli:claude", "subscription"),
                     Adapter::Agy => ("cli:agy", "subscription"),
+                    Adapter::Local => ("local:openai", "local"),
                     Adapter::Plain => ("plain", "unknown"),
                 },
                 Kind::Ringo { .. } => ("pipeline", "unknown"),
@@ -5987,6 +6007,7 @@ pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
     let args: &[&str] = match adapter {
         Adapter::Codex => &["login", "status"],
         Adapter::Claude => &["auth", "status", "--json"],
+        Adapter::Local => return SignIn::Yes("local".into()),
         Adapter::Agy | Adapter::Plain => return SignIn::Unknown,
     };
     let mut cmd = Command::new(program);
@@ -6192,7 +6213,7 @@ pub fn plan(agent: Agent, program: &Path) -> Result<Plan, String> {
             }
             Ok(codex_plan(&v["result"]))
         }
-        Adapter::Agy | Adapter::Plain => Err("reports no plan usage".into()),
+        Adapter::Agy | Adapter::Local | Adapter::Plain => Err("reports no plan usage".into()),
     }
 }
 

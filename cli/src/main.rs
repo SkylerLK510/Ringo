@@ -106,6 +106,8 @@ fn main() -> ExitCode {
     let info = args.len() == 1 && matches!(command, Some("-h" | "--help" | "help" | "-V" | "--version" | "version"));
     let allowed = info
         || command == Some("ask-server")
+        || command == Some("context-server")
+        || command == Some("local-worker")
         || command == Some("tools")
         || (std::env::var_os("RINGO_PIPELINE_CHILD").is_none()
             && matches!(command, Some("review" | "design" | "wait")));
@@ -181,6 +183,26 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::FAILURE,
             }
+        }
+        // `ringo context-server SESSION_DIR`: session-scoped MCP server for deterministic evidence hydration & state ledger.
+        Some("context-server") => {
+            let Some(dir) = args.get(1).and_then(|a| a.to_str()) else {
+                eprintln!("usage: ringo context-server SESSION_DIR");
+                return ExitCode::from(2);
+            };
+            match ringo_cli::session_evidence::serve_context_mcp(
+                std::path::Path::new(dir),
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            }
+        }
+        // `ringo local-worker ...`: native OpenAI-compatible local model worker with Tier-0 ingress folding.
+        Some("local-worker") => {
+            let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            ExitCode::from(ringo_cli::local_agent::run_cli(&rest) as u8)
         }
         Some("review" | "design" | "work") => pipeline(args),
         Some("tools") => tools(&args[1..]),

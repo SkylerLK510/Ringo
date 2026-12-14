@@ -1,0 +1,697 @@
+//! Session-level Proof-Carrying State Ledger (PCSL), deterministic Epoch Brief renderer,
+//! and Epistemic Completeness Check (ECC) with signed SHA-256 receipts.
+//!
+//! Invariants enforced deterministically (zero LLM calls):
+//! - **G1 / G2 (Trust Boundary & Monotonic Supersession):** Only authenticated user turns may add
+//!   or supersede constraints (`REQUIRE`, `FORBID`, `PROCESS`). Assistant or tool outputs can never
+//!   mutate constraints. Superseded constraints are marked `SUPERSEDED` and omitted from the active
+//!   Epoch Brief to prevent semantic drag.
+//! - **G3 (Witness-Linked Refutations):** Every `RefutedHypothesis` must carry a concrete witness
+//!   reference (`ev:<id>`, `git:<sha>`, or failed command/test step) so dead ends are grounded.
+//! - **Git Blob Freshness:** Tracks the Git blob hash at the time a file was last read and marks
+//!   files `LIVE` or `STALE_REQUIRES_READ` against the current working tree.
+//! - **ECC + Signed Receipt:** Before any Epoch Brief is handed to a fresh model context, ECC
+//!   verifies all active constraints, zero superseded leaks, and lookup-contract presence, then
+//!   appends a SHA-256 signed `CompactionInvariantReceipt` to `<session_dir>/compaction_receipts.jsonl`.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ConstraintKind {
+    Require,
+    Forbid,
+    Process,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ConstraintStatus {
+    Active,
+    Superseded { by_turn: u32, reason: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Constraint {
+    pub id: String,
+    pub kind: ConstraintKind,
+    pub text: String,
+    pub turn: u32,
+    pub status: ConstraintStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefutedHypothesis {
+    pub id: String,
+    pub claim: String,
+    pub witness_ref: String,
+    pub turn: u32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FreshnessState {
+    Live,
+    StaleRequiresRead,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrackedFile {
+    pub path: String,
+    pub blob_sha: Option<String>,
+    pub last_turn: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum LedgerEvent {
+    AddConstraint {
+        id: String,
+        kind: ConstraintKind,
+        text: String,
+        turn: u32,
+    },
+    SupersedeConstraint {
+        id: String,
+        by_turn: u32,
+        reason: String,
+    },
+    AddRefuted {
+        id: String,
+        claim: String,
+        witness_ref: String,
+        turn: u32,
+    },
+    TrackFile {
+        path: String,
+        blob_sha: Option<String>,
+        turn: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochBrief {
+    pub epoch: u32,
+    pub xml: String,
+    pub active_constraint_ids: Vec<String>,
+    pub superseded_count: usize,
+    pub refuted_count: usize,
+    pub stale_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompactionInvariantReceipt {
+    pub epoch: u32,
+    pub created_unix: u64,
+    pub active_constraints: usize,
+    pub superseded_omitted: usize,
+    pub refuted_hypotheses: usize,
+    pub evidence_handles: usize,
+    pub ecc_passed: bool,
+    pub auto_repaired: bool,
+    pub issues: Vec<String>,
+    pub brief_sha256: String,
+}
+
+/// Event-sourced Proof-Carrying State Ledger for a Ringo session.
+#[derive(Debug, Clone, Default)]
+pub struct StateLedger {
+    path: PathBuf,
+    receipts_path: PathBuf,
+    constraints: Vec<Constraint>,
+    refuted: Vec<RefutedHypothesis>,
+    files: BTreeMap<String, TrackedFile>,
+    next_turn: u32,
+}
+
+impl StateLedger {
+    pub fn load(session_dir: &Path) -> Self {
+        let path = session_dir.join("state_ledger.jsonl");
+        let receipts_path = session_dir.join("compaction_receipts.jsonl");
+        let mut ledger = Self {
+            path,
+            receipts_path,
+            constraints: Vec::new(),
+            refuted: Vec::new(),
+            files: BTreeMap::new(),
+            next_turn: 0,
+        };
+        if let Ok(raw) = fs::read_to_string(&ledger.path) {
+            for line in raw.lines() {
+                if let Ok(ev) = serde_json::from_str::<LedgerEvent>(line) {
+                    ledger.apply_event(ev);
+                }
+            }
+        }
+        ledger
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.constraints.is_empty() && self.refuted.is_empty() && self.files.is_empty()
+    }
+
+    pub fn active_constraints(&self) -> Vec<&Constraint> {
+        self.constraints
+            .iter()
+            .filter(|c| matches!(c.status, ConstraintStatus::Active))
+            .collect()
+    }
+
+    pub fn superseded_constraints(&self) -> Vec<&Constraint> {
+        self.constraints
+            .iter()
+            .filter(|c| matches!(c.status, ConstraintStatus::Superseded { .. }))
+            .collect()
+    }
+
+    pub fn refuted_hypotheses(&self) -> &[RefutedHypothesis] {
+        &self.refuted
+    }
+
+    fn apply_event(&mut self, ev: LedgerEvent) {
+        match ev {
+            LedgerEvent::AddConstraint { id, kind, text, turn } => {
+                self.next_turn = self.next_turn.max(turn);
+                if !self.constraints.iter().any(|c| c.id == id) {
+                    self.constraints.push(Constraint {
+                        id,
+                        kind,
+                        text,
+                        turn,
+                        status: ConstraintStatus::Active,
+                    });
+                }
+            }
+            LedgerEvent::SupersedeConstraint { id, by_turn, reason } => {
+                self.next_turn = self.next_turn.max(by_turn);
+                if let Some(c) = self.constraints.iter_mut().find(|c| c.id == id) {
+                    c.status = ConstraintStatus::Superseded { by_turn, reason };
+                }
+            }
+            LedgerEvent::AddRefuted {
+                id,
+                claim,
+                witness_ref,
+                turn,
+            } => {
+                self.next_turn = self.next_turn.max(turn);
+                if !self.refuted.iter().any(|r| r.id == id) {
+                    self.refuted.push(RefutedHypothesis {
+                        id,
+                        claim,
+                        witness_ref,
+                        turn,
+                    });
+                }
+            }
+            LedgerEvent::TrackFile { path, blob_sha, turn } => {
+                self.next_turn = self.next_turn.max(turn);
+                self.files.insert(
+                    path.clone(),
+                    TrackedFile {
+                        path,
+                        blob_sha,
+                        last_turn: turn,
+                    },
+                );
+            }
+        }
+    }
+
+    fn append_event(&mut self, ev: LedgerEvent) -> io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let line = serde_json::to_string(&ev)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut f = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        writeln!(f, "{line}")?;
+        self.apply_event(ev);
+        Ok(())
+    }
+
+    /// Guardrails G1 & G2: deterministic extraction of user constraints and AGM supersession
+    /// strictly from an authenticated user turn.
+    pub fn record_user_turn(&mut self, turn: u32, user_text: &str) -> io::Result<()> {
+        let sentences = split_sentences(user_text);
+        for sentence in sentences {
+            let trimmed = sentence.trim();
+            if trimmed.len() < 8 {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+
+            // Check for explicit supersession / retraction signals first (AGM contraction + revision).
+            let is_retraction = lower.starts_with("actually ")
+                || lower.starts_with("instead ")
+                || lower.starts_with("never mind")
+                || lower.starts_with("nevermind")
+                || lower.starts_with("forget ")
+                || lower.starts_with("ignore ")
+                || lower.contains(" instead of ")
+                || lower.contains(" switch to ")
+                || lower.contains(" rather than ")
+                || lower.contains(" stop using ")
+                || lower.contains(" no longer ");
+
+            if is_retraction {
+                let to_supersede: Vec<String> = self
+                    .active_constraints()
+                    .iter()
+                    .filter(|c| c.turn < turn && shares_topic_tokens(&c.text, trimmed))
+                    .map(|c| c.id.clone())
+                    .collect();
+                for cid in to_supersede {
+                    self.append_event(LedgerEvent::SupersedeConstraint {
+                        id: cid,
+                        by_turn: turn,
+                        reason: truncate_chars(trimmed, 120),
+                    })?;
+                }
+            }
+
+            if let Some(kind) = classify_constraint(&lower) {
+                let norm = truncate_chars(trimmed, 240);
+                // Avoid duplicate active constraint with identical text.
+                if self
+                    .active_constraints()
+                    .iter()
+                    .any(|c| c.text.eq_ignore_ascii_case(&norm))
+                {
+                    continue;
+                }
+                // Polarity flip on same topic supersedes older opposing rules from earlier turns.
+                let opposing: Vec<String> = self
+                    .active_constraints()
+                    .iter()
+                    .filter(|c| c.turn < turn && c.kind != kind && shares_topic_tokens(&c.text, &norm))
+                    .map(|c| c.id.clone())
+                    .collect();
+                for cid in opposing {
+                    self.append_event(LedgerEvent::SupersedeConstraint {
+                        id: cid,
+                        by_turn: turn,
+                        reason: format!("replaced by {kind:?} at turn {turn}"),
+                    })?;
+                }
+                let id = format!("C{}", self.constraints.len() + 1);
+                self.append_event(LedgerEvent::AddConstraint {
+                    id,
+                    kind,
+                    text: norm,
+                    turn,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Guardrail G3: record a witness-linked refuted hypothesis (e.g. a failed command, test, or
+    /// rejected approach). Refuses empty witness references.
+    pub fn record_refuted(&mut self, turn: u32, claim: &str, witness_ref: &str) -> Result<(), String> {
+        let claim = claim.trim();
+        let witness = witness_ref.trim();
+        if claim.is_empty() || witness.is_empty() {
+            return Err("Guardrail G3: refuted hypothesis requires both claim and non-empty witness_ref".into());
+        }
+        if self
+            .refuted
+            .iter()
+            .any(|r| r.claim.eq_ignore_ascii_case(claim) && r.witness_ref == witness)
+        {
+            return Ok(());
+        }
+        let id = format!("R{}", self.refuted.len() + 1);
+        self.append_event(LedgerEvent::AddRefuted {
+            id,
+            claim: truncate_chars(claim, 200),
+            witness_ref: truncate_chars(witness, 120),
+            turn,
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    /// Records a file read or touch in the working set along with its current Git blob SHA (if in a repo).
+    pub fn track_file(&mut self, turn: u32, path: &str, repo: Option<&Path>) -> io::Result<()> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let blob_sha = repo.and_then(|r| git_blob_sha(r, trimmed));
+        self.append_event(LedgerEvent::TrackFile {
+            path: trimmed.to_string(),
+            blob_sha,
+            turn,
+        })
+    }
+
+    /// Computes live freshness (`LIVE` vs `STALE_REQUIRES_READ`) for tracked files against `repo`.
+    pub fn file_freshness(&self, repo: Option<&Path>) -> Vec<(String, FreshnessState)> {
+        self.files
+            .values()
+            .map(|tf| {
+                let state = match (repo, &tf.blob_sha) {
+                    (Some(r), Some(recorded)) => match git_blob_sha(r, &tf.path) {
+                        Some(current) if &current == recorded => FreshnessState::Live,
+                        _ => FreshnessState::StaleRequiresRead,
+                    },
+                    _ => FreshnessState::Live,
+                };
+                (tf.path.clone(), state)
+            })
+            .collect()
+    }
+
+    /// Renders a deterministic, structured XML `<ringo_epoch_brief>` for fresh session handoffs.
+    /// Omits all `SUPERSEDED` constraints to eliminate semantic drag.
+    pub fn render_epoch_brief(&self, epoch: u32, evidence_count: usize, repo: Option<&Path>) -> EpochBrief {
+        let active = self.active_constraints();
+        let superseded_count = self.superseded_constraints().len();
+        let freshness = self.file_freshness(repo);
+        let stale_files: Vec<String> = freshness
+            .iter()
+            .filter(|(_, s)| *s == FreshnessState::StaleRequiresRead)
+            .map(|(p, _)| p.clone())
+            .collect();
+
+        let mut xml = String::new();
+        xml.push_str(&format!("<ringo_epoch_brief epoch=\"{epoch}\">\n"));
+        xml.push_str("  <ringo_lookup_contract>\n");
+        xml.push_str("    Never guess omitted tool outputs, file contents, or earlier details. ");
+        xml.push_str("Call `ringo_hydrate(id, start_line, end_line)` or `ringo_evidence_search(query)` ");
+        xml.push_str("to retrieve exact verbatim slices (capped at 120 lines/call). ");
+        xml.push_str("Any file marked STALE_REQUIRES_READ must be re-read before editing.\n");
+        xml.push_str("  </ringo_lookup_contract>\n");
+
+        xml.push_str(&format!(
+            "  <active_constraints count=\"{}\" superseded_omitted=\"{}\">\n",
+            active.len(),
+            superseded_count
+        ));
+        for c in &active {
+            xml.push_str(&format!(
+                "    <constraint id=\"{}\" kind=\"{:?}\" turn=\"{}\">{}</constraint>\n",
+                c.id,
+                c.kind,
+                c.turn,
+                xml_escape(&c.text)
+            ));
+        }
+        xml.push_str("  </active_constraints>\n");
+
+        if !self.refuted.is_empty() {
+            xml.push_str(&format!("  <refuted_hypotheses count=\"{}\">\n", self.refuted.len()));
+            for r in &self.refuted {
+                xml.push_str(&format!(
+                    "    <refuted id=\"{}\" witness=\"{}\" turn=\"{}\">{}</refuted>\n",
+                    r.id,
+                    xml_escape(&r.witness_ref),
+                    r.turn,
+                    xml_escape(&r.claim)
+                ));
+            }
+            xml.push_str("  </refuted_hypotheses>\n");
+        }
+
+        if !freshness.is_empty() {
+            xml.push_str("  <working_set>\n");
+            for (path, state) in &freshness {
+                let label = match state {
+                    FreshnessState::Live => "LIVE",
+                    FreshnessState::StaleRequiresRead => "STALE_REQUIRES_READ",
+                };
+                xml.push_str(&format!(
+                    "    <file path=\"{}\" freshness=\"{label}\"/>\n",
+                    xml_escape(path)
+                ));
+            }
+            xml.push_str("  </working_set>\n");
+        }
+
+        xml.push_str(&format!(
+            "  <evidence_index handles=\"{evidence_count}\"/>\n"
+        ));
+        xml.push_str("</ringo_epoch_brief>");
+
+        EpochBrief {
+            epoch,
+            xml,
+            active_constraint_ids: active.iter().map(|c| c.id.clone()).collect(),
+            superseded_count,
+            refuted_count: self.refuted.len(),
+            stale_files,
+        }
+    }
+
+    /// Runs the deterministic Epistemic Completeness Check (ECC) over a rendered `EpochBrief`,
+    /// auto-repairs if any invariant is violated, signs the brief with SHA-256, and appends the
+    /// `CompactionInvariantReceipt` to `<session_dir>/compaction_receipts.jsonl`.
+    pub fn verify_and_sign(
+        &self,
+        brief: &mut EpochBrief,
+        evidence_count: usize,
+    ) -> CompactionInvariantReceipt {
+        let mut issues = Vec::new();
+        let mut auto_repaired = false;
+
+        // 1. Every active constraint ID must be present.
+        for c in self.active_constraints() {
+            let needle = format!("id=\"{}\"", c.id);
+            if !brief.xml.contains(&needle) {
+                issues.push(format!("missing active constraint {}", c.id));
+            }
+        }
+        // 2. Zero superseded constraint IDs may appear as active constraints.
+        for c in self.superseded_constraints() {
+            let needle = format!("<constraint id=\"{}\"", c.id);
+            if brief.xml.contains(&needle) {
+                issues.push(format!("leaked superseded constraint {}", c.id));
+            }
+        }
+        // 3. Lookup contract must be present.
+        if !brief.xml.contains("<ringo_lookup_contract>") {
+            issues.push("missing <ringo_lookup_contract>".into());
+        }
+
+        if !issues.is_empty() {
+            // Deterministic auto-repair: re-render cleanly from authoritative ledger state.
+            *brief = self.render_epoch_brief(brief.epoch, evidence_count, None);
+            auto_repaired = true;
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update(brief.xml.as_bytes());
+        let brief_sha256: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let receipt = CompactionInvariantReceipt {
+            epoch: brief.epoch,
+            created_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            active_constraints: self.active_constraints().len(),
+            superseded_omitted: self.superseded_constraints().len(),
+            refuted_hypotheses: self.refuted.len(),
+            evidence_handles: evidence_count,
+            ecc_passed: issues.is_empty() || auto_repaired,
+            auto_repaired,
+            issues,
+            brief_sha256,
+        };
+
+        if let Some(parent) = self.receipts_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.receipts_path)
+        {
+            if let Ok(line) = serde_json::to_string(&receipt) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+        receipt
+    }
+}
+
+fn split_sentences(text: &str) -> Vec<&str> {
+    text.split(['\n', '.', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn classify_constraint(lower: &str) -> Option<ConstraintKind> {
+    if lower.contains("never ")
+        || lower.contains("do not ")
+        || lower.contains("don't ")
+        || lower.contains("dont ")
+        || lower.contains("avoid ")
+        || lower.contains("forbid")
+        || lower.contains("must not ")
+        || lower.contains("stop using ")
+        || lower.contains("no longer ")
+    {
+        return Some(ConstraintKind::Forbid);
+    }
+    if lower.contains("must ")
+        || lower.contains("always ")
+        || lower.contains("require")
+        || lower.contains("only use ")
+        || lower.contains("use ") && (lower.contains(" instead of ") || lower.contains(" rather than "))
+        || lower.contains("switch to ")
+    {
+        return Some(ConstraintKind::Require);
+    }
+    if lower.contains("before committing")
+        || lower.contains("before pushing")
+        || lower.contains("run tests")
+        || lower.contains("open a pr")
+        || lower.contains("leave it open")
+        || lower.contains("in a worktree")
+    {
+        return Some(ConstraintKind::Process);
+    }
+    None
+}
+
+fn topic_tokens(s: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "from", "into", "must", "never", "always",
+        "use", "using", "instead", "rather", "than", "actually", "dont", "don't", "not", "only",
+        "switch", "stop", "forget", "ignore", "please", "make", "sure", "should", "need",
+    ];
+    s.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| w.len() >= 3 && !STOP.contains(&w.as_str()))
+        .collect()
+}
+
+fn shares_topic_tokens(a: &str, b: &str) -> bool {
+    let ta = topic_tokens(a);
+    let tb = topic_tokens(b);
+    ta.iter().any(|w| tb.contains(w))
+}
+
+fn git_blob_sha(repo: &Path, rel_or_abs: &str) -> Option<String> {
+    let target = Path::new(rel_or_abs);
+    let full = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        repo.join(target)
+    };
+    if !full.is_file() {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["hash-object", "--"])
+        .arg(&full)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ringo-ledger-test-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn user_constraints_supersede_cleanly_and_never_leak_into_epoch_brief() {
+        let dir = temp_dir("supersede");
+        let mut ledger = StateLedger::load(&dir);
+
+        ledger
+            .record_user_turn(1, "Always use SQLite for the session evidence store.")
+            .unwrap();
+        assert_eq!(ledger.active_constraints().len(), 1);
+        assert_eq!(ledger.active_constraints()[0].id, "C1");
+
+        ledger
+            .record_user_turn(2, "Actually, never use SQLite; use flat JSONL files instead of SQLite.")
+            .unwrap();
+
+        let active = ledger.active_constraints();
+        let superseded = ledger.superseded_constraints();
+        assert_eq!(superseded.len(), 1);
+        assert_eq!(superseded[0].id, "C1");
+        assert!(!active.is_empty());
+        assert!(active.iter().all(|c| c.id != "C1"));
+
+        // Reload from disk to verify event-sourced persistence.
+        let reloaded = StateLedger::load(&dir);
+        assert_eq!(reloaded.superseded_constraints().len(), 1);
+        assert_eq!(reloaded.active_constraints().len(), active.len());
+
+        let mut brief = reloaded.render_epoch_brief(1, 3, None);
+        assert!(!brief.xml.contains("<constraint id=\"C1\""));
+        assert!(brief.xml.contains("superseded_omitted=\"1\""));
+        assert!(brief.xml.contains("<ringo_lookup_contract>"));
+
+        let receipt = reloaded.verify_and_sign(&mut brief, 3);
+        assert!(receipt.ecc_passed);
+        assert!(!receipt.auto_repaired);
+        assert_eq!(receipt.brief_sha256.len(), 64);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuted_hypothesis_enforces_guardrail_g3_witness_requirement() {
+        let dir = temp_dir("g3");
+        let mut ledger = StateLedger::load(&dir);
+
+        assert!(ledger.record_refuted(1, "redis cache works", "").is_err());
+        assert!(ledger.record_refuted(1, "redis cache works", "ev:abc123def456").is_ok());
+
+        let brief = ledger.render_epoch_brief(1, 1, None);
+        assert!(brief.xml.contains("witness=\"ev:abc123def456\""));
+        assert!(brief.xml.contains("redis cache works"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

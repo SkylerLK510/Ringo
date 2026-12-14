@@ -171,7 +171,10 @@ impl Session {
             ));
         }
         let (mode, pinned) = (self.context_mode, self.handoff_pinned);
-        let eligible = matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude);
+        let eligible = matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude | Adapter::Local);
+        // Record authenticated user prompt into the session's Proof-Carrying State Ledger (Guardrails G1/G2).
+        let mut state_ledger = crate::state_ledger::StateLedger::load(&self.dir);
+        let _ = state_ledger.record_user_turn(id as u32, prompt);
         let lane = self.lane(agent, id);
         let unheard = self.unheard(agent, &lane);
         // The agent's measured base (what the cost model uses too), and what a conversation being replaced lets its
@@ -284,11 +287,12 @@ impl Session {
                 .collect();
             let last = mine.last();
             let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-            let ttl_s = if agent.spec().adapter == Adapter::Claude {
-                context_policy::CLAUDE_TTL_S
-            } else {
-                context_policy::CODEX_TTL_S
+            let ttl_s = match agent.spec().adapter {
+                Adapter::Claude => context_policy::CLAUDE_TTL_S,
+                Adapter::Local => context_policy::LOCAL_TTL_S,
+                _ => context_policy::CODEX_TTL_S,
             };
+            let open_edit_tx = last.is_some_and(|j| !j.touched.is_empty() && !j.ran);
             let mut signals = context_policy::Signals {
                 fills,
                 base,
@@ -322,7 +326,8 @@ impl Session {
             let extra_tokens = (extra as u64).div_ceil(4);
             record_est = fresh_built.as_ref().map(|b| b.tokens + extra_tokens);
             signals.record = record_est.or(signals.record);
-            let mut v = context_policy::decide(&signals, threshold);
+            let window = self.windows.get(&agent).copied().unwrap_or(0);
+            let mut v = context_policy::decide_with_edit_tx(&signals, threshold, window, open_edit_tx);
             let adaptive = mode == context_policy::Mode::Adaptive;
             let adaptive_cap = if let Some(base) = base.filter(|_| v.saving.is_some()) {
                 let room = context_policy::record_room(fills, base, signals.without_margin(threshold));
@@ -409,7 +414,31 @@ impl Session {
         }
         let file = self.jobs[id - 1].dir.join("record.md");
         let mut write_ok = false;
-        if let Some(candidate) = &picked {
+        if let Some(candidate) = &mut picked {
+            // Mirror the uncut record at `<session_dir>/record.md` so `ringo_hydrate(id="record.md")` works across turns.
+            let _ = fs::write(self.dir.join("record.md"), &candidate.whole);
+            // On a fresh handoff, prepend the deterministic Proof-Carrying `<ringo_epoch_brief>` + ECC receipt
+            // whenever the session has recorded active constraints, refuted hypotheses, or folded evidence.
+            if candidate.fresh {
+                let ev_count = crate::session_evidence::SessionEvidenceStore::open(&self.dir)
+                    .list_entries()
+                    .len();
+                if !state_ledger.is_empty() || ev_count > 0 {
+                    let mut brief = state_ledger.render_epoch_brief(id as u32, ev_count, Some(&self.repo));
+                    let receipt = state_ledger.verify_and_sign(&mut brief, ev_count);
+                    candidate.text = format!("{}\n\n{}", brief.xml, candidate.text);
+                    notes.push(format!(
+                        "ctx {}: attached <ringo_epoch_brief> (constraints={} omitted={} refuted={} ev={} ecc={} sha256={})",
+                        agent.name(),
+                        receipt.active_constraints,
+                        receipt.superseded_omitted,
+                        receipt.refuted_hypotheses,
+                        receipt.evidence_handles,
+                        if receipt.ecc_passed { "ok" } else { "fail" },
+                        &receipt.brief_sha256[..12.min(receipt.brief_sha256.len())]
+                    ));
+                }
+            }
             match fs::write(&file, &candidate.whole) {
                 Ok(()) => {
                     write_ok = true;

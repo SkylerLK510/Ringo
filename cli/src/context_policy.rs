@@ -163,6 +163,88 @@ pub fn could_start_fresh(fills: u64, base: Option<u64>, cold: bool) -> bool {
 pub const CLAUDE_TTL_S: u64 = 3600;
 /// Assumed prompt-cache lifetime of a Codex turn, in seconds (not documented by the provider).
 pub const CODEX_TTL_S: u64 = 1800;
+/// Assumed KV-cache lifetime of a local Ollama/llama.cpp slot, in seconds (default 5 min keep-alive).
+pub const LOCAL_TTL_S: u64 = 300;
+/// Safety ceiling (85% of context window) above which even an open edit-without-test transaction
+/// yields to compaction to avoid hard context overflow.
+pub const EDIT_TX_SAFETY_PERCENT: u64 = 85;
+
+/// Calibrated prompt-cache / KV-cache economic weights for ECOS & EOQ compaction modeling:
+/// `write_x` = cost multiplier of writing/prefilling fresh prefix tokens,
+/// `read_x`  = cost multiplier of reading cached prefix tokens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CacheWeights {
+    pub write_x: f64,
+    pub read_x: f64,
+}
+
+impl CacheWeights {
+    /// Returns calibrated cache weights for the given model/adapter family.
+    pub fn for_adapter(adapter: crate::Adapter, model: Option<&str>) -> Self {
+        let lower = model.unwrap_or("").to_ascii_lowercase();
+        match adapter {
+            crate::Adapter::Claude => {
+                // Claude 1h cache write = 2.0x input, cache read = 0.10x input.
+                Self { write_x: 2.0, read_x: 0.10 }
+            }
+            crate::Adapter::Codex => {
+                // OpenAI / Codex: uncached write = 1.0x, cached read = 0.10x (0.25x on older tiers).
+                let read_x = if lower.contains("gpt-4") { 0.25 } else { 0.10 };
+                Self { write_x: 1.0, read_x }
+            }
+            crate::Adapter::Local => {
+                // Local Apple Silicon KV-cache: prefill compute is ~1.0x, KV reuse per decode step ~0.02x.
+                Self { write_x: 1.0, read_x: 0.02 }
+            }
+            _ => Self { write_x: 1.0, read_x: 0.25 },
+        }
+    }
+
+    /// Relative penalty ratio `(w - r) / r` of resetting a warm cache vs. continuing to read it.
+    pub fn reset_ratio(self) -> f64 {
+        ((self.write_x - self.read_x) / self.read_x.max(0.001)).max(0.0)
+    }
+}
+
+/// Economic Order Quantity (EOQ) optimal peak context before resetting, given carried context,
+/// average per-turn token growth `g`, and calibrated cache weights.
+pub fn eoq_optimal_peak(base: u64, record: u64, avg_turn_growth: u64, weights: CacheWeights) -> u64 {
+    let g = avg_turn_growth.max(1) as f64;
+    let reset_cost = (base.saturating_add(record)) as f64 * weights.reset_ratio();
+    // EOQ: peak growth above base+record scales with sqrt(2 * reset_cost * g).
+    let optimal_growth = (2.0 * reset_cost * g).sqrt();
+    base.saturating_add(record).saturating_add(optimal_growth as u64)
+}
+
+/// Edit-transaction-aware wrapper around `decide()`: when `open_edit_tx` is true (the agent edited
+/// files without yet running a verifying test/build command), defers an adaptive `Fresh` verdict
+/// unless `fills` exceeds `EDIT_TX_SAFETY_PERCENT` (85%) of `window`.
+pub fn decide_with_edit_tx(
+    s: &Signals,
+    fallback_threshold: u64,
+    window: u64,
+    open_edit_tx: bool,
+) -> Verdict {
+    let verdict = decide(s, fallback_threshold);
+    if open_edit_tx && verdict.action == Action::Fresh {
+        let ceiling = if window > 0 {
+            window.saturating_mul(EDIT_TX_SAFETY_PERCENT) / 100
+        } else {
+            fallback_threshold
+        };
+        if s.fills < ceiling {
+            return Verdict {
+                action: Action::Resume,
+                reason: format!(
+                    "guard: open edit transaction (deferring fresh below {} safety ceiling)",
+                    fmt_k(ceiling)
+                ),
+                saving: verdict.saving,
+            };
+        }
+    }
+    verdict
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signals {
@@ -803,5 +885,40 @@ mod tests {
             "{}",
             v.reason
         );
+    }
+
+    #[test]
+    fn edit_transaction_lock_defers_fresh_below_safety_ceiling_and_yields_above() {
+        let s = Signals {
+            fills: 140_000,
+            base: Some(20_000),
+            record: Some(5_000),
+            idle_s: Some(60),
+            ttl_s: CLAUDE_TTL_S,
+            previous_ended_badly: false,
+            continuation: false,
+            fresh_last_turn: false,
+        };
+        // Without edit lock, adaptive decides Fresh.
+        assert_eq!(decide(&s, 160_000).action, Action::Fresh);
+        // With open edit transaction below 85% of 200k (170k), defers to Resume.
+        let deferred = decide_with_edit_tx(&s, 160_000, 200_000, true);
+        assert_eq!(deferred.action, Action::Resume);
+        assert!(deferred.reason.contains("open edit transaction"));
+        // Above 85% safety ceiling (175k >= 170k), yields to Fresh.
+        let over = Signals { fills: 175_000, ..s };
+        assert_eq!(decide_with_edit_tx(&over, 160_000, 200_000, true).action, Action::Fresh);
+    }
+
+    #[test]
+    fn cache_weights_and_eoq_reflect_adapter_cache_economics() {
+        let claude = CacheWeights::for_adapter(crate::Adapter::Claude, Some("claude-sonnet-4-5"));
+        let codex = CacheWeights::for_adapter(crate::Adapter::Codex, Some("gpt-5"));
+        let local = CacheWeights::for_adapter(crate::Adapter::Local, Some("qwen2.5-coder:7b"));
+        assert!(claude.reset_ratio() > codex.reset_ratio());
+        assert!(local.reset_ratio() > claude.reset_ratio());
+        let peak_claude = eoq_optimal_peak(15_000, 3_000, 4_000, claude);
+        let peak_codex = eoq_optimal_peak(15_000, 3_000, 4_000, codex);
+        assert!(peak_claude > peak_codex);
     }
 }

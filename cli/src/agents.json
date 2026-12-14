@@ -35,5 +35,13 @@
     "adapter": "agy",
     "install": "curl -fsSL https://antigravity.google/cli/install.sh | bash      (Windows: irm https://antigravity.google/cli/install.ps1 | iex)",
     "read": true
+  },
+  {
+    "name": "local",
+    "company": "Local OpenAI-compatible Model (Ollama / llama.cpp / MLX)",
+    "adapter": "local",
+    "program": "ollama",
+    "install": "brew install ollama && ollama pull qwen2.5-coder:7b",
+    "read": true
   }
 ]

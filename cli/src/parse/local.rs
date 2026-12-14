@@ -1,0 +1,106 @@
+//! Parser for Ringo's native `Adapter::Local` (`ringo local-worker`) JSONL stream.
+
+use super::{Note, Parser, Tokens, s, u};
+use serde_json::Value;
+
+impl Parser {
+    pub(super) fn local(&mut self, event: &Value) -> Vec<Note> {
+        let kind = s(event, "type");
+        let mut notes = Vec::new();
+        match kind {
+            "session" => {
+                let id = s(event, "id");
+                if !id.is_empty() {
+                    notes.push(Note::Session(id.to_string()));
+                }
+            }
+            "model" => {
+                let model = s(event, "model");
+                if !model.is_empty() {
+                    notes.push(Note::Model(model.to_string()));
+                }
+                let window = u(event, "window");
+                if window > 0 {
+                    notes.push(Note::Window(window));
+                }
+            }
+            "activity" => {
+                let text = s(event, "text");
+                if !text.is_empty() {
+                    notes.push(Note::Activity {
+                        node: None,
+                        text: text.to_string(),
+                    });
+                }
+            }
+            "call" => {
+                notes.push(Note::Call);
+                let input = u(event, "input_tokens");
+                let cached = u(event, "cached_tokens");
+                let total_in = input.saturating_add(cached);
+                if total_in > 0 {
+                    notes.push(Note::CallInput(total_in));
+                    notes.push(Note::Context(total_in));
+                }
+            }
+            "step" => {
+                let text = s(event, "text");
+                if !text.is_empty() {
+                    notes.push(Note::Step(text.to_string()));
+                }
+            }
+            "read" => {
+                let path = s(event, "path");
+                if !path.is_empty() {
+                    notes.push(Note::Read(path.to_string()));
+                }
+            }
+            "touched" => {
+                let path = s(event, "path");
+                if !path.is_empty() {
+                    notes.push(Note::Touched(path.to_string()));
+                }
+            }
+            "ran" => {
+                notes.push(Note::Ran);
+            }
+            "partial" => {
+                let text = s(event, "text");
+                if !text.is_empty() {
+                    notes.push(Note::Partial(text.to_string()));
+                }
+            }
+            "reply" => {
+                let text = s(event, "text");
+                self.reply = text.to_string();
+                notes.push(Note::Reply(self.reply.clone()));
+            }
+            "done" => {
+                self.completed += 1;
+                let tokens = Tokens {
+                    input: u(event, "input_tokens"),
+                    cache_write: u(event, "cache_write"),
+                    cache_read: u(event, "cache_read"),
+                    output: u(event, "output_tokens"),
+                };
+                if tokens.total() > 0 {
+                    notes.push(Note::Tokens(tokens));
+                }
+                let ctx = u(event, "context");
+                if ctx > 0 {
+                    notes.push(Note::Context(ctx));
+                }
+            }
+            "error" => {
+                let msg = s(event, "message");
+                return self.fail(if msg.is_empty() {
+                    "local model worker failed".into()
+                } else {
+                    msg.to_string()
+                });
+            }
+            _ => {}
+        }
+        notes
+    }
+}
