@@ -38,10 +38,10 @@
   },
   {
     "name": "local",
-    "company": "Local OpenAI-compatible Model (Ollama / llama.cpp / MLX)",
+    "company": "Local OpenAI-compatible Model (Ringo-coder / Ollama / MLX)",
     "adapter": "local",
     "program": "ollama",
-    "install": "brew install ollama && ollama pull qwen2.5-coder:7b",
+    "install": "ollama pull qwen2.5-coder:7b && ollama create ringo-coder -f scripts/ringo_coder/Modelfile.ringo-coder",
     "read": true
   }
 ]

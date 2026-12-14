@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_LOCAL_HOST: &str = "127.0.0.1";
 pub const DEFAULT_LOCAL_PORT: u16 = 11434;
 pub const DEFAULT_LOCAL_PATH: &str = "/v1/chat/completions";
-pub const DEFAULT_LOCAL_MODEL: &str = "qwen2.5-coder:7b";
+pub const DEFAULT_LOCAL_MODEL: &str = "ringo-coder";
 pub const DEFAULT_LOCAL_WINDOW: u64 = 32_768;
 const MAX_TOOL_ROUNDS: usize = 12;
 
