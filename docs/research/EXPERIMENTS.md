@@ -268,7 +268,7 @@ A deep-research pass checked 25 published claims: 19 were confirmed and 6 refute
 | Letting a model rewrite an ambiguous brief directly | Below the original brief in 11 of 12 model-benchmark cells (SpecFix, arXiv 2505.07270) | Not tried: published as harmful |
 | Regenerating when the model seems uncertain | Lower pass@1 in 5 of 6 configurations (arXiv 2608.14659; small models) | Not tried: published as harmful |
 | Fixed multi-round repair | Repair with a noisy verifier turned correct answers wrong (arXiv 2607.17641); at a matched budget, more first drafts beat more repairs (Olausson et al., ICLR 2024) | Not tried; `max_rounds` stays bounded by the checks |
-| Context compaction (shrinking history or material) | Vendors compact with a model call over the whole context, which adds tokens; deterministic masking matched LLM summaries at half the cost on SWE-bench Verified (arXiv 2508.21433). Ringo's pipelines keep no history. Offline, windowing changed files to ±15 lines would cut review material 39%, with untested recall ([details](CONTEXT-COMPACTION.md)) | Not adopted now; not tested |
+| Context compaction (shrinking history or material) | Vendors compact with a model call over the whole context, which adds tokens; deterministic masking matched LLM summaries at half the cost on SWE-bench Verified (arXiv 2508.21433). Ringo's pipelines keep no history. Offline, windowing changed files to ±15 lines would cut review material 39%, with untested recall ([details](../architecture/CONTEXT-COMPACTION.md)) | Not adopted now; not tested |
 | Follow the named behaviour over the examples (writer rule) | 4 round-1 losses and no gains on MBPP+ (section 8) | Removed |
 | Stop when unchanged code fails a check, and hand the dispute to a person | Ended 5 MBPP+ runs; V3 delivered 4 of those tasks correctly (section 8) | Removed |
 | A static note on code fitted to one literal example | Fired on 1 of 645 earlier drafts and on none of 300 MBPP+ runs | Removed: inert |
@@ -286,5 +286,5 @@ A deep-research pass checked 25 published claims: 19 were confirmed and 6 refute
   (arXiv 2605.12947) and execution-based selection (DiffCodeGen, arXiv 2605.20473) are the starting points; both
   spend far more samples than Ringo, so the question is a gate that pays only when drafts disagree.
 - **The IDE.** Two of the largest gains need a person in the loop: asking at the fork (a one-click choice where the
-  spec has two readings) and remembering the user's conventions. Both belong in the IDE (see the [Roadmap](../ROADMAP.md)).
+  spec has two readings) and remembering the user's conventions. Both belong in the IDE (see the [Roadmap](../../ROADMAP.md)).
 

@@ -241,7 +241,7 @@ command calls the selected models and uses their accounts.
 The command prints one compact JSON line: status, `final`, the `report.json` path,
 rounds, usage, elapsed time and any error; everything else is in `report.json`.
 The `--out` folder also holds `state.json`, updated after every call, so a caller
-can block on `python3 ringo.py wait OUT` instead of polling (see `docs/HARNESS.md`,
+can block on `python3 ringo.py wait OUT` instead of polling (see `docs/reference/HARNESS.md`,
 **Run state**).
 
 Deeply nested writer JSON is treated as malformed protocol output and can be
@@ -366,7 +366,7 @@ A `ready_for_review` run repairs one task's artifacts. It is not evidence that
 Ringo's workflow improved on unseen tasks. `improve.py` still searches only review
 prompts and plans, with held-out controls and human adoption. Reliability for ML
 or finance research has not been established; see the
-[research requirements](RESEARCH-REQUIREMENTS.md).
+[research requirements](../research/RESEARCH-REQUIREMENTS.md).
 
 ## Tests
 

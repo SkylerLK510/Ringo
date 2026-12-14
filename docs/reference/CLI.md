@@ -1,10 +1,10 @@
 # Pipeline reference
 
-[Documentation](README.md) · [Getting started](GETTING-STARTED.md) · [Project home](../README.md)
+[Documentation](../README.md) · [Getting started](../guides/GETTING-STARTED.md) · [Project home](../../README.md)
 
 Run the examples below from the Ringo checkout. They describe commands, work specs,
 backends, accounting and evaluation tools. For interactive use, start with the
-[shell user guide](USER-GUIDE.md).
+[shell user guide](../guides/USER-GUIDE.md).
 
 ## Commands
 
@@ -52,7 +52,7 @@ Other options:
 - **Changed files:** `--context-mode auto|full|windowed` (default `auto`). `full` sends every changed file whole;
   `windowed` sends a changed file over 16000 bytes as line windows around its changes plus an outline, and lock or
   generated files as a stat line; `auto` is `full` unless the change alone is over the budget, then `windowed`,
-  re-widened to fill the budget. Recall of windowed material is untested; see `docs/CONTEXT-COMPACTION.md`.
+  re-widened to fill the budget. Recall of windowed material is untested; see `docs/architecture/CONTEXT-COMPACTION.md`.
 - **Your own material:** `--input FILE` takes the material as one file instead.
 - **Tools:** the call has no tools on `claude`, `codex-chatgpt` and `ollama:`. The `codex` preset keeps a read-only
   shell, and a custom command's tools are unknown.
@@ -62,7 +62,7 @@ Other options:
 - **ReviewBench output:** `--findings-json FILE` also writes the findings as
   [ReviewBench](https://github.com/review-bench/ReviewBench) agent-contract JSON, one entry per finding and file.
   With `--repo`, files are checked against head and lines are clamped.
-  [adapters/reviewbench](../adapters/reviewbench/README.md) runs Ringo as a ReviewBench reviewer image, so runs can be
+  [adapters/reviewbench](../../adapters/reviewbench/README.md) runs Ringo as a ReviewBench reviewer image, so runs can be
   reproduced and scored with the benchmark's own judge. No ReviewBench result is claimed here.
 - **Custom plans:** JSON files under `plans/`, with their instructions under `prompts/`.
 
@@ -114,7 +114,7 @@ trust limits.
 #### Recommended settings: V3
 
 V3 is the configuration our experiments favour (see
-[experiments log](EXPERIMENTS.md)):
+[experiments log](../research/EXPERIMENTS.md)):
 
 - one strong model at low effort on every role
 - the text protocol, protocol repair and the no-regression gate
@@ -169,15 +169,15 @@ Install it with `cargo install --locked --path cli`, then type `ringo` to open R
 - Say what you want in plain words. The agent you're talking to (Claude Code, Codex, Google's Antigravity CLI (agy),
   Grok or an agent you add) does it in that folder. The default `ask` mode allows project reads and edits;
   command execution and approval prompts depend on the agent. See the
-  [permission guide](USER-GUIDE.md#choose-how-much-agents-may-do) for each provider's behavior.
+  [permission guide](../guides/USER-GUIDE.md#choose-how-much-agents-may-do) for each provider's behavior.
   `/undo` takes a turn's change back.
 - Give a task to several agents at once, each in its own copy, run Ringo's pipelines with them, and watch every job
   and subagent as it runs.
 - On first start, the shell finds the agents installed on your computer and signs you in.
 - One switch (`/mode ask|auto|read`, or Shift-Tab) sets how far every agent may go before it asks you.
 
-Start with the step-by-step [user guide](USER-GUIDE.md) (`/help` in the shell). The full reference is
-[docs/SHELL.md](SHELL.md).
+Start with the step-by-step [user guide](../guides/USER-GUIDE.md) (`/help` in the shell). The full reference is
+[docs/reference/SHELL.md](SHELL.md).
 
 ### The native runtime
 
@@ -192,7 +192,7 @@ the reference.
 - **Releases:** a release can carry the binary only with a passing check for that exact binary. Windows keeps the
   Python runtime.
 
-The [native runtime notes](NATIVE-RUNTIME.md) cover the measurements, the release gate, what stayed in Python,
+The [native runtime notes](../architecture/NATIVE-RUNTIME.md) cover the measurements, the release gate, what stayed in Python,
 and the bugs the port found.
 
 ## Model calls, time limits and cost
@@ -259,7 +259,7 @@ How Ringo keeps calls isolated:
   if that file didn't change during the call.
 - **`codex-chatgpt` calls are single turns with no tools.** So Ringo replaces the Codex agent prompt with one line
   and drops the code-mode, multi-agent, skills and environment blocks that Codex adds to every request (see the
-  [improvement log](IMPROVEMENT-LOG.md)).
+  [improvement log](../evaluation/IMPROVEMENT-LOG.md)).
 - **Tool use is checked.** Ringo parses the CLI's JSON events and records the tokens it reports. A turn that uses a
   tool its backend doesn't declare is rejected.
 - **Traces are private.** `--trace` takes a new folder outside this checkout. It contains private material.
@@ -270,7 +270,7 @@ Sign in with each provider's supported CLI.
 
 Ringo is optimized for working code, sound design judgment and architectural insight, with concrete task outcomes
 and separate evidence for each. Whole-task token efficiency remains an objective while correctness and quality hold.
-The [engineering objectives](ENGINEERING-OBJECTIVES.md) cover task families, measurement, the Council's
+The [engineering objectives](../evaluation/ENGINEERING-OBJECTIVES.md) cover task families, measurement, the Council's
 responsibilities and the gaps in today's review-only evaluator. That direction doesn't start an evaluation or
 improvement campaign by itself.
 
@@ -298,20 +298,20 @@ More detail:
 
 | Document | What it covers |
 | --- | --- |
-| [Harness guide](HARNESS.md) and [agent skill](../skills/ringo-harness/SKILL.md) | How the harness, evaluation and improvement work |
-| [Improvement log](IMPROVEMENT-LOG.md) | Each measured improvement, when it was measured and the change that made it. `improvement_log.py` recomputes every number from raw evidence under `docs/improvements/`, and the tests refuse an entry whose evidence doesn't show the improvement |
+| [Harness guide](HARNESS.md) and [agent skill](../../skills/ringo-harness/SKILL.md) | How the harness, evaluation and improvement work |
+| [Improvement log](../evaluation/IMPROVEMENT-LOG.md) | Each measured improvement, when it was measured and the change that made it. `improvement_log.py` recomputes every number from raw evidence under `docs/evaluation/improvements/`, and the tests refuse an entry whose evidence doesn't show the improvement |
 | [Releases and latency checks](RELEASES.md) | Release bundles, activation, rollback and the latency gate |
-| [Optimization regression cases](OPTIMIZE-CASES.md) | Release integrity before inference, fresh-invocation rechecks and complete timing schedules |
-| [Overfitting audit](OVERFITTING-GUARDRAILS.md) | The evidence and held-out-data guardrails, their tests and their remaining limits |
-| [HarBenchmark](../HarBenchmark.md) | Twelve public development cases and an offline scorer, covering review, constrained repairs, design calculations, artifact consistency, research arithmetic and evaluation/accounting. Its tables keep sourced external results apart from local development evidence and unmeasured coverage |
-| [Benchmark gaps](BENCHMARK-GAPS.md) and [security/CI bot brief](SECURITY-CI-BOT-RESEARCH.md) | Research on benchmark gaps, and a brief for a separate security and CI bot |
+| [Optimization regression cases](../evaluation/OPTIMIZE-CASES.md) | Release integrity before inference, fresh-invocation rechecks and complete timing schedules |
+| [Overfitting audit](../evaluation/OVERFITTING-GUARDRAILS.md) | The evidence and held-out-data guardrails, their tests and their remaining limits |
+| [HarBenchmark](../evaluation/HARBENCHMARK.md) | Twelve public development cases and an offline scorer, covering review, constrained repairs, design calculations, artifact consistency, research arithmetic and evaluation/accounting. Its tables keep sourced external results apart from local development evidence and unmeasured coverage |
+| [Benchmark gaps](../evaluation/BENCHMARK-GAPS.md) and [security/CI bot brief](../research/SECURITY-CI-BOT-RESEARCH.md) | Research on benchmark gaps, and a brief for a separate security and CI bot |
 
 These tools make no provider calls and add no work to a normal harness run. The full offline suite also runs in
 GitHub Actions on Python 3.11 and 3.14.
 
 ## Use from an agent
 
-The [Ringo workflow skill](../skills/ringo-harness/SKILL.md) connects ordinary coding and design work to real, bounded
+The [Ringo workflow skill](../../skills/ringo-harness/SKILL.md) connects ordinary coding and design work to real, bounded
 harness calls.
 
 1. Link the skill's folder into the agent's user skills folder: `~/.agents/skills/` for Codex, `~/.claude/skills/`

@@ -1,6 +1,6 @@
 # OpenCode handoff: task checks and review continuity
 
-Finish the next slice of the existing routing usability plan: make explicit checks and reviews visible and durable within a selected task. Read `AGENTS.md`, `skills/ringo-harness/SKILL.md`, `docs/OPENCODE-ROUTING-USABILITY-HANDOFF.md`, `docs/SHARED-TASK-TOOLS.md`, and the current code before changing anything. This is an implementation brief for the remaining workflow, not a replacement task-engine architecture.
+Finish the next slice of the existing routing usability plan: make explicit checks and reviews visible and durable within a selected task. Read `AGENTS.md`, `skills/ringo-harness/SKILL.md`, `docs/OPENCODE-ROUTING-USABILITY-HANDOFF.md`, `docs/reference/SHARED-TASK-TOOLS.md`, and the current code before changing anything. This is an implementation brief for the remaining workflow, not a replacement task-engine architecture.
 
 ## Starting point
 
@@ -35,7 +35,7 @@ If integrating reviewer selection cannot be done faithfully with the existing ba
 - Reuse the private state and evidence contracts. Preserve schema migration, repository binding, atomic writes, bounds, provenance and read-only gateway behavior.
 - Preserve explicit model precedence and unknown/partial usage reporting. Checks have no inference usage; unavailable review usage is unknown, never zero.
 - Keep `/task start` as one explicit worker turn. Do not activate a local model, download models, start a server, add an API fallback, build a new MCP transport, or change protected evaluation/policy gates.
-- Update `docs/SHELL.md`, relevant user-guide commands and `TASK_USAGE` together.
+- Update `docs/reference/SHELL.md`, relevant user-guide commands and `TASK_USAGE` together.
 
 ## Acceptance and handback
 

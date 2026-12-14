@@ -15,8 +15,8 @@ types or adding autonomous orchestration.
 ## Read first and preserve
 
 - Follow `AGENTS.md` and `skills/ringo-harness/SKILL.md`.
-- Read relevant sections of `docs/SHELL.md`, `docs/TOKEN-USAGE.md`,
-  `docs/NATIVE-RUNTIME.md` and `docs/RELEASES.md` as needed.
+- Read relevant sections of `docs/reference/SHELL.md`, `docs/reference/TOKEN-USAGE.md`,
+  `docs/architecture/NATIVE-RUNTIME.md` and `docs/reference/RELEASES.md` as needed.
 - Keep private task state, prompts, reports, traces and credentials outside the
   checkout. Synthetic test fixtures may be committed; real task contents may not.
 - Preserve subscription authentication, permission modes, process cancellation,
