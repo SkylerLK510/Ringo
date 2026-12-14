@@ -4212,7 +4212,10 @@ impl Session {
                 events.write(line);
                 for note in parser.line(line) {
                     if matches!(note, Note::Fail(_)) && style != Style::Trace {
-                        watch.lock().unwrap_or_else(|e| e.into_inner()).record_stop(Instant::now());
+                        watch
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_stop(Instant::now());
                         stop_group(pid, Duration::from_secs(3), false); // fail closed: stop the turn now
                     }
                     let _ = tx.send(Event::Note(id, note));
@@ -4261,7 +4264,10 @@ impl Session {
                             );
                             for note in parser.violation(reason) {
                                 if style != Style::Trace {
-                                    watch.lock().unwrap_or_else(|e| e.into_inner()).record_stop(Instant::now());
+                                    watch
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .record_stop(Instant::now());
                                     stop_group(pid, Duration::from_secs(3), false);
                                 }
                                 let _ = tx.send(Event::Note(id, note));
@@ -4271,7 +4277,10 @@ impl Session {
                             violated = true;
                             for note in parser.violation("a protocol frame that is not valid UTF-8".into()) {
                                 if style != Style::Trace {
-                                    watch.lock().unwrap_or_else(|e| e.into_inner()).record_stop(Instant::now());
+                                    watch
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .record_stop(Instant::now());
                                     stop_group(pid, Duration::from_secs(3), false);
                                 }
                                 let _ = tx.send(Event::Note(id, note));
