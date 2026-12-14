@@ -32,7 +32,9 @@ _CHATGPT_FLAGS = ('--ignore-user-config --ignore-rules --disable apps --disable 
                   '--enable skip_host_skill_discovery --disable unbounded_connection_retries '
                   # Ringo's calls are single tool-free turns: drop the agent scaffolding Codex adds to each one
                   '--disable sleep_tool --disable goals --disable view_image --disable image_generation '
-                  '--disable default_mode_request_user_input -c include_environment_context=false '
+                  '--disable default_mode_request_user_input --disable multi_agent --disable model_catalog_lookup '
+                  '-c agents.enabled=false -c tools.experimental_request_user_input.enabled=false '
+                  '-c include_environment_context=false '
                   '-c include_permissions_instructions=false -c skills.include_instructions=false '
                   '-c include_collaboration_mode_instructions=false '
                   # Codex flushes usage analytics before it exits, about 0.35 s after the reply is in; nothing
