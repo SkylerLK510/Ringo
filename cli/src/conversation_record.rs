@@ -417,21 +417,23 @@ impl Session {
         if let Some(candidate) = &mut picked {
             // Mirror the uncut record at `<session_dir>/record.md` so `ringo_hydrate(id="record.md")` works across turns.
             let _ = fs::write(self.dir.join("record.md"), &candidate.whole);
-            // On a fresh handoff, prepend the deterministic Proof-Carrying `<ringo_epoch_brief>` + ECC receipt
-            // whenever the session has recorded active constraints, refuted hypotheses, or folded evidence.
-            if candidate.fresh {
+            // On a fresh handoff, prepend the deterministic `<ringo_epoch_brief>` + ECC receipt whenever the session
+            // has recorded constraints, refuted hypotheses, or folded evidence (see `epoch_brief_enabled`).
+            if candidate.fresh && self.epoch_brief_enabled(agent.spec().adapter) {
                 let ev_count = crate::session_evidence::SessionEvidenceStore::open(&self.dir)
                     .list_entries()
                     .len();
                 if !state_ledger.is_empty() || ev_count > 0 {
-                    let mut brief = state_ledger.render_epoch_brief(id as u32, ev_count, Some(&self.repo));
-                    let receipt = state_ledger.verify_and_sign(&mut brief, ev_count);
+                    // The local worker has the lookup tools built in; Claude and Codex only when they are mounted.
+                    let tools = agent.spec().adapter == Adapter::Local || self.context_mcp_enabled();
+                    let mut brief = state_ledger.render_epoch_brief(id as u32, ev_count, Some(&self.repo), tools);
+                    let receipt = state_ledger.verify_and_sign(&mut brief, ev_count, Some(&self.repo));
                     candidate.text = format!("{}\n\n{}", brief.xml, candidate.text);
                     notes.push(format!(
-                        "ctx {}: attached <ringo_epoch_brief> (constraints={} omitted={} refuted={} ev={} ecc={} sha256={})",
+                        "ctx {}: attached <ringo_epoch_brief> (constraints={} superseded={} refuted={} ev={} ecc={} sha256={})",
                         agent.name(),
                         receipt.active_constraints,
-                        receipt.superseded_omitted,
+                        receipt.superseded_listed,
                         receipt.refuted_hypotheses,
                         receipt.evidence_handles,
                         if receipt.ecc_passed { "ok" } else { "fail" },

@@ -9,13 +9,13 @@ ollama create ringo-coder -f scripts/ringo_coder/Modelfile.ringo-coder
 ```
 Ringo's `local` agent defaults to `ringo-coder` (override via `RINGO_LOCAL_MODEL` / `RINGO_LOCAL_URL`).
 
-## 2. Export Verified Compaction Trajectories
+## 2. Export Compaction Trajectories
 ```bash
 python3 scripts/ringo_coder/export_traces.py \
   --sessions-root ~/.ringo/sessions \
   --out-dir ./data/ringo_compact
 ```
-Only sessions whose `compaction_receipts.jsonl` passed the deterministic Epistemic Completeness Check (`ecc_passed: true`) are included in the positive dataset.
+Sessions with a failed Epistemic Completeness Check receipt (`ecc_passed: false`) are left out. That check only confirms each handoff brief matched the state ledger it came from; it is not a task pass/fail signal, so the export is unlabelled data, not a verified positive set. Build `tau_fail` (and trust `tau_compact`) only once sessions carry a real pass/fail result.
 
 ## 3. Train Skill LoRA Adapters (`mlx-lm`, 4-bit QLoRA)
 ```bash
@@ -29,7 +29,7 @@ python3 -m mlx_lm.lora \
 ```
 
 ## 4. Weight-Space Composition (TIES-Merging + Task Negation)
-Combine domain coding ($\tau_{\text{code}}$), verified compaction ($\tau_{\text{compact}}$), and optional failure negation ($-\tau_{\text{fail}}$) in LoRA adapter space (~80 MB per adapter):
+Combine domain coding ($\tau_{\text{code}}$), compaction ($\tau_{\text{compact}}$), and optional failure negation ($-\tau_{\text{fail}}$) in LoRA adapter space (~80 MB per adapter):
 ```bash
 python3 scripts/ringo_coder/weight_space_merge.py \
   --adapter ./adapters/code/adapters.safetensors:0.7 \

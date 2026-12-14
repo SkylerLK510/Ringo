@@ -42,10 +42,7 @@ pub enum FoldedOutput {
     /// Small enough to stay inline in the prompt/tool result without folding.
     Inline(String),
     /// Persisted verbatim to the session evidence store and replaced with a compact pointer stub.
-    Folded {
-        entry: EvidenceEntry,
-        stub: String,
-    },
+    Folded { entry: EvidenceEntry, stub: String },
 }
 
 impl FoldedOutput {
@@ -108,10 +105,7 @@ impl SessionEvidenceStore {
 
     /// True if at least one evidence blob has been recorded for this session.
     pub fn has_entries(&self) -> bool {
-        self.index_path
-            .metadata()
-            .map(|m| m.len() > 0)
-            .unwrap_or(false)
+        self.index_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
     }
 
     /// Computes the deterministic content-addressed evidence ID (`ev:<12-hex>`).
@@ -125,10 +119,7 @@ impl SessionEvidenceStore {
 
     fn blob_path(&self, id: &str) -> Result<PathBuf, String> {
         let bare = id.strip_prefix("ev:").unwrap_or(id);
-        if bare.is_empty()
-            || bare.len() > 64
-            || !bare.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if bare.is_empty() || bare.len() > 64 || !bare.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("invalid evidence id '{id}'"));
         }
         Ok(self.blobs_dir.join(format!("{bare}.txt")))
@@ -158,12 +149,8 @@ impl SessionEvidenceStore {
             let tmp = self.blobs_dir.join(format!("{bare}.tmp.{}", std::process::id()));
             fs::write(&tmp, content)?;
             fs::rename(&tmp, &blob)?;
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.index_path)?;
-            let line = serde_json::to_string(&entry)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let mut f = OpenOptions::new().create(true).append(true).open(&self.index_path)?;
+            let line = serde_json::to_string(&entry).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             writeln!(f, "{line}")?;
         }
         Ok(entry)
@@ -190,10 +177,10 @@ impl SessionEvidenceStore {
         let mut seen = HashMap::new();
         let mut out = Vec::new();
         for line in raw.lines() {
-            if let Ok(entry) = serde_json::from_str::<EvidenceEntry>(line) {
-                if seen.insert(entry.id.clone(), ()).is_none() {
-                    out.push(entry);
-                }
+            if let Ok(entry) = serde_json::from_str::<EvidenceEntry>(line)
+                && seen.insert(entry.id.clone(), ()).is_none()
+            {
+                out.push(entry);
             }
         }
         out
@@ -203,8 +190,7 @@ impl SessionEvidenceStore {
     pub fn read_raw(&self, id: &str) -> Result<String, String> {
         if id == "record" || id == "record.md" {
             let path = self.session_dir.join("record.md");
-            return fs::read_to_string(&path)
-                .map_err(|e| format!("session record.md not available: {e}"));
+            return fs::read_to_string(&path).map_err(|e| format!("session record.md not available: {e}"));
         }
         let path = self.blob_path(id)?;
         fs::read_to_string(&path).map_err(|_| format!("evidence '{id}' not found in {}", self.root.display()))
@@ -357,7 +343,11 @@ fn format_folded_stub(entry: &EvidenceEntry, raw: &str) -> String {
             out.push_str(&format!("{:>5} | {}\n", i + 1, truncate_chars(line, 160)));
         }
         if total > FOLD_HEAD_LINES {
-            out.push_str(&format!("... ({} lines omitted; use ringo_hydrate with id=\"{}\") ...\n", total - FOLD_HEAD_LINES, entry.id));
+            out.push_str(&format!(
+                "... ({} lines omitted; use ringo_hydrate with id=\"{}\") ...\n",
+                total - FOLD_HEAD_LINES,
+                entry.id
+            ));
         }
     } else {
         for (i, line) in lines.iter().take(FOLD_HEAD_LINES).enumerate() {
@@ -385,11 +375,7 @@ fn format_folded_stub(entry: &EvidenceEntry, raw: &str) -> String {
 /// `ringo context-server <session_dir>`: stdio JSON-RPC 2.0 MCP server mounted on Claude and Codex
 /// sessions so models can deterministically hydrate folded evidence, search session records, and
 /// inspect the Proof-Carrying State Ledger without breaking warm process pooling.
-pub fn serve_context_mcp(
-    session_dir: &Path,
-    input: impl BufRead,
-    mut output: impl Write,
-) -> io::Result<()> {
+pub fn serve_context_mcp(session_dir: &Path, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     let store = SessionEvidenceStore::open(session_dir);
     let mut hydration_counts: HashMap<(String, usize, usize), usize> = HashMap::new();
 
@@ -548,7 +534,12 @@ fn handle_search(store: &SessionEvidenceStore, args: &Value) -> Result<String, S
 
 fn handle_ledger_read(session_dir: &Path) -> Result<String, String> {
     let ledger = crate::state_ledger::StateLedger::load(session_dir);
-    let brief = ledger.render_epoch_brief(0, SessionEvidenceStore::open(session_dir).list_entries().len(), None);
+    let brief = ledger.render_epoch_brief(
+        0,
+        SessionEvidenceStore::open(session_dir).list_entries().len(),
+        None,
+        true,
+    );
     Ok(brief.xml)
 }
 

@@ -304,7 +304,11 @@ impl Spec {
             "agy" => Adapter::Agy,
             "local" => Adapter::Local,
             "plain" => Adapter::Plain,
-            other => return Err(format!("{name}: no adapter `{other}` (codex, claude, agy, local or plain)")),
+            other => {
+                return Err(format!(
+                    "{name}: no adapter `{other}` (codex, claude, agy, local or plain)"
+                ));
+            }
         };
         let read = v.get("read").and_then(|b| b.as_bool()).unwrap_or(false);
         if read && adapter == Adapter::Plain {
@@ -2876,17 +2880,19 @@ impl Session {
         Some(context_policy::decide(&signals, threshold))
     }
 
-    /// Whether this session has folded evidence, a non-empty state ledger, or explicit `RINGO_CONTEXT_MCP=1`,
-    /// warranting mounting the session-scoped `ringo context-server` MCP server.
-    pub fn has_session_context(&self) -> bool {
-        if std::env::var("RINGO_CONTEXT_MCP")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
-        {
-            return true;
-        }
-        session_evidence::SessionEvidenceStore::open(&self.dir).has_entries()
-            || !state_ledger::StateLedger::load(&self.dir).is_empty()
+    /// Whether Claude and Codex read turns get the session-scoped `ringo context-server` MCP tools. Opt-in with
+    /// `RINGO_CONTEXT_MCP=1`, and fixed for the life of the process: tool definitions sit at the front of the
+    /// prompt, so a tool list that changed partway through a conversation (for example on the first turn that
+    /// added a ledger entry) would throw away the cached prefix and re-bill the whole context.
+    pub fn context_mcp_enabled(&self) -> bool {
+        env_flag("RINGO_CONTEXT_MCP")
+    }
+
+    /// Whether a fresh handoff to `adapter` opens with the `<ringo_epoch_brief>`. Always for the local worker;
+    /// for Claude and Codex only with `RINGO_EPOCH_BRIEF=1` until the handoff bench shows it helps, since the
+    /// handoff record already carries the owner's own words.
+    pub fn epoch_brief_enabled(&self, adapter: Adapter) -> bool {
+        adapter == Adapter::Local || env_flag("RINGO_EPOCH_BRIEF")
     }
 
     /// Live context & compaction inspector for `/context`: shows active policy mode, per-agent context fill,
@@ -6002,6 +6008,13 @@ pub enum SignIn {
 
 /// Whether the agent is signed in the way Ringo runs it: a subscription login, with API keys removed from the
 /// environment. Reads the agent's own status command; no model call is made.
+/// A boolean environment switch: `1`, `true`, `yes` or `on`.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
 pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
     let adapter = agent.spec().adapter;
     let args: &[&str] = match adapter {

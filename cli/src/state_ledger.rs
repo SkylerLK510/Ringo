@@ -4,15 +4,20 @@
 //! Invariants enforced deterministically (zero LLM calls):
 //! - **G1 / G2 (Trust Boundary & Monotonic Supersession):** Only authenticated user turns may add
 //!   or supersede constraints (`REQUIRE`, `FORBID`, `PROCESS`). Assistant or tool outputs can never
-//!   mutate constraints. Superseded constraints are marked `SUPERSEDED` and omitted from the active
-//!   Epoch Brief to prevent semantic drag.
+//!   mutate constraints. A constraint is superseded only by a later owner sentence that opens with an
+//!   explicit retraction ("actually", "instead", "never mind", "forget", "ignore") and shares a topic word
+//!   with it. Superseded constraints stay in the Epoch Brief, listed apart with the words that replaced
+//!   them, so a wrong match can never silently drop one of the owner's rules.
 //! - **G3 (Witness-Linked Refutations):** Every `RefutedHypothesis` must carry a concrete witness
 //!   reference (`ev:<id>`, `git:<sha>`, or failed command/test step) so dead ends are grounded.
 //! - **Git Blob Freshness:** Tracks the Git blob hash at the time a file was last read and marks
 //!   files `LIVE` or `STALE_REQUIRES_READ` against the current working tree.
-//! - **ECC + Signed Receipt:** Before any Epoch Brief is handed to a fresh model context, ECC
-//!   verifies all active constraints, zero superseded leaks, and lookup-contract presence, then
-//!   appends a SHA-256 signed `CompactionInvariantReceipt` to `<session_dir>/compaction_receipts.jsonl`.
+//! - **ECC + Receipt:** Before any Epoch Brief is handed to a fresh model context, ECC checks the
+//!   rendered brief against the ledger it came from (every active constraint listed, no superseded one
+//!   listed as active, every superseded one still shown, lookup contract present), then appends a
+//!   `CompactionInvariantReceipt` with the brief's SHA-256 hash to `<session_dir>/compaction_receipts.jsonl`.
+//!   This is a self-consistency check of the brief, not a check that the task succeeded, and the hash is
+//!   a fingerprint, not a signature.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -104,6 +109,8 @@ pub struct EpochBrief {
     pub superseded_count: usize,
     pub refuted_count: usize,
     pub stale_files: Vec<String>,
+    /// Whether the brief told the agent it has the `ringo_hydrate` / `ringo_evidence_search` tools.
+    pub tools: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,9 +118,10 @@ pub struct CompactionInvariantReceipt {
     pub epoch: u32,
     pub created_unix: u64,
     pub active_constraints: usize,
-    pub superseded_omitted: usize,
+    pub superseded_listed: usize,
     pub refuted_hypotheses: usize,
     pub evidence_handles: usize,
+    /// True only when the brief as first rendered had no issues; an auto-repaired brief does not pass.
     pub ecc_passed: bool,
     pub auto_repaired: bool,
     pub issues: Vec<String>,
@@ -229,8 +237,7 @@ impl StateLedger {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let line = serde_json::to_string(&ev)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let line = serde_json::to_string(&ev).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let mut f = OpenOptions::new().create(true).append(true).open(&self.path)?;
         writeln!(f, "{line}")?;
         self.apply_event(ev);
@@ -248,20 +255,10 @@ impl StateLedger {
             }
             let lower = trimmed.to_ascii_lowercase();
 
-            // Check for explicit supersession / retraction signals first (AGM contraction + revision).
-            let is_retraction = lower.starts_with("actually ")
-                || lower.starts_with("instead ")
-                || lower.starts_with("never mind")
-                || lower.starts_with("nevermind")
-                || lower.starts_with("forget ")
-                || lower.starts_with("ignore ")
-                || lower.contains(" instead of ")
-                || lower.contains(" switch to ")
-                || lower.contains(" rather than ")
-                || lower.contains(" stop using ")
-                || lower.contains(" no longer ");
-
-            if is_retraction {
+            // Only an explicit retraction at the start of the sentence supersedes earlier rules. Words like
+            // "instead of" in the middle of a sentence ("use ruff instead of flake8") state a new rule; they
+            // do not take back an old one.
+            if is_retraction(&lower) {
                 let to_supersede: Vec<String> = self
                     .active_constraints()
                     .iter()
@@ -287,20 +284,8 @@ impl StateLedger {
                 {
                     continue;
                 }
-                // Polarity flip on same topic supersedes older opposing rules from earlier turns.
-                let opposing: Vec<String> = self
-                    .active_constraints()
-                    .iter()
-                    .filter(|c| c.turn < turn && c.kind != kind && shares_topic_tokens(&c.text, &norm))
-                    .map(|c| c.id.clone())
-                    .collect();
-                for cid in opposing {
-                    self.append_event(LedgerEvent::SupersedeConstraint {
-                        id: cid,
-                        by_turn: turn,
-                        reason: format!("replaced by {kind:?} at turn {turn}"),
-                    })?;
-                }
+                // A rule of the opposite kind on the same topic is kept beside the older one, not swapped in for
+                // it: both carry their turn, and the newer turn wins where they truly conflict.
                 let id = format!("C{}", self.constraints.len() + 1);
                 self.append_event(LedgerEvent::AddConstraint {
                     id,
@@ -370,10 +355,19 @@ impl StateLedger {
     }
 
     /// Renders a deterministic, structured XML `<ringo_epoch_brief>` for fresh session handoffs.
-    /// Omits all `SUPERSEDED` constraints to eliminate semantic drag.
-    pub fn render_epoch_brief(&self, epoch: u32, evidence_count: usize, repo: Option<&Path>) -> EpochBrief {
+    /// Superseded constraints are listed apart from the active ones, with the words that replaced them.
+    /// `tools` says whether the agent has the `ringo_ctx` lookup tools; the lookup contract names them
+    /// only then.
+    pub fn render_epoch_brief(
+        &self,
+        epoch: u32,
+        evidence_count: usize,
+        repo: Option<&Path>,
+        tools: bool,
+    ) -> EpochBrief {
         let active = self.active_constraints();
-        let superseded_count = self.superseded_constraints().len();
+        let superseded = self.superseded_constraints();
+        let superseded_count = superseded.len();
         let freshness = self.file_freshness(repo);
         let stale_files: Vec<String> = freshness
             .iter()
@@ -385,16 +379,16 @@ impl StateLedger {
         xml.push_str(&format!("<ringo_epoch_brief epoch=\"{epoch}\">\n"));
         xml.push_str("  <ringo_lookup_contract>\n");
         xml.push_str("    Never guess omitted tool outputs, file contents, or earlier details. ");
-        xml.push_str("Call `ringo_hydrate(id, start_line, end_line)` or `ringo_evidence_search(query)` ");
-        xml.push_str("to retrieve exact verbatim slices (capped at 120 lines/call). ");
+        if tools {
+            xml.push_str("Call `ringo_hydrate(id, start_line, end_line)` or `ringo_evidence_search(query)` ");
+            xml.push_str("to retrieve exact verbatim slices (capped at 120 lines/call). ");
+        } else {
+            xml.push_str("Re-read the file or re-run the command when you need the exact text. ");
+        }
         xml.push_str("Any file marked STALE_REQUIRES_READ must be re-read before editing.\n");
         xml.push_str("  </ringo_lookup_contract>\n");
 
-        xml.push_str(&format!(
-            "  <active_constraints count=\"{}\" superseded_omitted=\"{}\">\n",
-            active.len(),
-            superseded_count
-        ));
+        xml.push_str(&format!("  <active_constraints count=\"{}\">\n", active.len()));
         for c in &active {
             xml.push_str(&format!(
                 "    <constraint id=\"{}\" kind=\"{:?}\" turn=\"{}\">{}</constraint>\n",
@@ -405,6 +399,25 @@ impl StateLedger {
             ));
         }
         xml.push_str("  </active_constraints>\n");
+        if !superseded.is_empty() {
+            xml.push_str(&format!("  <superseded_constraints count=\"{superseded_count}\">\n"));
+            for c in &superseded {
+                let (by_turn, reason) = match &c.status {
+                    ConstraintStatus::Superseded { by_turn, reason } => (*by_turn, reason.as_str()),
+                    ConstraintStatus::Active => (0, ""),
+                };
+                xml.push_str(&format!(
+                    "    <superseded id=\"{}\" kind=\"{:?}\" turn=\"{}\" by_turn=\"{}\" by=\"{}\">{}</superseded>\n",
+                    c.id,
+                    c.kind,
+                    c.turn,
+                    by_turn,
+                    xml_escape(reason),
+                    xml_escape(&c.text)
+                ));
+            }
+            xml.push_str("  </superseded_constraints>\n");
+        }
 
         if !self.refuted.is_empty() {
             xml.push_str(&format!("  <refuted_hypotheses count=\"{}\">\n", self.refuted.len()));
@@ -435,9 +448,7 @@ impl StateLedger {
             xml.push_str("  </working_set>\n");
         }
 
-        xml.push_str(&format!(
-            "  <evidence_index handles=\"{evidence_count}\"/>\n"
-        ));
+        xml.push_str(&format!("  <evidence_index handles=\"{evidence_count}\"/>\n"));
         xml.push_str("</ringo_epoch_brief>");
 
         EpochBrief {
@@ -447,6 +458,7 @@ impl StateLedger {
             superseded_count,
             refuted_count: self.refuted.len(),
             stale_files,
+            tools,
         }
     }
 
@@ -457,6 +469,7 @@ impl StateLedger {
         &self,
         brief: &mut EpochBrief,
         evidence_count: usize,
+        repo: Option<&Path>,
     ) -> CompactionInvariantReceipt {
         let mut issues = Vec::new();
         let mut auto_repaired = false;
@@ -472,7 +485,11 @@ impl StateLedger {
         for c in self.superseded_constraints() {
             let needle = format!("<constraint id=\"{}\"", c.id);
             if brief.xml.contains(&needle) {
-                issues.push(format!("leaked superseded constraint {}", c.id));
+                issues.push(format!("superseded constraint {} listed as active", c.id));
+            }
+            let shown = format!("<superseded id=\"{}\"", c.id);
+            if !brief.xml.contains(&shown) {
+                issues.push(format!("superseded constraint {} missing from the brief", c.id));
             }
         }
         // 3. Lookup contract must be present.
@@ -482,17 +499,13 @@ impl StateLedger {
 
         if !issues.is_empty() {
             // Deterministic auto-repair: re-render cleanly from authoritative ledger state.
-            *brief = self.render_epoch_brief(brief.epoch, evidence_count, None);
+            *brief = self.render_epoch_brief(brief.epoch, evidence_count, repo, brief.tools);
             auto_repaired = true;
         }
 
         let mut hasher = Sha256::new();
         hasher.update(brief.xml.as_bytes());
-        let brief_sha256: String = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let brief_sha256: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
 
         let receipt = CompactionInvariantReceipt {
             epoch: brief.epoch,
@@ -501,10 +514,10 @@ impl StateLedger {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
             active_constraints: self.active_constraints().len(),
-            superseded_omitted: self.superseded_constraints().len(),
+            superseded_listed: self.superseded_constraints().len(),
             refuted_hypotheses: self.refuted.len(),
             evidence_handles: evidence_count,
-            ecc_passed: issues.is_empty() || auto_repaired,
+            ecc_passed: issues.is_empty(),
             auto_repaired,
             issues,
             brief_sha256,
@@ -513,17 +526,23 @@ impl StateLedger {
         if let Some(parent) = self.receipts_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.receipts_path)
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.receipts_path)
+            && let Ok(line) = serde_json::to_string(&receipt)
         {
-            if let Ok(line) = serde_json::to_string(&receipt) {
-                let _ = writeln!(f, "{line}");
-            }
+            let _ = writeln!(f, "{line}");
         }
         receipt
     }
+}
+
+/// An explicit retraction at the start of a sentence ("Actually, ...", "Never mind ...").
+fn is_retraction(lower: &str) -> bool {
+    const OPENERS: &[&str] = &["actually", "instead", "never mind", "nevermind", "forget", "ignore"];
+    OPENERS.iter().any(|w| {
+        lower
+            .strip_prefix(w)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(|c: char| !c.is_alphanumeric()))
+    })
 }
 
 fn split_sentences(text: &str) -> Vec<&str> {
@@ -569,9 +588,9 @@ fn classify_constraint(lower: &str) -> Option<ConstraintKind> {
 
 fn topic_tokens(s: &str) -> Vec<String> {
     const STOP: &[&str] = &[
-        "the", "and", "for", "with", "that", "this", "from", "into", "must", "never", "always",
-        "use", "using", "instead", "rather", "than", "actually", "dont", "don't", "not", "only",
-        "switch", "stop", "forget", "ignore", "please", "make", "sure", "should", "need",
+        "the", "and", "for", "with", "that", "this", "from", "into", "must", "never", "always", "use", "using",
+        "instead", "rather", "than", "actually", "dont", "don't", "not", "only", "switch", "stop", "forget", "ignore",
+        "please", "make", "sure", "should", "need",
     ];
     s.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
         .map(|w| w.to_ascii_lowercase())
@@ -667,12 +686,15 @@ mod tests {
         assert_eq!(reloaded.superseded_constraints().len(), 1);
         assert_eq!(reloaded.active_constraints().len(), active.len());
 
-        let mut brief = reloaded.render_epoch_brief(1, 3, None);
+        let mut brief = reloaded.render_epoch_brief(1, 3, None, true);
         assert!(!brief.xml.contains("<constraint id=\"C1\""));
-        assert!(brief.xml.contains("superseded_omitted=\"1\""));
+        // The replaced rule is still shown, apart, with the words that replaced it.
+        assert!(brief.xml.contains("<superseded id=\"C1\""));
+        assert!(brief.xml.contains("<superseded_constraints count=\"1\">"));
         assert!(brief.xml.contains("<ringo_lookup_contract>"));
+        assert!(brief.xml.contains("ringo_hydrate"));
 
-        let receipt = reloaded.verify_and_sign(&mut brief, 3);
+        let receipt = reloaded.verify_and_sign(&mut brief, 3, None);
         assert!(receipt.ecc_passed);
         assert!(!receipt.auto_repaired);
         assert_eq!(receipt.brief_sha256.len(), 64);
@@ -688,10 +710,46 @@ mod tests {
         assert!(ledger.record_refuted(1, "redis cache works", "").is_err());
         assert!(ledger.record_refuted(1, "redis cache works", "ev:abc123def456").is_ok());
 
-        let brief = ledger.render_epoch_brief(1, 1, None);
+        let brief = ledger.render_epoch_brief(1, 1, None, false);
+        assert!(!brief.xml.contains("ringo_hydrate"));
         assert!(brief.xml.contains("witness=\"ev:abc123def456\""));
         assert!(brief.xml.contains("redis cache works"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instead_of_inside_a_sentence_does_not_drop_an_earlier_rule() {
+        let dir = temp_dir("midsentence");
+        let mut ledger = StateLedger::load(&dir);
+        ledger
+            .record_user_turn(1, "Never add Claude attribution to commits or PRs.")
+            .unwrap();
+        ledger
+            .record_user_turn(2, "Use ruff instead of flake8 when you lint commits.")
+            .unwrap();
+        ledger
+            .record_user_turn(3, "Always run tests before pushing commits.")
+            .unwrap();
+        assert!(ledger.superseded_constraints().is_empty());
+        let ids: Vec<&str> = ledger.active_constraints().iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["C1", "C2", "C3"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_repaired_brief_does_not_pass_the_check() {
+        let dir = temp_dir("repair");
+        let mut ledger = StateLedger::load(&dir);
+        ledger
+            .record_user_turn(1, "Never push to main without review.")
+            .unwrap();
+        let mut brief = ledger.render_epoch_brief(1, 0, None, false);
+        brief.xml = brief.xml.replace("<constraint id=\"C1\"", "<constraint id=\"X\"");
+        let receipt = ledger.verify_and_sign(&mut brief, 0, None);
+        assert!(receipt.auto_repaired);
+        assert!(!receipt.ecc_passed);
+        assert!(brief.xml.contains("<constraint id=\"C1\""));
         let _ = fs::remove_dir_all(&dir);
     }
 }

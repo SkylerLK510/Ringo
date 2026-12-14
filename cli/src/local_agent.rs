@@ -20,6 +20,9 @@ pub const DEFAULT_LOCAL_PATH: &str = "/v1/chat/completions";
 pub const DEFAULT_LOCAL_MODEL: &str = "ringo-coder";
 pub const DEFAULT_LOCAL_WINDOW: u64 = 32_768;
 const MAX_TOOL_ROUNDS: usize = 12;
+/// How long one `run_command` may run before it and everything it started are killed
+/// (override with `RINGO_LOCAL_COMMAND_TIMEOUT_S`).
+pub const DEFAULT_COMMAND_TIMEOUT_S: u64 = 120;
 
 #[derive(Debug, Clone)]
 pub struct LocalEndpoint {
@@ -37,9 +40,7 @@ impl LocalEndpoint {
 
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
-        let rest = trimmed
-            .strip_prefix("http://")
-            .unwrap_or(trimmed);
+        let rest = trimmed.strip_prefix("http://").unwrap_or(trimmed);
         if rest.contains("://") {
             return Err(format!("local worker only supports plain HTTP endpoints (got '{raw}')"));
         }
@@ -64,6 +65,11 @@ pub struct LocalWorkerConfig {
     pub window: u64,
     pub resume: Option<String>,
     pub allow_writes: bool,
+    /// `run_command` is offered only when this is set (`--allow-commands` or `RINGO_LOCAL_COMMANDS=1`) as well as
+    /// `allow_writes`. Unlike Codex and Claude Code, the local worker has no OS sandbox: a command it runs can do
+    /// anything the owner's account can, so it is off unless the owner turns it on.
+    pub allow_commands: bool,
+    pub command_timeout_s: u64,
     pub prompt: String,
 }
 
@@ -105,6 +111,14 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
         .unwrap_or(DEFAULT_LOCAL_WINDOW);
     let mut resume: Option<String> = None;
     let mut allow_writes = false;
+    let mut allow_commands = std::env::var("RINGO_LOCAL_COMMANDS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    let command_timeout_s = std::env::var("RINGO_LOCAL_COMMAND_TIMEOUT_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&t| t > 0)
+        .unwrap_or(DEFAULT_COMMAND_TIMEOUT_S);
     let mut prompt: Option<String> = None;
 
     let mut i = 0;
@@ -144,6 +158,7 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
                 let mode = args.get(i).ok_or("--mode requires read|ask|auto")?;
                 allow_writes = mode != "read";
             }
+            "--allow-commands" => allow_commands = true,
             "--prompt" => {
                 i += 1;
                 prompt = Some(args.get(i).ok_or("--prompt requires text")?.clone());
@@ -175,6 +190,8 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
         window,
         resume,
         allow_writes,
+        allow_commands,
+        command_timeout_s,
         prompt,
     })
 }
@@ -213,7 +230,10 @@ pub fn run_worker_with(
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            (format!("local-{}-{nanos}", std::process::id()), default_system_messages())
+            (
+                format!("local-{}-{nanos}", std::process::id()),
+                default_system_messages(),
+            )
         }
     };
 
@@ -222,7 +242,7 @@ pub fn run_worker_with(
 
     messages.push(json!({"role": "user", "content": cfg.prompt}));
 
-    let tools = build_tool_schemas(cfg.allow_writes);
+    let tools = build_tool_schemas(cfg.allow_writes, cfg.allow_writes && cfg.allow_commands);
     let mut total_in: u64 = 0;
     let mut total_cached: u64 = 0;
     let mut total_out: u64 = 0;
@@ -312,10 +332,7 @@ pub fn run_worker_with(
         messages,
     };
     let path = threads_dir.join(format!("{thread_id}.json"));
-    let _ = fs::write(
-        &path,
-        serde_json::to_string(&state).unwrap_or_else(|_| "{}".into()),
-    );
+    let _ = fs::write(&path, serde_json::to_string(&state).unwrap_or_else(|_| "{}".into()));
 
     let _ = emit(
         out,
@@ -341,7 +358,7 @@ fn default_system_messages() -> Vec<Value> {
     })]
 }
 
-fn build_tool_schemas(allow_writes: bool) -> Vec<Value> {
+fn build_tool_schemas(allow_writes: bool, allow_commands: bool) -> Vec<Value> {
     let mut tools = vec![
         json!({
             "type": "function",
@@ -407,6 +424,8 @@ fn build_tool_schemas(allow_writes: bool) -> Vec<Value> {
                 }
             }
         }));
+    }
+    if allow_commands {
         tools.push(json!({
             "type": "function",
             "function": {
@@ -437,7 +456,10 @@ fn execute_local_tool(
             let Some(rel) = args["path"].as_str() else {
                 return "error: read_file requires 'path'".into();
             };
-            let full = resolve_path(&cfg.cwd, rel);
+            let full = match confine_path(&cfg.cwd, rel) {
+                Ok(p) => p,
+                Err(e) => return format!("error: {e}"),
+            };
             let _ = emit(out, &json!({"type": "read", "path": full.to_string_lossy()}));
             match fs::read_to_string(&full) {
                 Ok(raw) => {
@@ -457,7 +479,10 @@ fn execute_local_tool(
             let (Some(rel), Some(content)) = (args["path"].as_str(), args["content"].as_str()) else {
                 return "error: write_file requires 'path' and 'content'".into();
             };
-            let full = resolve_path(&cfg.cwd, rel);
+            let full = match confine_path(&cfg.cwd, rel) {
+                Ok(p) => p,
+                Err(e) => return format!("error: {e}"),
+            };
             if let Some(parent) = full.parent() {
                 let _ = fs::create_dir_all(parent);
             }
@@ -474,19 +499,28 @@ fn execute_local_tool(
             if !cfg.allow_writes {
                 return "error: run_command is disabled in read-only mode".into();
             }
+            if !cfg.allow_commands {
+                return "error: run_command is off (the owner can turn it on with RINGO_LOCAL_COMMANDS=1)".into();
+            }
             let Some(cmd_str) = args["command"].as_str() else {
                 return "error: run_command requires 'command'".into();
             };
             let _ = emit(out, &json!({"type": "ran"}));
-            let res = Command::new("/bin/sh")
-                .arg("-c")
-                .arg(cmd_str)
-                .current_dir(&cfg.cwd)
-                .output();
+            let res = run_with_timeout(cmd_str, &cfg.cwd, Duration::from_secs(cfg.command_timeout_s));
             match res {
-                Ok(output) => {
+                Ok((output, timed_out)) => {
                     let ok = output.status.success();
                     let code = output.status.code().unwrap_or(-1);
+                    if timed_out {
+                        let _ = emit(
+                            out,
+                            &json!({"type": "step", "text": format!("✗ $ {cmd_str} · killed after {}s", cfg.command_timeout_s)}),
+                        );
+                        return format!(
+                            "error: command killed after {}s without finishing (RINGO_LOCAL_COMMAND_TIMEOUT_S)",
+                            cfg.command_timeout_s
+                        );
+                    }
                     let prefix = if ok { "" } else { "✗ " };
                     let _ = emit(
                         out,
@@ -554,13 +588,94 @@ fn execute_local_tool(
     }
 }
 
-fn resolve_path(cwd: &Path, rel: &str) -> PathBuf {
-    let p = Path::new(rel);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        cwd.join(p)
+/// Resolves a tool-supplied path inside the workspace. Absolute paths, `..` and symlinks that lead outside
+/// `cwd` are refused, so the model can read and write only the files of the task it was given.
+fn confine_path(cwd: &Path, rel: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let p = Path::new(rel.trim());
+    if p.as_os_str().is_empty() {
+        return Err("empty path".into());
     }
+    if !p
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(format!(
+            "'{rel}' is outside the workspace (use a relative path without '..')"
+        ));
+    }
+    let full = cwd.join(p);
+    // A symlink inside the workspace may still point outside it: check the deepest part that exists.
+    let root = fs::canonicalize(cwd).map_err(|e| format!("workspace {}: {e}", cwd.display()))?;
+    let mut probe = full.as_path();
+    while !probe.exists() {
+        match probe.parent() {
+            Some(parent) => probe = parent,
+            None => break,
+        }
+    }
+    let real = fs::canonicalize(probe).map_err(|e| format!("{rel}: {e}"))?;
+    if !real.starts_with(&root) {
+        return Err(format!("'{rel}' leads outside the workspace"));
+    }
+    Ok(full)
+}
+
+/// Runs `sh -c cmd` in `cwd`, killing it and every process it started once `limit` passes.
+/// Returns the output and whether it was killed.
+fn run_with_timeout(cmd: &str, cwd: &Path, limit: Duration) -> io::Result<(std::process::Output, bool)> {
+    use std::process::Stdio;
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout.as_mut() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr.as_mut() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            timed_out = true;
+            #[cfg(unix)]
+            // SAFETY: `kill` with a negative pid signals the process group `process_group(0)` created above.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok((std::process::Output { status, stdout, stderr }, timed_out))
 }
 
 fn slice_if_requested(raw: &str, start: Option<u64>, end: Option<u64>) -> String {
@@ -655,8 +770,7 @@ fn read_chunked_body(reader: &mut impl BufRead) -> Result<Vec<u8>, String> {
         if hex.is_empty() {
             continue;
         }
-        let size = usize::from_str_radix(hex, 16)
-            .map_err(|e| format!("bad chunk size '{hex}': {e}"))?;
+        let size = usize::from_str_radix(hex, 16).map_err(|e| format!("bad chunk size '{hex}': {e}"))?;
         if size == 0 {
             break;
         }
@@ -695,6 +809,8 @@ mod tests {
             window: 32_768,
             resume: None,
             allow_writes: false,
+            allow_commands: false,
+            command_timeout_s: DEFAULT_COMMAND_TIMEOUT_S,
             prompt: "Inspect big.log".into(),
         };
         let mut round = 0usize;
@@ -722,7 +838,10 @@ mod tests {
             } else {
                 let msgs = req["messages"].as_array().unwrap();
                 let tool_msg = msgs.last().unwrap()["content"].as_str().unwrap();
-                assert!(tool_msg.contains("[folded output | ev:"), "expected folded stub, got: {tool_msg}");
+                assert!(
+                    tool_msg.contains("[folded output | ev:"),
+                    "expected folded stub, got: {tool_msg}"
+                );
                 assert!(tool_msg.contains("ringo_hydrate"));
                 Ok(json!({
                     "choices": [{
@@ -768,5 +887,49 @@ mod tests {
         assert_eq!(store.list_entries()[0].lines, 120);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_tools_stay_inside_the_workspace() {
+        let dir = std::env::temp_dir().join(format!("ringo-local-confine-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        assert!(confine_path(&dir, "src/new.rs").is_ok());
+        assert!(confine_path(&dir, "./README.md").is_ok());
+        assert!(confine_path(&dir, "/etc/passwd").is_err());
+        assert!(confine_path(&dir, "../outside.txt").is_err());
+        assert!(confine_path(&dir, "src/../../outside.txt").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(std::env::temp_dir(), dir.join("escape")).unwrap();
+            assert!(confine_path(&dir, "escape/x.txt").is_err());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_past_its_time_limit_is_killed() {
+        let dir = std::env::temp_dir();
+        let started = std::time::Instant::now();
+        let (_, timed_out) = run_with_timeout("sleep 30", &dir, Duration::from_millis(300)).unwrap();
+        assert!(timed_out);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let (output, timed_out) = run_with_timeout("echo hi", &dir, Duration::from_secs(10)).unwrap();
+        assert!(!timed_out);
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "hi");
+    }
+
+    #[test]
+    fn run_command_is_offered_only_when_turned_on() {
+        let names = |tools: Vec<Value>| -> Vec<String> {
+            tools
+                .iter()
+                .map(|t| t["function"]["name"].as_str().unwrap_or("").to_string())
+                .collect()
+        };
+        assert!(!names(build_tool_schemas(true, false)).contains(&"run_command".to_string()));
+        assert!(names(build_tool_schemas(true, true)).contains(&"run_command".to_string()));
+        assert!(!names(build_tool_schemas(false, false)).contains(&"write_file".to_string()));
     }
 }

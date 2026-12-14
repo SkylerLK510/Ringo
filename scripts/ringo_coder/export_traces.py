@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Export verified Ringo session trajectories into MLX-LM chat JSONL (train.jsonl / valid.jsonl).
+"""Export Ringo local-worker session trajectories into MLX-LM chat JSONL (train.jsonl / valid.jsonl).
 
-Filters sessions using Ringo's deterministic Proof-Carrying State Ledger receipts
-(`compaction_receipts.jsonl` with `ecc_passed: true`) so only verified trajectories enter
-the positive distillation set (`tau_compact`), while failed runs can be exported separately
-for task-vector negation (`tau_fail`).
+Drops sessions whose `compaction_receipts.jsonl` has a receipt with `ecc_passed: false`.
+That check only says each handoff brief matched the state ledger it was rendered from; it says
+nothing about whether the task succeeded, and a session that never handed off has no receipts
+and is kept. Treat the output as unlabelled trajectories, not as a verified positive set, until
+Ringo records a pass/fail signal (for example a hidden check) per session.
 """
 
 from __future__ import annotations
@@ -58,7 +59,7 @@ def collect_session_examples(session_dir: Path, require_ecc_pass: bool = True) -
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Export verified Ringo sessions to MLX-LM JSONL.")
+    ap = argparse.ArgumentParser(description="Export Ringo local-worker sessions to MLX-LM JSONL.")
     ap.add_argument("--sessions-root", type=Path, required=True, help="Directory containing Ringo session folders")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory for train.jsonl and valid.jsonl")
     ap.add_argument("--valid-ratio", type=float, default=0.1, help="Fraction of examples reserved for validation")

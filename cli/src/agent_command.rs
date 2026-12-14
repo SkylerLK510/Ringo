@@ -117,14 +117,17 @@ impl Session {
                     self.jobs[id - 1].can_ask = true;
                 }
                 // Mount session-scoped `context-server` (bound to `self.dir`, not job `dir`, so warm pooling stays intact)
-                // whenever this session has folded evidence, a state ledger, or explicit RINGO_CONTEXT_MCP=1.
-                if !write && prompt.trim() != "/compact" && self.has_session_context() {
+                // on every read turn when RINGO_CONTEXT_MCP=1, so the tool list stays the same for the whole conversation.
+                if !write && prompt.trim() != "/compact" && self.context_mcp_enabled() {
                     let ctx_args = vec!["context-server".to_string(), self.dir.to_string_lossy().into_owned()];
                     cmd.args([
                         "-c",
                         &format!("mcp_servers.ringo_ctx.command={}", serde_json::json!(self.asker)),
                     ]);
-                    cmd.args(["-c", &format!("mcp_servers.ringo_ctx.args={}", serde_json::json!(ctx_args))]);
+                    cmd.args([
+                        "-c",
+                        &format!("mcp_servers.ringo_ctx.args={}", serde_json::json!(ctx_args)),
+                    ]);
                     cmd.args(["-c", "mcp_servers.ringo_ctx.default_tools_approval_mode=\"approve\""]);
                 }
                 let auto = edits && self.mode == Mode::Auto;
@@ -386,16 +389,13 @@ impl Session {
                 } else {
                     Vec::new()
                 };
-                let mount_ctx = !write && prompt.trim() != "/compact" && self.has_session_context();
+                let mount_ctx = !write && prompt.trim() != "/compact" && self.context_mcp_enabled();
                 if can_ask || mount_ctx {
                     let mut servers = serde_json::Map::new();
                     if can_ask {
                         let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
                         args.extend(others.iter().map(|a| a.name().to_string()));
-                        servers.insert(
-                            "ringo".into(),
-                            serde_json::json!({"command": self.asker, "args": args}),
-                        );
+                        servers.insert("ringo".into(), serde_json::json!({"command": self.asker, "args": args}));
                         allowed.push("mcp__ringo__ask_agent".into());
                         self.jobs[id - 1].can_ask = true;
                     }
@@ -409,8 +409,13 @@ impl Session {
                         allowed.push("mcp__ringo_ctx__ringo_evidence_search".into());
                         allowed.push("mcp__ringo_ctx__ringo_ledger_read".into());
                     }
-                    cmd.arg("--mcp-config")
-                        .arg(serde_json::Value::Object(serde_json::Map::from_iter([("mcpServers".into(), serde_json::Value::Object(servers))])).to_string());
+                    cmd.arg("--mcp-config").arg(
+                        serde_json::Value::Object(serde_json::Map::from_iter([(
+                            "mcpServers".into(),
+                            serde_json::Value::Object(servers),
+                        )]))
+                        .to_string(),
+                    );
                     if resume.is_some() {
                         cmd.env("MCP_CONNECTION_NONBLOCKING", "0");
                     }
@@ -667,7 +672,7 @@ impl Session {
                 if let Some(model) = chosen_model {
                     cmd.args(["--model", model]);
                 }
-                if let Some(ref sid) = resume {
+                if let Some(sid) = resume {
                     cmd.args(["--resume", sid]);
                 }
                 input = Some(sent.clone());
