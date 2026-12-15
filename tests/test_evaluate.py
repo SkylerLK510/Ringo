@@ -558,7 +558,7 @@ class ReviewFindingsTest(unittest.TestCase):
         self.assertTrue(ev.cost(s.dir, d)[1])
         calls = []
         ev.grade(s.dir, d, call_fn=lambda b, *a: calls.append((b['argv'][0], a[1])) or fake_call(b, *a))
-        self.assertFalse(any(who == 'grader-claude' and f'Review' in msg and cid in msg for who, msg in calls))
+        self.assertFalse(any(who == 'grader-claude' and 'Review' in msg and cid in msg for who, msg in calls))
         self.assertTrue(list((s.dir / 'runs' / d / 'grades').glob(f'*/{cid}.failed')))
 
     def test_a_budgeted_decision_needs_every_cost_known(self):

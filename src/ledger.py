@@ -1,6 +1,6 @@
 """Offline ledger: what Ringo's usage record says each agent, surface and model used, with the weights that make
 tokens comparable (W) and the fixed/carry/growth split of the context each model call read. Reads files, calls no
-model, changes nothing. See docs/TOKEN-USAGE.md "Cost-weighted usage (W) and the ledger".
+model, changes nothing. See docs/reference/TOKEN-USAGE.md "Cost-weighted usage (W) and the ledger".
 
     python3 ledger.py report    [--state DIR | --usage FILE] [--window W]... [--now EPOCH] [--no-traces] [--trace DIR]... [--json]
     python3 ledger.py attribute [--shell DIR] [--agent codex|claude] [--base N] [--json]

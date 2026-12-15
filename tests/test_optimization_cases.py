@@ -10,7 +10,6 @@ import io
 import itertools
 import json
 import os
-from pathlib import Path
 import subprocess
 import unittest
 from unittest import mock

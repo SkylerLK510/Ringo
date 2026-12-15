@@ -48,7 +48,7 @@ pub const PAID_STATUSES: [&str; 3] = ["ok", "malformed", "error"];
 pub const WEIGHT_KEYS: [&str; 4] = ["input", "cache_read", "cache_write", "output"];
 /// (unit, divisor), in report order.
 pub const WEIGHT_UNITS: [(&str, i128); 2] = [("codex_credits", 4_000_000), ("claude_weighted_tokens", 40)];
-/// Quarter-credits per million tokens, in WEIGHT_KEYS order (docs/EXPERIMENTS.md "Cost").
+/// Quarter-credits per million tokens, in WEIGHT_KEYS order (docs/research/EXPERIMENTS.md "Cost").
 pub const CODEX_CREDITS: [(&str, [i128; 4]); 2] =
     [("gpt-6.1-sol", [200, 10, 200, 1000]), ("gpt-6-luna", [10, 1, 10, 50])];
 /// Fortieths of uncached input: 1 / (0.05|0.025|0.10) / 2.0 / 5.
@@ -3984,7 +3984,7 @@ pub fn main(argv: &[String], identity: Value, display_name: &str) -> i32 {
         }
     }
     if args.max_calls.is_some() {
-        return fail("--max-calls was removed: the plan sets the number of calls (docs/HARNESS.md)");
+        return fail("--max-calls was removed: the plan sets the number of calls (docs/reference/HARNESS.md)");
     }
     let kind = args.command.clone();
     task(&mut args, &kind, &identity)

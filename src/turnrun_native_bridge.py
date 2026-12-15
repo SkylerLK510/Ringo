@@ -15,7 +15,6 @@ import socket
 import subprocess
 import sys
 import threading
-import time
 
 FRAME_BYTES = 512 * 1024
 CHUNK_BYTES = 16384

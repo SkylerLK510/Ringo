@@ -1,7 +1,7 @@
 """HarBenchmark v0.1: public development cases and an offline, harness-neutral scorer.
 
 No inference, optimization, network activity, or changes to Ringo's runtime path.
-See HarBenchmark.md for the submission contract and deliberately limited claims.
+See docs/evaluation/HARBENCHMARK.md for the submission contract and deliberately limited claims.
 """
 import argparse
 import ast

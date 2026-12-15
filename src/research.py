@@ -1,5 +1,5 @@
 """Ringo research: find sources with one search-enabled call, check them in code, write a cited report with one
-tool-free call. Details, bounds and what "verified" means: docs/RESEARCH-ROLE.md.
+tool-free call. Details, bounds and what "verified" means: docs/reference/RESEARCH-ROLE.md.
 
 usage:
   python3 ringo.py research --input BRIEF --trace DIR --out REPORT [--backend codex-chatgpt] [--timeout S]
@@ -58,7 +58,7 @@ SEARCH_BACKEND = 'codex-search'  # the gather call's capability profile; there i
 WRITE_BACKEND = 'codex-chatgpt'
 TIMEOUT_S = 600  # hard seconds per model call
 
-# Verifier bounds for one research job (docs/RESEARCH-ROLE.md): assumed initial values, to be validated.
+# Verifier bounds for one research job (docs/reference/RESEARCH-ROLE.md): assumed initial values, to be validated.
 MAX_URLS = 10            # candidate URLs fetched; also the cap on identifier lookups
 MAX_REDIRECTS = 3        # per fetch chain
 MAX_BYTES = 2 * 1024 * 1024    # body bytes transferred per fetch chain
@@ -707,7 +707,7 @@ HIDING_STYLE = re.compile(r'(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:
 def hides(attrs):
     """Whether an element's own attributes hide it and everything inside it: the hidden attribute, aria-hidden,
     or an inline display:none / visibility:hidden. Hiding through stylesheets and classes cannot be seen without
-    running the page's CSS, so such text still counts as visible (docs/RESEARCH-ROLE.md says so)."""
+    running the page's CSS, so such text still counts as visible (docs/reference/RESEARCH-ROLE.md says so)."""
     return ('hidden' in attrs or attrs.get('aria-hidden', '').strip().lower() == 'true'
             or bool(HIDING_STYLE.search(attrs.get('style', ''))))
 
