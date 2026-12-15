@@ -752,4 +752,30 @@ mod tests {
         assert!(brief.xml.contains("<constraint id=\"C1\""));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn comma_retraction_supersedes_multiple_topic_constraints() {
+        let dir = temp_dir("comma-retract");
+        let mut ledger = StateLedger::load(&dir);
+
+        ledger
+            .record_user_turn(1, "Always store session evidence in flat JSONL; never use SQLite.")
+            .unwrap();
+        assert_eq!(ledger.active_constraints().len(), 2);
+
+        ledger
+            .record_user_turn(
+                2,
+                "Actually, forget SQLite vs JSONL; always verify SHA-256 hash-chained spans for traceability.",
+            )
+            .unwrap();
+
+        let active = ledger.active_constraints();
+        let superseded = ledger.superseded_constraints();
+        assert_eq!(superseded.len(), 2);
+        assert_eq!(active.len(), 1);
+        assert!(active[0].text.contains("SHA-256"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

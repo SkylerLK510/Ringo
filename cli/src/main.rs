@@ -204,6 +204,21 @@ fn main() -> ExitCode {
             let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
             ExitCode::from(ringo_cli::local_agent::run_cli(&rest) as u8)
         }
+        // `ringo trace-audit SESSION_DIR`: verify SHA-256 causal span chain and print compaction/hydration telemetry.
+        Some("trace-audit") => {
+            let Some(dir) = args.get(1).and_then(|a| a.to_str()) else {
+                eprintln!("usage: ringo trace-audit SESSION_DIR");
+                return ExitCode::from(2);
+            };
+            let path = std::path::Path::new(dir);
+            let (summary, _) = ringo_cli::trace::TraceChain::audit(path);
+            print!("{}", ringo_cli::trace::TraceChain::format_audit_report(path));
+            if summary.chain_intact {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Some("review" | "design" | "work") => pipeline(args),
         Some("tools") => tools(&args[1..]),
         Some("research" | "release") => harness(args),

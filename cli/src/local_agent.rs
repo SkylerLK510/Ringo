@@ -70,6 +70,8 @@ pub struct LocalWorkerConfig {
     /// anything the owner's account can, so it is off unless the owner turns it on.
     pub allow_commands: bool,
     pub command_timeout_s: u64,
+    pub compact_handoff: bool,
+    pub turn_number: u32,
     pub prompt: String,
 }
 
@@ -119,6 +121,8 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&t| t > 0)
         .unwrap_or(DEFAULT_COMMAND_TIMEOUT_S);
+    let mut compact_handoff = false;
+    let mut turn_number: u32 = 1;
     let mut prompt: Option<String> = None;
 
     let mut i = 0;
@@ -159,6 +163,17 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
                 allow_writes = mode != "read";
             }
             "--allow-commands" => allow_commands = true,
+            "--compact" => {
+                compact_handoff = true;
+            }
+            "--turn" => {
+                i += 1;
+                turn_number = args
+                    .get(i)
+                    .ok_or("--turn requires an integer")?
+                    .parse::<u32>()
+                    .map_err(|_| "--turn must be a positive integer")?;
+            }
             "--prompt" => {
                 i += 1;
                 prompt = Some(args.get(i).ok_or("--prompt requires text")?.clone());
@@ -192,6 +207,8 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
         allow_writes,
         allow_commands,
         command_timeout_s,
+        compact_handoff,
+        turn_number,
         prompt,
     })
 }
@@ -210,12 +227,59 @@ pub fn run_worker_with(
     out: &mut impl Write,
     mut post_json: impl FnMut(&Value) -> Result<Value, String>,
 ) -> Result<(), String> {
+    use crate::trace::{SpanKind, SpanTokens, TraceChain};
+    let turn_started = std::time::Instant::now();
     let store = SessionEvidenceStore::open(&cfg.session_dir);
+    let mut chain = TraceChain::open(&cfg.session_dir);
+    let turn_uid = format!("e1-#{}", cfg.turn_number.max(1));
     let threads_dir = cfg.session_dir.join("local_threads");
     fs::create_dir_all(&threads_dir).map_err(|e| format!("create local_threads: {e}"))?;
 
-    let (thread_id, mut messages) = match &cfg.resume {
-        Some(id) => {
+    // Record authenticated user prompt into the session's Proof-Carrying State Ledger (G1/G2).
+    let mut ledger = crate::state_ledger::StateLedger::load(&cfg.session_dir);
+    let before_active = ledger.active_constraints().len();
+    let before_superseded = ledger.superseded_constraints().len();
+    let _ = ledger.record_user_turn(cfg.turn_number.max(1), &cfg.prompt);
+    let after_active = ledger.active_constraints().len();
+    let after_superseded = ledger.superseded_constraints().len();
+
+    let turn_span = chain
+        .record(
+            None,
+            &turn_uid,
+            0,
+            SpanKind::TurnStart,
+            "local",
+            Some(&cfg.model),
+            &cfg.prompt,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .ok();
+    let turn_span_id = turn_span.as_ref().map(|s| s.span_id.clone());
+
+    if after_active != before_active || after_superseded != before_superseded {
+        let _ = chain.record(
+            turn_span_id.clone(),
+            &turn_uid,
+            0,
+            SpanKind::ConstraintMutate,
+            "local",
+            Some(&cfg.model),
+            &format!("constraints active={after_active} superseded={after_superseded}"),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+
+    let (thread_id, mut messages) = match (&cfg.resume, cfg.compact_handoff) {
+        (Some(id), false) => {
             let path = threads_dir.join(format!("{id}.json"));
             match fs::read_to_string(&path)
                 .ok()
@@ -225,7 +289,7 @@ pub fn run_worker_with(
                 None => (id.clone(), default_system_messages()),
             }
         }
-        None => {
+        _ => {
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
@@ -237,10 +301,36 @@ pub fn run_worker_with(
         }
     };
 
+    let user_content = if cfg.compact_handoff {
+        let ev_count = store.list_entries().len();
+        let mut brief = ledger.render_epoch_brief(cfg.turn_number.max(1), ev_count, Some(&cfg.cwd), true);
+        let receipt = ledger.verify_and_sign(&mut brief, ev_count, Some(&cfg.cwd));
+        let _ = chain.record(
+            turn_span_id.clone(),
+            &turn_uid,
+            0,
+            SpanKind::EpochBriefSigned,
+            "local",
+            Some(&cfg.model),
+            &format!(
+                "fingerprinted <ringo_epoch_brief> constraints={} superseded={} ev={}",
+                receipt.active_constraints, receipt.superseded_listed, receipt.evidence_handles
+            ),
+            store.list_entries().into_iter().map(|e| e.id).collect(),
+            Some(receipt.brief_sha256),
+            None,
+            Some(brief.xml.len()),
+            None,
+        );
+        format!("{}\n\n{}", brief.xml, cfg.prompt)
+    } else {
+        cfg.prompt.clone()
+    };
+
     let _ = emit(out, &json!({"type": "session", "id": thread_id}));
     let _ = emit(out, &json!({"type": "model", "model": cfg.model, "window": cfg.window}));
 
-    messages.push(json!({"role": "user", "content": cfg.prompt}));
+    messages.push(json!({"role": "user", "content": user_content}));
 
     let tools = build_tool_schemas(cfg.allow_writes, cfg.allow_writes && cfg.allow_commands);
     let mut total_in: u64 = 0;
@@ -263,7 +353,9 @@ pub fn run_worker_with(
             "temperature": 0.2
         });
 
+        let call_t0 = std::time::Instant::now();
         let resp = post_json(&body)?;
+        let call_ms = call_t0.elapsed().as_millis() as u64;
         let usage = &resp["usage"];
         let prompt_tokens = usage["prompt_tokens"].as_u64().unwrap_or(0);
         let cached_tokens = usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
@@ -274,6 +366,32 @@ pub fn run_worker_with(
         total_cached = total_cached.saturating_add(cached_tokens);
         total_out = total_out.saturating_add(completion_tokens);
         last_context = prompt_tokens;
+
+        let model_span = chain
+            .record(
+                turn_span_id.clone(),
+                &turn_uid,
+                call_ms,
+                SpanKind::ModelCall,
+                "local",
+                Some(&cfg.model),
+                &format!("round {} ({})", round + 1, cfg.model),
+                Vec::new(),
+                None,
+                None,
+                None,
+                Some(SpanTokens {
+                    input: uncached_in,
+                    cache_read: cached_tokens,
+                    output: completion_tokens,
+                    context: prompt_tokens,
+                }),
+            )
+            .ok();
+        let model_span_id = model_span
+            .as_ref()
+            .map(|s| s.span_id.clone())
+            .or_else(|| turn_span_id.clone());
 
         let _ = emit(
             out,
@@ -291,9 +409,22 @@ pub fn run_worker_with(
             .ok_or_else(|| format!("local endpoint returned no choices: {resp}"))?;
         let msg = &choice["message"];
         let content = msg["content"].as_str().unwrap_or("").to_string();
-        let tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        let mut tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
 
-        messages.push(msg.clone());
+        if tool_calls.is_empty() {
+            tool_calls = extract_content_tool_calls(&content, round);
+            if !tool_calls.is_empty() {
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": tool_calls
+                }));
+            } else {
+                messages.push(msg.clone());
+            }
+        } else {
+            messages.push(msg.clone());
+        }
 
         if tool_calls.is_empty() {
             final_reply = content;
@@ -313,7 +444,32 @@ pub fn run_worker_with(
                 _ => json!({}),
             };
 
-            let tool_output = execute_local_tool(fn_name, &args, cfg, &store, out);
+            let tool_t0 = std::time::Instant::now();
+            let tool_output = execute_local_tool(
+                fn_name,
+                &args,
+                cfg,
+                &store,
+                &mut ledger,
+                &mut chain,
+                model_span_id.clone(),
+                &turn_uid,
+                out,
+            );
+            let _ = chain.record(
+                model_span_id.clone(),
+                &turn_uid,
+                tool_t0.elapsed().as_millis() as u64,
+                SpanKind::ToolCall,
+                "local",
+                Some(&cfg.model),
+                &format!("{fn_name}({args})"),
+                Vec::new(),
+                None,
+                None,
+                Some(tool_output.len()),
+                None,
+            );
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": call_id,
@@ -321,6 +477,25 @@ pub fn run_worker_with(
             }));
         }
     }
+    let _ = chain.record(
+        turn_span_id,
+        &turn_uid,
+        turn_started.elapsed().as_millis() as u64,
+        SpanKind::TurnEnd,
+        "local",
+        Some(&cfg.model),
+        &format!("completed ({} chars reply)", final_reply.len()),
+        Vec::new(),
+        None,
+        None,
+        None,
+        Some(SpanTokens {
+            input: total_in,
+            cache_read: total_cached,
+            output: total_out,
+            context: last_context,
+        }),
+    );
 
     if final_reply.trim().is_empty() {
         return Err("local model ended without producing a final reply".into());
@@ -444,13 +619,88 @@ fn build_tool_schemas(allow_writes: bool, allow_commands: bool) -> Vec<Value> {
     tools
 }
 
+const LOCAL_TOOL_NAMES: &[&str] = &[
+    "read_file",
+    "write_file",
+    "run_command",
+    "ringo_hydrate",
+    "ringo_evidence_search",
+];
+
+/// Fallback parser for local models (e.g. Qwen2.5-Coder on Ollama) that emit JSON tool calls
+/// directly inside `message.content` (optionally wrapped in markdown fences or `<tool_call>` tags)
+/// instead of populating the structured `message.tool_calls` array.
+fn extract_content_tool_calls(content: &str, round: usize) -> Vec<Value> {
+    let mut s = content.trim();
+    if s.is_empty() {
+        return Vec::new();
+    }
+    if let Some(rest) = s.strip_prefix("<tool_call>") {
+        s = rest.trim();
+        if let Some(inner) = s.strip_suffix("</tool_call>") {
+            s = inner.trim();
+        }
+    }
+    if s.starts_with("```")
+        && let Some(after_open) = s.split_once('\n').map(|(_, r)| r)
+    {
+        s = after_open.trim();
+        if let Some(inner) = s.strip_suffix("```") {
+            s = inner.trim();
+        }
+    }
+    let parsed: Value = match serde_json::from_str(s) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let candidates: Vec<&Value> = match &parsed {
+        Value::Object(_) => vec![&parsed],
+        Value::Array(arr) => arr.iter().collect(),
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for (idx, obj) in candidates.into_iter().enumerate() {
+        let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !LOCAL_TOOL_NAMES.contains(&name) {
+            continue;
+        }
+        let args_val = obj
+            .get("arguments")
+            .or_else(|| obj.get("parameters"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let args_str = match args_val {
+            Value::String(s) => s,
+            other => serde_json::to_string(&other).unwrap_or_else(|_| "{}".into()),
+        };
+        out.push(json!({
+            "id": format!("call_text_{round}_{idx}"),
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": args_str
+            }
+        }));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_local_tool(
     name: &str,
     args: &Value,
     cfg: &LocalWorkerConfig,
     store: &SessionEvidenceStore,
+    ledger: &mut crate::state_ledger::StateLedger,
+    chain: &mut crate::trace::TraceChain,
+    parent_span_id: Option<String>,
+    turn_uid: &str,
     out: &mut impl Write,
 ) -> String {
+    use crate::session_evidence::FoldedOutput;
+    use crate::trace::SpanKind;
     match name {
         "read_file" => {
             let Some(rel) = args["path"].as_str() else {
@@ -463,9 +713,27 @@ fn execute_local_tool(
             let _ = emit(out, &json!({"type": "read", "path": full.to_string_lossy()}));
             match fs::read_to_string(&full) {
                 Ok(raw) => {
+                    let _ = ledger.track_file(cfg.turn_number.max(1), rel, Some(&cfg.cwd));
                     let sliced = slice_if_requested(&raw, args["start_line"].as_u64(), args["end_line"].as_u64());
                     match store.fold_tool_output("read_file", rel, &sliced) {
-                        Ok(folded) => folded.text().to_string(),
+                        Ok(FoldedOutput::Folded { entry, stub }) => {
+                            let _ = chain.record(
+                                parent_span_id,
+                                turn_uid,
+                                0,
+                                SpanKind::IngressFold,
+                                "local",
+                                Some(&cfg.model),
+                                &format!("folded read_file {rel} ({}L)", entry.lines),
+                                vec![entry.id],
+                                None,
+                                Some(sliced.len()),
+                                Some(stub.len()),
+                                None,
+                            );
+                            stub
+                        }
+                        Ok(FoldedOutput::Inline(text)) => text,
                         Err(_) => sliced,
                     }
                 }
@@ -536,7 +804,24 @@ fn execute_local_tool(
                         combined.push_str(&stderr);
                     }
                     match store.fold_tool_output("bash", cmd_str, &combined) {
-                        Ok(folded) => format!("exit_code={code}\n{}", folded.text()),
+                        Ok(FoldedOutput::Folded { entry, stub }) => {
+                            let _ = chain.record(
+                                parent_span_id,
+                                turn_uid,
+                                0,
+                                SpanKind::IngressFold,
+                                "local",
+                                Some(&cfg.model),
+                                &format!("folded bash {cmd_str} ({}L)", entry.lines),
+                                vec![entry.id],
+                                None,
+                                Some(combined.len()),
+                                Some(stub.len()),
+                                None,
+                            );
+                            format!("exit_code={code}\n{stub}")
+                        }
+                        Ok(FoldedOutput::Inline(text)) => format!("exit_code={code}\n{text}"),
                         Err(_) => format!("exit_code={code}\n{combined}"),
                     }
                 }
@@ -547,7 +832,7 @@ fn execute_local_tool(
             let Some(id) = args["id"].as_str() else {
                 return "error: ringo_hydrate requires 'id'".into();
             };
-            if let Some(pat) = args["regex"].as_str().filter(|s| !s.is_empty()) {
+            let result = if let Some(pat) = args["regex"].as_str().filter(|s| !s.is_empty()) {
                 match store.hydrate_regex(id, pat, 40) {
                     Ok(hits) => hits
                         .iter()
@@ -563,7 +848,22 @@ fn execute_local_tool(
                     Ok(slice) => slice.content,
                     Err(e) => format!("error: {e}"),
                 }
-            }
+            };
+            let _ = chain.record(
+                parent_span_id,
+                turn_uid,
+                0,
+                SpanKind::EvidenceHydrate,
+                "local",
+                Some(&cfg.model),
+                &format!("hydrate {id}"),
+                vec![id.to_string()],
+                None,
+                None,
+                Some(result.len()),
+                None,
+            );
+            result
         }
         "ringo_evidence_search" => {
             let q = args["query"].as_str().unwrap_or("").trim();
@@ -805,12 +1105,14 @@ mod tests {
             session_dir: dir.join("session"),
             cwd: dir.clone(),
             endpoint: LocalEndpoint::default_ollama(),
-            model: "qwen2.5-coder:7b".into(),
-            window: 32_768,
+            model: "ringo-coder".into(),
+            window: 16_384,
             resume: None,
             allow_writes: false,
             allow_commands: false,
             command_timeout_s: DEFAULT_COMMAND_TIMEOUT_S,
+            compact_handoff: false,
+            turn_number: 1,
             prompt: "Inspect big.log".into(),
         };
         let mut round = 0usize;
@@ -869,7 +1171,7 @@ mod tests {
             for note in parser.line(line) {
                 match note {
                     crate::parse::Note::Session(_) => saw_session = true,
-                    crate::parse::Note::Window(32_768) => saw_window = true,
+                    crate::parse::Note::Window(16_384) => saw_window = true,
                     crate::parse::Note::Tokens(t) => {
                         assert_eq!(t.cache_read, 100);
                         saw_tokens = true;
@@ -880,6 +1182,10 @@ mod tests {
         }
         assert!(parser.finish().is_ok());
         assert!(saw_session && saw_window && saw_tokens);
+        let (audit, _) = crate::trace::TraceChain::audit(&cfg.session_dir);
+        assert!(audit.chain_intact);
+        assert_eq!(audit.ingress_folds, 1);
+        assert!(audit.bytes_saved() > 0);
         assert_eq!(parser.reply(), "Read big.log cleanly with folded stub.");
 
         let store = SessionEvidenceStore::open(&cfg.session_dir);
@@ -931,5 +1237,30 @@ mod tests {
         assert!(!names(build_tool_schemas(true, false)).contains(&"run_command".to_string()));
         assert!(names(build_tool_schemas(true, true)).contains(&"run_command".to_string()));
         assert!(!names(build_tool_schemas(false, false)).contains(&"write_file".to_string()));
+    }
+
+    #[test]
+    fn extract_content_tool_calls_handles_raw_fenced_and_xml_json() {
+        let raw = r#"{"name": "read_file", "arguments": {"path": "cli/src/context_policy.rs"}}"#;
+        let parsed = extract_content_tool_calls(raw, 0);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["function"]["name"], "read_file");
+        let args_str = parsed[0]["function"]["arguments"].as_str().unwrap();
+        let args_json: Value = serde_json::from_str(args_str).unwrap();
+        assert_eq!(args_json["path"], "cli/src/context_policy.rs");
+
+        let fenced = "```json\n{\"name\": \"ringo_hydrate\", \"arguments\": {\"id\": \"ev:abc123\", \"start_line\": 1, \"end_line\": 20}}\n```";
+        let parsed_fenced = extract_content_tool_calls(fenced, 1);
+        assert_eq!(parsed_fenced.len(), 1);
+        assert_eq!(parsed_fenced[0]["function"]["name"], "ringo_hydrate");
+
+        let tagged = "<tool_call>\n{\"name\": \"ringo_evidence_search\", \"arguments\": {\"query\": \"LOCAL_TTL_S\"}}\n</tool_call>";
+        let parsed_tagged = extract_content_tool_calls(tagged, 2);
+        assert_eq!(parsed_tagged.len(), 1);
+        assert_eq!(parsed_tagged[0]["function"]["name"], "ringo_evidence_search");
+
+        // Regular prose or unknown tool names must not be treated as tool calls.
+        assert!(extract_content_tool_calls("Here is the answer.", 0).is_empty());
+        assert!(extract_content_tool_calls(r#"{"name": "unknown_tool", "arguments": {}}"#, 0).is_empty());
     }
 }

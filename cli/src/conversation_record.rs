@@ -486,6 +486,27 @@ impl Session {
                     let tools = agent.spec().adapter == Adapter::Local || self.context_mcp_enabled();
                     let mut brief = state_ledger.render_epoch_brief(id as u32, ev_count, Some(&self.repo), tools);
                     let receipt = state_ledger.verify_and_sign(&mut brief, ev_count, Some(&self.repo));
+                    let mut chain = crate::trace::TraceChain::open(&self.dir);
+                    let _ = chain.record(
+                        None,
+                        &format!("e{}-#{id}", self.trace.epoch.max(1)),
+                        0,
+                        crate::trace::SpanKind::EpochBriefSigned,
+                        agent.name(),
+                        None,
+                        &format!(
+                            "fingerprinted <ringo_epoch_brief> constraints={} superseded={} refuted={} ev={}",
+                            receipt.active_constraints,
+                            receipt.superseded_listed,
+                            receipt.refuted_hypotheses,
+                            receipt.evidence_handles
+                        ),
+                        Vec::new(),
+                        Some(receipt.brief_sha256.clone()),
+                        None,
+                        Some(brief.xml.len()),
+                        None,
+                    );
                     candidate.text = format!("{}\n\n{}", brief.xml, candidate.text);
                     notes.push(format!(
                         "ctx {}: attached <ringo_epoch_brief> (constraints={} superseded={} refuted={} ev={} ecc={} sha256={})",
