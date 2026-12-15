@@ -5029,6 +5029,29 @@ impl Session {
         }
     }
 
+    /// Retires idle warm agent subprocesses whose TTL has elapsed, freeing memory proactively
+    /// while the shell sits idle.
+    fn reap_idle_warm(&mut self) {
+        for agent in self.warm.reap_idle() {
+            self.record_diagnostic(
+                "warm",
+                format!("retired idle warm {} process to free memory", agent.name()),
+            );
+        }
+    }
+
+    /// Earliest background timer owned by the session (sleep-inhibitor grace release or warm-pool
+    /// idle reaping), so the TUI event loop can sleep until needed instead of polling.
+    pub fn next_idle_deadline(&self) -> Option<Instant> {
+        [
+            self.awake.as_ref().and_then(|a| a.next_expiry()),
+            self.warm.next_idle_expiry(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     /// Stops a Codex turn that has been retrying for `CODEX_RETRY_STALL` with no progress at `now`, with its last
     /// error as the failure. The parser counts the same ten minutes when another retry error arrives; this is the
     /// look from outside for the turn that retries and then says nothing more. `now` is a parameter so a test can say
@@ -5063,6 +5086,7 @@ impl Session {
     pub fn pump(&mut self) -> bool {
         let mut changed = self.take_asks();
         self.keep_awake();
+        self.reap_idle_warm();
         while let Ok(event) = self.rx.try_recv() {
             changed = true;
             match event {

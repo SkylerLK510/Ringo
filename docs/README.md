@@ -26,6 +26,7 @@ Start with a task you want to do. The references and research notes can wait unt
 | [Context compaction](CONTEXT-COMPACTION.md) | Context handling and its implementation limits |
 | [Releases](RELEASES.md) | Bundles, activation, rollback and latency checks |
 | [Latency measurement](LATENCY.md) | Offline timing methodology |
+| [Idle efficiency](IDLE-EFFICIENCY.md) | CLI idle invariants, benchmark script, and future GUI power tradeoffs |
 | [Optimization regression cases](OPTIMIZE-CASES.md) | Release integrity and timing regression coverage |
 
 ## Read the evidence

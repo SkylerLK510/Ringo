@@ -46,6 +46,16 @@ pub fn enabled() -> bool {
     std::env::var("RINGO_WARM").map(|v| v.trim() != "0").unwrap_or(true)
 }
 
+/// Idle TTL for warm subprocesses (`RINGO_WARM_IDLE_SECS` override, default `WARM_IDLE_LIMIT`).
+pub fn idle_limit() -> Duration {
+    std::env::var("RINGO_WARM_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(WARM_IDLE_LIMIT)
+}
+
 /// Which warm process a turn may use: its agent's, started with the same launch (`launch_fingerprint`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WarmKey {
@@ -91,6 +101,11 @@ pub enum WarmHealth {
 
 /// Pure health check for a warm process between turns (testable without sleeping).
 pub fn assess_health(alive: bool, wall_dt: Duration, mono_dt: Duration) -> WarmHealth {
+    assess_health_with_limit(alive, wall_dt, mono_dt, WARM_IDLE_LIMIT)
+}
+
+/// Pure health check with an explicit idle TTL.
+pub fn assess_health_with_limit(alive: bool, wall_dt: Duration, mono_dt: Duration, idle_limit: Duration) -> WarmHealth {
     if !alive {
         return WarmHealth::Dead;
     }
@@ -98,7 +113,7 @@ pub fn assess_health(alive: bool, wall_dt: Duration, mono_dt: Duration) -> WarmH
     if slept >= WARM_SLEEP_LIMIT {
         return WarmHealth::Slept(slept.as_secs());
     }
-    if mono_dt >= WARM_IDLE_LIMIT {
+    if mono_dt >= idle_limit {
         return WarmHealth::Idle(mono_dt.as_secs() / 60);
     }
     WarmHealth::Healthy
@@ -190,6 +205,8 @@ struct WarmSlot {
     stdin_tx: Sender<Option<String>>,
     turn_tx: Sender<WarmTurn>,
     alive: Arc<AtomicBool>,
+    /// True while a turn is actively running on this warm process; prevents proactive idle reaping.
+    busy: Arc<AtomicBool>,
     /// The conversation the process holds, as its last turn named it (Claude's session id).
     session: Arc<Mutex<Option<String>>>,
     last_wall: Arc<Mutex<SystemTime>>,
@@ -244,6 +261,57 @@ impl WarmPool {
         }
     }
 
+    /// Number of warm subprocess slots currently tracked.
+    pub fn active_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Proactively retires idle warm subprocesses whose TTL has elapsed (or whose host slept / child exited),
+    /// freeing RAM without waiting for the next turn. Busy slots running a turn are never touched.
+    pub fn reap_idle(&mut self) -> Vec<Agent> {
+        self.reap_idle_at(SystemTime::now(), Instant::now(), idle_limit())
+    }
+
+    fn reap_idle_at(&mut self, now_wall: SystemTime, now_mono: Instant, limit: Duration) -> Vec<Agent> {
+        let expired: Vec<Agent> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| !slot.busy.load(Ordering::SeqCst))
+            .filter(|(_, slot)| {
+                if !slot.is_running() {
+                    return true;
+                }
+                let wall_dt = now_wall
+                    .duration_since(*slot.last_wall.lock().unwrap_or_else(|e| e.into_inner()))
+                    .unwrap_or_default();
+                let mono_dt =
+                    now_mono.saturating_duration_since(*slot.last_mono.lock().unwrap_or_else(|e| e.into_inner()));
+                assess_health_with_limit(true, wall_dt, mono_dt, limit) != WarmHealth::Healthy
+            })
+            .map(|(agent, _)| *agent)
+            .collect();
+        for agent in &expired {
+            if let Some(slot) = self.slots.remove(agent) {
+                slot.shutdown();
+            }
+        }
+        expired
+    }
+
+    /// Earliest monotonic instant at which an idle warm subprocess will reach its idle TTL,
+    /// so the event loop can wake up to reap it instead of polling.
+    pub fn next_idle_expiry(&self) -> Option<Instant> {
+        self.next_idle_expiry_with(idle_limit())
+    }
+
+    fn next_idle_expiry_with(&self, limit: Duration) -> Option<Instant> {
+        self.slots
+            .values()
+            .filter(|slot| !slot.busy.load(Ordering::SeqCst) && slot.alive.load(Ordering::SeqCst))
+            .map(|slot| *slot.last_mono.lock().unwrap_or_else(|e| e.into_inner()) + limit)
+            .min()
+    }
+
     /// Takes the slot for `agent` out of service with an optional note.
     fn drop_slot(&mut self, agent: Agent, note: Option<String>) -> Option<String> {
         if let Some(old) = self.slots.remove(&agent) {
@@ -290,7 +358,7 @@ impl WarmPool {
             .unwrap_or_default();
         let mono_dt =
             Instant::now().saturating_duration_since(*slot.last_mono.lock().unwrap_or_else(|e| e.into_inner()));
-        match assess_health(true, wall_dt, mono_dt) {
+        match assess_health_with_limit(true, wall_dt, mono_dt, idle_limit()) {
             WarmHealth::Healthy => {}
             WarmHealth::Dead => return Err((self.drop_slot(agent, None), turn)),
             WarmHealth::Slept(secs) => return Err((self.drop_slot(agent, Some(sleep_warning(agent, secs))), turn)),
@@ -299,8 +367,10 @@ impl WarmPool {
 
         let pid = slot.pid;
         let stdin_tx = slot.stdin_tx.clone();
+        slot.busy.store(true, Ordering::SeqCst);
         // The turn goes to the reader before its input goes to the process, so nothing the process says is unread.
         if let Err(err) = slot.turn_tx.send(turn) {
+            slot.busy.store(false, Ordering::SeqCst);
             let note = format!("warm {} disconnected — restarted cleanly", agent.name());
             return Err((self.drop_slot(agent, Some(note)), err.0));
         }
@@ -341,6 +411,7 @@ impl WarmPool {
         let (stdin_tx, stdin_rx) = channel::<Option<String>>();
         let (turn_tx, turn_rx) = channel::<WarmTurn>();
         let alive = Arc::new(AtomicBool::new(true));
+        let busy = Arc::new(AtomicBool::new(true));
         let session = Arc::new(Mutex::new(None));
         let last_wall = Arc::new(Mutex::new(SystemTime::now()));
         let last_mono = Arc::new(Mutex::new(Instant::now()));
@@ -363,6 +434,7 @@ impl WarmPool {
             pid,
             stdin: stdin_tx.clone(),
             alive: alive.clone(),
+            busy: busy.clone(),
             session: session.clone(),
             last_wall: last_wall.clone(),
             last_mono: last_mono.clone(),
@@ -380,6 +452,7 @@ impl WarmPool {
                 stdin_tx: stdin_tx.clone(),
                 turn_tx,
                 alive,
+                busy,
                 session,
                 last_wall,
                 last_mono,
@@ -397,6 +470,7 @@ struct Reader {
     pid: u32,
     stdin: Sender<Option<String>>,
     alive: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
     session: Arc<Mutex<Option<String>>>,
     last_wall: Arc<Mutex<SystemTime>>,
     last_mono: Arc<Mutex<Instant>>,
@@ -569,10 +643,12 @@ impl Reader {
             turn.watch.lock().unwrap_or_else(|e| e.into_inner()).done = true;
             *self.last_wall.lock().unwrap_or_else(|e| e.into_inner()) = SystemTime::now();
             *self.last_mono.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            self.busy.store(false, Ordering::SeqCst);
             let _ = turn.tx.send(Event::Ended(turn.id, Status::Done));
             return true;
         }
 
+        self.busy.store(false, Ordering::SeqCst);
         self.alive.store(false, Ordering::SeqCst);
         // Set under the watch's lock before the process is reaped: the runner signals under the same lock, so it
         // either signals a process that is still there or sees `done` and leaves it alone.
@@ -758,6 +834,69 @@ done"#;
             .try_reuse(&changed, Some("s1"), "{}\n".into(), turn(5))
             .expect_err("settings changed");
         assert!(err.0.unwrap().contains("settings changed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_idle_retires_expired_idle_slot_and_preserves_busy_slot() {
+        let dir = std::env::temp_dir().join(format!("ringo-warm-reap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = r#"while IFS= read -r _; do
+            echo '{"type":"system","subtype":"init","session_id":"s1","apiKeySource":"none"}'
+            echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
+        done"#;
+        let (tx, rx) = channel();
+        let turn = |id| WarmTurn {
+            id,
+            dir: dir.clone(),
+            parser: Parser::new(Style::Claude),
+            gate: Arc::new(Mutex::new(Gate::default())),
+            watch: Arc::new(Mutex::new(RetryWatch::default())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx: tx.clone(),
+        };
+        let agent = Agent::from_name("claude").unwrap();
+        let key = WarmKey { agent, launch: 7 };
+        let mut pool = WarmPool::new();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        pool.spawn(key, cmd, "first\n".into(), turn(1)).unwrap();
+        loop {
+            if matches!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Ok(Event::Ended(1, Status::Done))
+            ) {
+                break;
+            }
+        }
+        assert_eq!(pool.active_count(), 1);
+        let limit = Duration::from_secs(60);
+        let expiry = pool.next_idle_expiry_with(limit).expect("idle slot should have expiry");
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
+        assert!(expiry > now_mono, "expiry is in the future");
+        assert!(
+            pool.reap_idle_at(now_wall, now_mono, limit).is_empty(),
+            "not expired yet"
+        );
+
+        // Mark busy: even past the TTL, a busy slot must not be reaped.
+        pool.slots.get(&agent).unwrap().busy.store(true, Ordering::SeqCst);
+        assert_eq!(pool.next_idle_expiry_with(limit), None, "busy slot has no idle expiry");
+        assert!(
+            pool.reap_idle_at(now_wall + limit, now_mono + limit + Duration::from_secs(1), limit)
+                .is_empty(),
+            "busy slot must not be reaped"
+        );
+
+        // Mark idle again: past the TTL, the slot is proactively reaped.
+        pool.slots.get(&agent).unwrap().busy.store(false, Ordering::SeqCst);
+        let reaped = pool.reap_idle_at(now_wall + limit, now_mono + limit + Duration::from_secs(1), limit);
+        assert_eq!(reaped, vec![agent]);
+        assert_eq!(pool.active_count(), 0);
+        assert_eq!(pool.next_idle_expiry_with(limit), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
