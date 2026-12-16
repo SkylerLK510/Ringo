@@ -93,7 +93,7 @@ class Helper(unittest.TestCase):
         git(self.repo, 'checkout', '-qb', 'feature')
         (self.repo / 'a.py').write_text('changed\n')
         git(self.repo, 'commit', '-qam', 'feature work')
-        self.assertEqual(rs.default_base(self.repo, None), (main, 'main'))
+        self.assertEqual(rs.default_base(self.repo, 'HEAD'), (main, 'main'))
 
     def test_clean_default_branch_has_nothing_to_review(self):
         code, out, _ = helper('review', '--repo', str(self.repo), '--', '--backend', str(self.model), env=self.env)
@@ -175,6 +175,95 @@ class Helper(unittest.TestCase):
         out = json.loads(proc.stdout)
         self.assertEqual(Path(out['checkout']['path']), ROOT)
         self.assertEqual(out['installed']['agents'], 'this')
+
+    def test_snapshot_keeps_a_staged_removal_of_a_now_ignored_file(self):
+        rs = self.import_helper()
+        (self.repo / 'config.ini').write_text('token = placeholder\n')
+        git(self.repo, 'add', 'config.ini')
+        git(self.repo, 'commit', '-qm', 'config')
+        git(self.repo, 'rm', '-q', '--cached', 'config.ini')
+        (self.repo / '.gitignore').write_text('ignored.txt\nconfig.ini\n')
+        (self.repo / 'config.ini').write_text('token = local secret\n')
+        snap = rs.snapshot(self.repo)
+        self.assertNotIn('config.ini', git(self.repo, 'ls-tree', '--name-only', snap))
+
+    def test_snapshot_never_rewrites_the_real_index(self):
+        rs = self.import_helper()
+        index = self.repo / '.git' / 'index'
+        os.utime(self.repo / 'a.py', (1, 1))  # same content, new stat: a plain git status would refresh the index
+        before = index.read_bytes()
+        self.assertIsNone(rs.snapshot(self.repo))
+        self.assertEqual(index.read_bytes(), before)
+
+    def test_explicit_head_uses_its_own_merge_base(self):
+        rs = self.import_helper()
+        git(self.repo, 'checkout', '-qb', 'old')
+        (self.repo / 'old.py').write_text('1\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-qm', 'old feature')
+        git(self.repo, 'checkout', '-q', 'main')
+        (self.repo / 'main2.py').write_text('2\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-qm', 'main moves')
+        main = git(self.repo, 'rev-parse', 'HEAD')
+        git(self.repo, 'checkout', '-qb', 'new')
+        (self.repo / 'new.py').write_text('3\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-qm', 'new feature')
+        new = git(self.repo, 'rev-parse', 'HEAD')
+        git(self.repo, 'checkout', '-q', 'old')
+        self.assertEqual(rs.default_base(self.repo, new), (main, 'main'))
+
+    def test_no_default_branch_is_refused_not_guessed(self):
+        rs = self.import_helper()
+        git(self.repo, 'branch', '-m', 'main', 'develop')
+        with self.assertRaises(rs.Fail):
+            rs.default_base(self.repo, 'HEAD')
+
+    def test_a_later_backend_in_any_spelling_wins(self):
+        (self.repo / 'a.py').write_text('x = 5\n')
+        code, out, proc = helper('review', '--repo', str(self.repo), '--', f'--backend={self.model}', env=self.env)
+        self.assertEqual(code, 0, proc.stdout + proc.stderr)
+        self.assertEqual((out['backend'], out['calls']), (str(self.model), 1))
+
+    def test_options_the_helper_owns_are_refused(self):
+        (self.repo / 'a.py').write_text('x = 6\n')
+        for flag in (['--out', '/tmp/elsewhere.md'], ['--ou=/tmp/elsewhere.md'], ['--trace', '/tmp/t'],
+                     ['--head', 'HEAD']):
+            code, out, _ = helper('review', '--repo', str(self.repo), '--', *flag, env=self.env)
+            self.assertEqual((code, out['status']), (2, 'refused'), flag)
+        self.assertFalse((self.tmp / 'runs').exists())
+
+    def test_pipeline_child_is_refused_by_presence_even_for_wait(self):
+        env = {**self.env, 'RINGO_PIPELINE_CHILD': ''}
+        for args in (['review', '--repo', str(self.repo)], ['wait', str(self.tmp)]):
+            code, out, _ = helper(*args, env=env)
+            self.assertEqual((code, out['status']), (2, 'refused'), args)
+
+    def test_doctor_without_git_still_answers_in_json(self):
+        empty = self.tmp / 'empty-bin'
+        empty.mkdir()
+        code, out, _ = helper('doctor', '--home', str(self.tmp / 'home'), env={**self.env, 'PATH': str(empty)})
+        self.assertEqual(code, 1)
+        self.assertFalse(out['ok'])
+        self.assertFalse(out['git']['ok'])
+
+    def test_fresh_home_gets_claude_and_the_cross_tool_folder(self):
+        home = self.tmp / 'fresh'
+        code, out, _ = helper('install', '--home', str(home), env=self.env)
+        self.assertEqual(code, 0)
+        self.assertEqual({link['target'] for link in out['links']}, {'claude', 'agents'})
+        self.assertTrue((home / '.claude' / 'skills' / 'ringo-harness' / 'SKILL.md').is_file())
+
+    def test_work_result_reports_calls_and_tokens(self):
+        rs = self.import_helper()
+        run = self.tmp / 'work-run'
+        run.mkdir()
+        (run / 'run.json').write_text(json.dumps({'kind': 'work', 'result': str(run / 'work' / 'report.json')}))
+        usage = {'calls': 3, 'untokened_calls': 0, 'input': 10, 'cache_read': 0, 'cache_write': 0, 'output': 5}
+        (run / 'ringo.log').write_text(json.dumps({'status': 'ready_for_review', 'usage': usage}) + '\n')
+        out = rs.result(run, 0)
+        self.assertEqual((out['status'], out['calls'], out['tokens']['total']), ('ready_for_review', 3, 15))
 
     def test_ringo_home_must_hold_a_checkout(self):
         rs = self.import_helper()

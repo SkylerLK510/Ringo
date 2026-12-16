@@ -63,17 +63,19 @@ and spending preferences.
 
 Calls are set by the plan, not by a cap: one per pass (one per batch of findings for a batched checker, whose
 readers may list at most 50 findings each), a failed or wrong-shaped call tried once more, and at most one checker
-repair. The default review and design plans make one call, at most two. `--max-calls` was removed.
+repair. The default review and design plans make one call, at most two, plus at most one soft-limit probe per
+attempt and one retry of a call the person stopped. `--max-calls` was removed.
 
 ## Time limits
 
-`--timeout` (review/design, default 900; the skill passes 180) is soft: a call past it is not killed. Ringo checks
-it for free, sends one tiny probe call to the same backend (none under a cost cap), writes
+`--timeout` (review/design, default 900; the skill passes 180) and `timeout_s` (work, default 120) are soft: a
+call past it is not killed. Ringo checks it for free, sends one tiny probe call to the same backend (none under a
+cost cap or a token cap), writes
 `incidents/<step>.<attempt>.json` in the trace and prints one line, recommending a stop only when the evidence
 suggests a stall: the backend still answers and comparable calls in the run finished in a third of the time, or
 the output shows reconnects. Writing `stop` to the printed decision file stops the call and retries it once;
-nothing decides for you. Every call is stopped at twice its soft limit, never under 900 seconds, and is not retried
-after that. An agent running Ringo in the foreground sees that line only afterwards, so the limiter decides.
+nothing decides for you. Every call is stopped at twice its soft limit, never under 900 seconds (and, in `work`, at
+the run deadline), and is not retried after that. An agent running Ringo in the foreground sees that line only afterwards, so the limiter decides.
 Report incidents and probe calls with the call count.
 
 ## Outputs and exit codes

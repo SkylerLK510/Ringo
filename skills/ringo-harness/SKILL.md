@@ -18,13 +18,16 @@ python3 SKILL_DIR/scripts/ringo_skill.py doctor        # once per session if any
 
 ## When to run it
 
-| Situation | Run | Calls |
+| Situation | Run | Model calls by the plan |
 | --- | --- | --- |
 | You finished a non-trivial code change, or were asked to review a diff, branch or PR | `review` | 1, at most 2 |
 | A substantial architecture or design decision with real constraints | `design` | 1, at most 2 |
 | Generate or revise a declared set of text files against executable checks | `work` ([work.md](references/work.md)) | at most `max_rounds + 2` |
 | A question that needs cited, verified web sources | `research` ([research.md](references/research.md)) | at most 2 |
 | A question, a trivial edit, a typo, a rename | nothing | 0 |
+
+A call past its soft time limit can add one tiny probe call, and a stopped call is retried once; both are
+counted and reported ([running.md](references/running.md)).
 
 Hard stops, before anything else:
 
@@ -51,7 +54,9 @@ Hard stops, before anything else:
      your branch, index and files are not touched. Override with `--base REF` and `--head REF`.
    - The backend is `codex-chatgpt` with a 180 s soft timeout unless you pass `--backend` or the owner set
      `RINGO_BACKEND`. Pass any other `ringo.py review` flag after `--`, for example `-- --context-mode windowed`.
-4. Read the review file named in the printed `result`. **Verify every finding against the code** before acting:
+4. Read the review file named in the printed `result`. Give the owner the review as written: it is assembled
+   verbatim from the model's findings. **Verify every finding against the code** before acting, and keep your
+   verification separate from the review text:
    fix confirmed defects, and say why you rejected the rest. Settle each open question yourself (you can read what
    the review call could not): promote a confirmed one to a finding and say it was promoted, drop a refuted one
    and say why, and report the rest as still open, separate from the findings.
@@ -104,8 +109,10 @@ outside the owner's authentication and spending preferences, and do not substitu
 
 ## Rules that always hold
 
-- Exit 0 is finished; exit 2 is failure (the JSON line says why). `refused` means the helper stopped before any
-  model call.
+- Exit codes: `review`, `design`, `research` and `work` in the foreground exit 0 when finished and 2 on failure
+  (`work` follows `ringo.py work`). With `--detach`, exit 0 only means *started*: the outcome is `wait`'s exit code,
+  0 done or ready, 1 a work run that finished without a ready result, 2 failed or gone, 3 still running (call
+  `wait` again). `refused` in the JSON line means the helper stopped before any model call.
 - Calls are set by the plan, not by a cap. The default plans make one call, and a failed or wrong-shaped reply is
   tried once more. There is no `--max-calls`. Honor any limit the owner gives (`-- --max-tokens N`, `--max-cost`).
 - A child call never starts Ringo again: Codex children get a private `CODEX_HOME` and `HOME`, so global
@@ -135,4 +142,5 @@ line is `harness: ` followed by the JSON summary. Wait with `python3 "$RINGO/rin
 
 `python3 SKILL_DIR/scripts/ringo_skill.py install` links this folder into `~/.claude/skills` (Claude Code),
 `~/.agents/skills` (Codex, Antigravity app and CLI, other Agent Skills tools), and `~/.gemini/config/skills` and
-`~/.cursor/skills` when those tools are present. Start a new agent session afterwards.
+`~/.cursor/skills` when those tools are present. A real folder already at one of those paths is reported, never
+replaced. Start a new agent session afterwards.
