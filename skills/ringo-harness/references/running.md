@@ -17,7 +17,11 @@ provider too: an empty working folder is not filesystem isolation.
   - `--context-budget` (default 400000 bytes): the change itself is never dropped, only unchanged context.
   - `--context-mode auto|full|windowed|structured` (default `auto`): `full` sends every changed file whole;
     `windowed` sends a file over 16000 bytes as line windows around its changes plus an outline; `auto` is `full`
-    unless the change alone is over the budget. `structured` is opt-in and experimental.
+    unless the change alone is over the budget. `structured` is opt-in and experimental. To keep routine skill
+    reviews lean, `ringo_skill.py review` automatically selects `windowed` when changed files at head exceed
+    48,000 bytes unless `--context-mode` is passed explicitly.
+  - `--description TEXT` (on `ringo_skill.py review`, `design`, and `research`) writes the brief straight into the
+    private run folder so the outer agent avoids spending an extra tool turn creating a file first.
   - It never fetches: a partial clone missing objects is refused, so fetch them first.
 - **Review with `--input`:** only when there is no repository. Give the change description, the unified diff
   (`=== change.diff ===`), the full text of every changed file after the change (`=== path (after the change)
@@ -89,4 +93,26 @@ Report incidents and probe calls with the call count.
 - Exit 0 is finished; exit 2 is failure. A late output-write failure prints the completed result and usage as
   recovery output.
 - `ringo.py wait DIR` exits 0 when done, 1 when a `work` run finished without a ready result, 2 when the run
-  failed or its process is gone, 3 while still running.
+  failed or its process is gone, 3 while still running. With `--detach`, exit 0 from the launch command only means
+  *started*; the run's outcome is `wait`'s exit code. `refused` in the JSON line means the helper stopped before
+  any model call.
+
+## Native binary, without the helper, and install
+
+- **Runtime:** `ringo_skill.py` prefers the native `ringo` binary (on `PATH` or `~/.cargo/bin/ringo`, with
+  `RINGO_HOME` pinned to the resolved checkout) and falls back to `python3 ringo.py`. Set
+  `RINGO_SKILL_RUNTIME=python` to force `ringo.py`. `doctor` reports which runtime is active.
+- **Without the helper:** the checkout is `RINGO_HOME`, else two folders above this skill's real (symlink-resolved)
+  path. Equivalent review:
+
+  ```bash
+  python3 "$RINGO/ringo.py" review --repo REPO --base BASE_SHA --head HEAD_SHA --pr-text CHANGE.txt \
+    --backend codex-chatgpt --timeout 180 --trace NEW_PRIVATE_DIR --out REVIEW.md --summary-format json
+  ```
+
+  `--repo` reads git objects only: commit the change first, or uncommitted edits are not reviewed.
+- **Install & doctor:**
+  - `python3 SKILL_DIR/scripts/ringo_skill.py install` links this folder into `~/.claude/skills` (Claude Code),
+    `~/.agents/skills` (Codex, Antigravity app and CLI, other Agent Skills tools), and `~/.gemini/config/skills`
+    and `~/.cursor/skills` when present. Real folders are reported, never replaced.
+  - `python3 SKILL_DIR/scripts/ringo_skill.py doctor` checks Python, git, runtime, checkout, backends, and links.

@@ -323,16 +323,19 @@ harness calls.
    backend CLIs on `PATH` and each installed link.
 3. Set the agent's local instructions to use it for substantive engineering work, and start a new agent session.
 
-The skill's helper (`scripts/ringo_skill.py`) runs `review`, `design`, `research` and `work` with a private run
-folder outside every checkout (`~/.local/share/ringo/skill-runs`, or `RINGO_RUNS`), and prints one JSON line with
-the command, result path, call count and token usage. `review` with no arguments reviews the current branch from
-its merge-base with the default branch, including uncommitted and untracked work through a snapshot commit object
-that leaves the branch, index and working tree untouched. `RINGO_HOME` overrides the checkout it finds.
+The skill's helper (`scripts/ringo_skill.py`) prefers the native `ringo` binary when installed (falling back to
+`ringo.py`), runs `review`, `design`, `research` and `work` with a private run folder outside every checkout
+(`~/.local/share/ringo/skill-runs`, or `RINGO_RUNS`), and prints one JSON line with the command, runtime, result
+path, call count and token usage. `review` accepts an inline `--description` (avoiding a separate file-write turn),
+reviews the current branch from its merge-base with the default branch including uncommitted and untracked work
+through a non-destructive snapshot commit, and automatically uses `--context-mode windowed` when changed files
+exceed 48 KB unless overridden. `RINGO_HOME` overrides the checkout it finds.
 
-Its learning loop records the verdict on each review finding (`verdict`) and the owner's standing notes (`note`)
-per repository, outside every checkout, and gives later reviews of the same repository a capped digest of them;
-`learn` reports what the history shows and proposes changes for the owner to adopt by hand. It makes no model
-calls and changes nothing on its own. See the skill's `references/learning.md`.
+Its opt-in learning loop records verdicts (`verdict`) and standing notes (`note`) per repository, outside every
+checkout (persisting `repo_key` in `run.json` across deleted worktrees). When enabled (`--with-memory` or
+`RINGO_SKILL_MEMORY=on`), later reviews of the same repository receive a capped, section-budgeted digest; `learn`
+reports what the history shows and proposes changes for the owner to adopt by hand. It makes no model calls and
+changes nothing on its own. See the skill's `references/learning.md`.
 
 The CLI is still run explicitly. Installing the skill is guidance, not a background daemon.
 

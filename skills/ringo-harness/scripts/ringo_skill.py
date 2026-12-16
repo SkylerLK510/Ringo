@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """The ringo-harness skill's helper: the deterministic parts of a Ringo run, so an agent does not improvise them.
 
-It finds the Ringo checkout from its own real path, makes a private run folder outside every checkout, snapshots
-uncommitted work as a commit object without touching the branch, index or working tree, runs `ringo.py` with
-machine-readable output, and prints one JSON line with the result path, call count and token usage.
+It finds the Ringo checkout from its own real path, prefers the native `ringo` binary when installed (falling back
+to `ringo.py`), makes a private run folder outside every checkout, snapshots uncommitted work as a commit object
+without touching the branch, index or working tree, auto-windows large diffs to keep review input tokens bounded,
+and prints one JSON line with the result path, call count and token usage.
 
     python3 SKILL_DIR/scripts/ringo_skill.py doctor
-    python3 SKILL_DIR/scripts/ringo_skill.py review [--repo DIR] [--base REF] [--pr-text FILE] [--detach] [-- RINGO ARGS]
-    python3 SKILL_DIR/scripts/ringo_skill.py design --brief FILE [--detach] [-- RINGO ARGS]
-    python3 SKILL_DIR/scripts/ringo_skill.py research --brief FILE [-- RINGO ARGS]
+    python3 SKILL_DIR/scripts/ringo_skill.py review [--repo DIR] [--base REF] [--description TEXT | --pr-text FILE] [--detach] [-- RINGO ARGS]
+    python3 SKILL_DIR/scripts/ringo_skill.py design (--description TEXT | --brief FILE) [--detach] [-- RINGO ARGS]
+    python3 SKILL_DIR/scripts/ringo_skill.py research (--description TEXT | --brief FILE) [-- RINGO ARGS]
     python3 SKILL_DIR/scripts/ringo_skill.py work --spec FILE [-- RINGO ARGS]
     python3 SKILL_DIR/scripts/ringo_skill.py wait RUN_FOLDER
     python3 SKILL_DIR/scripts/ringo_skill.py verdict RUN_FOLDER --finding 1:confirmed --finding 2:rejected:"why"
@@ -38,6 +39,9 @@ TOKEN_KEYS = ('input', 'cache_read', 'cache_write', 'output')
 DEFAULT_BACKEND = 'codex-chatgpt'
 DEFAULT_TIMEOUT = '180'
 DEFAULT_BRANCHES = ('origin/HEAD', 'origin/main', 'origin/master', 'main', 'master')
+# When changed files at head exceed this byte total and the caller did not choose a context mode, use `windowed`
+# so routine reviews do not ship 100k+ input tokens of unchanged surrounding lines.
+WINDOWED_THRESHOLD = 48_000
 # Options the helper sets itself, per command. Passing one after `--` would make the printed result point at the
 # wrong files or review a different range, so it is refused (argparse also accepts unique prefixes and --opt=value).
 OWNED = {'review': ('--repo', '--base', '--head', '--pr-text', '--trace', '--out', '--input', '--summary-format'),
@@ -74,6 +78,28 @@ def checkout():
     return root
 
 
+def native_ringo():
+    """Path to the native `ringo` binary when installed and not disabled by RINGO_SKILL_RUNTIME=python."""
+    if os.environ.get('RINGO_SKILL_RUNTIME', '').lower() == 'python':
+        return None
+    found = shutil.which('ringo')
+    if found:
+        return found
+    cargo_bin = Path.home() / '.cargo' / 'bin' / ('ringo.exe' if os.name == 'nt' else 'ringo')
+    if cargo_bin.is_file() and os.access(cargo_bin, os.X_OK):
+        return str(cargo_bin)
+    return None
+
+
+def ringo_invocation(ringo_root, kind, argv):
+    """Build the command and env to invoke Ringo, preferring the native binary with RINGO_HOME pinned."""
+    binary = native_ringo()
+    env = {**os.environ, 'RINGO_HOME': str(ringo_root)}
+    if binary:
+        return [binary, kind, *argv], env, 'native'
+    return [sys.executable, str(ringo_root / 'ringo.py'), kind, *argv], env, 'python'
+
+
 def state_root():
     return Path(os.environ.get('RINGO_RELEASE_HOME') or Path.home() / '.local/share/ringo').expanduser()
 
@@ -82,9 +108,9 @@ def runs_root():
     return Path(os.environ.get('RINGO_RUNS') or state_root() / 'skill-runs').expanduser().resolve()
 
 
-def git(repo, *args, env=None, check=True):
+def git(repo, *args, env=None, check=True, stdin_text=None):
     env = {**(os.environ if env is None else env), **GIT_ENV}
-    proc = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True, env=env)
+    proc = subprocess.run(['git', '-C', str(repo), *args], input=stdin_text, capture_output=True, text=True, env=env)
     if check and proc.returncode:
         raise Fail(f"git {' '.join(args)} failed: {proc.stderr.strip() or proc.returncode}")
     return proc.stdout.strip() if proc.returncode == 0 else None
@@ -127,7 +153,7 @@ def new_run(kind, *roots):
 
 def refuse_inside_ringo(command):
     """The hard stops, by presence of the variable: a pipeline call never runs Ringo; an agent inside the Ringo
-    shell may run review, design and wait only."""
+    shell may run review, design, wait and learning-loop commands only."""
     if command == 'doctor':
         return
     if 'RINGO_PIPELINE_CHILD' in os.environ:
@@ -202,6 +228,29 @@ def change(args):
     return repo, base, head, snap, why
 
 
+def changed_files_bytes(repo, base, head):
+    """Total byte size of changed files at head (ignoring deletions), offline via git object metadata."""
+    names = git(repo, 'diff', '--name-only', '--diff-filter=ACMRT', f'{base}..{head}', check=False)
+    if not names:
+        return 0
+    specs = '\n'.join(f'{head}:{name}' for name in names.splitlines() if name) + '\n'
+    out = git(repo, 'cat-file', '--batch-check=%(objectsize)', check=False, stdin_text=specs)
+    if not out:
+        return 0
+    total = 0
+    for line in out.splitlines():
+        if line.isdigit():
+            total += int(line)
+    return total
+
+
+def choose_context_mode(repo, base, head, explicit_mode):
+    """Default to `windowed` when changed files exceed WINDOWED_THRESHOLD bytes, else `auto`."""
+    if explicit_mode:
+        return explicit_mode
+    return 'windowed' if changed_files_bytes(repo, base, head) > WINDOWED_THRESHOLD else 'auto'
+
+
 def pr_text(repo, base, head, snap, path):
     """A minimal change description when the agent gave none: the commit subjects and whether uncommitted work is
     included. A description the agent writes is better: what the change is for and what to check."""
@@ -214,43 +263,91 @@ def pr_text(repo, base, head, snap, path):
     return path
 
 
-# ---------------------------------------------------------------- the learning loop
+def inline_text(text, path):
+    path.write_text(text.strip() + '\n', encoding='utf-8')
+    return path
+
+
+# ---------------------------------------------------------------- the learning loop (opt-in)
 #
-# Each review's findings get a recorded verdict (confirmed, fixed, rejected with a reason). The next review of the
-# same repository receives a short, capped digest of that history and of the owner's standing notes, so the review
-# is calibrated to this owner's code and standards. `learn` turns the history into observations and proposed
-# changes for the owner to adopt by hand. Nothing here edits the skill, a plan, a prompt or a protected check, makes
-# a model call, or claims an improvement: only Ringo's protected evaluator can show that a change helps.
+# Each review's findings can get a recorded verdict (confirmed, fixed, rejected with a reason). When enabled
+# (`--with-memory` or `RINGO_SKILL_MEMORY=on`), a later review of the same repository receives a short, capped
+# digest of that history and of the owner's standing notes. `learn` turns the history into observations and
+# proposed changes for the owner to adopt by hand. Nothing here edits the skill, a plan, a prompt or a protected
+# check, makes a model call, or claims an improvement: only Ringo's protected evaluator can show that a change helps.
 
 VERDICTS = ('confirmed', 'fixed', 'rejected', 'duplicate', 'open')
 MEMORY_LIMIT = 2000  # bytes of digest added to a review's change description
-FINDING = re.compile(r'^#{2,4}\s*(\d+)\.\s+(.+?)\s*(?:\(`([^`]+)`\))?\s*$')
+NOTES_BUDGET = 900
+REJECTED_BUDGET = 800
+HOT_BUDGET = 300
+FINDING_HEADING = re.compile(r'^#{2,4}\s*(\d+)\.\s+(.+?)\s*(?:\(`([^`]+)`\))?\s*$')
+FINDING_BOLD = re.compile(r'^(\d+)\.\s+\*\*(.+?)\*\*\s*(?:\(`([^`]+)`\))?\s*:?\s*$')
 
 
 def memory_root():
     return Path(os.environ.get('RINGO_SKILL_MEMORY_DIR') or state_root() / 'skill-memory').expanduser()
 
 
-def memory_on():
-    return os.environ.get('RINGO_SKILL_MEMORY', 'on').lower() not in ('off', '0', 'false', 'no')
+def memory_on(with_memory_flag=False, no_memory_flag=False):
+    """Calibration notes are opt-in by default so routine reviews do not add unmeasured prompt tokens."""
+    if no_memory_flag:
+        return False
+    if with_memory_flag:
+        return True
+    return os.environ.get('RINGO_SKILL_MEMORY', 'off').lower() in ('on', '1', 'true', 'yes')
 
 
 def repo_key(repo):
     """A stable private key for a repository: its origin URL when it has one (so every clone and worktree shares
     a history), else its path."""
-    origin = git(repo, 'config', '--get', 'remote.origin.url', check=False)
+    origin = git(repo, 'config', '--get', 'remote.origin.url', check=False) if Path(repo).exists() else None
     ident = origin or str(Path(repo).resolve())
     return hashlib.sha256(ident.encode()).hexdigest()[:16], ident
 
 
-def memory_dir(repo, create=False):
-    key, ident = repo_key(repo)
+def stored_repo_key(meta):
+    """Read the persisted repo key from run.json (survives deleted worktrees), falling back for older runs."""
+    if meta.get('repo_key'):
+        return meta['repo_key'], meta.get('repo_ident') or meta.get('repo', '')
+    if meta.get('repo'):
+        return repo_key(meta['repo'])
+    return None, ''
+
+
+def memory_dir_for_key(key, ident=None, create=False):
     folder = memory_root() / key
     if create:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(memory_root(), 0o700)
-        (folder / 'repo.txt').write_text(ident + '\n', encoding='utf-8')
+        if ident:
+            (folder / 'repo.txt').write_text(ident + '\n', encoding='utf-8')
     return folder
+
+
+def memory_dir(repo, create=False):
+    key, ident = repo_key(repo)
+    return memory_dir_for_key(key, ident=ident, create=create)
+
+
+def sanitize_context(text):
+    """Neutralize `=== ... ===` lines so injected notes/verdicts cannot spoof Ringo's material delimiters."""
+    out = []
+    for line in text.splitlines():
+        if line.lstrip().startswith('==='):
+            out.append('--- ' + line.lstrip('=').strip())
+        else:
+            out.append(line)
+    return '\n'.join(out)
+
+
+def cap_bytes(text, limit):
+    if len(text.encode('utf-8')) <= limit:
+        return text
+    cut = text.encode('utf-8')[:limit].decode('utf-8', 'ignore')
+    if '\n' in cut:
+        cut = cut.rsplit('\n', 1)[0]
+    return cut.rstrip() + '\n(truncated)'
 
 
 def findings(review):
@@ -264,10 +361,12 @@ def findings(review):
     for line in lines:
         if line.lstrip().startswith('```'):
             fenced = not fenced
-        match = None if fenced else FINDING.match(line)
+        if fenced:
+            continue
+        match = FINDING_HEADING.match(line) or FINDING_BOLD.match(line)
         if match:
             number, title, where = match.groups()
-            out[int(number)] = {'title': title.strip(), 'where': where}
+            out.setdefault(int(number), {'title': title.strip(), 'where': where})
     return out
 
 
@@ -286,9 +385,7 @@ def read_ledger(folder):
 
 
 def digest(repo):
-    """The capped calibration notes for the next review of repo, newest first, or '' when there are none."""
-    if not memory_on():
-        return ''
+    """The capped, section-budgeted calibration notes for the next review of repo, or '' when there are none."""
     folder = memory_dir(repo)
     parts = []
     try:
@@ -296,7 +393,8 @@ def digest(repo):
     except OSError:
         notes = ''
     if notes:
-        parts.append("The owner's standing notes for reviews of this repository:\n" + notes)
+        parts.append(cap_bytes("The owner's standing notes for reviews of this repository:\n"
+                               + sanitize_context(notes), NOTES_BUDGET))
     rows = read_ledger(folder)
     latest = {}
     for row in rows:  # the last verdict on a finding wins
@@ -304,10 +402,13 @@ def digest(repo):
     rows = sorted(latest.values(), key=lambda r: r.get('at', ''), reverse=True)
     rejected = [r for r in rows if r.get('verdict') == 'rejected' and r.get('note')][:8]
     if rejected:
-        parts.append('Earlier findings the owner checked and rejected, with the reason. Do not repeat these unless '
-                     'the code now differs; they exempt nothing else from review:\n' + '\n'.join(
-                         f"- {r['title']}" + (f" ({r['where']})" if r.get('where') else '') + f": {r['note']}"
-                         for r in rejected))
+        body = '\n'.join(
+            f"- {sanitize_context(r['title'])}" + (f" ({r['where']})" if r.get('where') else '')
+            + f": {sanitize_context(r['note'])}"
+            for r in rejected)
+        parts.append(cap_bytes('Earlier findings the owner checked and rejected, with the reason. Do not repeat '
+                               'these unless the code now differs; they exempt nothing else from review:\n' + body,
+                               REJECTED_BUDGET))
     counts = {}
     for r in rows:
         if r.get('verdict') in ('confirmed', 'fixed') and r.get('where'):
@@ -315,12 +416,10 @@ def digest(repo):
             counts[path] = counts.get(path, 0) + 1
     hot = sorted((n, p) for p, n in counts.items() if n >= 2)[::-1][:5]
     if hot:
-        parts.append('Files where earlier reviews found confirmed defects: '
-                     + ', '.join(f'{p} ({n})' for n, p in hot) + '.')
+        parts.append(cap_bytes('Files where earlier reviews found confirmed defects: '
+                               + ', '.join(f'{p} ({n})' for n, p in hot) + '.', HOT_BUDGET))
     text = '\n\n'.join(parts)
-    if len(text.encode()) > MEMORY_LIMIT:
-        text = text.encode()[:MEMORY_LIMIT].decode('utf-8', 'ignore').rsplit('\n', 1)[0] + '\n(truncated)'
-    return text
+    return cap_bytes(text, MEMORY_LIMIT) if text else ''
 
 
 def with_memory(repo, pr, run):
@@ -358,12 +457,17 @@ def cmd_verdict(args, _extra):
         rows.append({'at': stamp, 'run': run.name, 'finding': int(number), 'verdict': verdict,
                      'note': note.strip()[:300], 'memory_lines': meta.get('memory_lines', 0),
                      'backend': meta.get('backend'), **known[int(number)]})
-    folder = memory_dir(meta['repo'], create=True)
+    key, ident = stored_repo_key(meta)
+    if not key:
+        raise Fail('cannot determine repository identity for this run')
+    folder = memory_dir_for_key(key, ident=ident, create=True)
+    prior = {r.get('finding') for r in read_ledger(folder) if r.get('run') == run.name}
     with open(folder / 'ledger.jsonl', 'a', encoding='utf-8') as f:
         for row in rows:
             f.write(json.dumps(row) + '\n')
     os.chmod(folder / 'ledger.jsonl', 0o600)
-    emit({'status': 'recorded', 'verdicts': len(rows), 'unrecorded': sorted(set(known) - {r['finding'] for r in rows}),
+    recorded_all = prior | {r['finding'] for r in rows}
+    emit({'status': 'recorded', 'verdicts': len(rows), 'unrecorded': sorted(set(known) - recorded_all),
           'ledger': str(folder / 'ledger.jsonl')})
     return 0
 
@@ -399,7 +503,7 @@ def cmd_learn(args, _extra):
     """Observations from the recorded history and proposals for the owner. Read-only except proposals.md."""
     repo = Path(git(args.repo, 'rev-parse', '--show-toplevel')).resolve() if args.repo else None
     key = repo_key(repo)[0] if repo else None
-    runs = [(r, m, st) for r, m, st in run_records() if not key or (m.get('repo') and repo_key(m['repo'])[0] == key)]
+    runs = [(r, m, st) for r, m, st in run_records() if not key or stored_repo_key(m)[0] == key]
     folders = [memory_dir(repo)] if repo else sorted(p for p in memory_root().glob('*') if p.is_dir())
     rows = [row for folder in folders for row in read_ledger(folder)]
     latest = {}
@@ -424,8 +528,8 @@ def cmd_learn(args, _extra):
 
     proposals = []
     if unjudged:
-        proposals.append(f'{len(unjudged)} review(s) have no recorded verdicts; record them with `verdict` so the '
-                         'next reviews are calibrated.')
+        proposals.append(f'{len(unjudged)} review(s) have no recorded verdicts; record them with `verdict` if you '
+                         'want to calibrate opt-in memory.')
     if judged >= 5 and by['rejected'] / judged > 0.5:
         proposals.append('Most judged findings were rejected. Read the rejection reasons and add the recurring ones '
                          'as standing notes (`note`), or give reviews a fuller change description.')
@@ -539,36 +643,40 @@ def result(run, code):
 
 def launch(run, kind, argv, meta, detach):
     ringo = checkout()
-    command = [sys.executable, str(ringo / 'ringo.py'), kind, *argv]
-    meta = {'kind': kind, 'run': str(run), 'command': shlex.join(command), **meta}
+    command, env, runtime = ringo_invocation(ringo, kind, argv)
+    meta = {'kind': kind, 'run': str(run), 'runtime': runtime, 'command': shlex.join(command), **meta}
     (run / 'run.json').write_text(json.dumps(meta, indent=1) + '\n', encoding='utf-8')
     with open(run / 'ringo.log', 'w', encoding='utf-8') as log:
         if detach:
             proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                    start_new_session=os.name != 'nt')
+                                    env=env, start_new_session=os.name != 'nt')
             (run / 'pid').write_text(f'{proc.pid}\n', encoding='utf-8')
             # Started, not finished: the agent must call wait, whose exit code is the run's.
             emit({'status': 'started', **meta, 'wait': f'python3 {shlex.quote(__file__)} wait {shlex.quote(str(run))}'})
             return 0
-        code = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT).returncode
+        code = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                              env=env).returncode
     emit(result(run, code))
     return code
 
 
-def with_defaults(args, extra):
-    """The skill's backend and timeout go first, so a value the agent passes after `--` (in any spelling argparse
-    accepts) comes later and wins."""
+def with_defaults(args, extra, *, context_mode=None):
+    """The skill's defaults go first, so a value the agent passes after `--` (in any spelling argparse accepts)
+    comes later and wins."""
     backend = getattr(args, 'backend', None) or os.environ.get('RINGO_BACKEND') or DEFAULT_BACKEND
-    return ['--backend', backend, '--timeout', DEFAULT_TIMEOUT, '--progress', 'never', *extra]
+    defaults = ['--backend', backend, '--timeout', DEFAULT_TIMEOUT, '--progress', 'never']
+    if context_mode:
+        defaults += ['--context-mode', context_mode]
+    return [*defaults, *extra]
 
 
-def backend_of(argv):
-    """The last --backend value in argv, as argparse would take it (exact or --backend=VALUE spelling)."""
+def flag_value(argv, name):
+    """The last value of --name in argv, as argparse would take it (exact or --name=VALUE spelling)."""
     found = None
     for i, token in enumerate(argv):
-        if token == '--backend' and i + 1 < len(argv):
+        if token == name and i + 1 < len(argv):
             found = argv[i + 1]
-        elif token.startswith('--backend='):
+        elif token.startswith(f'{name}='):
             found = token.split('=', 1)[1]
     return found
 
@@ -580,34 +688,59 @@ def brief_file(path, what):
     return brief
 
 
+def resolve_input_text(args, run, filename, what):
+    if args.brief and args.description:
+        raise Fail(f'pass either --brief or --description for {what}, not both')
+    if args.brief:
+        return brief_file(args.brief, what)
+    if args.description:
+        return inline_text(args.description, run / filename)
+    raise Fail(f'pass --description "..." or --brief FILE for {what}')
+
+
 def cmd_review(args, extra):
+    if args.pr_text and args.description:
+        raise Fail('pass either --description or --pr-text, not both')
     repo, base, head, snap, why = change(args)
+    rkey, rident = repo_key(repo)
     run = new_run('review', repo, checkout())
-    pr = Path(args.pr_text).resolve() if args.pr_text else pr_text(repo, base, head, snap, run / 'pr.txt')
-    pr, memory_lines = (pr, 0) if args.no_memory else with_memory(repo, pr, run)
+    if args.pr_text:
+        pr = brief_file(args.pr_text, 'change description')
+    elif args.description:
+        pr = inline_text(args.description, run / 'pr.txt')
+    else:
+        pr = pr_text(repo, base, head, snap, run / 'pr.txt')
+    use_mem = memory_on(with_memory_flag=args.with_memory, no_memory_flag=args.no_memory)
+    pr, memory_lines = with_memory(repo, pr, run) if use_mem else (pr, 0)
+    mode = choose_context_mode(repo, base, head, args.context_mode)
     argv = ['--repo', str(repo), '--base', base, '--head', head, '--pr-text', str(pr),
             '--trace', str(run / 'trace'), '--out', str(run / 'review.md'), '--summary-format', 'json',
-            *with_defaults(args, extra)]
-    meta = {'result': str(run / 'review.md'), 'trace': str(run / 'trace'), 'repo': str(repo), 'base': base,
-            'base_from': why, 'head': head, 'snapshot': snap, 'backend': backend_of(argv),
-            'memory_lines': memory_lines}
+            *with_defaults(args, extra, context_mode=mode)]
+    meta = {'result': str(run / 'review.md'), 'trace': str(run / 'trace'), 'repo': str(repo),
+            'repo_key': rkey, 'repo_ident': rident, 'base': base, 'base_from': why, 'head': head,
+            'snapshot': snap, 'backend': flag_value(argv, '--backend'),
+            'context_mode': flag_value(argv, '--context-mode'), 'memory_lines': memory_lines}
     return launch(run, 'review', argv, meta, args.detach)
 
 
 def cmd_design(args, extra):
-    brief = brief_file(args.brief, 'brief')
     run = new_run('design', checkout(), Path.cwd())
+    brief = resolve_input_text(args, run, 'brief.md', 'design brief')
     argv = ['--input', str(brief), '--trace', str(run / 'trace'), '--out', str(run / 'proposal.md'),
             '--summary-format', 'json', *with_defaults(args, extra)]
-    meta = {'result': str(run / 'proposal.md'), 'trace': str(run / 'trace'), 'backend': backend_of(argv)}
+    meta = {'result': str(run / 'proposal.md'), 'trace': str(run / 'trace'),
+            'backend': flag_value(argv, '--backend')}
     return launch(run, 'design', argv, meta, args.detach)
 
 
 def cmd_research(args, extra):
-    brief = brief_file(args.brief, 'brief')
     run = new_run('research', checkout(), Path.cwd())
-    argv = ['--input', str(brief), '--trace', str(run / 'trace'), '--out', str(run / 'report.md'), *extra]
-    meta = {'result': str(run / 'report.md'), 'trace': str(run / 'trace'), 'backend': backend_of(argv)}
+    brief = resolve_input_text(args, run, 'brief.md', 'research brief')
+    backend = args.backend or os.environ.get('RINGO_BACKEND') or DEFAULT_BACKEND
+    argv = ['--input', str(brief), '--trace', str(run / 'trace'), '--out', str(run / 'report.md'),
+            '--backend', backend, *extra]
+    meta = {'result': str(run / 'report.md'), 'trace': str(run / 'trace'),
+            'backend': flag_value(argv, '--backend')}
     return launch(run, 'research', argv, meta, args.detach)
 
 
@@ -620,6 +753,22 @@ def cmd_work(args, extra):
 
 
 def alive(pid):
+    """True if pid is still running. Avoids os.kill(pid, 0) on Windows where it terminates the process."""
+    if os.name == 'nt':
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.OpenProcess.restype, k32.OpenProcess.argtypes = wintypes.HANDLE, (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = k32.OpenProcess(0x00100000 | 0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() != 87
+        try:
+            return k32.WaitForSingleObject(handle, 0) != 0
+        finally:
+            k32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -642,7 +791,7 @@ def cmd_wait(args, _extra):
         pid = int((run / 'pid').read_text().strip())
     except (OSError, ValueError):
         pid = None
-    # A run that dies before it writes state.json would leave ringo.py wait reporting not_started until its timeout.
+    # A run that dies before it writes state.json would leave ringo wait reporting not_started until its timeout.
     while pid and not (folder / 'state.json').exists() and time.monotonic() < deadline:
         if not alive(pid):
             if not (folder / 'state.json').exists():
@@ -651,8 +800,8 @@ def cmd_wait(args, _extra):
             break
         time.sleep(0.2)
     remaining = max(1.0, deadline - time.monotonic())
-    proc = subprocess.run([sys.executable, str(checkout() / 'ringo.py'), 'wait', str(folder),
-                           '--timeout', str(remaining)], capture_output=True, text=True)
+    command, env, _ = ringo_invocation(checkout(), 'wait', [str(folder), '--timeout', str(remaining)])
+    proc = subprocess.run(command, capture_output=True, text=True, env=env)
     if proc.returncode == 3:  # still running: print the small state and let the agent wait again
         print(proc.stdout.strip() or json.dumps({'status': 'running', 'run': str(run)}))
         return 3
@@ -722,6 +871,8 @@ def cmd_doctor(args, _extra):
     checks = {}
     checks['python'] = {'version': sys.version.split()[0], 'ok': sys.version_info >= (3, 11)}
     checks['git'] = {'ok': shutil.which('git') is not None}
+    binary = native_ringo()
+    checks['runtime'] = {'mode': 'native' if binary else 'python', 'binary': binary}
     try:
         root = checkout()
         checks['checkout'] = {'path': str(root), 'ok': True}
@@ -756,18 +907,26 @@ def main(argv=None):
     p.add_argument('--repo', default='.', help='the repository (default: the current folder)')
     p.add_argument('--base', help='where the change starts (default: merge-base with the default branch)')
     p.add_argument('--head', help='the last commit of the change (default: HEAD plus a snapshot of uncommitted work)')
+    p.add_argument('--description', help='short inline change description (avoids a separate file-write turn)')
     p.add_argument('--pr-text', help='a file describing the change (default: generated from commit subjects)')
     p.add_argument('--backend', help=f'Ringo backend (default: RINGO_BACKEND or {DEFAULT_BACKEND})')
+    p.add_argument('--context-mode', choices=('auto', 'full', 'windowed', 'structured'),
+                   help='override review context mode (default: windowed over 48 KB of changed files, else auto)')
     p.add_argument('--detach', action='store_true', help='start in the background; then run `wait RUN`')
-    p.add_argument('--no-memory', action='store_true', help='leave out the calibration notes from earlier verdicts')
+    p.add_argument('--with-memory', action='store_true',
+                   help='append opt-in calibration notes from earlier verdicts to the change description')
+    p.add_argument('--no-memory', action='store_true', help='leave out calibration notes even if RINGO_SKILL_MEMORY=on')
     p.set_defaults(func=cmd_review)
     p = sub.add_parser('design', help='propose a design from a brief')
-    p.add_argument('--brief', required=True)
+    p.add_argument('--brief', help='path to a decision brief file')
+    p.add_argument('--description', help='inline decision brief (avoids a separate file-write turn)')
     p.add_argument('--backend')
     p.add_argument('--detach', action='store_true')
     p.set_defaults(func=cmd_design)
     p = sub.add_parser('research', help='a cited research report from a brief (sent to a web search)')
-    p.add_argument('--brief', required=True)
+    p.add_argument('--brief', help='path to a research brief file')
+    p.add_argument('--description', help='inline research brief (avoids a separate file-write turn)')
+    p.add_argument('--backend')
     p.add_argument('--detach', action='store_true')
     p.set_defaults(func=cmd_research)
     p = sub.add_parser('work', help='revise declared artifacts with checks and one review')
@@ -783,7 +942,7 @@ def main(argv=None):
     p.add_argument('--finding', action='append', required=True, metavar='N:VERDICT[:NOTE]',
                    help=f"VERDICT is one of {', '.join(VERDICTS)}; a rejection needs its reason as NOTE")
     p.set_defaults(func=cmd_verdict)
-    p = sub.add_parser('note', help='add a standing note that every later review of this repository receives')
+    p = sub.add_parser('note', help='add a standing note for opt-in review calibration on this repository')
     p.add_argument('--repo', default='.')
     p.add_argument('text', nargs='+')
     p.set_defaults(func=cmd_note)
@@ -791,7 +950,7 @@ def main(argv=None):
     p.add_argument('--repo', help='one repository (default: all)')
     p.set_defaults(func=cmd_learn)
     for name, func, text in (('install', cmd_install, "link this skill into each agent's user skills folder"),
-                             ('doctor', cmd_doctor, 'check the checkout, Python, backends and installed links')):
+                             ('doctor', cmd_doctor, 'check the checkout, runtime, Python, backends and installed links')):
         p = sub.add_parser(name, help=text)
         p.add_argument('--home', help=argparse.SUPPRESS)
         if name == 'install':

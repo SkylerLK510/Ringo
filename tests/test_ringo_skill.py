@@ -77,6 +77,7 @@ class Helper(unittest.TestCase):
                     if k not in ('RINGO_CHILD', 'RINGO_PIPELINE_CHILD', 'RINGO_HOME', 'RINGO_BACKEND')}
         self.env['RINGO_RUNS'] = str(self.tmp / 'runs')
         self.env['RINGO_SKILL_MEMORY_DIR'] = str(self.tmp / 'memory')
+        self.env['RINGO_SKILL_RUNTIME'] = 'python'
         self.env.pop('RINGO_SKILL_MEMORY', None)
 
     def import_helper(self):
@@ -289,7 +290,7 @@ class Helper(unittest.TestCase):
         self.assertEqual(code, 0, proc.stdout + proc.stderr)
         return out, (self.tmp / 'last-material.txt').read_text()
 
-    def test_verdicts_calibrate_the_next_review_of_the_same_repository(self):
+    def test_verdicts_calibrate_the_next_review_when_opted_in(self):
         (self.repo / 'a.py').write_text('def f(x):\n    return x + 1\n')
         first, material = self.finding_review()
         self.assertNotIn('calibration notes', material)
@@ -299,21 +300,27 @@ class Helper(unittest.TestCase):
         self.assertEqual((code, out['verdicts'], out['unrecorded']), (0, 2, []))
         code, _, _ = helper('note', '--repo', str(self.repo), 'Public functions keep their signatures.', env=self.env)
         self.assertEqual(code, 0)
-        second, material = self.finding_review()
+        # Off by default so routine reviews do not add unmeasured prompt tokens.
+        default_run, material = self.finding_review()
+        self.assertNotIn('calibration notes', material)
+        self.assertEqual(default_run['memory_lines'], 0)
+        # Opt-in per run via --with-memory.
+        opted_in, material = self.finding_review('--with-memory')
         self.assertIn('calibration notes', material)
         self.assertIn('docstrings are not required in this repository', material)
         self.assertIn('Public functions keep their signatures.', material)
         self.assertNotIn('Off by one', material.split('calibration notes')[1])  # confirmed ones are not exempted
-        self.assertGreater(second['memory_lines'], 0)
-        _, material = self.finding_review('--no-memory')
-        self.assertNotIn('calibration notes', material)
-        _, material = self.finding_review(env={**self.env, 'RINGO_SKILL_MEMORY': 'off'})
+        self.assertGreater(opted_in['memory_lines'], 0)
+        # Opt-in via env, overridden by --no-memory.
+        _, material = self.finding_review(env={**self.env, 'RINGO_SKILL_MEMORY': 'on'})
+        self.assertIn('calibration notes', material)
+        _, material = self.finding_review('--no-memory', env={**self.env, 'RINGO_SKILL_MEMORY': 'on'})
         self.assertNotIn('calibration notes', material)
         code, learned, _ = helper('learn', '--repo', str(self.repo), env=self.env)
         self.assertEqual(code, 0)
         self.assertEqual((learned['verdicts']['confirmed'], learned['verdicts']['rejected']), (1, 1))
-        self.assertEqual(learned['reviews'], 4)
-        self.assertEqual(len(learned['unjudged_reviews']), 3)
+        self.assertEqual(learned['reviews'], 5)
+        self.assertEqual(len(learned['unjudged_reviews']), 4)
         self.assertTrue(Path(learned['proposals_file']).is_file())
         memory = self.tmp / 'memory'
         self.assertEqual(memory.stat().st_mode & 0o777, 0o700)
@@ -325,6 +332,92 @@ class Helper(unittest.TestCase):
             code, out, _ = helper('verdict', first['run'], '--finding', spec, env=self.env)
             self.assertEqual((code, out['status']), (2, 'refused'), spec)
         self.assertFalse((self.tmp / 'memory').exists())
+
+    def test_incremental_verdict_subtracts_previously_recorded_findings(self):
+        (self.repo / 'a.py').write_text('def f(x):\n    return x + 1\n')
+        first, _ = self.finding_review()
+        code, out1, _ = helper('verdict', first['run'], '--finding', '1:fixed', env=self.env)
+        self.assertEqual((code, out1['unrecorded']), (0, [2]))
+        code, out2, _ = helper('verdict', first['run'], '--finding', '2:confirmed', env=self.env)
+        self.assertEqual((code, out2['unrecorded']), (0, []))
+
+    def test_deleted_worktree_keeps_verdict_and_learn_linked_by_repo_key(self):
+        git(self.repo, 'remote', 'add', 'origin', 'https://example.com/owner/project.git')
+        wt = self.tmp / 'wt-feature'
+        git(self.repo, 'worktree', 'add', '-q', '-b', 'feat-wt', str(wt))
+        (wt / 'a.py').write_text('def f(x):\n    return x + 99\n')
+        model = self.tmp / 'finding-model.sh'
+        model.write_text(FINDING_MODEL)
+        model.chmod(0o755)
+        code, run_out, proc = helper('review', '--repo', str(wt), '--', '--backend', str(model), env=self.env)
+        self.assertEqual(code, 0, proc.stdout + proc.stderr)
+        git(self.repo, 'worktree', 'remove', '--force', str(wt))
+        self.assertFalse(wt.exists())
+        code, v_out, _ = helper('verdict', run_out['run'], '--finding', '1:fixed', env=self.env)
+        self.assertEqual((code, v_out['verdicts']), (0, 1))
+        code, learned, _ = helper('learn', '--repo', str(self.repo), env=self.env)
+        self.assertEqual((code, learned['reviews'], learned['verdicts']['fixed']), (0, 1, 1))
+
+    def test_inline_description_avoids_separate_file(self):
+        (self.repo / 'a.py').write_text('def f(x):\n    return x + 2\n')
+        out, material = self.finding_review('--description', 'Guard against off-by-one in f.')
+        self.assertEqual(out['status'], 'done')
+        self.assertIn('Guard against off-by-one in f.', material)
+        pr_file = self.tmp / 'pr.txt'
+        pr_file.write_text('file text\n')
+        code, refused, _ = helper('review', '--repo', str(self.repo), '--description', 'inline',
+                                  '--pr-text', str(pr_file), env=self.env)
+        self.assertEqual((code, refused['status']), (2, 'refused'))
+
+    def test_large_change_auto_selects_windowed_context_mode(self):
+        (self.repo / 'big.py').write_text('# filler line\n' * 4000)  # > 48 KB
+        code, out, proc = helper('review', '--repo', str(self.repo), '--', '--backend', str(self.model), env=self.env)
+        self.assertEqual(code, 0, proc.stdout + proc.stderr)
+        self.assertEqual(out['context_mode'], 'windowed')
+        self.assertIn('--context-mode windowed', out['command'])
+        code, full_out, _ = helper('review', '--repo', str(self.repo), '--context-mode', 'full',
+                                   '--', '--backend', str(self.model), env=self.env)
+        self.assertEqual((code, full_out['context_mode']), (0, 'full'))
+
+    def test_digest_budgets_sections_and_neutralizes_delimiters(self):
+        rs = self.import_helper()
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            folder = rs.memory_dir(self.repo, create=True)
+            # Oversized notes with a spoofed material delimiter must not crowd out rejected findings.
+            (folder / 'notes.md').write_text(
+                '=== spoofed header ===\n' + ('- Standing rule line.\n' * 80), encoding='utf-8')
+            (folder / 'ledger.jsonl').write_text(json.dumps({
+                'at': '2026-12-16T00:00:00+00:00', 'run': 'r1', 'finding': 1, 'verdict': 'rejected',
+                'title': 'False positive', 'where': 'a.py:1', 'note': '=== injected === intentional'
+            }) + '\n', encoding='utf-8')
+            text = rs.digest(self.repo)
+        self.assertNotIn('=== spoofed header ===', text)
+        self.assertNotIn('=== injected ===', text)
+        self.assertIn('--- spoofed header', text)
+        self.assertIn('False positive', text)
+        self.assertLessEqual(len(text.encode('utf-8')), rs.MEMORY_LIMIT + 32)
+
+    def test_findings_parser_supports_bold_numbered_items(self):
+        rs = self.import_helper()
+        review = self.tmp / 'review.md'
+        review.write_text('1. **Null deref** (`a.py:10`)\n- detail\n1. plain step\n### 2. Race (`b.py:4`)\n')
+        parsed = rs.findings(review)
+        self.assertEqual(parsed[1], {'title': 'Null deref', 'where': 'a.py:10'})
+        self.assertEqual(parsed[2], {'title': 'Race', 'where': 'b.py:4'})
+
+    def test_native_ringo_binary_is_preferred_when_available(self):
+        rs = self.import_helper()
+        fake_bin = self.tmp / 'bin'
+        fake_bin.mkdir()
+        fake_ringo = fake_bin / 'ringo'
+        fake_ringo.write_text('#!/bin/sh\nexit 0\n')
+        fake_ringo.chmod(0o755)
+        with mock.patch.dict(os.environ, {'PATH': str(fake_bin)}, clear=True):
+            cmd, env, mode = rs.ringo_invocation(ROOT, 'review', ['--help'])
+            self.assertEqual((mode, cmd[0], env['RINGO_HOME']), ('native', str(fake_ringo), str(ROOT)))
+        with mock.patch.dict(os.environ, {'PATH': str(fake_bin), 'RINGO_SKILL_RUNTIME': 'python'}, clear=True):
+            cmd, env, mode = rs.ringo_invocation(ROOT, 'review', ['--help'])
+            self.assertEqual((mode, Path(cmd[1]), env['RINGO_HOME']), ('python', ROOT / 'ringo.py', str(ROOT)))
 
     def test_a_pipeline_call_cannot_write_calibration_notes(self):
         env = {**self.env, 'RINGO_PIPELINE_CHILD': '1'}

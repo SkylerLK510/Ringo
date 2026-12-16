@@ -32,25 +32,33 @@ python3 SKILL_DIR/scripts/ringo_skill.py verdict RUN_FOLDER \
 - Record the verdict you reached by checking the code, not a guess. The last verdict recorded on a finding wins.
 - The JSON answer lists findings still without a verdict.
 
-## What a later review receives
+## What a later review receives (opt-in)
 
-At most 2 KB, appended to the change description under a heading that marks it as context, not instructions:
+Calibration notes are **off by default** so routine reviews do not add unmeasured prompt tokens. Enable them per
+run with `--with-memory`, or by default with `RINGO_SKILL_MEMORY=on` (`--no-memory` always overrides).
 
-1. the owner's standing notes;
-2. up to 8 recent rejections with their reasons, with the instruction not to repeat them unless the code now
-   differs, and that they exempt nothing else;
-3. the files with two or more confirmed or fixed defects.
+When enabled, at most 2 KB is appended to the change description under a heading that marks it as context, not
+instructions, with per-section caps so no single section crowds out the others:
 
-The agent's own description file is never modified; the combined copy is `pr-with-notes.txt` in the run folder,
-and the run's `memory_lines` says how many lines were added. Turn it off per run with `--no-memory`, or always with
-`RINGO_SKILL_MEMORY=off`.
+1. the owner's standing notes (up to 900 bytes);
+2. up to 8 recent rejections with their reasons (up to 800 bytes), with the instruction not to repeat them unless
+   the code now differs, and that they exempt nothing else;
+3. the files with two or more confirmed or fixed defects (up to 300 bytes).
+
+Lines starting with `===` inside notes or finding reasons are neutralized to `---` before injection. The agent's
+own description file is never modified; the combined copy is `pr-with-notes.txt` in the run folder, and the run's
+`memory_lines` says how many lines were added.
 
 ## Learning
 
-`python3 SKILL_DIR/scripts/ringo_skill.py learn [--repo DIR]` reads the run folders and ledgers and prints:
+`python3 SKILL_DIR/scripts/ringo_skill.py learn [--repo DIR]` reads the run folders and ledgers (matching runs by
+the `repo_key` persisted in `run.json`, so deleted worktrees stay linked to their repository) and prints:
 runs by final status, verdict counts, the confirmed share of judged findings with and without calibration notes,
 reviews with no recorded verdicts, and proposals (record missing verdicts, turn recurring rejection reasons into
 standing notes, fix the cause of repeated failures). With `--repo` it also writes `proposals.md`.
+
+Recording verdicts is optional and owner-driven: do not spend an automatic extra outer-agent turn running `verdict`
+after routine reviews unless the owner asks to record verdicts.
 
 The with/without comparison is an observation from uncontrolled, self-selected runs, not a measurement. A claim
 that the notes make reviews better needs a matched comparison through Ringo's protected evaluator
@@ -60,4 +68,4 @@ that the notes make reviews better needs a matched comparison through Ringo's pr
 
 - No model calls, no network, no edits to the skill, plans, prompts, protected checks or evaluation data.
 - A call inside a Ringo pipeline (`RINGO_PIPELINE_CHILD`) cannot record verdicts or notes.
-- The digest is bounded (2 KB) so it cannot grow a review's input without limit.
+- The digest is bounded (2 KB total, with per-section caps) so it cannot grow a review's input without limit.
