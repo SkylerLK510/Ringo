@@ -314,11 +314,20 @@ GitHub Actions on Python 3.11 and 3.14.
 The [Ringo workflow skill](../../skills/ringo-harness/SKILL.md) connects ordinary coding and design work to real, bounded
 harness calls.
 
-1. Link the skill's folder into the agent's user skills folder: `~/.agents/skills/` for Codex, `~/.claude/skills/`
-   for Claude Code.
-2. Set the agent's local instructions to use it for substantive engineering work.
-3. Set `RINGO_HOME` to this checkout if the agent needs to find it.
-4. Start a new agent session after changing global instructions.
+1. Install it: `python3 skills/ringo-harness/scripts/ringo_skill.py install` links the skill folder into
+   `~/.claude/skills/` (Claude Code), `~/.agents/skills/` (Codex, the Antigravity app and CLI, and other tools that
+   read the cross-tool Agent Skills folder) and, when those tools are present, `~/.gemini/config/skills/`
+   (Antigravity IDE) and `~/.cursor/skills/`. Install from a checkout that stays on a stable commit: the links
+   point at it. A dangling or foreign link is replaced; a real folder is left alone and reported.
+2. Check it: `python3 skills/ringo-harness/scripts/ringo_skill.py doctor` reports the checkout, Python, the
+   backend CLIs on `PATH` and each installed link.
+3. Set the agent's local instructions to use it for substantive engineering work, and start a new agent session.
+
+The skill's helper (`scripts/ringo_skill.py`) runs `review`, `design`, `research` and `work` with a private run
+folder outside every checkout (`~/.local/share/ringo/skill-runs`, or `RINGO_RUNS`), and prints one JSON line with
+the command, result path, call count and token usage. `review` with no arguments reviews the current branch from
+its merge-base with the default branch, including uncommitted and untracked work through a snapshot commit object
+that leaves the branch, index and working tree untouched. `RINGO_HOME` overrides the checkout it finds.
 
 The CLI is still run explicitly. Installing the skill is guidance, not a background daemon.
 

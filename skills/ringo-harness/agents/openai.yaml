@@ -1,0 +1,6 @@
+interface:
+  display_name: "Ringo harness"
+  short_description: "Bounded Ringo review, design, work and research runs"
+  default_prompt: "Use $ringo-harness to review my current change with Ringo."
+policy:
+  allow_implicit_invocation: true
