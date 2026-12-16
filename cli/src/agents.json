@@ -37,7 +37,7 @@
     "read": true
   },
   {
-    "name": "local",
+    "name": "ollama",
     "company": "Local OpenAI-compatible Model (Ringo-coder / Ollama / MLX)",
     "adapter": "local",
     "program": "ollama",

@@ -212,6 +212,13 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             let path = std::path::Path::new(dir);
+            if !path.join(ringo_cli::trace::SPANS_FILE).is_file() {
+                eprintln!(
+                    "ringo trace-audit: no {} in {dir} (is it a session folder?)",
+                    ringo_cli::trace::SPANS_FILE
+                );
+                return ExitCode::from(2);
+            }
             let flag = args.get(2).and_then(|a| a.to_str());
             match flag {
                 Some("--json") => {

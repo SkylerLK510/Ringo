@@ -71,7 +71,10 @@ pub struct LocalWorkerConfig {
     pub allow_commands: bool,
     pub command_timeout_s: u64,
     pub compact_handoff: bool,
+    /// The shell's job id for this turn (`--turn`) and its restart epoch (`--epoch`), so the worker's trace spans and
+    /// ledger entries carry the same turn as the shell's.
     pub turn_number: u32,
+    pub epoch: u32,
     pub prompt: String,
 }
 
@@ -123,6 +126,7 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
         .unwrap_or(DEFAULT_COMMAND_TIMEOUT_S);
     let mut compact_handoff = false;
     let mut turn_number: u32 = 1;
+    let mut epoch: u32 = 1;
     let mut prompt: Option<String> = None;
 
     let mut i = 0;
@@ -174,6 +178,14 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
                     .parse::<u32>()
                     .map_err(|_| "--turn must be a positive integer")?;
             }
+            "--epoch" => {
+                i += 1;
+                epoch = args
+                    .get(i)
+                    .ok_or("--epoch requires an integer")?
+                    .parse::<u32>()
+                    .map_err(|_| "--epoch must be a positive integer")?;
+            }
             "--prompt" => {
                 i += 1;
                 prompt = Some(args.get(i).ok_or("--prompt requires text")?.clone());
@@ -209,6 +221,7 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
         command_timeout_s,
         compact_handoff,
         turn_number,
+        epoch,
         prompt,
     })
 }
@@ -231,17 +244,14 @@ pub fn run_worker_with(
     let turn_started = std::time::Instant::now();
     let store = SessionEvidenceStore::open(&cfg.session_dir);
     let mut chain = TraceChain::open(&cfg.session_dir);
-    let turn_uid = format!("e1-#{}", cfg.turn_number.max(1));
+    let turn_uid = format!("e{}-#{}", cfg.epoch.max(1), cfg.turn_number.max(1));
     let threads_dir = cfg.session_dir.join("local_threads");
     fs::create_dir_all(&threads_dir).map_err(|e| format!("create local_threads: {e}"))?;
 
-    // Record authenticated user prompt into the session's Proof-Carrying State Ledger (G1/G2).
+    // The owner's words go into the state ledger in the shell (`Session::handoff`), never here: what reaches the
+    // worker on stdin also carries Ringo's brief and record, other agents' replies among them, and none of that may
+    // become an owner rule. The worker only adds the files it reads.
     let mut ledger = crate::state_ledger::StateLedger::load(&cfg.session_dir);
-    let before_active = ledger.active_constraints().len();
-    let before_superseded = ledger.superseded_constraints().len();
-    let _ = ledger.record_user_turn(cfg.turn_number.max(1), &cfg.prompt);
-    let after_active = ledger.active_constraints().len();
-    let after_superseded = ledger.superseded_constraints().len();
 
     let turn_span = chain
         .record(
@@ -251,7 +261,11 @@ pub fn run_worker_with(
             SpanKind::TurnStart,
             "local",
             Some(&cfg.model),
-            &cfg.prompt,
+            &format!(
+                "prompt ({} bytes): {}",
+                cfg.prompt.len(),
+                crate::parse::short(&cfg.prompt, 160)
+            ),
             Vec::new(),
             None,
             None,
@@ -260,23 +274,6 @@ pub fn run_worker_with(
         )
         .ok();
     let turn_span_id = turn_span.as_ref().map(|s| s.span_id.clone());
-
-    if after_active != before_active || after_superseded != before_superseded {
-        let _ = chain.record(
-            turn_span_id.clone(),
-            &turn_uid,
-            0,
-            SpanKind::ConstraintMutate,
-            "local",
-            Some(&cfg.model),
-            &format!("constraints active={after_active} superseded={after_superseded}"),
-            Vec::new(),
-            None,
-            None,
-            None,
-            None,
-        );
-    }
 
     let (thread_id, mut messages) = match (&cfg.resume, cfg.compact_handoff) {
         (Some(id), false) => {
@@ -349,7 +346,7 @@ pub fn run_worker_with(
             turn_span_id.clone(),
             &turn_uid,
             0,
-            SpanKind::EpochBriefSigned,
+            SpanKind::EpochBriefFingerprinted,
             "local",
             Some(&cfg.model),
             &format!(
@@ -512,7 +509,7 @@ pub fn run_worker_with(
                 SpanKind::ToolCall,
                 "local",
                 Some(&cfg.model),
-                &format!("{fn_name}({args})"),
+                &tool_label(fn_name, &args),
                 Vec::new(),
                 None,
                 None,
@@ -669,6 +666,15 @@ fn build_tool_schemas(allow_writes: bool, allow_commands: bool) -> Vec<Value> {
         }));
     }
     tools
+}
+
+/// A tool call as the trace shows it: the tool and what it named, never a written file's content.
+fn tool_label(name: &str, args: &Value) -> String {
+    let target = ["path", "command", "id", "query"]
+        .iter()
+        .find_map(|k| args[*k].as_str())
+        .unwrap_or("");
+    format!("{name}({})", crate::parse::short(target, 120))
 }
 
 const LOCAL_TOOL_NAMES: &[&str] = &[
@@ -1207,6 +1213,7 @@ mod tests {
             command_timeout_s: DEFAULT_COMMAND_TIMEOUT_S,
             compact_handoff: false,
             turn_number: 1,
+            epoch: 1,
             prompt: "Inspect big.log".into(),
         };
         let mut round = 0usize;
