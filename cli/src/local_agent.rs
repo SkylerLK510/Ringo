@@ -845,7 +845,16 @@ fn execute_local_tool(
                 let start = args["start_line"].as_u64().unwrap_or(1) as usize;
                 let end = args["end_line"].as_u64().unwrap_or(0) as usize;
                 match store.hydrate_lines(id, start, end) {
-                    Ok(slice) => slice.content,
+                    Ok(slice) => {
+                        let mut text = format!(
+                            "[{} | lines {}..={} of {}]\n{}",
+                            slice.id, slice.start_line, slice.end_line, slice.total_lines, slice.content
+                        );
+                        if let Some(warn) = slice.warning {
+                            text.push_str(&format!("\n[note: {warn}]"));
+                        }
+                        text
+                    }
                     Err(e) => format!("error: {e}"),
                 }
             };
