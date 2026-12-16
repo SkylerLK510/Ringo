@@ -5,11 +5,13 @@ model, changes nothing. See docs/reference/TOKEN-USAGE.md "Cost-weighted usage (
     python3 ledger.py report    [--state DIR | --usage FILE] [--window W]... [--now EPOCH] [--no-traces] [--trace DIR]... [--json]
     python3 ledger.py attribute [--shell DIR] [--agent codex|claude] [--base N] [--json]
     python3 ledger.py base      [--state DIR | --usage FILE] [--max-rise PCT] [--json]
+    python3 src/ledger.py task-usage --records FILE
 """
 import argparse
 import glob
 import json
 import os
+import re
 import sys
 import statistics
 import time
@@ -21,6 +23,9 @@ COUNTS = ('input', 'cache_read', 'cache_write', 'output')
 CTX_KEYS = ('fixed', 'carry', 'growth')
 OLD_SURFACES = {'codex': 'cli:codex', 'claude': 'cli:claude', 'agy': 'cli:agy', 'ringo': 'pipeline'}
 DEFAULT_WINDOWS = ('24h', '7d', 'all')
+REDACTED_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:@+\[\]-]{0,127}')
+RECORD_STATUSES = ('completed', 'failed', 'interrupted', 'unknown')
+MAX_RECORD_INTEGER = (1 << 64) - 1
 
 
 class Usage(Exception):
@@ -575,6 +580,384 @@ def base(args):
     return 1 if alerts else 0
 
 
+def require(condition, message):
+    if not condition:
+        raise Usage(message)
+
+
+def fields(obj, where, required, optional=()):
+    require(isinstance(obj, dict) and set(required) <= obj.keys() <= set(required) | set(optional),
+            f'{where}: expected fields {", ".join(required)}'
+            + (f' (optional: {", ".join(optional)})' if optional else ''))
+
+
+def records(obj, where):
+    require(isinstance(obj, list), f'{where}: expected an array')
+    return enumerate(obj, 1)
+
+
+def label(value, where):
+    require(isinstance(value, str) and REDACTED_ID.fullmatch(value), f'{where}: expected a redacted ID or label')
+    return value
+
+
+def nonnegative(value, where):
+    require(whole(value) and value <= MAX_RECORD_INTEGER, f'{where}: expected an unsigned 64-bit integer')
+    return value
+
+
+def interval(value, where):
+    require(isinstance(value, list) and len(value) == 2 and all(whole(v) and v <= MAX_RECORD_INTEGER for v in value)
+            and value[0] <= value[1],
+            f'{where}: expected [start, end] in nonnegative seconds')
+    return value
+
+
+def unique(mapping, key, value, where):
+    require(key not in mapping or mapping[key] == value, f'{where}: conflicting records for the same identity')
+    mapping[key] = value
+
+
+def task_cases(rows):
+    cases = {}
+    optional = ('interval', 'owner_interventions', 'owner_attention')
+    for i, case in records(rows, 'cases'):
+        where = f'cases[{i}]'
+        fields(case, where, ('task', 'workload', 'accepted', 'verified', 'coverage'), optional)
+        case = {**dict.fromkeys(optional), **case}
+        task = label(case['task'], where)
+        label(case['workload'], where)
+        coverage = case['coverage']
+        fields(coverage, where + '.coverage', ('calls', 'outer'))
+        require(all(type(v) is bool for v in coverage.values()), f'{where}: coverage requires booleans')
+        for key in ('accepted', 'verified'):
+            require(case[key] is None or type(case[key]) is bool, f'{where}.{key}: expected a boolean or null')
+        if case['interval'] is not None:
+            interval(case['interval'], where + '.interval')
+        if case['owner_interventions'] is not None:
+            nonnegative(case['owner_interventions'], where + '.owner_interventions')
+        if case['owner_attention'] is not None:
+            for j, span in records(case['owner_attention'], where + '.owner_attention'):
+                interval(span, f'{where}.owner_attention[{j}]')
+        unique(cases, task, case, where)
+    return cases
+
+
+def sample_counts(raw, surface, where):
+    if isinstance(raw, dict) and 'raw_input' in raw:
+        require(surface == 'cli:codex', f'{where}: raw_input is for cli:codex')
+        fields(raw, where, ('raw_input', 'cached_input', 'cache_write', 'output'), ('reasoning_output',))
+        total = nonnegative(raw['raw_input'], where + '.raw_input')
+        cached = nonnegative(raw['cached_input'], where + '.cached_input')
+        require(cached <= total, f'{where}: cached_input exceeds raw_input')
+        counts = counts_of(dict(input=total - cached, cache_read=cached, cache_write=raw['cache_write'], output=raw['output']))
+    else:
+        fields(raw, where, COUNTS, ('reasoning_output',))
+        counts = counts_of(raw)
+    require(counts is not None and max(counts.values()) <= MAX_RECORD_INTEGER,
+            f'{where}: token counters must be unsigned 64-bit integers')
+    if 'reasoning_output' in raw:
+        require(nonnegative(raw['reasoning_output'], where + '.reasoning_output') <= counts['output'],
+                f'{where}: reasoning_output exceeds output')
+    return counts
+
+
+def task_calls(rows, cases):
+    calls, samples = {}, {}
+    for i, row in records(rows, 'calls'):
+        where = f'calls[{i}]'
+        identity = ('task', 'attempt', 'provider', 'call')
+        fields(row, where, (*identity, 'surface', 'phase', 'status', 'usage_complete', 'samples'),
+               ('kind', 'model', 'interval', 'included_in'))
+        key = tuple(label(row[k], where + '.' + k) for k in identity)
+        task, *_ = key
+        require(task in cases, f'{where}: task is missing from cases')
+        meta = {k: v for k, v in row.items() if k != 'samples'}
+        meta.setdefault('kind', 'call')
+        for k in ('model', 'interval', 'included_in'):
+            meta.setdefault(k, None)
+        require(meta['kind'] in ('call', 'aggregate'), f'{where}: invalid kind')
+        require(meta['status'] in RECORD_STATUSES, f'{where}: invalid status')
+        require(type(meta['usage_complete']) is bool, f'{where}: usage_complete requires a boolean')
+        for k in ('surface', 'phase', 'model'):
+            if k != 'model' or meta[k] is not None:
+                label(meta[k], where + '.' + k)
+        if meta['interval'] is not None:
+            interval(meta['interval'], where + '.interval')
+        parent = meta['included_in']
+        if parent is not None:
+            require(isinstance(parent, list) and len(parent) == 3, f'{where}: included_in needs [attempt, provider, call]')
+            for part in parent:
+                label(part, where + '.included_in')
+        unique(calls, key, meta, where)
+        for j, sample in records(row['samples'], where + '.samples'):
+            sample_where = f'{where}.samples[{j}]'
+            fields(sample, sample_where, ('sequence', 'mode', 'counts'))
+            seq = nonnegative(sample['sequence'], sample_where + '.sequence')
+            mode = sample['mode']
+            require(mode in ('incremental', 'cumulative'), f'{sample_where}: invalid counter mode')
+            counts = sample_counts(sample['counts'], row['surface'], sample_where + '.counts')
+            unique(samples.setdefault(key, {}), seq, (mode, counts), sample_where)
+    for key, call in calls.items():
+        call['counts'], complete = call_counts(samples.get(key, {}))
+        require(call['counts'] is not None or not call['usage_complete'], 'usage_complete requires a counter sample')
+        call['usage_complete'] = call['usage_complete'] and complete
+    account_calls(calls)
+    return list(calls.values())
+
+
+def call_counts(samples):
+    counts, last, gap = None, -1, False
+    for sequence, (mode, sample) in sorted(samples.items()):
+        previous = counts or dict.fromkeys(COUNTS, 0)
+        if mode == 'cumulative':
+            require(all(sample[k] >= previous[k] for k in COUNTS), 'cumulative counter reset within a call')
+            counts, gap = sample, False
+        else:
+            counts = {k: previous[k] + sample[k] for k in COUNTS}
+            gap = gap or sequence != last + 1
+        last = sequence
+    return counts, not gap
+
+
+def account_calls(calls):
+    """Mark the disjoint scopes used in totals and check the declared hierarchy."""
+    children, roots = {}, []
+    for key, call in calls.items():
+        if call['included_in'] is None:
+            roots.append(key)
+        else:
+            parent = (key[0], *call['included_in'])
+            require(parent in calls and calls[parent]['kind'] == 'aggregate', 'included_in must name an aggregate in the task')
+            children.setdefault(parent, []).append(key)
+    order, stack = [], [(key, True) for key in roots]
+    while stack:
+        key, countable = stack.pop()
+        call = calls[key]
+        call['uncovered'] = countable and not call['usage_complete']
+        order.append((key, countable))
+        stack.extend((child, countable and not call['usage_complete']) for child in children.get(key, ()))
+    require(len(order) == len(calls), 'included_in contains a cycle')
+    subtotals = {}
+    for key, countable in reversed(order):
+        call = calls[key]
+        counts = added = call['counts']
+        if key in children:
+            known = sum_counts(subtotals[child] for child in children[key])
+            if call['usage_complete']:
+                require(all(known[k] <= counts[k] for k in COUNTS), 'aggregate has fewer tokens than its breakdown')
+            else:
+                # The partial aggregate and the later child samples can cover different amounts of the same work.
+                observed = counts or known
+                counts = {k: max(observed[k], known[k]) for k in COUNTS}
+                residual = {k: counts[k] - known[k] for k in COUNTS}
+                added = residual if any(residual.values()) else None
+        subtotals[key] = counts or dict.fromkeys(COUNTS, 0)
+        call['accounted_counts'] = added if countable else None
+        call['accounted'] = call['accounted_counts'] is not None
+
+
+def task_tools(rows, cases):
+    tools, sizes = {}, {}
+    for i, tool in records(rows, 'tools'):
+        where = f'tools[{i}]'
+        identity = ('task', 'attempt', 'invocation')
+        fields(tool, where, (*identity, 'phase', 'status', 'request_bytes', 'result'))
+        key = tuple(label(tool[k], where + '.' + k) for k in identity)
+        require(key[0] in cases, f'{where}: task is missing from cases')
+        label(tool['phase'], where + '.phase')
+        require(tool['status'] in RECORD_STATUSES, f'{where}: invalid status')
+        if tool['request_bytes'] is not None:
+            nonnegative(tool['request_bytes'], where + '.request_bytes')
+        result = tool['result']
+        if result is not None:
+            fields(result, where + '.result', ('sha256', 'bytes'))
+            digest = result['sha256']
+            require(isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest), f'{where}: invalid SHA-256 digest')
+            unique(sizes, digest, nonnegative(result['bytes'], where + '.result.bytes'), where + '.result')
+        unique(tools, key, tool, where)
+    return list(tools.values())
+
+
+def union_seconds(spans):
+    total = end = 0
+    for start, stop in sorted(spans):
+        total += max(0, stop - max(start, end))
+        end = max(end, stop)
+    return total
+
+
+def sum_counts(parts):
+    total = dict.fromkeys(COUNTS, 0)
+    for counts in parts:
+        for key in COUNTS:
+            total[key] += counts[key]
+    return total
+
+
+def usage_by_model(scopes):
+    groups = {}
+    for call in scopes:
+        key = (call['provider'], call['surface'], call['model'])
+        groups.setdefault(key, []).append(call['accounted_counts'])
+    output = []
+    for (provider, surface, model), parts in groups.items():
+        known = sum_counts(parts)
+        output.append({'provider': provider, 'surface': surface, 'model': model, 'known_counts': known,
+                       'known_tokens': harness.total_tokens(known)})
+    return output
+
+
+def task_weights(scopes, verified, complete, unknown_outcomes):
+    groups, unweighted = {}, 0
+    for call in scopes:
+        if call['kind'] == 'aggregate':
+            unweighted += 1
+            continue
+        model = call['model']
+        unit, numerator, _ = harness.weigh(call['surface'], model, call['accounted_counts'])
+        if unit is None:
+            unweighted += 1
+            continue
+        # Claude weights are relative to each model's own uncached input price.
+        reference = harness.claude_priced(model, None) if unit == 'claude_weighted_tokens' else None
+        group = groups.setdefault((unit, reference), {'numerator': 0, 'unknown_scopes': 0})
+        if numerator is None:
+            group['unknown_scopes'] += 1
+        else:
+            group['numerator'] += numerator
+    output = []
+    full = complete and not unweighted and not any(group['unknown_scopes'] for group in groups.values())
+    for (unit, reference), group in groups.items():
+        known = group['numerator'] / harness.WEIGHT_UNITS[unit]
+        value = known if full else None
+        output.append({'unit': unit, 'reference_model': reference, 'known_value': known, 'value': value,
+                       'known_per_verified_result': known / verified if verified else None,
+                       'full_per_verified_result': value / verified
+                       if value is not None and verified and not unknown_outcomes else None,
+                       'unknown_scopes': group['unknown_scopes']})
+    return output, unweighted
+
+
+def tool_usage(tools):
+    digests, phases = {}, {}
+    for tool in tools:
+        phase = tool['phase']
+        phases[phase] = phases.get(phase, 0) + 1
+        if tool['result'] is not None:
+            result = tool['result']
+            item = digests.setdefault(result['sha256'], {**result, 'occurrences': 0})
+            item['occurrences'] += 1
+    duplicates = [{**item, 'repeated_bytes': item['bytes'] * (item['occurrences'] - 1)} for item in digests.values()
+                  if item['occurrences'] > 1]
+    duplicates.sort(key=lambda item: (-item['repeated_bytes'], item['sha256']))
+    return {'observed_invocations': len(tools), 'invocations_by_phase': phases,
+            'statuses': {status: sum(t['status'] == status for t in tools) for status in RECORD_STATUSES},
+            'known_request_bytes': sum(tool['request_bytes'] or 0 for tool in tools),
+            'requests_without_bytes': sum(tool['request_bytes'] is None for tool in tools),
+            'known_result_bytes': sum(item['bytes'] * item['occurrences'] for item in digests.values()),
+            'results_without_bytes': sum(tool['result'] is None for tool in tools),
+            'repeated_result_bytes': sum(item['repeated_bytes'] for item in duplicates),
+            'largest_duplicate_results': duplicates[:10]}
+
+
+def tokens_per_result(tokens, verified):
+    if not verified:
+        return None
+    whole_tokens, remainder = divmod(tokens, verified)
+    return tokens / verified if remainder else whole_tokens
+
+
+def summarize_tasks(cases, calls, tools):
+    verified = sum(case['accepted'] is True and case['verified'] is True for case in cases)
+    unknown_outcomes = sum(case['accepted'] is not False and case['verified'] is not False
+                           and (case['accepted'] is None or case['verified'] is None) for case in cases)
+    actual = [call for call in calls if call['kind'] == 'call']
+    effective = [call for call in calls if call['accounted'] or call['uncovered']]
+    measured = [call for call in effective if call['accounted']]
+    known = sum_counts(call['accounted_counts'] for call in measured)
+    total = harness.total_tokens(known)
+    models = usage_by_model(measured)
+    metered = {call['task'] for call in measured}
+    call_gaps = sum(not case['coverage']['calls'] for case in cases)
+    outer_gaps = sum(not case['coverage']['outer'] for case in cases)
+    uncovered = sum(call['uncovered'] for call in effective)
+    complete = not (call_gaps or outer_gaps or uncovered)
+    weights, unweighted = task_weights(effective, verified, complete, unknown_outcomes)
+    call_spans = [call['interval'] for call in actual if call['interval'] is not None]
+    case_spans = [case['interval'] for case in cases if case['interval'] is not None]
+    elapsed = None
+    if cases and len(case_spans) == len(cases):
+        spans = case_spans + [call['interval'] for call in calls if call['interval'] is not None]
+        elapsed = max(stop for _, stop in spans) - min(start for start, _ in spans)
+    attention = [case['owner_attention'] for case in cases]
+    interventions = [case['owner_interventions'] for case in cases]
+    return {'assigned_cases': len(cases), 'verified_outcomes': verified, 'unknown_outcomes': unknown_outcomes,
+            'not_verified_outcomes': len(cases) - verified - unknown_outcomes,
+            'unique_calls': len(actual), 'call_statuses': {s: sum(c['status'] == s for c in actual) for s in RECORD_STATUSES},
+            'reported_calls': sum(call['usage_complete'] for call in actual), 'accounting_scopes_without_full_counts': uncovered,
+            'cases_without_full_call_coverage': call_gaps, 'cases_without_outer_usage': outer_gaps,
+            'cases_without_metered_usage': len(cases) - len(metered),
+            'known_counts': known, 'known_tokens': total, 'total_tokens': total if complete else None,
+            'known_tokens_excluding_cache_reads': total - known['cache_read'],
+            'total_tokens_excluding_cache_reads': total - known['cache_read'] if complete else None,
+            'known_tokens_per_verified_result': tokens_per_result(total, verified),
+            'full_tokens_per_verified_result': tokens_per_result(total, verified) if complete and not unknown_outcomes else None,
+            'known_tokens_by_model': models, 'weights_by_unit': weights,
+            'unweighted_scopes': unweighted, 'whole_task_usage_complete': complete,
+            'comparison_ready': bool(complete and verified and not unknown_outcomes and not unweighted
+                                     and len(metered) == len(cases) and len(models) == len(weights) == 1
+                                     and weights[0]['unknown_scopes'] == 0),
+            'elapsed_seconds': elapsed,
+            'calls_without_interval': len(actual) - len(call_spans), 'active_union_seconds': union_seconds(call_spans),
+            'summed_call_seconds': sum(stop - start for start, stop in call_spans),
+            'owner_attention_seconds': None if None in attention else union_seconds(s for spans in attention for s in spans),
+            'owner_interventions': None if None in interventions else sum(interventions),
+            'tools': tool_usage(tools)}
+
+
+def task_usage_report(doc, summary_only=False):
+    fields(doc, 'task usage', ('schema_version', 'cases', 'calls', 'tools'))
+    require(whole(doc['schema_version']) and doc['schema_version'] == 1, 'task usage: unsupported schema version')
+    cases = task_cases(doc['cases'])
+    calls = task_calls(doc['calls'], cases)
+    tools = task_tools(doc['tools'], cases)
+    report = {'schema_version': 1, 'summary': summarize_tasks(list(cases.values()), calls, tools)}
+    if summary_only:
+        return report
+    workloads, by_task, tools_by_task = {}, {}, {}
+    for case in cases.values():
+        workloads.setdefault(case['workload'], []).append(case)
+    for call in calls:
+        by_task.setdefault(call['task'], []).append(call)
+    for tool in tools:
+        tools_by_task.setdefault(tool['task'], []).append(tool)
+
+    def summary(group):
+        return summarize_tasks(group, [c for case in group for c in by_task.get(case['task'], ())],
+                               [t for case in group for t in tools_by_task.get(case['task'], ())])
+
+    report['workloads'] = {name: summary(group) for name, group in workloads.items()}
+    report['cases'] = [{**case, 'summary': summary([case]), 'calls': by_task.get(task, [])} for task, case in cases.items()]
+    return report
+
+
+def task_usage(args):
+    def object_from_pairs(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), 'duplicate JSON object key')
+        return obj
+
+    try:
+        source = json.loads(Path(args.records).read_text(encoding='utf-8'), object_pairs_hook=object_from_pairs)
+    except OSError as e:
+        raise Usage(f'cannot read task usage records: {e.strerror or e}') from e
+    except (ValueError, RecursionError) as e:
+        raise Usage('task usage records must be valid UTF-8 JSON') from e
+    doc = task_usage_report(source, args.summary_only)
+    print(json.dumps(doc, separators=(',', ':')) if args.summary_only else json.dumps(doc, indent=2))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='ledger.py', description='Offline usage ledger: tokens, weights (W) and context split. '
                                                                     'Reads files only; no model calls.')
@@ -598,11 +981,14 @@ def main(argv=None):
     b.add_argument('--usage', help='a usage.jsonl file (default <state>/usage.jsonl)')
     b.add_argument('--max-rise', type=float, help='exit 1 when the newest version\'s base rose more than this many percent')
     b.add_argument('--json', action='store_true')
+    t = sub.add_parser('task-usage', help='report per-outcome usage from explicitly supplied redacted records as JSON')
+    t.add_argument('--records', required=True, help='a redacted task usage JSON file')
+    t.add_argument('--summary-only', action='store_true', help='emit just the overall summary as compact JSON')
     try:
         args = parser.parse_args(argv)
         if args.command == 'base':
             return base(args)
-        (report if args.command == 'report' else attribute)(args)
+        {'report': report, 'attribute': attribute, 'task-usage': task_usage}[args.command](args)
     except Usage as e:
         print(f'ledger.py: {e}', file=sys.stderr)
         return 2
