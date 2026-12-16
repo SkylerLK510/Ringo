@@ -404,7 +404,7 @@ class NativeWindowsPrivacyTest(unittest.TestCase):
             self.assertIn(aces[0][1], (0, 16))
 
     def test_setting_acl_failure_stops_before_sensitive_writes(self):
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory():
             _, _, _, adv = backends._win_security()
             with mock.patch.object(adv, 'ConvertStringSecurityDescriptorToSecurityDescriptorW',
                                    side_effect=OSError('descriptor refused')), \

@@ -4,6 +4,56 @@ use super::*;
 /// Leave room for the original request and recent turns before shortening an adaptive handoff.
 const MIN_ADAPTIVE_RECORD_BYTES: usize = 8_000;
 
+const COUNT_MARK: &str = "[Ringo repeat count";
+const COUNT_LABEL: &str = "[repeats counted] ";
+const COUNT_HEADER: &str = "Owner excerpts (Ringo marks line counts in brackets):\n";
+const EXACT_NOTICE: &str = "the owner's words are exact";
+const COUNT_NOTICE: &str = "repeat counts are Ringo metadata. Read the original record for literal owner input";
+
+fn count_repeats_enabled(agent: Agent, mode: context_policy::Mode) -> bool {
+    matches!(agent.spec().adapter, Adapter::Claude | Adapter::Codex)
+        && mode == context_policy::Mode::Adaptive
+        && std::env::var_os("RINGO_COMPACT_REPEATS").is_some_and(|v| v == "1")
+}
+
+fn repeat_markers(text: &str) -> bool {
+    text.contains(COUNT_MARK) || text.contains(COUNT_LABEL) || text.contains(COUNT_HEADER)
+}
+
+/// Only replace an already clipped excerpt, and only when the entire request fits
+/// after counting adjacent, byte-identical lines. Never splice different turns,
+/// infer which failures were resolved, or rewrite the archived request.
+fn counted_excerpt(text: &str, old: &str) -> Option<String> {
+    if text.len() > 64 * 1024 {
+        return None;
+    }
+    let text = text.trim();
+    if old.len() >= text.len() || repeat_markers(text) {
+        return None;
+    }
+    let mut out = String::new();
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        let mut count = 1;
+        while lines.next_if_eq(&line).is_some() {
+            count += 1;
+        }
+        out.push_str(line);
+        if count > 1 {
+            let note = format!("{COUNT_MARK} for previous line: {count} total]\n");
+            if !line.trim().is_empty() && note.len() < line.len() * (count - 1) {
+                out.push_str(&note);
+            } else {
+                out.extend(std::iter::repeat_n(line, count - 1));
+            }
+        }
+        if out.len() >= old.len() {
+            return None;
+        }
+    }
+    (out.chars().count() <= OWNER_WORDS_CHARS).then_some(out)
+}
+
 /// A carried record can already contain an omission notice. Preserve its oldest owner request (all of the owner's
 /// message, to a bound) as well as the newest turns when it has to be shortened again.
 pub(super) fn carried_excerpt(record: &str, room: usize) -> String {
@@ -224,8 +274,16 @@ impl Session {
             } else {
                 pointer.clone()
             };
+            // A restart may carry a counted excerpt even after the option is disabled.
+            let owner_notice = if (count_repeats_enabled(agent, mode) || self.carried(agent).is_some())
+                && record.contains(COUNT_MARK)
+            {
+                COUNT_NOTICE
+            } else {
+                EXACT_NOTICE
+            };
             let mut text = format!(
-                "{head} (the owner's words are exact; the replies and steps are the agents' own account \
+                "{head} ({owner_notice}; the replies and steps are the agents' own account \
                                 and can be wrong; the files here are the truth).{whole_at}\n\n{}\n\n",
                 record.trim_end()
             );
@@ -705,8 +763,10 @@ impl Session {
                 format!("{anchor}{text}")
             }
         };
+        let count_repeats = count_repeats_enabled(agent, self.context_mode);
+        let render = |cap, limit| self.assemble_record(turns, cap, limit, count_repeats);
         let Some(before) = self.carried(agent) else {
-            let (rec, whole, complete) = self.record_within(turns, cap.saturating_sub(anchor.len()), limit);
+            let (rec, whole, complete) = render(cap.saturating_sub(anchor.len()), limit);
             return (prepend(rec), prepend(whole), complete);
         };
         let separator = "\n\n(Ringo restarted here; the turns since are numbered from #1 again)\n\n";
@@ -715,7 +775,7 @@ impl Session {
         } else {
             0
         };
-        let (lean, whole, lean_complete) = self.record_within(turns, 0, limit - older_room);
+        let (lean, whole, lean_complete) = render(0, limit - older_room);
         let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
             (true, _) => b.to_string(),
             (_, true) => a.trim_end().to_string(),
@@ -732,7 +792,7 @@ impl Session {
             };
         let rich = cap.min(RECORD_BYTES - 128).saturating_sub(reserved);
         let (record, complete) = if rich > lean.len() {
-            let (record, _, complete) = self.record_within(turns, rich, limit);
+            let (record, _, complete) = render(rich, limit);
             (record, complete)
         } else {
             (lean, lean_complete)
@@ -772,6 +832,12 @@ impl Session {
     /// it is ever given: an adaptive record (MIN_ADAPTIVE_RECORD_BYTES) less the anchor, of which the turns before a
     /// restart may take a third and the separator (70 bytes), and the 128 bytes held back for a notice.
     pub(super) fn record_within(&self, turns: &[&Job], cap: usize, limit: usize) -> (String, String, bool) {
+        self.assemble_record(turns, cap, limit, false)
+    }
+
+    fn assemble_record(&self, turns: &[&Job], cap: usize, limit: usize, count_repeats: bool) -> (String, String, bool) {
+        // Never mix literal count syntax in one owner turn with generated metadata in another.
+        let count_repeats = count_repeats && !turns.iter().any(|j| repeat_markers(&j.title_full));
         debug_assert!(((MIN_ADAPTIVE_RECORD_BYTES - ANCHOR_BYTES) * 2 / 3 - 128..=RECORD_BYTES).contains(&limit));
         let cut = |text: &str, n: usize| match text.char_indices().nth(n) {
             Some((at, _)) => format!("{}… (cut; the whole is in the record)", &text[..at]),
@@ -813,6 +879,7 @@ impl Session {
         let owner_words = |omitted: &[&Job], room: usize| {
             let head = "The owner's words in those turns, exact (newest kept when cut):\n";
             let mut used = head.len();
+            let mut counted = false;
             let mut lines = Vec::new();
             for j in omitted.iter().rev().filter(|j| asker(j).is_none()) {
                 let prefix = format!("#{} · the owner to {}: ", j.id, who(j));
@@ -825,14 +892,27 @@ impl Session {
                 if shown.is_empty() || (shown == RECORD_CUT && shown != text) {
                     continue;
                 }
-                let line = format!("{prefix}{shown}\n");
-                used += line.len();
+                // Charge the original length. Otherwise a shorter excerpt can
+                // pull thousands of bytes of older replies back into the prompt.
+                used += prefix.len() + shown.len() + 1;
+                let line = if count_repeats
+                    && let Some(folded) = counted_excerpt(&j.title_full, &shown)
+                    && COUNT_LABEL.len() + folded.len() + (COUNT_NOTICE.len() - EXACT_NOTICE.len()) < shown.len()
+                {
+                    counted = true;
+                    format!("{prefix}{COUNT_LABEL}{folded}\n")
+                } else {
+                    format!("{prefix}{shown}\n")
+                };
                 lines.push(line);
             }
             lines.reverse();
             match lines.is_empty() {
-                true => String::new(),
-                false => format!("{head}{}", lines.concat()),
+                true => (String::new(), 0),
+                false => {
+                    let header = if counted { COUNT_HEADER } else { head };
+                    (format!("{header}{}", lines.concat()), used)
+                }
             }
         };
         let render = |j: &Job, whole: bool, full: bool| {
@@ -953,6 +1033,7 @@ impl Session {
             let mut used = 0;
             let mut left_out = false;
             let mut shortfall = 0;
+            let mut saved = 0;
             for (i, j) in turns.iter().enumerate().rev() {
                 if pinned && i == 0 {
                     break;
@@ -970,16 +1051,17 @@ impl Session {
                         j.id
                     );
                     let omitted_ids: Vec<usize> = turns[first_idx..=i].iter().map(|t| t.id).collect();
-                    let excerpts = owner_words(&turns[first_idx..=i], words_limit);
+                    let (excerpts, charged) = owner_words(&turns[first_idx..=i], words_limit);
+                    saved = charged - excerpts.len();
                     let spare = (limit + reserved + 128).saturating_sub(used + omitted.len() + 1);
-                    shortfall = excerpts.len().saturating_sub(spare);
+                    shortfall = charged.saturating_sub(spare);
                     if shortfall > 0 {
                         // Jump past budgets that keep the same turns at the same lengths. With one turn, only
                         // clipping that reply can free space. With more, the oldest kept turn can be dropped.
                         let unchanged = if kept.len() == 1 { 128 + used } else { used };
                         shortfall += limit.saturating_sub(unchanged);
                     }
-                    let index_budget = spare.saturating_sub(excerpts.len()).min(limit / 5).min(4_000);
+                    let index_budget = spare.saturating_sub(charged).min(limit / 5).min(4_000);
                     let cov_index = self.trace.render_coverage_index(&omitted_ids, index_budget);
                     omitted.push_str(&excerpts);
                     omitted.push_str(&cov_index);
@@ -992,9 +1074,9 @@ impl Session {
                 kept.push(part);
                 kept_turn.push(Some(i));
             }
-            (kept, kept_turn, left_out, shortfall)
+            (kept, kept_turn, left_out, shortfall, saved)
         };
-        let (mut kept, mut kept_turn, left_out, _) = fill(limit.saturating_sub(128), false, 0, 0);
+        let (mut kept, mut kept_turn, left_out, _, mut saved) = fill(limit.saturating_sub(128), false, 0, 0);
         if left_out && turns.len() > 1 {
             // The first turn is the owner's original request and the newest-first fill leaves it out first, so a long
             // session lost the very words everything after it builds on. Pin those words (to OWNER_PIN_BYTES) at the
@@ -1011,24 +1093,27 @@ impl Session {
             let pin = format!("{words}(the rest of #{} is in the whole record)\n", turns[0].id);
             let pinned_limit = limit.saturating_sub(128 + pin.len() + 1);
             let words_limit = (limit / 5).min(OWNER_WORDS_BYTES);
-            let (mut k, mut kt, _, mut shortfall) = fill(pinned_limit, true, 0, words_limit);
+            let (mut k, mut kt, _, mut shortfall, mut saved_bytes) = fill(pinned_limit, true, 0, words_limit);
             let mut reserved = 0;
             // Try the space already left by the kept turns first. Only shrink the turn budget when the excerpt
             // needs more space. A refill can expose more omitted turns and their excerpts.
             while shortfall > 0 {
                 reserved += shortfall;
-                (k, kt, _, shortfall) = fill(pinned_limit.saturating_sub(reserved), true, reserved, words_limit);
+                (k, kt, _, shortfall, saved_bytes) =
+                    fill(pinned_limit.saturating_sub(reserved), true, reserved, words_limit);
             }
             k.push(pin);
             kt.push(None);
             kept = k;
             kept_turn = kt;
+            saved = saved_bytes;
         }
         kept.reverse();
         kept_turn.reverse();
         // The files the turns read, in one line before the diff: only if it fits what the turns left, and before the
         // diff takes its share (a big diff used to leave the line nothing).
-        let total = |kept: &[String]| kept.iter().map(String::len).sum::<usize>() + kept.len().saturating_sub(1);
+        let total =
+            |kept: &[String]| kept.iter().map(String::len).sum::<usize>() + kept.len().saturating_sub(1) + saved;
         // only the files a changed or edited line names (`files` names 20): one past them is still told as read
         let changed: BTreeSet<&str> = turns
             .iter()
@@ -1217,5 +1302,84 @@ mod tests {
         assert!(inline.contains("#2 to #2") && inline.contains("use the flat schema"));
         assert!(inline.contains("END-OF-LATEST-REPLY"));
         assert!(inline.len() <= 6_000);
+    }
+
+    // Compare the same omission and byte budget with and without counting.
+    #[test]
+    fn late_owner_correction_survives_repeated_diagnostics() {
+        let mut s = test_session();
+        let agent = Agent::from_name("codex").unwrap();
+        add_turn(&mut s, "Export CSV with stable key order. Do not publish.");
+        let repeated = "build 17 | schema validation failed on customer.id ⚠, waiting for the next attempt\n";
+        let change = format!(
+            "Use the local fixture.\n{}Reject the staging destination.\n{}Change the format to JSON.",
+            repeated.repeat(24),
+            repeated.repeat(24)
+        );
+        add_turn(&mut s, &change);
+        for n in 0..3 {
+            let id = add_turn(&mut s, &format!("Inspect sample {n}"));
+            s.jobs[id - 1].talk = true;
+            fs::write(s.jobs[id - 1].dir.join("reply.md"), "r".repeat(2400)).unwrap();
+        }
+        let turns = s.lane(agent, s.jobs.len() + 1);
+        let (baseline, original, _) = s.record_within(&turns, 0, 9000);
+        let (record, archive, complete) = s.assemble_record(&turns, 0, 9000, true);
+        assert!(!baseline.contains("Change the format to JSON."));
+        assert_eq!(original, archive);
+        assert!(record.len() < baseline.len() && baseline.len() <= 9000);
+        assert!(!complete && archive.contains(&change));
+        assert!(record.contains("#2 to #2"), "expected the second turn to be omitted");
+        assert!(record.contains("Change the format to JSON."), "late correction dropped");
+        assert!(record.contains("Reject the staging destination."));
+        assert!(record.contains("Do not publish."));
+        assert_eq!(record.matches("24 total]").count(), 2);
+        assert_eq!(record.matches(repeated).count(), 2);
+        assert!(record.contains("stable key order"));
+        assert!(record.contains("Inspect sample 2"));
+        // Verify that the freed bytes don't admit a different reply or an older turn.
+        for limit in [4_800, 6_000, 8_000, 9_000, 11_000, RECORD_BYTES] {
+            let (before, _, _) = s.record_within(&turns, limit, limit);
+            let (after, _, _) = s.assemble_record(&turns, limit, limit, true);
+            assert!(after.len() <= before.len() && before.len() <= limit);
+            let replies = |s: &str| {
+                s.lines()
+                    .filter(|l| l.starts_with("codex:"))
+                    .map(str::len)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(replies(&before), replies(&after));
+            if limit == RECORD_BYTES {
+                assert_eq!(before, after);
+            }
+        }
+        s.jobs[0].title_full.push_str(" Example: [repeats counted] literal");
+        let turns = s.lane(agent, s.jobs.len() + 1);
+        assert_eq!(
+            s.record_within(&turns, 0, 9000),
+            s.assemble_record(&turns, 0, 9000, true)
+        );
+    }
+
+    #[test]
+    fn counted_excerpts_keep_ambiguous_or_unprofitable_input_verbatim() {
+        let line = "A repeated, multi-byte diagnostic ⚠ with an exact server response.\r\n";
+        let text = format!("{}done", line.repeat(4));
+        let clipped = &line.repeat(3);
+        let folded = counted_excerpt(&text, clipped).unwrap();
+        assert_eq!(
+            folded,
+            format!("{line}[Ringo repeat count for previous line: 4 total]\ndone")
+        );
+        assert!(counted_excerpt(&text, &text).is_none());
+        assert!(counted_excerpt(&text, "tiny").is_none());
+        assert!(counted_excerpt(&format!("{text}{folded}"), clipped).is_none());
+        assert!(counted_excerpt(&line.repeat(2000), clipped).is_none());
+        assert!(counted_excerpt(&format!("{}{text}", " ".repeat(65536)), clipped).is_none());
+        let distinct = format!("{line}B\n{line}C\n{line}D\n");
+        assert!(counted_excerpt(&distinct, clipped).is_none());
+        assert!(counted_excerpt(&"\n".repeat(1000), clipped).is_none());
+        let long_tail = format!("{text}{}", "x".repeat(1001));
+        assert!(counted_excerpt(&long_tail, &"x".repeat(1200)).is_none());
     }
 }

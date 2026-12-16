@@ -14,7 +14,7 @@ import improvement_log as log
 class ImprovementLogTest(unittest.TestCase):
     def test_page_is_exactly_what_the_evidence_produces(self):
         self.assertEqual(log.PAGE.read_text(encoding='utf-8'), log.render(),
-                         'run `python3 improvement_log.py --write` and commit the result')
+                         'run `python3 src/improvement_log.py --write` and commit the result')
 
     def tampered(self, change, evidence=None):
         """check() of one edited entry against a private copy of the evidence; evidence(name, data) may edit a file."""

@@ -48,7 +48,7 @@ def check_pid(pid):
 def wait(argv):
     """Block until a run's state.json leaves 'running', then print it as one line. A deterministic wait: one
     command instead of an agent re-entering its model to sleep and poll. Needs no runtime bundle."""
-    import json, os, time
+    import json, time
     from pathlib import Path
     parser = argparse.ArgumentParser(prog='ringo.py wait', description=wait.__doc__)
     parser.add_argument('folder', help='the --trace folder of a review/design run, or the --out folder of a work run')

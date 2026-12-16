@@ -13,7 +13,13 @@ fn git(args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
 }
 
-const BUILT_FROM: [&str; 5] = ["src", "Cargo.toml", "Cargo.lock", "build.rs", "../docs/USER-GUIDE.md"];
+const BUILT_FROM: [&str; 5] = [
+    "src",
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    "../docs/guides/USER-GUIDE.md",
+];
 
 fn main() {
     println!("cargo:rerun-if-env-changed=RINGO_COMMIT");

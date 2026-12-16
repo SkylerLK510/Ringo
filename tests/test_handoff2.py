@@ -3,7 +3,6 @@ import contextlib
 import io
 import json
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -15,7 +14,6 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import backends
 import evaluate as ev
 import harness as h
 import improve as im

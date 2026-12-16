@@ -9,10 +9,10 @@ they become the next writer round's feedback, and the next candidate that passes
 review, with no second review. So a run makes at most max_rounds + 1 calls, plus one retry of the review call
 (harness.run_plan) when its reply fails or has the wrong shape. A spec that names a council bridge opts into the
 Design Council instead of the review: a passing candidate gets first_judges judge calls, and the rest of the
-samples only if those do not recommend, at most max_rounds x (1 + samples) calls (docs/COUNCIL-WORKFLOW.md says
+samples only if those do not recommend, at most max_rounds x (1 + samples) calls (docs/reference/COUNCIL-WORKFLOW.md says
 why the Council is opt-in).
 Writer and judge calls are not retried and there is no call cap; max_seconds, timeout_s and max_cost bound time
-and money. Opt-in spec fields (docs/COUNCIL-WORKFLOW.md) add bounded calls: candidates adds k - 1 writer calls in
+and money. Opt-in spec fields (docs/reference/COUNCIL-WORKFLOW.md) add bounded calls: candidates adds k - 1 writer calls in
 round 1, protocol_repair at most one call per round, spec_tests one call, planner one call (the plan, before round 1)
 and builders b - 1 more writer calls, in round 1 only (a planner's plan split into at most b parts); roles,
 protocol, no_regression and scripts add none.
@@ -1579,7 +1579,7 @@ def outcome(report, out):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='ringo.py work', description=__doc__,
-                                     epilog='Spec format and run guide: docs/COUNCIL-WORKFLOW.md')
+                                     epilog='Spec format and run guide: docs/reference/COUNCIL-WORKFLOW.md')
     parser.add_argument('--spec', required=True, help='task JSON file')
     parser.add_argument('--out', required=True, help='new or empty folder outside the Ringo checkout (mode 0700)')
     parser.add_argument('--planner', metavar='BACKEND', help='override the spec: backend that plans (or "judge")')

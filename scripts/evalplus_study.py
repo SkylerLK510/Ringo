@@ -607,7 +607,8 @@ def grade_all(out):
 
 def seed_all(out, limit, jobs, reviewer=None):
     import workflow
-    data, chosen = dataset(out), []
+    dataset(out)  # fetch and verify the pinned dataset before seeding any run
+    chosen = []
     for run in run_folders(out / 'runs'):
         if limit and len(chosen) >= limit:
             break
@@ -709,7 +710,7 @@ def review_one(out, name, reviewer=None, clean=False):
 # Two implementations of one function are run on inputs mutated from the PUBLIC test inputs (EvalPlus's base_input,
 # the inputs of the original HumanEval tests), never from the hidden ones; an input where they disagree is a
 # distinguishing input. The replay asks whether such locally generated inputs expose the differences the hidden
-# tests expose, which decides whether a zero-token probe could stand in for part of a review (docs/AGCL.md).
+# tests expose, which decides whether a zero-token probe could stand in for part of a review (docs/research/AGCL.md).
 
 PROBE_INPUTS = 200  # local CPU only: a few seconds per pair
 PROBE_TIMEOUT_S = 60
