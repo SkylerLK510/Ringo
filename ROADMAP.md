@@ -38,8 +38,8 @@ both gains and regressions.
 - Validate research workloads for evidence quality, reproducibility and numerical correctness.
   The current source-verification pipeline has no measured quality advantage.
 
-The [experiments](docs/EXPERIMENTS.md), [benchmark gaps](docs/BENCHMARK-GAPS.md) and
-[research requirements](docs/RESEARCH-REQUIREMENTS.md) provide the background.
+The [experiments](docs/research/EXPERIMENTS.md), [benchmark gaps](docs/evaluation/BENCHMARK-GAPS.md) and
+[research requirements](docs/research/RESEARCH-REQUIREMENTS.md) provide the background.
 
 ## Test recursive improvement honestly
 
@@ -56,7 +56,7 @@ The next live stage must:
 6. Retain failures and complete usage accounting, and require a human decision before adoption.
 
 An inconclusive control stops advancement. A token reduction without the required quality
-evidence does not establish success. The [live-pilot reference](docs/LIVE-RRSI-PILOT.md)
+evidence does not establish success. The [live-pilot reference](docs/evaluation/LIVE-RRSI-PILOT.md)
 defines the execution gates. This roadmap authorizes no inference budget.
 
 ## Keep the engine reusable

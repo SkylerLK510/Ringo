@@ -13,9 +13,8 @@ Ringo commit/version and agent CLI version. For a feature, explain the workflow 
 you would judge the result. A larger architectural change benefits from an issue before a PR.
 
 Redact credentials, personal paths, prompts and private code from logs and screenshots.
-If a report contains a security-sensitive detail, use the repository's private vulnerability
-reporting option if available; otherwise describe the category without publishing an exploit
-or secret and ask for a private reporting route.
+Report a vulnerability privately as the [security policy](SECURITY.md) describes, not in a
+public issue.
 
 ## Repository map
 
@@ -23,16 +22,40 @@ or secret and ask for a private reporting route.
 | --- | --- |
 | `cli/src/` | Rust terminal UI, agent sessions and native pipeline runtime |
 | `cli/tests/` | Engine, shell, runtime parity and scenario integration tests |
-| `install.sh`, `ringo.py` | Standalone prebuilt installer and Python entry point |
+| `ringo.py` | Python entry point for pipelines, `wait` and release commands |
 | `src/` | Python runtime, release tooling and experimental turn runners |
-| `scripts/` | Standalone benchmarks and research utilities |
+| `local_worker/` | Standalone local inference worker ([reference](docs/reference/LOCAL-WORKER.md)) |
 | `plans/`, `prompts/` | Pipeline configuration and instructions |
-| `examples/`, `tests/` | Starter task specs and Python tests |
-| `docs/` | User documentation, technical references and experiment records |
+| `install.sh` | Prebuilt-release installer |
+| `scripts/` | Standalone benchmarks and research utilities |
+| `examples/` | Starter task specs |
+| `tests/` | Python tests, including the documentation link check |
+| `docs/` | Guides, reference, architecture, evaluation and research ([index](docs/README.md)) |
+| `skills/` | Agent skill used for substantive work in this repository |
 | `adapters/` | External benchmark integration |
+| `.github/` | CI, release workflow, issue and pull request templates |
+
+The top-level runtime layout is a compatibility contract, not just a convention. The
+updater in already-installed binaries accepts a release bundle only when it has `ringo.py`,
+`prompts/`, `plans/` and `local_worker/` at its root (`cli/src/updates.rs`), and updates a
+source build by building `cli/Cargo.toml`; `ringo.py` finds the runtime by putting `src/` and
+`scripts/` on its import path, and the release workflow packages exactly these paths. Moving
+any of them needs a migration path for existing installs, not only a code change.
 
 Keep structural refactors separate from presentation cleanup so imports, release
 inventories and entry points can be reviewed and tested together.
+
+## Conventions
+
+- Formatting follows [`.editorconfig`](.editorconfig): UTF-8, LF line endings, a final
+  newline, no trailing whitespace, 4-space indentation and 120-column lines for Python and Rust.
+- Rust is formatted by `rustfmt` with [`cli/rustfmt.toml`](cli/rustfmt.toml) and linted by
+  `clippy -D warnings`; CI pins the toolchain it uses for both (see the `rust-style` job).
+- Python keeps to the standard library at runtime and to the style of the surrounding code.
+  CI runs `ruff check` with [`ruff.toml`](ruff.toml), which enforces pyflakes errors only
+  (undefined names, unused imports and variables); run `ruff check .` before pushing.
+- Documentation pages are named in `UPPER-KEBAB-CASE.md` and live in the `docs/` folder
+  that fits them; [the documentation index](docs/README.md#adding-a-document) explains each folder.
 
 ## Work on a change
 
@@ -61,7 +84,7 @@ run.
 CI runs Python on macOS, Linux and Windows with Python 3.11/3.14; Rust on all three
 platforms; and a separate Linux containment job. Docker-dependent tests can skip when
 their pinned images are absent. Native replay and scenario coverage also need the
-corresponding images and binary; see [live-pilot offline acceptance](docs/LIVE-RRSI-PILOT.md#offline-acceptance).
+corresponding images and binary; see [live-pilot offline acceptance](docs/evaluation/LIVE-RRSI-PILOT.md#offline-acceptance).
 A local pass with skips does not replace those CI checks.
 
 For documentation-only changes, check relative links, heading anchors, code examples
@@ -75,7 +98,7 @@ the terminal, interactions and visual result.
 - Live evaluation and improvement campaigns need declared scope and numeric budgets.
   Running ordinary offline tests does not authorize inference.
 - Preserve protected checks, held-out splits, release integrity and human adoption gates.
-- Record measured improvements in `docs/improvements/log.json` with redacted, pinned
+- Record measured improvements in `docs/evaluation/improvements/log.json` with redacted, pinned
   evidence, then run `python3 src/improvement_log.py --write`. The generated log must agree
   with that evidence. Put non-improvements in their own experiment reports.
 

@@ -110,7 +110,7 @@ pub struct Compatibility {
 }
 
 pub fn compatibility(agent: Agent, installed: Option<&str>) -> Compatibility {
-    // Exact versions exercised in docs/SHELL.md and the pinned containment workflow. Versions
+    // Exact versions exercised in docs/reference/SHELL.md and the pinned containment workflow. Versions
     // between these points may work, but the project has no test evidence for all of them.
     let tested_versions: &[_] = match agent.name() {
         "claude" => &["2.1.290", "2.1.316", "2.1.322"],
@@ -1296,7 +1296,7 @@ fn prune(repo: Option<&Path>, install: &Path) {
 }
 
 // The pipelines' release. Once a release is active, /review, /design, /research and /work run it rather than
-// this Ringo's own files (docs/RELEASES.md), so an update to Ringo leaves them where they were until the owner moves
+// this Ringo's own files (docs/reference/RELEASES.md), so an update to Ringo leaves them where they were until the owner moves
 // them. `/update` stages this Ringo and measures it against that release; `/update approve` activates it.
 
 /// A release `/update` staged and measured, waiting for `/update approve`.

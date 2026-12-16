@@ -240,6 +240,7 @@ impl Parser {
             h => h.join(" → "),
         };
         self.thought.clear();
+        self.thought_truncated = false;
         Some(Note::Thought(Thought {
             duration: self.clock.mono.saturating_duration_since(began),
             tokens,
@@ -668,5 +669,32 @@ mod thinking_edge_tests {
             })]
         );
         assert!(p.leftover(p.clock).is_empty(), "flushed once");
+    }
+
+    #[test]
+    fn end_thinking_resets_truncation_state_for_implicit_followup_block() {
+        let t0 = Instant::now();
+        let mut p = Parser::new(Style::Claude);
+        p.clock = Clock { mono: t0, unix: 1_000 };
+        let _ = p.begin_thinking();
+        let _ = p.more_thinking(&"x".repeat(THOUGHT_CAP + 64), Some(100));
+        assert!(p.thought_truncated);
+
+        p.clock = Clock {
+            mono: t0 + Duration::from_secs(2),
+            unix: 1_002,
+        };
+        assert!(p.end_thinking().is_some());
+        assert!(!p.thought_truncated, "end_thinking must clear thought_truncated");
+
+        // A follow-up more_thinking() call before the next begin_thinking() must not drop text.
+        let note = p.more_thinking("**Recovered summary**\nsecond block", Some(50));
+        assert_eq!(
+            note,
+            Note::Activity {
+                node: None,
+                text: "thinking · Recovered summary · ~50 tokens".into(),
+            }
+        );
     }
 }

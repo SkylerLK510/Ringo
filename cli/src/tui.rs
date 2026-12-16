@@ -41,8 +41,8 @@ use markdown::{cols, fit, markdown_cached};
 #[cfg(test)]
 use markdown::{markdown, safe_markdown_split};
 
-/// The user guide, printed by /usrman as markdown: the same file as docs/USER-GUIDE.md, so the two never differ.
-const MANUAL: &str = include_str!("../../docs/USER-GUIDE.md");
+/// The user guide, printed by /usrman as markdown: the same file as docs/guides/USER-GUIDE.md, so the two never differ.
+const MANUAL: &str = include_str!("../../docs/guides/USER-GUIDE.md");
 
 /// Whether the terminal reports Shift-Enter apart from Enter (the kitty keyboard protocol is on).
 static SHIFT_ENTER: AtomicBool = AtomicBool::new(false);
@@ -6418,8 +6418,7 @@ pub fn run(start: Start) -> ExitCode {
             || app.doctor_job.is_some()
             || app.releasing.is_some()
             || app.quota.is_some()
-            || updating
-            || app.pending.is_none();
+            || updating;
         let mood_deadline = app.ended_at.map(|(_, at)| at + MOOD).filter(|&deadline| deadline > now);
         let wait = next_poll_wait(
             now,
@@ -10691,7 +10690,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
     #[ignore]
     fn measure_a_reply_being_written() {
         use std::os::unix::fs::PermissionsExt;
-        const SHELL_DOC: &str = include_str!("../../docs/SHELL.md");
+        const SHELL_DOC: &str = include_str!("../../docs/reference/SHELL.md");
         let fake = std::env::temp_dir().join(format!("ringo-tui-fake-measure-{}", std::process::id()));
         std::fs::write(&fake, "#!/bin/sh\nsleep 120\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
