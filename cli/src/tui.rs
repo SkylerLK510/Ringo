@@ -65,6 +65,28 @@ static WAKE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1
 #[cfg(unix)]
 const END_WITHIN: Duration = Duration::from_secs(20);
 
+/// Ceiling for `event::poll` when the shell is completely idle (0.5 Hz vs. 4 Hz; terminal input still wakes
+/// immediately, and `SIGTERM`/`SIGHUP` exit stays well within `END_WITHIN`).
+const IDLE_POLL_MAX: Duration = Duration::from_secs(2);
+/// Minimum sleep when an idle deadline is already due, preventing a 0 ms spin before the loop clears it.
+const IDLE_POLL_MIN: Duration = Duration::from_millis(10);
+
+/// Computes how long the TUI event loop should sleep in `event::poll` before the next tick.
+fn next_poll_wait(now: Instant, streaming: bool, active_work: bool, deadlines: &[Option<Instant>]) -> Duration {
+    if streaming {
+        return Duration::from_millis(16);
+    }
+    if active_work {
+        return Duration::from_millis(25);
+    }
+    match deadlines.iter().flatten().copied().min() {
+        Some(deadline) => deadline
+            .saturating_duration_since(now)
+            .clamp(IDLE_POLL_MIN, IDLE_POLL_MAX),
+        None => IDLE_POLL_MAX,
+    }
+}
+
 /// Takes SIGTERM and SIGHUP for the shell's loop (`on`), or gives them back their default: while an agent's sign-in
 /// or an update has the plain terminal, the loop is not there to see `ENDED`, and a `kill` must still end the shell.
 fn end_signals(on: bool) {
@@ -6386,22 +6408,30 @@ pub fn run(start: Start) -> ExitCode {
             }
             dirty = false;
         }
-        // Job events arrive on a channel, not as terminal input, so the poll timeout is how late one is shown: 25 ms
-        // while jobs run (a pump is a few microseconds; redraws still happen only when something changed). Every event
-        // already queued is taken before the next redraw.
-        let wait = if !app.streams.is_empty() {
-            16
-        } else if app.s.running() > 0
-            || app.toast.is_some()
+        // Job events arrive on a channel, not as terminal input, so the poll timeout is how late one is shown: 16 ms
+        // while streaming, 25 ms while jobs or background workers are in flight, and deadline-driven up to
+        // IDLE_POLL_MAX when idle (terminal input still wakes `event::poll` immediately).
+        let now = Instant::now();
+        let active_work = app.s.running() > 0
             || !app.plans.is_empty()
             || app.listing.is_some()
             || app.doctor_job.is_some()
-        {
-            25
-        } else {
-            250
-        };
-        if event::poll(Duration::from_millis(wait)).unwrap_or(false) {
+            || app.releasing.is_some()
+            || app.quota.is_some()
+            || updating;
+        let mood_deadline = app.ended_at.map(|(_, at)| at + MOOD).filter(|&deadline| deadline > now);
+        let wait = next_poll_wait(
+            now,
+            !app.streams.is_empty(),
+            active_work,
+            &[
+                app.toast.as_ref().map(|(_, at)| *at + TOAST),
+                mood_deadline,
+                app.s.next_idle_deadline(),
+                (!updating).then(|| updated_at + Duration::from_secs(3600)),
+            ],
+        );
+        if event::poll(wait).unwrap_or(false) {
             loop {
                 match event::read() {
                     Ok(Term::Key(k)) if k.kind == KeyEventKind::Press => {
@@ -11277,5 +11307,34 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert!(out.contains("e1-#2 · codex"), "{out}");
         assert!(out.contains("0/2 recorded lane turns on this thread"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn next_poll_wait_scales_down_when_idle_and_respects_deadlines() {
+        let now = Instant::now();
+        assert_eq!(next_poll_wait(now, true, true, &[]), Duration::from_millis(16));
+        assert_eq!(next_poll_wait(now, false, true, &[]), Duration::from_millis(25));
+        assert_eq!(next_poll_wait(now, false, false, &[]), IDLE_POLL_MAX);
+        assert_eq!(
+            next_poll_wait(now, false, false, &[Some(now + Duration::from_secs(3600))]),
+            IDLE_POLL_MAX
+        );
+        assert_eq!(
+            next_poll_wait(
+                now,
+                false,
+                false,
+                &[
+                    Some(now + Duration::from_secs(60)),
+                    Some(now + Duration::from_millis(450))
+                ],
+            ),
+            Duration::from_millis(450)
+        );
+        assert_eq!(
+            next_poll_wait(now, false, false, &[Some(now)]),
+            IDLE_POLL_MIN,
+            "an already-due deadline never triggers a 0 ms busy spin"
+        );
     }
 }

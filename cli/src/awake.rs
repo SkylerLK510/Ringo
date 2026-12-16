@@ -71,6 +71,16 @@ impl<S: Spawner> KeepAwake<S> {
         self.hold.is_some()
     }
 
+    /// When an active hold will expire if work stays idle, so the TUI loop can sleep until then
+    /// instead of polling on a fixed timer.
+    pub fn next_expiry(&self) -> Option<Instant> {
+        if self.hold.is_some() {
+            self.idle_since.map(|since| since + self.grace)
+        } else {
+            None
+        }
+    }
+
     /// One look at whether a call is running (`wanted`) at `now`. Returns a log line when something happened worth
     /// saying (the hold failed; the hold ended is not worth a line).
     pub fn tick(&mut self, wanted: bool, now: Instant) -> Option<String> {
@@ -349,5 +359,20 @@ mod tests {
         assert_eq!(slept_secs(s(100), s(160)), None, "exactly 60 s is not over 60");
         assert_eq!(slept_secs(s(100), s(1900)), Some(1800));
         assert_eq!(slept_secs(s(100), s(50)), None, "a clock set back is not sleep");
+    }
+
+    #[test]
+    fn next_expiry_reports_when_the_grace_period_ends() {
+        let t0 = Instant::now();
+        let (mut a, _) = machine(false);
+        a.grace = Duration::from_secs(60);
+        assert_eq!(a.next_expiry(), None);
+        a.tick(true, t0);
+        assert_eq!(a.next_expiry(), None, "active hold with wanted=true has no expiry");
+        a.tick(false, t0 + Duration::from_secs(5));
+        assert_eq!(a.next_expiry(), Some(t0 + Duration::from_secs(65)));
+        a.tick(false, t0 + Duration::from_secs(65));
+        assert!(!a.held());
+        assert_eq!(a.next_expiry(), None, "released hold has no expiry");
     }
 }
