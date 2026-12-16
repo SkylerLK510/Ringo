@@ -227,7 +227,7 @@ pub fn run_worker_with(
     out: &mut impl Write,
     mut post_json: impl FnMut(&Value) -> Result<Value, String>,
 ) -> Result<(), String> {
-    use crate::trace::{SpanKind, SpanTokens, TraceChain};
+    use crate::trace::{RuntimeProvenance, SpanExtras, SpanKind, SpanTokens, TraceChain, sha256_hex};
     let turn_started = std::time::Instant::now();
     let store = SessionEvidenceStore::open(&cfg.session_dir);
     let mut chain = TraceChain::open(&cfg.session_dir);
@@ -301,11 +301,51 @@ pub fn run_worker_with(
         }
     };
 
+    // Pin runtime provenance (system prompt hash, model tag, endpoint, decoding config, active flags).
+    let sys_prompt = messages.first().and_then(|m| m["content"].as_str()).unwrap_or("");
+    let mut active_flags = std::collections::BTreeMap::new();
+    active_flags.insert("compact_handoff".to_string(), cfg.compact_handoff.to_string());
+    active_flags.insert("allow_writes".to_string(), cfg.allow_writes.to_string());
+    active_flags.insert("allow_commands".to_string(), cfg.allow_commands.to_string());
+    let _ = chain.record_with_extras(
+        turn_span_id.clone(),
+        &turn_uid,
+        0,
+        SpanKind::SessionManifest,
+        "local",
+        Some(&cfg.model),
+        &format!("provenance manifest ({})", cfg.model),
+        Vec::new(),
+        None,
+        None,
+        None,
+        None,
+        SpanExtras {
+            provenance: Some(RuntimeProvenance {
+                model_tag: cfg.model.clone(),
+                model_digest: std::env::var("RINGO_MODEL_DIGEST").ok().filter(|s| !s.is_empty()),
+                adapter_sha256: std::env::var("RINGO_ADAPTER_SHA256").ok().filter(|s| !s.is_empty()),
+                system_prompt_sha256: sha256_hex(sys_prompt.as_bytes()),
+                endpoint: Some(format!("{}{}", cfg.endpoint.host_port, cfg.endpoint.path)),
+                temperature: Some("0.2".to_string()),
+                seed: None,
+                num_ctx: Some(cfg.window),
+                max_tokens: None,
+                active_flags,
+            }),
+            ..Default::default()
+        },
+    );
+
     let user_content = if cfg.compact_handoff {
         let ev_count = store.list_entries().len();
         let mut brief = ledger.render_epoch_brief(cfg.turn_number.max(1), ev_count, Some(&cfg.cwd), true);
         let receipt = ledger.verify_and_sign(&mut brief, ev_count, Some(&cfg.cwd));
-        let _ = chain.record(
+        let mut brief_feats = vec!["epoch_brief_injected".to_string()];
+        if receipt.superseded_listed > 0 {
+            brief_feats.push("superseded_constraints_listed".to_string());
+        }
+        let _ = chain.record_with_extras(
             turn_span_id.clone(),
             &turn_uid,
             0,
@@ -321,6 +361,10 @@ pub fn run_worker_with(
             None,
             Some(brief.xml.len()),
             None,
+            SpanExtras {
+                features_activated: brief_feats,
+                ..Default::default()
+            },
         );
         format!("{}\n\n{}", brief.xml, cfg.prompt)
     } else {
@@ -357,9 +401,11 @@ pub fn run_worker_with(
         let resp = post_json(&body)?;
         let call_ms = call_t0.elapsed().as_millis() as u64;
         let usage = &resp["usage"];
+        let has_usage = usage["prompt_tokens"].is_u64() || usage["completion_tokens"].is_u64();
         let prompt_tokens = usage["prompt_tokens"].as_u64().unwrap_or(0);
         let cached_tokens = usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
         let completion_tokens = usage["completion_tokens"].as_u64().unwrap_or(0);
+        let reasoning_tokens = usage["completion_tokens_details"]["reasoning_tokens"].as_u64();
 
         let uncached_in = prompt_tokens.saturating_sub(cached_tokens);
         total_in = total_in.saturating_add(uncached_in);
@@ -385,6 +431,9 @@ pub fn run_worker_with(
                     cache_read: cached_tokens,
                     output: completion_tokens,
                     context: prompt_tokens,
+                    reasoning: reasoning_tokens,
+                    is_rollup: false,
+                    usage_known: Some(has_usage),
                 }),
             )
             .ok();
@@ -494,6 +543,9 @@ pub fn run_worker_with(
             cache_read: total_cached,
             output: total_out,
             context: last_context,
+            reasoning: None,
+            is_rollup: true,
+            usage_known: Some(true),
         }),
     );
 
@@ -832,13 +884,28 @@ fn execute_local_tool(
             let Some(id) = args["id"].as_str() else {
                 return "error: ringo_hydrate requires 'id'".into();
             };
+            let mut hyd_feats = vec!["evidence_hydrated".to_string()];
+            let mut hyd_coords: Option<crate::trace::EvidenceCoords> = None;
             let result = if let Some(pat) = args["regex"].as_str().filter(|s| !s.is_empty()) {
+                hyd_feats.push("hydrate_regex".to_string());
                 match store.hydrate_regex(id, pat, 40) {
-                    Ok(hits) => hits
-                        .iter()
-                        .map(|h| format!("{:>5} | {}", h.line, h.snippet))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
+                    Ok(hits) => {
+                        let rendered = hits
+                            .iter()
+                            .map(|h| format!("{:>5} | {}", h.line, h.snippet))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        hyd_coords = Some(crate::trace::EvidenceCoords {
+                            path: None,
+                            byte_start: None,
+                            byte_len: Some(rendered.len()),
+                            line_start: hits.first().map(|h| h.line),
+                            line_end: hits.last().map(|h| h.line),
+                            slice_sha256: crate::trace::sha256_hex(rendered.as_bytes()),
+                            clamped: false,
+                        });
+                        rendered
+                    }
                     Err(e) => format!("error: {e}"),
                 }
             } else {
@@ -846,6 +913,19 @@ fn execute_local_tool(
                 let end = args["end_line"].as_u64().unwrap_or(0) as usize;
                 match store.hydrate_lines(id, start, end) {
                     Ok(slice) => {
+                        let clamped = slice.warning.is_some();
+                        if clamped {
+                            hyd_feats.push("g4_slice_clamped".to_string());
+                        }
+                        hyd_coords = Some(crate::trace::EvidenceCoords {
+                            path: None,
+                            byte_start: None,
+                            byte_len: Some(slice.content.len()),
+                            line_start: Some(slice.start_line),
+                            line_end: Some(slice.end_line),
+                            slice_sha256: crate::trace::sha256_hex(slice.content.as_bytes()),
+                            clamped,
+                        });
                         let mut text = format!(
                             "[{} | lines {}..={} of {}]\n{}",
                             slice.id, slice.start_line, slice.end_line, slice.total_lines, slice.content
@@ -858,7 +938,7 @@ fn execute_local_tool(
                     Err(e) => format!("error: {e}"),
                 }
             };
-            let _ = chain.record(
+            let _ = chain.record_with_extras(
                 parent_span_id,
                 turn_uid,
                 0,
@@ -871,6 +951,11 @@ fn execute_local_tool(
                 None,
                 Some(result.len()),
                 None,
+                crate::trace::SpanExtras {
+                    evidence_coords: hyd_coords,
+                    features_activated: hyd_feats,
+                    ..Default::default()
+                },
             );
             result
         }
