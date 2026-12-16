@@ -4810,7 +4810,25 @@ impl Session {
             let lane = self.lane(agent, self.jobs.len() + 1);
             unheard.insert(agent.name(), self.unheard(agent, &lane).len());
         }
-        self.trace.format_trace_view(&names, &active, &unheard, self.separate)
+        let mut view = self.trace.format_trace_view(&names, &active, &unheard, self.separate);
+        let (audit, _) = trace::TraceChain::audit(&self.dir);
+        if audit.total_spans > 0 {
+            let badge = if audit.chain_intact && audit.causal_dag_valid && !audit.provenance_drift_detected {
+                "INTACT"
+            } else {
+                "CHECK FAILED"
+            };
+            view.push_str(&format!(
+                "\n  Causal SHA-256 Chain: {badge} ({} spans · merkle={} · {} uncached in / {} cached / {} out · ringo trace-audit {})",
+                audit.total_spans,
+                &audit.merkle_root[..12.min(audit.merkle_root.len())],
+                audit.total_input_tokens,
+                audit.total_cache_read_tokens,
+                audit.total_output_tokens,
+                self.dir.display()
+            ));
+        }
+        view
     }
 
     /// Persists a structured `TurnTrace` for completed/failed/stopped agent job `id`.
@@ -4909,7 +4927,191 @@ impl Session {
             tokens: job.tokens_so_far(),
             compacted_by_provider,
         };
-        let turn_saved = self.trace.record_turn(trace_entry, &self.dir);
+        let turn_saved = self.trace.record_turn(trace_entry.clone(), &self.dir);
+        // Emit unified Traceability v2 SHA-256 spans for all subscription-backed adapters
+        // (Claude, Codex, Agy/Gemini) and plain agents; Adapter::Local emits per-round live spans.
+        if agent.spec().adapter != Adapter::Local {
+            let adapter_name = match agent.spec().adapter {
+                Adapter::Claude => "claude",
+                Adapter::Codex => "codex",
+                Adapter::Agy => "agy",
+                Adapter::Local => "local",
+                Adapter::Plain => "plain",
+            };
+            let in_tok = job.tokens.input.saturating_add(job.live.input);
+            let cache_tok = job.tokens.cache_read.saturating_add(job.live.cache_read);
+            let out_tok = job.tokens.output.saturating_add(job.live.output);
+            let used_total = in_tok.saturating_add(cache_tok).saturating_add(out_tok);
+            let usage_known = job.counted || used_total > 0;
+            let duration_ms = job.started.elapsed().as_millis() as u64;
+            let model_tag = job.model.clone().unwrap_or_else(|| agent.name().to_string());
+            let mut flags = std::collections::BTreeMap::new();
+            flags.insert("adapter".into(), adapter_name.into());
+            flags.insert("auth_mode".into(), "subscription".into());
+            flags.insert("lane".into(), trace_entry.lane.clone());
+            flags.insert("started_fresh".into(), trace_entry.started_fresh.to_string());
+            if let Some(tid) = &trace_entry.thread_id {
+                flags.insert("thread_id".into(), tid.clone());
+            }
+            let mut chain = trace::TraceChain::open(&self.dir);
+            let manifest_span = chain
+                .record_with_extras(
+                    None,
+                    &trace_entry.uid,
+                    0,
+                    trace::SpanKind::SessionManifest,
+                    agent.name(),
+                    Some(&model_tag),
+                    &format!("subscription manifest ({adapter_name}:{model_tag})"),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    trace::SpanExtras {
+                        provenance: Some(trace::RuntimeProvenance {
+                            model_tag: model_tag.clone(),
+                            model_digest: None,
+                            adapter_sha256: None,
+                            system_prompt_sha256: trace::sha256_hex(
+                                format!("subscription:{adapter_name}:{model_tag}").as_bytes(),
+                            ),
+                            endpoint: Some(format!("subscription:{adapter_name}")),
+                            temperature: None,
+                            seed: None,
+                            num_ctx: None,
+                            max_tokens: None,
+                            active_flags: flags,
+                        }),
+                        features_activated: vec![format!("subscription_{adapter_name}")],
+                        ..Default::default()
+                    },
+                )
+                .ok();
+            let manifest_id = manifest_span.as_ref().map(|s| s.span_id.clone());
+            let turn_span = chain
+                .record(
+                    manifest_id,
+                    &trace_entry.uid,
+                    0,
+                    trace::SpanKind::TurnStart,
+                    agent.name(),
+                    Some(&model_tag),
+                    &trace_entry.owner_intent,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .ok();
+            let turn_span_id = turn_span.as_ref().map(|s| s.span_id.clone());
+            if compacted_by_provider || trace_entry.split_reason.is_some() {
+                let mut cfeats = Vec::new();
+                if compacted_by_provider {
+                    cfeats.push("provider_compacted".into());
+                }
+                if let Some(reason) = &trace_entry.split_reason {
+                    cfeats.push(format!("split_{reason}"));
+                }
+                let _ = chain.record_with_extras(
+                    turn_span_id.clone(),
+                    &trace_entry.uid,
+                    0,
+                    trace::SpanKind::CompactionDecision,
+                    agent.name(),
+                    Some(&model_tag),
+                    &format!(
+                        "compactions={} split={}",
+                        job.compactions,
+                        trace_entry.split_reason.as_deref().unwrap_or("none")
+                    ),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    trace::SpanExtras {
+                        features_activated: cfeats,
+                        ..Default::default()
+                    },
+                );
+            }
+            for step in job.steps.iter().take(32) {
+                let _ = chain.record(
+                    turn_span_id.clone(),
+                    &trace_entry.uid,
+                    0,
+                    trace::SpanKind::ToolCall,
+                    agent.name(),
+                    Some(&model_tag),
+                    step,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            let _ = chain.record(
+                turn_span_id.clone(),
+                &trace_entry.uid,
+                duration_ms,
+                trace::SpanKind::ModelCall,
+                agent.name(),
+                Some(&model_tag),
+                &format!("{adapter_name} subscription turn ({})", trace_entry.status),
+                Vec::new(),
+                None,
+                None,
+                None,
+                Some(trace::SpanTokens {
+                    input: in_tok,
+                    cache_read: cache_tok,
+                    output: out_tok,
+                    context: in_tok.saturating_add(cache_tok),
+                    reasoning: None,
+                    is_rollup: false,
+                    usage_known: Some(usage_known),
+                }),
+            );
+            let mut end_feats = Vec::new();
+            if !trace_entry.files_changed.is_empty() {
+                end_feats.push("files_changed".into());
+            }
+            if !trace_entry.subagents.is_empty() {
+                end_feats.push("subagents_used".into());
+            }
+            let _ = chain.record_with_extras(
+                turn_span_id,
+                &trace_entry.uid,
+                duration_ms,
+                trace::SpanKind::TurnEnd,
+                agent.name(),
+                Some(&model_tag),
+                &format!(
+                    "{} ({} steps, {} failed)",
+                    trace_entry.status, trace_entry.steps_total, trace_entry.steps_failed
+                ),
+                Vec::new(),
+                None,
+                None,
+                None,
+                Some(trace::SpanTokens {
+                    input: in_tok,
+                    cache_read: cache_tok,
+                    output: out_tok,
+                    context: in_tok.saturating_add(cache_tok),
+                    reasoning: None,
+                    is_rollup: true,
+                    usage_known: Some(usage_known),
+                }),
+                trace::SpanExtras {
+                    features_activated: end_feats,
+                    ..Default::default()
+                },
+            );
+        }
         self.trace_diagnostic(split_saved);
         self.trace_diagnostic(turn_saved);
     }

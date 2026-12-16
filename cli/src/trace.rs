@@ -853,7 +853,7 @@ impl TraceChain {
         };
         let mut expected_prev = Self::GENESIS.to_string();
         let mut seen_ids: HashSet<&str> = HashSet::new();
-        let mut baseline_prov: Option<&RuntimeProvenance> = None;
+        let mut baseline_prov: HashMap<&str, &RuntimeProvenance> = HashMap::new();
         let mut atomic_by_turn: HashMap<&str, (u64, u64, u64)> = HashMap::new();
         let mut rollups_by_turn: Vec<(&str, u64, u64, u64)> = Vec::new();
 
@@ -883,12 +883,12 @@ impl TraceChain {
                 if span.kind == SpanKind::SessionManifest {
                     summary.provenance_manifests += 1;
                 }
-                if let Some(base) = baseline_prov {
+                if let Some(base) = baseline_prov.get(span.agent.as_str()).copied() {
                     if base.model_tag != prov.model_tag {
                         summary.provenance_drift_detected = true;
                         summary.drift_reasons.push(format!(
-                            "{}: model_tag {} -> {}",
-                            span.span_id, base.model_tag, prov.model_tag
+                            "{} ({}): model_tag {} -> {}",
+                            span.span_id, span.agent, base.model_tag, prov.model_tag
                         ));
                     }
                     if base.model_digest.is_some()
@@ -898,22 +898,23 @@ impl TraceChain {
                         summary.provenance_drift_detected = true;
                         summary
                             .drift_reasons
-                            .push(format!("{}: model_digest changed", span.span_id));
+                            .push(format!("{} ({}): model_digest changed", span.span_id, span.agent));
                     }
                     if base.adapter_sha256 != prov.adapter_sha256 {
                         summary.provenance_drift_detected = true;
                         summary
                             .drift_reasons
-                            .push(format!("{}: adapter_sha256 changed", span.span_id));
+                            .push(format!("{} ({}): adapter_sha256 changed", span.span_id, span.agent));
                     }
                     if base.system_prompt_sha256 != prov.system_prompt_sha256 {
                         summary.provenance_drift_detected = true;
-                        summary
-                            .drift_reasons
-                            .push(format!("{}: system_prompt_sha256 changed", span.span_id));
+                        summary.drift_reasons.push(format!(
+                            "{} ({}): system_prompt_sha256 changed",
+                            span.span_id, span.agent
+                        ));
                     }
                 } else {
-                    baseline_prov = Some(prov);
+                    baseline_prov.insert(span.agent.as_str(), prov);
                 }
             }
 
