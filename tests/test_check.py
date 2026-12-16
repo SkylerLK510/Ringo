@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'src'))
 import check  # noqa: E402
 
+PY = f'"{sys.executable}"'
+PASS = f'{PY} -c "pass"'
 CLEAN = 'What this change does: fixes add.\n\nNo defects found.\n'
 DEFECT = ('What this change does: changes add.\n\n### 1. add subtracts (`m.py:2`)\n- Code: `return a-b`\n'
           '- Problem: add(1, 2) returns -1; it should return 3.\n- Fix: return a+b\n')
@@ -68,7 +70,7 @@ class CheckTest(unittest.TestCase):
 
     def test_passing_checks_and_a_clean_review_make_done_with_one_call(self):
         head, index = self.git('rev-parse', 'HEAD'), self.git('diff', '--cached', '--stat')
-        code, r = self.run_check('--test', f'{sys.executable} -c "import m; assert m.add(1, 2) == 3"',
+        code, r = self.run_check('--test', f'{PY} -c "import m; assert m.add(1, 2) == 3"',
                                  '--author', 'claude')
         self.assertEqual((code, r['verdict']), (0, 'done'), r)
         self.assertEqual(r['schema'], 'ringo.check/1')
@@ -86,23 +88,23 @@ class CheckTest(unittest.TestCase):
 
     def test_review_defects_make_needs_attention_with_located_findings(self):
         self.reply.write_text(DEFECT)
-        code, r = self.run_check('--test', 'true')
+        code, r = self.run_check('--test', PASS)
         self.assertEqual((code, r['verdict']), (1, 'needs_attention'))
         self.assertEqual(r['review']['findings'], [{'n': 1, 'title': 'add subtracts (`m.py:2`)',
                                                     'locations': ['m.py:2']}])
 
     def test_a_failing_check_is_not_done_and_spends_no_model_call(self):
-        code, r = self.run_check('--test', 'echo boom; exit 4')
+        code, r = self.run_check('--test', f'{PY} -c "print(1234); raise SystemExit(4)"')
         self.assertEqual((code, r['verdict']), (1, 'not_done'))
         self.assertEqual(r['checks'][0]['exit_code'], 4)
-        self.assertIn('boom', r['checks'][0]['output_tail'])
+        self.assertIn('1234', r['checks'][0]['output_tail'])
         self.assertEqual(r['review']['status'], 'skipped')
         self.assertEqual(self.model_calls(), 0)
 
     def test_a_check_past_its_timeout_fails(self):
         (self.repo / '.ringo').mkdir()
         (self.repo / '.ringo/checks.json').write_text(json.dumps(
-            {'checks': [{'name': 'slow', 'run': f'{sys.executable} -c "import time; time.sleep(5)"', 'timeout_s': 0.5}]}))
+            {'checks': [{'name': 'slow', 'run': f'{PY} -c "import time; time.sleep(5)"', 'timeout_s': 0.5}]}))
         code, r = self.run_check('--no-review')
         self.assertEqual((code, r['verdict']), (1, 'not_done'))
         self.assertTrue(r['checks'][0]['timed_out'])
@@ -113,7 +115,7 @@ class CheckTest(unittest.TestCase):
 
     def test_checks_file_and_no_review(self):
         (self.repo / '.ringo').mkdir()
-        (self.repo / '.ringo/checks.json').write_text(json.dumps({'checks': [{'name': 'unit', 'run': 'true'}]}))
+        (self.repo / '.ringo/checks.json').write_text(json.dumps({'checks': [{'name': 'unit', 'run': PASS}]}))
         code, r = self.run_check('--no-review')
         self.assertEqual((code, r['verdict']), (0, 'done'))
         self.assertEqual([c['name'] for c in r['checks']], ['unit'])
@@ -127,7 +129,7 @@ class CheckTest(unittest.TestCase):
         self.assertIn('"run"', r['reason'])
 
     def test_a_missing_reviewer_is_blocked_before_any_check_runs_and_last_finds_it(self):
-        code, r = self.run_check('--test', 'touch ran', '--reviewer', 'ringo-no-such-program -p')
+        code, r = self.run_check('--test', f'{PY} -c "open(\'ran\', \'w\')"', '--reviewer', 'ringo-no-such-program -p')
         self.assertEqual((code, r['verdict']), (2, 'blocked'))
         self.assertIn('not installed', r['reason'])
         self.assertFalse((self.repo / 'ran').exists())
@@ -138,14 +140,14 @@ class CheckTest(unittest.TestCase):
 
     def test_a_failing_review_is_blocked_after_at_most_two_calls(self):
         env = {**self.env, 'FAIL_REVIEW': '1'}
-        code, r = self.run_check('--test', 'true', env=env)
+        code, r = self.run_check('--test', PASS, env=env)
         self.assertEqual((code, r['verdict']), (2, 'blocked'))
         self.assertEqual(r['review']['status'], 'failed')
         self.assertEqual(self.model_calls(), 2)  # the default plan's one call and its one retry
 
     def test_committed_change_compares_with_the_parent(self):
         self.git('commit', '-qam', 'fix')
-        code, r = self.run_check('--test', 'true')
+        code, r = self.run_check('--test', PASS)
         self.assertEqual(r['change']['head_is'], 'commit')
         self.assertEqual(r['change']['base'], self.git('rev-parse', 'HEAD~1'))
 
@@ -166,7 +168,7 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(check.detect_author({}), 'unknown')
 
     def test_cross_vendor_is_recorded(self):
-        code, r = self.run_check('--test', 'true', '--author', 'codex', '--reviewer', 'claude:' + sys.executable +
+        code, r = self.run_check('--test', PASS, '--author', 'codex', '--reviewer', 'claude:' + sys.executable +
                                  ' ' + str(self.tmp / 'reviewer.py'))
         self.assertEqual(r['reviewer']['vendor'], 'claude')
         self.assertIs(r['cross_vendor'], True)
@@ -183,7 +185,7 @@ class CheckTest(unittest.TestCase):
 
     def test_shell_agents_may_run_check(self):
         env = {**self.env, 'RINGO_CHILD': '1'}
-        code, r = self.run_check('--test', 'true', '--no-review', env=env)
+        code, r = self.run_check('--test', PASS, '--no-review', env=env)
         self.assertEqual(r['verdict'], 'done')
 
 

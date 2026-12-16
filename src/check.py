@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 
 import findings as findings_mod
+import harness
 import ledger
 import pipelines
 
@@ -69,10 +70,15 @@ def program_of(backend):
         return 'ollama'
     command = backend.split(':', 1)[1] if name.startswith(('claude:', 'codex:')) else backend
     try:
-        words = shlex.split(command)
+        words = harness.split_command(command)  # Windows keeps backslashes in paths
     except ValueError:
         return None
     return words[0] if words else None
+
+
+def shell_word(word):
+    """One word quoted for the platform's shell: sh on POSIX, cmd.exe on Windows."""
+    return subprocess.list2cmdline([word]) if os.name == 'nt' else shlex.quote(word)
 
 
 def detect_author(env=None):
@@ -313,8 +319,8 @@ def main(argv=None):
     if args.demo:
         import tempfile
         root = Path(tempfile.mkdtemp(prefix='ringo-check-demo-'))
-        args.repo, args.test, args.author = str(demo_repo(root)), [f'{shlex.quote(sys.executable)} -m unittest -q'], 'claude'
-        args.reviewer = f"{shlex.quote(sys.executable)} {shlex.quote(str(DEMO / 'replay.py'))}"
+        args.repo, args.test, args.author = str(demo_repo(root)), [f'{shell_word(sys.executable)} -m unittest -q'], 'claude'
+        args.reviewer = f"{shell_word(sys.executable)} {shell_word(str(DEMO / 'replay.py'))}"
         args.base = args.head = None
         args.no_review = False
 
