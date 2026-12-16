@@ -34,9 +34,9 @@ provider too: an empty working folder is not filesystem isolation.
 
 | Form | What it is |
 | --- | --- |
-| `codex-chatgpt` | The default for the skill. Forces ChatGPT login, removes API-key and endpoint overrides, disables the shell, records reported token usage. Uses subscription allowance; dollar cost is unknown. |
+| `codex-chatgpt` | The skill's default when Claude (or an unknown agent) wrote the change. Forces ChatGPT login, removes API-key and endpoint overrides, disables the shell, records reported token usage. Uses subscription allowance; dollar cost is unknown. |
 | `codex-chatgpt@MODEL/EFFORT`, `@MODEL`, `@/EFFORT` | The same preset with a model and effort the owner asked for |
-| `claude`, `claude@MODEL` | The Claude CLI (the CLI's own default): caches the material across passes and reports cost |
+| `claude`, `claude@MODEL` | The skill's default when Codex wrote the change. The Claude CLI (the CLI's own default): caches the material across passes and reports cost |
 | `codex` | Codex with its normal authentication |
 | `ollama:MODEL` | A local model |
 | `claude:<command>` | Another Claude-style command |

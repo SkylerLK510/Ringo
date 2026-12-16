@@ -431,6 +431,73 @@ class Helper(unittest.TestCase):
             with self.assertRaises(rs.Fail):
                 rs.checkout()
 
+    def fake_bin(self, *programs):
+        """A PATH holding git and sh and stand-ins for the named CLIs, nothing else."""
+        bin_dir = self.tmp / ('bin-' + '-'.join(programs))
+        bin_dir.mkdir(exist_ok=True)
+        for real in ('git', 'sh'):
+            (bin_dir / real).symlink_to(shutil.which(real))
+        for program in programs:
+            (bin_dir / program).write_text('#!/bin/sh\nexit 0\n')
+            (bin_dir / program).chmod(0o755)
+        return str(bin_dir)
+
+    def agent_env(self, path, **extra):
+        env = {k: v for k, v in self.env.items()
+               if k not in ('CLAUDECODE', 'CODEX_SANDBOX', 'CODEX_SANDBOX_NETWORK_DISABLED', 'CODEX_THREAD_ID')}
+        return {**env, 'PATH': path, **extra}
+
+    def test_the_default_reviewer_is_from_another_vendor_than_the_agent(self):
+        rs = self.import_helper()
+        both = self.fake_bin('codex', 'claude')
+        with mock.patch.dict(os.environ, self.agent_env(both, CLAUDECODE='1'), clear=True):
+            self.assertEqual(rs.default_backend()[0], 'codex-chatgpt')
+        with mock.patch.dict(os.environ, self.agent_env(both, CODEX_SANDBOX='seatbelt'), clear=True):
+            self.assertEqual(rs.default_backend()[0], 'claude')
+        with mock.patch.dict(os.environ, self.agent_env(both, CODEX_SANDBOX='seatbelt', RINGO_BACKEND='codex'),
+                             clear=True):
+            self.assertEqual(rs.default_backend(), ('codex', 'RINGO_BACKEND'))
+
+    def test_doctor_fails_when_the_default_backend_is_missing(self):
+        code, out, _ = helper('doctor', '--home', str(self.tmp / 'home'),
+                              env=self.agent_env(self.fake_bin('claude'), CLAUDECODE='1'))
+        self.assertEqual(code, 1)
+        self.assertEqual(out['default_backend']['backend'], 'codex-chatgpt')
+        self.assertFalse(out['default_backend']['ok'])
+        code, out, _ = helper('doctor', '--home', str(self.tmp / 'home'),
+                              env=self.agent_env(self.fake_bin('codex'), CLAUDECODE='1'))
+        self.assertTrue(out['default_backend']['ok'])
+
+    def test_a_review_with_a_missing_backend_is_refused_before_any_run(self):
+        (self.repo / 'a.py').write_text('x = 9\n')
+        env = self.agent_env(self.fake_bin('claude'), CLAUDECODE='1')
+        code, out, _ = helper('review', '--repo', str(self.repo), env=env)
+        self.assertEqual((code, out['status']), (2, 'refused'))
+        self.assertIn("needs 'codex'", out['error'])
+        self.assertIn('--backend claude', out['error'])
+        self.assertFalse((self.tmp / 'runs').exists())
+
+    def test_last_prints_the_newest_run_without_starting_anything(self):
+        code, out, _ = helper('last', env=self.env)
+        self.assertEqual((code, out['status']), (2, 'refused'))
+        (self.repo / 'a.py').write_text('x = 10\n')
+        helper('review', '--repo', str(self.repo), '--', '--backend', str(self.model), env=self.env)
+        code, out, proc = helper('last', env=self.env)
+        self.assertEqual(code, 0, proc.stdout + proc.stderr)
+        self.assertEqual((out['kind'], out['status'], out['calls']), ('review', 'done', 1))
+
+    @unittest.skipUnless((ROOT / 'src' / 'check.py').is_file(), 'needs `ringo check` in this checkout')
+    def test_check_prints_the_receipt_and_last_finds_it(self):
+        (self.repo / 'a.py').write_text('def f(x):\n    return x + 0\n')
+        code, out, proc = helper('check', '--repo', str(self.repo), '--test', 'true', '--backend', str(self.model),
+                                 env=self.env)
+        self.assertEqual(code, 0, proc.stdout + proc.stderr)
+        self.assertEqual((out['kind'], out['verdict'], out['schema']), ('check', 'done', 'ringo.check/1'))
+        code, again, _ = helper('last', '--kind', 'check', env=self.env)
+        self.assertEqual((code, again['run']), (0, out['run']))
+        code, refused, _ = helper('check', '--repo', str(self.repo), '--', '--folder', '/tmp/x', env=self.env)
+        self.assertEqual((code, refused['status']), (2, 'refused'))
+
 
 if __name__ == '__main__':
     unittest.main()

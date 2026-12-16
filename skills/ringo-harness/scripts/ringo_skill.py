@@ -7,6 +7,8 @@ without touching the branch, index or working tree, auto-windows large diffs to 
 and prints one JSON line with the result path, call count and token usage.
 
     python3 SKILL_DIR/scripts/ringo_skill.py doctor
+    python3 SKILL_DIR/scripts/ringo_skill.py check [--repo DIR] [--test CMD] [-- RINGO CHECK ARGS]
+    python3 SKILL_DIR/scripts/ringo_skill.py last [--kind KIND]
     python3 SKILL_DIR/scripts/ringo_skill.py review [--repo DIR] [--base REF] [--description TEXT | --pr-text FILE] [--detach] [-- RINGO ARGS]
     python3 SKILL_DIR/scripts/ringo_skill.py design (--description TEXT | --brief FILE) [--detach] [-- RINGO ARGS]
     python3 SKILL_DIR/scripts/ringo_skill.py research (--description TEXT | --brief FILE) [-- RINGO ARGS]
@@ -36,7 +38,10 @@ from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 TOKEN_KEYS = ('input', 'cache_read', 'cache_write', 'output')
-DEFAULT_BACKEND = 'codex-chatgpt'
+# The review backend for each author: a model from another company than the agent that wrote the change, first
+# installed wins. RINGO_BACKEND, or --backend, overrides it.
+OTHER_VENDOR = {'claude': ('codex-chatgpt',), 'codex': ('claude',), 'unknown': ('codex-chatgpt', 'claude')}
+PROGRAMS = {'claude': 'claude', 'codex': 'codex', 'codex-chatgpt': 'codex', 'codex-search': 'codex'}
 DEFAULT_TIMEOUT = '180'
 DEFAULT_BRANCHES = ('origin/HEAD', 'origin/main', 'origin/master', 'main', 'master')
 # When changed files at head exceed this byte total and the caller did not choose a context mode, use `windowed`
@@ -47,7 +52,8 @@ WINDOWED_THRESHOLD = 48_000
 OWNED = {'review': ('--repo', '--base', '--head', '--pr-text', '--trace', '--out', '--input', '--summary-format'),
          'design': ('--input', '--trace', '--out', '--summary-format'),
          'research': ('--input', '--trace', '--out'),
-         'work': ('--spec', '--out', '--summary-format')}
+         'work': ('--spec', '--out', '--summary-format'),
+         'check': ('--repo', '--folder', '--receipt', '--last', '--reviewer')}
 # Git must never fetch (partial clones fetch missing objects lazily) or refresh the real index (`git status` may).
 GIT_ENV = {'GIT_NO_LAZY_FETCH': '1', 'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0'}
 # Where each agent looks for user skills. ~/.agents/skills is the cross-tool folder: Codex, the Antigravity app
@@ -151,17 +157,75 @@ def new_run(kind, *roots):
     return run
 
 
+def author():
+    """The agent running this helper, from the variables each CLI sets for the commands it runs."""
+    if os.environ.get('CLAUDECODE'):
+        return 'claude'
+    if any(os.environ.get(k) for k in ('CODEX_SANDBOX', 'CODEX_SANDBOX_NETWORK_DISABLED', 'CODEX_THREAD_ID')):
+        return 'codex'
+    return 'unknown'
+
+
+def vendor_of(backend):
+    name = (backend or '').split('@', 1)[0]
+    if name == 'claude' or name.startswith('claude:'):
+        return 'claude'
+    if name in PROGRAMS or name.startswith('codex:'):
+        return 'codex'
+    return 'unknown'
+
+
+def program_of(backend):
+    """The program a backend runs: a preset's CLI, ollama, or the first word of a command."""
+    name = backend.split('@', 1)[0]
+    if name in PROGRAMS:
+        return PROGRAMS[name]
+    if name.startswith('ollama:'):
+        return 'ollama'
+    command = backend.split(':', 1)[1] if name.startswith(('claude:', 'codex:')) else backend
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    return words[0] if words else None
+
+
+def default_backend():
+    """(backend, why): RINGO_BACKEND, else the first installed backend from another vendor than the author, else
+    the first choice (which preflight then refuses with the fix)."""
+    if os.environ.get('RINGO_BACKEND'):
+        return os.environ['RINGO_BACKEND'], 'RINGO_BACKEND'
+    who = author()
+    choices = OTHER_VENDOR[who]
+    for backend in choices:
+        if shutil.which(PROGRAMS[backend]):
+            return backend, f'another vendor than the author ({who})'
+    return choices[0], f'no backend from another vendor than {who} is installed'
+
+
+def preflight(backend):
+    """Refuse before any work when the backend's program is not installed, naming what is."""
+    program = program_of(backend) if backend else None
+    if program and shutil.which(program):
+        return
+    installed = [b for b in ('codex-chatgpt', 'claude') if shutil.which(PROGRAMS[b])]
+    raise Fail(f'the backend {backend!r} needs {program!r}, which is not installed. Install and sign in to it '
+               f'(`ringo setup`), or pass --backend ' + (' or '.join(installed) if installed else
+                                                         '(no claude or codex is installed)'))
+
+
 def refuse_inside_ringo(command):
     """The hard stops, by presence of the variable: a pipeline call never runs Ringo; an agent inside the Ringo
-    shell may run review, design, wait and learning-loop commands only."""
+    shell may run review, design, check, wait, last and the learning-loop commands only."""
     if command == 'doctor':
         return
     if 'RINGO_PIPELINE_CHILD' in os.environ:
         raise Fail('RINGO_PIPELINE_CHILD is set: this is a call inside a Ringo pipeline, which must not start Ringo. '
                    'Do the task directly.')
-    if 'RINGO_CHILD' in os.environ and command not in ('review', 'design', 'wait', 'verdict', 'note', 'learn'):
-        raise Fail('RINGO_CHILD is set: inside the Ringo shell an agent may run review, design, wait and the '
-                   'learning-loop commands only')
+    if 'RINGO_CHILD' in os.environ and command not in ('review', 'design', 'check', 'wait', 'last', 'verdict',
+                                                         'note', 'learn'):
+        raise Fail('RINGO_CHILD is set: inside the Ringo shell an agent may run review, design, check, wait, last '
+                   'and the learning-loop commands only')
 
 
 def refuse_owned(command, extra):
@@ -491,6 +555,14 @@ def run_records():
                 meta = json.loads((run / 'run.json').read_text(encoding='utf-8'))
             except ValueError:
                 continue
+            if meta.get('kind') == 'check':
+                try:
+                    receipt = json.loads((run / 'receipt.json').read_text(encoding='utf-8'))
+                    status = 'failed' if receipt.get('verdict') == 'blocked' else 'done'
+                except (OSError, ValueError):
+                    status = 'no state'
+                yield run, meta, status
+                continue
             state = run / ('work' if meta.get('kind') == 'work' else 'trace') / 'state.json'
             try:
                 status = json.loads(state.read_text(encoding='utf-8')).get('status')
@@ -662,8 +734,9 @@ def launch(run, kind, argv, meta, detach):
 
 def with_defaults(args, extra, *, context_mode=None):
     """The skill's defaults go first, so a value the agent passes after `--` (in any spelling argparse accepts)
-    comes later and wins."""
-    backend = getattr(args, 'backend', None) or os.environ.get('RINGO_BACKEND') or DEFAULT_BACKEND
+    comes later and wins. The backend defaults to RINGO_BACKEND, else an installed one from another vendor than
+    the agent running this."""
+    backend = getattr(args, 'backend', None) or default_backend()[0]
     defaults = ['--backend', backend, '--timeout', DEFAULT_TIMEOUT, '--progress', 'never']
     if context_mode:
         defaults += ['--context-mode', context_mode]
@@ -703,6 +776,7 @@ def cmd_review(args, extra):
         raise Fail('pass either --description or --pr-text, not both')
     repo, base, head, snap, why = change(args)
     rkey, rident = repo_key(repo)
+    preflight(flag_value(with_defaults(args, extra), '--backend'))
     run = new_run('review', repo, checkout())
     if args.pr_text:
         pr = brief_file(args.pr_text, 'change description')
@@ -719,11 +793,13 @@ def cmd_review(args, extra):
     meta = {'result': str(run / 'review.md'), 'trace': str(run / 'trace'), 'repo': str(repo),
             'repo_key': rkey, 'repo_ident': rident, 'base': base, 'base_from': why, 'head': head,
             'snapshot': snap, 'backend': flag_value(argv, '--backend'),
-            'context_mode': flag_value(argv, '--context-mode'), 'memory_lines': memory_lines}
+            'context_mode': flag_value(argv, '--context-mode'), 'author': author(),
+            'reviewer_vendor': vendor_of(flag_value(argv, '--backend')), 'memory_lines': memory_lines}
     return launch(run, 'review', argv, meta, args.detach)
 
 
 def cmd_design(args, extra):
+    preflight(flag_value(with_defaults(args, extra), '--backend'))
     run = new_run('design', checkout(), Path.cwd())
     brief = resolve_input_text(args, run, 'brief.md', 'design brief')
     argv = ['--input', str(brief), '--trace', str(run / 'trace'), '--out', str(run / 'proposal.md'),
@@ -736,7 +812,7 @@ def cmd_design(args, extra):
 def cmd_research(args, extra):
     run = new_run('research', checkout(), Path.cwd())
     brief = resolve_input_text(args, run, 'brief.md', 'research brief')
-    backend = args.backend or os.environ.get('RINGO_BACKEND') or DEFAULT_BACKEND
+    backend = args.backend or os.environ.get('RINGO_BACKEND') or 'codex-chatgpt'  # research's write call
     argv = ['--input', str(brief), '--trace', str(run / 'trace'), '--out', str(run / 'report.md'),
             '--backend', backend, *extra]
     meta = {'result': str(run / 'report.md'), 'trace': str(run / 'trace'),
@@ -807,6 +883,59 @@ def cmd_wait(args, _extra):
         return 3
     emit(result(run, proc.returncode))
     return proc.returncode
+
+
+def cmd_check(args, extra):
+    """`ringo check` from the skill: the project's checks, then a review by another vendor than the author, then
+    one receipt. The receipt is the result line; its verdict is decided in code."""
+    ringo = checkout()
+    if not (ringo / 'src' / 'check.py').is_file():
+        raise Fail(f'the Ringo checkout at {ringo} has no `ringo check` yet: update it (git pull) first')
+    repo = Path(git(Path(args.repo).resolve(), 'rev-parse', '--show-toplevel')).resolve()
+    run = new_run('check', repo, ringo)
+    argv = ['--repo', str(repo), '--folder', str(run / 'check'), '--receipt', str(run / 'receipt.json')]
+    for command in args.test:
+        argv += ['--test', command]
+    if args.backend:
+        argv += ['--reviewer', args.backend]
+    command = [sys.executable, str(ringo / 'ringo.py'), 'check', *argv, *extra]
+    meta = {'kind': 'check', 'run': str(run), 'command': shlex.join(command), 'result': str(run / 'receipt.json'),
+            'trace': str(run / 'check'), 'repo': str(repo)}
+    (run / 'run.json').write_text(json.dumps(meta, indent=1) + '\n', encoding='utf-8')
+    with open(run / 'ringo.log', 'w', encoding='utf-8') as log:
+        code = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log,
+                              text=True).returncode
+    return emit_receipt(run, code)
+
+
+CHECK_EXIT = {'done': 0, 'not_done': 1, 'needs_attention': 1, 'unverified': 1, 'blocked': 2}
+
+
+def emit_receipt(run, code=None):
+    try:
+        receipt = json.loads((run / 'receipt.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        emit({'status': 'failed', 'kind': 'check', 'run': str(run), 'exit_code': code,
+              'log_tail': tail(run / 'ringo.log')})
+        return 2
+    emit({'kind': 'check', 'run': str(run), **receipt})
+    return CHECK_EXIT.get(receipt.get('verdict'), 2)
+
+
+def cmd_last(args, _extra):
+    """The newest run's result line, without starting anything: a check's receipt, or a run's result (waiting at
+    most --timeout seconds if it is still running; exit 3 means it still is)."""
+    runs = [run for run in sorted(runs_root().glob('*-*-*')) if (run / 'run.json').is_file()] \
+        if runs_root().is_dir() else []
+    if args.kind:
+        runs = [run for run in runs
+                if json.loads((run / 'run.json').read_text(encoding='utf-8')).get('kind') == args.kind]
+    if not runs:
+        raise Fail(f'no runs under {runs_root()}' + (f' of kind {args.kind}' if args.kind else ''))
+    run = runs[-1]
+    if json.loads((run / 'run.json').read_text(encoding='utf-8')).get('kind') == 'check':
+        return emit_receipt(run)
+    return cmd_wait(argparse.Namespace(run=str(run), timeout=args.timeout), _extra)
 
 
 # ---------------------------------------------------------------- setup
@@ -886,11 +1015,14 @@ def cmd_doctor(args, _extra):
     except Fail as exc:
         checks['checkout'] = {'ok': False, 'error': str(exc)}
     checks['backends'] = {cli: shutil.which(cli) for cli in ('codex', 'claude', 'ollama')}
+    backend, why = default_backend()
+    checks['default_backend'] = {'backend': backend, 'why': why, 'author': author(),
+                                 'ok': bool(program_of(backend) and shutil.which(program_of(backend)))}
     checks['inside_ringo'] = {name: name in os.environ for name in ('RINGO_CHILD', 'RINGO_PIPELINE_CHILD')}
     home = Path(args.home or Path.home()).expanduser()
     checks['installed'] = {name: link_status(link)[0] for name, link, _ in targets(home)}
     checks['runs'] = str(runs_root())
-    ok = checks['python']['ok'] and checks['git']['ok'] and checks['checkout']['ok']
+    ok = checks['python']['ok'] and checks['git']['ok'] and checks['checkout']['ok'] and checks['default_backend']['ok']
     emit({'ok': ok, **checks})
     return 0 if ok else 1
 
@@ -909,7 +1041,8 @@ def main(argv=None):
     p.add_argument('--head', help='the last commit of the change (default: HEAD plus a snapshot of uncommitted work)')
     p.add_argument('--description', help='short inline change description (avoids a separate file-write turn)')
     p.add_argument('--pr-text', help='a file describing the change (default: generated from commit subjects)')
-    p.add_argument('--backend', help=f'Ringo backend (default: RINGO_BACKEND or {DEFAULT_BACKEND})')
+    p.add_argument('--backend', help='Ringo backend (default: RINGO_BACKEND, else an installed one from another vendor '
+                                     'than the agent running this: codex-chatgpt for Claude, claude for Codex)')
     p.add_argument('--context-mode', choices=('auto', 'full', 'windowed', 'structured'),
                    help='override review context mode (default: windowed over 48 KB of changed files, else auto)')
     p.add_argument('--detach', action='store_true', help='start in the background; then run `wait RUN`')
@@ -933,6 +1066,16 @@ def main(argv=None):
     p.add_argument('--spec', required=True)
     p.add_argument('--detach', action='store_true')
     p.set_defaults(func=cmd_work)
+    p = sub.add_parser('check', help="is the change done? the project's checks, another vendor's review, one receipt")
+    p.add_argument('--repo', default='.', help='the repository (default: the current folder)')
+    p.add_argument('--test', action='append', default=[], metavar='COMMAND',
+                   help='a check command (repeatable), added to the repository\'s .ringo/checks.json')
+    p.add_argument('--backend', help='the reviewer (default: an installed one from another vendor than the author)')
+    p.set_defaults(func=cmd_check)
+    p = sub.add_parser('last', help='print the newest run\'s result line or receipt; starts nothing')
+    p.add_argument('--kind', choices=('check', 'review', 'design', 'research', 'work'))
+    p.add_argument('--timeout', type=float, default=1)
+    p.set_defaults(func=cmd_last)
     p = sub.add_parser('wait', help='block until a detached run finishes, then print its result line')
     p.add_argument('run')
     p.add_argument('--timeout', type=float, default=540)
