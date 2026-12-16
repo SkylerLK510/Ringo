@@ -5048,11 +5048,8 @@ impl Session {
     /// Retires idle warm agent subprocesses whose TTL has elapsed, freeing memory proactively
     /// while the shell sits idle.
     fn reap_idle_warm(&mut self) {
-        for agent in self.warm.reap_idle() {
-            self.record_diagnostic(
-                "warm",
-                format!("retired idle warm {} process to free memory", agent.name()),
-            );
+        for (_, why) in self.warm.reap_idle() {
+            self.record_diagnostic("warm", why);
         }
     }
 

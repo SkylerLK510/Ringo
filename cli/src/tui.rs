@@ -6418,8 +6418,7 @@ pub fn run(start: Start) -> ExitCode {
             || app.doctor_job.is_some()
             || app.releasing.is_some()
             || app.quota.is_some()
-            || updating
-            || app.pending.is_none();
+            || updating;
         let mood_deadline = app.ended_at.map(|(_, at)| at + MOOD).filter(|&deadline| deadline > now);
         let wait = next_poll_wait(
             now,
