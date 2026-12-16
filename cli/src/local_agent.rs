@@ -335,6 +335,7 @@ pub fn run_worker_with(
     let mut total_out: u64 = 0;
     let mut last_context: u64 = 0;
     let mut final_reply = String::new();
+    let mut nudged_unknown_tool = false;
 
     for round in 0..MAX_TOOL_ROUNDS {
         let _ = emit(
@@ -424,6 +425,22 @@ pub fn run_worker_with(
         }
 
         if tool_calls.is_empty() {
+            // Small models often "call" a function they just read (`{"name": "merge", ...}`) or give the
+            // answer in that shape. That is not an answer: say once that it is not a tool and ask again.
+            if !nudged_unknown_tool
+                && round + 1 < MAX_TOOL_ROUNDS
+                && let Some(name) = unknown_tool_call_name(&content)
+            {
+                nudged_unknown_tool = true;
+                messages.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "`{name}` is not a tool you can call. Work out the answer yourself from what you have \
+                         read, and reply with the answer in the format the question asked for."
+                    )
+                }));
+                continue;
+            }
             final_reply = content;
             if !final_reply.is_empty() {
                 let _ = emit(out, &json!({"type": "reply", "text": final_reply}));
@@ -707,6 +724,34 @@ fn extract_content_tool_calls(content: &str, round: usize) -> Vec<Value> {
     out
 }
 
+/// The name in a reply that is only a call-shaped JSON object (`{"name": ..}` with at most `arguments` or
+/// `parameters` beside it) naming something that is not one of the worker's tools.
+fn unknown_tool_call_name(content: &str) -> Option<String> {
+    let mut s = content.trim();
+    if s.starts_with("```") {
+        s = s.split_once('\n').map(|(_, rest)| rest).unwrap_or("").trim();
+        s = s.strip_suffix("```").unwrap_or(s).trim();
+    }
+    let Value::Object(obj) = serde_json::from_str::<Value>(s).ok()? else {
+        return None;
+    };
+    if !obj
+        .keys()
+        .all(|k| matches!(k.as_str(), "name" | "arguments" | "parameters"))
+    {
+        return None;
+    }
+    let name = obj.get("name")?.as_str()?;
+    (!LOCAL_TOOL_NAMES.contains(&name)).then(|| name.to_string())
+}
+
+/// Bytes of a `read_file` result shown to the model as-is: a quarter of the context window at about three
+/// bytes a token. A file the model asked to read that fits is worth more whole than as a folded stub that a
+/// small model will not hydrate; larger files still fold.
+fn read_inline_budget(window_tokens: u64) -> usize {
+    usize::try_from(window_tokens.saturating_mul(3) / 4).unwrap_or(usize::MAX)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_local_tool(
     name: &str,
@@ -735,6 +780,9 @@ fn execute_local_tool(
                 Ok(raw) => {
                     let _ = ledger.track_file(cfg.turn_number.max(1), rel, Some(&cfg.cwd));
                     let sliced = slice_if_requested(&raw, args["start_line"].as_u64(), args["end_line"].as_u64());
+                    if sliced.len() <= read_inline_budget(cfg.window) {
+                        return sliced;
+                    }
                     match store.fold_tool_output("read_file", rel, &sliced) {
                         Ok(FoldedOutput::Folded { entry, stub }) => {
                             let _ = chain.record(
@@ -1127,7 +1175,8 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let big_file = dir.join("big.log");
-        let content: String = (1..=120).map(|i| format!("entry {i}: ok\n")).collect();
+        // Larger than read_inline_budget(16_384), so the read folds.
+        let content: String = (1..=1500).map(|i| format!("entry {i}: ok\n")).collect();
         fs::write(&big_file, &content).unwrap();
 
         let cfg = LocalWorkerConfig {
@@ -1220,7 +1269,7 @@ mod tests {
 
         let store = SessionEvidenceStore::open(&cfg.session_dir);
         assert_eq!(store.list_entries().len(), 1);
-        assert_eq!(store.list_entries()[0].lines, 120);
+        assert_eq!(store.list_entries()[0].lines, 1500);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1304,6 +1353,21 @@ mod tests {
         assert!(extract_content_tool_calls("```json\n[[\"a\", 1, 2]]\n```", 0).is_empty());
 
         // Regular prose or unknown tool names must not be treated as tool calls.
+        assert_eq!(
+            unknown_tool_call_name(r#"{"name": "merge", "arguments": {"base": {}}}"#).as_deref(),
+            Some("merge")
+        );
+        assert_eq!(
+            unknown_tool_call_name("```json\n{\"name\": \"mean\"}\n```").as_deref(),
+            Some("mean")
+        );
+        assert_eq!(
+            unknown_tool_call_name(r#"{"name": "read_file", "arguments": {}}"#),
+            None
+        );
+        assert_eq!(unknown_tool_call_name(r#"{"name": "Ada", "age": 36}"#), None);
+        assert_eq!(unknown_tool_call_name("[1, 2]"), None);
+        assert_eq!(read_inline_budget(16_384), 12_288);
         assert!(extract_content_tool_calls("Here is the answer.", 0).is_empty());
         assert!(extract_content_tool_calls(r#"{"name": "unknown_tool", "arguments": {}}"#, 0).is_empty());
     }
