@@ -28,15 +28,27 @@ python3 -m mlx_lm.lora \
   --iters 400 --batch-size 2 --lora-layers 16
 ```
 
-## 4. Weight-Space Composition (TIES-Merging + Task Negation)
-Combine domain coding ($\tau_{\text{code}}$), compaction ($\tau_{\text{compact}}$), and optional failure negation ($-\tau_{\text{fail}}$) in LoRA adapter space (~80 MB per adapter):
+## 4. Weight-Space Composition (Task Arithmetic + Task Negation)
+Combine domain coding ($\tau_{\text{code}}$), compaction ($\tau_{\text{compact}}$), and optional failure negation ($-\tau_{\text{fail}}$) in LoRA adapter space. Requires `pip install numpy safetensors`.
+
 ```bash
-python3 scripts/ringo_coder/weight_space_merge.py \
-  --adapter ./adapters/code/adapters.safetensors:0.7 \
-  --adapter ./adapters/compact/adapters.safetensors:0.8 \
-  --adapter ./adapters/fail/adapters.safetensors:-0.2 \
-  --method ties --density 0.2 \
-  --out ./adapters/ringo-coder-merged/adapters.safetensors
+python3 scripts/ringo_coder/weight_space_merge.py linear \
+  --adapter ./adapters/code:0.7 \
+  --adapter ./adapters/compact:0.8 \
+  --adapter ./adapters/fail:-0.2 \
+  --out ./adapters/ringo-coder-merged
+```
+
+Each `--adapter` is an `mlx_lm.lora` output directory (`adapter_config.json` + `adapters.safetensors`) with a finite signed weight. The merger concatenates the LoRA factors, so the result's update is exactly `sum_i w_i * s_i * A_i @ B_i` (output rank is the sum of input ranks, scale 1). Weighting `A` and `B` separately is wrong: it multiplies the update by `w^2` (so `-1` adds instead of subtracting) and adds cross terms between adapters.
+
+Every input must name the same base model: put `"base_identity": "sha256:<64 hex>"` in its `adapter_config.json` or in an `adapter_manifest.json` beside it (for example the Ollama/MLX manifest digest of the exact base checkpoint). The output directory must not exist; it is published atomically together with `merge_provenance.json` (input and output SHA-256s, weights, ranks, scales).
+
+TIES-Merging needs the dense update `A @ B`, which no longer fits the LoRA format, so `ties` is a bounded reference for one target module that prints that dense update as JSON (at most 16 inputs, 1 MiB per input file, 4,096 entries):
+
+```bash
+python3 scripts/ringo_coder/weight_space_merge.py ties \
+  --adapter ./adapters/code:1 --adapter ./adapters/compact:1 \
+  --target model.layers.7.self_attn.q_proj --density 0.2
 ```
 
 ## 5. Serve Directly into Ringo
