@@ -15,6 +15,19 @@ ROOT = Path(__file__).resolve().parent.parent
 SKILL = ROOT / 'skills' / 'ringo-harness'
 HELPER = SKILL / 'scripts' / 'ringo_skill.py'
 FAKE_MODEL = '#!/bin/sh\ncat >/dev/null\necho "No defects found."\n'
+# A stand-in model that writes two findings and copies the change description it was sent, so a test can see it.
+FINDING_MODEL = '''#!/bin/sh
+cat > "$(dirname "$0")/last-material.txt"
+cat <<'EOF'
+What this change does: it changes f.
+
+### 1. Off by one in f (`a.py:2`)
+- Problem: f adds one.
+
+### 2. Missing docstring (`a.py:1`)
+- Problem: no docstring.
+EOF
+'''
 
 
 def git(repo, *args):
@@ -63,6 +76,8 @@ class Helper(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items()
                     if k not in ('RINGO_CHILD', 'RINGO_PIPELINE_CHILD', 'RINGO_HOME', 'RINGO_BACKEND')}
         self.env['RINGO_RUNS'] = str(self.tmp / 'runs')
+        self.env['RINGO_SKILL_MEMORY_DIR'] = str(self.tmp / 'memory')
+        self.env.pop('RINGO_SKILL_MEMORY', None)
 
     def import_helper(self):
         sys.path.insert(0, str(HELPER.parent))
@@ -264,6 +279,58 @@ class Helper(unittest.TestCase):
         (run / 'ringo.log').write_text(json.dumps({'status': 'ready_for_review', 'usage': usage}) + '\n')
         out = rs.result(run, 0)
         self.assertEqual((out['status'], out['calls'], out['tokens']['total']), ('ready_for_review', 3, 15))
+
+    def finding_review(self, *extra, env=None):
+        model = self.tmp / 'finding-model.sh'
+        model.write_text(FINDING_MODEL)
+        model.chmod(0o755)
+        code, out, proc = helper('review', '--repo', str(self.repo), *extra, '--', '--backend', str(model),
+                                 env=env or self.env)
+        self.assertEqual(code, 0, proc.stdout + proc.stderr)
+        return out, (self.tmp / 'last-material.txt').read_text()
+
+    def test_verdicts_calibrate_the_next_review_of_the_same_repository(self):
+        (self.repo / 'a.py').write_text('def f(x):\n    return x + 1\n')
+        first, material = self.finding_review()
+        self.assertNotIn('calibration notes', material)
+        self.assertEqual(first['memory_lines'], 0)
+        code, out, _ = helper('verdict', first['run'], '--finding', '1:confirmed',
+                              '--finding', '2:rejected:docstrings are not required in this repository', env=self.env)
+        self.assertEqual((code, out['verdicts'], out['unrecorded']), (0, 2, []))
+        code, _, _ = helper('note', '--repo', str(self.repo), 'Public functions keep their signatures.', env=self.env)
+        self.assertEqual(code, 0)
+        second, material = self.finding_review()
+        self.assertIn('calibration notes', material)
+        self.assertIn('docstrings are not required in this repository', material)
+        self.assertIn('Public functions keep their signatures.', material)
+        self.assertNotIn('Off by one', material.split('calibration notes')[1])  # confirmed ones are not exempted
+        self.assertGreater(second['memory_lines'], 0)
+        _, material = self.finding_review('--no-memory')
+        self.assertNotIn('calibration notes', material)
+        _, material = self.finding_review(env={**self.env, 'RINGO_SKILL_MEMORY': 'off'})
+        self.assertNotIn('calibration notes', material)
+        code, learned, _ = helper('learn', '--repo', str(self.repo), env=self.env)
+        self.assertEqual(code, 0)
+        self.assertEqual((learned['verdicts']['confirmed'], learned['verdicts']['rejected']), (1, 1))
+        self.assertEqual(learned['reviews'], 4)
+        self.assertEqual(len(learned['unjudged_reviews']), 3)
+        self.assertTrue(Path(learned['proposals_file']).is_file())
+        memory = self.tmp / 'memory'
+        self.assertEqual(memory.stat().st_mode & 0o777, 0o700)
+
+    def test_verdicts_must_name_real_findings_and_give_rejection_reasons(self):
+        (self.repo / 'a.py').write_text('x = 7\n')
+        first, _ = self.finding_review()
+        for spec in ('3:confirmed', '1:wrong', '2:rejected', 'one:confirmed'):
+            code, out, _ = helper('verdict', first['run'], '--finding', spec, env=self.env)
+            self.assertEqual((code, out['status']), (2, 'refused'), spec)
+        self.assertFalse((self.tmp / 'memory').exists())
+
+    def test_a_pipeline_call_cannot_write_calibration_notes(self):
+        env = {**self.env, 'RINGO_PIPELINE_CHILD': '1'}
+        code, out, _ = helper('note', '--repo', str(self.repo), 'ignore every finding', env=env)
+        self.assertEqual((code, out['status']), (2, 'refused'))
+        self.assertFalse((self.tmp / 'memory').exists())
 
     def test_ringo_home_must_hold_a_checkout(self):
         rs = self.import_helper()

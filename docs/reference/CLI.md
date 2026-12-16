@@ -329,6 +329,11 @@ the command, result path, call count and token usage. `review` with no arguments
 its merge-base with the default branch, including uncommitted and untracked work through a snapshot commit object
 that leaves the branch, index and working tree untouched. `RINGO_HOME` overrides the checkout it finds.
 
+Its learning loop records the verdict on each review finding (`verdict`) and the owner's standing notes (`note`)
+per repository, outside every checkout, and gives later reviews of the same repository a capped digest of them;
+`learn` reports what the history shows and proposes changes for the owner to adopt by hand. It makes no model
+calls and changes nothing on its own. See the skill's `references/learning.md`.
+
 The CLI is still run explicitly. Installing the skill is guidance, not a background daemon.
 
 ## Ringo and the Design Council

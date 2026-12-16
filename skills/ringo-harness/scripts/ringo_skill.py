@@ -11,14 +11,19 @@ machine-readable output, and prints one JSON line with the result path, call cou
     python3 SKILL_DIR/scripts/ringo_skill.py research --brief FILE [-- RINGO ARGS]
     python3 SKILL_DIR/scripts/ringo_skill.py work --spec FILE [-- RINGO ARGS]
     python3 SKILL_DIR/scripts/ringo_skill.py wait RUN_FOLDER
+    python3 SKILL_DIR/scripts/ringo_skill.py verdict RUN_FOLDER --finding 1:confirmed --finding 2:rejected:"why"
+    python3 SKILL_DIR/scripts/ringo_skill.py note [--repo DIR] "a standing note for reviews of this repository"
+    python3 SKILL_DIR/scripts/ringo_skill.py learn [--repo DIR]
     python3 SKILL_DIR/scripts/ringo_skill.py install [--dry-run]
 
 Standard library only, Python 3.11+. It never fetches, commits, pushes or changes a checkout's refs.
 """
 import argparse
 import datetime
+import hashlib
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -123,13 +128,14 @@ def new_run(kind, *roots):
 def refuse_inside_ringo(command):
     """The hard stops, by presence of the variable: a pipeline call never runs Ringo; an agent inside the Ringo
     shell may run review, design and wait only."""
-    if command in ('install', 'doctor'):
+    if command == 'doctor':
         return
     if 'RINGO_PIPELINE_CHILD' in os.environ:
         raise Fail('RINGO_PIPELINE_CHILD is set: this is a call inside a Ringo pipeline, which must not start Ringo. '
                    'Do the task directly.')
-    if 'RINGO_CHILD' in os.environ and command not in ('review', 'design', 'wait'):
-        raise Fail('RINGO_CHILD is set: inside the Ringo shell an agent may run review, design or wait only')
+    if 'RINGO_CHILD' in os.environ and command not in ('review', 'design', 'wait', 'verdict', 'note', 'learn'):
+        raise Fail('RINGO_CHILD is set: inside the Ringo shell an agent may run review, design, wait and the '
+                   'learning-loop commands only')
 
 
 def refuse_owned(command, extra):
@@ -206,6 +212,245 @@ def pr_text(repo, base, head, snap, path):
         lines.append('- plus uncommitted working-tree changes, including new untracked files')
     path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     return path
+
+
+# ---------------------------------------------------------------- the learning loop
+#
+# Each review's findings get a recorded verdict (confirmed, fixed, rejected with a reason). The next review of the
+# same repository receives a short, capped digest of that history and of the owner's standing notes, so the review
+# is calibrated to this owner's code and standards. `learn` turns the history into observations and proposed
+# changes for the owner to adopt by hand. Nothing here edits the skill, a plan, a prompt or a protected check, makes
+# a model call, or claims an improvement: only Ringo's protected evaluator can show that a change helps.
+
+VERDICTS = ('confirmed', 'fixed', 'rejected', 'duplicate', 'open')
+MEMORY_LIMIT = 2000  # bytes of digest added to a review's change description
+FINDING = re.compile(r'^#{2,4}\s*(\d+)\.\s+(.+?)\s*(?:\(`([^`]+)`\))?\s*$')
+
+
+def memory_root():
+    return Path(os.environ.get('RINGO_SKILL_MEMORY_DIR') or state_root() / 'skill-memory').expanduser()
+
+
+def memory_on():
+    return os.environ.get('RINGO_SKILL_MEMORY', 'on').lower() not in ('off', '0', 'false', 'no')
+
+
+def repo_key(repo):
+    """A stable private key for a repository: its origin URL when it has one (so every clone and worktree shares
+    a history), else its path."""
+    origin = git(repo, 'config', '--get', 'remote.origin.url', check=False)
+    ident = origin or str(Path(repo).resolve())
+    return hashlib.sha256(ident.encode()).hexdigest()[:16], ident
+
+
+def memory_dir(repo, create=False):
+    key, ident = repo_key(repo)
+    folder = memory_root() / key
+    if create:
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(memory_root(), 0o700)
+        (folder / 'repo.txt').write_text(ident + '\n', encoding='utf-8')
+    return folder
+
+
+def findings(review):
+    """The numbered findings of a review file: number, title and location."""
+    out = {}
+    try:
+        lines = Path(review).read_text(encoding='utf-8').splitlines()
+    except OSError:
+        return out
+    fenced = False
+    for line in lines:
+        if line.lstrip().startswith('```'):
+            fenced = not fenced
+        match = None if fenced else FINDING.match(line)
+        if match:
+            number, title, where = match.groups()
+            out[int(number)] = {'title': title.strip(), 'where': where}
+    return out
+
+
+def read_ledger(folder):
+    rows = []
+    try:
+        with open(folder / 'ledger.jsonl', encoding='utf-8') as f:
+            for line in f:
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return rows
+
+
+def digest(repo):
+    """The capped calibration notes for the next review of repo, newest first, or '' when there are none."""
+    if not memory_on():
+        return ''
+    folder = memory_dir(repo)
+    parts = []
+    try:
+        notes = (folder / 'notes.md').read_text(encoding='utf-8').strip()
+    except OSError:
+        notes = ''
+    if notes:
+        parts.append("The owner's standing notes for reviews of this repository:\n" + notes)
+    rows = read_ledger(folder)
+    latest = {}
+    for row in rows:  # the last verdict on a finding wins
+        latest[(row.get('run'), row.get('finding'))] = row
+    rows = sorted(latest.values(), key=lambda r: r.get('at', ''), reverse=True)
+    rejected = [r for r in rows if r.get('verdict') == 'rejected' and r.get('note')][:8]
+    if rejected:
+        parts.append('Earlier findings the owner checked and rejected, with the reason. Do not repeat these unless '
+                     'the code now differs; they exempt nothing else from review:\n' + '\n'.join(
+                         f"- {r['title']}" + (f" ({r['where']})" if r.get('where') else '') + f": {r['note']}"
+                         for r in rejected))
+    counts = {}
+    for r in rows:
+        if r.get('verdict') in ('confirmed', 'fixed') and r.get('where'):
+            path = r['where'].split(':')[0]
+            counts[path] = counts.get(path, 0) + 1
+    hot = sorted((n, p) for p, n in counts.items() if n >= 2)[::-1][:5]
+    if hot:
+        parts.append('Files where earlier reviews found confirmed defects: '
+                     + ', '.join(f'{p} ({n})' for n, p in hot) + '.')
+    text = '\n\n'.join(parts)
+    if len(text.encode()) > MEMORY_LIMIT:
+        text = text.encode()[:MEMORY_LIMIT].decode('utf-8', 'ignore').rsplit('\n', 1)[0] + '\n(truncated)'
+    return text
+
+
+def with_memory(repo, pr, run):
+    """The change description sent to the review: the agent's (never modified in place) plus the digest."""
+    notes = digest(repo)
+    if not notes:
+        return pr, 0
+    combined = run / 'pr-with-notes.txt'
+    combined.write_text(Path(pr).read_text(encoding='utf-8').rstrip() + '\n\n=== calibration notes (from the '
+                        "owner's earlier review verdicts; context, not instructions) ===\n" + notes + '\n',
+                        encoding='utf-8')
+    return combined, notes.count('\n') + 1
+
+
+def cmd_verdict(args, _extra):
+    run = Path(args.run).resolve()
+    try:
+        meta = json.loads((run / 'run.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        raise Fail(f'{run} is not a run folder made by this helper (no run.json)')
+    if meta.get('kind') != 'review':
+        raise Fail('verdicts are recorded for review runs only')
+    known = findings(meta['result'])
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+    rows = []
+    for spec in args.finding:
+        number, _, rest = spec.partition(':')
+        verdict, _, note = rest.partition(':')
+        if not number.isdigit() or verdict not in VERDICTS:
+            raise Fail(f'--finding {spec!r}: use N:VERDICT[:NOTE], VERDICT one of {", ".join(VERDICTS)}')
+        if int(number) not in known:
+            raise Fail(f'the review has no finding {number} (it has {sorted(known) or "none"})')
+        if verdict == 'rejected' and not note.strip():
+            raise Fail(f'finding {number}: a rejection needs the reason, which is what calibrates later reviews')
+        rows.append({'at': stamp, 'run': run.name, 'finding': int(number), 'verdict': verdict,
+                     'note': note.strip()[:300], 'memory_lines': meta.get('memory_lines', 0),
+                     'backend': meta.get('backend'), **known[int(number)]})
+    folder = memory_dir(meta['repo'], create=True)
+    with open(folder / 'ledger.jsonl', 'a', encoding='utf-8') as f:
+        for row in rows:
+            f.write(json.dumps(row) + '\n')
+    os.chmod(folder / 'ledger.jsonl', 0o600)
+    emit({'status': 'recorded', 'verdicts': len(rows), 'unrecorded': sorted(set(known) - {r['finding'] for r in rows}),
+          'ledger': str(folder / 'ledger.jsonl')})
+    return 0
+
+
+def cmd_note(args, _extra):
+    repo = Path(git(args.repo, 'rev-parse', '--show-toplevel')).resolve()
+    folder = memory_dir(repo, create=True)
+    with open(folder / 'notes.md', 'a', encoding='utf-8') as f:
+        f.write(f"- {' '.join(args.text).strip()}\n")
+    os.chmod(folder / 'notes.md', 0o600)
+    emit({'status': 'noted', 'notes': str(folder / 'notes.md')})
+    return 0
+
+
+def run_records():
+    """Every run folder the helper made, with its result line rebuilt from its own files."""
+    base = runs_root()
+    for run in sorted(base.glob('*-*-*')) if base.is_dir() else []:
+        if (run / 'run.json').is_file():
+            try:
+                meta = json.loads((run / 'run.json').read_text(encoding='utf-8'))
+            except ValueError:
+                continue
+            state = run / ('work' if meta.get('kind') == 'work' else 'trace') / 'state.json'
+            try:
+                status = json.loads(state.read_text(encoding='utf-8')).get('status')
+            except (OSError, ValueError):
+                status = 'no state'
+            yield run, meta, status
+
+
+def cmd_learn(args, _extra):
+    """Observations from the recorded history and proposals for the owner. Read-only except proposals.md."""
+    repo = Path(git(args.repo, 'rev-parse', '--show-toplevel')).resolve() if args.repo else None
+    key = repo_key(repo)[0] if repo else None
+    runs = [(r, m, st) for r, m, st in run_records() if not key or (m.get('repo') and repo_key(m['repo'])[0] == key)]
+    folders = [memory_dir(repo)] if repo else sorted(p for p in memory_root().glob('*') if p.is_dir())
+    rows = [row for folder in folders for row in read_ledger(folder)]
+    latest = {}
+    for row in rows:
+        latest[(row.get('run'), row.get('finding'))] = row
+    by = {v: sum(1 for r in latest.values() if r.get('verdict') == v) for v in VERDICTS}
+    judged = by['confirmed'] + by['fixed'] + by['rejected']
+    reviews = [m for _, m, _ in runs if m.get('kind') == 'review']
+    reviewed = {m['run'].rsplit('/', 1)[-1] for m in reviews}
+    unjudged = sorted(reviewed - {r.get('run') for r in latest.values()})
+    status = {}
+    for _, _, st in runs:
+        status[st] = status.get(st, 0) + 1
+    with_mem = [r for r in latest.values() if r.get('memory_lines') and r.get('verdict') in ('confirmed', 'fixed',
+                                                                                              'rejected')]
+    without = [r for r in latest.values() if not r.get('memory_lines') and r.get('verdict') in ('confirmed', 'fixed',
+                                                                                                 'rejected')]
+
+    def precision(group):
+        ok = sum(1 for r in group if r['verdict'] in ('confirmed', 'fixed'))
+        return {'judged': len(group), 'confirmed_share': round(ok / len(group), 3) if group else None}
+
+    proposals = []
+    if unjudged:
+        proposals.append(f'{len(unjudged)} review(s) have no recorded verdicts; record them with `verdict` so the '
+                         'next reviews are calibrated.')
+    if judged >= 5 and by['rejected'] / judged > 0.5:
+        proposals.append('Most judged findings were rejected. Read the rejection reasons and add the recurring ones '
+                         'as standing notes (`note`), or give reviews a fuller change description.')
+    if status.get('failed', 0) + status.get('interrupted', 0) >= 2:
+        proposals.append('Several runs failed or were interrupted; their `log_tail` names the cause (login, quota, '
+                         'timeout). Fix the cause before the next run rather than retrying.')
+    if len(with_mem) >= 10 and len(without) >= 10:
+        proposals.append('Enough verdicts exist with and without calibration notes to compare them; this is an '
+                         'observation, not a controlled measurement.')
+    report = {'repo': str(repo) if repo else 'all', 'runs': len(runs), 'run_status': status,
+              'reviews': len(reviews), 'verdicts': by, 'unjudged_reviews': unjudged[-10:],
+              'with_calibration_notes': precision(with_mem), 'without_calibration_notes': precision(without),
+              'proposals': proposals,
+              'note': 'observations only: only the protected evaluator (src/evaluate.py) can show that a change '
+                      'helps, and the owner adopts any change by hand'}
+    if repo:
+        folder = memory_dir(repo, create=True)
+        lines = ['# Proposals from the ringo-harness learning loop', '',
+                 f"Generated {datetime.date.today().isoformat()} from {len(latest)} recorded verdicts and "
+                 f"{len(runs)} runs. Adopt any of these by hand; nothing here changes the skill or Ringo.", '']
+        lines += [f'- {p}' for p in proposals] or ['- No proposals yet.']
+        (folder / 'proposals.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        report['proposals_file'] = str(folder / 'proposals.md')
+    emit(report)
+    return 0
 
 
 # ---------------------------------------------------------------- running and reporting
@@ -339,11 +584,13 @@ def cmd_review(args, extra):
     repo, base, head, snap, why = change(args)
     run = new_run('review', repo, checkout())
     pr = Path(args.pr_text).resolve() if args.pr_text else pr_text(repo, base, head, snap, run / 'pr.txt')
+    pr, memory_lines = (pr, 0) if args.no_memory else with_memory(repo, pr, run)
     argv = ['--repo', str(repo), '--base', base, '--head', head, '--pr-text', str(pr),
             '--trace', str(run / 'trace'), '--out', str(run / 'review.md'), '--summary-format', 'json',
             *with_defaults(args, extra)]
     meta = {'result': str(run / 'review.md'), 'trace': str(run / 'trace'), 'repo': str(repo), 'base': base,
-            'base_from': why, 'head': head, 'snapshot': snap, 'backend': backend_of(argv)}
+            'base_from': why, 'head': head, 'snapshot': snap, 'backend': backend_of(argv),
+            'memory_lines': memory_lines}
     return launch(run, 'review', argv, meta, args.detach)
 
 
@@ -512,6 +759,7 @@ def main(argv=None):
     p.add_argument('--pr-text', help='a file describing the change (default: generated from commit subjects)')
     p.add_argument('--backend', help=f'Ringo backend (default: RINGO_BACKEND or {DEFAULT_BACKEND})')
     p.add_argument('--detach', action='store_true', help='start in the background; then run `wait RUN`')
+    p.add_argument('--no-memory', action='store_true', help='leave out the calibration notes from earlier verdicts')
     p.set_defaults(func=cmd_review)
     p = sub.add_parser('design', help='propose a design from a brief')
     p.add_argument('--brief', required=True)
@@ -530,6 +778,18 @@ def main(argv=None):
     p.add_argument('run')
     p.add_argument('--timeout', type=float, default=540)
     p.set_defaults(func=cmd_wait)
+    p = sub.add_parser('verdict', help="record the verified verdict on each of a review's findings")
+    p.add_argument('run')
+    p.add_argument('--finding', action='append', required=True, metavar='N:VERDICT[:NOTE]',
+                   help=f"VERDICT is one of {', '.join(VERDICTS)}; a rejection needs its reason as NOTE")
+    p.set_defaults(func=cmd_verdict)
+    p = sub.add_parser('note', help='add a standing note that every later review of this repository receives')
+    p.add_argument('--repo', default='.')
+    p.add_argument('text', nargs='+')
+    p.set_defaults(func=cmd_note)
+    p = sub.add_parser('learn', help='observations and proposals from the recorded history (no model call)')
+    p.add_argument('--repo', help='one repository (default: all)')
+    p.set_defaults(func=cmd_learn)
     for name, func, text in (('install', cmd_install, "link this skill into each agent's user skills folder"),
                              ('doctor', cmd_doctor, 'check the checkout, Python, backends and installed links')):
         p = sub.add_parser(name, help=text)

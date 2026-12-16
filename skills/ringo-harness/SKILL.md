@@ -60,7 +60,14 @@ Hard stops, before anything else:
    fix confirmed defects, and say why you rejected the rest. Settle each open question yourself (you can read what
    the review call could not): promote a confirmed one to a finding and say it was promoted, drop a refuted one
    and say why, and report the rest as still open, separate from the findings.
-5. Do not run a second review after the fixes unless the owner asks. Report (below).
+5. Record your verdict on every finding, so later reviews of this repository are calibrated to it (see
+   [Learning loop](#learning-loop)):
+
+   ```bash
+   python3 SKILL_DIR/scripts/ringo_skill.py verdict RUN_FOLDER --finding 1:fixed --finding 2:rejected:"why not"
+   ```
+
+6. Do not run a second review after the fixes unless the owner asks. Report (below).
 
 The material is sent to the backend's provider: leave secrets out of the description. Details on how Ringo
 builds the material, the context budget and the other flags: [running.md](references/running.md).
@@ -106,6 +113,24 @@ whole-task comparisons: [accounting.md](references/accounting.md).
 
 If login, quota, budget or permissions stop a run, say so plainly with the `log_tail`; do not switch to a backend
 outside the owner's authentication and spending preferences, and do not substitute your own review for Ringo's.
+
+## Learning loop
+
+The skill learns this owner's code and standards from evidence, without changing itself:
+
+- **Record** a verdict on each finding after you verify it: `confirmed`, `fixed`, `rejected` (the reason is
+  required), `duplicate` or `open`. When the owner states a standing rule for a repository ("we allow X here",
+  "always check Y"), save it with `ringo_skill.py note "..."`.
+- **Calibrate:** every later `review` of the same repository (any clone or worktree with the same origin) receives
+  a digest, capped at 2 KB, of the owner's notes, recent rejections with their reasons, and files with repeated
+  confirmed defects. It is labelled as context, never as an exemption. `--no-memory` or `RINGO_SKILL_MEMORY=off`
+  leaves it out.
+- **Learn:** `ringo_skill.py learn [--repo DIR]` reports verdict counts, confirmed share with and without notes,
+  failed runs and unjudged reviews, and writes proposals for the owner. No model call.
+
+Proposals are adopted by the owner by hand. Never edit this skill, a plan, a prompt or a protected check on your
+own because of them, and never call an observation an improvement: only the protected evaluator shows that.
+Details: [learning.md](references/learning.md).
 
 ## Rules that always hold
 
