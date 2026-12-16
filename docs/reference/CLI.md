@@ -44,7 +44,11 @@ has a model from another vendor than the one that wrote the change review it, an
 ```sh
 ringo check --test "python3 -m pytest -q"     # or declare the checks once, below
 ringo check --last                            # print the newest receipt again
+ringo check --demo                            # no sign-in: a built-in change and a bundled example review
 ```
+
+`--demo` checks a small built-in repository where an agent's change passes its visible test but is wrong for
+even-length input. Its review is a fixed example reply shipped with Ringo, not a live model, and the receipt says so.
 
 Declare the checks once in `.ringo/checks.json` in the repository; `--test` adds more for one run:
 

@@ -171,6 +171,16 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(r['reviewer']['vendor'], 'claude')
         self.assertIs(r['cross_vendor'], True)
 
+    def test_the_demo_needs_no_sign_in_and_says_its_review_is_not_live(self):
+        proc = subprocess.run([sys.executable, str(ROOT / 'ringo.py'), 'check', '--demo'], capture_output=True,
+                              text=True, env=self.env, timeout=120)
+        r = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual((proc.returncode, r['verdict']), (1, 'needs_attention'))
+        self.assertTrue(r['checks'][0]['passed'])
+        self.assertIn('not a live model', r['demo'])
+        self.assertIn('even-length', r['review']['findings'][0]['title'])
+        self.assertIn('not a live model', proc.stderr)
+
     def test_shell_agents_may_run_check(self):
         env = {**self.env, 'RINGO_CHILD': '1'}
         code, r = self.run_check('--test', 'true', '--no-review', env=env)

@@ -66,7 +66,8 @@ ringo check --test "python3 -m pytest -q"
 
 Ringo runs your checks, has a model from another vendor than the author review the change, and prints one receipt:
 `done`, `not_done`, `needs_attention`, `unverified` or `blocked`, with the evidence and what the review cost. The
-verdict is decided in code, not by a model. See [checking a change](docs/reference/CLI.md#check-that-a-change-is-done).
+verdict is decided in code, not by a model. `ringo check --demo` shows a receipt with no sign-in. See
+[checking a change](docs/reference/CLI.md#check-that-a-change-is-done).
 
 ## Run a pipeline
 

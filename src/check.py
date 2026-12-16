@@ -260,6 +260,29 @@ def last(root=None):
     return receipts[-1] if receipts else None
 
 
+DEMO = Path(__file__).resolve().parent / 'check_demo'  # shipped with the runtime in src/
+DEMO_NOTE = ('demo: an agent "finished" median() and its visible test passes; the review is a fixed example reply '
+             'bundled with Ringo (src/check_demo/reply.md), not a live model. Run `ringo check` in your own '
+             'repository for a real one.')
+
+
+def demo_repo(root):
+    """A small repository where an agent's uncommitted change passes its visible test but is wrong."""
+    repo = root / 'stats'
+    repo.mkdir(parents=True)
+    git(repo, 'init', '-q')
+    (repo / 'stats.py').write_text('def median(xs):\n    raise NotImplementedError\n')
+    (repo / 'test_stats.py').write_text('import unittest\nfrom stats import median\n\n\n'
+                                        'class Median(unittest.TestCase):\n    def test_odd(self):\n'
+                                        '        self.assertEqual(median([3, 1, 2]), 2)\n')
+    env = {**os.environ, 'GIT_AUTHOR_NAME': 'demo', 'GIT_AUTHOR_EMAIL': 'demo@localhost',
+           'GIT_COMMITTER_NAME': 'demo', 'GIT_COMMITTER_EMAIL': 'demo@localhost'}
+    git(repo, 'add', '-A', env=env)
+    git(repo, 'commit', '-qm', 'median: stub and a test', env=env)
+    (repo / 'stats.py').write_text('def median(xs):\n    return sorted(xs)[len(xs) // 2]\n')
+    return repo
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='ringo check', description=__doc__.split('\n\n')[0],
@@ -283,7 +306,17 @@ def main(argv=None):
     parser.add_argument('--receipt', help='also write the receipt here')
     parser.add_argument('--folder', help='the run folder (default: a new one under ~/.local/share/ringo/checks)')
     parser.add_argument('--last', action='store_true', help='print the newest receipt and exit with its code')
+    parser.add_argument('--demo', action='store_true',
+                        help='no sign-in needed: check a small built-in change with a bundled example review')
     args = parser.parse_args(argv)
+
+    if args.demo:
+        import tempfile
+        root = Path(tempfile.mkdtemp(prefix='ringo-check-demo-'))
+        args.repo, args.test, args.author = str(demo_repo(root)), [f'{shlex.quote(sys.executable)} -m unittest -q'], 'claude'
+        args.reviewer = f"{shlex.quote(sys.executable)} {shlex.quote(str(DEMO / 'replay.py'))}"
+        args.base = args.head = None
+        args.no_review = False
 
     if args.last:
         path = last()
@@ -296,6 +329,8 @@ def main(argv=None):
 
     started = datetime.datetime.now(datetime.timezone.utc)
     receipt = {'schema': SCHEMA, 'verdict': None, 'reason': None, 'started': started.isoformat(timespec='seconds')}
+    if args.demo:
+        receipt['demo'] = DEMO_NOTE
 
     def blocked(reason, fix=None, folder=None):
         receipt.update(verdict='blocked', reason=reason, **({'fix': fix} if fix else {}))
@@ -382,7 +417,21 @@ def main(argv=None):
                          'unpriced_calls': usage.get('unpriced_calls') or 0, 'tokens': usage.get('tokens'),
                          'check_seconds': round(sum(c['seconds'] for c in results), 3)})
     receipt['finished'] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+    if args.demo:
+        print_demo(receipt)
     return emit(receipt, folder, args.receipt)
+
+
+def print_demo(receipt):
+    """The demo's receipt in words, on stderr; stdout keeps the one JSON line."""
+    lines = [f"ringo check (demo): {receipt['verdict']}: {receipt['reason']}"]
+    for c in receipt.get('checks') or []:
+        lines.append(f"  check `{c['run']}`: {'passed' if c['passed'] else 'failed'}")
+    for f in (receipt.get('review') or {}).get('findings') or []:
+        lines.append(f"  review finding {f['n']}: {f['title']}")
+    lines.append('  ' + DEMO_NOTE)
+    lines.append(f"  receipt: {receipt.get('folder')}/receipt.json")
+    print('\n'.join(lines), file=sys.stderr)
 
 
 if __name__ == '__main__':
