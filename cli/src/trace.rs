@@ -375,7 +375,10 @@ pub enum SpanKind {
     EvidenceHydrate,
     ConstraintMutate,
     CompactionDecision,
-    EpochBriefSigned,
+    /// A `<ringo_epoch_brief>` sent with its SHA-256 fingerprint. Written as `epoch_brief_signed` so chains from
+    /// before the rename still verify; it was never a signature.
+    #[serde(rename = "epoch_brief_signed")]
+    EpochBriefFingerprinted,
     TurnEnd,
 }
 
@@ -387,10 +390,10 @@ pub struct SpanTokens {
     pub context: u64,
 }
 
-/// One causal, tamper-evident execution span in `<session_dir>/spans.jsonl`.
-/// Each span hashes its canonical payload plus `prev_hash` into `span_hash` (SHA-256),
-/// forming an offline-verifiable audit chain across model calls, tool calls, Tier-0 folds,
-/// evidence hydrations, constraint mutations, and compaction receipts.
+/// One execution span in `<session_dir>/spans.jsonl`. Each span hashes its payload plus `prev_hash` into
+/// `span_hash` (SHA-256), so an edited, dropped or reordered line shows up in `TraceChain::audit`. It is an integrity
+/// check, not tamper-proofing: the hash has no key, so whoever can write the file can rebuild the chain, and lines
+/// cut from the end leave a shorter chain that still verifies.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceSpan {
     pub span_id: String,
@@ -428,7 +431,7 @@ pub struct AuditSummary {
     pub ingress_folds: usize,
     pub hydrations: usize,
     pub constraint_mutations: usize,
-    pub signed_briefs: usize,
+    pub fingerprinted_briefs: usize,
     pub raw_bytes_folded: usize,
     pub stub_bytes_sent: usize,
     pub total_input_tokens: u64,
@@ -459,29 +462,20 @@ impl AuditSummary {
     }
 }
 
-/// Append-only SHA-256 hash-chained causal span logger rooted at `<session_dir>/spans.jsonl`.
+/// Append-only SHA-256 hash-chained span logger rooted at `<session_dir>/spans.jsonl`. The shell and the local
+/// worker both append to it, so each `record` takes the chain's head from the file under an exclusive lock rather
+/// than from memory: two writers never fork the chain or reuse a span id.
 #[derive(Clone, Debug)]
 pub struct TraceChain {
     path: std::path::PathBuf,
-    next_seq: u64,
-    last_hash: String,
 }
 
 impl TraceChain {
     pub const GENESIS: &'static str = "0000000000000000000000000000000000000000000000000000000000000000";
 
     pub fn open(session_dir: &Path) -> Self {
-        let path = session_dir.join(SPANS_FILE);
-        let spans = Self::read_spans(&path);
-        let next_seq = spans.len() as u64 + 1;
-        let last_hash = spans
-            .last()
-            .map(|s| s.span_hash.clone())
-            .unwrap_or_else(|| Self::GENESIS.to_string());
         Self {
-            path,
-            next_seq,
-            last_hash,
+            path: session_dir.join(SPANS_FILE),
         }
     }
 
@@ -520,17 +514,32 @@ impl TraceChain {
         folded_bytes: Option<usize>,
         tokens: Option<SpanTokens>,
     ) -> io::Result<TraceSpan> {
+        use std::io::{Read, Seek, SeekFrom};
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
+        // Read and append together: on Windows LockFileEx needs read or write access.
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&self.path)?;
+        f.lock()?;
+        let mut raw = String::new();
+        f.seek(SeekFrom::Start(0))?;
+        f.read_to_string(&mut raw)?;
+        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        let prev_hash = lines
+            .last()
+            .and_then(|l| serde_json::from_str::<TraceSpan>(l).ok())
+            .map(|s| s.span_hash)
+            .unwrap_or_else(|| Self::GENESIS.to_string());
         let timestamp_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let span_id = format!("sp:{:04}", self.next_seq);
-        self.next_seq += 1;
         let mut span = TraceSpan {
-            span_id,
+            span_id: format!("sp:{:04}", lines.len() + 1),
             parent_span_id,
             turn_uid: turn_uid.to_string(),
             timestamp_ms,
@@ -544,25 +553,35 @@ impl TraceChain {
             raw_bytes,
             folded_bytes,
             tokens,
-            prev_hash: self.last_hash.clone(),
+            prev_hash,
             span_hash: String::new(),
         };
         span.span_hash = Self::compute_hash(&span);
-        self.last_hash = span.span_hash.clone();
-
         let mut bytes = serde_json::to_vec(&span)?;
         bytes.push(b'\n');
-        let mut f = OpenOptions::new().create(true).append(true).open(&self.path)?;
         f.write_all(&bytes)?;
+        f.unlock()?;
         Ok(span)
     }
 
     /// Verifies the entire SHA-256 hash chain and aggregates causal telemetry for `session_dir`.
     pub fn audit(session_dir: &Path) -> (AuditSummary, Vec<TraceSpan>) {
-        let spans = Self::read_spans(&session_dir.join(SPANS_FILE));
+        let raw = fs::read_to_string(session_dir.join(SPANS_FILE)).unwrap_or_default();
+        let mut spans = Vec::new();
+        let mut unreadable = None;
+        for (idx, line) in raw.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            match serde_json::from_str::<TraceSpan>(line) {
+                Ok(span) => spans.push(span),
+                // a line that no longer reads is a break in the chain, not a line to skip
+                Err(_) => {
+                    unreadable.get_or_insert(idx);
+                }
+            }
+        }
         let mut summary = AuditSummary {
             total_spans: spans.len(),
-            chain_intact: true,
+            chain_intact: unreadable.is_none(),
+            broken_at: unreadable,
             ..Default::default()
         };
         let mut expected_prev = Self::GENESIS.to_string();
@@ -570,9 +589,7 @@ impl TraceChain {
             let computed = Self::compute_hash(span);
             if span.prev_hash != expected_prev || span.span_hash != computed {
                 summary.chain_intact = false;
-                if summary.broken_at.is_none() {
-                    summary.broken_at = Some(idx);
-                }
+                summary.broken_at = Some(summary.broken_at.map_or(idx, |b| b.min(idx)));
             }
             expected_prev = span.span_hash.clone();
 
@@ -593,7 +610,7 @@ impl TraceChain {
                 }
                 SpanKind::EvidenceHydrate => summary.hydrations += 1,
                 SpanKind::ConstraintMutate => summary.constraint_mutations += 1,
-                SpanKind::EpochBriefSigned => summary.signed_briefs += 1,
+                SpanKind::EpochBriefFingerprinted => summary.fingerprinted_briefs += 1,
                 _ => {}
             }
         }
@@ -604,9 +621,9 @@ impl TraceChain {
     pub fn format_audit_report(session_dir: &Path) -> String {
         let (s, spans) = Self::audit(session_dir);
         let chain_badge = if s.chain_intact {
-            "INTACT (SHA-256 verified)"
+            "INTACT (SHA-256 chain verified; lines cut from the end would not show)"
         } else {
-            "BROKEN (tampering or truncation detected)"
+            "BROKEN (a line was edited, removed, reordered or unreadable)"
         };
         let mut out = String::new();
         out.push_str(&format!("Ringo Causal Trace Audit · {}\n", session_dir.display()));
@@ -616,8 +633,8 @@ impl TraceChain {
             s.model_calls, s.tool_calls, s.ingress_folds, s.hydrations
         ));
         out.push_str(&format!(
-            "  State & Proofs : {} constraint mutations · {} signed <ringo_epoch_brief> receipts\n",
-            s.constraint_mutations, s.signed_briefs
+            "  State          : {} owner-rule changes · {} fingerprinted <ringo_epoch_brief> handoffs\n",
+            s.constraint_mutations, s.fingerprinted_briefs
         ));
         if s.raw_bytes_folded > 0 {
             out.push_str(&format!(
@@ -651,7 +668,7 @@ impl TraceChain {
                 let rcpt = sp
                     .receipt_sha256
                     .as_deref()
-                    .map(|h| format!(" ecc={}", &h[..12.min(h.len())]))
+                    .map(|h| format!(" brief={}", head(h, 12)))
                     .unwrap_or_default();
                 let tok = sp
                     .tokens
@@ -673,12 +690,17 @@ impl TraceChain {
                     ev,
                     rcpt,
                     tok,
-                    &sp.span_hash[..10]
+                    head(&sp.span_hash, 10)
                 ));
             }
         }
         out
     }
+}
+
+/// The first `n` characters of `s`: a hand-edited span may hold a short or non-ASCII hash.
+fn head(s: &str, n: usize) -> &str {
+    s.char_indices().nth(n).map_or(s, |(i, _)| &s[..i])
 }
 
 fn append(dir: &Path, entry: &impl Serialize) -> io::Result<()> {
@@ -794,6 +816,49 @@ mod tests {
         assert!(view.contains("Thread trace & conversation coverage"));
         assert!(view.contains("1/1 recorded lane turns on this thread"));
         assert!(view.contains("manual_compact"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_writers_extend_one_chain_and_a_bad_line_never_panics_the_report() {
+        let dir = std::env::temp_dir().join(format!("ringo-chain-writers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let span = |c: &mut TraceChain, kind| {
+            c.record(
+                None,
+                "e1-#1",
+                0,
+                kind,
+                "ollama",
+                None,
+                "x",
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        // the local worker holds its chain for the whole turn while the shell appends through its own
+        let mut worker = TraceChain::open(&dir);
+        let mut shell = TraceChain::open(&dir);
+        span(&mut worker, SpanKind::TurnStart);
+        span(&mut shell, SpanKind::EpochBriefFingerprinted);
+        span(&mut worker, SpanKind::TurnEnd);
+        let (summary, spans) = TraceChain::audit(&dir);
+        assert!(summary.chain_intact, "{summary:?}");
+        let ids: Vec<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
+        assert_eq!(ids, ["sp:0001", "sp:0002", "sp:0003"]);
+
+        // a hand-edited hash and an unreadable line are reported as a broken chain, not a panic or a skipped line
+        let path = dir.join(SPANS_FILE);
+        let raw = fs::read_to_string(&path).unwrap();
+        let edited = raw.replacen(&spans[0].span_hash, "abc", 1) + "not json\n";
+        fs::write(&path, edited).unwrap();
+        let report = TraceChain::format_audit_report(&dir);
+        assert!(report.contains("BROKEN"), "{report}");
         let _ = fs::remove_dir_all(&dir);
     }
 

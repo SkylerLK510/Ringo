@@ -7,7 +7,7 @@ This directory holds the reproducible pipeline for training, merging, and servin
 ollama pull qwen2.5-coder:7b
 ollama create ringo-coder -f scripts/ringo_coder/Modelfile.ringo-coder
 ```
-Ringo's `local` agent defaults to `ringo-coder` (override via `RINGO_LOCAL_MODEL` / `RINGO_LOCAL_URL`).
+Ringo's `ollama` agent (the `local` adapter) defaults to `ringo-coder` (override via `RINGO_LOCAL_MODEL` / `RINGO_LOCAL_URL`).
 
 ## 2. Export Compaction Trajectories
 ```bash

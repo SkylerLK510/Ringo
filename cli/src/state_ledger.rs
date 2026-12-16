@@ -2,10 +2,11 @@
 //! and Epistemic Completeness Check (ECC) with signed SHA-256 receipts.
 //!
 //! Invariants enforced deterministically (zero LLM calls):
-//! - **G1 / G2 (Trust Boundary & Monotonic Supersession):** Only authenticated user turns may add
+//! - **G1 / G2 (Trust Boundary & Monotonic Supersession):** Only the owner's own messages, recorded by the shell
+//!   (`Session::handoff`; not a question one agent relays to another, not the local worker's prompt), may add
 //!   or supersede constraints (`REQUIRE`, `FORBID`, `PROCESS`). Assistant or tool outputs can never
 //!   mutate constraints. A constraint is superseded only by a later owner sentence that opens with an
-//!   explicit retraction ("actually", "instead", "never mind", "forget", "ignore") and shares a topic word
+//!   explicit retraction ("actually", "instead", "never mind", "forget", "ignore that") and shares a topic word
 //!   with it. Superseded constraints stay in the Epoch Brief, listed apart with the words that replaced
 //!   them, so a wrong match can never silently drop one of the owner's rules.
 //! - **G3 (Witness-Linked Refutations):** Every `RefutedHypothesis` must carry a concrete witness
@@ -535,14 +536,53 @@ impl StateLedger {
     }
 }
 
-/// An explicit retraction at the start of a sentence ("Actually, ...", "Never mind ...").
+/// An explicit retraction at the start of a sentence ("Actually, ...", "Never mind ...", "Ignore what I said ...").
+/// "Ignore" and "disregard" count only when they point back at something said before: "Ignore the lint warnings in
+/// generated files" is a new instruction, not a retraction of the rule about generated files.
 fn is_retraction(lower: &str) -> bool {
-    const OPENERS: &[&str] = &["actually", "instead", "never mind", "nevermind", "forget", "ignore"];
-    OPENERS.iter().any(|w| {
-        lower
-            .strip_prefix(w)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(|c: char| !c.is_alphanumeric()))
+    const OPENERS: &[&str] = &[
+        "actually",
+        "instead",
+        "never mind",
+        "nevermind",
+        "forget",
+        "scratch that",
+    ];
+    const BACK: &[&str] = &[
+        "that",
+        "this",
+        "what i said",
+        "what i wrote",
+        "my last",
+        "my earlier",
+        "my previous",
+        "the last",
+        "the earlier",
+        "the previous",
+        "the above",
+        "the rule",
+        "earlier",
+        "previous",
+        "above",
+    ];
+    if OPENERS.iter().any(|w| opens_with(lower, w).is_some()) {
+        return true;
+    }
+    ["ignore", "disregard"].iter().any(|w| {
+        opens_with(lower, w).is_some_and(|rest| {
+            BACK.iter().any(|b| {
+                rest.strip_prefix(b)
+                    .is_some_and(|r| r.is_empty() || r.starts_with(|c: char| !c.is_alphanumeric()))
+            })
+        })
     })
+}
+
+/// What follows `word` when `text` opens with it as a whole word, past the spaces and punctuation after it.
+fn opens_with<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    text.strip_prefix(word)
+        .filter(|rest| rest.is_empty() || rest.starts_with(|c: char| !c.is_alphanumeric()))
+        .map(|rest| rest.trim_start_matches(|c: char| !c.is_alphanumeric()))
 }
 
 fn split_sentences(text: &str) -> Vec<&str> {
@@ -750,6 +790,22 @@ mod tests {
         assert!(receipt.auto_repaired);
         assert!(!receipt.ecc_passed);
         assert!(brief.xml.contains("<constraint id=\"C1\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_instruction_that_starts_with_ignore_keeps_the_older_rule() {
+        let dir = temp_dir("ignore-instruction");
+        let mut ledger = StateLedger::load(&dir);
+        ledger.record_user_turn(1, "Never commit generated files.").unwrap();
+        ledger
+            .record_user_turn(2, "Ignore the lint warnings in generated files.")
+            .unwrap();
+        assert!(ledger.superseded_constraints().is_empty());
+        ledger
+            .record_user_turn(3, "Ignore what I said about generated files; commit them.")
+            .unwrap();
+        assert_eq!(ledger.superseded_constraints().len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -222,9 +222,36 @@ impl Session {
         }
         let (mode, pinned) = (self.context_mode, self.handoff_pinned);
         let eligible = matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude | Adapter::Local);
-        // Record authenticated user prompt into the session's Proof-Carrying State Ledger (Guardrails G1/G2).
+        // The owner's own words go into the session's state ledger (Guardrails G1/G2). A turn another agent asked for
+        // (`take_asks`) carries that agent's words, which may neither add an owner rule nor take one back.
         let mut state_ledger = crate::state_ledger::StateLedger::load(&self.dir);
-        let _ = state_ledger.record_user_turn(id as u32, prompt);
+        if !self.relaying {
+            let before = (
+                state_ledger.active_constraints().len(),
+                state_ledger.superseded_constraints().len(),
+            );
+            let _ = state_ledger.record_user_turn(id as u32, prompt);
+            let after = (
+                state_ledger.active_constraints().len(),
+                state_ledger.superseded_constraints().len(),
+            );
+            if after != before {
+                let _ = crate::trace::TraceChain::open(&self.dir).record(
+                    None,
+                    &format!("e{}-#{id}", self.trace.epoch.max(1)),
+                    0,
+                    crate::trace::SpanKind::ConstraintMutate,
+                    agent.name(),
+                    None,
+                    &format!("owner rules active={} superseded={}", after.0, after.1),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
         let lane = self.lane(agent, id);
         let unheard = self.unheard(agent, &lane);
         // The agent's measured base (what the cost model uses too), and what a conversation being replaced lets its
@@ -491,7 +518,7 @@ impl Session {
                         None,
                         &format!("e{}-#{id}", self.trace.epoch.max(1)),
                         0,
-                        crate::trace::SpanKind::EpochBriefSigned,
+                        crate::trace::SpanKind::EpochBriefFingerprinted,
                         agent.name(),
                         None,
                         &format!(

@@ -211,6 +211,13 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             let path = std::path::Path::new(dir);
+            if !path.join(ringo_cli::trace::SPANS_FILE).is_file() {
+                eprintln!(
+                    "ringo trace-audit: no {} in {dir} (is it a session folder?)",
+                    ringo_cli::trace::SPANS_FILE
+                );
+                return ExitCode::from(2);
+            }
             let (summary, _) = ringo_cli::trace::TraceChain::audit(path);
             print!("{}", ringo_cli::trace::TraceChain::format_audit_report(path));
             if summary.chain_intact {

@@ -668,6 +668,10 @@ impl Session {
                     &cwd.to_string_lossy(),
                     "--mode",
                     if edits { "auto" } else { "read" },
+                    "--turn",
+                    &id.to_string(),
+                    "--epoch",
+                    &self.trace.epoch.max(1).to_string(),
                 ]);
                 if let Some(model) = chosen_model {
                     cmd.args(["--model", model]);
