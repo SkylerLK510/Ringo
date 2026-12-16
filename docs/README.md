@@ -42,6 +42,7 @@ Start with a task you want to do. The references and research notes can wait unt
 | [Context compaction](architecture/CONTEXT-COMPACTION.md) | Context handling and its implementation limits |
 | [Latency measurement](architecture/LATENCY.md) | Where a shell answer's time goes, and the offline timing methodology |
 | [Terminal feedback](architecture/TERMINAL-PERFORMANCE.md) | Live status lines and throughput reporting |
+| [Idle efficiency](architecture/IDLE-EFFICIENCY.md) | CLI idle invariants, the idle benchmark script, and power budgets for a future GUI |
 | [Task engine plan](architecture/RINGO-TASK-ENGINE-PLAN.md) | Phased plan for persistent tasks, cross-agent handoff and evidence-backed completion |
 | [Task checks handoff](architecture/OPENCODE-TASK-VERIFICATION-HANDOFF.md) | Implementation brief for durable checks and reviews within a task |
 
