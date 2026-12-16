@@ -636,6 +636,11 @@ const LOCAL_TOOL_NAMES: &[&str] = &[
 /// Fallback parser for local models (e.g. Qwen2.5-Coder on Ollama) that emit JSON tool calls
 /// directly inside `message.content` (optionally wrapped in markdown fences or `<tool_call>` tags)
 /// instead of populating the structured `message.tool_calls` array.
+///
+/// Qwen2.5-Coder 7B often writes a whole plan as several JSON objects on separate lines, e.g. a
+/// `read_file` followed by a `ringo_hydrate` on a placeholder handle it has not seen yet. Only the
+/// first known call is kept: the later ones depend on results the model has not read, and it gets
+/// another round to ask again once it has.
 fn extract_content_tool_calls(content: &str, round: usize) -> Vec<Value> {
     let mut s = content.trim();
     if s.is_empty() {
@@ -643,7 +648,7 @@ fn extract_content_tool_calls(content: &str, round: usize) -> Vec<Value> {
     }
     if let Some(rest) = s.strip_prefix("<tool_call>") {
         s = rest.trim();
-        if let Some(inner) = s.strip_suffix("</tool_call>") {
+        if let Some((inner, _)) = s.split_once("</tool_call>") {
             s = inner.trim();
         }
     }
@@ -655,15 +660,23 @@ fn extract_content_tool_calls(content: &str, round: usize) -> Vec<Value> {
             s = inner.trim();
         }
     }
-    let parsed: Value = match serde_json::from_str(s) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let candidates: Vec<&Value> = match &parsed {
-        Value::Object(_) => vec![&parsed],
-        Value::Array(arr) => arr.iter().collect(),
-        _ => return Vec::new(),
-    };
+    // A stream of one or more JSON values (one object, an array, or objects on separate lines).
+    // Stop at the first value that does not parse; if none parse, this is not a tool call.
+    let mut values = Vec::new();
+    for value in serde_json::Deserializer::from_str(s).into_iter::<Value>() {
+        match value {
+            Ok(v) => values.push(v),
+            Err(_) => break,
+        }
+    }
+    let candidates: Vec<&Value> = values
+        .iter()
+        .flat_map(|v| match v {
+            Value::Object(_) => vec![v],
+            Value::Array(arr) => arr.iter().collect(),
+            _ => Vec::new(),
+        })
+        .collect();
     let mut out = Vec::new();
     for (idx, obj) in candidates.into_iter().enumerate() {
         let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
@@ -689,6 +702,7 @@ fn extract_content_tool_calls(content: &str, round: usize) -> Vec<Value> {
                 "arguments": args_str
             }
         }));
+        break;
     }
     out
 }
@@ -1274,6 +1288,20 @@ mod tests {
         let parsed_tagged = extract_content_tool_calls(tagged, 2);
         assert_eq!(parsed_tagged.len(), 1);
         assert_eq!(parsed_tagged[0]["function"]["name"], "ringo_evidence_search");
+
+        // Qwen2.5-Coder 7B writing its whole plan as JSON lines: keep only the first known call.
+        let plan = "{\"name\": \"read_file\", \"arguments\": {\"path\": \"duplex_log.py\"}}\n{\"name\": \"ringo_hydrate\", \"arguments\": {\"id\": \"ev:<hash>\"}}\n{\"name\": \"eval\", \"arguments\": {\"code\": \"f()\"}}";
+        let parsed_plan = extract_content_tool_calls(plan, 3);
+        assert_eq!(parsed_plan.len(), 1);
+        assert_eq!(parsed_plan[0]["function"]["name"], "read_file");
+        let unknown_first =
+            "{\"name\": \"eval\", \"arguments\": {}}\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.py\"}}";
+        let parsed_unknown_first = extract_content_tool_calls(unknown_first, 4);
+        assert_eq!(parsed_unknown_first.len(), 1);
+        assert_eq!(parsed_unknown_first[0]["function"]["name"], "read_file");
+
+        // A JSON answer that is not a tool call stays an answer.
+        assert!(extract_content_tool_calls("```json\n[[\"a\", 1, 2]]\n```", 0).is_empty());
 
         // Regular prose or unknown tool names must not be treated as tool calls.
         assert!(extract_content_tool_calls("Here is the answer.", 0).is_empty());
