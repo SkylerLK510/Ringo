@@ -128,7 +128,7 @@ class Helper(unittest.TestCase):
         self.assertEqual(Path(out['result']).read_text().strip(), 'No defects found.')
         run = Path(out['run'])
         self.assertEqual(run.stat().st_mode & 0o777, 0o700)
-        self.assertTrue(str(run).startswith(str(self.tmp / 'runs')))
+        self.assertEqual(run.parent, (self.tmp / 'runs').resolve())  # macOS: /var is /private/var
         material = (run / 'trace' / 'material.txt').read_text()
         self.assertIn('=== new.py (after the change) ===', material)
         self.assertIn('--summary-format json', out['command'])
