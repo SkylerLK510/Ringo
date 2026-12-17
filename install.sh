@@ -67,6 +67,7 @@ fetch_https() {
     fi
   fi
   if [ "$BASE_URL" = "$GITHUB_DEFAULT_URL" ] && command -v gh >/dev/null 2>&1; then
+    rm -f "$dest"
     GH_PROMPT_DISABLED=1 gh release download "$TAG" -R "$REPO" -p "$asset_name" -O "$dest"
     return $?
   fi

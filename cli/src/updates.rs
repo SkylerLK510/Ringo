@@ -972,16 +972,20 @@ fn stage_prebuilt(
 /// never replace a build of the owner's own (a branch, a dirty or moved checkout, RINGO_HOME): `/update` and
 /// `ringo update` take the release for those.
 pub fn update_ringo(exe: &Path) -> Outcome {
-    update_ringo_mode(exe, false)
+    update_ringo_mode(exe, false, fetch_release_manifest)
 }
 
 /// Explicit Ringo self-update invoked by `/update` or `ringo update`: takes the release even when the current binary
 /// came from a feature branch or dirty checkout (never one that holds the release already).
 pub fn update_ringo_explicit(exe: &Path) -> Outcome {
-    update_ringo_mode(exe, true)
+    update_ringo_mode(exe, true, fetch_release_manifest)
 }
 
-fn update_ringo_mode(exe: &Path, explicit: bool) -> Outcome {
+fn update_ringo_mode(
+    exe: &Path,
+    explicit: bool,
+    manifest_for: impl FnOnce(&str) -> Result<ReleaseManifest, String>,
+) -> Outcome {
     let (home, install) = (ringo_cli::ringo_home(), ringo_cli::state_root().join("install"));
     if home.starts_with(&install) {
         let _ = fs::write(home.join(".used"), ""); // this version is open: pruning leaves it (see prune)
@@ -1006,6 +1010,7 @@ fn update_ringo_mode(exe: &Path, explicit: bool) -> Outcome {
             OsStr::new("cargo"),
             explicit,
             yours,
+            manifest_for,
         ),
         Err(why) => Outcome::Failed(format!("  Ringo was not updated: {why}")),
     }
@@ -1066,8 +1071,9 @@ fn update_to_release(
     cargo: &OsStr,
     explicit: bool,
     yours: Option<&str>,
+    manifest_for: impl FnOnce(&str) -> Result<ReleaseManifest, String>,
 ) -> Outcome {
-    let manifest = match fetch_release_manifest(base_url) {
+    let manifest = match manifest_for(base_url) {
         Ok(m) => m,
         Err(why) => return Outcome::Failed(format!("  Ringo's update was not checked: {why}")),
     };
@@ -1683,7 +1689,7 @@ fn wait_for_release(
         Some(prefix) if !prefix.is_empty() => m.commit.to_ascii_lowercase().starts_with(prefix),
         _ => m.commit != current_commit,
     };
-    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
     let mut announced = false;
     loop {
         if let Ok(m) = fetch_release_manifest(base_url) {
@@ -1712,23 +1718,22 @@ fn wait_for_release(
             );
             announced = true;
         }
-        let now = Instant::now();
-        if now >= deadline {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
             return Err(format!(
                 "timed out after {}s waiting for release to publish",
                 timeout.as_secs()
             ));
         }
-        std::thread::sleep(poll_interval.min(deadline - now));
+        std::thread::sleep(poll_interval.min(remaining));
     }
 }
 
 /// Standalone `ringo update` subcommand.
 pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
-    let (mut check_only, mut json_out, mut agents_only, mut ringo_only, mut wait) =
-        (false, false, false, false, false);
+    let (mut check_only, mut json_out, mut agents_only, mut ringo_only, mut wait) = (false, false, false, false, false);
     let mut target_commit: Option<String> = None;
-    let mut wait_timeout = Duration::from_secs(900);
+    let mut wait_timeout = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.to_str() {
@@ -1741,7 +1746,9 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
             Some("--ringo-only") => ringo_only = true,
             Some("--wait") => wait = true,
             Some("--commit") => match iter.next().and_then(|v| v.to_str()) {
-                Some(sha) if !sha.trim().is_empty() && sha.trim().bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Some(sha)
+                    if (1..=40).contains(&sha.trim().len()) && sha.trim().bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
                     target_commit = Some(sha.trim().to_string());
                     wait = true;
                 }
@@ -1751,7 +1758,7 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
                 }
             },
             Some("--timeout") => match iter.next().and_then(|v| v.to_str()).and_then(|v| v.parse::<u64>().ok()) {
-                Some(secs) if secs > 0 => wait_timeout = Duration::from_secs(secs),
+                Some(secs) if secs > 0 => wait_timeout = Some(Duration::from_secs(secs)),
                 _ => {
                     eprintln!("ringo update: --timeout expects a positive integer number of seconds");
                     return std::process::ExitCode::from(2);
@@ -1797,8 +1804,12 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
         eprintln!("ringo update: --agents-only and --ringo-only cannot be combined");
         return std::process::ExitCode::from(2);
     }
-    if wait && agents_only {
-        eprintln!("ringo update: --wait cannot be combined with --agents-only");
+    if wait && (agents_only || check_only) {
+        eprintln!("ringo update: --wait cannot be combined with --agents-only, --check, or --json");
+        return std::process::ExitCode::from(2);
+    }
+    if wait_timeout.is_some() && !wait {
+        eprintln!("ringo update: --timeout requires --wait or --commit");
         return std::process::ExitCode::from(2);
     }
     let agents = ringo_cli::configured_agents()
@@ -1849,27 +1860,25 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
         }
     }
     if !agents_only {
-        if wait {
-            match release_base_url().and_then(|url| {
-                wait_for_release(
-                    &url,
-                    ringo_cli::COMMIT,
-                    target_commit.as_deref(),
-                    wait_timeout,
-                    Duration::from_secs(10),
-                )
-            }) {
-                Ok(m) => println!("  Release {} is now published.", &m.commit[..m.commit.len().min(7)]),
-                Err(why) => {
-                    eprintln!("  Ringo update failed: {why}");
-                    return std::process::ExitCode::FAILURE;
-                }
-            }
-        }
         let exe = std::env::current_exe()
             .map(|e| fs::canonicalize(&e).unwrap_or(e))
             .unwrap_or_default();
-        match update_ringo_explicit(&exe) {
+        let outcome = if wait {
+            update_ringo_mode(&exe, true, |url| {
+                let manifest = wait_for_release(
+                    url,
+                    ringo_cli::COMMIT,
+                    target_commit.as_deref(),
+                    wait_timeout.unwrap_or(Duration::from_secs(900)),
+                    Duration::from_secs(10),
+                )?;
+                println!("  Release {} is now published.", &manifest.commit[..7]);
+                Ok(manifest)
+            })
+        } else {
+            update_ringo_explicit(&exe)
+        };
+        match outcome {
             Outcome::Staged(line, bin) => {
                 println!("{}", cli_staged_line(&line));
                 if let Err(e) = install(&exe, &bin) {
@@ -2019,8 +2028,19 @@ mod tests {
         };
         publish(&b);
         let base_url = format!("file://{}", release_dir.display());
-        let update =
-            |commit: &str| update_to_release(commit, &home, &install, &base_url, None, cargo.as_os_str(), false, None);
+        let update = |commit: &str| {
+            update_to_release(
+                commit,
+                &home,
+                &install,
+                &base_url,
+                None,
+                cargo.as_os_str(),
+                false,
+                None,
+                fetch_release_manifest,
+            )
+        };
         let builds = || {
             fs::read_to_string(dir.join("builds"))
                 .map(|t| t.lines().count())
@@ -2092,6 +2112,7 @@ mod tests {
                 cargo.as_os_str(),
                 false,
                 yours,
+                fetch_release_manifest,
             ) else {
                 panic!("not available")
             };
@@ -2120,9 +2141,17 @@ mod tests {
         );
         assert_eq!(builds(), built, "none of them is built on background check");
         // Explicit /update (force=true) switches even a branch build to latest main without touching home
-        let Outcome::Staged(forced_line, forced_bin) =
-            update_to_release(&d, &home, &install, &base_url, None, cargo.as_os_str(), true, None)
-        else {
+        let Outcome::Staged(forced_line, forced_bin) = update_to_release(
+            &d,
+            &home,
+            &install,
+            &base_url,
+            None,
+            cargo.as_os_str(),
+            true,
+            None,
+            fetch_release_manifest,
+        ) else {
             panic!("not staged")
         };
         assert!(forced_line.contains(&c[..7]) && forced_bin.is_file(), "{forced_line}");
@@ -2141,7 +2170,17 @@ mod tests {
             "ahead of main with all of main in it"
         );
         assert_eq!(
-            update_to_release(&e, &home, &install, &base_url, None, cargo.as_os_str(), true, None),
+            update_to_release(
+                &e,
+                &home,
+                &install,
+                &base_url,
+                None,
+                cargo.as_os_str(),
+                true,
+                None,
+                fetch_release_manifest
+            ),
             Outcome::Current
         );
         let _ = fs::remove_dir_all(&dir);
@@ -2413,6 +2452,7 @@ mod tests {
             OsStr::new("cargo"),
             true,
             None,
+            fetch_release_manifest,
         );
         assert!(matches!(incomplete, Outcome::Failed(line) if line.contains("has no ringo.py")));
         assert!(checkout_git(&dir, &["remote", "get-url", "origin"]).is_some());
@@ -2430,6 +2470,7 @@ mod tests {
             OsStr::new("cargo"),
             true,
             None,
+            fetch_release_manifest,
         ) else {
             panic!("checksum not rejected")
         };
@@ -2447,6 +2488,7 @@ mod tests {
             OsStr::new("cargo"),
             false,
             Some("RINGO_HOME is set"),
+            fetch_release_manifest,
         ) else {
             panic!("not available")
         };
@@ -2462,6 +2504,19 @@ mod tests {
             OsStr::new("cargo"),
             true,
             Some("RINGO_HOME is set"),
+            |url| {
+                let selected = wait_for_release(
+                    url,
+                    "aaaaaaa",
+                    Some(&new_commit[..7]),
+                    Duration::from_secs(1),
+                    Duration::from_millis(10),
+                )?;
+                let mut next = selected.clone();
+                next.commit = "b".repeat(40);
+                fs::write(release_dir.join("manifest.json"), serde_json::to_vec(&next).unwrap()).unwrap();
+                Ok(selected)
+            },
         ) else {
             panic!("not staged")
         };
@@ -2470,6 +2525,8 @@ mod tests {
             "{ok_line}"
         );
         assert_eq!(fs::read(&staged).unwrap(), b"#!/bin/sh\necho new-prebuilt-ringo\n");
+
+        write_manifest(&good_sha);
 
         // 4. Atomic install swaps the binary in place; subsequent check at same commit returns None.
         super::install(&exe, &staged).unwrap();
@@ -2483,7 +2540,8 @@ mod tests {
                 Some(target),
                 OsStr::new("cargo"),
                 true,
-                None
+                None,
+                fetch_release_manifest,
             ),
             Outcome::Current
         );
@@ -2524,6 +2582,7 @@ mod tests {
                 OsStr::new("cargo"),
                 false,
                 None,
+                fetch_release_manifest,
             )
         };
         assert_eq!(check(&release_home), Outcome::Current);
@@ -2568,7 +2627,8 @@ mod tests {
                 Some(target),
                 OsStr::new("cargo"),
                 true,
-                None
+                None,
+                fetch_release_manifest,
             ),
             Outcome::Failed(_)
         ));

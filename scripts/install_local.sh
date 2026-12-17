@@ -54,7 +54,7 @@ REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
   echo "install_local.sh: run from inside a Ringo git checkout" >&2
   exit 1
 }
-COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify "${REF}^{commit}" 2>/dev/null)" || {
+COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify --end-of-options "${REF}^{commit}" 2>/dev/null)" || {
   echo "install_local.sh: could not resolve git ref '${REF}'" >&2
   exit 1
 }
@@ -86,23 +86,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-HEAD_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD)"
-DIRTY="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no)"
-if [ "$COMMIT" != "$HEAD_COMMIT" ] || [ -n "$DIRTY" ]; then
-  WORKTREE="$SCRATCH/src"
-  echo "Checking out clean commit ${SHORT} into temporary worktree..."
-  git -C "$REPO_ROOT" worktree add --detach --quiet "$WORKTREE" "$COMMIT"
-  BUILD_SRC="$WORKTREE"
-else
-  BUILD_SRC="$REPO_ROOT"
-fi
+WORKTREE="$SCRATCH/src"
+echo "Checking out clean commit ${SHORT} into temporary worktree..."
+git -C "$REPO_ROOT" worktree add --detach --quiet "$WORKTREE" "$COMMIT"
 
 echo "Building Ringo ${SHORT} in @release mode..."
 TARGET_DIR="${CARGO_TARGET_DIR:-${STATE}/install/target}"
 RINGO_COMMIT="$COMMIT" \
 RINGO_BUILD_HOME="@release" \
 CARGO_TARGET_DIR="$TARGET_DIR" \
-  cargo build --release --locked --manifest-path "${BUILD_SRC}/cli/Cargo.toml"
+  cargo build --release --locked --manifest-path "${WORKTREE}/cli/Cargo.toml"
 
 BUILT_BIN="${TARGET_DIR}/release/ringo"
 if [ ! -f "$BUILT_BIN" ]; then
@@ -110,7 +103,7 @@ if [ ! -f "$BUILT_BIN" ]; then
   exit 1
 fi
 
-python3 - "$BUILD_SRC" "$BUILT_BIN" "${STATE}/install" "$COMMIT" "$INSTALL_DIR" <<'PYLOCAL'
+python3 - "$WORKTREE" "$BUILT_BIN" "${STATE}/install" "$COMMIT" "$INSTALL_DIR" <<'PYLOCAL'
 import fcntl
 import os
 from pathlib import Path
@@ -150,9 +143,15 @@ with tempfile.TemporaryDirectory(prefix="local-stage-", dir=install_root) as tmp
     lock = os.open(install_root / f"{commit}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = Path(tmp) / "replaced"
         if dest.exists() or dest.is_symlink():
-            dest.rename(Path(tmp) / "replaced")
-        bundle.rename(dest)
+            dest.rename(previous)
+        try:
+            bundle.rename(dest)
+        except OSError:
+            if previous.exists() or previous.is_symlink():
+                previous.rename(dest)
+            raise
     finally:
         os.close(lock)
 
