@@ -121,7 +121,7 @@ impl Action {
 
 /// Names this formula, its guards and its assumed parameters in what is recorded of a decision. Raise it with any change
 /// to one of them, so rows of two policies are never pooled. A label only, not evidence for either.
-pub const REVISION: u64 = 4;
+pub const REVISION: u64 = 5;
 
 /// Estimated share of the carried context (fills minus the fixed base) a fresh agent avoids reading back.
 const RHO_PERCENT_KEPT: u64 = 75; // 1 - RHO, with RHO = 0.25
@@ -136,19 +136,98 @@ pub const MIN_SAVING_PER_CALL: u64 = 6_400;
 /// The most tokens a fresh start's record may take once the cost model has said fresh on the lean record, so that the
 /// text actually sent would still be fresh by the same rule: at most half of the gross saving `0.75 (fills - base)`
 /// (the saving then covers twice the record) and at most the gross saving less the per-call bar (the saving still
-/// meets it). The bar is zero for cold caches or fills above the handoff threshold.
-pub fn record_room(fills: u64, base: u64, without_margin: bool) -> u64 {
+/// meets it), and while warm also at most what `warm_record_room` leaves. The bar and the price test are off for cold
+/// caches or fills above the handoff threshold.
+pub fn record_room(fills: u64, base: u64, without_margin: bool, price: Price) -> u64 {
     let gross = fills.saturating_sub(base) * RHO_PERCENT_KEPT / 100;
     let bar = if without_margin { 0 } else { MIN_SAVING_PER_CALL };
-    (gross / 2).min(gross.saturating_sub(bar))
+    let room = (gross / 2).min(gross.saturating_sub(bar));
+    if without_margin {
+        room
+    } else {
+        room.min(warm_record_room(fills, base, price))
+    }
 }
 
 /// Minimum carried tokens above the fixed base before idle compaction triggers on a cold cache.
 pub const IDLE_COMPACT_MIN_CARRY: u64 = 12_000;
 
+/// What a token costs an agent's owner, relative to an uncached input token, in thousandths: the cache-read price a
+/// carried conversation pays on every call, the price of the tokens a fresh start sends that are not in any cache
+/// (uncached input for Codex, a cache write for Claude), and the share of the fixed base a new conversation still reads
+/// from cache.
+///
+/// Revision 4 counted tokens, not price, and started warm conversations fresh where the price did not pay: in the
+/// 2026-12-09 runs (ringo-bench, three Codex pairs and a Claude pair), adaptive used 32% fewer Codex tokens than each
+/// CLI's own compaction but cost 14% more (list prices), because a carried token was a cache read at a tenth or a
+/// twentieth of the price and a fresh start sent its base and record at full price. A fresh Codex thread also read
+/// none of its 14k base from cache (each thread is cached apart), where a fresh Claude session read about 6.8k of its
+/// 9.7k.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Price {
+    pub read_permille: u64,
+    pub write_permille: u64,
+    pub base_kept_percent: u64,
+}
+
+impl Price {
+    /// GPT-6.1 Sol plan credits (docs/TOKEN-USAGE.md): cached input 2.5 of 50; nothing of a new thread is cached.
+    pub const CODEX: Price = Price {
+        read_permille: 50,
+        write_permille: 1_000,
+        base_kept_percent: 0,
+    };
+    /// Revision 4's assumption: a cached token costs as much as an uncached one. The price test then passes exactly
+    /// when the token rule does.
+    pub const TOKENS: Price = Price {
+        read_permille: 1_000,
+        write_permille: 1_000,
+        base_kept_percent: 0,
+    };
+    /// Opus 5.5 weights: cache read 0.05, one-hour cache write 2.0; 70% of the base (system prompt and tools) is shared
+    /// by every session and read from cache.
+    pub const CLAUDE: Price = Price {
+        read_permille: 50,
+        write_permille: 2_000,
+        base_kept_percent: 70,
+    };
+}
+
+/// The calls over which a warm fresh start must pay for itself: the measured median of 5 calls a turn that revision 4's
+/// 6,400-token bar was drawn from. An assumption, not a forecast; a longer horizon starts fresh more often, and on the
+/// 2026-12-09 traces cost more at 20 calls than at 5 (an offline replay, ringo-bench cost-2026-12-14).
+pub const HORIZON_CALLS: u64 = 5;
+
+/// What a warm conversation pays over `HORIZON_CALLS` by resuming, less what it pays by starting fresh with a record of
+/// `record` tokens, in thousandths of an uncached token: positive when the fresh start is cheaper. A fresh start's first
+/// call sends the base (less its cached share) and the record outside any cache, and the agent reads back the
+/// `1 - RHO` share of the carried context it still needs, also uncached; later calls read the smaller context from cache.
+pub fn warm_margin(fills: u64, base: u64, record: u64, price: Price) -> i128 {
+    let (f, b, rec) = (fills as i128, base.min(fills) as i128, record as i128);
+    let (r, w) = (price.read_permille as i128, price.write_permille as i128);
+    let kept = b * price.base_kept_percent as i128 / 100;
+    let reread = (f - b) * (100 - RHO_PERCENT_KEPT as i128) / 100;
+    let calls = HORIZON_CALLS as i128;
+    let resume = calls * r * f;
+    let fresh_ctx = b + reread + rec;
+    let fresh = kept * r + (b - kept + reread + rec) * w + (calls - 1) * r * fresh_ctx;
+    resume - fresh
+}
+
+/// The largest record with which a warm fresh start still pays by `warm_margin` (0 when none does).
+pub fn warm_record_room(fills: u64, base: u64, price: Price) -> u64 {
+    let at_zero = warm_margin(fills, base, 0, price);
+    // the margin falls by `w + (calls - 1) r` per record token
+    let per_token = price.write_permille as i128 + (HORIZON_CALLS as i128 - 1) * price.read_permille as i128;
+    if at_zero <= 0 || per_token <= 0 {
+        return 0;
+    }
+    ((at_zero - 1) / per_token) as u64
+}
+
 /// Whether the cost model (or idle compaction) could say fresh at all, with an empty record (its best case):
 /// when not, the record need not be built to know the answer is resume.
-pub fn could_start_fresh(fills: u64, base: Option<u64>, cold: bool) -> bool {
+pub fn could_start_fresh(fills: u64, base: Option<u64>, cold: bool, price: Price) -> bool {
     if cold && base.is_none() && fills > IDLE_COMPACT_MIN_CARRY * 2 {
         return true;
     }
@@ -157,7 +236,7 @@ pub fn could_start_fresh(fills: u64, base: Option<u64>, cold: bool) -> bool {
         return true;
     }
     let best = fills.saturating_sub(base) * RHO_PERCENT_KEPT / 100;
-    best > 0 && (cold || best >= MIN_SAVING_PER_CALL)
+    best > 0 && (cold || (best >= MIN_SAVING_PER_CALL && warm_margin(fills, base, 0, price) > 0))
 }
 /// Assumed prompt-cache lifetime of a Claude subscription turn, in seconds.
 pub const CLAUDE_TTL_S: u64 = 3600;
@@ -176,6 +255,8 @@ pub struct Signals {
     /// Seconds since the agent's previous read turn ended.
     pub idle_s: Option<u64>,
     pub ttl_s: u64,
+    /// The agent's prices, for the warm test.
+    pub price: Price,
     /// The previous read turn Failed or was Cancelled.
     pub previous_ended_badly: bool,
     /// The owner's message is a bare continuation (`is_continuation`).
@@ -283,10 +364,15 @@ pub fn decide(s: &Signals, fallback_threshold: u64) -> Verdict {
     // The record must cost at most half of the gross saving (`saving` is net of it): a start that barely pays,
     // with a record as large as what it saves, throws a conversation away for nothing.
     let covers = saving >= record as i64;
-    let fresh = pays && covers;
+    // While warm, the saving above counts cached tokens as if they cost as much as the uncached ones a fresh start
+    // sends; it must also pay in price.
+    let priced = s.without_margin(fallback_threshold) || warm_margin(s.fills, base, record, s.price) > 0;
+    let fresh = pays && covers && priced;
     let idle = idle_note(cold);
     let why = if pays && !covers {
         ": the saving does not cover twice the record"
+    } else if pays && !priced {
+        ": cached tokens cost less than the rebuild"
     } else {
         ""
     };
@@ -342,6 +428,9 @@ pub fn is_continuation(prompt: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// The older tests check the token rule alone.
+    const TOKENS: Price = Price::TOKENS;
+
     fn warm(fills: u64) -> Signals {
         Signals {
             fills,
@@ -349,6 +438,7 @@ mod tests {
             record: Some(10_000),
             idle_s: Some(60),
             ttl_s: CODEX_TTL_S,
+            price: TOKENS,
             previous_ended_badly: false,
             continuation: false,
             fresh_last_turn: false,
@@ -402,17 +492,17 @@ mod tests {
     #[test]
     fn a_record_within_the_room_stays_fresh_by_the_same_rule() {
         // f 50k, B 13k: half the gross saving (13,875) still leaves 13,875 a call, over the 6.4k bar
-        assert_eq!(record_room(50_000, 13_000, false), 13_875);
-        assert_eq!(record_room(50_000, 13_000, true), 13_875, "cold: no bar");
+        assert_eq!(record_room(50_000, 13_000, false, TOKENS), 13_875);
+        assert_eq!(record_room(50_000, 13_000, true, TOKENS), 13_875, "cold: no bar");
         // f 28k: gross 11,250; half of it would leave 5,625 a call, under the bar, so the room is 11,250 - 6,400
         assert_eq!(
-            record_room(28_000, 13_000, false),
+            record_room(28_000, 13_000, false, TOKENS),
             4_850,
             "the bar binds on a small saving"
         );
-        assert_eq!(record_room(28_000, 13_000, true), 5_625);
+        assert_eq!(record_room(28_000, 13_000, true, TOKENS), 5_625);
         assert_eq!(
-            record_room(21_000, 13_000, false),
+            record_room(21_000, 13_000, false, TOKENS),
             0,
             "a start that only pays with no record gets none"
         );
@@ -425,7 +515,7 @@ mod tests {
             (28_000, false),
             (22_000, false),
         ] {
-            let room = record_room(f, 13_000, cold);
+            let room = record_room(f, 13_000, cold, TOKENS);
             let lean = Signals {
                 record: Some(0),
                 idle_s: Some(if cold { 7_200 } else { 60 }),
@@ -546,6 +636,7 @@ mod tests {
             record,
             idle_s: Some(0),
             ttl_s: CLAUDE_TTL_S,
+            price: TOKENS,
             previous_ended_badly: false,
             continuation: false,
             fresh_last_turn: false,
@@ -553,7 +644,7 @@ mod tests {
         let v = decide(&turn(29_336, 9_095, Some(947)), 160_000);
         assert_eq!((v.action, v.saving), (Action::Fresh, Some(14_233)), "turn 2");
         assert!(
-            !could_start_fresh(12_136, Some(9_703), false),
+            !could_start_fresh(12_136, Some(9_703), false, TOKENS),
             "turn 4: 1.8k a call at best"
         );
         let v = decide(&turn(12_136, 9_703, None), 160_000);
@@ -766,20 +857,23 @@ mod tests {
     #[test]
     fn the_record_is_needed_only_when_the_cost_model_could_say_fresh() {
         assert!(
-            !could_start_fresh(60_000, None, false),
+            !could_start_fresh(60_000, None, false, TOKENS),
             "no base: the size test, no record needed"
         );
-        assert!(!could_start_fresh(13_000, Some(13_000), true), "nothing to save");
         assert!(
-            !could_start_fresh(20_000, Some(13_000), false),
+            !could_start_fresh(13_000, Some(13_000), true, TOKENS),
+            "nothing to save"
+        );
+        assert!(
+            !could_start_fresh(20_000, Some(13_000), false, TOKENS),
             "5.25k a call is under the 6.4k bar even with no record"
         );
         assert!(
-            could_start_fresh(20_000, Some(13_000), true),
+            could_start_fresh(20_000, Some(13_000), true, TOKENS),
             "cold: any positive saving"
         );
         assert!(
-            could_start_fresh(56_000, Some(13_000), false),
+            could_start_fresh(56_000, Some(13_000), false, TOKENS),
             "32.25k a call clears the bar"
         );
     }
@@ -792,6 +886,7 @@ mod tests {
             record: None,
             idle_s: Some(60),
             ttl_s: CODEX_TTL_S,
+            price: TOKENS,
             previous_ended_badly: false,
             continuation: false,
             fresh_last_turn: false,
@@ -803,5 +898,107 @@ mod tests {
             "{}",
             v.reason
         );
+    }
+
+    /// A revision 4 fresh start from ringo-bench 2026-12-09, priced for `price`.
+    fn priced(fills: u64, base: u64, record: u64, idle_s: u64, ttl_s: u64, price: Price) -> Signals {
+        Signals {
+            fills,
+            base: Some(base),
+            record: Some(record),
+            idle_s: Some(idle_s),
+            ttl_s,
+            price,
+            previous_ended_badly: false,
+            continuation: false,
+            fresh_last_turn: false,
+        }
+    }
+
+    #[test]
+    fn warm_fresh_starts_that_cost_more_than_they_saved_now_resume() {
+        // Every warm fresh start revision 4 took in the Codex runs of 2026-12-09 (decisions.jsonl of x-adaptive-1..3):
+        // the fresh thread's first call paid its whole base and record uncached (15-19k, none of it cached), against a
+        // carried context of 26-44k read from cache at a twentieth of the price.
+        for (fills, base, record) in [
+            (32_977, 13_883, 862),
+            (29_409, 14_233, 3_480),
+            (27_446, 14_233, 3_509),
+            (25_909, 14_191, 2_388),
+            (42_066, 14_021, 3_203),
+            (44_450, 14_004, 3_169),
+        ] {
+            let tokens = decide(&priced(fills, base, record, 0, CODEX_TTL_S, TOKENS), 160_000);
+            assert_eq!(tokens.action, Action::Fresh, "revision 4 said fresh at {fills}");
+            let v = decide(&priced(fills, base, record, 0, CODEX_TTL_S, Price::CODEX), 160_000);
+            assert_eq!(v.action, Action::Resume, "{}", v.reason);
+            assert!(
+                v.reason.ends_with(": cached tokens cost less than the rebuild"),
+                "{}",
+                v.reason
+            );
+            assert!(!could_start_fresh(fills, Some(base), false, Price::CODEX));
+            assert_eq!(record_room(fills, base, false, Price::CODEX), 0);
+        }
+        // Claude's largest, turn 7 of c-adaptive-1: 111.5k carried, base 9.7k, record 5.4k. A third of the base and
+        // the record are written to cache at twice the input price, and the fresh agent reads back what it needs.
+        let v = decide(&priced(111_534, 9_721, 5_427, 0, CLAUDE_TTL_S, Price::CLAUDE), 160_000);
+        assert_eq!(v.action, Action::Resume, "{}", v.reason);
+    }
+
+    #[test]
+    fn a_cold_cache_or_an_oversized_thread_still_starts_fresh() {
+        // the same Codex turn after an hour away: resuming sends the whole 27.4k again uncached
+        let cold = priced(27_446, 14_233, 3_509, 3_600, CODEX_TTL_S, Price::CODEX);
+        assert_eq!(decide(&cold, 160_000).action, Action::Fresh);
+        assert!(could_start_fresh(27_446, Some(14_233), true, Price::CODEX));
+        // past the handoff threshold the size decides, whatever the price
+        let big = priced(170_000, 14_000, 5_000, 0, CODEX_TTL_S, Price::CODEX);
+        assert_eq!(decide(&big, 160_000).action, Action::Fresh);
+        assert_eq!(record_room(170_000, 14_000, true, Price::CODEX), 58_500);
+    }
+
+    #[test]
+    fn a_warm_fresh_start_pays_once_cached_tokens_cost_enough() {
+        // At list prices (cached 0.1) a 200k Codex thread pays for its rebuild within five calls; at plan prices
+        // (cached 0.05) it does not, and the handoff threshold decides instead.
+        let list = Price {
+            read_permille: 100,
+            ..Price::CODEX
+        };
+        assert!(warm_margin(200_000, 14_000, 5_000, list) > 0);
+        assert!(warm_margin(200_000, 14_000, 5_000, Price::CODEX) <= 0);
+        let v = decide(&priced(200_000, 14_000, 5_000, 0, CODEX_TTL_S, list), 400_000);
+        assert_eq!(v.action, Action::Fresh, "{}", v.reason);
+    }
+
+    #[test]
+    fn the_warm_record_room_is_the_largest_record_that_still_pays() {
+        let list = Price {
+            read_permille: 100,
+            ..Price::CODEX
+        };
+        for (f, b, price) in [
+            (200_000, 14_000, list),
+            (
+                300_000,
+                9_700,
+                Price {
+                    read_permille: 100,
+                    write_permille: 1_250,
+                    ..Price::CLAUDE
+                },
+            ),
+            (120_000, 13_000, TOKENS),
+        ] {
+            let room = warm_record_room(f, b, price);
+            assert!(room > 0, "{f}");
+            assert!(warm_margin(f, b, room, price) > 0, "{f} {room}");
+            assert!(warm_margin(f, b, room + 1, price) <= 0, "{f} {room}");
+        }
+        assert_eq!(warm_record_room(30_000, 14_000, Price::CODEX), 0);
+        // With Opus 5.5's one-hour cache write at twice the input price, reading back a quarter of the carried
+        // context costs more than five cached reads of all of it: warm, only the handoff threshold starts Claude fresh.
+        assert_eq!(warm_record_room(900_000, 9_700, Price::CLAUDE), 0);
     }
 }

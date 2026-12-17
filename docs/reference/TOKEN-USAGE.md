@@ -253,7 +253,7 @@ proof of authenticity. Use the existing usage row's `job` reference together wit
 | `agent`, `mode`, `control`, `eligible` | `control` is what decided: `pinned`, `off`, `size_only`, `static` or `adaptive` |
 | `proposal` | the cost model's verdict (`saving_est` is estimated tokens saved per call). With `shadow: true`, the verdict did not control the decision |
 | `selected`, `refused` | what Ringo chose, and why a wanted fresh start was not chosen (`half_size`, `no_record`) |
-| `signals` | what was known when deciding. `*_est` are estimates and `cache_ttl_assumed_s` is an assumption, not measurements |
+| `signals` | what was known when deciding. `*_est` are estimates and `cache_ttl_assumed_s` and the three `*_assumed` prices are assumptions, not measurements |
 | `record_inline_bytes`, `record_whole_bytes` | on a selected fresh start, the planned inline and whole record as built; neither proves dispatch, delivery or file persistence. Unlike the usage row's key of the same name, the first leaves out Ringo's text around the record |
 
 | Key (`final`) | Meaning |
@@ -319,7 +319,11 @@ never starts an existing thread fresh. None of these adds a model call. See
 [One conversation](SHELL.md#one-conversation-and-a-fresh-start).
 
 An earlier build started Codex fresh at 48,000. An offline replay of the owner's traces (an estimate) found that cut raw input by
-about 3% but raised credit-weighted cost, since a fresh start trades cached carry for an uncached record.
+about 3% but raised credit-weighted cost, since a fresh start trades cached carry for an uncached record. Revision 4 of the
+cost model repeated that on 2026-12-09 (Codex: 32% fewer tokens, 14% more list-price cost, 34% more plan credits);
+revision 5 prices a warm fresh start before taking it (see [SHELL.md](SHELL.md#one-conversation-and-a-fresh-start)).
+Its assumed prices are in each decision row (`cache_read_permille_assumed`, `rebuild_permille_assumed`,
+`base_kept_percent_assumed`).
 
 The record a fresh start sends names the files the turns read (one line of paths, no contents) and, for a conversation
 that is being replaced, keeps older replies and steps in their whole form up to a byte cap of half the cost model's
