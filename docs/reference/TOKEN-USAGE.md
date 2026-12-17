@@ -140,6 +140,97 @@ A job counts for the agent its usage row names, so an owner's own agent on the s
 own base) is left out and counted as such; a job without a row falls back to its protocol. `--base` is one agent's
 base, so it needs `--agent`. It measures consumption; it makes no claim about what any change saves.
 
+## Usage per verified result
+
+From the checkout root, pass a redacted JSON file explicitly. The report has an overall summary, workload summaries,
+and case details. Use `--summary-only` for a single compact JSON line with the overall summary.
+
+```bash
+python3 src/ledger.py task-usage --records redacted-task-usage.json --summary-only
+```
+
+Save this example as `redacted-task-usage.json` to reproduce the 132-token calculation.
+
+```json
+{
+  "schema_version": 1,
+  "cases": [{"task": "A", "workload": "repeated-read", "accepted": true, "verified": true,
+             "coverage": {"calls": true, "outer": true}, "interval": [0, 10]}],
+  "calls": [
+    {"task": "A", "attempt": "1", "provider": "openai", "call": "a", "surface": "cli:codex",
+     "model": "gpt-6.1-sol", "phase": "work", "status": "completed", "usage_complete": true,
+     "interval": [0, 10], "samples": [
+        {"sequence": 0, "mode": "cumulative", "counts": {"raw_input": 100, "cached_input": 60,
+          "cache_write": 0, "output": 20, "reasoning_output": 5}},
+        {"sequence": 1, "mode": "cumulative", "counts": {"input": 40, "cache_read": 60,
+          "cache_write": 0, "output": 20}}
+     ]},
+    {"task": "A", "attempt": "2", "provider": "openai", "call": "b", "surface": "cli:codex",
+     "model": "gpt-6.1-sol", "phase": "retry", "status": "failed", "usage_complete": true,
+     "interval": [2, 8], "samples": [
+        {"sequence": 0, "mode": "incremental", "counts": {"input": 10, "cache_read": 0,
+          "cache_write": 0, "output": 2}}
+     ]}
+  ],
+  "tools": []
+}
+```
+
+The example has one verified outcome, two calls, 132 tokens, 72 tokens excluding cache reads, 10 seconds of active
+call time after merging overlaps, and 16 seconds summed across calls. Add an unmetered call with `samples: []` and
+`usage_complete: false` and `known_tokens` stays 132 while `total_tokens` and `full_tokens_per_verified_result` become `null`.
+
+### Required inputs and counting rules
+
+- Supply every assigned case, including failures and abandoned work. `accepted` records the acceptance decision and
+  `verified` records the independent check. Both are `true` for a verified outcome. Use `null` for unobserved decisions
+  or checks. Explicitly declare `coverage.calls` for a complete call inventory and `coverage.outer` for complete outer
+  coordination coverage, including when the record producer can attest that none occurred. Supply known calls even
+  when coverage is incomplete. Setup, retries, recovery, compaction, verification and outer calls all use the same schema.
+- Identify a call by `task`, `attempt`, `provider` and `call`. Preserve those IDs across retransmission or handoff and give
+  an actual retry or a new counter origin a new identity. Supply `surface`, `phase` and `status` (`completed`, `failed`,
+  `interrupted` or `unknown`). `model` is optional and uses the effective model where known. Use short redacted IDs and
+  labels made from ASCII letters, digits, and `_.:@+[]-`, starting with a letter or digit. Export settled call metadata,
+  including `status` and `usage_complete`, consistently across rows for one identity. Include earlier counter samples
+  under that settled metadata. Omission and `null` are equivalent for optional case and call fields that allow `null`.
+- Use unsigned 64-bit integers for input counters, sizes, timestamps and sample `sequence` numbers. An `incremental`
+  sample adds a disjoint delta after the preceding sample, starting at sequence 0. A `cumulative` sample supplies the total
+  from the start of that same call and replaces the preceding subtotal, including any earlier gaps. A per-call completion
+  total also uses `cumulative`. Export provider-wide cumulative counters as disjoint deltas or one explicit inclusive scope.
+  `usage_complete` asserts that the supplied samples cover the end of the call. A sequence gap after the last cumulative
+  sample leaves a subtotal. A repeated sequence with the same normalized counts and mode is counted once. Counter
+  decreases within one scope, conflicting records and invalid fields produce exit 2 and no JSON report.
+- For an inclusive counter, set `kind` to `aggregate` and link each of its breakdown records with `included_in` set to
+  `[attempt, provider, call]` of the aggregate in that task. A complete aggregate contributes once and must cover its
+  known child subtotals. For a partial aggregate, each counter has a lower bound equal to the larger of its own count
+  and its children's summed lower bounds. The nested scopes retain known usage and the aggregate contributes any
+  observed excess, as shown in `accounted_counts`. Give opaque usage a `null` model when its effective breakdown is
+  unknown. Shared aggregates spanning tasks need upstream allocation or incomplete outer coverage.
+- Optional case and call `interval` pairs and optional case `owner_attention` interval arrays use half-open integer second
+  offsets on a shared timeline. When all case intervals are present, `elapsed_seconds` spans the supplied case and call
+  intervals, including observed setup and outer work beyond the case intervals. Active and summed call time cover only
+  intervals supplied for individual calls. Owner attention merges overlapping intervals across cases. Assign each
+  counted `owner_interventions` event to one case. Supply `null` for
+  unobserved owner measures and `[]` or `0` for observed zero.
+- `tools` lists observed invocations, deduplicated by `task`, `attempt` and `invocation`. Each row supplies `phase`,
+  `status`, `request_bytes` and `result`. Size a result as `{"sha256": "<64 lowercase hex digits>", "bytes": N}` using
+  the exact same serialized payload for the digest and UTF-8 byte count. Use `null` for an unobserved request size or
+  result. The report ranks up to ten duplicate payloads by bytes repeated after the first occurrence. Keep message
+  text and raw tool content out of the records. Serialized byte measurements and provider tokens are separate metrics.
+
+`known_*` fields report observed subtotals, including metered work from unsuccessful cases. Full token totals require
+complete call and outer coverage and usage for all accounting scopes. A full per-result ratio also requires known outcome
+coverage and at least one verified outcome. The report shows token counts by provider, surface and model. A mixed-model
+raw sum is an inventory count across tokenizers. Weights use the ledger's existing plan rates, with Codex credits and
+Claude model-relative weights kept in separate groups. Inclusive aggregate scopes leave plan usage unknown. A weighted
+group's `value` and `full_per_verified_result` are `null` when full plan attribution is unavailable.
+
+`comparison_ready` is a conservative input check. It requires complete usage and outcomes, metered work for each case,
+one model group, and one fully priced weight group. Comparing two reports still requires matched workloads, models,
+plan units and independent quality checks. The ledger reads the supplied file and makes zero model calls. A record
+producer must collect and correlate call IDs, final counters, serialized sizes, outer work and verification results.
+Existing event and trace files are not directly accepted by this command.
+
 ## Handoff decisions
 
 When a read turn could resume an agent's conversation, the shell decides whether it does or starts fresh from Ringo's
@@ -162,7 +253,7 @@ proof of authenticity. Use the existing usage row's `job` reference together wit
 | `agent`, `mode`, `control`, `eligible` | `control` is what decided: `pinned`, `off`, `size_only`, `static` or `adaptive` |
 | `proposal` | the cost model's verdict (`saving_est` is estimated tokens saved per call). With `shadow: true`, the verdict did not control the decision |
 | `selected`, `refused` | what Ringo chose, and why a wanted fresh start was not chosen (`half_size`, `no_record`) |
-| `signals` | what was known when deciding. `*_est` are estimates and `cache_ttl_assumed_s` is an assumption, not measurements |
+| `signals` | what was known when deciding. `*_est` are estimates and `cache_ttl_assumed_s` and the three `*_assumed` prices are assumptions, not measurements |
 | `record_inline_bytes`, `record_whole_bytes` | on a selected fresh start, the planned inline and whole record as built; neither proves dispatch, delivery or file persistence. Unlike the usage row's key of the same name, the first leaves out Ringo's text around the record |
 
 | Key (`final`) | Meaning |
@@ -228,7 +319,11 @@ never starts an existing thread fresh. None of these adds a model call. See
 [One conversation](SHELL.md#one-conversation-and-a-fresh-start).
 
 An earlier build started Codex fresh at 48,000. An offline replay of the owner's traces (an estimate) found that cut raw input by
-about 3% but raised credit-weighted cost, since a fresh start trades cached carry for an uncached record.
+about 3% but raised credit-weighted cost, since a fresh start trades cached carry for an uncached record. Revision 4 of the
+cost model repeated that on 2026-12-09 (Codex: 32% fewer tokens, 14% more list-price cost, 34% more plan credits);
+revision 5 prices a warm fresh start before taking it (see [SHELL.md](SHELL.md#one-conversation-and-a-fresh-start)).
+Its assumed prices are in each decision row (`cache_read_permille_assumed`, `rebuild_permille_assumed`,
+`base_kept_percent_assumed`).
 
 The record a fresh start sends names the files the turns read (one line of paths, no contents) and, for a conversation
 that is being replaced, keeps older replies and steps in their whole form up to a byte cap of half the cost model's

@@ -20,7 +20,7 @@ only the person running the command names it, never a plan file, which a model m
 usage:
   python3 ringo.py review --input MATERIAL [--backend claude] [--checker-backend SPEC] [--pipeline PLAN.json]
                             [--out FILE] [--trace DIR] [--max-cost USD] [--unpriced-call-usd USD] [--timeout S]
-  python3 ringo.py review --repo PATH --base SHA --head SHA [--pr-text FILE] [--context-budget BYTES] [--context-mode auto|full|windowed|structured] [same options]
+  python3 ringo.py review --repo PATH --base SHA --head SHA [--pr-text FILE] [--context-budget BYTES] [--context-mode auto|full|windowed|structured|compact] [same options]
   python3 ringo.py review ... --findings-json FILE [--rb-pr-json PR.json] [--agent NAME]
   python3 ringo.py design --input BRIEF [same options]
 
@@ -1425,7 +1425,8 @@ def main(argv=None, *, prog='harness.py'):
                                 'outline, and lock/generated files as a stat line; auto is full unless the change alone '
                                 'is over the budget, then windowed, re-widened to fill the budget; structured (opt-in, '
                                 'experimental) is windowed but keeps the whole enclosing Python function, method or '
-                                'class around each change')
+                                'class around each change; compact (opt-in) keeps the full diff and uses it in place '
+                                'of duplicate file blocks for verified whole new text files')
             p.add_argument('--findings-json', help='also write the findings as ReviewBench agent-contract JSON here '
                                                    '(anchors checked against --head with --repo, unchecked otherwise)')
             p.add_argument('--rb-pr-json', help="with --findings-json: ReviewBench's pr.json, for the pr block's repo "

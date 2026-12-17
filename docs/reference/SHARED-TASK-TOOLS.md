@@ -144,11 +144,78 @@ response limit.
 
 | Op | Parameters | Result |
 | --- | --- | --- |
-| `discover` | none | tools, parameters and host limits; kept under 2 KiB |
-| `task_read` | `task_id`, `task_revision?` | bounded owner-state projection and registered evidence IDs; no private job paths, directories or request receipts |
+| `discover` | `only?` | the standard tool catalog and host limits, or the `select_read` definition and the same limits with `"only":"select_read"` |
+| `task_read` | `task_id`, `task_revision?`, `include_validator?`, `if_none_match?` | bounded owner state and registration metadata, or an opt-in unchanged receipt |
 | `evidence_read` | `task_id`, `evidence_id`, `max_bytes?`, `offset?`, `cursor?`, `assignment_id?` | one bounded slice of an immutable snapshot |
-| `evidence_search` | `task_id`, `evidence_id`, `query`, `mode?`, `ignore_case?`, `max_matches?`, `offset?`, `cursor?`, `assignment_id?` | matches and bounded excerpts from one verified immutable snapshot |
+| `evidence_search` | `task_id`, `evidence_id`, `query`, `mode?`, `ignore_case?`, `max_matches?`, `offset?`, `cursor?`, `assignment_id?`, `context_lines?` | matches and bounded excerpts from one verified immutable snapshot |
 | `batch_read` | `steps` (≤ 8 `{tool, params}`) | independent `task_read`/`evidence_read`/`evidence_search` results with per-step status and `complete` |
+| `select_read` | task and [read intent](#select-one-read) | the selected operation's envelope, including its name in `op` |
+
+#### Select one read
+
+A host can send `select_read` to describe the information it needs. The gateway selects and executes one
+existing read. A host with the request contract can call it directly. To discover selection, pass
+`{"only":"select_read"}` as `discover` params. On a successful response, check that the catalog contains a
+tool named `select_read` before using it. If an older gateway refuses the filter or the response lacks that
+tool, use the standard catalog from parameterless `discover` and choose an explicit read operation.
+
+Each intent requires `task_id` and accepts an optional `task_revision`.
+
+| Intent | Additional parameters | Selected operation |
+| --- | --- | --- |
+| Task state | `include_validator?`, `if_none_match?` | `task_read` |
+| Evidence at a position | `evidence_id`, either `offset` or a read `cursor`, `max_bytes?`, `assignment_id?` | `evidence_read` |
+| Evidence matching a pattern | `evidence_id`, `pattern`, `match?`, `mode?`, `ignore_case?`, a search `cursor?`, `assignment_id?` | `evidence_search` |
+
+Patterns are literal by default. The default `match` is `"first"` and returns at most one match with the
+ordinary per-match excerpt. Use `"diagnostic"` for one match with a line of context on each side, subject
+to the existing excerpt limits. Use `"all"` to page through the matches with the standard search page size.
+In an `"all"` page, a hit may carry `excerpt_ref`, the zero-based index of an earlier full hit in that
+page's `matches` array. The two hits share the exact excerpt, including its encoding, source span and clipping
+flag. To reconstruct a full record, copy `excerpt_start`, `excerpt_end`, `excerpt_lines`, `excerpt_truncated`,
+`encoding` and `excerpt` from the referenced hit. Keep the current hit's `start`, `end` and `line`.
+When `truncated` is true, send another `select_read` request with all the original search `params`,
+including `match` when supplied. Add or replace only `cursor` in `params`, using `result.next_cursor` from
+the previous page. Repeat until `truncated` is false for a complete search.
+For hits with partially overlapping excerpts or when neighboring lines matter, use the explicit
+`evidence_search` operation with `context_lines` to merge source windows within each page.
+
+On a valid selection the response `op` names the operation that ran, including when that operation refuses
+the request. The result, absence note, revision, cursor and error semantics are those of the named operation.
+Conflicting or unrecognized selectors return `invalid_request` with `op: "select_read"` before a read. For
+example, a pattern with an offset is ambiguous. Batches accept only explicit operations.
+
+For a task state read that the host plans to retain, set `"include_validator":true` to get a validator
+with the full projection. Confirm a retained projection by passing its validator as `if_none_match`. After
+cache loss, omit `if_none_match` to recover the full projection and request a validator again if needed.
+
+#### Reconfirm task state
+
+Send `task_read` with `"include_validator": true` to get the full projection with an opaque `result.validator`.
+Keep the complete result and pass its validator back in `if_none_match` on a repeat read. Both parameters are
+optional. Passing `if_none_match` alone also requests a fresh validator if the projection changed.
+
+The following compact result comes with `ok: true` on an exact match.
+
+```json
+{ "task_id": "t-...", "revision": 7, "validator": "task:...", "unchanged": true }
+```
+
+Reuse a cached projection only after a successful receipt with the same task, revision and validator in the same
+scope. The host owns the cache and keeps it isolated by repository, task and caller's authorized context. After
+cache loss or compaction, drop `if_none_match` and request the full result with `include_validator: true`.
+If a repeat returns a full result, use it in place of your cache. Older gateways can return that full result
+without a validator. Reads that supply neither parameter keep the legacy result.
+
+`task_revision` remains an independent precondition. If it fails, the response is `stale_task_revision`
+even on a conditional read. Leave it out when you want the current state if the validator misses. A batch
+applies the same rules to each step. Check the step status and receipt before reusing its cached state.
+
+The validator covers the complete public projection for the bound repository and task, including registration
+metadata. `task_read` exposes registered evidence IDs, digests and sizes while keeping private job directories
+and request receipts out of the result. Changes to live source files or snapshot bytes can leave registration
+metadata unchanged. Evidence tools still check their own scope and snapshot integrity. Reads that opt in to
+validators refuse `assignment_id` with `invalid_request`.
 
 `evidence_read` details:
 
@@ -178,6 +245,19 @@ It accepts a literal query by default, or `mode: "regex"` for Rust's linear-time
 backreferences). Queries are 1–256 UTF-8 bytes. Regexes producing zero-length hits are refused; `ignore_case` is
 available only for ASCII literal queries. Search returns 20 matches by default, at most 50, with byte and line ranges
 and excerpts of at most 480 bytes. The 32 KiB response bound and batch deadline still apply.
+
+Set `"context_lines": 1` to include a line on each side of a hit, such as a test name and an assertion adjacent to
+repeated error markers. The accepted range is 1–5 lines per side. With this option, `matches` contains only each
+hit's `start`, `end` and 1-based `line`. The result echoes `context_lines` and returns one `excerpts` array in
+source order. Overlapping or adjacent windows share one excerpt within a response. Excerpts contain exact snapshot
+bytes with half-open `start` and `end` byte offsets, inclusive 1-based `lines`, `encoding` and `content`.
+`encoding` is `utf8` or `base64` (unpadded base64url).
+
+The context window for each hit is capped at 2 KiB before merging. An excerpt's `clipped: true` means that cap
+cut at least one contributing window, possibly inside a line or match. Use the offsets and `evidence_read` to
+recover omitted bytes. `truncated` and `next_cursor` still describe additional matches. Each page merges its own
+windows, so context can overlap across pages. Continue with the same query, `context_lines` and assignment scope.
+Omit `context_lines` to use the original per-match excerpts, including for a one-line lookup.
 
 Paging cursors bind task, evidence ID, content digest, query, mode, case rule and byte position. A read cursor cannot
 be used as a search cursor, and a changed query refuses a stale cursor. Offsets retain whole-buffer regex context,
@@ -222,6 +302,11 @@ git project (as the shell does) unless `--repo` is given, and uses the normal st
 ```sh
 $ printf '%s' '{"protocol":1,"request_id":"d","op":"discover"}' | ringo tools
 {"protocol":1,"request_id":"d","op":"discover","task_revision":null,"ok":true,"result":{"tools":[...],"limits":{...}}}
+
+$ printf '%s' '{"protocol":1,"request_id":"s","op":"select_read","params":{
+    "task_id":"t-...","evidence_id":"e-...","pattern":"ERROR","match":"diagnostic"}}' \
+  | ringo tools --repo /path/to/project
+{"protocol":1,"request_id":"s","op":"evidence_search","task_revision":7,"ok":true,"result":{...}}
 
 $ printf '%s' '{"protocol":1,"request_id":"b","op":"batch_read","params":{"steps":[
     {"tool":"task_read","params":{"task_id":"t-..."}},

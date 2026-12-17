@@ -88,8 +88,9 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     # Interactive shell agents may request bounded reviews/designs; pipeline models may never recurse.
     if os.environ.get('RINGO_CHILD') and (
-            os.environ.get('RINGO_PIPELINE_CHILD') or argv[:1] not in (['review'], ['design'], ['wait'])):
-        print('ringo: refusing recursive execution (RINGO_CHILD); shell agents may use review, design or wait', file=sys.stderr)
+            os.environ.get('RINGO_PIPELINE_CHILD') or argv[:1] not in (['review'], ['design'], ['wait'], ['check'])):
+        print('ringo: refusing recursive execution (RINGO_CHILD); shell agents may use review, design, check or wait',
+              file=sys.stderr)
         return 2
     if os.environ.get('RINGO_CHILD') and argv[:1] in (['review'], ['design']):
         # The shell stops agent process groups with TERM. Unwind the backend's finally cleanup,
@@ -100,6 +101,9 @@ def main(argv=None):
         signal.signal(signal.SIGTERM, stopped)
     if argv[:1] == ['wait']:
         return wait(argv[1:])
+    if argv[:1] == ['check']:
+        import check
+        return check.main(argv[1:])
     import releases
     if argv[:1] == ['release']:
         return releases.main(argv[1:])
@@ -115,6 +119,7 @@ def main(argv=None):
         commands = parser.add_subparsers(dest='command')
         for name, help_text in [('review', 'review code'), ('design', 'propose a design'),
                                 ('work', 'revise artifacts with checks and one review'),
+                                ('check', "run the project's checks and another vendor's review; print one receipt"),
                                 ('research', 'search the web once, verify quotes in code, write one cited report'),
                                 ('wait', 'block until a traced run finishes and print its state'),
                                 ('release', 'stage, activate, inspect or roll back local releases')]:

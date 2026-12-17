@@ -939,11 +939,19 @@ fn stage_prebuilt(
         cleanup();
         return staged();
     }
-    // what is there is a damaged or older copy of this version
-    if dir.exists() {
-        let _ = fs::remove_dir_all(&dir);
-    }
+    // What is there is a damaged or older copy of this version: set it aside, and put it back if the new copy
+    // cannot take its place, so a failed rename never leaves this version with no folder at all.
+    let aside = dir.with_file_name(format!(
+        "{}.old-{request}",
+        dir.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+    ));
+    let set_aside = dir.exists() && fs::rename(&dir, &aside).is_ok();
     if fs::rename(&unpack, &dir).is_err() {
+        if set_aside && !dir.exists() {
+            let _ = fs::rename(&aside, &dir);
+        } else if set_aside {
+            let _ = fs::remove_dir_all(&aside);
+        }
         cleanup();
         // another shell put it there first
         return if cached_prebuilt(&dir, asset) {
@@ -951,6 +959,9 @@ fn stage_prebuilt(
         } else {
             failed(format!("it could not be staged in {}", dir.display()))
         };
+    }
+    if set_aside {
+        let _ = fs::remove_dir_all(&aside);
     }
     staged()
 }

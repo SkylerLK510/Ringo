@@ -712,6 +712,67 @@ pub const OUT_OF_TURN_TOOLS: [&str; 15] = [
 const CODEX_IN_RINGO: &str = "Ringo launched this conversation, so do not read Ringo's guides or run Ringo inside it, \
     even where other instructions say to; do the task directly and check it as you normally would.";
 
+/// Where a shell command could start (the line's start, after whitespace or `;&|()`$`).
+fn command_boundary(c: Option<char>) -> bool {
+    c.is_none_or(|c| c.is_whitespace() || ";&|()`$".contains(c))
+}
+
+/// The command with each absolute path that starts a word cut to its last part, so `/usr/bin/sudo -n` reads as
+/// `sudo -n` for the always-ask rules. Only for matching: an extra match only asks once more.
+fn without_command_paths(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut chars = command.char_indices().peekable();
+    let mut prev = None;
+    while let Some((i, c)) = chars.next() {
+        if c == '/' && command_boundary(prev) {
+            let end = command[i..]
+                .find(|c: char| command_boundary(Some(c)))
+                .map_or(command.len(), |n| i + n);
+            let word = &command[i..end];
+            out.push_str(word.rsplit('/').next().unwrap_or(word));
+            while chars.peek().is_some_and(|(j, _)| *j < end) {
+                chars.next();
+            }
+            prev = word.chars().next_back();
+            continue;
+        }
+        out.push(c);
+        prev = Some(c);
+    }
+    out
+}
+
+/// Whether a shell line runs a `git push` that can overwrite or delete what is on the remote, wherever the flag
+/// sits: `-f` or a short-flag group with `f` or `d`, `--force*`, `--delete`, `--mirror`, `--prune`, or a `+ref` /
+/// `:ref` refspec.
+pub fn rewrites_remote(command: &str) -> bool {
+    command.split(|c: char| c == '\n' || ";&|()`".contains(c)).any(|part| {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        let Some(at) = words.iter().position(|w| w.rsplit('/').next() == Some("git")) else {
+            return false;
+        };
+        let mut rest = words[at + 1..].iter();
+        // git's own options before the subcommand; -C and -c take a value
+        let push = loop {
+            match rest.next() {
+                Some(&("-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace")) => {
+                    rest.next();
+                }
+                Some(w) if w.starts_with('-') => {}
+                Some(w) => break *w == "push",
+                None => break false,
+            }
+        };
+        push && rest.any(|w| {
+            let w = w.trim_matches(|c| c == '"' || c == '\'');
+            w.starts_with("--force")
+                || ["--delete", "--mirror", "--prune"].contains(&w)
+                || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains(['f', 'd']))
+                || (w.len() > 1 && (w.starts_with('+') || w.starts_with(':')))
+        })
+    })
+}
+
 /// Whether a Claude permission rule (`Tool`, `Tool(exact)`, `Bash(prefix:*)`, `Edit(~/dir/**)`) covers an action.
 /// A `Bash(prefix:*)` rule matches the prefix as a command anywhere in the line (after `;`, `&&`, `|`, `$(`, a
 /// newline, or a space: `xargs sudo`), so a chained command cannot slip past it; a match too many only means the
@@ -1191,6 +1252,9 @@ pub struct Session {
     pub context_mode: context_policy::Mode,
     /// The window `/compaction` chose (the mode is then static): the agents are told it too. None: no window chosen.
     pub compaction_window: Option<u64>,
+    /// The prices the cost model weighs a fresh start by, for every agent. None: each agent's own
+    /// (`context_policy::Price::CODEX` or `CLAUDE`); tests set `Price::TOKENS` to check the token rule alone.
+    pub context_price: Option<context_policy::Price>,
     /// Number of zero-token Ringo handoff compactions performed in this session.
     pub compactions: u32,
     /// Cumulative context tokens shed across Ringo handoff compactions in this session.
@@ -1997,6 +2061,8 @@ fn agent_env(cmd: &mut Command) {
                 "ANTHROPIC_BASE_URL",
                 "OPENAI_IDENTITY_TOKEN_FILE",
                 "OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX",
             ]
             .contains(&k.as_ref())
         {
@@ -2197,6 +2263,7 @@ impl Session {
             handoff_pinned: false,
             context_mode,
             compaction_window: None,
+            context_price: None,
             compactions: 0,
             context_saved: 0,
             context_note,
@@ -2888,6 +2955,15 @@ impl Session {
         self.windows.get(&agent).copied()
     }
 
+    /// What the cost model takes `agent`'s tokens to cost (see `context_policy::Price`).
+    pub fn price_of(&self, agent: Agent) -> context_policy::Price {
+        self.context_price.unwrap_or_else(|| match agent.spec().adapter {
+            Adapter::Claude => context_policy::Price::CLAUDE,
+            Adapter::Local => context_policy::Price::TOKENS,
+            _ => context_policy::Price::CODEX,
+        })
+    }
+
     /// Pure preview of what Ringo's adaptive compaction policy will do on `agent`'s next turn (zero I/O, zero model calls).
     pub fn adaptive_preview(&self, agent: Agent) -> Option<context_policy::Verdict> {
         if self.context_mode != context_policy::Mode::Adaptive || !self.has_conversation(agent) {
@@ -2912,8 +2988,9 @@ impl Session {
             _ => context_policy::CODEX_TTL_S,
         };
         let cold = idle_s.is_some_and(|i| i > ttl_s);
+        let price = self.price_of(agent);
         // Estimate lean handoff record size without running git diff; bounded conservatively at 1.5k tokens if unknown.
-        let record_est = if fills > threshold || context_policy::could_start_fresh(fills, base, cold) {
+        let record_est = if fills > threshold || context_policy::could_start_fresh(fills, base, cold, price) {
             Some(
                 self.last_assembly
                     .get(&agent)
@@ -2930,11 +3007,17 @@ impl Session {
             record: record_est,
             idle_s,
             ttl_s,
+            price,
             previous_ended_badly: last.is_some_and(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled)),
             continuation: false,
             fresh_last_turn: last.is_some_and(|j| j.started_fresh),
         };
-        Some(context_policy::decide(&signals, threshold))
+        Some(context_policy::decide_with_edit_tx(
+            &signals,
+            threshold,
+            self.context_window(agent).unwrap_or(0),
+            last.is_some_and(|j| !j.touched.is_empty() && !j.ran),
+        ))
     }
 
     /// Whether Claude and Codex read turns get the session-scoped `ringo context-server` MCP tools. Opt-in with
@@ -3347,7 +3430,14 @@ impl Session {
         let (file, index, changed) = (job.dir.join("undo.patch"), job.dir.join("index"), job.changed.clone());
         // git apply alone would also take back a turn's lines in a file edited elsewhere since: compare first
         let now = self.snapshot(&index)?;
-        let mut args = vec!["diff", "--name-only", after.as_str(), now.as_str(), "--"];
+        let mut args = vec![
+            "diff",
+            "--no-renames",
+            "--name-only",
+            after.as_str(),
+            now.as_str(),
+            "--",
+        ];
         args.extend(changed.iter().map(String::as_str));
         let edited = self.folder_git(&args)?;
         if !edited.is_empty() {
@@ -4785,6 +4875,7 @@ impl Session {
                         "-c",
                         "core.quotepath=false",
                         "diff",
+                        "--no-renames",
                         "--name-only",
                         "-z",
                         &before,
@@ -5344,6 +5435,26 @@ impl Session {
         }
     }
 
+    /// Retires idle warm agent subprocesses whose TTL has elapsed, freeing memory proactively
+    /// while the shell sits idle.
+    fn reap_idle_warm(&mut self) {
+        for (_, why) in self.warm.reap_idle() {
+            self.record_diagnostic("warm", why);
+        }
+    }
+
+    /// Earliest background timer owned by the session (sleep-inhibitor grace release or warm-pool
+    /// idle reaping), so the TUI event loop can sleep until needed instead of polling.
+    pub fn next_idle_deadline(&self) -> Option<Instant> {
+        [
+            self.awake.as_ref().and_then(|a| a.next_expiry()),
+            self.warm.next_idle_expiry(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     /// Stops a Codex turn that has been retrying for `CODEX_RETRY_STALL` with no progress at `now`, with its last
     /// error as the failure. The parser counts the same ten minutes when another retry error arrives; this is the
     /// look from outside for the turn that retries and then says nothing more. `now` is a parameter so a test can say
@@ -5378,6 +5489,7 @@ impl Session {
     pub fn pump(&mut self) -> bool {
         let mut changed = self.take_asks();
         self.keep_awake();
+        self.reap_idle_warm();
         while let Ok(event) = self.rx.try_recv() {
             changed = true;
             match event {
@@ -5910,9 +6022,28 @@ impl Session {
         Ok(format!("{said}: {}", parse::short(&p.what, 120)))
     }
 
-    /// Whether an always-ask rule covers this action: such an action reaches the owner every time.
+    /// Whether an always-ask rule covers this action: such an action reaches the owner every time. A command named
+    /// by its path (`/usr/bin/sudo`) counts as its name, and any push that can overwrite or delete what is on the
+    /// remote asks however it is spelled (`git push origin main -f`, `+main`, `--force-with-lease`, `--delete`).
     pub fn always_asks(&self, p: &Permission) -> bool {
-        self.always_ask.iter().any(|rule| rule_covers(rule, p))
+        let bare = (p.tool == "Bash")
+            .then(|| p.input.get("command").and_then(|c| c.as_str()))
+            .flatten()
+            .map(|c| (c, without_command_paths(c)))
+            .filter(|(c, bare)| c != bare)
+            .map(|(_, bare)| {
+                let mut q = p.clone();
+                q.input["command"] = serde_json::Value::String(bare);
+                q
+            });
+        self.always_ask
+            .iter()
+            .any(|rule| rule_covers(rule, p) || bare.as_ref().is_some_and(|q| rule_covers(rule, q)))
+            || (p.tool == "Bash"
+                && p.input
+                    .get("command")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(rewrites_remote))
     }
 
     /// Writes an answer to the agent, logs it in the job, and keeps it in the session's action log.
@@ -6032,6 +6163,7 @@ impl Session {
                         "core.quotepath=false",
                         "diff",
                         "--cached",
+                        "--no-renames",
                         "--name-only",
                         "-z",
                         base,
@@ -8473,7 +8605,7 @@ sleep 10 & wait $!"#;
                 "{sent} bytes over {}",
                 record_cap(fills, Some(base))
             );
-            let room = context_policy::record_room(fills, base, false);
+            let room = context_policy::record_room(fills, base, false, context_policy::Price::TOKENS);
             assert!(
                 sent as u64 / 4 <= room,
                 "fills {fills}: {} tokens over a room of {room}",
@@ -8485,6 +8617,7 @@ sleep 10 & wait $!"#;
                 record: Some(sent as u64 / 4),
                 idle_s: Some(0),
                 ttl_s: context_policy::CODEX_TTL_S,
+                price: context_policy::Price::TOKENS,
                 previous_ended_badly: false,
                 continuation: false,
                 fresh_last_turn: false,
@@ -8811,6 +8944,8 @@ sleep 10 & wait $!"#;
     fn ctx_session(name: &str, fills: u64) -> (Session, Agent) {
         let mut s = record_session();
         s.context_mode = context_policy::Mode::Static;
+        // the token rule alone; `warm_codex_resumes_at_its_own_prices_and_starts_fresh_cold` checks the prices
+        s.context_price = Some(context_policy::Price::TOKENS);
         s.codex_home = s.dir.join("codex-home");
         fs::create_dir_all(&s.codex_home).unwrap();
         let agent = Agent::from_name(name).unwrap();
@@ -8919,6 +9054,37 @@ sleep 10 & wait $!"#;
             let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
             assert!(!fresh && !log.contains("ctx agy"), "{log}");
         }
+    }
+
+    #[test]
+    fn local_compaction_uses_tokens_without_a_subscription_discount() {
+        let (mut s, agent) = ctx_session("ollama", 56_000);
+        s.context_price = None;
+        assert_eq!(s.price_of(agent), context_policy::Price::TOKENS);
+        s.context_price = Some(context_policy::Price::CLAUDE);
+        assert_eq!(s.price_of(agent), context_policy::Price::CLAUDE);
+    }
+
+    #[test]
+    fn warm_codex_resumes_at_its_own_prices_and_starts_fresh_cold() {
+        // 56k carried over a 13k base: revision 4's token rule started fresh here; priced, the cached carry is cheaper
+        let (mut s, agent) = ctx_session("codex", 56_000);
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.context_price = None;
+        s.bases.insert(agent, VecDeque::from([13_000]));
+        let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
+        assert!(
+            !fresh && log.contains("ctx codex: resume — fills 56.0k base 13.0k: cannot pay even with an empty record"),
+            "{log}"
+        );
+        // the same thread after an hour away: its cache has expired, so the record is the cheaper start
+        let (mut s, agent) = ctx_session("codex", 56_000);
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.context_price = None;
+        s.bases.insert(agent, VecDeque::from([13_000]));
+        s.jobs[0].started = Instant::now() - Duration::from_secs(2 * 3600);
+        let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
+        assert!(fresh && log.contains("(cold)"), "{log}");
     }
 
     #[test]

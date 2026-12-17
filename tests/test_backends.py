@@ -98,7 +98,8 @@ print(json.dumps(seen))
 new, owner, code = (sys.argv[1:] + ['', '', ''])[:3]
 if new:
     tmp = c / 'tmp'
-    tmp.write_text('{"tokens": ' if new == 'garbage' else json.dumps({'tokens': {'refresh_token': new}}))
+    tmp.write_text({'garbage': '{"tokens": ', 'empty': '{}', 'list': '[]'}.get(new)
+                   or json.dumps({'tokens': {'refresh_token': new}}))
     os.replace(tmp, a)
 if owner:
     Path(owner).write_text(json.dumps({'tokens': {'refresh_token': 'owner'}}))
@@ -178,6 +179,8 @@ class CodexHomeTest(unittest.TestCase):
         before = self.auth.stat().st_mtime_ns
         self.run_child()
         self.run_child('garbage')
+        self.run_child('empty')  # valid JSON that is no longer a login: never signs the owner out
+        self.run_child('list')
         self.assertEqual((self.token(), self.auth.stat().st_mtime_ns), ('r1', before))
         self.assertFalse((self.owner / '.ringo-auth.lock').exists())
 

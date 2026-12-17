@@ -32,6 +32,8 @@ Subscriptions, access & updates:
 
 Pipelines:
   ringo review|design|work  run a Ringo pipeline natively (with release state, ringo.py selects the runtime)
+  ringo check [--test CMD]  is the change done? run the project's checks, get another vendor's review, print one
+                            JSON receipt (verdict, evidence, cost); --last prints the newest receipt
   ringo research ...        run Ringo's source-verified research pipeline (Python runtime)
   ringo wait|release ...    wait on a traced run, or stage/activate/rollback local releases
   ringo tools [--repo PATH] [--state DIR]
@@ -61,6 +63,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "review",
     "design",
     "work",
+    "check",
     "research",
     "wait",
     "release",
@@ -110,9 +113,11 @@ fn main() -> ExitCode {
         || command == Some("local-worker")
         || command == Some("tools")
         || (std::env::var_os("RINGO_PIPELINE_CHILD").is_none()
-            && matches!(command, Some("review" | "design" | "wait")));
+            && matches!(command, Some("review" | "design" | "check" | "wait")));
     if std::env::var_os("RINGO_CHILD").is_some() && !allowed {
-        eprintln!("ringo: refusing recursive execution (RINGO_CHILD); shell agents may use review, design or wait");
+        eprintln!(
+            "ringo: refusing recursive execution (RINGO_CHILD); shell agents may use review, design, check or wait"
+        );
         return ExitCode::from(2);
     }
     // a first word that is not UTF-8 is a word Ringo does not know, not the absence of one (which opens the shell)
@@ -281,7 +286,7 @@ fn main() -> ExitCode {
         }
         Some("review" | "design" | "work") => pipeline(args),
         Some("tools") => tools(&args[1..]),
-        Some("research" | "release") => harness(args),
+        Some("research" | "release" | "check") => harness(args),
         // A word Ringo does not know is answered here, not by ringo.py's parser, which names a file the owner never
         // ran and lists two of the commands.
         Some(other) => {

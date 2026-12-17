@@ -42,6 +42,7 @@ Start with a task you want to do. The references and research notes can wait unt
 | [Context compaction](architecture/CONTEXT-COMPACTION.md) | Context handling and its implementation limits |
 | [Latency measurement](architecture/LATENCY.md) | Where a shell answer's time goes, and the offline timing methodology |
 | [Terminal feedback](architecture/TERMINAL-PERFORMANCE.md) | Live status lines and throughput reporting |
+| [Idle efficiency](architecture/IDLE-EFFICIENCY.md) | CLI idle invariants, the idle benchmark script, and power budgets for a future GUI |
 | [Task engine plan](architecture/RINGO-TASK-ENGINE-PLAN.md) | Phased plan for persistent tasks, cross-agent handoff and evidence-backed completion |
 | [Task checks handoff](architecture/OPENCODE-TASK-VERIFICATION-HANDOFF.md) | Implementation brief for durable checks and reviews within a task |
 
@@ -68,6 +69,7 @@ inputs and explicit numeric budgets; preparation and offline replay supply no li
 | [Improvement log](evaluation/IMPROVEMENT-LOG.md) | Generated results backed by committed, pinned evidence in [`evaluation/improvements/`](evaluation/improvements/) |
 | [HarBenchmark](evaluation/HARBENCHMARK.md) | Public development cases and an offline scorer |
 | [Benchmark gaps](evaluation/BENCHMARK-GAPS.md) | Where present evaluation falls short |
+| [Done bench](evaluation/DONE-BENCH.md) | Whether `ringo check` catches agent work called done that fails hidden tests, against bars set beforehand |
 | [Handoff bench](evaluation/HANDOFF-BENCH.md) | One-turn trials of the handoff record and turn-policy instructions, with a spend cap |
 | [Overfitting guardrails](evaluation/OVERFITTING-GUARDRAILS.md) | Held-out data rules and remaining limits |
 | [Optimization regression cases](evaluation/OPTIMIZE-CASES.md) | Release integrity and timing regression coverage |
