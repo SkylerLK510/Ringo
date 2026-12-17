@@ -379,6 +379,7 @@ pub fn run_worker_with(
     let mut total_out: u64 = 0;
     let mut last_context: u64 = 0;
     let mut final_reply = String::new();
+    let mut nudged_unknown_tool = false;
 
     for round in 0..MAX_TOOL_ROUNDS {
         let _ = emit(
@@ -473,6 +474,22 @@ pub fn run_worker_with(
         }
 
         if tool_calls.is_empty() {
+            // Small models often "call" a function they just read (`{"name": "merge", ...}`) or give the
+            // answer in that shape. That is not an answer: say once that it is not a tool and ask again.
+            if !nudged_unknown_tool
+                && round + 1 < MAX_TOOL_ROUNDS
+                && let Some(name) = unknown_tool_call_name(&content)
+            {
+                nudged_unknown_tool = true;
+                messages.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "`{name}` is not a tool you can call. Work out the answer yourself from what you have \
+                         read, and reply with the answer in the format the question asked for."
+                    )
+                }));
+                continue;
+            }
             final_reply = content;
             if !final_reply.is_empty() {
                 let _ = emit(out, &json!({"type": "reply", "text": final_reply}));
@@ -688,6 +705,11 @@ const LOCAL_TOOL_NAMES: &[&str] = &[
 /// Fallback parser for local models (e.g. Qwen2.5-Coder on Ollama) that emit JSON tool calls
 /// directly inside `message.content` (optionally wrapped in markdown fences or `<tool_call>` tags)
 /// instead of populating the structured `message.tool_calls` array.
+///
+/// Qwen2.5-Coder 7B often writes a whole plan as several JSON objects on separate lines, e.g. a
+/// `read_file` followed by a `ringo_hydrate` on a placeholder handle it has not seen yet. Only the
+/// first known call is kept: the later ones depend on results the model has not read, and it gets
+/// another round to ask again once it has.
 fn extract_content_tool_calls(content: &str, round: usize) -> Vec<Value> {
     let mut s = content.trim();
     if s.is_empty() {
@@ -695,7 +717,7 @@ fn extract_content_tool_calls(content: &str, round: usize) -> Vec<Value> {
     }
     if let Some(rest) = s.strip_prefix("<tool_call>") {
         s = rest.trim();
-        if let Some(inner) = s.strip_suffix("</tool_call>") {
+        if let Some((inner, _)) = s.split_once("</tool_call>") {
             s = inner.trim();
         }
     }
@@ -707,15 +729,23 @@ fn extract_content_tool_calls(content: &str, round: usize) -> Vec<Value> {
             s = inner.trim();
         }
     }
-    let parsed: Value = match serde_json::from_str(s) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let candidates: Vec<&Value> = match &parsed {
-        Value::Object(_) => vec![&parsed],
-        Value::Array(arr) => arr.iter().collect(),
-        _ => return Vec::new(),
-    };
+    // A stream of one or more JSON values (one object, an array, or objects on separate lines).
+    // Stop at the first value that does not parse; if none parse, this is not a tool call.
+    let mut values = Vec::new();
+    for value in serde_json::Deserializer::from_str(s).into_iter::<Value>() {
+        match value {
+            Ok(v) => values.push(v),
+            Err(_) => break,
+        }
+    }
+    let candidates: Vec<&Value> = values
+        .iter()
+        .flat_map(|v| match v {
+            Value::Object(_) => vec![v],
+            Value::Array(arr) => arr.iter().collect(),
+            _ => Vec::new(),
+        })
+        .collect();
     let mut out = Vec::new();
     for (idx, obj) in candidates.into_iter().enumerate() {
         let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
@@ -741,8 +771,37 @@ fn extract_content_tool_calls(content: &str, round: usize) -> Vec<Value> {
                 "arguments": args_str
             }
         }));
+        break;
     }
     out
+}
+
+/// The name in a reply that is only a call-shaped JSON object (`{"name": ..}` with at most `arguments` or
+/// `parameters` beside it) naming something that is not one of the worker's tools.
+fn unknown_tool_call_name(content: &str) -> Option<String> {
+    let mut s = content.trim();
+    if s.starts_with("```") {
+        s = s.split_once('\n').map(|(_, rest)| rest).unwrap_or("").trim();
+        s = s.strip_suffix("```").unwrap_or(s).trim();
+    }
+    let Value::Object(obj) = serde_json::from_str::<Value>(s).ok()? else {
+        return None;
+    };
+    if !obj
+        .keys()
+        .all(|k| matches!(k.as_str(), "name" | "arguments" | "parameters"))
+    {
+        return None;
+    }
+    let name = obj.get("name")?.as_str()?;
+    (!LOCAL_TOOL_NAMES.contains(&name)).then(|| name.to_string())
+}
+
+/// Bytes of a `read_file` result shown to the model as-is: a quarter of the context window at about three
+/// bytes a token. A file the model asked to read that fits is worth more whole than as a folded stub that a
+/// small model will not hydrate; larger files still fold.
+fn read_inline_budget(window_tokens: u64) -> usize {
+    usize::try_from(window_tokens.saturating_mul(3) / 4).unwrap_or(usize::MAX)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -773,6 +832,9 @@ fn execute_local_tool(
                 Ok(raw) => {
                     let _ = ledger.track_file(cfg.turn_number.max(1), rel, Some(&cfg.cwd));
                     let sliced = slice_if_requested(&raw, args["start_line"].as_u64(), args["end_line"].as_u64());
+                    if sliced.len() <= read_inline_budget(cfg.window) {
+                        return sliced;
+                    }
                     match store.fold_tool_output("read_file", rel, &sliced) {
                         Ok(FoldedOutput::Folded { entry, stub }) => {
                             let _ = chain.record(
@@ -1198,7 +1260,8 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let big_file = dir.join("big.log");
-        let content: String = (1..=120).map(|i| format!("entry {i}: ok\n")).collect();
+        // Larger than read_inline_budget(16_384), so the read folds.
+        let content: String = (1..=1500).map(|i| format!("entry {i}: ok\n")).collect();
         fs::write(&big_file, &content).unwrap();
 
         let cfg = LocalWorkerConfig {
@@ -1291,7 +1354,7 @@ mod tests {
 
         let store = SessionEvidenceStore::open(&cfg.session_dir);
         assert_eq!(store.list_entries().len(), 1);
-        assert_eq!(store.list_entries()[0].lines, 120);
+        assert_eq!(store.list_entries()[0].lines, 1500);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1360,7 +1423,36 @@ mod tests {
         assert_eq!(parsed_tagged.len(), 1);
         assert_eq!(parsed_tagged[0]["function"]["name"], "ringo_evidence_search");
 
+        // Qwen2.5-Coder 7B writing its whole plan as JSON lines: keep only the first known call.
+        let plan = "{\"name\": \"read_file\", \"arguments\": {\"path\": \"duplex_log.py\"}}\n{\"name\": \"ringo_hydrate\", \"arguments\": {\"id\": \"ev:<hash>\"}}\n{\"name\": \"eval\", \"arguments\": {\"code\": \"f()\"}}";
+        let parsed_plan = extract_content_tool_calls(plan, 3);
+        assert_eq!(parsed_plan.len(), 1);
+        assert_eq!(parsed_plan[0]["function"]["name"], "read_file");
+        let unknown_first =
+            "{\"name\": \"eval\", \"arguments\": {}}\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.py\"}}";
+        let parsed_unknown_first = extract_content_tool_calls(unknown_first, 4);
+        assert_eq!(parsed_unknown_first.len(), 1);
+        assert_eq!(parsed_unknown_first[0]["function"]["name"], "read_file");
+
+        // A JSON answer that is not a tool call stays an answer.
+        assert!(extract_content_tool_calls("```json\n[[\"a\", 1, 2]]\n```", 0).is_empty());
+
         // Regular prose or unknown tool names must not be treated as tool calls.
+        assert_eq!(
+            unknown_tool_call_name(r#"{"name": "merge", "arguments": {"base": {}}}"#).as_deref(),
+            Some("merge")
+        );
+        assert_eq!(
+            unknown_tool_call_name("```json\n{\"name\": \"mean\"}\n```").as_deref(),
+            Some("mean")
+        );
+        assert_eq!(
+            unknown_tool_call_name(r#"{"name": "read_file", "arguments": {}}"#),
+            None
+        );
+        assert_eq!(unknown_tool_call_name(r#"{"name": "Ada", "age": 36}"#), None);
+        assert_eq!(unknown_tool_call_name("[1, 2]"), None);
+        assert_eq!(read_inline_budget(16_384), 12_288);
         assert!(extract_content_tool_calls("Here is the answer.", 0).is_empty());
         assert!(extract_content_tool_calls(r#"{"name": "unknown_tool", "arguments": {}}"#, 0).is_empty());
     }
