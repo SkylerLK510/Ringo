@@ -818,5 +818,89 @@ class GrepFallbackTest(unittest.TestCase):
             self.assertNotIn(noisy, blocks(m))
 
 
+class CompactDependencyTest(unittest.TestCase):
+    """Capability-retention + efficiency tests for dependency-aware compact mode and unified mode selection."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_compact_retains_referenced_intra_file_definitions_while_reducing_bytes(self):
+        repo = Path(self.tmp.name) / 'repo'
+        repo.mkdir()
+        git(repo, 'init', '-q')
+        header = (
+            'TAX_PRECISION = 100\n\n'
+            'def compute_tax_rate(tier):\n'
+            '    # returns integer basis points scaled by TAX_PRECISION\n'
+            '    rates = {"standard": 825, "reduced": 500}\n'
+            '    return rates.get(tier, 0) / TAX_PRECISION\n\n'
+        )
+        padding = ''.join(f'def unrelated_helper_{i}(x):\n    return x + {i}\n\n' for i in range(600))
+        footer_old = (
+            'def calculate_invoice(amount, tier):\n'
+            '    rate = compute_tax_rate(tier)\n'
+            '    return amount * (1 + rate / 100)\n'
+        )
+        # Introduced calculation bug: divides by TAX_PRECISION a second time.
+        footer_new = (
+            'def calculate_invoice(amount, tier):\n'
+            '    rate = compute_tax_rate(tier) / TAX_PRECISION\n'
+            '    return amount * (1 + rate)\n'
+        )
+        (repo / 'pricing.py').write_text(header + padding + footer_old)
+        git(repo, 'add', '-A')
+        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base')
+        base = git(repo, 'rev-parse', 'HEAD').strip()
+        (repo / 'pricing.py').write_text(header + padding + footer_new)
+        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qam', 'head')
+        head = git(repo, 'rev-parse', 'HEAD').strip()
+
+        full_m = context.build(repo, base, head, mode='full')
+        windowed_m = context.build(repo, base, head, mode='windowed')
+        compact_m = context.build(repo, base, head, mode='compact')
+
+        # Efficiency: compact is substantially smaller than full.
+        self.assertLess(len(compact_m.encode()), len(full_m.encode()) * 0.45)
+        # Capability retention: plain windowed drops the helper body, whereas compact keeps both
+        # TAX_PRECISION and the full compute_tax_rate body needed to spot the double-division bug.
+        windowed_body = section(windowed_m, 'pricing.py (after the change)').split('--- outline ---')[0]
+        compact_body = section(compact_m, 'pricing.py (after the change)').split('--- outline ---')[0]
+        self.assertNotIn('return rates.get(tier, 0) / TAX_PRECISION', windowed_body)
+        self.assertIn('TAX_PRECISION = 100', compact_body)
+        self.assertIn('def compute_tax_rate(tier):', compact_body)
+        self.assertIn('return rates.get(tier, 0) / TAX_PRECISION', compact_body)
+        self.assertIn('rate = compute_tax_rate(tier) / TAX_PRECISION', compact_body)
+
+    def test_choose_context_mode_unified_policy(self):
+        repo = Path(self.tmp.name) / 'mode-repo'
+        repo.mkdir()
+        git(repo, 'init', '-q')
+        (repo / 'small.py').write_text('x = 1\n')
+        git(repo, 'add', '-A')
+        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base')
+        base = git(repo, 'rev-parse', 'HEAD').strip()
+        (repo / 'small.py').write_text('x = 2\n')
+        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qam', 'small-head')
+        small_head = git(repo, 'rev-parse', 'HEAD').strip()
+
+        mode, reason, size = context.choose_context_mode(repo, base, small_head, env={})
+        self.assertEqual((mode, reason), ('auto', 'threshold'))
+        self.assertLessEqual(size, context.COMPACT_THRESHOLD)
+        self.assertEqual(context.choose_context_mode(repo, base, small_head, env={'RINGO_REVIEW_CONTEXT_MODE': 'full'})[:2],
+                         ('full', 'env'))
+        self.assertEqual(context.choose_context_mode(repo, base, small_head, explicit_mode='windowed',
+                                                     env={'RINGO_REVIEW_CONTEXT_MODE': 'full'})[:2],
+                         ('windowed', 'explicit'))
+
+        (repo / 'huge.py').write_text('# filler line\n' * 4000)
+        git(repo, 'add', 'huge.py')
+        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'huge-head')
+        huge_head = git(repo, 'rev-parse', 'HEAD').strip()
+        mode, reason, size = context.choose_context_mode(repo, base, huge_head, env={})
+        self.assertEqual((mode, reason), ('compact', 'threshold'))
+        self.assertGreater(size, context.COMPACT_THRESHOLD)
+
+
 if __name__ == '__main__':
     unittest.main()

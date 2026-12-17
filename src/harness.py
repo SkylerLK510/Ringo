@@ -1473,7 +1473,9 @@ def main(argv=None, *, prog='harness.py'):
         if args.repo and args.context_budget is None:
             args.context_budget = context.BUDGET
         if args.repo and args.context_mode is None:
-            args.context_mode = 'auto'
+            env_mode = (os.environ.get('RINGO_REVIEW_CONTEXT_MODE') or '').strip()
+            env_override = {'RINGO_REVIEW_CONTEXT_MODE': env_mode} if env_mode in context.MODES else {}
+            args.context_mode = context.choose_context_mode(args.repo, args.base, args.head, None, env_override)[0]
     if args.max_calls is not None:
         parser.error('--max-calls was removed: the plan sets the number of calls (docs/reference/HARNESS.md)')
     return task(args, args.command)

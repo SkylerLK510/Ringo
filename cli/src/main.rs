@@ -303,27 +303,29 @@ fn main() -> ExitCode {
 }
 
 const TOOLS_USAGE: &str = "\
-usage: ringo tools [--repo PATH] [--state DIR]
+usage: ringo tools [--mcp] [--repo PATH] [--state DIR]
 
 Read one task or evidence request as JSON from stdin and write one JSON response.
+With --mcp, run a read-only stdio JSON-RPC 2.0 MCP server exposing select_read and batch_read.
 Protocol refusals return JSON with ok=false and exit 0.
 
+  --mcp          Serve read-only MCP JSON-RPC 2.0 requests over stdio
   --repo PATH    Bind requests to this repository (default: current folder)
   --state DIR    Read from this state directory (default: Ringo's state directory)
   -h, --help     Show this help message
 ";
 
-/// `ringo tools [--repo PATH] [--state DIR]`: one read-only gateway request on stdin, one JSON response on stdout.
-/// This is a transport for agents, not a pipeline: it starts no model, shell or nested Ringo run and mutates no task.
-/// A structured refusal still exits 0; a host reads the response's `ok`, as the protocol says.
+/// `ringo tools [--mcp] [--repo PATH] [--state DIR]`: read-only gateway transport for agents.
+/// Starts no model, shell or nested Ringo run and mutates no task.
 fn tools(args: &[OsString]) -> ExitCode {
-    use ringo_cli::gateway::{Gateway, MAX_REQUEST_BYTES};
+    use ringo_cli::gateway::{Gateway, MAX_REQUEST_BYTES, mcp};
     use std::io::Read;
 
-    let (mut repo, mut state) = (None, None);
+    let (mut repo, mut state, mut serve_mcp) = (None, None, false);
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.to_str() {
+            Some("--mcp") => serve_mcp = true,
             Some("--repo") => match rest.next() {
                 Some(value) => repo = Some(PathBuf::from(value)),
                 None => return tools_usage("--repo needs a path"),
@@ -353,6 +355,15 @@ fn tools(args: &[OsString]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if serve_mcp {
+        return match mcp::serve_mcp(&gateway, std::io::stdin().lock(), std::io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("ringo tools --mcp: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let mut bytes = Vec::new();
     // Bound the read itself: an oversized request is refused by the gateway, never buffered without limit.
     if let Err(e) = std::io::stdin()

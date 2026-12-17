@@ -236,23 +236,27 @@ class CheckTest(unittest.TestCase):
         code, r = self.run_check('--test', PASS, '--no-review', env=env)
         self.assertEqual(r['verdict'], 'done')
 
-    def test_review_defaults_to_compact_context_mode_and_respects_override(self):
-        self.assertEqual(check.resolve_context_mode(None, {}), 'compact')
+    def test_review_uses_unified_context_mode_and_respects_override(self):
+        # Small changes default to 'auto' (full changed files); overrides win cleanly.
+        self.assertEqual(check.resolve_context_mode(None, {}), 'auto')
         self.assertEqual(check.resolve_context_mode(None, {'RINGO_REVIEW_CONTEXT_MODE': 'full'}), 'full')
-        self.assertEqual(check.resolve_context_mode('auto', {'RINGO_REVIEW_CONTEXT_MODE': 'full'}), 'auto')
-        self.assertEqual(check.resolve_context_mode(None, {'RINGO_REVIEW_CONTEXT_MODE': 'bogus'}), 'compact')
-        # End-to-end: default compact mode omits duplicate file blocks for whole added files,
-        # while --context-mode full restores the full file block.
-        (self.repo / 'added.py').write_text(''.join(f'LINE_{i} = {i}\n' for i in range(40)))
+        self.assertEqual(check.resolve_context_mode('compact', {'RINGO_REVIEW_CONTEXT_MODE': 'full'}), 'compact')
+        self.assertEqual(check.resolve_context_mode(None, {'RINGO_REVIEW_CONTEXT_MODE': 'bogus'}), 'auto')
+        # Large changes (> 48 KB changed files) automatically select dependency-aware 'compact'.
+        (self.repo / 'large.py').write_text('# filler line\n' * 4000)
         p_compact = self.tmp / 'prompt_compact.txt'
         code, r_compact = self.run_check('--test', PASS, env={**self.env, 'PROMPT_FILE': str(p_compact)})
         self.assertEqual((code, r_compact['verdict']), (0, 'done'), r_compact)
+        self.assertEqual(r_compact['review']['context_mode'], 'compact')
+        self.assertEqual(r_compact['review']['context_telemetry']['reason'], 'threshold')
         compact_text = p_compact.read_text()
         self.assertIn('; changed files: compact', compact_text)
         p_full = self.tmp / 'prompt_full.txt'
         code, r_full = self.run_check('--test', PASS, '--context-mode', 'full',
                                       env={**self.env, 'PROMPT_FILE': str(p_full)})
         self.assertEqual((code, r_full['verdict']), (0, 'done'), r_full)
+        self.assertEqual(r_full['review']['context_mode'], 'full')
+        self.assertEqual(r_full['review']['context_telemetry']['reason'], 'explicit')
         full_text = p_full.read_text()
         self.assertNotIn('; changed files: compact', full_text)
         self.assertLess(len(compact_text), len(full_text))

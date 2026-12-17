@@ -27,9 +27,13 @@ from pathlib import Path, PurePosixPath
 
 BUDGET = 400_000      # bytes of material, including the change itself and the manifest
 WHOLE_FILE = 16_000   # an unchanged file up to this size goes in whole; a larger one as windows around matches
+COMPACT_THRESHOLD = 48_000  # changed-file bytes above which default review context uses dependency-aware compact mode
 WINDOW = 15           # lines of context above and below each match in a windowed file
 LISTED = 200          # manifest lines per list before it summarizes the rest
 CHANGED_WINDOW = 25   # lines above and below each changed line in a windowed changed file (to be tuned by measurement)
+DEP_REF_WINDOW = 3    # lines above and below each changed line scanned for intra-file referenced identifiers
+DEP_MAX_LINES = 40    # maximum lines included per referenced intra-file definition in compact mode
+DEP_MAX_DEFS = 12     # maximum referenced intra-file definitions included per file in compact mode
 REFILL_STEPS = (60, 150)  # auto mode re-widens windowed changed files through these, then to the whole file
 LONG_LINE = 1000      # in windowed mode a longer line is cut to this many characters
 OUTLINE_LISTED = 200  # outline lines of one windowed changed file before it summarizes the rest
@@ -69,6 +73,7 @@ KIND_ORDER = ('definition', 'subclass', 'reference', 'test')
 HUNK = re.compile(r'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)')
 PLAIN_NAME = re.compile(r'[^"\\\s\x00-\x1f\x7f]+')  # names git prints unquoted
 PY_DEF = re.compile(r'^\s*(?:async\s+)?(?:def|class)\b')  # a Python definition line, for the outline
+IDENT_RE = re.compile(IDENT)
 
 
 class ContextError(ValueError):
@@ -597,15 +602,139 @@ def outline(rows, spans, python):
     return '\n'.join(lines) + '\n'
 
 
-def changed_windows(path, rows, points, width):
+def changed_windows(path, rows, points, width, include_deps=False):
     """(block text after the label, shown spans 'a-b') of a large changed file: windows of +-width lines around each
-    changed line and the outline of the definitions outside them. rows are the file's lines, long ones already cut."""
+    changed line, optional referenced intra-file definitions (compact mode), and the outline of the definitions
+    outside them. rows are the file's lines, long ones already cut."""
     count = len(rows)
-    spans = spans_around(count, {min(max(n, 1), count) for n in points}, width)
-    head = (f'(windowed: {count} lines at head; shown: \u00b1{width} lines around each change and the outline below; '
-            'other lines are unchanged since the merge base)\n')
+    clamped = {min(max(n, 1), count) for n in points}
+    base_spans = spans_around(count, clamped, width)
+    deps = intra_file_dependency_spans(path, rows, clamped, base_spans) if include_deps else []
+    if deps:
+        spans = merge_spans([*base_spans, *deps])
+        head = (f'(windowed: {count} lines at head; shown: \u00b1{width} lines around each change, '
+                f'{len(deps)} referenced intra-file definition(s), and the outline below; '
+                'other lines are unchanged since the merge base)\n')
+    else:
+        spans = base_spans
+        head = (f'(windowed: {count} lines at head; shown: \u00b1{width} lines around each change and the outline below; '
+                'other lines are unchanged since the merge base)\n')
     return (head + ''.join(span_text(rows, a, b) for a, b in spans) + outline(rows, spans, path.endswith('.py')),
             [f'{a}-{b}' for a, b in spans])
+
+
+def _ident_tokens(line):
+    return {m for m in IDENT_RE.findall(line) if len(m) >= 3 and m not in COMMON and not re.fullmatch(r'_+', m)}
+
+
+def _definition_span(rows, line_no, python):
+    count = len(rows)
+    row = rows[line_no - 1]
+    start = line_no
+    for _ in range(5):
+        if start <= 1:
+            break
+        prev = rows[start - 2].lstrip(' \t')
+        if (python and prev.startswith('@')) or (not python and prev.startswith('#[')):
+            start -= 1
+        else:
+            break
+    limit = min(count, line_no + DEP_MAX_LINES - 1)
+    if python:
+        base_indent = len(row) - len(row.lstrip(' \t'))
+        last_nonblank = line_no
+        for j in range(line_no + 1, limit + 1):
+            r = rows[j - 1]
+            if r.strip(' \t') == '':
+                continue
+            if len(r) - len(r.lstrip(' \t')) <= base_indent:
+                break
+            last_nonblank = j
+        end = last_nonblank
+    elif '{' in row:
+        depth = row.count('{') - row.count('}')
+        end = line_no
+        if depth > 0:
+            for j in range(line_no + 1, limit + 1):
+                depth += rows[j - 1].count('{') - rows[j - 1].count('}')
+                end = j
+                if depth <= 0:
+                    break
+    elif line_no < limit and ';' not in row and '{' in rows[line_no]:
+        depth = rows[line_no].count('{') - rows[line_no].count('}')
+        end = line_no + 1
+        if depth > 0:
+            for j in range(line_no + 2, limit + 1):
+                depth += rows[j - 1].count('{') - rows[j - 1].count('}')
+                end = j
+                if depth <= 0:
+                    break
+    else:
+        end = line_no
+    return [start, end]
+
+
+def intra_file_dependency_spans(path, rows, points, base_spans):
+    """Referenced unchanged definitions elsewhere in the same large changed file (compact mode)."""
+    count = len(rows)
+    if count == 0 or not points:
+        return []
+    inside = set()
+    for a, b in base_spans:
+        inside.update(range(a, b + 1))
+    refs = set()
+    for p in points:
+        for k in range(max(1, p - DEP_REF_WINDOW), min(count, p + DEP_REF_WINDOW) + 1):
+            refs.update(_ident_tokens(rows[k - 1]))
+    if not refs:
+        return []
+    python = path.endswith('.py')
+    dep_spans = []
+    for i in range(1, count + 1):
+        if i in inside:
+            continue
+        if text_symbols([], [rows[i - 1]]) & refs:
+            a, b = _definition_span(rows, i, python)
+            dep_spans.append([a, b])
+            inside.update(range(a, b + 1))
+            if len(dep_spans) >= DEP_MAX_DEFS:
+                break
+    return dep_spans
+
+
+def changed_files_bytes(repo, base, head):
+    """Total blob bytes of changed files at head (read-only, offline)."""
+    repo = Path(repo)
+    base_id, head_id = commit(repo, base, 'base'), commit(repo, head, 'head')
+    mb = git(repo, 'merge-base', base_id, head_id).strip()
+    pairs = changes(repo, mb, head_id)
+    total = 0
+    with Objects(repo) as objects:
+        for _, new in pairs:
+            if not new:
+                continue
+            found = objects.read(head_id, new)
+            if found and found[0] == 'blob':
+                total += len(found[1])
+    return total
+
+
+def choose_context_mode(repo, base, head, explicit_mode=None, env=None):
+    """Unified dependency-aware review context mode selection: explicit > RINGO_REVIEW_CONTEXT_MODE >
+    'compact' when changed files exceed COMPACT_THRESHOLD bytes else 'auto'. Returns (mode, reason, changed_bytes)."""
+    if explicit_mode:
+        return explicit_mode, 'explicit', None
+    source_env = os.environ if env is None else env
+    env_mode = (source_env.get('RINGO_REVIEW_CONTEXT_MODE') or '').strip()
+    if env_mode:
+        return env_mode, 'env', None
+    try:
+        total = changed_files_bytes(repo, base, head)
+    except ContextError:
+        return 'auto', 'fallback', None
+    if total > COMPACT_THRESHOLD:
+        return 'compact', 'threshold', total
+    return 'auto', 'threshold', total
 
 
 def merge_spans(spans):
@@ -850,7 +979,8 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
             raw = line_rows(text)
             entry = {'path': path, 'text': text, 'rows': [cut_line(r) for r in raw],
                      'points': points[pair_of[path]], 'index': len(parts), 'whole': False, 'units': None, 'long': [],
-                     'clipped': [], 'cut': frozenset(n for n, r in enumerate(raw, 1) if len(r) > LONG_LINE)}
+                     'clipped': [], 'cut': frozenset(n for n, r in enumerate(raw, 1) if len(r) > LONG_LINE),
+                     'include_deps': compact}
             if structured and path.endswith('.py'):
                 # a deletion's line above, past blank lines (git may put the deleted lines after a blank one)
                 above = {next((k for k in range(min(n, len(raw)), 0, -1) if raw[k - 1].strip(' \t\x0c')), n)
@@ -1021,7 +1151,8 @@ def wide(entry, width):
         body, entry['spans'], entry['long'], entry['clipped'] = structured_windows(
             entry['rows'], entry['points'], width, entry['units'], entry['cut'])
     else:
-        body, entry['spans'] = changed_windows(entry['path'], entry['rows'], entry['points'], width)
+        body, entry['spans'] = changed_windows(
+            entry['path'], entry['rows'], entry['points'], width, include_deps=bool(entry.get('include_deps')))
     block, entry['width'] = f"=== {entry['path']} (after the change) ===\n{body}", width
     if len(block.encode()) >= len(whole_block(entry).encode()):
         block, entry['whole'] = whole_block(entry), True

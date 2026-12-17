@@ -376,12 +376,12 @@ class Helper(unittest.TestCase):
                                   '--pr-text', str(pr_file), env=self.env)
         self.assertEqual((code, refused['status']), (2, 'refused'))
 
-    def test_large_change_auto_selects_windowed_context_mode(self):
+    def test_large_change_auto_selects_compact_context_mode(self):
         (self.repo / 'big.py').write_text('# filler line\n' * 4000)  # > 48 KB
         code, out, proc = helper('review', '--repo', str(self.repo), '--', '--backend', str(self.model), env=self.env)
         self.assertEqual(code, 0, proc.stdout + proc.stderr)
-        self.assertEqual(out['context_mode'], 'windowed')
-        self.assertIn('--context-mode windowed', out['command'])
+        self.assertEqual(out['context_mode'], 'compact')
+        self.assertIn('--context-mode compact', out['command'])
         code, full_out, _ = helper('review', '--repo', str(self.repo), '--context-mode', 'full',
                                    '--', '--backend', str(self.model), env=self.env)
         self.assertEqual((code, full_out['context_mode']), (0, 'full'))

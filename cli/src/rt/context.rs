@@ -25,12 +25,20 @@ use std::sync::LazyLock;
 pub const BUDGET: i64 = 400_000;
 /// An unchanged file up to this size goes in whole; a larger one as windows around matches.
 pub const WHOLE_FILE: i64 = 16_000;
+/// Changed-file bytes above which default review context uses dependency-aware compact mode.
+pub const COMPACT_THRESHOLD: usize = 48_000;
 /// Lines of context above and below each match in a windowed file.
 pub const WINDOW: i64 = 15;
 /// Manifest lines per list before it summarizes the rest.
 pub const LISTED: usize = 200;
 /// Lines above and below each changed line in a windowed changed file (to be tuned by measurement).
 pub const CHANGED_WINDOW: i64 = 25;
+/// Lines above and below each changed line scanned for intra-file referenced identifiers.
+pub const DEP_REF_WINDOW: i64 = 3;
+/// Maximum lines included per referenced intra-file definition in compact mode.
+pub const DEP_MAX_LINES: i64 = 40;
+/// Maximum referenced intra-file definitions included per file in compact mode.
+pub const DEP_MAX_DEFS: usize = 12;
 /// Auto mode re-widens windowed changed files through these, then to the whole file.
 pub const REFILL_STEPS: [i64; 2] = [60, 150];
 /// In windowed mode a longer line is cut to this many characters.
@@ -201,6 +209,7 @@ static HUNK: LazyLock<Regex> = LazyLock::new(|| plain(r"^@@ -(\d+)(?:,(\d+))? \+
 static PLAIN: LazyLock<Regex> = LazyLock::new(|| plain(r#"^[^"\\\s\x00-\x1f\x7f]+\z"#));
 /// A Python definition line, for the outline.
 static PY_DEF: LazyLock<Fancy> = LazyLock::new(|| fancy(r"^\s*(?:async\s+)?(?:def|class)\b"));
+static IDENT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(IDENT).expect("a valid pattern"));
 static TEST_NAME: LazyLock<Regex> = LazyLock::new(|| plain(r"(_test|_spec|\.test|\.spec|Tests?)\.\w+\n?\z"));
 
 fn found_all(re: &Fancy, text: &str) -> Vec<String> {
@@ -1627,17 +1636,221 @@ pub fn outline(rows: &[String], spans: &[(i64, i64)], python: bool) -> String {
 /// (block text after the label, shown spans 'a-b') of a large changed file: windows of +-width lines around each
 /// changed line and the outline of the definitions outside them. rows are the file's lines, long ones already cut.
 pub fn changed_windows(path: &str, rows: &[String], points: &BTreeSet<u64>, width: i64) -> (String, Vec<String>) {
+    changed_windows_with_deps(path, rows, points, width, false)
+}
+
+/// Same as `changed_windows`, optionally including referenced intra-file definitions (compact mode).
+pub fn changed_windows_with_deps(
+    path: &str,
+    rows: &[String],
+    points: &BTreeSet<u64>,
+    width: i64,
+    include_deps: bool,
+) -> (String, Vec<String>) {
     let count = rows.len() as i64;
     let clamped: BTreeSet<u64> = points.iter().map(|&n| n.max(1).min(count as u64)).collect();
-    let spans = spans_around(count, &clamped, width);
-    let mut text = format!(
-        "(windowed: {count} lines at head; shown: \u{b1}{width} lines around each change and the outline below; other lines are unchanged since the merge base)\n"
-    );
+    let base_spans = spans_around(count, &clamped, width);
+    let deps = if include_deps {
+        intra_file_dependency_spans(path, rows, &clamped, &base_spans)
+    } else {
+        Vec::new()
+    };
+    let (spans, mut text) = if !deps.is_empty() {
+        let mut combined = base_spans;
+        combined.extend(deps.iter().copied());
+        let merged = merge_spans(combined);
+        let head = format!(
+            "(windowed: {count} lines at head; shown: \u{b1}{width} lines around each change, {} referenced intra-file definition(s), and the outline below; other lines are unchanged since the merge base)\n",
+            deps.len()
+        );
+        (merged, head)
+    } else {
+        let head = format!(
+            "(windowed: {count} lines at head; shown: \u{b1}{width} lines around each change and the outline below; other lines are unchanged since the merge base)\n"
+        );
+        (base_spans, head)
+    };
     for &(a, b) in &spans {
         text.push_str(&span_text(rows, a, b));
     }
     text.push_str(&outline(rows, &spans, path.ends_with(".py")));
     (text, spans.iter().map(|(a, b)| format!("{a}-{b}")).collect())
+}
+
+fn ident_tokens(line: &str) -> BTreeSet<String> {
+    IDENT_RE
+        .find_iter(line)
+        .map(|m| m.as_str())
+        .filter(|s| s.len() >= 3 && !COMMON.contains(*s) && !s.bytes().all(|b| b == b'_'))
+        .map(str::to_string)
+        .collect()
+}
+
+fn definition_span(rows: &[String], line_no: i64, python: bool) -> (i64, i64) {
+    let count = rows.len() as i64;
+    let row = &rows[(line_no - 1) as usize];
+    let mut start = line_no;
+    for _ in 0..5 {
+        if start <= 1 {
+            break;
+        }
+        let prev = rows[(start - 2) as usize].trim_start_matches([' ', '\t']);
+        if (python && prev.starts_with('@')) || (!python && prev.starts_with("#[")) {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    let limit = count.min(line_no + DEP_MAX_LINES - 1);
+    let end = if python {
+        let base_indent = row.len() - row.trim_start_matches([' ', '\t']).len();
+        let mut last_nonblank = line_no;
+        for j in (line_no + 1)..=limit {
+            let r = &rows[(j - 1) as usize];
+            if r.trim_matches([' ', '\t']).is_empty() {
+                continue;
+            }
+            let indent = r.len() - r.trim_start_matches([' ', '\t']).len();
+            if indent <= base_indent {
+                break;
+            }
+            last_nonblank = j;
+        }
+        last_nonblank
+    } else if row.contains('{') {
+        let mut depth =
+            row.bytes().filter(|&b| b == b'{').count() as i64 - row.bytes().filter(|&b| b == b'}').count() as i64;
+        let mut end = line_no;
+        if depth > 0 {
+            for j in (line_no + 1)..=limit {
+                let r = &rows[(j - 1) as usize];
+                depth +=
+                    r.bytes().filter(|&b| b == b'{').count() as i64 - r.bytes().filter(|&b| b == b'}').count() as i64;
+                end = j;
+                if depth <= 0 {
+                    break;
+                }
+            }
+        }
+        end
+    } else if line_no < limit && !row.contains(';') && rows[line_no as usize].contains('{') {
+        let next_row = &rows[line_no as usize];
+        let mut depth = next_row.bytes().filter(|&b| b == b'{').count() as i64
+            - next_row.bytes().filter(|&b| b == b'}').count() as i64;
+        let mut end = line_no + 1;
+        if depth > 0 {
+            for j in (line_no + 2)..=limit {
+                let r = &rows[(j - 1) as usize];
+                depth +=
+                    r.bytes().filter(|&b| b == b'{').count() as i64 - r.bytes().filter(|&b| b == b'}').count() as i64;
+                end = j;
+                if depth <= 0 {
+                    break;
+                }
+            }
+        }
+        end
+    } else {
+        line_no
+    };
+    (start, end)
+}
+
+/// Referenced unchanged definitions elsewhere in the same large changed file (compact mode).
+pub fn intra_file_dependency_spans(
+    path: &str,
+    rows: &[String],
+    points: &BTreeSet<u64>,
+    base_spans: &[(i64, i64)],
+) -> Vec<(i64, i64)> {
+    let count = rows.len() as i64;
+    if count == 0 || points.is_empty() {
+        return Vec::new();
+    }
+    let mut inside = vec![false; rows.len() + 1];
+    for &(a, b) in base_spans {
+        for i in a..=b {
+            if let Some(slot) = inside.get_mut(i as usize) {
+                *slot = true;
+            }
+        }
+    }
+    let mut refs = BTreeSet::new();
+    for &p in points {
+        let p = p as i64;
+        for k in 1.max(p - DEP_REF_WINDOW)..=count.min(p + DEP_REF_WINDOW) {
+            refs.extend(ident_tokens(&rows[(k - 1) as usize]));
+        }
+    }
+    if refs.is_empty() {
+        return Vec::new();
+    }
+    let python = path.ends_with(".py");
+    let mut dep_spans = Vec::new();
+    for i in 1..=count {
+        if inside[i as usize] {
+            continue;
+        }
+        let defined = text_symbols(&[], std::slice::from_ref(&rows[(i - 1) as usize]));
+        if defined.iter().any(|name| refs.contains(name)) {
+            let (a, b) = definition_span(rows, i, python);
+            dep_spans.push((a, b));
+            for k in a..=b {
+                if let Some(slot) = inside.get_mut(k as usize) {
+                    *slot = true;
+                }
+            }
+            if dep_spans.len() >= DEP_MAX_DEFS {
+                break;
+            }
+        }
+    }
+    dep_spans
+}
+
+/// Total blob bytes of changed files at head (read-only, offline).
+pub fn changed_files_bytes(repo: &Path, base: &str, head: &str) -> Result<usize> {
+    let repo = py::path(repo);
+    let base_id = commit(&repo, base, "base")?;
+    let head_id = commit(&repo, head, "head")?;
+    let mb = py::strip(&git(&repo, &["merge-base", &base_id, &head_id])?).to_string();
+    let pairs = changes(&repo, &mb, &head_id)?;
+    let mut objects = Objects::new(&repo);
+    let mut total = 0usize;
+    for (_, new) in &pairs {
+        let Some(path) = new.as_deref().filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        if let Some((kind, data)) = objects.read(&head_id, path)?
+            && kind == "blob"
+        {
+            total = total.saturating_add(data.len());
+        }
+    }
+    Ok(total)
+}
+
+/// Unified dependency-aware review context mode selection: explicit > RINGO_REVIEW_CONTEXT_MODE >
+/// 'compact' when changed files exceed COMPACT_THRESHOLD bytes else 'auto'.
+/// Returns (mode, reason, changed_bytes).
+pub fn choose_context_mode(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    explicit_mode: Option<&str>,
+    env_mode: Option<&str>,
+) -> (String, &'static str, Option<usize>) {
+    if let Some(explicit) = explicit_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        return (explicit.to_string(), "explicit", None);
+    }
+    if let Some(env_val) = env_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        return (env_val.to_string(), "env", None);
+    }
+    match changed_files_bytes(repo, base, head) {
+        Ok(total) if total > COMPACT_THRESHOLD => ("compact".to_string(), "threshold", Some(total)),
+        Ok(total) => ("auto".to_string(), "threshold", Some(total)),
+        Err(_) => ("auto".to_string(), "fallback", None),
+    }
 }
 
 /// (a, b) spans sorted and merged when they touch, as spans_around merges its own.
@@ -1831,6 +2044,8 @@ struct Wide {
     clipped: Vec<String>,
     /// line numbers cut_line shortened
     cut: BTreeSet<i64>,
+    /// compact mode: include referenced intra-file definitions outside the changed windows
+    include_deps: bool,
 }
 
 fn whole_block(entry: &Wide) -> String {
@@ -1848,7 +2063,7 @@ fn wide(entry: &mut Wide, width: i64) {
             entry.clipped = clipped;
             (body, spans)
         }
-        None => changed_windows(&entry.path, &entry.rows, &entry.points, width),
+        None => changed_windows_with_deps(&entry.path, &entry.rows, &entry.points, width, entry.include_deps),
     };
     let block = format!("=== {} (after the change) ===\n{body}", entry.path);
     entry.spans = spans;
@@ -2171,6 +2386,7 @@ fn _build(
                     long: Vec::new(),
                     clipped: Vec::new(),
                     cut,
+                    include_deps: compact,
                 };
                 wide(&mut entry, window);
                 let block = entry.block.clone();

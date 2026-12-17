@@ -44,9 +44,10 @@ OTHER_VENDOR = {'claude': ('codex-chatgpt',), 'codex': ('claude',), 'unknown': (
 PROGRAMS = {'claude': 'claude', 'codex': 'codex', 'codex-chatgpt': 'codex', 'codex-search': 'codex'}
 DEFAULT_TIMEOUT = '180'
 DEFAULT_BRANCHES = ('origin/HEAD', 'origin/main', 'origin/master', 'main', 'master')
-# When changed files at head exceed this byte total and the caller did not choose a context mode, use `windowed`
-# so routine reviews do not ship 100k+ input tokens of unchanged surrounding lines.
+# When changed files at head exceed this byte total and the caller did not choose a context mode, use
+# dependency-aware `compact` mode so routine reviews stay bounded without dropping referenced definitions.
 WINDOWED_THRESHOLD = 48_000
+CONTEXT_MODES = ('auto', 'full', 'windowed', 'structured', 'compact')
 # Options the helper sets itself, per command. Passing one after `--` would make the printed result point at the
 # wrong files or review a different range, so it is refused (argparse also accepts unique prefixes and --opt=value).
 OWNED = {'review': ('--repo', '--base', '--head', '--pr-text', '--trace', '--out', '--input', '--summary-format'),
@@ -312,10 +313,14 @@ def changed_files_bytes(repo, base, head):
 
 
 def choose_context_mode(repo, base, head, explicit_mode):
-    """Default to `windowed` when changed files exceed WINDOWED_THRESHOLD bytes, else `auto`."""
+    """Unified review context mode: explicit > RINGO_REVIEW_CONTEXT_MODE > dependency-aware `compact` when changed
+    files exceed WINDOWED_THRESHOLD bytes, else `auto`."""
     if explicit_mode:
         return explicit_mode
-    return 'windowed' if changed_files_bytes(repo, base, head) > WINDOWED_THRESHOLD else 'auto'
+    env_mode = (os.environ.get('RINGO_REVIEW_CONTEXT_MODE') or '').strip()
+    if env_mode in CONTEXT_MODES:
+        return env_mode
+    return 'compact' if changed_files_bytes(repo, base, head) > WINDOWED_THRESHOLD else 'auto'
 
 
 def pr_text(repo, base, head, snap, path):
@@ -1046,8 +1051,8 @@ def main(argv=None):
     p.add_argument('--pr-text', help='a file describing the change (default: generated from commit subjects)')
     p.add_argument('--backend', help='Ringo backend (default: RINGO_BACKEND, else an installed one from another vendor '
                                      'than the agent running this: codex-chatgpt for Claude, claude for Codex)')
-    p.add_argument('--context-mode', choices=('auto', 'full', 'windowed', 'structured'),
-                   help='override review context mode (default: windowed over 48 KB of changed files, else auto)')
+    p.add_argument('--context-mode', choices=CONTEXT_MODES,
+                   help='override review context mode (default: RINGO_REVIEW_CONTEXT_MODE, else compact over 48 KB of changed files, else auto)')
     p.add_argument('--detach', action='store_true', help='start in the background; then run `wait RUN`')
     p.add_argument('--with-memory', action='store_true',
                    help='append opt-in calibration notes from earlier verdicts to the change description')

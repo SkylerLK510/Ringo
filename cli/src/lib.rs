@@ -984,6 +984,8 @@ pub struct Job {
     pub assembly: Option<serde_json::Value>,
     /// The observation of this turn's Resume or Fresh decision, when it had one (`decision_ledger`).
     decision: Option<decision_ledger::Observation>,
+    /// Activation telemetry for Ringo's deterministic gateway orchestrator and MCP tool mounting.
+    pub optimization_telemetry: Option<gateway::telemetry::OptimizationTelemetry>,
 }
 
 /// Per-call contexts split against the agent's fixed base `b` (decompose.py's definitions): fixed = min(c, b),
@@ -1358,6 +1360,8 @@ pub struct Session {
     configured_mcps: Vec<String>,
     /// Whether Resume or Fresh decisions are observed (`decision_ledger`); off only for a matched check without them.
     pub observe_decisions: bool,
+    /// Cached gateway `task_read` validators per `(agent, task_id)` for deterministic `if_none_match` reuse.
+    task_validators: HashMap<(Agent, String), String>,
 }
 
 /// `RINGO_PROMPT_MAX_BYTES`: unset or empty is no ceiling; a positive whole number of bytes is the ceiling; anything
@@ -2308,6 +2312,7 @@ impl Session {
             last_base_parts: HashMap::new(),
             configured_mcps,
             observe_decisions: true,
+            task_validators: HashMap::new(),
         })
     }
 
@@ -2870,6 +2875,7 @@ impl Session {
         self.usage_so_far.remove(&(agent, old.clone()));
         self.usage_synced.remove(&(agent, old));
         self.context.remove(&agent);
+        self.task_validators.retain(|(a, _), _| *a != agent);
         true
     }
 
@@ -3264,6 +3270,7 @@ impl Session {
         self.told.clear();
         self.before.clear();
         self.reached_before.clear();
+        self.task_validators.clear();
         self.start = self.jobs.len() + 1;
     }
 
@@ -3548,6 +3555,7 @@ impl Session {
                 || title.trim() == "/compact",
             assembly: None,
             decision: None,
+            optimization_telemetry: None,
         });
         if let Some(note) = self.awake_note.take() {
             self.jobs[id - 1].push_log(note);
@@ -3780,12 +3788,54 @@ impl Session {
                         "prepared {} {} for task {} at revision {}",
                         kind, prepared.manifest.assignment_id, task.id, task.revision
                     ));
-                    sent = format!("{}\n\n{sent}", prepared.text);
+                    let binding = task::RepositoryBinding {
+                        path: self.repo.clone(),
+                        git: self.git,
+                    };
+                    let prior_val = self.task_validators.get(&(agent, task.id.clone())).cloned();
+                    let orch = gateway::orchestrator::orchestrate_task_turn(
+                        &self.root,
+                        &binding,
+                        &task,
+                        name,
+                        self.mode.name(),
+                        prior_val.as_deref(),
+                    );
+                    if let Some(v) = orch.updated_validator {
+                        self.task_validators.insert((agent, task.id.clone()), v);
+                    }
+                    if let Some(ev_block) = orch.evidence_block {
+                        sent = format!("{}\n\n{ev_block}\n\n{sent}", prepared.text);
+                    } else {
+                        sent = format!("{}\n\n{sent}", prepared.text);
+                    }
+                    self.jobs[id - 1].optimization_telemetry = Some(orch.telemetry);
                     self.jobs[id - 1].task_assignment = Some(prepared);
                     // Only the thread this turn resumed may later stand in for an unobserved thread id.
                     self.jobs[id - 1].task_resume = resume.clone();
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    let binding = task::RepositoryBinding {
+                        path: self.repo.clone(),
+                        git: self.git,
+                    };
+                    let prior_val = self.task_validators.get(&(agent, task.id.clone())).cloned();
+                    let orch = gateway::orchestrator::orchestrate_task_turn(
+                        &self.root,
+                        &binding,
+                        &task,
+                        name,
+                        self.mode.name(),
+                        prior_val.as_deref(),
+                    );
+                    if let Some(v) = orch.updated_validator {
+                        self.task_validators.insert((agent, task.id.clone()), v);
+                    }
+                    if let Some(ev_block) = orch.evidence_block {
+                        sent = format!("{ev_block}\n\n{sent}");
+                    }
+                    self.jobs[id - 1].optimization_telemetry = Some(orch.telemetry);
+                }
                 Err(why) => {
                     let why = why.to_string();
                     // Assignment state is required once a task is selected. Fail before dispatch and roll back the
@@ -4105,14 +4155,11 @@ impl Session {
         self.launch_ringo(&format!("review {base}..{head}"), args, dir.join("trace"))
     }
 
-    fn review_context_mode(override_val: Option<&str>) -> &'static str {
-        match override_val.map(str::trim) {
-            Some("auto") => "auto",
-            Some("full") => "full",
-            Some("windowed") => "windowed",
-            Some("structured") => "structured",
-            _ => "compact",
-        }
+    fn review_context_mode(repo: &Path, base: &str, head: &str, override_val: Option<&str>) -> String {
+        let valid_override = override_val
+            .map(str::trim)
+            .filter(|m| crate::rt::context::MODES.contains(m));
+        crate::rt::context::choose_context_mode(repo, base, head, None, valid_override).0
     }
 
     fn review_args(
@@ -4124,7 +4171,12 @@ impl Session {
         pr: Option<&Path>,
         backend: &str,
     ) -> Vec<OsString> {
-        let context_mode = Self::review_context_mode(std::env::var("RINGO_REVIEW_CONTEXT_MODE").ok().as_deref());
+        let context_mode = Self::review_context_mode(
+            repo,
+            base,
+            head,
+            std::env::var("RINGO_REVIEW_CONTEXT_MODE").ok().as_deref(),
+        );
         let mut args: Vec<OsString> = vec!["review".into(), "--repo".into(), repo.into()];
         args.extend(
             [
@@ -4135,7 +4187,7 @@ impl Session {
                 "--backend",
                 backend,
                 "--context-mode",
-                context_mode,
+                context_mode.as_str(),
                 "--timeout",
                 "180",
             ]
@@ -4787,7 +4839,21 @@ impl Session {
             if let Some(seen) = &job.decision {
                 record["decision_id"] = seen.id.as_str().into(); // the Resume or Fresh decision this turn began with
             }
+            if let Some(t) = job.optimization_telemetry.as_mut() {
+                if !unknown {
+                    t.record_tokens(used);
+                }
+                if let Ok(val) = serde_json::to_value(&*t) {
+                    record["optimization_telemetry"] = val;
+                }
+                let _ = t.write_to_job_dir(&job.dir);
+            }
             usage_row = Some(append_row(&self.root.join("usage.jsonl"), &record));
+        } else if let Some(t) = job.optimization_telemetry.as_mut() {
+            if !unknown && (job.counted || used.total() > 0) {
+                t.record_tokens(used);
+            }
+            let _ = t.write_to_job_dir(&job.dir);
         }
         if let Some(seen) = job.decision.as_mut() {
             seen.finish(decision_ledger::End {

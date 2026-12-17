@@ -6,8 +6,11 @@
 //! a path is never an access authority — and every response reports protocol version, request ID, task revision and
 //! structured errors.
 
+pub mod mcp;
+pub mod orchestrator;
 mod search_context;
-mod selection;
+pub(crate) mod selection;
+pub mod telemetry;
 
 use crate::evidence::{EvidenceStore, artifact_origin, valid_digest};
 use crate::task::{RepositoryBinding, Task, TaskStore};
@@ -1085,19 +1088,35 @@ impl Gateway {
                 continue;
             }
             let tool = step.get("tool").and_then(Value::as_str).unwrap_or_default();
-            let step_params = step.get("params").cloned().unwrap_or_else(|| json!({}));
-            let outcome = match tool {
-                "task_read" => self.task_read(&step_params, request_id),
-                "evidence_read" => self.evidence_read(&step_params, start),
-                "evidence_search" => self.evidence_search(&step_params, start),
-                "batch_read" => Err(GatewayError::invalid("nested batches are not allowed")),
-                "" => Err(GatewayError::invalid(
-                    "each step names a tool: task_read, evidence_read or evidence_search",
-                )),
-                other => Err(GatewayError::invalid(format!(
-                    "unknown step tool {other:?}; batch steps are task_read, evidence_read or evidence_search only"
-                ))),
+            let mut step_params = step.get("params").cloned().unwrap_or_else(|| json!({}));
+            let mut compact_excerpts = false;
+            let resolved_tool = if tool == selection::OP {
+                match selection::route(&mut step_params) {
+                    Ok((selected, share)) => {
+                        compact_excerpts = share;
+                        Ok(selected)
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                Ok(tool)
             };
+            let mut outcome = match resolved_tool {
+                Ok("task_read") => self.task_read(&step_params, request_id),
+                Ok("evidence_read") => self.evidence_read(&step_params, start),
+                Ok("evidence_search") => self.evidence_search(&step_params, start),
+                Ok("batch_read") => Err(GatewayError::invalid("nested batches are not allowed")),
+                Ok("") => Err(GatewayError::invalid(
+                    "each step names a tool: task_read, evidence_read, evidence_search or select_read",
+                )),
+                Ok(other) => Err(GatewayError::invalid(format!(
+                    "unknown step tool {other:?}; batch steps are task_read, evidence_read, evidence_search or select_read only"
+                ))),
+                Err(err) => Err(err),
+            };
+            if compact_excerpts && let Ok((result, _)) = &mut outcome {
+                selection::share_excerpts(result);
+            }
             let mut step_value = match outcome {
                 Ok((result, step_revision)) => {
                     if revision.is_none() {
