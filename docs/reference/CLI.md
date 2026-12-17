@@ -381,11 +381,28 @@ GitHub Actions on Python 3.11 and 3.14.
 The [Ringo workflow skill](../../skills/ringo-harness/SKILL.md) connects ordinary coding and design work to real, bounded
 harness calls.
 
-1. Link the skill's folder into the agent's user skills folder: `~/.agents/skills/` for Codex, `~/.claude/skills/`
-   for Claude Code.
-2. Set the agent's local instructions to use it for substantive engineering work.
-3. Set `RINGO_HOME` to this checkout if the agent needs to find it.
-4. Start a new agent session after changing global instructions.
+1. Install it: `python3 skills/ringo-harness/scripts/ringo_skill.py install` links the skill folder into
+   `~/.claude/skills/` (Claude Code), `~/.agents/skills/` (Codex, the Antigravity app and CLI, and other tools that
+   read the cross-tool Agent Skills folder) and, when those tools are present, `~/.gemini/config/skills/`
+   (Antigravity IDE) and `~/.cursor/skills/`. Install from a checkout that stays on a stable commit: the links
+   point at it. A dangling or foreign link is replaced; a real folder is left alone and reported.
+2. Check it: `python3 skills/ringo-harness/scripts/ringo_skill.py doctor` reports the checkout, Python, the
+   backend CLIs on `PATH` and each installed link.
+3. Set the agent's local instructions to use it for substantive engineering work, and start a new agent session.
+
+The skill's helper (`scripts/ringo_skill.py`) prefers the native `ringo` binary when installed (falling back to
+`ringo.py`), runs `review`, `design`, `research` and `work` with a private run folder outside every checkout
+(`~/.local/share/ringo/skill-runs`, or `RINGO_RUNS`), and prints one JSON line with the command, runtime, result
+path, call count and token usage. `review` accepts an inline `--description` (avoiding a separate file-write turn),
+reviews the current branch from its merge-base with the default branch including uncommitted and untracked work
+through a non-destructive snapshot commit, and automatically uses `--context-mode windowed` when changed files
+exceed 48 KB unless overridden. `RINGO_HOME` overrides the checkout it finds.
+
+Its opt-in learning loop records verdicts (`verdict`) and standing notes (`note`) per repository, outside every
+checkout (persisting `repo_key` in `run.json` across deleted worktrees). When enabled (`--with-memory` or
+`RINGO_SKILL_MEMORY=on`), later reviews of the same repository receive a capped, section-budgeted digest; `learn`
+reports what the history shows and proposes changes for the owner to adopt by hand. It makes no model calls and
+changes nothing on its own. See the skill's `references/learning.md`.
 
 The CLI is still run explicitly. Installing the skill is guidance, not a background daemon.
 
