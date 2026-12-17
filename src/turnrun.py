@@ -226,10 +226,14 @@ def build_fixture(source, sha, out):
     if archive.returncode != 0:
         raise RuntimeError(f'git archive {sha}: {archive.stderr.decode(errors="replace").strip()}')
     with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
-        try:
+        if hasattr(tarfile, 'data_filter'):
             tar.extractall(out, filter='data')
-        except TypeError:  # an interpreter without extraction filters
-            tar.extractall(out)
+        else:  # 3.11 before 3.11.4 has no extraction filters: files and folders only, never a link out of `out`
+            members = tar.getmembers()
+            for m in members:
+                if not (m.isfile() or m.isdir()) or m.name.startswith('/') or '..' in Path(m.name).parts:
+                    raise ValueError(f'git archive {sha}: refusing {m.name!r} (a link or a path outside the task)')
+            tar.extractall(out, members=members)
     git(out, 'init', '-q', '--template=', env=env)
     git(out, 'add', '-A', env=env)
     git(out, 'commit', '-q', '--no-verify', '--no-gpg-sign', '-m', 'task snapshot', env=env)

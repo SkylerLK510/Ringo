@@ -79,6 +79,15 @@ class GitWorktreeWorkspaceTests(unittest.TestCase):
         self.assertIsNone(workspace.root)
         self.assertEqual(list(self.private.glob("lw-worktree-*")), [], "a checkout directory leaked")
 
+    def test_option_shaped_base_revision_is_refused(self):
+        for revision in ("-f", "--lock", "-B"):
+            with self.assertRaises(WorkspaceError):
+                GitWorktreeWorkspace(
+                    self._assignment(content="repo content\n", base_revision=revision),
+                    self.config, self.repo, self.private,
+                )
+        self.assertEqual(list(self.private.glob("lw-worktree-*")), [], "nothing was created")
+
     def test_valid_worktree_is_prepared_and_cleaned_up(self):
         assignment = self._assignment(content="repo content\n")
         before = self._worktrees()

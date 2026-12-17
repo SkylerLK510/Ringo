@@ -773,7 +773,18 @@ fn sync_codex_auth(login: &Login) -> Result<()> {
         ..Decoder::default()
     };
     match validator.loads_bytes(&new) {
-        Ok(v) => pyjson::dispose(v),
+        Ok(v) => {
+            // Only something that is still a login: a child that emptied or replaced the file ({} or []) would
+            // otherwise sign the owner out.
+            let login = v
+                .get("tokens")
+                .and_then(Value::as_object)
+                .is_some_and(|t| !t.is_empty());
+            pyjson::dispose(v);
+            if !login {
+                return Ok(());
+            }
+        }
         Err(f @ JsonFail::Recursion { .. }) => return Err(f.into_error("")),
         Err(_) => return Ok(()), // half-written or garbage: never hand it to the owner
     }
