@@ -75,11 +75,7 @@ impl LocalEndpoint {
             ));
         }
         let host_port = if hp.starts_with('[') {
-            if hp.contains("]:") {
-                hp
-            } else {
-                format!("{hp}:80")
-            }
+            if hp.contains("]:") { hp } else { format!("{hp}:80") }
         } else if hp.contains(':') {
             hp
         } else {

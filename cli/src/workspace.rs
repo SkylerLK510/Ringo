@@ -637,7 +637,9 @@ fn valid_remote_token(value: &str, label: &str) -> Result<(), String> {
         return Err(format!("{label} `{value}` cannot start with `-`"));
     }
     if value.bytes().any(|b| b <= b' ' || b == 0x7f) {
-        return Err(format!("{label} `{value}` cannot contain whitespace or control characters"));
+        return Err(format!(
+            "{label} `{value}` cannot contain whitespace or control characters"
+        ));
     }
     Ok(())
 }
