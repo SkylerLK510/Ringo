@@ -827,6 +827,11 @@ fn has_negative_file_access_instruction(prompt: &str) -> bool {
         "skip reading",
         "not to open",
         "not to read",
+        "not opening",
+        "not reading",
+        "do not look at",
+        "don't look at",
+        "without inspecting",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -1168,7 +1173,7 @@ fn read_confined_line_range(cwd: &Path, rel: &str, start_line: Option<u64>, end_
     };
     let start = start_line.unwrap_or(1).max(1) as usize;
     let end = end_line.map(|e| (e as usize).max(start));
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(file.take((MAX_TOOL_READ_BYTES as u64).saturating_add(1)));
     let mut raw_line = Vec::new();
     let mut out_lines: Vec<String> = Vec::new();
     let mut line_no = 0usize;
