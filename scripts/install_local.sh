@@ -1,0 +1,182 @@
+#!/bin/sh
+set -eu
+
+usage() {
+  cat <<'EOF'
+usage: scripts/install_local.sh [OPTIONS]
+
+Build and install Ringo locally in @release mode so the installed binary gets
+an atomic managed runtime bundle (~/.local/share/ringo/install/<commit>/) and
+continues auto-updating cleanly from future GitHub Releases.
+
+Options:
+  --ref <git-ref>       Git commit, branch, or tag to build (default: HEAD)
+  --install-dir <dir>   Destination bin directory (default: active ringo dir on PATH, else ~/.local/bin)
+  --state-dir <dir>     Ringo state root (default: $RINGO_RELEASE_HOME or ~/.local/share/ringo)
+  -h, --help            Show this help message
+EOF
+}
+
+REF="HEAD"
+INSTALL_DIR="${RINGO_INSTALL_DIR:-}"
+STATE="${RINGO_RELEASE_HOME:-$HOME/.local/share/ringo}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --ref)
+      [ "$#" -ge 2 ] || { echo "install_local.sh: --ref requires an argument" >&2; exit 2; }
+      REF="$2"
+      shift 2
+      ;;
+    --install-dir)
+      [ "$#" -ge 2 ] || { echo "install_local.sh: --install-dir requires an argument" >&2; exit 2; }
+      INSTALL_DIR="$2"
+      shift 2
+      ;;
+    --state-dir)
+      [ "$#" -ge 2 ] || { echo "install_local.sh: --state-dir requires an argument" >&2; exit 2; }
+      STATE="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "install_local.sh: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+  echo "install_local.sh: run from inside a Ringo git checkout" >&2
+  exit 1
+}
+COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify "${REF}^{commit}" 2>/dev/null)" || {
+  echo "install_local.sh: could not resolve git ref '${REF}'" >&2
+  exit 1
+}
+SHORT="${COMMIT%"${COMMIT#???????}"}"
+
+if [ -z "$INSTALL_DIR" ]; then
+  EXISTING_BIN="$(command -v ringo 2>/dev/null || true)"
+  EXISTING_DIR=""
+  if [ -n "$EXISTING_BIN" ]; then
+    EXISTING_DIR="$(dirname "$EXISTING_BIN")"
+    case "$EXISTING_DIR" in
+      "${STATE}/install"|"${STATE}/install/"*) EXISTING_DIR="" ;;
+    esac
+  fi
+  if [ -n "$EXISTING_DIR" ] && [ -w "$EXISTING_DIR" ]; then
+    INSTALL_DIR="$EXISTING_DIR"
+  else
+    INSTALL_DIR="$HOME/.local/bin"
+  fi
+fi
+
+SCRATCH="$(mktemp -d)"
+WORKTREE=""
+cleanup() {
+  if [ -n "$WORKTREE" ]; then
+    git -C "$REPO_ROOT" worktree remove --force "$WORKTREE" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$SCRATCH"
+}
+trap cleanup EXIT
+
+HEAD_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+DIRTY="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no)"
+if [ "$COMMIT" != "$HEAD_COMMIT" ] || [ -n "$DIRTY" ]; then
+  WORKTREE="$SCRATCH/src"
+  echo "Checking out clean commit ${SHORT} into temporary worktree..."
+  git -C "$REPO_ROOT" worktree add --detach --quiet "$WORKTREE" "$COMMIT"
+  BUILD_SRC="$WORKTREE"
+else
+  BUILD_SRC="$REPO_ROOT"
+fi
+
+echo "Building Ringo ${SHORT} in @release mode..."
+TARGET_DIR="${CARGO_TARGET_DIR:-${STATE}/install/target}"
+RINGO_COMMIT="$COMMIT" \
+RINGO_BUILD_HOME="@release" \
+CARGO_TARGET_DIR="$TARGET_DIR" \
+  cargo build --release --locked --manifest-path "${BUILD_SRC}/cli/Cargo.toml"
+
+BUILT_BIN="${TARGET_DIR}/release/ringo"
+if [ ! -f "$BUILT_BIN" ]; then
+  echo "install_local.sh: expected binary at ${BUILT_BIN}" >&2
+  exit 1
+fi
+
+python3 - "$BUILD_SRC" "$BUILT_BIN" "${STATE}/install" "$COMMIT" "$INSTALL_DIR" <<'PYLOCAL'
+import fcntl
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+src, built_bin, install_root, commit, install_dir = sys.argv[1:]
+src, built_bin, install_root, install_dir = map(Path, (src, built_bin, install_root, install_dir))
+
+tracked = subprocess.check_output(
+    ["git", "-C", str(src), "ls-files", "-z", "--",
+     "ringo.py", "src/", "prompts/", "plans/", "local_worker/", "scripts/bench_latency.py"]
+)
+runtime = [Path(os.fsdecode(name)) for name in tracked.split(b"\0") if name]
+runtime = [
+    p for p in runtime
+    if p.as_posix() in {"ringo.py", "scripts/bench_latency.py"}
+    or p.parts[0] in {"src", "prompts", "plans", "local_worker"}
+]
+
+install_root.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory(prefix="local-stage-", dir=install_root) as tmp:
+    bundle = Path(tmp) / "bundle"
+    bundle.mkdir()
+    for rel in runtime:
+        dst = bundle / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src / rel, dst)
+    shutil.copy2(built_bin, bundle / "ringo")
+    (bundle / "ringo").chmod(0o755)
+    (bundle / ".ringo-commit").write_text(commit + "\n")
+    (bundle / ".used").write_text("")
+
+    dest = install_root / commit
+    lock = os.open(install_root / f"{commit}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if dest.exists() or dest.is_symlink():
+            dest.rename(Path(tmp) / "replaced")
+        bundle.rename(dest)
+    finally:
+        os.close(lock)
+
+    install_dir.mkdir(parents=True, exist_ok=True)
+    fd, staged = tempfile.mkstemp(prefix=".ringo-", dir=install_dir)
+    os.close(fd)
+    try:
+        shutil.copyfile(dest / "ringo", staged)
+        os.chmod(staged, 0o755)
+        os.replace(staged, install_dir / "ringo")
+    finally:
+        Path(staged).unlink(missing_ok=True)
+PYLOCAL
+
+INSTALLED_BIN="${INSTALL_DIR}/ringo"
+INSTALLED_VER="$("$INSTALLED_BIN" --version 2>/dev/null || true)"
+echo "Installed ${INSTALLED_VER:-ringo (${SHORT})} to ${INSTALLED_BIN} (@release bundle at ${STATE}/install/${COMMIT})."
+
+ACTIVE_BIN="$(command -v ringo 2>/dev/null || true)"
+if [ -n "$ACTIVE_BIN" ]; then
+  ACTIVE_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$ACTIVE_BIN" 2>/dev/null || printf '%s' "$ACTIVE_BIN")"
+  INSTALLED_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$INSTALLED_BIN" 2>/dev/null || printf '%s' "$INSTALLED_BIN")"
+  if [ "$ACTIVE_REAL" != "$INSTALLED_REAL" ]; then
+    echo "Warning: '${ACTIVE_BIN}' appears earlier on PATH and will shadow '${INSTALLED_BIN}'." >&2
+    echo "Remove '${ACTIVE_BIN}' or put '${INSTALL_DIR}' earlier on PATH." >&2
+  fi
+fi

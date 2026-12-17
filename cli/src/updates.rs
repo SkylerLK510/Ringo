@@ -1623,13 +1623,101 @@ Options:
   --json            Emit machine-readable JSON (implies --check)
   --agents-only     Only check/update connected agent CLIs
   --ringo-only      Only check/update Ringo itself
+  --wait            Wait for a newly pushed release to publish before installing
+  --commit <sha>    With --wait, wait until this commit (full or prefix) is published
+  --timeout <secs>  Maximum seconds to wait with --wait (default: 900)
   --auto on|off     Toggle automatic package-manager agent updates on shell startup
   -h, --help        Show this help message
 ";
 
+/// Strips the TUI-only `/restart to apply` suffix when printing from standalone `ringo update` CLI.
+fn cli_staged_line(line: &str) -> &str {
+    line.strip_suffix(" · /restart to apply").unwrap_or(line)
+}
+
+/// Returns runnable `ringo` binaries appearing earlier on `PATH` than `exe` that would shadow it.
+fn shadowed_binaries(exe: &Path, path_env: Option<&OsStr>) -> Vec<PathBuf> {
+    let Some(path_env) = path_env else {
+        return Vec::new();
+    };
+    let target_real = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let name = bin_name();
+    let mut shadows = Vec::new();
+    for dir in std::env::split_paths(path_env) {
+        let candidate = dir.join(name);
+        if !runnable(&candidate) {
+            continue;
+        }
+        let cand_real = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if cand_real == target_real {
+            break;
+        }
+        if !shadows.contains(&candidate) {
+            shadows.push(candidate);
+        }
+    }
+    shadows
+}
+
+/// Polls the release manifest until a newer release (or `target_commit` prefix, if specified) publishes.
+fn wait_for_release(
+    base_url: &str,
+    current_commit: &str,
+    target_commit: Option<&str>,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<ReleaseManifest, String> {
+    let target_lower = target_commit.map(|s| s.trim().to_ascii_lowercase());
+    let matches = |m: &ReleaseManifest| match &target_lower {
+        Some(prefix) if !prefix.is_empty() => m.commit.to_ascii_lowercase().starts_with(prefix),
+        _ => m.commit != current_commit,
+    };
+    let deadline = Instant::now() + timeout;
+    let mut announced = false;
+    loop {
+        if let Ok(m) = fetch_release_manifest(base_url) {
+            if matches(&m) {
+                return Ok(m);
+            }
+            if !announced {
+                let want = target_lower
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("commit {s}"))
+                    .unwrap_or_else(|| "a newer release".into());
+                eprintln!(
+                    "  Waiting for {want} to publish (latest is {}, polling every {}s, timeout {}s)...",
+                    &m.commit[..m.commit.len().min(7)],
+                    poll_interval.as_secs().max(1),
+                    timeout.as_secs()
+                );
+                announced = true;
+            }
+        } else if !announced {
+            eprintln!(
+                "  Waiting for release manifest at {base_url} (polling every {}s, timeout {}s)...",
+                poll_interval.as_secs().max(1),
+                timeout.as_secs()
+            );
+            announced = true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "timed out after {}s waiting for release to publish",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(poll_interval.min(deadline - now));
+    }
+}
+
 /// Standalone `ringo update` subcommand.
 pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
-    let (mut check_only, mut json_out, mut agents_only, mut ringo_only) = (false, false, false, false);
+    let (mut check_only, mut json_out, mut agents_only, mut ringo_only, mut wait) =
+        (false, false, false, false, false);
+    let mut target_commit: Option<String> = None;
+    let mut wait_timeout = Duration::from_secs(900);
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.to_str() {
@@ -1640,6 +1728,24 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
             }
             Some("--agents-only") => agents_only = true,
             Some("--ringo-only") => ringo_only = true,
+            Some("--wait") => wait = true,
+            Some("--commit") => match iter.next().and_then(|v| v.to_str()) {
+                Some(sha) if !sha.trim().is_empty() && sha.trim().bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    target_commit = Some(sha.trim().to_string());
+                    wait = true;
+                }
+                _ => {
+                    eprintln!("ringo update: --commit expects a hex commit SHA or prefix");
+                    return std::process::ExitCode::from(2);
+                }
+            },
+            Some("--timeout") => match iter.next().and_then(|v| v.to_str()).and_then(|v| v.parse::<u64>().ok()) {
+                Some(secs) if secs > 0 => wait_timeout = Duration::from_secs(secs),
+                _ => {
+                    eprintln!("ringo update: --timeout expects a positive integer number of seconds");
+                    return std::process::ExitCode::from(2);
+                }
+            },
             Some("--auto") => match iter.next().and_then(|v| v.to_str()) {
                 Some("on") => match crate::theme::set_setting("auto_update", serde_json::json!(true)) {
                     Ok(()) => {
@@ -1678,6 +1784,10 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
     }
     if agents_only && ringo_only {
         eprintln!("ringo update: --agents-only and --ringo-only cannot be combined");
+        return std::process::ExitCode::from(2);
+    }
+    if wait && agents_only {
+        eprintln!("ringo update: --wait cannot be combined with --agents-only");
         return std::process::ExitCode::from(2);
     }
     let agents = ringo_cli::configured_agents()
@@ -1728,17 +1838,41 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
         }
     }
     if !agents_only {
+        if wait {
+            match release_base_url().and_then(|url| {
+                wait_for_release(
+                    &url,
+                    ringo_cli::COMMIT,
+                    target_commit.as_deref(),
+                    wait_timeout,
+                    Duration::from_secs(10),
+                )
+            }) {
+                Ok(m) => println!("  Release {} is now published.", &m.commit[..m.commit.len().min(7)]),
+                Err(why) => {
+                    eprintln!("  Ringo update failed: {why}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            }
+        }
         let exe = std::env::current_exe()
             .map(|e| fs::canonicalize(&e).unwrap_or(e))
             .unwrap_or_default();
         match update_ringo_explicit(&exe) {
             Outcome::Staged(line, bin) => {
-                println!("{line}");
+                println!("{}", cli_staged_line(&line));
                 if let Err(e) = install(&exe, &bin) {
                     eprintln!("ringo update: {e}");
                     any_failed = true;
                 } else {
                     println!("  Installed new Ringo binary at {}", exe.display());
+                    for shadow in shadowed_binaries(&exe, std::env::var_os("PATH").as_deref()) {
+                        eprintln!(
+                            "  Warning: {} appears earlier on PATH and will shadow {}",
+                            shadow.display(),
+                            exe.display()
+                        );
+                    }
                 }
             }
             Outcome::Unavailable => println!("  Ringo update checks are disabled."),
@@ -2427,6 +2561,74 @@ mod tests {
             ),
             Outcome::Failed(_)
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_staged_line_strips_tui_restart_suffix() {
+        assert_eq!(
+            cli_staged_line("  Ringo updated to 1170c7a (prebuilt, SHA-256 verified) · /restart to apply"),
+            "  Ringo updated to 1170c7a (prebuilt, SHA-256 verified)"
+        );
+        assert_eq!(cli_staged_line("  plain line"), "  plain line");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shadowed_binaries_detects_earlier_ringo_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ringo-shadow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let (bin1, bin2) = (first.join("ringo"), second.join("ringo"));
+        for b in [&bin1, &bin2] {
+            fs::write(b, "#!/bin/sh\necho hi\n").unwrap();
+            fs::set_permissions(b, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path_env = std::env::join_paths([&first, &second]).unwrap();
+        assert_eq!(shadowed_binaries(&bin2, Some(&path_env)), vec![bin1.clone()]);
+        assert!(shadowed_binaries(&bin1, Some(&path_env)).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_for_release_polls_until_target_commit_publishes() {
+        let dir = std::env::temp_dir().join(format!("ringo-wait-rel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old_sha = "a".repeat(40);
+        let new_sha = "b".repeat(40);
+        let manifest_path = dir.join("manifest.json");
+        fs::write(
+            &manifest_path,
+            serde_json::json!({"tag": "latest", "commit": old_sha, "assets": {}}).to_string(),
+        )
+        .unwrap();
+        let writer_path = manifest_path.clone();
+        let writer_sha = new_sha.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let tmp = writer_path.with_extension("tmp");
+            fs::write(
+                &tmp,
+                serde_json::json!({"tag": "latest", "commit": writer_sha, "assets": {}}).to_string(),
+            )
+            .unwrap();
+            fs::rename(&tmp, &writer_path).unwrap();
+        });
+        let base_url = format!("file://{}", dir.display());
+        let got = wait_for_release(
+            &base_url,
+            &old_sha,
+            Some(&new_sha[..7]),
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(got.commit, new_sha);
         let _ = fs::remove_dir_all(&dir);
     }
 }
