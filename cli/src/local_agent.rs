@@ -744,7 +744,7 @@ fn resolve_route_and_preload(cfg: &LocalWorkerConfig) -> Result<(LocalRoute, Opt
     };
 
     let budget = read_inline_budget(cfg.window);
-    match read_confined_regular_file(&cfg.cwd, &rel_path, budget) {
+    match read_confined_regular_file(&cfg.cwd, &rel_path, Some(budget)) {
         ConfinedRead::Ok { full, content } => {
             if has_local_workspace_import(&cfg.cwd, &rel_path, &content) {
                 return Ok((
@@ -866,12 +866,35 @@ fn is_workspace_exploration_prompt(prompt: &str) -> bool {
     [
         "list files",
         "list all files",
+        "list the files",
+        "which file",
+        "what file",
+        "where is ",
+        "where are ",
+        "find where",
+        "find the file",
+        "find all ",
+        "search for ",
         "search the codebase",
+        "search this codebase",
         "search the repo",
         "search this repo",
-        "find all files",
-        "files in this directory",
+        "grep ",
+        "files in ",
+        "directory structure",
+        "project structure",
+        "repo structure",
         "in the workspace",
+        "in this workspace",
+        "in the repo",
+        "in this repo",
+        "in the codebase",
+        "in this codebase",
+        "in the project",
+        "in this project",
+        "across the repo",
+        "across the codebase",
+        "across files",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -893,18 +916,28 @@ fn extract_prompt_file_paths(prompt: &str, cwd: &Path) -> Vec<String> {
             continue;
         }
         for raw_tok in line.split_whitespace() {
-            let tok = raw_tok
+            let mut tok = raw_tok
                 .trim_start_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | '[' | '{' | '<'))
                 .trim_end_matches(|c: char| {
                     matches!(
                         c,
-                        '`' | '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';' | ':' | '!' | '?' | '.'
+                        '`' | '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';' | ':' | '!' | '?'
                     )
                 });
+            while tok.ends_with('.') && !tok.ends_with("/..") && tok != ".." {
+                tok = &tok[..tok.len() - 1];
+            }
             if tok.is_empty() || tok.starts_with('-') || tok.contains("://") {
                 continue;
             }
-            let is_escape = tok.starts_with('/') || tok.starts_with("../") || tok.contains("/../") || tok == "..";
+            let is_escape = tok.starts_with('/')
+                || tok.starts_with("~/")
+                || tok == "~"
+                || tok.starts_with("../")
+                || tok.contains("/../")
+                || tok.ends_with("/..")
+                || tok == ".."
+                || tok.contains('\\');
             let is_dot_rel = tok.starts_with("./") && tok.len() > 2;
             let has_known_ext = tok
                 .rsplit_once('.')
@@ -937,13 +970,20 @@ fn extract_prompt_file_paths(prompt: &str, cwd: &Path) -> Vec<String> {
     out
 }
 
-fn read_confined_regular_file(cwd: &Path, rel: &str, max_bytes: usize) -> ConfinedRead {
+const MAX_TOOL_READ_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_confined_regular_file(cwd: &Path, rel: &str, max_bytes: Option<usize>) -> ConfinedRead {
     use std::path::Component;
     let trimmed = rel.trim();
-    let p = Path::new(trimmed);
-    if p.as_os_str().is_empty() {
+    if trimmed.is_empty() {
         return ConfinedRead::Denied("empty path".into());
     }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.contains('\\') {
+        return ConfinedRead::Denied(format!(
+            "'{rel}' is outside the workspace (use a relative path without '~', '\\', or '..')"
+        ));
+    }
+    let p = Path::new(trimmed);
     if !p
         .components()
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
@@ -1012,11 +1052,12 @@ fn read_confined_regular_file(cwd: &Path, rel: &str, max_bytes: usize) -> Confin
     }
 
     let mut buf = Vec::new();
-    let limit = (max_bytes as u64).saturating_add(1);
+    let cap = max_bytes.unwrap_or(MAX_TOOL_READ_BYTES);
+    let limit = (cap as u64).saturating_add(1);
     if let Err(e) = file.take(limit).read_to_end(&mut buf) {
         return ConfinedRead::Failed(format!("error reading {rel}: {e}"));
     }
-    if buf.len() > max_bytes {
+    if buf.len() > cap {
         return ConfinedRead::Oversized;
     }
     match String::from_utf8(buf) {
@@ -1063,18 +1104,26 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
                 }
             }
         }
-        // Python: `from pkg import x, y` or `from . import helper`
+        // Python: `from pkg import x, y`, `from . import helper`, `from .. import helper`, `from ..pkg import x`
         if let Some(rest) = line.strip_prefix("from ") {
             if let Some((module, imported)) = rest.split_once(" import ") {
                 let module = module.trim();
-                if module == "." {
+                let leading_dots = module.chars().take_while(|&c| c == '.').count();
+                let mut base = parent.clone();
+                for _ in 1..leading_dots {
+                    if let Some(up) = base.parent() {
+                        base = up.to_path_buf();
+                    }
+                }
+                let remainder = &module[leading_dots..];
+                if remainder.is_empty() && leading_dots > 0 {
                     for item in imported.split(',') {
                         let name = item.trim().split_whitespace().next().unwrap_or("");
-                        if py_module_exists(name, &parent) {
+                        if py_module_exists(name, &base) {
                             return true;
                         }
                     }
-                } else if py_module_exists(module, &parent) {
+                } else if py_module_exists(remainder, &base) {
                     return true;
                 }
             }
@@ -1099,16 +1148,56 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
                 }
             }
         }
-        // JS/TS relative import/require: `from './foo'` or `require('./foo')`
-        for pat in ["from './", "from \"./", "require('./", "require(\"./"] {
+        // JS/TS relative import/require: `from './foo'`, `from '../foo'`, `require('./foo')`, `require('../foo')`
+        for (pat, up_one) in [
+            ("from './", false),
+            ("from \"./", false),
+            ("require('./", false),
+            ("require(\"./", false),
+            ("from '../", true),
+            ("from \"../", true),
+            ("require('../", true),
+            ("require(\"../", true),
+        ] {
             if let Some(idx) = line.find(pat) {
                 let after = &line[idx + pat.len()..];
                 let quote = if pat.contains('\'') { '\'' } else { '"' };
+                let base = if up_one {
+                    parent.parent().unwrap_or(&parent)
+                } else {
+                    &parent
+                };
                 if let Some((spec, _)) = after.split_once(quote) {
                     for ext in ["", ".js", ".ts", ".tsx", ".jsx", ".json", "/index.js", "/index.ts"] {
-                        if is_other_file(parent.join(format!("{spec}{ext}"))) {
+                        if is_other_file(base.join(format!("{spec}{ext}"))) {
                             return true;
                         }
+                    }
+                }
+            }
+        }
+        // Local sibling/data file loads: `open("data.json")`, `Path("cfg.toml")`, `read_to_string("a.txt")`, etc.
+        for pat in [
+            "open(\"",
+            "open('",
+            "Path(\"",
+            "Path('",
+            "read_to_string(\"",
+            "fs::read(\"",
+            "readFileSync(\"",
+            "readFileSync('",
+            "include_str!(\"",
+        ] {
+            if let Some(idx) = line.find(pat) {
+                let after = &line[idx + pat.len()..];
+                let quote = if pat.ends_with('\'') { '\'' } else { '"' };
+                if let Some((spec, _)) = after.split_once(quote) {
+                    if !spec.is_empty()
+                        && !spec.starts_with('/')
+                        && !spec.contains("..")
+                        && (is_other_file(parent.join(spec)) || is_other_file(cwd.join(spec)))
+                    {
+                        return true;
                     }
                 }
             }
@@ -1535,13 +1624,9 @@ fn execute_local_tool(
             let Some(rel) = args["path"].as_str() else {
                 return "error: read_file requires 'path'".into();
             };
-            let full = match confine_path(&cfg.cwd, rel) {
-                Ok(p) => p,
-                Err(e) => return format!("error: {e}"),
-            };
-            let _ = emit(out, &json!({"type": "read", "path": full.to_string_lossy()}));
-            match fs::read_to_string(&full) {
-                Ok(raw) => {
+            match read_confined_regular_file(&cfg.cwd, rel, None) {
+                ConfinedRead::Ok { full, content: raw } => {
+                    let _ = emit(out, &json!({"type": "read", "path": full.to_string_lossy()}));
                     let _ = ledger.track_file(cfg.turn_number.max(1), rel, Some(&cfg.cwd));
                     let sliced = slice_if_requested(&raw, args["start_line"].as_u64(), args["end_line"].as_u64());
                     if sliced.len() <= read_inline_budget(cfg.window) {
@@ -1569,7 +1654,10 @@ fn execute_local_tool(
                         Err(_) => sliced,
                     }
                 }
-                Err(e) => format!("error reading {rel}: {e}"),
+                ConfinedRead::Oversized => {
+                    format!("error: {rel} exceeds maximum readable size ({MAX_TOOL_READ_BYTES} bytes)")
+                }
+                ConfinedRead::Denied(e) | ConfinedRead::NotFound(e) | ConfinedRead::Failed(e) => format!("error: {e}"),
             }
         }
         "write_file" => {
@@ -2462,6 +2550,108 @@ mod tests {
                 reason: "writes_or_commands_enabled"
             }
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answer_only_denies_tilde_backslash_trailing_parent_and_routes_repo_lookups_to_tools() {
+        let dir = temp_test_dir("ao-boundaries");
+        fs::create_dir_all(dir.join("pkg/sub")).unwrap();
+        fs::write(dir.join("pkg/shared.py"), "RATE = 42\n").unwrap();
+        fs::write(
+            dir.join("pkg/sub/worker.py"),
+            "from .. import shared\nprint(shared.RATE)\n",
+        )
+        .unwrap();
+        fs::write(dir.join("data.json"), "{\"k\": 1}\n").unwrap();
+        fs::write(dir.join("loader.py"), "raw = open(\"data.json\").read()\n").unwrap();
+        fs::write(dir.join("real.txt"), "ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("real.txt"), dir.join("sym.txt")).unwrap();
+        }
+
+        // Escape variants denied with zero inference calls.
+        for prompt in ["Read ~/.ssh/config", "Read foo/..", "Read ..\\outside.txt"] {
+            let cfg = test_cfg(&dir, prompt, true, true);
+            let mut calls = 0usize;
+            let mut out = Vec::new();
+            let res = run_worker_with(&cfg, &mut out, |_| {
+                calls += 1;
+                unreachable!("must deny escape before inference")
+            });
+            assert!(res.is_err(), "expected denial for {prompt}");
+            assert_eq!(calls, 0);
+        }
+
+        // Repository exploration prompts without an explicit filename route to interactive tools.
+        for prompt in [
+            "Where is TokenUsage defined?",
+            "Which file handles gateway dispatch?",
+            "Search for COMPACT_THRESHOLD in this repo",
+        ] {
+            let cfg = test_cfg(&dir, prompt, true, true);
+            assert_eq!(
+                resolve_route_and_preload(&cfg).unwrap().0,
+                LocalRoute::InteractiveTools {
+                    reason: "workspace_exploration_prompt"
+                },
+                "expected interactive_tools for {prompt}"
+            );
+        }
+
+        // Parent relative import (`from .. import shared`) and sibling data read (`open("data.json")`) fall back.
+        for prompt in ["What does pkg/sub/worker.py print?", "What does loader.py read?"] {
+            let cfg = test_cfg(&dir, prompt, true, true);
+            assert_eq!(
+                resolve_route_and_preload(&cfg).unwrap().0,
+                LocalRoute::InteractiveTools {
+                    reason: "local_workspace_import"
+                },
+                "expected local_workspace_import fallback for {prompt}"
+            );
+        }
+
+        // Interactive tool `read_file` also enforces O_NOFOLLOW + symlink/tilde denial.
+        #[cfg(unix)]
+        {
+            let cfg = test_cfg(&dir, "Read sym.txt", false, false);
+            let store = SessionEvidenceStore::open(&cfg.session_dir);
+            let mut ledger = crate::state_ledger::StateLedger::load(&cfg.session_dir);
+            let mut chain = crate::trace::TraceChain::open(&cfg.session_dir);
+            let mut out = Vec::new();
+            let sym_res = execute_local_tool(
+                "read_file",
+                &json!({"path": "sym.txt"}),
+                &cfg,
+                &store,
+                &mut ledger,
+                &mut chain,
+                None,
+                "e1-#1",
+                &mut out,
+            );
+            assert!(
+                sym_res.contains("symlink"),
+                "interactive read_file must deny symlinks, got: {sym_res}"
+            );
+            let tilde_res = execute_local_tool(
+                "read_file",
+                &json!({"path": "~/.ssh/config"}),
+                &cfg,
+                &store,
+                &mut ledger,
+                &mut chain,
+                None,
+                "e1-#1",
+                &mut out,
+            );
+            assert!(
+                tilde_res.contains("outside the workspace"),
+                "interactive read_file must deny tilde paths, got: {tilde_res}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
