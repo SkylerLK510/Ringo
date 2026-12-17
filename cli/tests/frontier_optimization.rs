@@ -352,6 +352,365 @@ fn failed_turn_leaves_context_delivery_unconfirmed_and_marks_tokens_incomplete()
         .as_ref()
         .expect("telemetry on failed turn");
     assert!(!t1.context_delivery_confirmed);
+    assert!(!t1.provider_activity_observed);
     assert_eq!(t1.context_delivery_reason, "failed_before_delivery");
     assert!(!t1.tokens_complete);
+}
+
+#[test]
+fn rust_context_retains_transitive_deps_inside_base_spans_and_oversized_excerpt() {
+    let mut rows = vec!["def leaf():".to_string(), "    return 42".to_string()];
+    for i in 0..300 {
+        rows.push(format!("x_{i} = {i}"));
+    }
+    rows.push("def mid():".to_string());
+    rows.push("    return leaf()".to_string());
+    rows.push("def entry():".to_string());
+    rows.push("    return mid()".to_string());
+
+    let point = rows.len() as u64;
+    let points = std::collections::BTreeSet::from([point]);
+    for width in [5_i64, 20_i64] {
+        let base = ringo_cli::rt::context::spans_around(rows.len() as i64, &points, width);
+        let (deps, expand) = ringo_cli::rt::context::resolve_intra_file_dependencies("app.py", &rows, &points, &base);
+        assert!(!expand, "width={width} should not escalate");
+        assert!(
+            deps.iter().any(|&(a, _)| a == 1),
+            "width={width} must retain leaf() via already-displayed mid(): {deps:?}"
+        );
+    }
+
+    let mut huge_rows = vec!["def huge_helper(x):".to_string()];
+    for i in 0..135 {
+        huge_rows.push(format!("    x += {i}"));
+    }
+    huge_rows.push("    return x".to_string());
+    for i in 0..200 {
+        huge_rows.push(format!("pad_{i} = {i}"));
+    }
+    huge_rows.push("def caller(v):".to_string());
+    huge_rows.push("    return huge_helper(v)".to_string());
+    let h_points = std::collections::BTreeSet::from([huge_rows.len() as u64]);
+    let h_base = ringo_cli::rt::context::spans_around(huge_rows.len() as i64, &h_points, 5);
+    let (h_deps, h_expand) =
+        ringo_cli::rt::context::resolve_intra_file_dependencies("huge.py", &huge_rows, &h_points, &h_base);
+    assert!(h_expand);
+    assert!(!h_deps.is_empty(), "oversized definition must retain bounded excerpt");
+    assert_eq!(h_deps[0].0, 1);
+}
+
+#[test]
+fn scoped_gateway_enforces_assignment_grant_and_fails_closed_on_invalid_scope() {
+    use ringo_cli::gateway::{GATEWAY_PROTOCOL, Gateway, GatewayScope, mcp};
+    use ringo_cli::task::{ArtifactRef, RepositoryBinding, TaskStore, TaskUpdate};
+    use ringo_cli::task_assignment::{AssignmentStore, ContextPolicy, Section};
+    use serde_json::{Value, json};
+    use std::io::Cursor;
+
+    let tmp = TestDir::new("scoped-gw");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("allowed.txt"), "allowed secret").unwrap();
+    fs::write(repo.join("later.txt"), "later secret").unwrap();
+
+    let binding = RepositoryBinding {
+        path: fs::canonicalize(&repo).unwrap(),
+        git: false,
+    };
+    let tasks = TaskStore::new(&state, binding.path.clone(), binding.git).unwrap();
+    let task1 = tasks.create("req-scope-1", "Scoped task").unwrap();
+    let task1 = tasks
+        .update(
+            &task1.id,
+            task1.revision,
+            "add-allowed",
+            TaskUpdate::AddArtifact(ArtifactRef {
+                reference: "allowed.txt".into(),
+                identity: None,
+            }),
+        )
+        .unwrap();
+    let task2 = tasks.create("req-scope-2", "Other task").unwrap();
+
+    let assignments = AssignmentStore::new(&state, &binding).unwrap();
+    let full = assignments
+        .prepare(&task1, "claude", None, ContextPolicy::bounded())
+        .unwrap()
+        .unwrap();
+    let allowed_id = match full.manifest.required.artifacts.as_ref().unwrap() {
+        Section::Complete(rs) => rs[0].evidence_id.clone().unwrap(),
+        _ => panic!("expected complete artifacts"),
+    };
+
+    // Register a second artifact AFTER `full` was prepared so it is NOT in `full`'s grant.
+    let task1_later = tasks
+        .update(
+            &task1.id,
+            task1.revision,
+            "add-later",
+            TaskUpdate::AddArtifact(ArtifactRef {
+                reference: "later.txt".into(),
+                identity: None,
+            }),
+        )
+        .unwrap();
+    let later_asgn = assignments
+        .prepare(&task1_later, "claude", None, ContextPolicy::bounded())
+        .unwrap()
+        .unwrap();
+    let later_id = match later_asgn.manifest.required.artifacts.as_ref().unwrap() {
+        Section::Complete(rs) => rs
+            .iter()
+            .find(|r| r.reference == "later.txt")
+            .unwrap()
+            .evidence_id
+            .clone()
+            .unwrap(),
+        _ => panic!("expected complete artifacts"),
+    };
+
+    // 1. Fail closed on unknown assignment or mismatched (task, assignment).
+    assert!(
+        Gateway::new_scoped(
+            &state,
+            &binding,
+            GatewayScope {
+                task_id: None,
+                assignment_id: Some("a-000000000000000000000000".into()),
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        Gateway::new_scoped(
+            &state,
+            &binding,
+            GatewayScope {
+                task_id: Some(task2.id.clone()),
+                assignment_id: Some(full.manifest.assignment_id.clone()),
+            },
+        )
+        .is_err()
+    );
+
+    // 2. Assignment-only scope resolves its authorized task_id automatically.
+    let scoped = Gateway::new_scoped(
+        &state,
+        &binding,
+        GatewayScope {
+            task_id: None,
+            assignment_id: Some(full.manifest.assignment_id.clone()),
+        },
+    )
+    .unwrap();
+    assert_eq!(scoped.scope().task_id.as_deref(), Some(task1.id.as_str()));
+
+    // 3. Gateway enforces assignment grant on evidence_read AND batch_read even when caller omits assignment_id!
+    let ok_read = scoped.dispatch(&json!({
+        "protocol": GATEWAY_PROTOCOL,
+        "request_id": "r1",
+        "op": "evidence_read",
+        "params": {"evidence_id": allowed_id}
+    }));
+    assert_eq!(ok_read["ok"], json!(true));
+    assert_eq!(ok_read["result"]["content"], json!("allowed secret"));
+
+    let denied_read = scoped.dispatch(&json!({
+        "protocol": GATEWAY_PROTOCOL,
+        "request_id": "r2",
+        "op": "evidence_read",
+        "params": {"evidence_id": later_id}
+    }));
+    assert_eq!(denied_read["ok"], json!(false));
+    assert_eq!(denied_read["error"]["code"], json!("unknown_evidence"));
+
+    let batch = scoped.dispatch(&json!({
+        "protocol": GATEWAY_PROTOCOL,
+        "request_id": "r3",
+        "op": "batch_read",
+        "params": {"steps": [
+            {"tool": "evidence_read", "params": {"evidence_id": allowed_id}},
+            {"tool": "evidence_read", "params": {"evidence_id": later_id}},
+            {"tool": "task_read", "params": {"task_id": task2.id}}
+        ]}
+    }));
+    assert_eq!(batch["ok"], json!(true));
+    let steps = batch["result"]["results"].as_array().unwrap();
+    assert_eq!(steps[0]["status"], json!("ok"));
+    assert_eq!(steps[1]["status"], json!("error"));
+    assert_eq!(steps[1]["error"]["code"], json!("unknown_evidence"));
+    assert_eq!(steps[2]["status"], json!("error"));
+    assert_eq!(steps[2]["error"]["code"], json!("unauthorized_task_scope"));
+
+    // 4. MCP select_read over the scoped gateway also enforces the assignment grant.
+    let mcp_binding = mcp::McpBinding {
+        task_id: scoped.scope().task_id.clone(),
+        assignment_id: scoped.scope().assignment_id.clone(),
+        usage_log: None,
+    };
+    let reqs = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "select_read",
+            "arguments": {"evidence_id": allowed_id, "offset": 0}
+        }}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "select_read",
+            "arguments": {"evidence_id": later_id, "offset": 0}
+        }}),
+    ];
+    let input = reqs.iter().map(|r| format!("{r}\n")).collect::<String>();
+    let mut out = Vec::new();
+    mcp::serve_mcp_bound(&scoped, &mcp_binding, Cursor::new(input), &mut out).unwrap();
+    let replies: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies[0]["result"]["isError"], json!(false));
+    assert_eq!(replies[1]["result"]["isError"], json!(true));
+    assert!(
+        replies[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown_evidence")
+    );
+}
+
+#[test]
+fn validator_requires_confirmed_delivery_and_thread_continuity_and_scoped_gateway_fails_closed() {
+    use ringo_cli::gateway::{GATEWAY_PROTOCOL, Gateway, GatewayScope};
+    use ringo_cli::task::{RepositoryBinding, TaskStore};
+    use serde_json::json;
+
+    let tmp = TestDir::new("val-continuity");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("bin");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+
+    // Fake claude that fails on turn 1 (marker absent) and succeeds on turns 2+.
+    let marker = tmp.path().join("turn_counter");
+    let fake_claude = write_fake_agent(
+        &bin,
+        "claude",
+        &format!(
+            r#"#!/bin/sh
+if [ ! -f "{0}" ]; then
+  touch "{0}"
+  echo 'transient error' >&2
+  exit 1
+fi
+read -r _line
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-cont-1","model":"claude-sonnet"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-cont-1","result":"ok","usage":{{"input_tokens":100,"cache_read_input_tokens":50,"cache_creation_input_tokens":0,"output_tokens":20}}}}'
+"#,
+            marker.display()
+        ),
+    );
+
+    let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
+    session.mode = Mode::Read;
+    let claude = Agent::from_name("claude").unwrap();
+    session.programs.insert(claude, fake_claude);
+
+    let task = session
+        .task_store()
+        .unwrap()
+        .create("req-cont-1", "Verify validator continuity and scope enforcement")
+        .unwrap();
+    let task2 = session
+        .task_store()
+        .unwrap()
+        .create("req-cont-2", "Unrelated task")
+        .unwrap();
+    session.select_task(&task.id).unwrap();
+
+    // Turn 1 fails before delivery -> must NOT persist a validator.
+    let j1 = session.launch_agent(claude, false, "inspect task").unwrap();
+    wait_for_job(&mut session, j1);
+    assert!(matches!(session.job(j1).unwrap().status, Status::Failed(_)));
+    let t1 = session.job(j1).unwrap().optimization_telemetry.as_ref().unwrap();
+    assert!(!t1.context_delivery_confirmed);
+
+    // Turn 2 succeeds -> must NOT reuse unconfirmed validator from Turn 1.
+    let j2 = session.launch_agent(claude, false, "inspect task").unwrap();
+    wait_for_job(&mut session, j2);
+    assert_eq!(session.job(j2).unwrap().status, Status::Done);
+    let t2 = session.job(j2).unwrap().optimization_telemetry.as_ref().unwrap();
+    assert!(!t2.validator_reused, "must not reuse validator from failed Turn 1");
+    assert!(t2.context_delivery_confirmed);
+
+    // Turn 3 on the same thread reuses the confirmed validator.
+    let j3 = session.launch_agent(claude, false, "follow-up check").unwrap();
+    wait_for_job(&mut session, j3);
+    assert_eq!(session.job(j3).unwrap().status, Status::Done);
+    let t3 = session.job(j3).unwrap().optimization_telemetry.as_ref().unwrap();
+    assert!(
+        t3.validator_reused,
+        "same thread after confirmed delivery reuses validator"
+    );
+
+    // Resetting the thread (`start_over`) invalidates validator reuse on Turn 4.
+    session.start_over(claude);
+    let j4 = session.launch_agent(claude, false, "follow-up check").unwrap();
+    wait_for_job(&mut session, j4);
+    assert_eq!(session.job(j4).unwrap().status, Status::Done);
+    let t4 = session.job(j4).unwrap().optimization_telemetry.as_ref().unwrap();
+    assert!(
+        !t4.validator_reused,
+        "fresh thread after start_over must not reuse validator"
+    );
+
+    // Verify Gateway::new_scoped fails closed on unknown assignment and enforces task scope in task_read & batch_read.
+    let binding = RepositoryBinding {
+        path: fs::canonicalize(&repo).unwrap(),
+        git: false,
+    };
+    let _ = TaskStore::new(&state, binding.path.clone(), binding.git).unwrap();
+    assert!(
+        Gateway::new_scoped(
+            &state,
+            &binding,
+            GatewayScope {
+                task_id: None,
+                assignment_id: Some("a-000000000000000000000000".into()),
+            },
+        )
+        .is_err()
+    );
+    let scoped = Gateway::new_scoped(
+        &state,
+        &binding,
+        GatewayScope {
+            task_id: Some(task.id.clone()),
+            assignment_id: None,
+        },
+    )
+    .unwrap();
+    let denied = scoped.dispatch(&json!({
+        "protocol": GATEWAY_PROTOCOL,
+        "request_id": "scope-deny",
+        "op": "task_read",
+        "params": {"task_id": task2.id}
+    }));
+    assert_eq!(denied["ok"], json!(false));
+    assert_eq!(denied["error"]["code"], json!("unauthorized_task_scope"));
+    let batch = scoped.dispatch(&json!({
+        "protocol": GATEWAY_PROTOCOL,
+        "request_id": "scope-batch",
+        "op": "batch_read",
+        "params": {"steps": [
+            {"tool": "task_read", "params": {"task_id": task.id}},
+            {"tool": "task_read", "params": {"task_id": task2.id}}
+        ]}
+    }));
+    assert_eq!(batch["ok"], json!(true));
+    let steps = batch["result"]["results"].as_array().unwrap();
+    assert_eq!(steps[0]["status"], json!("ok"));
+    assert_eq!(steps[1]["status"], json!("error"));
+    assert_eq!(steps[1]["error"]["code"], json!("unauthorized_task_scope"));
 }

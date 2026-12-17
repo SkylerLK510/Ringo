@@ -62,6 +62,8 @@ pub struct OptimizationTelemetry {
     pub mcp_tool_calls: Vec<McpToolUsage>,
     pub mcp_tool_call_count: usize,
     pub mcp_tool_success_count: usize,
+    #[serde(default)]
+    pub provider_activity_observed: bool,
     pub context_delivery_confirmed: bool,
     pub context_delivery_reason: String,
     pub eligible_operations: Vec<String>,
@@ -93,7 +95,15 @@ impl OptimizationTelemetry {
         self.mcp_mount_reason = reason.into();
     }
 
+    pub fn observe_provider_activity(&mut self, reason: impl Into<String>) {
+        self.provider_activity_observed = true;
+        if !self.context_delivery_confirmed {
+            self.context_delivery_reason = reason.into();
+        }
+    }
+
     pub fn confirm_context_delivery(&mut self, reason: impl Into<String>) {
+        self.provider_activity_observed = true;
         self.context_delivery_confirmed = true;
         self.context_delivery_reason = reason.into();
     }

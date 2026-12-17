@@ -321,7 +321,7 @@ Protocol refusals return JSON with ok=false and exit 0.
 /// `ringo tools [--mcp] [--repo PATH] [--state DIR] [--task ID] [--assignment ID] [--usage-log PATH]`:
 /// read-only gateway transport for agents. Starts no model, shell or nested Ringo run and mutates no task.
 fn tools(args: &[OsString]) -> ExitCode {
-    use ringo_cli::gateway::{Gateway, MAX_REQUEST_BYTES, mcp};
+    use ringo_cli::gateway::{Gateway, GatewayScope, MAX_REQUEST_BYTES, mcp};
     use std::io::Read;
 
     let (mut repo, mut state, mut serve_mcp) = (None, None, false);
@@ -364,13 +364,19 @@ fn tools(args: &[OsString]) -> ExitCode {
     let (path, git) = task_binding(repo.as_deref().unwrap_or(&cwd));
     let state = state.unwrap_or_else(ringo_cli::state_root);
     let binding = ringo_cli::task::RepositoryBinding { path, git };
-    let gateway = match Gateway::new(&state, &binding) {
+    let scope = GatewayScope {
+        task_id: mcp_binding.task_id.clone(),
+        assignment_id: mcp_binding.assignment_id.clone(),
+    };
+    let gateway = match Gateway::new_scoped(&state, &binding, scope) {
         Ok(gateway) => gateway,
         Err(why) => {
             eprintln!("ringo tools: {why}");
             return ExitCode::from(2);
         }
     };
+    mcp_binding.task_id = gateway.scope().task_id.clone();
+    mcp_binding.assignment_id = gateway.scope().assignment_id.clone();
     if serve_mcp {
         return match mcp::serve_mcp_bound(
             &gateway,

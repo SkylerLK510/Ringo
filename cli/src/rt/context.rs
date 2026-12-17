@@ -1809,10 +1809,10 @@ pub fn resolve_intra_file_dependencies(
     if count == 0 || points.is_empty() {
         return (Vec::new(), false);
     }
-    let mut inside = vec![false; rows.len() + 1];
+    let mut displayed = vec![false; rows.len() + 1];
     for &(a, b) in base_spans {
         for i in a..=b {
-            if let Some(slot) = inside.get_mut(i as usize) {
+            if let Some(slot) = displayed.get_mut(i as usize) {
                 *slot = true;
             }
         }
@@ -1829,6 +1829,7 @@ pub fn resolve_intra_file_dependencies(
     }
     let python = path.ends_with(".py");
     let mut dep_spans = Vec::new();
+    let mut visited_defs = BTreeSet::new();
     let mut seen_refs = BTreeSet::new();
     for _ in 0..DEP_MAX_HOPS {
         if frontier.is_empty() {
@@ -1836,28 +1837,34 @@ pub fn resolve_intra_file_dependencies(
         }
         let mut next_refs = BTreeSet::new();
         for i in 1..=count {
-            if inside[i as usize] {
+            if visited_defs.contains(&i) {
                 continue;
             }
             let defined = text_symbols(&[], std::slice::from_ref(&rows[(i - 1) as usize]));
             if defined.iter().any(|name| frontier.contains(name)) {
-                if dep_spans.len() >= DEP_MAX_DEFS {
-                    return (dep_spans, true);
-                }
+                visited_defs.insert(i);
                 let ((a, b), truncated) = definition_span(rows, i, python, DEP_EXPAND_MAX_LINES);
+                let already_displayed = (a..=b).all(|k| displayed.get(k as usize).copied().unwrap_or(false));
+                if !already_displayed {
+                    if dep_spans.len() >= DEP_MAX_DEFS {
+                        return (dep_spans, true);
+                    }
+                    dep_spans.push((a, b));
+                    for k in a..=b {
+                        if let Some(slot) = displayed.get_mut(k as usize) {
+                            *slot = true;
+                        }
+                    }
+                }
                 if truncated {
                     return (dep_spans, true);
                 }
-                dep_spans.push((a, b));
                 for k in a..=b {
-                    if let Some(slot) = inside.get_mut(k as usize) {
-                        *slot = true;
-                    }
                     next_refs.extend(ident_tokens(&rows[(k - 1) as usize]));
                 }
             }
         }
-        seen_refs.extend(frontier.into_iter());
+        seen_refs.extend(frontier);
         frontier = next_refs.difference(&seen_refs).cloned().collect();
     }
     (dep_spans, false)

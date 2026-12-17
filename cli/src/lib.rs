@@ -986,6 +986,22 @@ pub struct Job {
     decision: Option<decision_ledger::Observation>,
     /// Activation telemetry for Ringo's deterministic gateway orchestrator and MCP tool mounting.
     pub optimization_telemetry: Option<gateway::telemetry::OptimizationTelemetry>,
+    /// Gateway task_read validator awaiting confirmed delivery before promotion to `Session::task_validators`.
+    pending_task_validator: Option<PendingTaskValidator>,
+}
+
+#[derive(Clone, Debug)]
+struct ConfirmedTaskValidator {
+    validator: String,
+    native_thread: String,
+    delivered_refs: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingTaskValidator {
+    task_id: String,
+    validator: String,
+    delivered_refs: BTreeSet<String>,
 }
 
 /// Per-call contexts split against the agent's fixed base `b` (decompose.py's definitions): fixed = min(c, b),
@@ -1360,8 +1376,8 @@ pub struct Session {
     configured_mcps: Vec<String>,
     /// Whether Resume or Fresh decisions are observed (`decision_ledger`); off only for a matched check without them.
     pub observe_decisions: bool,
-    /// Cached gateway `task_read` validators per `(agent, task_id)` for deterministic `if_none_match` reuse.
-    task_validators: HashMap<(Agent, String), String>,
+    /// Confirmed gateway `task_read` validators per `(agent, task_id)`, gated by thread continuity and delivery.
+    task_validators: HashMap<(Agent, String), ConfirmedTaskValidator>,
 }
 
 /// `RINGO_PROMPT_MAX_BYTES`: unset or empty is no ceiling; a positive whole number of bytes is the ceiling; anything
@@ -3556,6 +3572,7 @@ impl Session {
             assembly: None,
             decision: None,
             optimization_telemetry: None,
+            pending_task_validator: None,
         });
         if let Some(note) = self.awake_note.take() {
             self.jobs[id - 1].push_log(note);
@@ -3792,7 +3809,7 @@ impl Session {
                         path: self.repo.clone(),
                         git: self.git,
                     };
-                    let prior_val = self.task_validators.get(&(agent, task.id.clone())).cloned();
+                    let prior_val = self.eligible_task_validator(agent, &task, resume.as_deref(), prompt);
                     let orch = gateway::orchestrator::orchestrate_task_turn(
                         &self.root,
                         &binding,
@@ -3802,8 +3819,23 @@ impl Session {
                         prompt,
                         prior_val.as_deref(),
                     );
+                    let mut delivered_refs: BTreeSet<String> = orch
+                        .telemetry
+                        .delivered_evidence
+                        .iter()
+                        .map(|e| e.path.clone())
+                        .collect();
+                    if orch.telemetry.validator_reused
+                        && let Some(prev) = self.task_validators.get(&(agent, task.id.clone()))
+                    {
+                        delivered_refs.extend(prev.delivered_refs.iter().cloned());
+                    }
                     if let Some(v) = orch.updated_validator {
-                        self.task_validators.insert((agent, task.id.clone()), v);
+                        self.jobs[id - 1].pending_task_validator = Some(PendingTaskValidator {
+                            task_id: task.id.clone(),
+                            validator: v,
+                            delivered_refs,
+                        });
                     }
                     if let Some(ev_block) = orch.evidence_block {
                         sent = format!("{}\n\n{ev_block}\n\n{sent}", prepared.text);
@@ -3820,7 +3852,7 @@ impl Session {
                         path: self.repo.clone(),
                         git: self.git,
                     };
-                    let prior_val = self.task_validators.get(&(agent, task.id.clone())).cloned();
+                    let prior_val = self.eligible_task_validator(agent, &task, resume.as_deref(), prompt);
                     let orch = gateway::orchestrator::orchestrate_task_turn(
                         &self.root,
                         &binding,
@@ -3830,13 +3862,29 @@ impl Session {
                         prompt,
                         prior_val.as_deref(),
                     );
+                    let mut delivered_refs: BTreeSet<String> = orch
+                        .telemetry
+                        .delivered_evidence
+                        .iter()
+                        .map(|e| e.path.clone())
+                        .collect();
+                    if orch.telemetry.validator_reused
+                        && let Some(prev) = self.task_validators.get(&(agent, task.id.clone()))
+                    {
+                        delivered_refs.extend(prev.delivered_refs.iter().cloned());
+                    }
                     if let Some(v) = orch.updated_validator {
-                        self.task_validators.insert((agent, task.id.clone()), v);
+                        self.jobs[id - 1].pending_task_validator = Some(PendingTaskValidator {
+                            task_id: task.id.clone(),
+                            validator: v,
+                            delivered_refs,
+                        });
                     }
                     if let Some(ev_block) = orch.evidence_block {
                         sent = format!("{ev_block}\n\n{sent}");
                     }
                     self.jobs[id - 1].optimization_telemetry = Some(orch.telemetry);
+                    self.jobs[id - 1].task_resume = resume.clone();
                 }
                 Err(why) => {
                     let why = why.to_string();
@@ -4847,7 +4895,7 @@ impl Session {
                     let observed = status == Status::Done
                         && (job.calls > 0 || used.total() > 0 || !job.steps.is_empty() || !reply.trim().is_empty());
                     if observed {
-                        t.confirm_context_delivery("provider_activity_observed");
+                        t.observe_provider_activity("provider_activity_observed");
                     } else {
                         t.mark_context_unconfirmed("failed_before_delivery");
                     }
@@ -4870,7 +4918,7 @@ impl Session {
                 let observed = status == Status::Done
                     && (job.calls > 0 || used.total() > 0 || !job.steps.is_empty() || !reply.trim().is_empty());
                 if observed {
-                    t.confirm_context_delivery("provider_activity_observed");
+                    t.observe_provider_activity("provider_activity_observed");
                 } else {
                     t.mark_context_unconfirmed("failed_before_delivery");
                 }
@@ -5474,14 +5522,34 @@ impl Session {
             // A complete assignment acknowledged on a conversation compacted earlier is the refresh it was owed, once
             // no other task's cursor on it survives.
             Ok(()) if refreshing => {
-                self.compacted_threads.remove(&(agent, thread));
+                self.compacted_threads.remove(&(agent, thread.clone()));
                 if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
                     t.confirm_context_delivery("assignment_acknowledged");
+                }
+                if let Some(pending) = self.jobs[id - 1].pending_task_validator.take() {
+                    self.task_validators.insert(
+                        (agent, pending.task_id),
+                        ConfirmedTaskValidator {
+                            validator: pending.validator,
+                            native_thread: thread,
+                            delivered_refs: pending.delivered_refs,
+                        },
+                    );
                 }
             }
             Ok(()) => {
                 if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
                     t.confirm_context_delivery("assignment_acknowledged");
+                }
+                if let Some(pending) = self.jobs[id - 1].pending_task_validator.take() {
+                    self.task_validators.insert(
+                        (agent, pending.task_id),
+                        ConfirmedTaskValidator {
+                            validator: pending.validator,
+                            native_thread: thread,
+                            delivered_refs: pending.delivered_refs,
+                        },
+                    );
                 }
             }
             Err(why) => {
@@ -5492,6 +5560,39 @@ impl Session {
                 ));
             }
         }
+    }
+
+    /// Return a cached `task_read` validator only when provider-session continuity holds (same resumed,
+    /// non-compacted native thread), prior delivery was confirmed, and prompt relevance does not require
+    /// fresh evidence metadata from `task_read`.
+    fn eligible_task_validator(
+        &self,
+        agent: Agent,
+        task: &task::Task,
+        resume: Option<&str>,
+        prompt: &str,
+    ) -> Option<String> {
+        let thread = resume?;
+        if self.compacted_threads.contains(&(agent, thread.to_string())) {
+            return None;
+        }
+        let confirmed = self.task_validators.get(&(agent, task.id.clone()))?;
+        if confirmed.native_thread != thread {
+            return None;
+        }
+        let has_evidence = !task.artifacts.is_empty() || !task.jobs.is_empty();
+        if has_evidence {
+            let prompt_toks = gateway::orchestrator::prompt_tokens(prompt);
+            let delivered_toks: BTreeSet<String> = confirmed
+                .delivered_refs
+                .iter()
+                .flat_map(|r| gateway::orchestrator::prompt_tokens(r))
+                .collect();
+            if prompt_toks.iter().any(|tok| !delivered_toks.contains(tok)) {
+                return None;
+            }
+        }
+        Some(confirmed.validator.clone())
     }
 
     /// The provider compacted turn `id`'s root conversation in place (`Note::Compacted`). Its summary is opaque, so
@@ -5512,6 +5613,7 @@ impl Session {
                 agent.name()
             ));
         }
+        job.pending_task_validator = None;
         let dropped = job.task_assignment.take();
         if let Some(prepared) = &dropped {
             job.push_log(format!(
@@ -5521,9 +5623,12 @@ impl Session {
             ));
         }
         let Some(thread) = job.task_thread.clone().or(job.task_resume.clone()) else {
+            self.task_validators.retain(|(a, _), _| *a != agent);
             return;
         };
         self.compacted_threads.insert((agent, thread.clone()));
+        self.task_validators
+            .retain(|(a, _), v| !(*a == agent && v.native_thread == thread));
         let invalidated = self.task_store().and_then(|store| {
             task_assignment::AssignmentStore::new(&self.root, store.repository())
                 .and_then(|assignments| assignments.invalidate_thread(agent.name(), &thread))

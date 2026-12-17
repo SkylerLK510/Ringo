@@ -702,9 +702,9 @@ def resolve_intra_file_dependencies(path, rows, points, base_spans):
     count = len(rows)
     if count == 0 or not points:
         return [], False
-    inside = set()
+    displayed = set()
     for a, b in base_spans:
-        inside.update(range(a, b + 1))
+        displayed.update(range(a, b + 1))
     frontier = set()
     for p in points:
         for k in range(max(1, p - DEP_REF_WINDOW), min(count, p + DEP_REF_WINDOW) + 1):
@@ -713,23 +713,27 @@ def resolve_intra_file_dependencies(path, rows, points, base_spans):
         return [], False
     python = path.endswith('.py')
     dep_spans = []
+    visited_defs = set()
     seen_refs = set()
     for _ in range(DEP_MAX_HOPS):
         if not frontier:
             break
         next_refs = set()
         for i in range(1, count + 1):
-            if i in inside:
+            if i in visited_defs:
                 continue
             if text_symbols([], [rows[i - 1]]) & frontier:
-                if len(dep_spans) >= DEP_MAX_DEFS:
-                    return dep_spans, True
+                visited_defs.add(i)
                 span, truncated = _definition_span(rows, i, python, DEP_EXPAND_MAX_LINES)
+                a, b = span
+                already_displayed = all(k in displayed for k in range(a, b + 1))
+                if not already_displayed:
+                    if len(dep_spans) >= DEP_MAX_DEFS:
+                        return dep_spans, True
+                    dep_spans.append([a, b])
+                    displayed.update(range(a, b + 1))
                 if truncated:
                     return dep_spans, True
-                a, b = span
-                dep_spans.append([a, b])
-                inside.update(range(a, b + 1))
                 for k in range(a, b + 1):
                     next_refs.update(_ident_tokens(rows[k - 1]))
         seen_refs |= frontier

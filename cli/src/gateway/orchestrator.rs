@@ -46,9 +46,20 @@ fn tokenize(text: &str) -> BTreeSet<String> {
 }
 
 /// Score one ready evidence candidate against the current user prompt (3x weight) and task objective (1x weight).
-fn relevance_score(item: &Value, prompt_tokens: &BTreeSet<String>, objective_tokens: &BTreeSet<String>) -> u32 {
+/// Matches against actual production `task_read` fields (`reference`, `evidence_id`, `digest`, job metadata)
+/// as well as legacy/auxiliary fields when present.
+fn relevance_score(
+    item: &Value,
+    extra_context: &str,
+    prompt_tokens: &BTreeSet<String>,
+    objective_tokens: &BTreeSet<String>,
+) -> u32 {
     let mut haystack = String::new();
-    for key in ["evidence_id", "path", "name", "title", "summary", "kind"] {
+    if !extra_context.is_empty() {
+        haystack.push_str(extra_context);
+        haystack.push(' ');
+    }
+    for key in ["reference", "evidence_id", "path", "name", "title", "summary", "kind"] {
         if let Some(s) = item.get(key).and_then(Value::as_str) {
             haystack.push_str(s);
             haystack.push(' ');
@@ -80,12 +91,76 @@ fn relevance_score(item: &Value, prompt_tokens: &BTreeSet<String>, objective_tok
     score
 }
 
+/// Public helper for callers deciding whether a new turn prompt references tokens outside already-delivered
+/// evidence references (so validator reuse does not suppress fresh relevance-ranked evidence retrieval).
+pub fn prompt_tokens(text: &str) -> BTreeSet<String> {
+    tokenize(text)
+}
+
+/// Collect and rank all ready task artifacts and attached-job evidence from a production `task_read` result.
+fn collect_ranked_candidates(
+    res: &Value,
+    prompt_toks: &BTreeSet<String>,
+    objective_toks: &BTreeSet<String>,
+) -> Vec<(String, String, u32)> {
+    let mut candidates: Vec<(String, String, u32)> = Vec::new();
+    for key in ["artifacts", "evidence"] {
+        if let Some(items) = res.get(key).and_then(Value::as_array) {
+            for item in items {
+                let ready = item.get("status").and_then(Value::as_str) == Some("ready");
+                if ready
+                    && let Some(ev_id) = item.get("evidence_id").and_then(Value::as_str)
+                    && !candidates.iter().any(|(existing, _, _)| existing == ev_id)
+                {
+                    let reference = item
+                        .get("reference")
+                        .or_else(|| item.get("path"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(ev_id)
+                        .to_string();
+                    let score = relevance_score(item, "", prompt_toks, objective_toks);
+                    candidates.push((ev_id.to_string(), reference, score));
+                }
+            }
+        }
+    }
+    if let Some(jobs) = res.get("jobs").and_then(Value::as_array) {
+        for job in jobs {
+            let job_id = job.get("id").and_then(Value::as_str).unwrap_or("");
+            let agent = job.get("agent").and_then(Value::as_str).unwrap_or("");
+            let status = job.get("status_at_attach").and_then(Value::as_str).unwrap_or("");
+            let job_ctx = format!("job {job_id} {agent} {status}");
+            if let Some(items) = job.get("evidence").and_then(Value::as_array) {
+                for item in items {
+                    let ready = item.get("status").and_then(Value::as_str) == Some("ready");
+                    if ready
+                        && let Some(ev_id) = item.get("evidence_id").and_then(Value::as_str)
+                        && !candidates.iter().any(|(existing, _, _)| existing == ev_id)
+                    {
+                        let reference = item
+                            .get("reference")
+                            .and_then(Value::as_str)
+                            .unwrap_or(ev_id)
+                            .to_string();
+                        let score = relevance_score(item, &job_ctx, prompt_toks, objective_toks);
+                        candidates.push((ev_id.to_string(), reference, score));
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)).then_with(|| a.0.cmp(&b.0)));
+    candidates.truncate(MAX_PRE_DELIVERED_ITEMS);
+    candidates
+}
+
 /// Run deterministic read-only gateway orchestration for a staged task turn.
 ///
 /// - Never mutates workspace or task state.
-/// - Reuses `prior_validator` via `select_read` (`if_none_match` + `include_validator`).
-/// - Ranks ready task evidence by relevance to `user_prompt` and `task.objective` instead
-///   of blindly taking the first available items, then batches bounded `evidence_read` calls.
+/// - Reuses `prior_validator` via `select_read` (`if_none_match` + `include_validator`) when eligible.
+/// - Ranks ready task artifacts AND attached-job evidence against production `task_read` metadata
+///   (`reference`, job `id`/`agent`/`status_at_attach`) by relevance to `user_prompt` and `task.objective`,
+///   then batches bounded `evidence_read` calls.
 pub fn orchestrate_task_turn(
     state_root: &Path,
     binding: &RepositoryBinding,
@@ -136,9 +211,10 @@ pub fn orchestrate_task_turn(
         "params": select_params
     }));
     let mut updated_validator = prior_validator.map(str::to_string);
-    let mut candidates: Vec<(String, u32)> = Vec::new();
-    let prompt_tokens = tokenize(user_prompt);
-    let objective_tokens = tokenize(&task.objective.text);
+    // (evidence_id, display_reference, relevance_score)
+    let mut candidates: Vec<(String, String, u32)> = Vec::new();
+    let prompt_toks = tokenize(user_prompt);
+    let objective_toks = tokenize(&task.objective.text);
 
     if task_resp.get("ok").and_then(Value::as_bool) == Some(true) {
         telemetry.executed_operations.push("select_read(task_read)".into());
@@ -150,42 +226,24 @@ pub fn orchestrate_task_turn(
                 updated_validator = Some(v.to_string());
                 telemetry.validator_digest = Some(v.to_string());
             }
-            // Collect ALL ready registered evidence items, then rank by relevance to the turn prompt + objective.
-            for key in ["artifacts", "evidence"] {
-                if let Some(items) = res.get(key).and_then(Value::as_array) {
-                    for item in items {
-                        let ready = item.get("status").and_then(Value::as_str) == Some("ready");
-                        if ready
-                            && let Some(ev_id) = item.get("evidence_id").and_then(Value::as_str)
-                            && !candidates.iter().any(|(existing, _)| existing == ev_id)
-                        {
-                            let score = relevance_score(item, &prompt_tokens, &objective_tokens);
-                            candidates.push((ev_id.to_string(), score));
-                        }
-                    }
-                }
-            }
+            candidates = collect_ranked_candidates(res, &prompt_toks, &objective_toks);
         }
     } else {
         let code = task_resp["error"]["code"].as_str().unwrap_or("unknown");
         telemetry.fallbacks.push(format!("select_read_failed:{code}"));
     }
 
-    // Sort descending by relevance_score, breaking ties deterministically by evidence_id.
-    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    candidates.truncate(MAX_PRE_DELIVERED_ITEMS);
-
     if !candidates.is_empty() {
         telemetry.eligible_operations.push("batch_read".into());
         telemetry.eligible_operations.push("evidence_pre_delivery".into());
     }
 
-    // 2. Deterministic batch_read for top relevance-ranked task evidence (read-only, digest-verified).
+    // 2. Deterministic batch_read for top relevance-ranked task & job evidence (read-only, digest-verified).
     let mut evidence_block = None;
     if !candidates.is_empty() {
         let steps: Vec<Value> = candidates
             .iter()
-            .map(|(id, _)| {
+            .map(|(id, _, _)| {
                 json!({
                     "tool": "evidence_read",
                     "params": {
@@ -210,10 +268,10 @@ pub fn orchestrate_task_turn(
             let mut total_bytes = 0usize;
             if let Some(results) = batch_resp["result"]["results"].as_array() {
                 for (idx, step) in results.iter().enumerate() {
-                    let (ev_id, score) = candidates
+                    let (ev_id, reference, score) = candidates
                         .get(idx)
-                        .map(|(id, s)| (id.as_str(), *s))
-                        .unwrap_or(("unknown", 0));
+                        .map(|(id, r, s)| (id.as_str(), r.as_str(), *s))
+                        .unwrap_or(("unknown", "unknown", 0));
                     if step.get("status").and_then(Value::as_str) != Some("ok") {
                         let code = step["error"]["code"].as_str().unwrap_or("skipped");
                         telemetry.fallbacks.push(format!("evidence_read:{ev_id}:{code}"));
@@ -231,7 +289,7 @@ pub fn orchestrate_task_turn(
                         .get("origin")
                         .and_then(|o| o.get("path"))
                         .and_then(Value::as_str)
-                        .unwrap_or(ev_id);
+                        .unwrap_or(reference);
                     let digest = res.get("digest").and_then(Value::as_str).unwrap_or("");
                     let truncated = res.get("truncated").and_then(Value::as_bool).unwrap_or(false);
                     total_bytes += content.len();
@@ -272,7 +330,9 @@ pub fn orchestrate_task_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task::TaskStore;
+    use crate::evidence::EvidenceStore;
+    use crate::task::{ArtifactRef, JobRef, TaskStore, TaskUpdate};
+    use sha2::{Digest, Sha256};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -325,29 +385,134 @@ mod tests {
     }
 
     #[test]
-    fn relevance_scoring_ranks_prompt_matching_evidence_ahead_of_first_available() {
-        let prompt_tokens = tokenize("debug invoice tax_rate calculation in pricing.py");
-        let objective_tokens = tokenize("fix billing defects");
-        let items = [
-            json!({"evidence_id": "ev-01", "path": "docs/readme.md", "status": "ready"}),
-            json!({"evidence_id": "ev-02", "path": "src/auth.rs", "status": "ready"}),
-            json!({"evidence_id": "ev-03", "path": "src/ui.rs", "status": "ready"}),
-            json!({"evidence_id": "ev-04", "path": "src/pricing.py", "summary": "invoice tax_rate", "status": "ready"}),
-            json!({"evidence_id": "ev-05", "path": "tests/test_billing.py", "summary": "billing", "status": "ready"}),
-        ];
-        let mut ranked: Vec<(String, u32)> = items
+    fn collect_ranked_candidates_ranks_production_reference_and_job_evidence() {
+        let payload = json!({
+            "artifacts": [
+                {"reference": "a_readme.md", "evidence_id": "ev-a", "status": "ready", "bytes": 12},
+                {"reference": "b_auth.rs", "evidence_id": "ev-b", "status": "ready", "bytes": 18},
+                {"reference": "c_ui.rs", "evidence_id": "ev-c", "status": "ready", "bytes": 16},
+                {"reference": "z_pricing.py", "evidence_id": "ev-z", "status": "ready", "bytes": 40}
+            ],
+            "jobs": [
+                {
+                    "id": "job-01",
+                    "agent": "claude",
+                    "status_at_attach": "done",
+                    "evidence": [
+                        {"reference": "/private/job-claude/reply.md", "evidence_id": "ev-job-reply", "status": "ready", "bytes": 48}
+                    ]
+                }
+            ]
+        });
+        let prompt_toks = tokenize("debug z_pricing.py and inspect claude reply.md");
+        let obj_toks = tokenize("Fix billing defects");
+        let ranked = collect_ranked_candidates(&payload, &prompt_toks, &obj_toks);
+        assert_eq!(ranked.len(), 3);
+        let ids: Vec<&str> = ranked.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert!(ids.contains(&"ev-z"), "z_pricing.py must rank into top-3: {ranked:?}");
+        assert!(
+            ids.contains(&"ev-job-reply"),
+            "attached job reply.md must rank into top-3: {ranked:?}"
+        );
+        assert!(ranked[0].2 >= 3 && ranked[1].2 >= 3);
+    }
+
+    #[test]
+    fn relevance_scoring_ranks_production_reference_and_attached_job_evidence() {
+        let dir = TestDir::new("prod-rank");
+        let repo = dir.0.join("repo");
+        let state = dir.0.join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("a_readme.md"), "readme notes\n").unwrap();
+        std::fs::write(repo.join("b_auth.rs"), "fn auth() {}\n").unwrap();
+        std::fs::write(repo.join("c_ui.rs"), "fn render_ui() {}\n").unwrap();
+        std::fs::write(repo.join("z_pricing.py"), "TAX_RATE = 0.08\ndef calc_invoice(): pass\n").unwrap();
+
+        let binding = RepositoryBinding {
+            path: std::fs::canonicalize(&repo).unwrap(),
+            git: false,
+        };
+        let store = TaskStore::new(&state, binding.path.clone(), binding.git).unwrap();
+        let mut task = store.create("req-orch-rank", "Fix billing defects").unwrap();
+        for (idx, name) in ["a_readme.md", "b_auth.rs", "c_ui.rs", "z_pricing.py"]
             .iter()
-            .map(|it| {
-                (
-                    it["evidence_id"].as_str().unwrap().to_string(),
-                    relevance_score(it, &prompt_tokens, &objective_tokens),
+            .enumerate()
+        {
+            task = store
+                .update(
+                    &task.id,
+                    task.revision,
+                    &format!("add-{idx}"),
+                    TaskUpdate::AddArtifact(ArtifactRef {
+                        reference: (*name).into(),
+                        identity: None,
+                    }),
                 )
-            })
+                .unwrap();
+        }
+        // Attach a job with reply.md so we verify attached-job evidence is also collected and ranked.
+        let job_dir = dir.0.join("private/job-claude");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        std::fs::write(job_dir.join("reply.md"), "Claude audit found a pricing tax_rate bug.\n").unwrap();
+        let job_id: String = Sha256::digest(job_dir.as_os_str().as_encoded_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
             .collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        assert_eq!(ranked[0].0, "ev-04");
-        assert!(ranked[0].1 > ranked[1].1);
-        assert_eq!(ranked[1].0, "ev-05");
-        assert!(ranked[1].1 > 0);
+        let job = JobRef {
+            id: job_id.clone(),
+            shell_id: 1,
+            agent: "claude".into(),
+            write: false,
+            directory: job_dir.clone(),
+            status_at_attach: "done".into(),
+            base: None,
+            before: None,
+            after: None,
+            evidence: vec![ArtifactRef {
+                reference: job_dir.join("reply.md").to_string_lossy().into_owned(),
+                identity: None,
+            }],
+        };
+        task = store.attach(&task.id, task.revision, "attach-job", job).unwrap();
+        EvidenceStore::new(&state, &binding)
+            .unwrap()
+            .register_task(&task)
+            .unwrap();
+
+        // Real production Gateway dispatch: z_pricing.py (4th artifact) and claude reply.md must beat a_readme/b_auth/c_ui!
+        let out = orchestrate_task_turn(
+            &state,
+            &binding,
+            &task,
+            "codex",
+            "read",
+            "debug z_pricing.py and inspect claude reply.md",
+            None,
+        );
+        assert_eq!(out.telemetry.delivered_evidence.len(), 3);
+        let paths: Vec<&str> = out
+            .telemetry
+            .delivered_evidence
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"z_pricing.py"),
+            "z_pricing.py must rank into top-3 via production `reference`: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.ends_with("/reply.md")),
+            "attached job reply.md must be included and ranked: {paths:?}"
+        );
+        let pricing_ev = out
+            .telemetry
+            .delivered_evidence
+            .iter()
+            .find(|e| e.path == "z_pricing.py")
+            .unwrap();
+        assert!(pricing_ev.relevance_score >= 3);
+        let block = out.evidence_block.expect("evidence block rendered");
+        assert!(block.contains("z_pricing.py"));
+        assert!(block.contains("Claude audit found a pricing tax_rate bug."));
     }
 }

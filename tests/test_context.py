@@ -945,6 +945,43 @@ class CompactDependencyTest(unittest.TestCase):
         self.assertIn('    x += 134', section(m2, 'expand.py (after the change)'))
         self.assertIn('Changed files auto-expanded to whole file', m2)
 
+    def test_transitive_dependency_through_already_displayed_helper_and_bounded_excerpt(self):
+        # Regression for extra.txt: when an intermediate helper (`mid`) is already inside `base_spans`
+        # (e.g. width=20), transitive dependencies (`leaf`) called by `mid` must still be retained.
+        rows = [
+            'def leaf():',
+            '    return 42',
+            *[f'x_{i} = {i}' for i in range(300)],
+            'def mid():',
+            '    return leaf()',
+            'def entry():',
+            '    return mid()',
+        ]
+        point = len(rows)  # `return mid()`
+        for width in (5, 20):
+            base = context.spans_around(len(rows), {point}, width)
+            deps, expand = context.resolve_intra_file_dependencies('app.py', rows, {point}, base)
+            self.assertFalse(expand, f'width={width} should not escalate')
+            body, _ = context.changed_windows('app.py', rows, {point}, width, include_deps=True)
+            self.assertIn('def leaf():', body, f'width={width} dropped leaf(): deps={deps}')
+
+        # Oversized referenced definition (> DEP_EXPAND_MAX_LINES) must retain its bounded excerpt in dep_spans
+        # AND signal auto-expansion (`expand=True`).
+        huge_rows = [
+            'def huge_helper(x):',
+            *[f'    x += {i}' for i in range(135)],
+            '    return x',
+            *[f'pad_{i} = {i}' for i in range(200)],
+            'def caller(v):',
+            '    return huge_helper(v)',
+        ]
+        c_point = len(huge_rows)
+        c_base = context.spans_around(len(huge_rows), {c_point}, 5)
+        c_deps, c_expand = context.resolve_intra_file_dependencies('huge.py', huge_rows, {c_point}, c_base)
+        self.assertTrue(c_expand)
+        self.assertTrue(c_deps, 'bounded excerpt must be retained even when auto_expanded=True')
+        self.assertEqual(c_deps[0][0], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

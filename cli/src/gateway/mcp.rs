@@ -79,14 +79,18 @@ pub fn tools_list() -> Value {
                     "type": "object",
                     "properties": {
                         "task_id": {"type": "string"},
+                        "task_revision": {"type": "integer", "minimum": 0},
                         "assignment_id": {"type": "string"},
                         "if_none_match": {"type": "string"},
                         "include_validator": {"type": "boolean"},
                         "evidence_id": {"type": "string"},
-                        "query": {"type": "string"},
+                        "offset": {"type": "integer", "minimum": 0},
+                        "cursor": {"type": "string"},
                         "max_bytes": {"type": "integer", "minimum": 1},
-                        "max_matches": {"type": "integer", "minimum": 1},
-                        "compact_excerpts": {"type": "boolean"}
+                        "pattern": {"type": "string"},
+                        "mode": {"type": "string", "enum": ["literal", "regex"]},
+                        "ignore_case": {"type": "boolean"},
+                        "match": {"type": "string", "enum": ["first", "diagnostic", "all"]}
                     }
                 }
             },
@@ -116,34 +120,60 @@ pub fn tools_list() -> Value {
 }
 
 fn bind_params_object(
+    op: &str,
     obj: &mut serde_json::Map<String, Value>,
     binding: &McpBinding,
 ) -> Result<(), (&'static str, String)> {
     if let Some(bound_task) = &binding.task_id {
-        match obj.get("task_id").and_then(Value::as_str) {
-            Some(requested) if requested != bound_task => {
+        match obj.get("task_id") {
+            Some(Value::String(requested)) if requested != bound_task => {
                 return Err((
                     "unauthorized_task_scope",
                     format!("ringo_tools is bound to task '{bound_task}'; access to '{requested}' is refused"),
                 ));
             }
+            Some(Value::String(_)) => {}
+            Some(_) => {
+                return Err((
+                    "unauthorized_task_scope",
+                    format!("ringo_tools is bound to task '{bound_task}'; task_id must be a string"),
+                ));
+            }
             None => {
                 obj.insert("task_id".into(), Value::String(bound_task.clone()));
             }
-            _ => {}
         }
     }
     if let Some(bound_asgn) = &binding.assignment_id {
-        if let Some(requested) = obj.get("assignment_id").and_then(Value::as_str)
-            && requested != bound_asgn
-        {
-            return Err((
-                "unauthorized_assignment_scope",
-                format!("ringo_tools is bound to assignment '{bound_asgn}'; access to '{requested}' is refused"),
-            ));
+        match obj.get("assignment_id") {
+            Some(Value::String(requested)) if requested != bound_asgn => {
+                return Err((
+                    "unauthorized_assignment_scope",
+                    format!("ringo_tools is bound to assignment '{bound_asgn}'; access to '{requested}' is refused"),
+                ));
+            }
+            Some(Value::String(_)) => {}
+            Some(_) => {
+                return Err((
+                    "unauthorized_assignment_scope",
+                    format!("ringo_tools is bound to assignment '{bound_asgn}'; assignment_id must be a string"),
+                ));
+            }
+            None => {}
         }
-        // Strip assignment_id before forwarding to Gateway::dispatch (which only takes task_id).
-        obj.remove("assignment_id");
+        // Preserve and inject assignment_id for evidence_read / evidence_search (and select_read routed to them)
+        // so Gateway::verified_snapshot enforces the assignment's exact allowed_evidence grant.
+        let is_evidence_op = matches!(op, "evidence_read" | "evidence_search")
+            || (op == selection::OP
+                && (obj.contains_key("pattern")
+                    || obj.contains_key("offset")
+                    || obj.contains_key("cursor")
+                    || obj.contains_key("evidence_id")));
+        if is_evidence_op {
+            obj.insert("assignment_id".into(), Value::String(bound_asgn.clone()));
+        } else {
+            obj.remove("assignment_id");
+        }
     }
     Ok(())
 }
@@ -157,17 +187,18 @@ fn enforce_binding(op: &str, arguments: &mut Value, binding: &McpBinding) -> Res
             if !arguments.is_object() {
                 *arguments = json!({});
             }
-            bind_params_object(arguments.as_object_mut().unwrap(), binding)
+            bind_params_object(op, arguments.as_object_mut().unwrap(), binding)
         }
         "batch_read" => {
             if let Some(steps) = arguments.get_mut("steps").and_then(Value::as_array_mut) {
                 for step in steps {
                     if let Some(step_obj) = step.as_object_mut() {
+                        let step_op = step_obj.get("tool").and_then(Value::as_str).unwrap_or("").to_string();
                         let params = step_obj.entry("params").or_insert_with(|| json!({}));
                         if !params.is_object() {
                             *params = json!({});
                         }
-                        bind_params_object(params.as_object_mut().unwrap(), binding)?;
+                        bind_params_object(&step_op, params.as_object_mut().unwrap(), binding)?;
                     }
                 }
             }

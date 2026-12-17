@@ -562,6 +562,52 @@ impl AssignmentStore {
         Ok(())
     }
 
+    /// Resolve an assignment ID to its owning task ID inside this repository, failing closed on missing or
+    /// inconsistent records. Used to bind `ringo tools --assignment` to its authorized task scope at startup.
+    pub fn resolve_assignment_task(&self, assignment_id: &str) -> Result<Option<String>> {
+        if !well_formed_id(assignment_id, "a-") {
+            return Ok(None);
+        }
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(AssignmentError::Io(format!("{}: {e}", self.dir.display()))),
+        };
+        let mut matches = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| AssignmentError::Io(e.to_string()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.len() == 26 && name.starts_with("t-") && name[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
+                let path = self.assignment_path(&name, assignment_id)?;
+                if fs::symlink_metadata(&path).is_ok() {
+                    let record: AssignmentRecord = read_json(&path)?;
+                    if record.schema_version != ASSIGNMENT_SCHEMA_VERSION
+                        || record.repository != self.repository
+                        || record.task_id != name
+                        || record.manifest.schema_version != ASSIGNMENT_SCHEMA_VERSION
+                        || record.manifest.assignment_id != assignment_id
+                        || record.manifest.repository != self.repository
+                        || record.manifest.task_id != name
+                        || record.manifest.assignment_bytes != record.text.len()
+                    {
+                        return Err(AssignmentError::Corrupt(format!(
+                            "assignment {assignment_id} failed its schema or scope check"
+                        )));
+                    }
+                    matches.push(name);
+                }
+            }
+        }
+        matches.sort();
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(matches.into_iter().next()),
+            _ => Err(AssignmentError::Corrupt(format!(
+                "assignment {assignment_id} appears under multiple tasks"
+            ))),
+        }
+    }
+
     /// The evidence IDs an assignment could have told its agent about: its own manifest plus every assignment it
     /// builds on. A read tool that is given an assignment ID can hold the caller to exactly this set, so an
     /// unchanged artifact from an earlier assignment stays readable while evidence that was never delivered to that
