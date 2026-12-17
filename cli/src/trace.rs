@@ -376,6 +376,10 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpanKind {
@@ -460,6 +464,8 @@ pub struct SpanExtras {
 pub struct SpanTokens {
     pub input: u64,
     pub cache_read: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write: u64,
     pub output: u64,
     pub context: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -550,6 +556,8 @@ pub struct AuditSummary {
     pub stub_bytes_sent: usize,
     pub total_input_tokens: u64,
     pub total_cache_read_tokens: u64,
+    #[serde(default)]
+    pub total_cache_write_tokens: u64,
     pub total_output_tokens: u64,
     pub total_reasoning_tokens: u64,
     pub total_reported_tokens_including_cache: u64,
@@ -873,8 +881,8 @@ impl TraceChain {
         let mut expected_prev = Self::GENESIS.to_string();
         let mut seen_ids: HashSet<&str> = HashSet::new();
         let mut baseline_prov: HashMap<&str, &RuntimeProvenance> = HashMap::new();
-        let mut atomic_by_turn: HashMap<&str, (u64, u64, u64)> = HashMap::new();
-        let mut rollups_by_turn: Vec<(&str, u64, u64, u64)> = Vec::new();
+        let mut atomic_by_turn: HashMap<&str, (u64, u64, u64, u64)> = HashMap::new();
+        let mut rollups_by_turn: Vec<(&str, u64, u64, u64, u64)> = Vec::new();
 
         for (idx, span) in spans.iter().enumerate() {
             let computed = Self::compute_hash(span);
@@ -945,12 +953,14 @@ impl TraceChain {
                             } else {
                                 summary.total_input_tokens += t.input;
                                 summary.total_cache_read_tokens += t.cache_read;
+                                summary.total_cache_write_tokens += t.cache_write;
                                 summary.total_output_tokens += t.output;
                                 summary.total_reasoning_tokens += t.reasoning.unwrap_or(0);
                                 let entry = atomic_by_turn.entry(span.turn_uid.as_str()).or_default();
                                 entry.0 += t.input;
                                 entry.1 += t.cache_read;
-                                entry.2 += t.output;
+                                entry.2 += t.cache_write;
+                                entry.3 += t.output;
                             }
                         }
                     } else {
@@ -961,7 +971,7 @@ impl TraceChain {
                     if let Some(t) = &span.tokens
                         && t.is_rollup
                     {
-                        rollups_by_turn.push((span.turn_uid.as_str(), t.input, t.cache_read, t.output));
+                        rollups_by_turn.push((span.turn_uid.as_str(), t.input, t.cache_read, t.cache_write, t.output));
                     }
                 }
                 SpanKind::ToolCall => summary.tool_calls += 1,
@@ -990,15 +1000,17 @@ impl TraceChain {
             }
         }
 
-        for (turn_uid, r_in, r_cache, r_out) in rollups_by_turn {
+        for (turn_uid, r_in, r_cache, r_write, r_out) in rollups_by_turn {
             let atomic = atomic_by_turn.get(turn_uid).copied().unwrap_or_default();
-            if atomic != (r_in, r_cache, r_out) {
+            if atomic != (r_in, r_cache, r_write, r_out) {
                 summary.rollup_reconciled = false;
             }
         }
 
-        summary.total_net_tokens_excluding_cache =
-            summary.total_input_tokens.saturating_add(summary.total_output_tokens);
+        summary.total_net_tokens_excluding_cache = summary
+            .total_input_tokens
+            .saturating_add(summary.total_cache_write_tokens)
+            .saturating_add(summary.total_output_tokens);
         summary.total_reported_tokens_including_cache = summary
             .total_net_tokens_excluding_cache
             .saturating_add(summary.total_cache_read_tokens);
@@ -1466,6 +1478,7 @@ mod tests {
                 Some(SpanTokens {
                     input: 400,
                     cache_read: 600,
+                    cache_write: 120,
                     output: 50,
                     context: 1000,
                     reasoning: Some(10),
@@ -1490,6 +1503,7 @@ mod tests {
                 Some(SpanTokens {
                     input: 400,
                     cache_read: 600,
+                    cache_write: 120,
                     output: 50,
                     context: 1000,
                     reasoning: None,
@@ -1507,9 +1521,10 @@ mod tests {
         assert!(s0.rollup_reconciled);
         assert_eq!(s0.total_input_tokens, 400);
         assert_eq!(s0.total_cache_read_tokens, 600);
+        assert_eq!(s0.total_cache_write_tokens, 120);
         assert_eq!(s0.total_output_tokens, 50);
-        assert_eq!(s0.total_reported_tokens_including_cache, 1050);
-        assert_eq!(s0.total_net_tokens_excluding_cache, 450);
+        assert_eq!(s0.total_reported_tokens_including_cache, 1170);
+        assert_eq!(s0.total_net_tokens_excluding_cache, 570);
         assert_eq!(s0.feature_activations.get("tier0_ingress_fold"), Some(&1));
         assert!(!s0.training_eligible);
 

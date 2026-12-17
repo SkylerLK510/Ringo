@@ -4949,11 +4949,16 @@ impl Session {
             };
             let in_tok = job.tokens.input.saturating_add(job.live.input);
             let cache_tok = job.tokens.cache_read.saturating_add(job.live.cache_read);
+            let cache_write_tok = job.tokens.cache_write.saturating_add(job.live.cache_write);
             let out_tok = job.tokens.output.saturating_add(job.live.output);
-            let used_total = in_tok.saturating_add(cache_tok).saturating_add(out_tok);
+            let used_total = in_tok
+                .saturating_add(cache_tok)
+                .saturating_add(cache_write_tok)
+                .saturating_add(out_tok);
             let usage_known = job.counted || used_total > 0;
             let duration_ms = job.started.elapsed().as_millis() as u64;
-            let model_tag = job.model.clone().unwrap_or_else(|| agent.name().to_string());
+            let reported_model = job.model.as_deref().filter(|m| !m.is_empty());
+            let model_tag = reported_model.unwrap_or_else(|| agent.name()).to_string();
             let mut flags = std::collections::BTreeMap::new();
             flags.insert("adapter".into(), adapter_name.into());
             flags.insert("auth_mode".into(), "subscription".into());
@@ -4963,40 +4968,44 @@ impl Session {
                 flags.insert("thread_id".into(), tid.clone());
             }
             let mut chain = trace::TraceChain::open(&self.dir);
-            let manifest_span = chain
-                .record_with_extras(
-                    None,
-                    &trace_entry.uid,
-                    0,
-                    trace::SpanKind::SessionManifest,
-                    agent.name(),
-                    Some(&model_tag),
-                    &format!("subscription manifest ({adapter_name}:{model_tag})"),
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    trace::SpanExtras {
-                        provenance: Some(trace::RuntimeProvenance {
-                            model_tag: model_tag.clone(),
-                            model_digest: None,
-                            adapter_sha256: None,
-                            system_prompt_sha256: trace::sha256_hex(
-                                format!("subscription:{adapter_name}:{model_tag}").as_bytes(),
-                            ),
-                            endpoint: Some(format!("subscription:{adapter_name}")),
-                            temperature: None,
-                            seed: None,
-                            num_ctx: None,
-                            max_tokens: None,
-                            active_flags: flags,
-                        }),
-                        features_activated: vec![format!("subscription_{adapter_name}")],
-                        ..Default::default()
-                    },
-                )
-                .ok();
+            // Only pin provenance once the provider actually reported a model tag, so an early failed
+            // or cancelled turn never locks `agent.name()` as the baseline and triggers drift on turn 2.
+            let manifest_span = reported_model.and_then(|actual_model| {
+                chain
+                    .record_with_extras(
+                        None,
+                        &trace_entry.uid,
+                        0,
+                        trace::SpanKind::SessionManifest,
+                        agent.name(),
+                        Some(actual_model),
+                        &format!("subscription manifest ({adapter_name}:{actual_model})"),
+                        Vec::new(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        trace::SpanExtras {
+                            provenance: Some(trace::RuntimeProvenance {
+                                model_tag: actual_model.to_string(),
+                                model_digest: None,
+                                adapter_sha256: None,
+                                system_prompt_sha256: trace::sha256_hex(
+                                    format!("subscription:{adapter_name}:{actual_model}").as_bytes(),
+                                ),
+                                endpoint: Some(format!("subscription:{adapter_name}")),
+                                temperature: None,
+                                seed: None,
+                                num_ctx: None,
+                                max_tokens: None,
+                                active_flags: flags,
+                            }),
+                            features_activated: vec![format!("subscription_{adapter_name}")],
+                            ..Default::default()
+                        },
+                    )
+                    .ok()
+            });
             let manifest_id = manifest_span.as_ref().map(|s| s.span_id.clone());
             let turn_span = chain
                 .record(
@@ -5077,8 +5086,9 @@ impl Session {
                 Some(trace::SpanTokens {
                     input: in_tok,
                     cache_read: cache_tok,
+                    cache_write: cache_write_tok,
                     output: out_tok,
-                    context: in_tok.saturating_add(cache_tok),
+                    context: in_tok.saturating_add(cache_tok).saturating_add(cache_write_tok),
                     reasoning: None,
                     is_rollup: false,
                     usage_known: Some(usage_known),
@@ -5109,8 +5119,9 @@ impl Session {
                 Some(trace::SpanTokens {
                     input: in_tok,
                     cache_read: cache_tok,
+                    cache_write: cache_write_tok,
                     output: out_tok,
-                    context: in_tok.saturating_add(cache_tok),
+                    context: in_tok.saturating_add(cache_tok).saturating_add(cache_write_tok),
                     reasoning: None,
                     is_rollup: true,
                     usage_known: Some(usage_known),
