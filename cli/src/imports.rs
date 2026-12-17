@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 
 /// How many files deep imports are followed.
 pub const MAX_DEPTH: usize = 5;
+/// The most bytes the root document itself (`CLAUDE.md` / `AGENTS.md`) may hold before expansion.
+pub const MAX_ROOT: usize = 512 * 1024;
 /// The most bytes imports may add to the document; an import that would pass it is left as written.
 pub const MAX_ADDED: usize = 64 * 1024;
 
@@ -52,7 +54,25 @@ pub fn expand(file: &Path, root: &Path) -> std::io::Result<Expanded> {
             format!("{} resolves outside the repository", file.display()),
         ));
     }
-    let bytes = std::fs::read(&canonical)?;
+    let opened = std::fs::File::open(&canonical)?;
+    if !opened.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is not a regular file", file.display()),
+        ));
+    }
+    let mut bytes = Vec::new();
+    opened.take((MAX_ROOT + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_ROOT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} exceeds the {} KiB root document limit",
+                file.display(),
+                MAX_ROOT / 1024
+            ),
+        ));
+    }
     let mut state = State {
         root,
         included: vec![canonical.clone()],
@@ -408,5 +428,15 @@ mod tests {
             "{:?}",
             got.notes
         );
+    }
+
+    #[test]
+    fn oversized_root_document_is_refused() {
+        let r = repo("oversized-root");
+        fs::write(r.join("CLAUDE.md"), "a".repeat(MAX_ROOT + 1)).unwrap();
+        let Err(err) = expand(&r.join("CLAUDE.md"), &r) else {
+            panic!("oversized root document must be refused");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

@@ -439,9 +439,14 @@ pub fn parse_add_args(words: &[&str]) -> Result<WorkspaceTarget, String> {
                 Some((u, h)) => (Some(u.to_string()), h.to_string()),
                 None => (None, host_part.to_string()),
             };
+            valid_remote_token(&host, "SSH host")?;
+            let user = user_opt.or(u);
+            if let Some(u) = user.as_deref() {
+                valid_remote_token(u, "SSH user")?;
+            }
             TargetKind::Ssh {
                 host,
-                user: user_opt.or(u),
+                user,
                 port,
                 path: path_opt.or(colon_path).unwrap_or_else(default_remote_path),
                 preview_url,
@@ -456,6 +461,10 @@ pub fn parse_add_args(words: &[&str]) -> Result<WorkspaceTarget, String> {
                 Some((c, p)) => (c.to_string(), Some(p.to_string())),
                 None => (spec.to_string(), None),
             };
+            valid_remote_token(&container, "container name")?;
+            if let Some(u) = user_opt.as_deref() {
+                valid_remote_token(u, "container user")?;
+            }
             let path = path_opt.or(colon_path).unwrap_or_else(default_container_path);
             if kind_word == "podman" {
                 TargetKind::Podman {
@@ -528,13 +537,19 @@ pub fn probe_target(target: &WorkspaceTarget) -> ProbeResult {
             }
         }
         TargetKind::Docker { container, .. } | TargetKind::Podman { container, .. } => {
+            if let Err(reason) = valid_remote_token(container, "container name") {
+                return ProbeResult {
+                    reachable: Some(false),
+                    detail: reason,
+                };
+            }
             let runtime = if matches!(target.kind, TargetKind::Podman { .. }) {
                 "podman"
             } else {
                 "docker"
             };
             let out = Command::new(runtime)
-                .args(["inspect", "-f", "{{.State.Status}}", container])
+                .args(["inspect", "-f", "{{.State.Status}}", "--", container])
                 .stdin(Stdio::null())
                 .output();
             match out {
@@ -598,7 +613,11 @@ pub fn diff_body_preview(local_body: &str, remote_body: &str, max_lines: usize) 
             let trim = |s: &str| {
                 let s = s.trim();
                 if s.len() > 100 {
-                    format!("{}...", &s[..100])
+                    let mut cut = 100;
+                    while cut > 0 && !s.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    format!("{}...", &s[..cut])
                 } else {
                     s.to_string()
                 }
@@ -607,6 +626,20 @@ pub fn diff_body_preview(local_body: &str, remote_body: &str, max_lines: usize) 
         }
     }
     out
+}
+
+/// Rejects empty values, leading `-` (CLI option injection), whitespace, and ASCII control characters.
+fn valid_remote_token(value: &str, label: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{label} cannot be empty"));
+    }
+    if value.starts_with('-') {
+        return Err(format!("{label} `{value}` cannot start with `-`"));
+    }
+    if value.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return Err(format!("{label} `{value}` cannot contain whitespace or control characters"));
+    }
+    Ok(())
 }
 
 /// Formatted dashboard for `/env` and `ringo env`.
@@ -917,5 +950,30 @@ Host gpu-box-1 gpu-box-2
         assert_eq!(ctr.kind_label(), "docker");
         let ssh = resolve_target("devbox", &store, &discovered).unwrap();
         assert_eq!(ssh.kind_label(), "ssh");
+    }
+
+    #[test]
+    fn rejects_leading_dash_tokens_and_handles_multibyte_diff_preview() {
+        assert!(parse_add_args(&["bad-ctr", "docker", "--format={{.Config}}"]).is_err());
+        assert!(parse_add_args(&["bad-ssh", "ssh", "-oProxyCommand=id"]).is_err());
+        let probe = probe_target(&WorkspaceTarget {
+            name: "bad-ctr".into(),
+            kind: TargetKind::Docker {
+                container: "--help".into(),
+                path: "/workspace".into(),
+                user: None,
+                preview_url: None,
+            },
+            local_url: None,
+            notes: None,
+        });
+        assert_eq!(probe.reachable, Some(false));
+        assert!(probe.detail.contains("cannot start with `-`"));
+
+        let multi_a = "é".repeat(60); // 120 bytes; byte 100 is mid-char if offset by 1
+        let multi_b = format!("a{}", "é".repeat(60));
+        let diff = diff_body_preview(&multi_a, &multi_b, 5);
+        assert_eq!(diff.len(), 1);
+        assert!(diff[0].contains("..."));
     }
 }

@@ -197,13 +197,45 @@ pub fn own_file(spec: &Spec) -> Result<Option<OwnFile>, String> {
         return Ok(None);
     };
     let file = home_path(path);
-    let bytes = fs::read(&file).map_err(|e| {
+    let opened = fs::File::open(&file).map_err(|e| {
         format!(
             "{}'s instructions could not be read ({}: {e})",
             spec.name,
             file.display()
         )
     })?;
+    let meta = opened.metadata().map_err(|e| {
+        format!(
+            "{}'s instructions could not be read ({}: {e})",
+            spec.name,
+            file.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "{}'s instructions path is not a regular file ({})",
+            spec.name,
+            file.display()
+        ));
+    }
+    const FRONTMATTER_BUDGET: usize = 64 * 1024;
+    let cap = INSTRUCTIONS_MAX + FRONTMATTER_BUDGET;
+    let mut bytes = Vec::new();
+    opened.take((cap + 1) as u64).read_to_end(&mut bytes).map_err(|e| {
+        format!(
+            "{}'s instructions could not be read ({}: {e})",
+            spec.name,
+            file.display()
+        )
+    })?;
+    if bytes.len() > cap {
+        return Err(format!(
+            "{}'s instructions are over {cap} bytes, and they are read on every call: \
+                                                         keep them under {INSTRUCTIONS_MAX} ({})",
+            spec.name,
+            file.display()
+        ));
+    }
     let (mut body, mut head) = (&bytes[..], &bytes[..0]);
     if let Some(rest) = bytes.strip_prefix(b"---\n").or_else(|| bytes.strip_prefix(b"---\r\n")) {
         let mut at = 0;
@@ -702,6 +734,9 @@ pub fn rule_covers(rule: &str, p: &Permission) -> bool {
         });
     }
     if let Some(dir) = content.strip_suffix("/**") {
+        if field.is_empty() {
+            return false;
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let dir = dir
             .strip_prefix("~/")
@@ -1916,25 +1951,36 @@ fn undo_store(root: &Path, folder: &Path, home: &Path) -> Result<PathBuf, String
     Ok(store)
 }
 
-/// An absolute path with symlinks resolved, for a path whose tail may not exist yet.
+/// An absolute path with symlinks and `..`/`.` components resolved, even when the tail does not exist yet.
 fn resolved(path: &Path) -> PathBuf {
-    let path = std::env::current_dir()
-        .map(|cwd| cwd.join(path))
-        .unwrap_or_else(|_| path.to_path_buf());
-    let mut tail = Vec::new();
-    let mut head = path.as_path();
-    loop {
-        if let Ok(real) = head.canonicalize() {
-            return tail.iter().rev().fold(real, |p, part| p.join(part));
-        }
-        match (head.parent(), head.file_name()) {
-            (Some(parent), Some(name)) => {
-                tail.push(name.to_os_string());
-                head = parent;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(std::path::Component::RootDir.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                out.push(part);
+                if let Ok(real) = out.canonicalize() {
+                    out = real;
+                }
             }
-            _ => return path,
+            std::path::Component::ParentDir => {
+                out.pop();
+                if let Ok(real) = out.canonicalize() {
+                    out = real;
+                }
+            }
         }
     }
+    out
 }
 
 /// The agent child's environment: no API keys or endpoint overrides (subscription logins only), and RINGO_CHILD
@@ -6470,17 +6516,63 @@ pub const MAX_ASKS: usize = 3;
 
 /// How long a turn waits for the agent it asked, at most.
 const ASK_WAIT: Duration = Duration::from_secs(900);
+/// Maximum bytes accepted for a single JSON-RPC line on `serve_asks` stdio.
+const ASK_LINE_MAX: usize = 1024 * 1024;
+/// Maximum bytes accepted for an `ask_agent` question payload.
+const ASK_QUESTION_MAX: usize = 256 * 1024;
+
+/// Reads one UTF-8 line up to `max_bytes` (excluding newline) so an unbounded line cannot exhaust memory.
+fn read_bounded_ask_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes + 1 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("JSON-RPC line exceeds {max_bytes} byte limit"),
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("JSON-RPC line exceeds {max_bytes} byte limit"),
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    if buf.ends_with(b"\n") {
+        buf.pop();
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+    }
+    String::from_utf8(buf).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
 
 /// `ringo ask-server DIR PEER...`: the MCP server (stdio, one JSON-RPC message a line) a turn is given so its agent
 /// can ask another agent here a question in the middle of its work. A call writes the ask into the turn's own folder
 /// (`DIR/asks/N.json`) and waits for the answer beside it (`N.answer`): the shell that runs the turn starts the
 /// other agent's and writes what it said (`Session::take_asks`). So the server reaches nothing by itself, and a
 /// turn asks only whom its shell lets it.
-pub fn serve_asks(dir: &Path, peers: &[String], input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+pub fn serve_asks(dir: &Path, peers: &[String], mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
     use serde_json::json;
     let mut asked = 0;
-    for line in input.lines() {
-        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line?) else {
+    while let Some(line) = read_bounded_ask_line(&mut input, ASK_LINE_MAX)? {
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
         let Some(id) = msg.get("id").cloned() else { continue }; // a notification: nothing to answer
@@ -6507,7 +6599,7 @@ pub fn serve_asks(dir: &Path, peers: &[String], input: impl BufRead, mut output:
                     args["question"].as_str(),
                 ) {
                     (Some("ask_agent"), Some(agent), Some(question)) if !question.trim().is_empty() => {
-                        ask(&dir.join("asks"), &mut asked, agent, question)
+                        ask(&dir.join("asks"), peers, &mut asked, agent, question)
                     }
                     _ => Err("ask_agent takes an agent and a question".to_string()),
                 };
@@ -6528,7 +6620,24 @@ pub fn serve_asks(dir: &Path, peers: &[String], input: impl BufRead, mut output:
 
 /// One ask, from the server's side: written whole, then waited on. It is counted (`asked`) once it is written: the
 /// session looks for the asks in order, so one that never reached the folder must not take a number.
-fn ask(asks: &Path, asked: &mut usize, agent: &str, question: &str) -> Result<String, String> {
+fn ask(asks: &Path, peers: &[String], asked: &mut usize, agent: &str, question: &str) -> Result<String, String> {
+    if *asked >= MAX_ASKS {
+        return Err(format!(
+            "this turn has asked {MAX_ASKS} times already: go on with what you have"
+        ));
+    }
+    if !peers.is_empty() && !peers.iter().any(|p| p == agent) {
+        return Err(format!(
+            "there is no agent {agent} to ask here: {}",
+            peers.join(", ")
+        ));
+    }
+    if question.len() > ASK_QUESTION_MAX {
+        return Err(format!(
+            "the question exceeds the {} KiB limit",
+            ASK_QUESTION_MAX / 1024
+        ));
+    }
     private_dir(asks)?;
     let n = *asked + 1;
     let (file, part) = (asks.join(format!("{n}.json")), asks.join(format!("{n}.part")));
@@ -9871,6 +9980,62 @@ sleep 10 & wait $!"#;
         let third = read_usage_rows(&path);
         assert_eq!(third.0.len(), 2);
         assert_eq!(third.1, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rule_covers_normalizes_parent_dirs_in_missing_tails() {
+        let dir = std::env::temp_dir().join(format!("ringo-rule-covers-{}", std::process::id()));
+        let protected = dir.join("protected");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&protected).unwrap();
+        let rule = format!("Edit({}/**)", protected.display());
+        let tricky = format!("{}/other/missing/../../protected/secret.txt", dir.display());
+        let perm = Permission {
+            id: "1".into(),
+            tool: "Edit".into(),
+            what: tricky.clone(),
+            rule: String::new(),
+            input: serde_json::json!({"file_path": tricky}),
+        };
+        assert!(rule_covers(&rule, &perm));
+        let empty = Permission {
+            id: "2".into(),
+            tool: "Edit".into(),
+            what: String::new(),
+            rule: String::new(),
+            input: serde_json::json!({}),
+        };
+        assert!(!rule_covers(&rule, &empty));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_asks_enforces_line_limit_and_peer_allowlist() {
+        let dir = std::env::temp_dir().join(format!("ringo-serve-asks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let peers = vec!["codex".to_string()];
+
+        // Oversized line without newline must fail with InvalidData rather than buffering unbounded memory.
+        let huge = "a".repeat(ASK_LINE_MAX + 32);
+        let mut out = Vec::new();
+        let err = serve_asks(&dir, &peers, std::io::Cursor::new(huge.as_bytes()), &mut out).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Unknown peer must be rejected before writing any ask file to disk.
+        let call = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "ask_agent", "arguments": {"agent": "unknown", "question": "hi"}}
+        });
+        let req = format!("{call}\n");
+        let mut out = Vec::new();
+        serve_asks(&dir, &peers, std::io::Cursor::new(req.as_bytes()), &mut out).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(!dir.join("asks/1.json").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

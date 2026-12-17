@@ -846,6 +846,12 @@ fn open_regular_beneath_dir(root: &fs::File, relative: &Path) -> std::io::Result
     use std::os::unix::ffi::OsStrExt;
     let mut directory = root.try_clone()?; // a fresh handle: the caller's stays at the root
     let mut parts = relative.components().peekable();
+    if parts.peek().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "evidence path is empty",
+        ));
+    }
     while let Some(part) = parts.next() {
         let Component::Normal(name) = part else {
             return Err(std::io::Error::new(
