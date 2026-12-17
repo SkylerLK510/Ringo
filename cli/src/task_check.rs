@@ -485,7 +485,9 @@ fn private_tree(path: &Path) -> Result<()> {
     crate::private_dir(path)
 }
 fn save(dir: &Path, check: &Check) -> Result<()> {
-    let temp = dir.join("record.tmp");
+    // A name of its own per write: a crash between create and rename must not leave a file that refuses every
+    // later save of this check.
+    let temp = dir.join(format!("record.tmp-{}", crate::task::request_id()));
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]

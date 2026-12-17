@@ -667,6 +667,67 @@ pub const OUT_OF_TURN_TOOLS: [&str; 15] = [
 const CODEX_IN_RINGO: &str = "Ringo launched this conversation, so do not read Ringo's guides or run Ringo inside it, \
     even where other instructions say to; do the task directly and check it as you normally would.";
 
+/// Where a shell command could start (the line's start, after whitespace or `;&|()`$`).
+fn command_boundary(c: Option<char>) -> bool {
+    c.is_none_or(|c| c.is_whitespace() || ";&|()`$".contains(c))
+}
+
+/// The command with each absolute path that starts a word cut to its last part, so `/usr/bin/sudo -n` reads as
+/// `sudo -n` for the always-ask rules. Only for matching: an extra match only asks once more.
+fn without_command_paths(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut chars = command.char_indices().peekable();
+    let mut prev = None;
+    while let Some((i, c)) = chars.next() {
+        if c == '/' && command_boundary(prev) {
+            let end = command[i..]
+                .find(|c: char| command_boundary(Some(c)))
+                .map_or(command.len(), |n| i + n);
+            let word = &command[i..end];
+            out.push_str(word.rsplit('/').next().unwrap_or(word));
+            while chars.peek().is_some_and(|(j, _)| *j < end) {
+                chars.next();
+            }
+            prev = word.chars().next_back();
+            continue;
+        }
+        out.push(c);
+        prev = Some(c);
+    }
+    out
+}
+
+/// Whether a shell line runs a `git push` that can overwrite or delete what is on the remote, wherever the flag
+/// sits: `-f` or a short-flag group with `f` or `d`, `--force*`, `--delete`, `--mirror`, `--prune`, or a `+ref` /
+/// `:ref` refspec.
+pub fn rewrites_remote(command: &str) -> bool {
+    command.split(|c: char| c == '\n' || ";&|()`".contains(c)).any(|part| {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        let Some(at) = words.iter().position(|w| w.rsplit('/').next() == Some("git")) else {
+            return false;
+        };
+        let mut rest = words[at + 1..].iter();
+        // git's own options before the subcommand; -C and -c take a value
+        let push = loop {
+            match rest.next() {
+                Some(&("-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace")) => {
+                    rest.next();
+                }
+                Some(w) if w.starts_with('-') => {}
+                Some(w) => break *w == "push",
+                None => break false,
+            }
+        };
+        push && rest.any(|w| {
+            let w = w.trim_matches(|c| c == '"' || c == '\'');
+            w.starts_with("--force")
+                || ["--delete", "--mirror", "--prune"].contains(&w)
+                || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains(['f', 'd']))
+                || (w.len() > 1 && (w.starts_with('+') || w.starts_with(':')))
+        })
+    })
+}
+
 /// Whether a Claude permission rule (`Tool`, `Tool(exact)`, `Bash(prefix:*)`, `Edit(~/dir/**)`) covers an action.
 /// A `Bash(prefix:*)` rule matches the prefix as a command anywhere in the line (after `;`, `&&`, `|`, `$(`, a
 /// newline, or a space: `xargs sudo`), so a chained command cannot slip past it; a match too many only means the
@@ -1938,6 +1999,8 @@ fn agent_env(cmd: &mut Command) {
                 "ANTHROPIC_BASE_URL",
                 "OPENAI_IDENTITY_TOKEN_FILE",
                 "OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX",
             ]
             .contains(&k.as_ref())
         {
@@ -3283,7 +3346,14 @@ impl Session {
         let (file, index, changed) = (job.dir.join("undo.patch"), job.dir.join("index"), job.changed.clone());
         // git apply alone would also take back a turn's lines in a file edited elsewhere since: compare first
         let now = self.snapshot(&index)?;
-        let mut args = vec!["diff", "--name-only", after.as_str(), now.as_str(), "--"];
+        let mut args = vec![
+            "diff",
+            "--no-renames",
+            "--name-only",
+            after.as_str(),
+            now.as_str(),
+            "--",
+        ];
         args.extend(changed.iter().map(String::as_str));
         let edited = self.folder_git(&args)?;
         if !edited.is_empty() {
@@ -4711,10 +4781,11 @@ impl Session {
         if let Some(before) = self.jobs[id - 1].before.clone()
             && let Ok(after) = self.snapshot_with_reuse(&self.jobs[id - 1].dir.join("index"), true)
         {
+            // --no-renames: a moved file names its old path too, so /undo puts it back and guardrails see it.
             let changed = if before == after {
                 String::new()
             } else {
-                self.folder_git(&["diff", "--name-only", &before, &after])
+                self.folder_git(&["diff", "--no-renames", "--name-only", &before, &after])
                     .unwrap_or_default()
             };
             let mut changed: Vec<String> = changed.lines().map(str::to_string).collect();
@@ -5648,9 +5719,28 @@ impl Session {
         Ok(format!("{said}: {}", parse::short(&p.what, 120)))
     }
 
-    /// Whether an always-ask rule covers this action: such an action reaches the owner every time.
+    /// Whether an always-ask rule covers this action: such an action reaches the owner every time. A command named
+    /// by its path (`/usr/bin/sudo`) counts as its name, and any push that can overwrite or delete what is on the
+    /// remote asks however it is spelled (`git push origin main -f`, `+main`, `--force-with-lease`, `--delete`).
     pub fn always_asks(&self, p: &Permission) -> bool {
-        self.always_ask.iter().any(|rule| rule_covers(rule, p))
+        let bare = (p.tool == "Bash")
+            .then(|| p.input.get("command").and_then(|c| c.as_str()))
+            .flatten()
+            .map(|c| (c, without_command_paths(c)))
+            .filter(|(c, bare)| c != bare)
+            .map(|(_, bare)| {
+                let mut q = p.clone();
+                q.input["command"] = serde_json::Value::String(bare);
+                q
+            });
+        self.always_ask
+            .iter()
+            .any(|rule| rule_covers(rule, p) || bare.as_ref().is_some_and(|q| rule_covers(rule, q)))
+            || (p.tool == "Bash"
+                && p.input
+                    .get("command")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(rewrites_remote))
     }
 
     /// Writes an answer to the agent, logs it in the job, and keeps it in the session's action log.
@@ -5763,7 +5853,7 @@ impl Session {
         if let Some(g) = guardrails::Guardrails::load(&self.repo)? {
             let job = self.job(id)?;
             if let (Some(wt), Some(base)) = (&job.worktree, &job.base) {
-                let names = git(wt, &["diff", "--cached", "--name-only", base])?;
+                let names = git(wt, &["diff", "--cached", "--no-renames", "--name-only", base])?;
                 let changed: Vec<String> = names.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
                 let hits = g.protected_hits(&changed);
                 if !hits.is_empty() && !allow_protected {

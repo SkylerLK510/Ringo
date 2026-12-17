@@ -231,6 +231,9 @@ def refuse_inside_ringo(command):
 def refuse_owned(command, extra):
     for token in extra:
         name = token.split('=', 1)[0]
+        if command == 'check' and len(name) > 3 and '--trust-checks'.startswith(name):
+            raise Fail('--trust-checks is the owner\'s call: report the receipt\'s checks_to_trust and let them run '
+                       '`ringo check --trust-checks` themselves')
         if len(name) > 2 and name.startswith('--'):
             clash = [opt for opt in OWNED[command] if opt.startswith(name)]
             if clash:

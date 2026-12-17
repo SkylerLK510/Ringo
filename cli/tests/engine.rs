@@ -285,6 +285,32 @@ fn undo_refuses_after_any_later_edit_and_while_a_turn_runs() {
 }
 
 #[test]
+fn undo_puts_back_a_file_the_turn_renamed() {
+    let r = repo("undo-rename");
+    fs::write(r.join("score.py"), "keep me\n").unwrap();
+    git(&r, &["add", "."]);
+    git(
+        &r,
+        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "score"],
+    );
+    // git would report this move as a rename and name only the new path.
+    let codex = fake(
+        &root(),
+        "codex-undo-rename",
+        &codex_script("mv score.py moved.py", &codex_done("done", (1, 0, 1))),
+    );
+    let mut s = session(&r, agent("codex"), &codex);
+    let id = s.launch_agent(agent("codex"), false, "move it").unwrap();
+    assert_eq!(wait(&mut s, id), Status::Done);
+    let mut changed = s.job(id).unwrap().changed.clone();
+    changed.sort();
+    assert_eq!(changed, ["moved.py", "score.py"]);
+    assert!(s.undo().unwrap().contains("undid #1"));
+    assert_eq!(fs::read_to_string(r.join("score.py")).unwrap(), "keep me\n");
+    assert!(!r.join("moved.py").exists());
+}
+
+#[test]
 fn agents_get_no_api_keys_and_cannot_start_ringo() {
     let r = repo("env");
     let codex = fake(&root(), "codex-env", &codex_ok());
@@ -293,11 +319,16 @@ fn agents_get_no_api_keys_and_cannot_start_ringo() {
     unsafe {
         std::env::set_var("OPENAI_API_KEY", "sk-test");
         std::env::set_var("ANTHROPIC_AUTH_TOKEN", "x");
+        std::env::set_var("CLAUDE_CODE_USE_BEDROCK", "1");
     }
     let id = s.launch_agent(agent("codex"), false, "hi").unwrap();
     wait(&mut s, id);
     let env = fs::read_to_string(format!("{}.env", codex.display())).unwrap();
     assert!(!env.contains("OPENAI_API_KEY") && !env.contains("ANTHROPIC_AUTH_TOKEN"));
+    assert!(
+        !env.contains("CLAUDE_CODE_USE_BEDROCK"),
+        "no cloud-provider route either"
+    );
     assert!(env.lines().any(|l| l == "RINGO_CHILD=1"));
     let ringo = Command::new(env!("CARGO_BIN_EXE_ringo"))
         .args(["update", "--help"])
@@ -1877,6 +1908,33 @@ fn always_ask_actions_reach_the_owner_every_time() {
         &ask("Edit", serde_json::json!({"file_path": format!("{home}/.claudex/a")}))
     ));
     assert!(covers("WebFetch", &ask("WebFetch", serde_json::json!({}))) && covers("Bash(make)", &bash("make")));
+    // A push that can overwrite or delete the remote asks every time, wherever the flag sits; a binary named by its
+    // path is still that binary.
+    for line in [
+        "git push origin main --force",
+        "git push origin main -f",
+        "git push -uf origin main",
+        "git push --force-with-lease",
+        "git push origin +main",
+        "git push origin :old-branch",
+        "git push origin --delete main",
+        "cd x && git -C repo push --mirror",
+        "/usr/bin/git push -f",
+        "/usr/bin/sudo -n true",
+        "ls; /bin/dd if=a of=b",
+    ] {
+        assert!(s.always_asks(&bash(line)), "{line}");
+    }
+    for line in [
+        "git push origin main",
+        "git push -u origin feature",
+        "git push --dry-run",
+        "git fetch --force",
+        "git log -p -- push",
+        "ls /usr/bin",
+    ] {
+        assert!(!s.always_asks(&bash(line)), "{line}");
+    }
 }
 
 #[test]
