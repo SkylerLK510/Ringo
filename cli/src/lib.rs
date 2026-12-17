@@ -4779,14 +4779,25 @@ impl Session {
             let mut changed: Vec<String> = if before == after {
                 Vec::new()
             } else {
-                run_git(self.folder(), &["-c", "core.quotepath=false", "diff", "--name-only", "-z", &before, &after])
-                    .map(|raw| {
-                        raw.split(|&b| b == 0)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| String::from_utf8_lossy(s).into_owned())
-                            .collect()
-                    })
-                    .unwrap_or_default()
+                run_git(
+                    self.folder(),
+                    &[
+                        "-c",
+                        "core.quotepath=false",
+                        "diff",
+                        "--name-only",
+                        "-z",
+                        &before,
+                        &after,
+                    ],
+                )
+                .map(|raw| {
+                    raw.split(|&b| b == 0)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
             };
             // Another agent's turn here at the same time (/separate) is in this diff too: the turn keeps only the
             // files it said it edited and the other did not, so /undo never takes back the other's work. A command
@@ -6014,7 +6025,18 @@ impl Session {
         if let Some(g) = guardrails::Guardrails::load(&self.repo)? {
             let job = self.job(id)?;
             if let (Some(wt), Some(base)) = (&job.worktree, &job.base) {
-                let raw = git_raw(wt, &["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "-z", base])?;
+                let raw = git_raw(
+                    wt,
+                    &[
+                        "-c",
+                        "core.quotepath=false",
+                        "diff",
+                        "--cached",
+                        "--name-only",
+                        "-z",
+                        base,
+                    ],
+                )?;
                 let changed: Vec<String> = raw
                     .split(|&b| b == 0)
                     .filter(|s| !s.is_empty())
@@ -6571,7 +6593,9 @@ fn read_bounded_ask_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io
             buf.pop();
         }
     }
-    String::from_utf8(buf).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// `ringo ask-server DIR PEER...`: the MCP server (stdio, one JSON-RPC message a line) a turn is given so its agent
@@ -6579,7 +6603,12 @@ fn read_bounded_ask_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io
 /// (`DIR/asks/N.json`) and waits for the answer beside it (`N.answer`): the shell that runs the turn starts the
 /// other agent's and writes what it said (`Session::take_asks`). So the server reaches nothing by itself, and a
 /// turn asks only whom its shell lets it.
-pub fn serve_asks(dir: &Path, peers: &[String], mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+pub fn serve_asks(
+    dir: &Path,
+    peers: &[String],
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> std::io::Result<()> {
     use serde_json::json;
     let mut asked = 0;
     while let Some(line) = read_bounded_ask_line(&mut input, ASK_LINE_MAX)? {
@@ -6638,10 +6667,7 @@ fn ask(asks: &Path, peers: &[String], asked: &mut usize, agent: &str, question: 
         ));
     }
     if !peers.is_empty() && !peers.iter().any(|p| p == agent) {
-        return Err(format!(
-            "there is no agent {agent} to ask here: {}",
-            peers.join(", ")
-        ));
+        return Err(format!("there is no agent {agent} to ask here: {}", peers.join(", ")));
     }
     if question.len() > ASK_QUESTION_MAX {
         return Err(format!(

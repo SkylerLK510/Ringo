@@ -38,7 +38,9 @@ impl Guardrails {
             .metadata()
             .map_err(|e| format!("{MANIFEST} could not be read: {e}"))?;
         if !meta.is_file() {
-            return Err(format!("{MANIFEST} is not a regular file (refusing to bypass guardrails)"));
+            return Err(format!(
+                "{MANIFEST} is not a regular file (refusing to bypass guardrails)"
+            ));
         }
         let mut bytes = Vec::new();
         opened
@@ -46,7 +48,9 @@ impl Guardrails {
             .read_to_end(&mut bytes)
             .map_err(|e| format!("{MANIFEST} could not be read: {e}"))?;
         if bytes.len() > MANIFEST_MAX {
-            return Err(format!("{MANIFEST} exceeds {MANIFEST_MAX} bytes (refusing to bypass guardrails)"));
+            return Err(format!(
+                "{MANIFEST} exceeds {MANIFEST_MAX} bytes (refusing to bypass guardrails)"
+            ));
         }
         let v: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| format!("{MANIFEST} is invalid JSON (refusing to bypass guardrails): {e}"))?;

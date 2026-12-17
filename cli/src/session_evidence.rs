@@ -395,9 +395,11 @@ pub fn serve_context_mcp(session_dir: &Path, mut input: impl BufRead, mut output
     loop {
         buf.clear();
         let mut oversized = false;
+        let mut eof = false;
         loop {
             let avail = input.fill_buf()?;
             if avail.is_empty() {
+                eof = true;
                 break;
             }
             if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
@@ -417,10 +419,10 @@ pub fn serve_context_mcp(session_dir: &Path, mut input: impl BufRead, mut output
             }
             input.consume(len);
         }
-        if buf.is_empty() && !oversized {
+        if eof && buf.is_empty() && !oversized {
             break;
         }
-        if oversized {
+        if oversized || buf.is_empty() {
             continue;
         }
         let Ok(line) = std::str::from_utf8(&buf) else {
@@ -691,7 +693,8 @@ mod tests {
 
         let oversized_line = format!("{}\n", "x".repeat(1024 * 1024 + 64));
         let ping = json!({"jsonrpc":"2.0","id":7,"method":"ping","params":{}});
-        let input = format!("{oversized_line}{ping}\n");
+        // a blank line is skipped, not taken as the end of input
+        let input = format!("{oversized_line}\n\r\n{ping}\n");
         let mut out = Vec::new();
         serve_context_mcp(&dir, Cursor::new(input), &mut out).unwrap();
         let replies: Vec<Value> = String::from_utf8(out)
