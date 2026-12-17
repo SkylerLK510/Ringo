@@ -771,13 +771,76 @@ fn resolve_route_and_preload(cfg: &LocalWorkerConfig) -> Result<(LocalRoute, Opt
             },
             None,
         )),
-        // When a user pastes code inline with a filename label (e.g. `pricing.py:\n```python...`)
-        // and that file is not on disk, treat the turn as self-contained rather than failing.
-        ConfinedRead::NotFound(_) if cfg.prompt.contains("```") => Ok((LocalRoute::DirectSelfContained, None)),
+        // Only treat a missing filename as an inline code label when the filename literally labels
+        // an adjacent fenced code block (e.g. `pricing.py:\n```python`) and the prompt does not
+        // ask to read/open the file from disk. Otherwise preserve the missing-file error.
+        ConfinedRead::NotFound(_) if is_inline_code_label(&cfg.prompt, &rel_path) => {
+            Ok((LocalRoute::DirectSelfContained, None))
+        }
         ConfinedRead::NotFound(msg) => Err(msg),
         ConfinedRead::Denied(msg) => Err(msg),
         ConfinedRead::Failed(msg) => Err(msg),
     }
+}
+
+fn is_inline_code_label(prompt: &str, rel_path: &str) -> bool {
+    if !prompt.contains("```") {
+        return false;
+    }
+    let lower = prompt.to_ascii_lowercase();
+    let rel_lower = rel_path.to_ascii_lowercase();
+    for verb in ["read ", "open ", "load ", "inspect ", "cat "] {
+        if lower.contains(&format!("{verb}{rel_lower}")) || lower.contains(&format!("{verb}`{rel_lower}`")) {
+            return false;
+        }
+    }
+    let lines: Vec<&str> = prompt.lines().collect();
+    for pair in lines.windows(2) {
+        let label = pair[0].trim().trim_end_matches(':').trim_matches(['`', '"', '\'']);
+        if label.eq_ignore_ascii_case(rel_path) && pair[1].trim_start().starts_with("```") {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_negative_file_access_instruction(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    [
+        "do not open",
+        "don't open",
+        "do not read",
+        "don't read",
+        "never open",
+        "never read",
+        "without opening",
+        "without reading",
+        "do not inspect",
+        "don't inspect",
+        "do not access",
+        "don't access",
+        "do not touch",
+        "don't touch",
+        "avoid opening",
+        "avoid reading",
+        "skip opening",
+        "skip reading",
+        "not to open",
+        "not to read",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_escape_token(tok: &str) -> bool {
+    tok.starts_with('/')
+        || tok.starts_with("~/")
+        || tok == "~"
+        || tok.starts_with("../")
+        || tok.contains("/../")
+        || tok.ends_with("/..")
+        || tok == ".."
+        || tok.contains('\\')
 }
 
 fn select_route(cfg: &LocalWorkerConfig) -> LocalRoute {
@@ -811,8 +874,23 @@ fn select_route(cfg: &LocalWorkerConfig) -> LocalRoute {
             reason: "handoff_or_evidence_marker",
         };
     }
+    if has_negative_file_access_instruction(&cfg.prompt) {
+        return LocalRoute::InteractiveTools {
+            reason: "explicit_file_access_constraint",
+        };
+    }
 
     let candidates = extract_prompt_file_paths(&cfg.prompt, &cfg.cwd);
+    if let Some(escape) = candidates.iter().find(|c| is_escape_token(c)) {
+        return LocalRoute::DirectSingleFile {
+            rel_path: escape.clone(),
+        };
+    }
+    if is_workspace_exploration_prompt(&cfg.prompt) {
+        return LocalRoute::InteractiveTools {
+            reason: "workspace_exploration_prompt",
+        };
+    }
     if candidates.len() > 1 {
         return LocalRoute::InteractiveTools {
             reason: "multiple_files_referenced",
@@ -820,11 +898,6 @@ fn select_route(cfg: &LocalWorkerConfig) -> LocalRoute {
     }
     if let Some(rel_path) = candidates.into_iter().next() {
         return LocalRoute::DirectSingleFile { rel_path };
-    }
-    if is_workspace_exploration_prompt(&cfg.prompt) {
-        return LocalRoute::InteractiveTools {
-            reason: "workspace_exploration_prompt",
-        };
     }
     LocalRoute::DirectSelfContained
 }
@@ -873,7 +946,17 @@ fn is_workspace_exploration_prompt(prompt: &str) -> bool {
         "where are ",
         "find where",
         "find the file",
+        "find files",
         "find all ",
+        "all files that",
+        "other files",
+        "every file",
+        "callers of",
+        "who calls",
+        "what calls",
+        "references to",
+        "usages of",
+        "imported by",
         "search for ",
         "search the codebase",
         "search this codebase",
@@ -916,28 +999,23 @@ fn extract_prompt_file_paths(prompt: &str, cwd: &Path) -> Vec<String> {
             continue;
         }
         for raw_tok in line.split_whitespace() {
-            let mut tok = raw_tok
-                .trim_start_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | '[' | '{' | '<'))
-                .trim_end_matches(|c: char| {
-                    matches!(
-                        c,
-                        '`' | '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';' | ':' | '!' | '?'
-                    )
-                });
-            while tok.ends_with('.') && !tok.ends_with("/..") && tok != ".." {
-                tok = &tok[..tok.len() - 1];
+            let mut tok = raw_tok.trim_start_matches(['`', '"', '\'', '(', '[', '{', '<']);
+            loop {
+                let next = tok.trim_end_matches(['`', '"', '\'', ')', ']', '}', '>', ',', ';', ':', '!', '?']);
+                let next = if next.ends_with('.') && !next.ends_with("/..") && next != ".." {
+                    &next[..next.len() - 1]
+                } else {
+                    next
+                };
+                if next.len() == tok.len() {
+                    break;
+                }
+                tok = next;
             }
             if tok.is_empty() || tok.starts_with('-') || tok.contains("://") {
                 continue;
             }
-            let is_escape = tok.starts_with('/')
-                || tok.starts_with("~/")
-                || tok == "~"
-                || tok.starts_with("../")
-                || tok.contains("/../")
-                || tok.ends_with("/..")
-                || tok == ".."
-                || tok.contains('\\');
+            let is_escape = is_escape_token(tok);
             let is_dot_rel = tok.starts_with("./") && tok.len() > 2;
             let has_known_ext = tok
                 .rsplit_once('.')
@@ -972,48 +1050,54 @@ fn extract_prompt_file_paths(prompt: &str, cwd: &Path) -> Vec<String> {
 
 const MAX_TOOL_READ_BYTES: usize = 64 * 1024 * 1024;
 
-fn read_confined_regular_file(cwd: &Path, rel: &str, max_bytes: Option<usize>) -> ConfinedRead {
+fn open_confined_regular_file(cwd: &Path, rel: &str) -> Result<(PathBuf, fs::File), ConfinedRead> {
     use std::path::Component;
     let trimmed = rel.trim();
     if trimmed.is_empty() {
-        return ConfinedRead::Denied("empty path".into());
+        return Err(ConfinedRead::Denied("empty path".into()));
     }
     if trimmed == "~" || trimmed.starts_with("~/") || trimmed.contains('\\') {
-        return ConfinedRead::Denied(format!(
+        return Err(ConfinedRead::Denied(format!(
             "'{rel}' is outside the workspace (use a relative path without '~', '\\', or '..')"
-        ));
+        )));
     }
     let p = Path::new(trimmed);
     if !p
         .components()
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
     {
-        return ConfinedRead::Denied(format!(
+        return Err(ConfinedRead::Denied(format!(
             "'{rel}' is outside the workspace (use a relative path without '..')"
-        ));
+        )));
     }
     let root = match fs::canonicalize(cwd) {
         Ok(r) => r,
-        Err(e) => return ConfinedRead::Failed(format!("workspace {}: {e}", cwd.display())),
+        Err(e) => return Err(ConfinedRead::Failed(format!("workspace {}: {e}", cwd.display()))),
     };
 
-    // Walk every component and refuse any symlink along the path before open.
+    // Walk every component and refuse any symlink (or non-regular leaf such as a FIFO/device) before open.
+    let normal_count = p.components().filter(|c| matches!(c, Component::Normal(_))).count();
+    let mut seen = 0usize;
     let mut cur = cwd.to_path_buf();
     for comp in p.components() {
         if let Component::Normal(seg) = comp {
+            seen += 1;
             cur.push(seg);
             match fs::symlink_metadata(&cur) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
-                        return ConfinedRead::Denied(format!(
+                        return Err(ConfinedRead::Denied(format!(
                             "'{rel}' traverses or targets a symlink, which is not allowed"
-                        ));
+                        )));
+                    }
+                    if seen == normal_count && !meta.file_type().is_file() {
+                        return Err(ConfinedRead::Denied(format!("'{rel}' is not a regular file")));
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return ConfinedRead::NotFound(format!("error reading {rel}: {e}"));
+                    return Err(ConfinedRead::NotFound(format!("error reading {rel}: {e}")));
                 }
-                Err(e) => return ConfinedRead::Failed(format!("error reading {rel}: {e}")),
+                Err(e) => return Err(ConfinedRead::Failed(format!("error reading {rel}: {e}"))),
             }
         }
     }
@@ -1023,34 +1107,43 @@ fn read_confined_regular_file(cwd: &Path, rel: &str, max_bytes: Option<usize>) -
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        // O_NONBLOCK ensures opening a FIFO/named pipe or device can never block the worker.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = match opts.open(&cur) {
         Ok(f) => f,
         Err(e) => {
             #[cfg(unix)]
             if e.raw_os_error() == Some(libc::ELOOP) {
-                return ConfinedRead::Denied(format!("'{rel}' is a symlink, which is not allowed"));
+                return Err(ConfinedRead::Denied(format!(
+                    "'{rel}' is a symlink, which is not allowed"
+                )));
             }
             if e.kind() == io::ErrorKind::NotFound {
-                return ConfinedRead::NotFound(format!("error reading {rel}: {e}"));
+                return Err(ConfinedRead::NotFound(format!("error reading {rel}: {e}")));
             }
-            return ConfinedRead::Failed(format!("error reading {rel}: {e}"));
+            return Err(ConfinedRead::Failed(format!("error reading {rel}: {e}")));
         }
     };
     let meta = match file.metadata() {
         Ok(m) => m,
-        Err(e) => return ConfinedRead::Failed(format!("error reading {rel}: {e}")),
+        Err(e) => return Err(ConfinedRead::Failed(format!("error reading {rel}: {e}"))),
     };
     if !meta.is_file() {
-        return ConfinedRead::Denied(format!("'{rel}' is not a regular file"));
+        return Err(ConfinedRead::Denied(format!("'{rel}' is not a regular file")));
     }
     match fs::canonicalize(&cur) {
-        Ok(real) if real.starts_with(&root) => {}
-        Ok(_) => return ConfinedRead::Denied(format!("'{rel}' leads outside the workspace")),
-        Err(e) => return ConfinedRead::Failed(format!("error reading {rel}: {e}")),
+        Ok(real) if real.starts_with(&root) => Ok((cur, file)),
+        Ok(_) => Err(ConfinedRead::Denied(format!("'{rel}' leads outside the workspace"))),
+        Err(e) => Err(ConfinedRead::Failed(format!("error reading {rel}: {e}"))),
     }
+}
 
+fn read_confined_regular_file(cwd: &Path, rel: &str, max_bytes: Option<usize>) -> ConfinedRead {
+    let (cur, file) = match open_confined_regular_file(cwd, rel) {
+        Ok(pair) => pair,
+        Err(err) => return err,
+    };
     let mut buf = Vec::new();
     let cap = max_bytes.unwrap_or(MAX_TOOL_READ_BYTES);
     let limit = (cap as u64).saturating_add(1);
@@ -1063,6 +1156,59 @@ fn read_confined_regular_file(cwd: &Path, rel: &str, max_bytes: Option<usize>) -
     match String::from_utf8(buf) {
         Ok(content) => ConfinedRead::Ok { full: cur, content },
         Err(_) => ConfinedRead::Failed(format!("error reading {rel}: file is not valid UTF-8")),
+    }
+}
+
+/// Streams a bounded 1-based line range from a confined regular file without reading the whole file.
+/// Enforces `MAX_TOOL_READ_BYTES` on both scanned bytes and returned output bytes.
+fn read_confined_line_range(cwd: &Path, rel: &str, start_line: Option<u64>, end_line: Option<u64>) -> ConfinedRead {
+    let (cur, file) = match open_confined_regular_file(cwd, rel) {
+        Ok(pair) => pair,
+        Err(err) => return err,
+    };
+    let start = start_line.unwrap_or(1).max(1) as usize;
+    let end = end_line.map(|e| (e as usize).max(start));
+    let mut reader = BufReader::new(file);
+    let mut raw_line = Vec::new();
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut line_no = 0usize;
+    let mut scanned_bytes = 0usize;
+    let mut out_bytes = 0usize;
+
+    loop {
+        raw_line.clear();
+        match reader.read_until(b'\n', &mut raw_line) {
+            Ok(0) => break,
+            Ok(n) => {
+                scanned_bytes = scanned_bytes.saturating_add(n);
+                if scanned_bytes > MAX_TOOL_READ_BYTES {
+                    return ConfinedRead::Oversized;
+                }
+                line_no += 1;
+                if line_no >= start {
+                    while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
+                        raw_line.pop();
+                    }
+                    let text = match String::from_utf8(raw_line.clone()) {
+                        Ok(s) => s,
+                        Err(_) => return ConfinedRead::Failed(format!("error reading {rel}: file is not valid UTF-8")),
+                    };
+                    out_bytes = out_bytes.saturating_add(text.len() + usize::from(!out_lines.is_empty()));
+                    if out_bytes > MAX_TOOL_READ_BYTES {
+                        return ConfinedRead::Oversized;
+                    }
+                    out_lines.push(text);
+                }
+                if end.is_some_and(|e| line_no >= e) {
+                    break;
+                }
+            }
+            Err(e) => return ConfinedRead::Failed(format!("error reading {rel}: {e}")),
+        }
+    }
+    ConfinedRead::Ok {
+        full: cur,
+        content: out_lines.join("\n"),
     }
 }
 
@@ -1098,55 +1244,53 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
         // Python: `import a, b as c`
         if let Some(rest) = line.strip_prefix("import ") {
             for part in rest.split(',') {
-                let name = part.trim().split_whitespace().next().unwrap_or("");
+                let name = part.split_whitespace().next().unwrap_or("");
                 if py_module_exists(name, &parent) {
                     return true;
                 }
             }
         }
         // Python: `from pkg import x, y`, `from . import helper`, `from .. import helper`, `from ..pkg import x`
-        if let Some(rest) = line.strip_prefix("from ") {
-            if let Some((module, imported)) = rest.split_once(" import ") {
-                let module = module.trim();
-                let leading_dots = module.chars().take_while(|&c| c == '.').count();
-                let mut base = parent.clone();
-                for _ in 1..leading_dots {
-                    if let Some(up) = base.parent() {
-                        base = up.to_path_buf();
+        if let Some(rest) = line.strip_prefix("from ")
+            && let Some((module, imported)) = rest.split_once(" import ")
+        {
+            let module = module.trim();
+            let leading_dots = module.chars().take_while(|&c| c == '.').count();
+            let mut base = parent.clone();
+            for _ in 1..leading_dots {
+                if let Some(up) = base.parent() {
+                    base = up.to_path_buf();
+                }
+            }
+            let remainder = &module[leading_dots..];
+            if remainder.is_empty() && leading_dots > 0 {
+                for item in imported.split(',') {
+                    let name = item.split_whitespace().next().unwrap_or("");
+                    if py_module_exists(name, &base) {
+                        return true;
                     }
                 }
-                let remainder = &module[leading_dots..];
-                if remainder.is_empty() && leading_dots > 0 {
-                    for item in imported.split(',') {
-                        let name = item.trim().split_whitespace().next().unwrap_or("");
-                        if py_module_exists(name, &base) {
-                            return true;
-                        }
-                    }
-                } else if py_module_exists(remainder, &base) {
-                    return true;
-                }
+            } else if py_module_exists(remainder, &base) {
+                return true;
             }
         }
         // Rust: `mod foo;`
-        if let Some(rest) = line.strip_prefix("mod ") {
-            if let Some(name) = rest.strip_suffix(';') {
-                let name = name.trim();
-                if !name.is_empty()
-                    && (is_other_file(parent.join(format!("{name}.rs")))
-                        || is_other_file(parent.join(name).join("mod.rs")))
-                {
-                    return true;
-                }
+        if let Some(rest) = line.strip_prefix("mod ")
+            && let Some(name) = rest.strip_suffix(';')
+        {
+            let name = name.trim();
+            if !name.is_empty()
+                && (is_other_file(parent.join(format!("{name}.rs"))) || is_other_file(parent.join(name).join("mod.rs")))
+            {
+                return true;
             }
         }
         // C/C++: `#include "foo.h"`
-        if let Some(rest) = line.strip_prefix("#include \"") {
-            if let Some((hdr, _)) = rest.split_once('"') {
-                if is_other_file(parent.join(hdr)) || is_other_file(cwd.join(hdr)) {
-                    return true;
-                }
-            }
+        if let Some(rest) = line.strip_prefix("#include \"")
+            && let Some((hdr, _)) = rest.split_once('"')
+            && (is_other_file(parent.join(hdr)) || is_other_file(cwd.join(hdr)))
+        {
+            return true;
         }
         // JS/TS relative import/require: `from './foo'`, `from '../foo'`, `require('./foo')`, `require('../foo')`
         for (pat, up_one) in [
@@ -1191,14 +1335,13 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
             if let Some(idx) = line.find(pat) {
                 let after = &line[idx + pat.len()..];
                 let quote = if pat.ends_with('\'') { '\'' } else { '"' };
-                if let Some((spec, _)) = after.split_once(quote) {
-                    if !spec.is_empty()
-                        && !spec.starts_with('/')
-                        && !spec.contains("..")
-                        && (is_other_file(parent.join(spec)) || is_other_file(cwd.join(spec)))
-                    {
-                        return true;
-                    }
+                if let Some((spec, _)) = after.split_once(quote)
+                    && !spec.is_empty()
+                    && !spec.starts_with('/')
+                    && !spec.contains("..")
+                    && (is_other_file(parent.join(spec)) || is_other_file(cwd.join(spec)))
+                {
+                    return true;
                 }
             }
         }
@@ -1624,11 +1767,17 @@ fn execute_local_tool(
             let Some(rel) = args["path"].as_str() else {
                 return "error: read_file requires 'path'".into();
             };
-            match read_confined_regular_file(&cfg.cwd, rel, None) {
-                ConfinedRead::Ok { full, content: raw } => {
+            let start_line = args["start_line"].as_u64();
+            let end_line = args["end_line"].as_u64();
+            let read_res = if start_line.is_some() || end_line.is_some() {
+                read_confined_line_range(&cfg.cwd, rel, start_line, end_line)
+            } else {
+                read_confined_regular_file(&cfg.cwd, rel, None)
+            };
+            match read_res {
+                ConfinedRead::Ok { full, content: sliced } => {
                     let _ = emit(out, &json!({"type": "read", "path": full.to_string_lossy()}));
                     let _ = ledger.track_file(cfg.turn_number.max(1), rel, Some(&cfg.cwd));
-                    let sliced = slice_if_requested(&raw, args["start_line"].as_u64(), args["end_line"].as_u64());
                     if sliced.len() <= read_inline_budget(cfg.window) {
                         return sliced;
                     }
@@ -1959,19 +2108,6 @@ fn run_with_timeout(cmd: &str, cwd: &Path, limit: Duration) -> io::Result<(std::
     let stdout = out_reader.join().unwrap_or_default();
     let stderr = err_reader.join().unwrap_or_default();
     Ok((std::process::Output { status, stdout, stderr }, timed_out))
-}
-
-fn slice_if_requested(raw: &str, start: Option<u64>, end: Option<u64>) -> String {
-    if start.is_none() && end.is_none() {
-        return raw.to_string();
-    }
-    let lines: Vec<&str> = raw.lines().collect();
-    if lines.is_empty() {
-        return String::new();
-    }
-    let s = start.unwrap_or(1).max(1) as usize;
-    let e = end.unwrap_or(lines.len() as u64).max(s as u64) as usize;
-    lines[(s.min(lines.len()) - 1)..e.min(lines.len())].join("\n")
 }
 
 /// Minimal, zero-dependency HTTP/1.1 JSON POST client over `std::net::TcpStream` for local
@@ -2652,6 +2788,108 @@ mod tests {
                 "interactive read_file must deny tilde paths, got: {tilde_res}"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answer_only_respects_negative_file_instructions_exploration_punctuation_missing_and_streaming() {
+        let dir = temp_test_dir("ao-remediation");
+        fs::write(dir.join("a.py"), "SECRET = 123\n").unwrap();
+        fs::write(dir.join("loader.py"), "def load():\n    return 1\n").unwrap();
+
+        // 1. Explicit negative file-access instructions must NOT open a.py.
+        let cfg = test_cfg(&dir, "Do not open a.py. Just answer what 2 + 2 is.", true, true);
+        let (route, pre) = resolve_route_and_preload(&cfg).unwrap();
+        assert_eq!(
+            route,
+            LocalRoute::InteractiveTools {
+                reason: "explicit_file_access_constraint"
+            }
+        );
+        assert!(pre.is_none());
+
+        // 2. Exploration prompt mentioning a filename stays in interactive_tools.
+        let cfg = test_cfg(&dir, "Find all files that call helper from a.py.", true, true);
+        let (route, pre) = resolve_route_and_preload(&cfg).unwrap();
+        assert_eq!(
+            route,
+            LocalRoute::InteractiveTools {
+                reason: "workspace_exploration_prompt"
+            }
+        );
+        assert!(pre.is_none());
+
+        // 3. Backticked filename followed by sentence punctuation extracts cleanly.
+        let cfg = test_cfg(&dir, "Explain `loader.py`.", true, true);
+        let (route, pre) = resolve_route_and_preload(&cfg).unwrap();
+        assert_eq!(
+            route,
+            LocalRoute::DirectSingleFile {
+                rel_path: "loader.py".into()
+            }
+        );
+        assert!(pre.is_some());
+
+        // 4. Missing file with an unrelated fenced block must NOT silently swallow the error.
+        let cfg = test_cfg(
+            &dir,
+            "Read missing.py, then compare with:\n```python\nx = 1\n```",
+            true,
+            true,
+        );
+        assert!(
+            resolve_route_and_preload(&cfg).is_err(),
+            "missing file must return error even when prompt contains a fenced block"
+        );
+
+        // 5. Named pipe (FIFO) must be rejected immediately without blocking.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            let fifo_path = dir.join("pipe.log");
+            let c_path = CString::new(fifo_path.to_str().unwrap()).unwrap();
+            // SAFETY: valid NUL-terminated path passed to POSIX mkfifo.
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            let res = read_confined_regular_file(&dir, "pipe.log", Some(4096));
+            assert!(
+                matches!(res, ConfinedRead::Denied(ref msg) if msg.contains("not a regular file")),
+                "FIFO must be denied immediately without blocking"
+            );
+        }
+
+        // 6. Streaming line-range read succeeds on a >64 MiB file while unsliced read enforces the cap.
+        let huge_path = dir.join("huge_65m.log");
+        {
+            let mut f = fs::File::create(&huge_path).unwrap();
+            writeln!(f, "line-1-header").unwrap();
+            writeln!(f, "line-2-body").unwrap();
+            writeln!(f, "line-3-footer").unwrap();
+            // Extend to 65 MiB without writing 65 MiB of data (sparse file).
+            f.set_len((MAX_TOOL_READ_BYTES + 1024 * 1024) as u64).unwrap();
+        }
+        assert!(matches!(
+            read_confined_regular_file(&dir, "huge_65m.log", None),
+            ConfinedRead::Oversized
+        ));
+        let cfg = test_cfg(&dir, "Read lines 1-3 of huge_65m.log", false, false);
+        let store = SessionEvidenceStore::open(&cfg.session_dir);
+        let mut ledger = crate::state_ledger::StateLedger::load(&cfg.session_dir);
+        let mut chain = crate::trace::TraceChain::open(&cfg.session_dir);
+        let mut out = Vec::new();
+        let slice_res = execute_local_tool(
+            "read_file",
+            &json!({"path": "huge_65m.log", "start_line": 1, "end_line": 3}),
+            &cfg,
+            &store,
+            &mut ledger,
+            &mut chain,
+            None,
+            "e1-#1",
+            &mut out,
+        );
+        assert_eq!(slice_res, "line-1-header\nline-2-body\nline-3-footer");
 
         let _ = fs::remove_dir_all(&dir);
     }
