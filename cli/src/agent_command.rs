@@ -116,6 +116,20 @@ impl Session {
                     cmd.args(["-c", "mcp_servers.ringo.default_tools_approval_mode=\"approve\""]);
                     self.jobs[id - 1].can_ask = true;
                 }
+                // Mount session-scoped `context-server` (bound to `self.dir`, not job `dir`, so warm pooling stays intact)
+                // on every read turn when RINGO_CONTEXT_MCP=1, so the tool list stays the same for the whole conversation.
+                if !write && prompt.trim() != "/compact" && self.context_mcp_enabled() {
+                    let ctx_args = vec!["context-server".to_string(), self.dir.to_string_lossy().into_owned()];
+                    cmd.args([
+                        "-c",
+                        &format!("mcp_servers.ringo_ctx.command={}", serde_json::json!(self.asker)),
+                    ]);
+                    cmd.args([
+                        "-c",
+                        &format!("mcp_servers.ringo_ctx.args={}", serde_json::json!(ctx_args)),
+                    ]);
+                    cmd.args(["-c", "mcp_servers.ringo_ctx.default_tools_approval_mode=\"approve\""]);
+                }
                 let auto = edits && self.mode == Mode::Auto;
                 let net = auto && self.web_access;
                 if edits {
@@ -375,19 +389,33 @@ impl Session {
                 } else {
                     Vec::new()
                 };
-                if can_ask {
-                    let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
-                    args.extend(others.iter().map(|a| a.name().to_string()));
+                let mount_ctx = !write && prompt.trim() != "/compact" && self.context_mcp_enabled();
+                if can_ask || mount_ctx {
+                    let mut servers = serde_json::Map::new();
+                    if can_ask {
+                        let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
+                        args.extend(others.iter().map(|a| a.name().to_string()));
+                        servers.insert("ringo".into(), serde_json::json!({"command": self.asker, "args": args}));
+                        allowed.push("mcp__ringo__ask_agent".into());
+                        self.jobs[id - 1].can_ask = true;
+                    }
+                    if mount_ctx {
+                        let ctx_args = vec!["context-server".to_string(), self.dir.to_string_lossy().into_owned()];
+                        servers.insert(
+                            "ringo_ctx".into(),
+                            serde_json::json!({"command": self.asker, "args": ctx_args}),
+                        );
+                        allowed.push("mcp__ringo_ctx__ringo_hydrate".into());
+                        allowed.push("mcp__ringo_ctx__ringo_evidence_search".into());
+                        allowed.push("mcp__ringo_ctx__ringo_ledger_read".into());
+                    }
                     cmd.arg("--mcp-config").arg(
-                        serde_json::json!({"mcpServers": {"ringo": {"command": self.asker, "args": args}}}).to_string(),
+                        serde_json::Value::Object(serde_json::Map::from_iter([(
+                            "mcpServers".into(),
+                            serde_json::Value::Object(servers),
+                        )]))
+                        .to_string(),
                     );
-                    allowed.push("mcp__ringo__ask_agent".into());
-                    self.jobs[id - 1].can_ask = true;
-                    // A resumed session can send its first request before the MCP server has connected, and the ask
-                    // tool is then missing from that turn (T3 Code's `ClaudeAdapterV2.ts` waits for it on resume for
-                    // that reason). 0 makes Claude Code wait for the connection first; Ringo's own turn runner already
-                    // sets it for the same tool (`turnrun_native_bridge.py`). A new session connects before its
-                    // first request as it always did, so only a resumed turn is changed.
                     if resume.is_some() {
                         cmd.env("MCP_CONNECTION_NONBLOCKING", "0");
                     }
@@ -628,6 +656,31 @@ impl Session {
                     serde_json::json!({"event": "user", "message": {"content": sent}})
                 ));
                 Style::Agy
+            }
+            Adapter::Local => {
+                // Native local small-model worker (`ringo local-worker`) with Tier-0 ingress folding.
+                cmd = Command::new(&self.asker);
+                cmd.args([
+                    "local-worker",
+                    "--dir",
+                    &self.dir.to_string_lossy(),
+                    "--cwd",
+                    &cwd.to_string_lossy(),
+                    "--mode",
+                    if edits { "auto" } else { "read" },
+                    "--turn",
+                    &id.to_string(),
+                    "--epoch",
+                    &self.trace.epoch.max(1).to_string(),
+                ]);
+                if let Some(model) = chosen_model {
+                    cmd.args(["--model", model]);
+                }
+                if let Some(sid) = resume {
+                    cmd.args(["--resume", sid]);
+                }
+                input = Some(sent.clone());
+                Style::Local
             }
             Adapter::Plain => {
                 // The entry's own command line, e.g. grok's documented headless flags (docs.x.ai/build/cli/

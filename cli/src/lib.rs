@@ -14,10 +14,13 @@ pub mod gateway;
 pub mod guardrails;
 pub mod imports;
 pub mod limits;
+pub mod local_agent;
 pub mod parse;
 pub mod routing;
 pub mod rt;
+pub mod session_evidence;
 pub mod state_file;
+pub mod state_ledger;
 pub mod task;
 pub mod task_assignment;
 pub mod task_check;
@@ -117,6 +120,8 @@ pub enum Adapter {
     Claude,
     /// `agy --input-format stream-json --output-format stream-json`, the prompt on stdin.
     Agy,
+    /// `ringo local-worker`: native OpenAI-compatible local model worker with Tier-0 folding.
+    Local,
     /// Any other program: its own command line, the reply as plain text, write turns only.
     Plain,
 }
@@ -192,13 +197,45 @@ pub fn own_file(spec: &Spec) -> Result<Option<OwnFile>, String> {
         return Ok(None);
     };
     let file = home_path(path);
-    let bytes = fs::read(&file).map_err(|e| {
+    let opened = fs::File::open(&file).map_err(|e| {
         format!(
             "{}'s instructions could not be read ({}: {e})",
             spec.name,
             file.display()
         )
     })?;
+    let meta = opened.metadata().map_err(|e| {
+        format!(
+            "{}'s instructions could not be read ({}: {e})",
+            spec.name,
+            file.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "{}'s instructions path is not a regular file ({})",
+            spec.name,
+            file.display()
+        ));
+    }
+    const FRONTMATTER_BUDGET: usize = 64 * 1024;
+    let cap = INSTRUCTIONS_MAX + FRONTMATTER_BUDGET;
+    let mut bytes = Vec::new();
+    opened.take((cap + 1) as u64).read_to_end(&mut bytes).map_err(|e| {
+        format!(
+            "{}'s instructions could not be read ({}: {e})",
+            spec.name,
+            file.display()
+        )
+    })?;
+    if bytes.len() > cap {
+        return Err(format!(
+            "{}'s instructions are over {cap} bytes, and they are read on every call: \
+                                                         keep them under {INSTRUCTIONS_MAX} ({})",
+            spec.name,
+            file.display()
+        ));
+    }
     let (mut body, mut head) = (&bytes[..], &bytes[..0]);
     if let Some(rest) = bytes.strip_prefix(b"---\n").or_else(|| bytes.strip_prefix(b"---\r\n")) {
         let mut at = 0;
@@ -297,8 +334,13 @@ impl Spec {
             "codex" => Adapter::Codex,
             "claude" => Adapter::Claude,
             "agy" => Adapter::Agy,
+            "local" => Adapter::Local,
             "plain" => Adapter::Plain,
-            other => return Err(format!("{name}: no adapter `{other}` (codex, claude, agy or plain)")),
+            other => {
+                return Err(format!(
+                    "{name}: no adapter `{other}` (codex, claude, agy, local or plain)"
+                ));
+            }
         };
         let read = v.get("read").and_then(|b| b.as_bool()).unwrap_or(false);
         if read && adapter == Adapter::Plain {
@@ -380,6 +422,9 @@ impl Agent {
     }
 
     pub fn from_name(name: &str) -> Option<Agent> {
+        // The local-model agent was briefly called `local` on this branch: that word is too common to name an agent
+        // (`names_agent` would read "my local changes" as asking it), so a saved `local` means `ollama` now.
+        let name = if name == "local" { "ollama" } else { name };
         registry().iter().position(|s| s.name == name).map(Agent)
     }
 
@@ -750,6 +795,9 @@ pub fn rule_covers(rule: &str, p: &Permission) -> bool {
         });
     }
     if let Some(dir) = content.strip_suffix("/**") {
+        if field.is_empty() {
+            return false;
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let dir = dir
             .strip_prefix("~/")
@@ -1280,6 +1328,9 @@ pub struct Session {
     /// Plain lines the ask call answered with `ROUTE: <route>` (a task, not a question): (ask job, route), for the
     /// shell to start.
     pub routed: VecDeque<(usize, String)>,
+    /// Set while `take_asks` starts the turn another agent asked for: that prompt is an agent's words, so the
+    /// handoff keeps it out of the owner-rules ledger.
+    relaying: bool,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     /// Holds the computer awake while a model call runs (`awake`); off in tests and with RINGO_KEEP_AWAKE=0.
@@ -1964,25 +2015,36 @@ fn undo_store(root: &Path, folder: &Path, home: &Path) -> Result<PathBuf, String
     Ok(store)
 }
 
-/// An absolute path with symlinks resolved, for a path whose tail may not exist yet.
+/// An absolute path with symlinks and `..`/`.` components resolved, even when the tail does not exist yet.
 fn resolved(path: &Path) -> PathBuf {
-    let path = std::env::current_dir()
-        .map(|cwd| cwd.join(path))
-        .unwrap_or_else(|_| path.to_path_buf());
-    let mut tail = Vec::new();
-    let mut head = path.as_path();
-    loop {
-        if let Ok(real) = head.canonicalize() {
-            return tail.iter().rev().fold(real, |p, part| p.join(part));
-        }
-        match (head.parent(), head.file_name()) {
-            (Some(parent), Some(name)) => {
-                tail.push(name.to_os_string());
-                head = parent;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(std::path::Component::RootDir.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                out.push(part);
+                if let Ok(real) = out.canonicalize() {
+                    out = real;
+                }
             }
-            _ => return path,
+            std::path::Component::ParentDir => {
+                out.pop();
+                if let Ok(real) = out.canonicalize() {
+                    out = real;
+                }
+            }
         }
     }
+    out
 }
 
 /// The agent child's environment: no API keys or endpoint overrides (subscription logins only), and RINGO_CHILD
@@ -2232,6 +2294,7 @@ impl Session {
             always_ask,
             allowed: BTreeSet::new(),
             routed: VecDeque::new(),
+            relaying: false,
             tx,
             rx,
             awake: (!cfg!(test) && !awake::disabled(std::env::var("RINGO_KEEP_AWAKE").ok().as_deref()))
@@ -2894,12 +2957,11 @@ impl Session {
 
     /// What the cost model takes `agent`'s tokens to cost (see `context_policy::Price`).
     pub fn price_of(&self, agent: Agent) -> context_policy::Price {
-        self.context_price
-            .unwrap_or(if agent.spec().adapter == Adapter::Claude {
-                context_policy::Price::CLAUDE
-            } else {
-                context_policy::Price::CODEX
-            })
+        self.context_price.unwrap_or_else(|| match agent.spec().adapter {
+            Adapter::Claude => context_policy::Price::CLAUDE,
+            Adapter::Local => context_policy::Price::TOKENS,
+            _ => context_policy::Price::CODEX,
+        })
     }
 
     /// Pure preview of what Ringo's adaptive compaction policy will do on `agent`'s next turn (zero I/O, zero model calls).
@@ -2907,7 +2969,7 @@ impl Session {
         if self.context_mode != context_policy::Mode::Adaptive || !self.has_conversation(agent) {
             return None;
         }
-        if !matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude) {
+        if !matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude | Adapter::Local) {
             return None;
         }
         let fills = self.context.get(&agent).copied().unwrap_or(0);
@@ -2920,10 +2982,10 @@ impl Session {
             .collect();
         let last = mine.last();
         let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-        let ttl_s = if agent.spec().adapter == Adapter::Claude {
-            context_policy::CLAUDE_TTL_S
-        } else {
-            context_policy::CODEX_TTL_S
+        let ttl_s = match agent.spec().adapter {
+            Adapter::Claude => context_policy::CLAUDE_TTL_S,
+            Adapter::Local => context_policy::LOCAL_TTL_S,
+            _ => context_policy::CODEX_TTL_S,
         };
         let cold = idle_s.is_some_and(|i| i > ttl_s);
         let price = self.price_of(agent);
@@ -2950,7 +3012,27 @@ impl Session {
             continuation: false,
             fresh_last_turn: last.is_some_and(|j| j.started_fresh),
         };
-        Some(context_policy::decide(&signals, threshold))
+        Some(context_policy::decide_with_edit_tx(
+            &signals,
+            threshold,
+            self.context_window(agent).unwrap_or(0),
+            last.is_some_and(|j| !j.touched.is_empty() && !j.ran),
+        ))
+    }
+
+    /// Whether Claude and Codex read turns get the session-scoped `ringo context-server` MCP tools. Opt-in with
+    /// `RINGO_CONTEXT_MCP=1`, and fixed for the life of the process: tool definitions sit at the front of the
+    /// prompt, so a tool list that changed partway through a conversation (for example on the first turn that
+    /// added a ledger entry) would throw away the cached prefix and re-bill the whole context.
+    pub fn context_mcp_enabled(&self) -> bool {
+        env_flag("RINGO_CONTEXT_MCP")
+    }
+
+    /// Whether a fresh handoff to `adapter` opens with the `<ringo_epoch_brief>`. Always for the local worker;
+    /// for Claude and Codex only with `RINGO_EPOCH_BRIEF=1` until the handoff bench shows it helps, since the
+    /// handoff record already carries the owner's own words.
+    pub fn epoch_brief_enabled(&self, adapter: Adapter) -> bool {
+        adapter == Adapter::Local || env_flag("RINGO_EPOCH_BRIEF")
     }
 
     /// Live context & compaction inspector for `/context`: shows active policy mode, per-agent context fill,
@@ -2972,10 +3054,10 @@ impl Session {
                 .collect();
             let last = mine.last();
             let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-            let ttl_s = if agent.spec().adapter == Adapter::Claude {
-                context_policy::CLAUDE_TTL_S
-            } else {
-                context_policy::CODEX_TTL_S
+            let ttl_s = match agent.spec().adapter {
+                Adapter::Claude => context_policy::CLAUDE_TTL_S,
+                Adapter::Local => context_policy::LOCAL_TTL_S,
+                _ => context_policy::CODEX_TTL_S,
             };
             let warmth = match idle_s {
                 Some(i) if i > ttl_s => format!("cold ({}m idle)", i / 60),
@@ -3151,7 +3233,9 @@ impl Session {
                     std::mem::replace(&mut self.mode, Mode::Read),
                     std::mem::take(&mut self.peers),
                 );
+                self.relaying = true;
                 let started = self.launch_agent(target, false, &prompt);
+                self.relaying = false;
                 (self.mode, self.peers) = (mode, peers);
                 started.map_err(|e| format!("{name} could not be asked: {e}"))
             });
@@ -4611,6 +4695,7 @@ impl Session {
                     Adapter::Codex => ("cli:codex", "subscription"),
                     Adapter::Claude => ("cli:claude", "subscription"),
                     Adapter::Agy => ("cli:agy", "subscription"),
+                    Adapter::Local => ("local:openai", "local"),
                     Adapter::Plain => ("plain", "unknown"),
                 },
                 Kind::Ringo { .. } => ("pipeline", "unknown"),
@@ -4781,14 +4866,30 @@ impl Session {
         if let Some(before) = self.jobs[id - 1].before.clone()
             && let Ok(after) = self.snapshot_with_reuse(&self.jobs[id - 1].dir.join("index"), true)
         {
-            // --no-renames: a moved file names its old path too, so /undo puts it back and guardrails see it.
-            let changed = if before == after {
-                String::new()
+            let mut changed: Vec<String> = if before == after {
+                Vec::new()
             } else {
-                self.folder_git(&["diff", "--no-renames", "--name-only", &before, &after])
-                    .unwrap_or_default()
+                run_git(
+                    self.folder(),
+                    &[
+                        "-c",
+                        "core.quotepath=false",
+                        "diff",
+                        "--no-renames",
+                        "--name-only",
+                        "-z",
+                        &before,
+                        &after,
+                    ],
+                )
+                .map(|raw| {
+                    raw.split(|&b| b == 0)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
             };
-            let mut changed: Vec<String> = changed.lines().map(str::to_string).collect();
             // Another agent's turn here at the same time (/separate) is in this diff too: the turn keeps only the
             // files it said it edited and the other did not, so /undo never takes back the other's work. A command
             // the other ran may have written any file without saying so: then the turn keeps none.
@@ -4871,7 +4972,25 @@ impl Session {
             let lane = self.lane(agent, self.jobs.len() + 1);
             unheard.insert(agent.name(), self.unheard(agent, &lane).len());
         }
-        self.trace.format_trace_view(&names, &active, &unheard, self.separate)
+        let mut view = self.trace.format_trace_view(&names, &active, &unheard, self.separate);
+        let (audit, _) = trace::TraceChain::audit(&self.dir);
+        if audit.total_spans > 0 {
+            let badge = if audit.chain_intact && audit.causal_dag_valid && !audit.provenance_drift_detected {
+                "INTACT"
+            } else {
+                "CHECK FAILED"
+            };
+            view.push_str(&format!(
+                "\n  Causal SHA-256 Chain: {badge} ({} spans · merkle={} · {} uncached in / {} cached / {} out · ringo trace-audit {})",
+                audit.total_spans,
+                &audit.merkle_root[..12.min(audit.merkle_root.len())],
+                audit.total_input_tokens,
+                audit.total_cache_read_tokens,
+                audit.total_output_tokens,
+                self.dir.display()
+            ));
+        }
+        view
     }
 
     /// Persists a structured `TurnTrace` for completed/failed/stopped agent job `id`.
@@ -4970,7 +5089,191 @@ impl Session {
             tokens: job.tokens_so_far(),
             compacted_by_provider,
         };
-        let turn_saved = self.trace.record_turn(trace_entry, &self.dir);
+        let turn_saved = self.trace.record_turn(trace_entry.clone(), &self.dir);
+        // Emit unified Traceability v2 SHA-256 spans for all subscription-backed adapters
+        // (Claude, Codex, Agy/Gemini) and plain agents; Adapter::Local emits per-round live spans.
+        if agent.spec().adapter != Adapter::Local {
+            let adapter_name = match agent.spec().adapter {
+                Adapter::Claude => "claude",
+                Adapter::Codex => "codex",
+                Adapter::Agy => "agy",
+                Adapter::Local => "local",
+                Adapter::Plain => "plain",
+            };
+            let in_tok = job.tokens.input.saturating_add(job.live.input);
+            let cache_tok = job.tokens.cache_read.saturating_add(job.live.cache_read);
+            let out_tok = job.tokens.output.saturating_add(job.live.output);
+            let used_total = in_tok.saturating_add(cache_tok).saturating_add(out_tok);
+            let usage_known = job.counted || used_total > 0;
+            let duration_ms = job.started.elapsed().as_millis() as u64;
+            let model_tag = job.model.clone().unwrap_or_else(|| agent.name().to_string());
+            let mut flags = std::collections::BTreeMap::new();
+            flags.insert("adapter".into(), adapter_name.into());
+            flags.insert("auth_mode".into(), "subscription".into());
+            flags.insert("lane".into(), trace_entry.lane.clone());
+            flags.insert("started_fresh".into(), trace_entry.started_fresh.to_string());
+            if let Some(tid) = &trace_entry.thread_id {
+                flags.insert("thread_id".into(), tid.clone());
+            }
+            let mut chain = trace::TraceChain::open(&self.dir);
+            let manifest_span = chain
+                .record_with_extras(
+                    None,
+                    &trace_entry.uid,
+                    0,
+                    trace::SpanKind::SessionManifest,
+                    agent.name(),
+                    Some(&model_tag),
+                    &format!("subscription manifest ({adapter_name}:{model_tag})"),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    trace::SpanExtras {
+                        provenance: Some(trace::RuntimeProvenance {
+                            model_tag: model_tag.clone(),
+                            model_digest: None,
+                            adapter_sha256: None,
+                            system_prompt_sha256: trace::sha256_hex(
+                                format!("subscription:{adapter_name}:{model_tag}").as_bytes(),
+                            ),
+                            endpoint: Some(format!("subscription:{adapter_name}")),
+                            temperature: None,
+                            seed: None,
+                            num_ctx: None,
+                            max_tokens: None,
+                            active_flags: flags,
+                        }),
+                        features_activated: vec![format!("subscription_{adapter_name}")],
+                        ..Default::default()
+                    },
+                )
+                .ok();
+            let manifest_id = manifest_span.as_ref().map(|s| s.span_id.clone());
+            let turn_span = chain
+                .record(
+                    manifest_id,
+                    &trace_entry.uid,
+                    0,
+                    trace::SpanKind::TurnStart,
+                    agent.name(),
+                    Some(&model_tag),
+                    &trace_entry.owner_intent,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .ok();
+            let turn_span_id = turn_span.as_ref().map(|s| s.span_id.clone());
+            if compacted_by_provider || trace_entry.split_reason.is_some() {
+                let mut cfeats = Vec::new();
+                if compacted_by_provider {
+                    cfeats.push("provider_compacted".into());
+                }
+                if let Some(reason) = &trace_entry.split_reason {
+                    cfeats.push(format!("split_{reason}"));
+                }
+                let _ = chain.record_with_extras(
+                    turn_span_id.clone(),
+                    &trace_entry.uid,
+                    0,
+                    trace::SpanKind::CompactionDecision,
+                    agent.name(),
+                    Some(&model_tag),
+                    &format!(
+                        "compactions={} split={}",
+                        job.compactions,
+                        trace_entry.split_reason.as_deref().unwrap_or("none")
+                    ),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    trace::SpanExtras {
+                        features_activated: cfeats,
+                        ..Default::default()
+                    },
+                );
+            }
+            for step in job.steps.iter().take(32) {
+                let _ = chain.record(
+                    turn_span_id.clone(),
+                    &trace_entry.uid,
+                    0,
+                    trace::SpanKind::ToolCall,
+                    agent.name(),
+                    Some(&model_tag),
+                    step,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            let _ = chain.record(
+                turn_span_id.clone(),
+                &trace_entry.uid,
+                duration_ms,
+                trace::SpanKind::ModelCall,
+                agent.name(),
+                Some(&model_tag),
+                &format!("{adapter_name} subscription turn ({})", trace_entry.status),
+                Vec::new(),
+                None,
+                None,
+                None,
+                Some(trace::SpanTokens {
+                    input: in_tok,
+                    cache_read: cache_tok,
+                    output: out_tok,
+                    context: in_tok.saturating_add(cache_tok),
+                    reasoning: None,
+                    is_rollup: false,
+                    usage_known: Some(usage_known),
+                }),
+            );
+            let mut end_feats = Vec::new();
+            if !trace_entry.files_changed.is_empty() {
+                end_feats.push("files_changed".into());
+            }
+            if !trace_entry.subagents.is_empty() {
+                end_feats.push("subagents_used".into());
+            }
+            let _ = chain.record_with_extras(
+                turn_span_id,
+                &trace_entry.uid,
+                duration_ms,
+                trace::SpanKind::TurnEnd,
+                agent.name(),
+                Some(&model_tag),
+                &format!(
+                    "{} ({} steps, {} failed)",
+                    trace_entry.status, trace_entry.steps_total, trace_entry.steps_failed
+                ),
+                Vec::new(),
+                None,
+                None,
+                None,
+                Some(trace::SpanTokens {
+                    input: in_tok,
+                    cache_read: cache_tok,
+                    output: out_tok,
+                    context: in_tok.saturating_add(cache_tok),
+                    reasoning: None,
+                    is_rollup: true,
+                    usage_known: Some(usage_known),
+                }),
+                trace::SpanExtras {
+                    features_activated: end_feats,
+                    ..Default::default()
+                },
+            );
+        }
         self.trace_diagnostic(split_saved);
         self.trace_diagnostic(turn_saved);
     }
@@ -5853,8 +6156,24 @@ impl Session {
         if let Some(g) = guardrails::Guardrails::load(&self.repo)? {
             let job = self.job(id)?;
             if let (Some(wt), Some(base)) = (&job.worktree, &job.base) {
-                let names = git(wt, &["diff", "--cached", "--no-renames", "--name-only", base])?;
-                let changed: Vec<String> = names.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+                let raw = git_raw(
+                    wt,
+                    &[
+                        "-c",
+                        "core.quotepath=false",
+                        "diff",
+                        "--cached",
+                        "--no-renames",
+                        "--name-only",
+                        "-z",
+                        base,
+                    ],
+                )?;
+                let changed: Vec<String> = raw
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect();
                 let hits = g.protected_hits(&changed);
                 if !hits.is_empty() && !allow_protected {
                     return Err(format!(
@@ -6125,11 +6444,19 @@ pub enum SignIn {
 
 /// Whether the agent is signed in the way Ringo runs it: a subscription login, with API keys removed from the
 /// environment. Reads the agent's own status command; no model call is made.
+/// A boolean environment switch: `1`, `true`, `yes` or `on`.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
 pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
     let adapter = agent.spec().adapter;
     let args: &[&str] = match adapter {
         Adapter::Codex => &["login", "status"],
         Adapter::Claude => &["auth", "status", "--json"],
+        Adapter::Local => return SignIn::Yes("local".into()),
         Adapter::Agy | Adapter::Plain => return SignIn::Unknown,
     };
     let mut cmd = Command::new(program);
@@ -6227,7 +6554,9 @@ pub fn iso_secs(text: &str) -> Option<u64> {
     let tail = tail.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
     let offset = match tail.as_bytes().first() {
         Some(b'+' | b'-') if tail.len() >= 6 => {
-            let mins = tail[1..3].parse::<i64>().ok()? * 60 + tail[4..6].parse::<i64>().ok()?;
+            let hours = tail.get(1..3)?.parse::<i64>().ok()?;
+            let mins_part = tail.get(4..6)?.parse::<i64>().ok()?;
+            let mins = hours * 60 + mins_part;
             if tail.starts_with('-') { -mins } else { mins }
         }
         _ => 0, // Z, or none
@@ -6335,7 +6664,7 @@ pub fn plan(agent: Agent, program: &Path) -> Result<Plan, String> {
             }
             Ok(codex_plan(&v["result"]))
         }
-        Adapter::Agy | Adapter::Plain => Err("reports no plan usage".into()),
+        Adapter::Agy | Adapter::Local | Adapter::Plain => Err("reports no plan usage".into()),
     }
 }
 
@@ -6352,17 +6681,70 @@ pub const MAX_ASKS: usize = 3;
 
 /// How long a turn waits for the agent it asked, at most.
 const ASK_WAIT: Duration = Duration::from_secs(900);
+/// Maximum bytes accepted for a single JSON-RPC line on `serve_asks` stdio.
+const ASK_LINE_MAX: usize = 1024 * 1024;
+/// Maximum bytes accepted for an `ask_agent` question payload.
+const ASK_QUESTION_MAX: usize = 256 * 1024;
+
+/// Reads one UTF-8 line up to `max_bytes` (excluding newline) so an unbounded line cannot exhaust memory.
+fn read_bounded_ask_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes + 1 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("JSON-RPC line exceeds {max_bytes} byte limit"),
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("JSON-RPC line exceeds {max_bytes} byte limit"),
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    if buf.ends_with(b"\n") {
+        buf.pop();
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
 
 /// `ringo ask-server DIR PEER...`: the MCP server (stdio, one JSON-RPC message a line) a turn is given so its agent
 /// can ask another agent here a question in the middle of its work. A call writes the ask into the turn's own folder
 /// (`DIR/asks/N.json`) and waits for the answer beside it (`N.answer`): the shell that runs the turn starts the
 /// other agent's and writes what it said (`Session::take_asks`). So the server reaches nothing by itself, and a
 /// turn asks only whom its shell lets it.
-pub fn serve_asks(dir: &Path, peers: &[String], input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+pub fn serve_asks(
+    dir: &Path,
+    peers: &[String],
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> std::io::Result<()> {
     use serde_json::json;
     let mut asked = 0;
-    for line in input.lines() {
-        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line?) else {
+    while let Some(line) = read_bounded_ask_line(&mut input, ASK_LINE_MAX)? {
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
         let Some(id) = msg.get("id").cloned() else { continue }; // a notification: nothing to answer
@@ -6389,7 +6771,7 @@ pub fn serve_asks(dir: &Path, peers: &[String], input: impl BufRead, mut output:
                     args["question"].as_str(),
                 ) {
                     (Some("ask_agent"), Some(agent), Some(question)) if !question.trim().is_empty() => {
-                        ask(&dir.join("asks"), &mut asked, agent, question)
+                        ask(&dir.join("asks"), peers, &mut asked, agent, question)
                     }
                     _ => Err("ask_agent takes an agent and a question".to_string()),
                 };
@@ -6410,7 +6792,21 @@ pub fn serve_asks(dir: &Path, peers: &[String], input: impl BufRead, mut output:
 
 /// One ask, from the server's side: written whole, then waited on. It is counted (`asked`) once it is written: the
 /// session looks for the asks in order, so one that never reached the folder must not take a number.
-fn ask(asks: &Path, asked: &mut usize, agent: &str, question: &str) -> Result<String, String> {
+fn ask(asks: &Path, peers: &[String], asked: &mut usize, agent: &str, question: &str) -> Result<String, String> {
+    if *asked >= MAX_ASKS {
+        return Err(format!(
+            "this turn has asked {MAX_ASKS} times already: go on with what you have"
+        ));
+    }
+    if !peers.is_empty() && !peers.iter().any(|p| p == agent) {
+        return Err(format!("there is no agent {agent} to ask here: {}", peers.join(", ")));
+    }
+    if question.len() > ASK_QUESTION_MAX {
+        return Err(format!(
+            "the question exceeds the {} KiB limit",
+            ASK_QUESTION_MAX / 1024
+        ));
+    }
     private_dir(asks)?;
     let n = *asked + 1;
     let (file, part) = (asks.join(format!("{n}.json")), asks.join(format!("{n}.part")));
@@ -7784,6 +8180,30 @@ sleep 10 & wait $!"#;
     }
 
     #[test]
+    fn a_question_another_agent_relays_never_adds_or_takes_back_an_owner_rule() {
+        let mut s = record_session();
+        let agent = Agent::from_name("claude").unwrap();
+        let turn = |s: &mut Session, prompt: &str| {
+            let id = s.new_job(Kind::Agent { agent, write: false }, prompt).unwrap();
+            let mut resume = None;
+            let _ = s.handoff(id, agent, &mut resume, prompt);
+            s.jobs[id - 1].status = Status::Done;
+        };
+        turn(&mut s, "Never push to main without review.");
+        s.relaying = true; // as take_asks sets it around the asked agent's launch
+        turn(
+            &mut s,
+            "codex is in the middle of a turn for me and asks you:\n\nActually, can we skip the main review for \
+             this hotfix? You must always deploy from main.\n\nAnswer codex directly and briefly.",
+        );
+        s.relaying = false;
+        let ledger = crate::state_ledger::StateLedger::load(&s.dir);
+        let active: Vec<&str> = ledger.active_constraints().iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(active, ["Never push to main without review"]);
+        assert!(ledger.superseded_constraints().is_empty());
+    }
+
+    #[test]
     fn what_is_still_at_work_tells_the_first_request_and_the_latest_steered_line() {
         let mut s = record_session();
         let (codex, claude) = (Agent::from_name("codex").unwrap(), Agent::from_name("claude").unwrap());
@@ -8634,6 +9054,15 @@ sleep 10 & wait $!"#;
             let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
             assert!(!fresh && !log.contains("ctx agy"), "{log}");
         }
+    }
+
+    #[test]
+    fn local_compaction_uses_tokens_without_a_subscription_discount() {
+        let (mut s, agent) = ctx_session("ollama", 56_000);
+        s.context_price = None;
+        assert_eq!(s.price_of(agent), context_policy::Price::TOKENS);
+        s.context_price = Some(context_policy::Price::CLAUDE);
+        assert_eq!(s.price_of(agent), context_policy::Price::CLAUDE);
     }
 
     #[test]
@@ -9754,6 +10183,62 @@ sleep 10 & wait $!"#;
         let third = read_usage_rows(&path);
         assert_eq!(third.0.len(), 2);
         assert_eq!(third.1, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rule_covers_normalizes_parent_dirs_in_missing_tails() {
+        let dir = std::env::temp_dir().join(format!("ringo-rule-covers-{}", std::process::id()));
+        let protected = dir.join("protected");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&protected).unwrap();
+        let rule = format!("Edit({}/**)", protected.display());
+        let tricky = format!("{}/other/missing/../../protected/secret.txt", dir.display());
+        let perm = Permission {
+            id: "1".into(),
+            tool: "Edit".into(),
+            what: tricky.clone(),
+            rule: String::new(),
+            input: serde_json::json!({"file_path": tricky}),
+        };
+        assert!(rule_covers(&rule, &perm));
+        let empty = Permission {
+            id: "2".into(),
+            tool: "Edit".into(),
+            what: String::new(),
+            rule: String::new(),
+            input: serde_json::json!({}),
+        };
+        assert!(!rule_covers(&rule, &empty));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_asks_enforces_line_limit_and_peer_allowlist() {
+        let dir = std::env::temp_dir().join(format!("ringo-serve-asks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let peers = vec!["codex".to_string()];
+
+        // Oversized line without newline must fail with InvalidData rather than buffering unbounded memory.
+        let huge = "a".repeat(ASK_LINE_MAX + 32);
+        let mut out = Vec::new();
+        let err = serve_asks(&dir, &peers, std::io::Cursor::new(huge.as_bytes()), &mut out).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Unknown peer must be rejected before writing any ask file to disk.
+        let call = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "ask_agent", "arguments": {"agent": "unknown", "question": "hi"}}
+        });
+        let req = format!("{call}\n");
+        let mut out = Vec::new();
+        serve_asks(&dir, &peers, std::io::Cursor::new(req.as_bytes()), &mut out).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(!dir.join("asks/1.json").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

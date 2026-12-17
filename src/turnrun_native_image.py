@@ -27,7 +27,8 @@ def build(*, version, platform, base, work):
     work = outside_repo(work, 'native image build context')
     work.mkdir(parents=True, exist_ok=False)
     manifest_path = work / 'manifest.json'
-    subprocess.run(['curl', '--fail', '--silent', '--show-error', '--location', '--max-time', '60',
+    subprocess.run(['curl', '--fail', '--silent', '--show-error', '--location',
+                    '--proto', '=https', '--proto-redir', '=https', '--max-time', '60',
                     f'{BASE_URL}/{version}/manifest.json', '--output', str(manifest_path)], check=True)
     manifest = json.loads(manifest_path.read_text())
     selected = manifest['platforms'][platform]
@@ -35,7 +36,8 @@ def build(*, version, platform, base, work):
     if manifest['version'] != version or not re.fullmatch('[0-9a-f]{64}', checksum):
         raise ValueError('invalid publisher manifest')
     binary = work / 'claude'
-    subprocess.run(['curl', '--fail', '--silent', '--show-error', '--location', '--max-time', '300',
+    subprocess.run(['curl', '--fail', '--silent', '--show-error', '--location',
+                    '--proto', '=https', '--proto-redir', '=https', '--max-time', '300',
                     f'{BASE_URL}/{version}/{platform}/claude', '--output', str(binary)], check=True)
     if sha256_file(binary) != checksum or binary.stat().st_size != selected['size']:
         raise ValueError('publisher binary checksum/size mismatch')

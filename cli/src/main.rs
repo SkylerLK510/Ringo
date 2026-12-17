@@ -109,6 +109,8 @@ fn main() -> ExitCode {
     let info = args.len() == 1 && matches!(command, Some("-h" | "--help" | "help" | "-V" | "--version" | "version"));
     let allowed = info
         || command == Some("ask-server")
+        || command == Some("context-server")
+        || command == Some("local-worker")
         || command == Some("tools")
         || (std::env::var_os("RINGO_PIPELINE_CHILD").is_none()
             && matches!(command, Some("review" | "design" | "check" | "wait")));
@@ -185,6 +187,101 @@ fn main() -> ExitCode {
             ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::FAILURE,
+            }
+        }
+        // `ringo context-server SESSION_DIR`: session-scoped MCP server for deterministic evidence hydration & state ledger.
+        Some("context-server") => {
+            let Some(dir) = args.get(1).and_then(|a| a.to_str()) else {
+                eprintln!("usage: ringo context-server SESSION_DIR");
+                return ExitCode::from(2);
+            };
+            match ringo_cli::session_evidence::serve_context_mcp(
+                std::path::Path::new(dir),
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            }
+        }
+        // `ringo local-worker ...`: native OpenAI-compatible local model worker with Tier-0 ingress folding.
+        Some("local-worker") => {
+            let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            ExitCode::from(ringo_cli::local_agent::run_cli(&rest) as u8)
+        }
+        // `ringo trace-audit SESSION_DIR [--json | --why SPAN_ID | --prove SPAN_ID]`:
+        // verify SHA-256 hash chain, Merkle root, causal DAG, provenance drift, and token reconciliation.
+        Some("trace-audit") => {
+            let Some(dir) = args.get(1).and_then(|a| a.to_str()) else {
+                eprintln!("usage: ringo trace-audit SESSION_DIR [--json | --why SPAN_ID | --prove SPAN_ID]");
+                return ExitCode::from(2);
+            };
+            let path = std::path::Path::new(dir);
+            if !path.join(ringo_cli::trace::SPANS_FILE).is_file() {
+                eprintln!(
+                    "ringo trace-audit: no {} in {dir} (is it a session folder?)",
+                    ringo_cli::trace::SPANS_FILE
+                );
+                return ExitCode::from(2);
+            }
+            let flag = args.get(2).and_then(|a| a.to_str());
+            match flag {
+                Some("--json") => {
+                    let (summary, _) = ringo_cli::trace::TraceChain::audit(path);
+                    match serde_json::to_string_pretty(&summary) {
+                        Ok(json) => println!("{json}"),
+                        Err(e) => {
+                            eprintln!("error serializing audit summary: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    if summary.chain_intact && summary.causal_dag_valid && !summary.provenance_drift_detected {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Some("--why") => {
+                    let Some(span_id) = args.get(3).and_then(|a| a.to_str()) else {
+                        eprintln!("usage: ringo trace-audit SESSION_DIR --why SPAN_ID");
+                        return ExitCode::from(2);
+                    };
+                    print!("{}", ringo_cli::trace::TraceChain::format_why_report(path, span_id));
+                    ExitCode::SUCCESS
+                }
+                Some("--prove") => {
+                    let Some(span_id) = args.get(3).and_then(|a| a.to_str()) else {
+                        eprintln!("usage: ringo trace-audit SESSION_DIR --prove SPAN_ID");
+                        return ExitCode::from(2);
+                    };
+                    let spans = ringo_cli::trace::TraceChain::read_spans(&path.join(ringo_cli::trace::SPANS_FILE));
+                    match ringo_cli::trace::TraceChain::merkle_proof(&spans, span_id) {
+                        Some(proof) => {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&proof).unwrap_or_else(|_| "{}".into())
+                            );
+                            if proof.verified {
+                                ExitCode::SUCCESS
+                            } else {
+                                ExitCode::FAILURE
+                            }
+                        }
+                        None => {
+                            eprintln!("span '{span_id}' not found in {}", path.display());
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                _ => {
+                    let (summary, _) = ringo_cli::trace::TraceChain::audit(path);
+                    print!("{}", ringo_cli::trace::TraceChain::format_audit_report(path));
+                    if summary.chain_intact && summary.causal_dag_valid && !summary.provenance_drift_detected {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
             }
         }
         Some("review" | "design" | "work") => pipeline(args),

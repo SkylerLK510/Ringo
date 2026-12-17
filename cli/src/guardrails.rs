@@ -26,12 +26,32 @@ impl Guardrails {
     /// Loads `ringo.guardrails.json` from `repo`. Returns `Ok(None)` if no manifest exists.
     /// Fails closed (`Err`) if the file exists but cannot be read or parsed.
     pub fn load(repo: &Path) -> Result<Option<Self>, String> {
+        use std::io::Read;
+        const MANIFEST_MAX: usize = 256 * 1024;
         let path = repo.join(MANIFEST);
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
+        let opened = match fs::File::open(&path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("{MANIFEST} could not be read: {e}")),
         };
+        let meta = opened
+            .metadata()
+            .map_err(|e| format!("{MANIFEST} could not be read: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "{MANIFEST} is not a regular file (refusing to bypass guardrails)"
+            ));
+        }
+        let mut bytes = Vec::new();
+        opened
+            .take((MANIFEST_MAX + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("{MANIFEST} could not be read: {e}"))?;
+        if bytes.len() > MANIFEST_MAX {
+            return Err(format!(
+                "{MANIFEST} exceeds {MANIFEST_MAX} bytes (refusing to bypass guardrails)"
+            ));
+        }
         let v: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| format!("{MANIFEST} is invalid JSON (refusing to bypass guardrails): {e}"))?;
         let obj = v
@@ -145,6 +165,7 @@ where
         Adapter::Claude => req_lower.contains("claude"),
         Adapter::Codex => req_lower.contains("codex") || req_lower.contains("openai"),
         Adapter::Agy => req_lower.contains("agy") || req_lower.contains("gemini"),
+        Adapter::Local => req_lower.contains("local") || req_lower.contains("ollama"),
         Adapter::Plain => false,
     };
     if !same_family {
@@ -154,6 +175,7 @@ where
         Adapter::Claude => &["codex-chatgpt"],
         Adapter::Codex => &["claude-code"],
         Adapter::Agy => &["codex-chatgpt", "claude-code"],
+        Adapter::Local => &["codex-chatgpt", "claude-code"],
         Adapter::Plain => &[],
     };
     candidates
@@ -164,11 +186,18 @@ where
 }
 
 fn normalize_path(raw: &str) -> String {
-    let mut s = raw.replace('\\', "/");
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest.to_string();
+    let replaced = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
     }
-    s.trim_start_matches('/').to_string()
+    parts.join("/")
 }
 
 /// Glob matcher over `/`-separated path segments supporting `**` (zero or more segments)

@@ -221,7 +221,37 @@ impl Session {
             ));
         }
         let (mode, pinned) = (self.context_mode, self.handoff_pinned);
-        let eligible = matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude);
+        let eligible = matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude | Adapter::Local);
+        // The owner's own words go into the session's state ledger (Guardrails G1/G2). A turn another agent asked for
+        // (`take_asks`) carries that agent's words, which may neither add an owner rule nor take one back.
+        let mut state_ledger = crate::state_ledger::StateLedger::load(&self.dir);
+        if !self.relaying {
+            let before = (
+                state_ledger.active_constraints().len(),
+                state_ledger.superseded_constraints().len(),
+            );
+            let _ = state_ledger.record_user_turn(id as u32, prompt);
+            let after = (
+                state_ledger.active_constraints().len(),
+                state_ledger.superseded_constraints().len(),
+            );
+            if after != before {
+                let _ = crate::trace::TraceChain::open(&self.dir).record(
+                    None,
+                    &format!("e{}-#{id}", self.trace.epoch.max(1)),
+                    0,
+                    crate::trace::SpanKind::ConstraintMutate,
+                    agent.name(),
+                    None,
+                    &format!("owner rules active={} superseded={}", after.0, after.1),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
         let lane = self.lane(agent, id);
         let unheard = self.unheard(agent, &lane);
         // The agent's measured base (what the cost model uses too), and what a conversation being replaced lets its
@@ -342,11 +372,12 @@ impl Session {
                 .collect();
             let last = mine.last();
             let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-            let ttl_s = if agent.spec().adapter == Adapter::Claude {
-                context_policy::CLAUDE_TTL_S
-            } else {
-                context_policy::CODEX_TTL_S
+            let ttl_s = match agent.spec().adapter {
+                Adapter::Claude => context_policy::CLAUDE_TTL_S,
+                Adapter::Local => context_policy::LOCAL_TTL_S,
+                _ => context_policy::CODEX_TTL_S,
             };
+            let open_edit_tx = last.is_some_and(|j| !j.touched.is_empty() && !j.ran);
             let price = self.price_of(agent);
             let mut signals = context_policy::Signals {
                 fills,
@@ -382,7 +413,8 @@ impl Session {
             let extra_tokens = (extra as u64).div_ceil(4);
             record_est = fresh_built.as_ref().map(|b| b.tokens + extra_tokens);
             signals.record = record_est.or(signals.record);
-            let mut v = context_policy::decide(&signals, threshold);
+            let window = self.windows.get(&agent).copied().unwrap_or(0);
+            let mut v = context_policy::decide_with_edit_tx(&signals, threshold, window, open_edit_tx);
             let adaptive = mode == context_policy::Mode::Adaptive;
             let adaptive_cap = if let Some(base) = base.filter(|_| v.saving.is_some()) {
                 let room = context_policy::record_room(fills, base, signals.without_margin(threshold), price);
@@ -405,7 +437,8 @@ impl Session {
                         record: Some(size),
                         ..signals
                     };
-                    let compact_verdict = context_policy::decide(&compact, threshold);
+                    let compact_verdict =
+                        context_policy::decide_with_edit_tx(&compact, threshold, window, open_edit_tx);
                     if compact_verdict.action == context_policy::Action::Fresh && candidate.tokens <= fills / 2 {
                         record_est = Some(size);
                         signals = compact;
@@ -469,7 +502,54 @@ impl Session {
         }
         let file = self.jobs[id - 1].dir.join("record.md");
         let mut write_ok = false;
-        if let Some(candidate) = &picked {
+        if let Some(candidate) = &mut picked {
+            // Mirror the uncut record at `<session_dir>/record.md` so `ringo_hydrate(id="record.md")` works across turns.
+            let _ = fs::write(self.dir.join("record.md"), &candidate.whole);
+            // On a fresh handoff, prepend the deterministic `<ringo_epoch_brief>` + ECC receipt whenever the session
+            // has recorded constraints, refuted hypotheses, or folded evidence (see `epoch_brief_enabled`).
+            if candidate.fresh && self.epoch_brief_enabled(agent.spec().adapter) {
+                let ev_count = crate::session_evidence::SessionEvidenceStore::open(&self.dir)
+                    .list_entries()
+                    .len();
+                if !state_ledger.is_empty() || ev_count > 0 {
+                    // The local worker has the lookup tools built in; Claude and Codex only when they are mounted.
+                    let tools = agent.spec().adapter == Adapter::Local || self.context_mcp_enabled();
+                    let mut brief = state_ledger.render_epoch_brief(id as u32, ev_count, Some(&self.repo), tools);
+                    let receipt = state_ledger.verify_and_sign(&mut brief, ev_count, Some(&self.repo));
+                    let mut chain = crate::trace::TraceChain::open(&self.dir);
+                    let _ = chain.record(
+                        None,
+                        &format!("e{}-#{id}", self.trace.epoch.max(1)),
+                        0,
+                        crate::trace::SpanKind::EpochBriefFingerprinted,
+                        agent.name(),
+                        None,
+                        &format!(
+                            "fingerprinted <ringo_epoch_brief> constraints={} superseded={} refuted={} ev={}",
+                            receipt.active_constraints,
+                            receipt.superseded_listed,
+                            receipt.refuted_hypotheses,
+                            receipt.evidence_handles
+                        ),
+                        Vec::new(),
+                        Some(receipt.brief_sha256.clone()),
+                        None,
+                        Some(brief.xml.len()),
+                        None,
+                    );
+                    candidate.text = format!("{}\n\n{}", brief.xml, candidate.text);
+                    notes.push(format!(
+                        "ctx {}: attached <ringo_epoch_brief> (constraints={} superseded={} refuted={} ev={} ecc={} sha256={})",
+                        agent.name(),
+                        receipt.active_constraints,
+                        receipt.superseded_listed,
+                        receipt.refuted_hypotheses,
+                        receipt.evidence_handles,
+                        if receipt.ecc_passed { "ok" } else { "fail" },
+                        &receipt.brief_sha256[..12.min(receipt.brief_sha256.len())]
+                    ));
+                }
+            }
             match fs::write(&file, &candidate.whole) {
                 Ok(()) => {
                     write_ok = true;

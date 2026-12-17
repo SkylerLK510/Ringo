@@ -2759,6 +2759,7 @@ impl App {
                 ringo_cli::Adapter::Claude => "claude",
                 ringo_cli::Adapter::Codex => "codex",
                 ringo_cli::Adapter::Agy => "agy",
+                ringo_cli::Adapter::Local => "local",
                 ringo_cli::Adapter::Plain => "a program of its own",
             };
             let what = match (&spec.instructions, ringo_cli::instructions(spec)) {

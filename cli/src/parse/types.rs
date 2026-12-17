@@ -276,6 +276,8 @@ pub enum Style {
     Claude,
     /// `agy --input-format stream-json --output-format stream-json` events.
     Agy,
+    /// `ringo local-worker` OpenAI-compatible local model JSONL events.
+    Local,
     /// Plain text: every line is reply text.
     Plain,
     /// A Ringo trace.jsonl, read as it grows.

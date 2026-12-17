@@ -12,7 +12,7 @@
 
 use crate::parse::short;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -363,6 +363,824 @@ impl TraceLog {
     }
 }
 
+pub const SPANS_FILE: &str = "spans.jsonl";
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpanKind {
+    SessionManifest,
+    DriftCheck,
+    TurnStart,
+    ModelCall,
+    ToolCall,
+    IngressFold,
+    EvidenceHydrate,
+    ConstraintMutate,
+    ConstraintViolation,
+    CompactionDecision,
+    /// A `<ringo_epoch_brief>` sent with its SHA-256 fingerprint. Written as `epoch_brief_signed` so chains from
+    /// before the rename still verify; it was never a signature.
+    #[serde(rename = "epoch_brief_signed")]
+    EpochBriefFingerprinted,
+    Adjudication,
+    TurnEnd,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdjudicationVerdict {
+    Passed,
+    Failed,
+    Quarantined,
+    Unverified,
+}
+
+/// Cryptographic runtime provenance pinned at session/turn start and checked for mid-session drift.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeProvenance {
+    pub model_tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_sha256: Option<String>,
+    pub system_prompt_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_ctx: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub active_flags: BTreeMap<String, String>,
+}
+
+/// Byte- and line-exact coordinates + content digest for an evidence read or Tier-0 fold.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceCoords {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_start: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_len: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_start: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<usize>,
+    pub slice_sha256: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clamped: bool,
+}
+
+/// Optional rich telemetry attached to a causal trace span.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpanExtras {
+    pub provenance: Option<RuntimeProvenance>,
+    pub evidence_coords: Option<EvidenceCoords>,
+    pub features_activated: Vec<String>,
+    pub verdict: Option<AdjudicationVerdict>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpanTokens {
+    pub input: u64,
+    pub cache_read: u64,
+    pub output: u64,
+    pub context: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<u64>,
+    /// True on TurnEnd rollup spans so audit sums atomic ModelCall spans once and reconciles rollups.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_rollup: bool,
+    /// Explicitly distinguishes missing/unreported provider usage (`Some(false)`) from a verified zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_known: Option<bool>,
+}
+
+/// One execution span in `<session_dir>/spans.jsonl`. Each span hashes its payload plus `prev_hash` into
+/// `span_hash` (SHA-256), so an edited, dropped or reordered line shows up in `TraceChain::audit`. It is an integrity
+/// check, not tamper-proofing: the hash has no key, so whoever can write the file can rebuild the chain, and lines
+/// cut from the end leave a shorter chain that still verifies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceSpan {
+    pub span_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_span_id: Option<String>,
+    pub turn_uid: String,
+    pub timestamp_ms: u64,
+    pub duration_ms: u64,
+    pub kind: SpanKind,
+    pub agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_refs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folded_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<SpanTokens>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<RuntimeProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_coords: Option<EvidenceCoords>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features_activated: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<AdjudicationVerdict>,
+    pub prev_hash: String,
+    pub span_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MerkleStep {
+    pub position: String,
+    pub hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MerkleProof {
+    pub span_id: String,
+    pub span_hash: String,
+    pub merkle_root: String,
+    pub steps: Vec<MerkleStep>,
+    pub verified: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditSummary {
+    pub total_spans: usize,
+    pub chain_intact: bool,
+    pub broken_at: Option<usize>,
+    pub merkle_root: String,
+    pub causal_dag_valid: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dangling_parents: Vec<String>,
+    pub provenance_manifests: usize,
+    pub provenance_drift_detected: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drift_reasons: Vec<String>,
+    pub model_calls: usize,
+    pub tool_calls: usize,
+    pub ingress_folds: usize,
+    pub hydrations: usize,
+    pub constraint_mutations: usize,
+    pub constraint_violations: usize,
+    pub fingerprinted_briefs: usize,
+    pub raw_bytes_folded: usize,
+    pub stub_bytes_sent: usize,
+    pub total_input_tokens: u64,
+    pub total_cache_read_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_reasoning_tokens: u64,
+    pub total_reported_tokens_including_cache: u64,
+    pub total_net_tokens_excluding_cache: u64,
+    pub unknown_usage_calls: usize,
+    pub rollup_reconciled: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub feature_activations: BTreeMap<String, usize>,
+    pub adjudication_passed: usize,
+    pub adjudication_failed: usize,
+    pub quarantined: bool,
+    /// True only when chain + DAG + provenance are intact, zero violations/failures/quarantine,
+    /// and at least one mechanical adjudication passed.
+    pub training_eligible: bool,
+}
+
+impl AuditSummary {
+    pub fn bytes_saved(&self) -> usize {
+        self.raw_bytes_folded.saturating_sub(self.stub_bytes_sent)
+    }
+
+    pub fn compression_ratio(&self) -> f64 {
+        if self.raw_bytes_folded == 0 {
+            1.0
+        } else {
+            self.raw_bytes_folded as f64 / self.stub_bytes_sent.max(1) as f64
+        }
+    }
+
+    pub fn cache_hit_pct(&self) -> f64 {
+        let total = self.total_input_tokens.saturating_add(self.total_cache_read_tokens);
+        if total == 0 {
+            0.0
+        } else {
+            (self.total_cache_read_tokens as f64 / total as f64) * 100.0
+        }
+    }
+}
+
+/// Append-only SHA-256 hash-chained span logger rooted at `<session_dir>/spans.jsonl`. The shell and the local
+/// worker both append to it, so each `record` takes the chain's head from the file under an exclusive lock rather
+/// than from memory: two writers never fork the chain or reuse a span id.
+#[derive(Clone, Debug)]
+pub struct TraceChain {
+    path: std::path::PathBuf,
+}
+
+impl TraceChain {
+    pub const GENESIS: &'static str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    pub fn open(session_dir: &Path) -> Self {
+        Self {
+            path: session_dir.join(SPANS_FILE),
+        }
+    }
+
+    pub fn read_spans(path: &Path) -> Vec<TraceSpan> {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .filter_map(|l| serde_json::from_str::<TraceSpan>(l).ok())
+            .collect()
+    }
+
+    pub fn compute_hash(span: &TraceSpan) -> String {
+        let mut clone = span.clone();
+        clone.span_hash.clear();
+        let canonical = serde_json::to_string(&clone).unwrap_or_default();
+        sha256_hex(canonical.as_bytes())
+    }
+
+    fn hash_pair(left: &str, right: &str) -> String {
+        let combined = format!("{left}:{right}");
+        sha256_hex(combined.as_bytes())
+    }
+
+    /// Computes the binary SHA-256 Merkle root over all span hashes in the session.
+    pub fn merkle_root(spans: &[TraceSpan]) -> String {
+        if spans.is_empty() {
+            return Self::GENESIS.to_string();
+        }
+        let mut level: Vec<String> = spans.iter().map(|s| s.span_hash.clone()).collect();
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            for pair in level.chunks(2) {
+                let left = &pair[0];
+                let right = pair.get(1).unwrap_or(left);
+                next.push(Self::hash_pair(left, right));
+            }
+            level = next;
+        }
+        level.pop().unwrap_or_else(|| Self::GENESIS.to_string())
+    }
+
+    /// Builds an O(log N) SHA-256 Merkle inclusion proof for `span_id`.
+    pub fn merkle_proof(spans: &[TraceSpan], span_id: &str) -> Option<MerkleProof> {
+        let mut idx = spans.iter().position(|s| s.span_id == span_id)?;
+        let span_hash = spans[idx].span_hash.clone();
+        let mut level: Vec<String> = spans.iter().map(|s| s.span_hash.clone()).collect();
+        let mut steps = Vec::new();
+        while level.len() > 1 {
+            let sibling = if idx.is_multiple_of(2) {
+                let right = level.get(idx + 1).unwrap_or(&level[idx]).clone();
+                MerkleStep {
+                    position: "right".to_string(),
+                    hash: right,
+                }
+            } else {
+                MerkleStep {
+                    position: "left".to_string(),
+                    hash: level[idx - 1].clone(),
+                }
+            };
+            steps.push(sibling);
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            for pair in level.chunks(2) {
+                let left = &pair[0];
+                let right = pair.get(1).unwrap_or(left);
+                next.push(Self::hash_pair(left, right));
+            }
+            level = next;
+            idx /= 2;
+        }
+        let merkle_root = level.pop().unwrap_or_else(|| Self::GENESIS.to_string());
+        let mut proof = MerkleProof {
+            span_id: span_id.to_string(),
+            span_hash,
+            merkle_root,
+            steps,
+            verified: false,
+        };
+        proof.verified = Self::verify_merkle_proof(&proof);
+        Some(proof)
+    }
+
+    /// Independently verifies a Merkle inclusion proof without needing the full span log.
+    pub fn verify_merkle_proof(proof: &MerkleProof) -> bool {
+        let mut acc = proof.span_hash.clone();
+        for step in &proof.steps {
+            acc = match step.position.as_str() {
+                "left" => Self::hash_pair(&step.hash, &acc),
+                "right" => Self::hash_pair(&acc, &step.hash),
+                _ => return false,
+            };
+        }
+        acc == proof.merkle_root
+    }
+
+    /// Computes the minimal causal ancestry subgraph that produced `target_span_id`,
+    /// traversing parent pointers, shared evidence handles, and session provenance manifests.
+    pub fn causal_ancestry(spans: &[TraceSpan], target_span_id: &str) -> Vec<TraceSpan> {
+        let Some(target_idx) = spans.iter().position(|s| s.span_id == target_span_id) else {
+            return Vec::new();
+        };
+        let index_by_id: HashMap<&str, usize> =
+            spans.iter().enumerate().map(|(i, s)| (s.span_id.as_str(), i)).collect();
+        let mut included: BTreeSet<usize> = BTreeSet::new();
+        let mut queue: Vec<usize> = vec![target_idx];
+        let mut evidence_seen: HashSet<String> = HashSet::new();
+
+        while let Some(idx) = queue.pop() {
+            if !included.insert(idx) {
+                continue;
+            }
+            let sp = &spans[idx];
+            if let Some(pid) = sp.parent_span_id.as_deref()
+                && let Some(&pidx) = index_by_id.get(pid)
+                && pidx < idx
+            {
+                queue.push(pidx);
+            }
+            for ev in &sp.evidence_refs {
+                if evidence_seen.insert(ev.clone()) {
+                    for (j, prev) in spans[..idx].iter().enumerate() {
+                        if prev.evidence_refs.iter().any(|r| r == ev) {
+                            queue.push(j);
+                        }
+                    }
+                }
+            }
+            for (j, prev) in spans[..idx].iter().enumerate() {
+                if matches!(prev.kind, SpanKind::SessionManifest | SpanKind::ConstraintMutate)
+                    && (prev.turn_uid == sp.turn_uid || prev.kind == SpanKind::SessionManifest)
+                {
+                    queue.push(j);
+                }
+            }
+        }
+        included.into_iter().map(|i| spans[i].clone()).collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &mut self,
+        parent_span_id: Option<String>,
+        turn_uid: &str,
+        duration_ms: u64,
+        kind: SpanKind,
+        agent: &str,
+        model: Option<&str>,
+        label: &str,
+        evidence_refs: Vec<String>,
+        receipt_sha256: Option<String>,
+        raw_bytes: Option<usize>,
+        folded_bytes: Option<usize>,
+        tokens: Option<SpanTokens>,
+    ) -> io::Result<TraceSpan> {
+        self.record_with_extras(
+            parent_span_id,
+            turn_uid,
+            duration_ms,
+            kind,
+            agent,
+            model,
+            label,
+            evidence_refs,
+            receipt_sha256,
+            raw_bytes,
+            folded_bytes,
+            tokens,
+            SpanExtras::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_extras(
+        &mut self,
+        parent_span_id: Option<String>,
+        turn_uid: &str,
+        duration_ms: u64,
+        kind: SpanKind,
+        agent: &str,
+        model: Option<&str>,
+        label: &str,
+        evidence_refs: Vec<String>,
+        receipt_sha256: Option<String>,
+        raw_bytes: Option<usize>,
+        folded_bytes: Option<usize>,
+        tokens: Option<SpanTokens>,
+        extras: SpanExtras,
+    ) -> io::Result<TraceSpan> {
+        use std::io::{Read, Seek, SeekFrom};
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Read and append together: on Windows LockFileEx needs read or write access.
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&self.path)?;
+        f.lock()?;
+        let mut raw = String::new();
+        f.seek(SeekFrom::Start(0))?;
+        f.read_to_string(&mut raw)?;
+        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        let prev_hash = lines
+            .last()
+            .and_then(|l| serde_json::from_str::<TraceSpan>(l).ok())
+            .map(|s| s.span_hash)
+            .unwrap_or_else(|| Self::GENESIS.to_string());
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut span = TraceSpan {
+            span_id: format!("sp:{:04}", lines.len() + 1),
+            parent_span_id,
+            turn_uid: turn_uid.to_string(),
+            timestamp_ms,
+            duration_ms,
+            kind,
+            agent: agent.to_string(),
+            model: model.map(str::to_string),
+            label: label.to_string(),
+            evidence_refs,
+            receipt_sha256,
+            raw_bytes,
+            folded_bytes,
+            tokens,
+            provenance: extras.provenance,
+            evidence_coords: extras.evidence_coords,
+            features_activated: extras.features_activated,
+            verdict: extras.verdict,
+            prev_hash,
+            span_hash: String::new(),
+        };
+        span.span_hash = Self::compute_hash(&span);
+        let mut bytes = serde_json::to_vec(&span)?;
+        bytes.push(b'\n');
+        f.write_all(&bytes)?;
+        f.unlock()?;
+        Ok(span)
+    }
+
+    /// Verifies SHA-256 hash chain, Merkle root, causal DAG, provenance drift, token reconciliation,
+    /// feature activations, and training eligibility for `session_dir`.
+    pub fn audit(session_dir: &Path) -> (AuditSummary, Vec<TraceSpan>) {
+        let raw = fs::read_to_string(session_dir.join(SPANS_FILE)).unwrap_or_default();
+        let mut spans = Vec::new();
+        let mut unreadable = None;
+        for (idx, line) in raw.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            match serde_json::from_str::<TraceSpan>(line) {
+                Ok(span) => spans.push(span),
+                // a line that no longer reads is a break in the chain, not a line to skip
+                Err(_) => {
+                    unreadable.get_or_insert(idx);
+                }
+            }
+        }
+        let mut summary = AuditSummary {
+            total_spans: spans.len(),
+            chain_intact: unreadable.is_none(),
+            broken_at: unreadable,
+            merkle_root: Self::merkle_root(&spans),
+            causal_dag_valid: true,
+            rollup_reconciled: true,
+            ..Default::default()
+        };
+        let mut expected_prev = Self::GENESIS.to_string();
+        let mut seen_ids: HashSet<&str> = HashSet::new();
+        let mut baseline_prov: HashMap<&str, &RuntimeProvenance> = HashMap::new();
+        let mut atomic_by_turn: HashMap<&str, (u64, u64, u64)> = HashMap::new();
+        let mut rollups_by_turn: Vec<(&str, u64, u64, u64)> = Vec::new();
+
+        for (idx, span) in spans.iter().enumerate() {
+            let computed = Self::compute_hash(span);
+            if span.prev_hash != expected_prev || span.span_hash != computed {
+                summary.chain_intact = false;
+                summary.broken_at = Some(summary.broken_at.map_or(idx, |b| b.min(idx)));
+            }
+            expected_prev = span.span_hash.clone();
+
+            if let Some(pid) = span.parent_span_id.as_deref()
+                && !seen_ids.contains(pid)
+            {
+                summary.causal_dag_valid = false;
+                summary.dangling_parents.push(format!("{}->{pid}", span.span_id));
+            }
+            seen_ids.insert(span.span_id.as_str());
+
+            for feat in &span.features_activated {
+                *summary.feature_activations.entry(feat.clone()).or_insert(0) += 1;
+            }
+
+            if let Some(prov) = &span.provenance {
+                if span.kind == SpanKind::SessionManifest {
+                    summary.provenance_manifests += 1;
+                }
+                if let Some(base) = baseline_prov.get(span.agent.as_str()).copied() {
+                    if base.model_tag != prov.model_tag {
+                        summary.provenance_drift_detected = true;
+                        summary.drift_reasons.push(format!(
+                            "{} ({}): model_tag {} -> {}",
+                            span.span_id, span.agent, base.model_tag, prov.model_tag
+                        ));
+                    }
+                    if base.model_digest.is_some()
+                        && prov.model_digest.is_some()
+                        && base.model_digest != prov.model_digest
+                    {
+                        summary.provenance_drift_detected = true;
+                        summary
+                            .drift_reasons
+                            .push(format!("{} ({}): model_digest changed", span.span_id, span.agent));
+                    }
+                    if base.adapter_sha256 != prov.adapter_sha256 {
+                        summary.provenance_drift_detected = true;
+                        summary
+                            .drift_reasons
+                            .push(format!("{} ({}): adapter_sha256 changed", span.span_id, span.agent));
+                    }
+                    if base.system_prompt_sha256 != prov.system_prompt_sha256 {
+                        summary.provenance_drift_detected = true;
+                        summary.drift_reasons.push(format!(
+                            "{} ({}): system_prompt_sha256 changed",
+                            span.span_id, span.agent
+                        ));
+                    }
+                } else {
+                    baseline_prov.insert(span.agent.as_str(), prov);
+                }
+            }
+
+            match span.kind {
+                SpanKind::ModelCall => {
+                    summary.model_calls += 1;
+                    if let Some(t) = &span.tokens {
+                        if !t.is_rollup {
+                            if t.usage_known == Some(false) {
+                                summary.unknown_usage_calls += 1;
+                            } else {
+                                summary.total_input_tokens += t.input;
+                                summary.total_cache_read_tokens += t.cache_read;
+                                summary.total_output_tokens += t.output;
+                                summary.total_reasoning_tokens += t.reasoning.unwrap_or(0);
+                                let entry = atomic_by_turn.entry(span.turn_uid.as_str()).or_default();
+                                entry.0 += t.input;
+                                entry.1 += t.cache_read;
+                                entry.2 += t.output;
+                            }
+                        }
+                    } else {
+                        summary.unknown_usage_calls += 1;
+                    }
+                }
+                SpanKind::TurnEnd => {
+                    if let Some(t) = &span.tokens
+                        && t.is_rollup
+                    {
+                        rollups_by_turn.push((span.turn_uid.as_str(), t.input, t.cache_read, t.output));
+                    }
+                }
+                SpanKind::ToolCall => summary.tool_calls += 1,
+                SpanKind::IngressFold => {
+                    summary.ingress_folds += 1;
+                    summary.raw_bytes_folded += span.raw_bytes.unwrap_or(0);
+                    summary.stub_bytes_sent += span.folded_bytes.unwrap_or(0);
+                }
+                SpanKind::EvidenceHydrate => summary.hydrations += 1,
+                SpanKind::ConstraintMutate => summary.constraint_mutations += 1,
+                SpanKind::ConstraintViolation => {
+                    summary.constraint_violations += 1;
+                    summary.quarantined = true;
+                }
+                SpanKind::EpochBriefFingerprinted => summary.fingerprinted_briefs += 1,
+                SpanKind::Adjudication => match span.verdict {
+                    Some(AdjudicationVerdict::Passed) => summary.adjudication_passed += 1,
+                    Some(AdjudicationVerdict::Failed) => {
+                        summary.adjudication_failed += 1;
+                        summary.quarantined = true;
+                    }
+                    Some(AdjudicationVerdict::Quarantined) => summary.quarantined = true,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        for (turn_uid, r_in, r_cache, r_out) in rollups_by_turn {
+            let atomic = atomic_by_turn.get(turn_uid).copied().unwrap_or_default();
+            if atomic != (r_in, r_cache, r_out) {
+                summary.rollup_reconciled = false;
+            }
+        }
+
+        summary.total_net_tokens_excluding_cache =
+            summary.total_input_tokens.saturating_add(summary.total_output_tokens);
+        summary.total_reported_tokens_including_cache = summary
+            .total_net_tokens_excluding_cache
+            .saturating_add(summary.total_cache_read_tokens);
+        summary.training_eligible = summary.chain_intact
+            && summary.causal_dag_valid
+            && !summary.provenance_drift_detected
+            && summary.constraint_violations == 0
+            && summary.adjudication_failed == 0
+            && !summary.quarantined
+            && summary.adjudication_passed > 0;
+
+        (summary, spans)
+    }
+
+    /// Renders a human-readable, verifiable causal trace audit report for `ringo trace-audit`.
+    pub fn format_audit_report(session_dir: &Path) -> String {
+        let (s, spans) = Self::audit(session_dir);
+        let chain_badge = if s.chain_intact {
+            "INTACT (SHA-256 chain verified; lines cut from the end would not show)"
+        } else {
+            "BROKEN (a line was edited, removed, reordered or unreadable)"
+        };
+        let dag_badge = if s.causal_dag_valid {
+            "VALID".to_string()
+        } else {
+            format!("INVALID ({})", s.dangling_parents.join(", "))
+        };
+        let prov_badge = if s.provenance_drift_detected {
+            format!("DRIFT ({})", s.drift_reasons.join("; "))
+        } else if s.provenance_manifests > 0 {
+            format!("PINNED ({} manifests, 0 drift)", s.provenance_manifests)
+        } else {
+            "UNPINNED (legacy trace)".to_string()
+        };
+        let train_badge = if s.training_eligible {
+            "ELIGIBLE (verified + adjudicated)"
+        } else if s.quarantined {
+            "QUARANTINED (violation or failed check)"
+        } else {
+            "UNVERIFIED (no passed adjudication span)"
+        };
+        let mut out = String::new();
+        out.push_str(&format!("Ringo Causal Trace Audit · {}\n", session_dir.display()));
+        out.push_str(&format!("  Hash Chain     : {chain_badge} ({} spans)\n", s.total_spans));
+        out.push_str(&format!(
+            "  Merkle Root    : {} · Causal DAG: {dag_badge}\n",
+            &s.merkle_root[..16.min(s.merkle_root.len())]
+        ));
+        out.push_str(&format!("  Provenance     : {prov_badge}\n"));
+        out.push_str(&format!(
+            "  Execution      : {} model calls · {} tool calls · {} folds · {} hydrations\n",
+            s.model_calls, s.tool_calls, s.ingress_folds, s.hydrations
+        ));
+        out.push_str(&format!(
+            "  State          : {} owner-rule changes · {} violations · {} fingerprinted <ringo_epoch_brief> handoffs\n",
+            s.constraint_mutations, s.constraint_violations, s.fingerprinted_briefs
+        ));
+        if !s.feature_activations.is_empty() {
+            let feats: Vec<String> = s.feature_activations.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            out.push_str(&format!("  Features Fired : {}\n", feats.join(", ")));
+        }
+        if s.raw_bytes_folded > 0 {
+            out.push_str(&format!(
+                "  Tier-0 Folding : {} B raw → {} B stubs ({} B saved, {:.2}x compression)\n",
+                s.raw_bytes_folded,
+                s.stub_bytes_sent,
+                s.bytes_saved(),
+                s.compression_ratio()
+            ));
+        }
+        let rollup_tag = if s.rollup_reconciled { "reconciled" } else { "MISMATCH" };
+        let unknown_tag = if s.unknown_usage_calls > 0 {
+            format!(" · {} unknown-usage calls", s.unknown_usage_calls)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "  Tokens & Cache : {} uncached in · {} cached ({:.1}% hit) · {} out · {} total ({} net) [{}]{}\n",
+            s.total_input_tokens,
+            s.total_cache_read_tokens,
+            s.cache_hit_pct(),
+            s.total_output_tokens,
+            s.total_reported_tokens_including_cache,
+            s.total_net_tokens_excluding_cache,
+            rollup_tag,
+            unknown_tag
+        ));
+        out.push_str(&format!("  Training Gate  : {train_badge}\n"));
+        if !spans.is_empty() {
+            out.push_str("  Causal Span Waterfall:\n");
+            for sp in &spans {
+                let indent = if sp.parent_span_id.is_some() {
+                    "    └─ "
+                } else {
+                    "  ● "
+                };
+                let ev = if sp.evidence_refs.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", sp.evidence_refs.join(","))
+                };
+                let rcpt = sp
+                    .receipt_sha256
+                    .as_deref()
+                    .map(|h| format!(" brief={}", head(h, 12)))
+                    .unwrap_or_default();
+                let feat = if sp.features_activated.is_empty() {
+                    String::new()
+                } else {
+                    format!(" <{}>", sp.features_activated.join(","))
+                };
+                let tok = sp
+                    .tokens
+                    .as_ref()
+                    .map(|t| {
+                        let roll = if t.is_rollup { " rollup" } else { "" };
+                        format!(
+                            " (in={} cache={} out={} ctx={}{})",
+                            t.input, t.cache_read, t.output, t.context, roll
+                        )
+                    })
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "{indent}{} [{:?}] {} · {}ms · {}{}{}{}{} · #{}\n",
+                    sp.span_id,
+                    sp.kind,
+                    sp.turn_uid,
+                    sp.duration_ms,
+                    short(&sp.label, 72),
+                    ev,
+                    rcpt,
+                    feat,
+                    tok,
+                    head(&sp.span_hash, 10)
+                ));
+            }
+        }
+        out
+    }
+
+    /// Formats the minimal causal ancestry subgraph for `ringo trace-audit --why <span_id>`.
+    pub fn format_why_report(session_dir: &Path, target_span_id: &str) -> String {
+        let spans = Self::read_spans(&session_dir.join(SPANS_FILE));
+        let ancestry = Self::causal_ancestry(&spans, target_span_id);
+        if ancestry.is_empty() {
+            return format!(
+                "No span found with id '{target_span_id}' in {}\n",
+                session_dir.display()
+            );
+        }
+        let mut out = format!(
+            "Causal Ancestry for {target_span_id} ({} of {} spans) · {}\n",
+            ancestry.len(),
+            spans.len(),
+            session_dir.display()
+        );
+        for sp in &ancestry {
+            let parent = sp.parent_span_id.as_deref().unwrap_or("root");
+            let ev = if sp.evidence_refs.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", sp.evidence_refs.join(","))
+            };
+            out.push_str(&format!(
+                "  {} (parent={parent}) [{:?}] {} · {}{} · #{}\n",
+                sp.span_id,
+                sp.kind,
+                sp.turn_uid,
+                short(&sp.label, 76),
+                ev,
+                head(&sp.span_hash, 10)
+            ));
+        }
+        out
+    }
+}
+
+/// The first `n` characters of `s`: a hand-edited span may hold a short or non-ASCII hash.
+fn head(s: &str, n: usize) -> &str {
+    s.char_indices().nth(n).map_or(s, |(i, _)| &s[..i])
+}
+
 fn append(dir: &Path, entry: &impl Serialize) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(entry)?;
     bytes.push(b'\n');
@@ -476,6 +1294,294 @@ mod tests {
         assert!(view.contains("Thread trace & conversation coverage"));
         assert!(view.contains("1/1 recorded lane turns on this thread"));
         assert!(view.contains("manual_compact"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_writers_extend_one_chain_and_a_bad_line_never_panics_the_report() {
+        let dir = std::env::temp_dir().join(format!("ringo-chain-writers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let span = |c: &mut TraceChain, kind| {
+            c.record(
+                None,
+                "e1-#1",
+                0,
+                kind,
+                "ollama",
+                None,
+                "x",
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        // the local worker holds its chain for the whole turn while the shell appends through its own
+        let mut worker = TraceChain::open(&dir);
+        let mut shell = TraceChain::open(&dir);
+        span(&mut worker, SpanKind::TurnStart);
+        span(&mut shell, SpanKind::EpochBriefFingerprinted);
+        span(&mut worker, SpanKind::TurnEnd);
+        let (summary, spans) = TraceChain::audit(&dir);
+        assert!(summary.chain_intact, "{summary:?}");
+        let ids: Vec<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
+        assert_eq!(ids, ["sp:0001", "sp:0002", "sp:0003"]);
+
+        // a hand-edited hash and an unreadable line are reported as a broken chain, not a panic or a skipped line
+        let path = dir.join(SPANS_FILE);
+        let raw = fs::read_to_string(&path).unwrap();
+        let edited = raw.replacen(&spans[0].span_hash, "abc", 1) + "not json\n";
+        fs::write(&path, edited).unwrap();
+        let report = TraceChain::format_audit_report(&dir);
+        assert!(report.contains("BROKEN"), "{report}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trace_chain_verifies_sha256_lineage_and_detects_tampering() {
+        let dir = std::env::temp_dir().join(format!("ringo-chain-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut chain = TraceChain::open(&dir);
+        let s1 = chain
+            .record(
+                None,
+                "e1-#1",
+                10,
+                SpanKind::TurnStart,
+                "local",
+                Some("ringo-coder"),
+                "read big file",
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let _s2 = chain
+            .record(
+                Some(s1.span_id.clone()),
+                "e1-#1",
+                5,
+                SpanKind::IngressFold,
+                "local",
+                Some("ringo-coder"),
+                "folded big.rs",
+                vec!["ev:a1b2c3d4e5f6".into()],
+                None,
+                Some(12_000),
+                Some(1_200),
+                None,
+            )
+            .unwrap();
+
+        let (summary, spans) = TraceChain::audit(&dir);
+        assert!(summary.chain_intact);
+        assert_eq!(summary.total_spans, 2);
+        assert_eq!(summary.bytes_saved(), 10_800);
+        assert_eq!(spans[1].prev_hash, spans[0].span_hash);
+
+        // Tamper with a single character in spans.jsonl and verify detection.
+        let path = dir.join(SPANS_FILE);
+        let tampered = fs::read_to_string(&path).unwrap().replace("big.rs", "bad.rs");
+        fs::write(&path, tampered).unwrap();
+        let (bad, _) = TraceChain::audit(&dir);
+        assert!(!bad.chain_intact);
+        assert_eq!(bad.broken_at, Some(1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trace_chain_v2_merkle_provenance_reconciliation_causal_slice_and_training_gate() {
+        let dir = std::env::temp_dir().join(format!("ringo-chain-v2-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut chain = TraceChain::open(&dir);
+        let manifest = chain
+            .record_with_extras(
+                None,
+                "e1-#1",
+                0,
+                SpanKind::SessionManifest,
+                "local",
+                Some("ringo-coder"),
+                "manifest",
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                SpanExtras {
+                    provenance: Some(RuntimeProvenance {
+                        model_tag: "ringo-coder:latest".into(),
+                        model_digest: Some("sha256:aaa".into()),
+                        adapter_sha256: Some("sha256:bbb".into()),
+                        system_prompt_sha256: sha256_hex(b"sys"),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let fold = chain
+            .record_with_extras(
+                Some(manifest.span_id.clone()),
+                "e1-#1",
+                2,
+                SpanKind::IngressFold,
+                "local",
+                Some("ringo-coder"),
+                "folded src/lib.rs",
+                vec!["ev:deadbeef1234".into()],
+                None,
+                Some(8000),
+                Some(500),
+                None,
+                SpanExtras {
+                    features_activated: vec!["tier0_ingress_fold".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let call = chain
+            .record(
+                Some(manifest.span_id.clone()),
+                "e1-#1",
+                120,
+                SpanKind::ModelCall,
+                "local",
+                Some("ringo-coder"),
+                "round 1",
+                vec!["ev:deadbeef1234".into()],
+                None,
+                None,
+                None,
+                Some(SpanTokens {
+                    input: 400,
+                    cache_read: 600,
+                    output: 50,
+                    context: 1000,
+                    reasoning: Some(10),
+                    is_rollup: false,
+                    usage_known: Some(true),
+                }),
+            )
+            .unwrap();
+        let _end = chain
+            .record(
+                Some(manifest.span_id.clone()),
+                "e1-#1",
+                130,
+                SpanKind::TurnEnd,
+                "local",
+                Some("ringo-coder"),
+                "done",
+                Vec::new(),
+                None,
+                None,
+                None,
+                Some(SpanTokens {
+                    input: 400,
+                    cache_read: 600,
+                    output: 50,
+                    context: 1000,
+                    reasoning: None,
+                    is_rollup: true,
+                    usage_known: Some(true),
+                }),
+            )
+            .unwrap();
+
+        // Before adjudication: intact, reconciled, but NOT training_eligible.
+        let (s0, spans0) = TraceChain::audit(&dir);
+        assert!(s0.chain_intact);
+        assert!(s0.causal_dag_valid);
+        assert!(!s0.provenance_drift_detected);
+        assert!(s0.rollup_reconciled);
+        assert_eq!(s0.total_input_tokens, 400);
+        assert_eq!(s0.total_cache_read_tokens, 600);
+        assert_eq!(s0.total_output_tokens, 50);
+        assert_eq!(s0.total_reported_tokens_including_cache, 1050);
+        assert_eq!(s0.total_net_tokens_excluding_cache, 450);
+        assert_eq!(s0.feature_activations.get("tier0_ingress_fold"), Some(&1));
+        assert!(!s0.training_eligible);
+
+        // Merkle inclusion proof verifies for `call`, fails if mutated.
+        let mut proof = TraceChain::merkle_proof(&spans0, &call.span_id).unwrap();
+        assert!(proof.verified);
+        assert_eq!(proof.merkle_root, s0.merkle_root);
+        proof.span_hash = "0".repeat(64);
+        assert!(!TraceChain::verify_merkle_proof(&proof));
+
+        // Causal reverse-slice (`--why`) for `call` pulls in both `manifest` and `fold` via shared evidence_ref.
+        let why = TraceChain::causal_ancestry(&spans0, &call.span_id);
+        let why_ids: Vec<&str> = why.iter().map(|s| s.span_id.as_str()).collect();
+        assert!(why_ids.contains(&manifest.span_id.as_str()));
+        assert!(why_ids.contains(&fold.span_id.as_str()));
+        assert!(why_ids.contains(&call.span_id.as_str()));
+
+        // Mechanical adjudication Passed unlocks training_eligible.
+        let _adj = chain
+            .record_with_extras(
+                Some(call.span_id.clone()),
+                "e1-#1",
+                0,
+                SpanKind::Adjudication,
+                "harness",
+                None,
+                "oracle check passed",
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                SpanExtras {
+                    verdict: Some(AdjudicationVerdict::Passed),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (s1, _) = TraceChain::audit(&dir);
+        assert!(s1.training_eligible);
+
+        // Drift in model_digest or ConstraintViolation immediately revokes training_eligible.
+        let _drift = chain
+            .record_with_extras(
+                None,
+                "e1-#2",
+                0,
+                SpanKind::DriftCheck,
+                "local",
+                Some("ringo-coder"),
+                "post-check",
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                SpanExtras {
+                    provenance: Some(RuntimeProvenance {
+                        model_tag: "ringo-coder:latest".into(),
+                        model_digest: Some("sha256:DRIFTED".into()),
+                        adapter_sha256: Some("sha256:bbb".into()),
+                        system_prompt_sha256: sha256_hex(b"sys"),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (s2, _) = TraceChain::audit(&dir);
+        assert!(s2.provenance_drift_detected);
+        assert!(!s2.training_eligible);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

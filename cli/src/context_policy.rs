@@ -242,6 +242,36 @@ pub fn could_start_fresh(fills: u64, base: Option<u64>, cold: bool, price: Price
 pub const CLAUDE_TTL_S: u64 = 3600;
 /// Assumed prompt-cache lifetime of a Codex turn, in seconds (not documented by the provider).
 pub const CODEX_TTL_S: u64 = 1800;
+/// Assumed KV-cache lifetime of a local Ollama/llama.cpp slot, in seconds (default 5 min keep-alive).
+pub const LOCAL_TTL_S: u64 = 300;
+/// Safety ceiling (85% of context window) above which even an open edit-without-test transaction
+/// yields to compaction to avoid hard context overflow.
+pub const EDIT_TX_SAFETY_PERCENT: u64 = 85;
+
+/// Edit-transaction-aware wrapper around `decide()`: when `open_edit_tx` is true (the agent edited
+/// files without yet running a verifying test/build command), defers an adaptive `Fresh` verdict
+/// unless `fills` exceeds `EDIT_TX_SAFETY_PERCENT` (85%) of `window`.
+pub fn decide_with_edit_tx(s: &Signals, fallback_threshold: u64, window: u64, open_edit_tx: bool) -> Verdict {
+    let verdict = decide(s, fallback_threshold);
+    if open_edit_tx && verdict.action == Action::Fresh {
+        let ceiling = if window > 0 {
+            window.saturating_mul(EDIT_TX_SAFETY_PERCENT) / 100
+        } else {
+            fallback_threshold
+        };
+        if s.fills < ceiling {
+            return Verdict {
+                action: Action::Resume,
+                reason: format!(
+                    "guard: open edit transaction (deferring fresh below {} safety ceiling)",
+                    fmt_k(ceiling)
+                ),
+                saving: verdict.saving,
+            };
+        }
+    }
+    verdict
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signals {
@@ -898,6 +928,30 @@ mod tests {
             "{}",
             v.reason
         );
+    }
+
+    #[test]
+    fn edit_transaction_lock_defers_fresh_below_safety_ceiling_and_yields_above() {
+        let s = Signals {
+            fills: 140_000,
+            base: Some(20_000),
+            record: Some(5_000),
+            idle_s: Some(60),
+            ttl_s: CLAUDE_TTL_S,
+            price: TOKENS,
+            previous_ended_badly: false,
+            continuation: false,
+            fresh_last_turn: false,
+        };
+        // Without edit lock, adaptive decides Fresh.
+        assert_eq!(decide(&s, 160_000).action, Action::Fresh);
+        // With open edit transaction below 85% of 200k (170k), defers to Resume.
+        let deferred = decide_with_edit_tx(&s, 160_000, 200_000, true);
+        assert_eq!(deferred.action, Action::Resume);
+        assert!(deferred.reason.contains("open edit transaction"));
+        // Above 85% safety ceiling (175k >= 170k), yields to Fresh.
+        let over = Signals { fills: 175_000, ..s };
+        assert_eq!(decide_with_edit_tx(&over, 160_000, 200_000, true).action, Action::Fresh);
     }
 
     /// A revision 4 fresh start from ringo-bench 2026-12-09, priced for `price`.

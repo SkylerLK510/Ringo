@@ -35,5 +35,13 @@
     "adapter": "agy",
     "install": "curl -fsSL https://antigravity.google/cli/install.sh | bash      (Windows: irm https://antigravity.google/cli/install.ps1 | iex)",
     "read": true
+  },
+  {
+    "name": "ollama",
+    "company": "Local OpenAI-compatible Model (Ringo-coder / Ollama / MLX)",
+    "adapter": "local",
+    "program": "ollama",
+    "install": "ollama pull qwen2.5-coder:7b && ollama create ringo-coder -f scripts/ringo_coder/Modelfile.ringo-coder",
+    "read": true
   }
 ]

@@ -181,7 +181,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 fn cap_detection(agent: Agent) -> &'static str {
     match agent.spec().adapter {
         Adapter::Claude => "live",
-        Adapter::Codex | Adapter::Agy => "post_turn",
+        Adapter::Codex | Adapter::Agy | Adapter::Local => "post_turn",
         Adapter::Plain => "none",
     }
 }

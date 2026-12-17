@@ -180,8 +180,8 @@ pub fn agent_capability(
         (false, _) => "its own git worktree copy only".to_string(),
     };
     let usage = match spec.adapter {
-        // These report token counts on every call; the subscription has no per-call dollar amount.
-        Adapter::Claude | Adapter::Codex | Adapter::Agy => UsageCoverage::Partial,
+        // These report token counts on every call; the subscription or local server has no per-call dollar amount.
+        Adapter::Claude | Adapter::Codex | Adapter::Agy | Adapter::Local => UsageCoverage::Partial,
         // No token accounting in the protocol Ringo reads.
         Adapter::Plain => UsageCoverage::Unknown,
     };
@@ -327,6 +327,7 @@ fn adapter_name(adapter: Adapter) -> &'static str {
         Adapter::Codex => "codex",
         Adapter::Claude => "claude",
         Adapter::Agy => "agy",
+        Adapter::Local => "local",
         Adapter::Plain => "plain",
     }
 }

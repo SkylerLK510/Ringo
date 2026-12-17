@@ -7,6 +7,7 @@
 mod agy;
 mod claude;
 mod codex;
+mod local;
 #[cfg(test)]
 mod tests;
 mod trace;
@@ -518,6 +519,7 @@ impl Parser {
                     Style::Claude => "claude",
                     Style::Codex => "codex",
                     Style::Agy => "agy",
+                    Style::Local => "local",
                     _ => unreachable!("plain and trace streams are handled above"),
                 };
                 return self.fail(format!(
@@ -530,6 +532,7 @@ impl Parser {
             Style::Codex => self.codex(&event),
             Style::Claude => self.claude(&event),
             Style::Agy => self.agy(&event),
+            Style::Local => self.local(&event),
             _ => self.trace(&event),
         }
     }
@@ -584,7 +587,8 @@ impl Parser {
             Style::Codex if self.completed != 1 => Err(format!("{} turn/completed messages", self.completed)),
             Style::Claude if self.completed == 0 => Err("no result event".into()),
             Style::Agy if self.completed != 1 => Err("no result event".into()),
-            Style::Codex | Style::Claude | Style::Agy | Style::Plain if self.reply.trim().is_empty() => {
+            Style::Local if self.completed != 1 => Err("no done event".into()),
+            Style::Codex | Style::Claude | Style::Agy | Style::Local | Style::Plain if self.reply.trim().is_empty() => {
                 Err("no final reply".into())
             }
             _ => Ok(()),
