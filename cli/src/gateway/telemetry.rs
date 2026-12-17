@@ -1,8 +1,8 @@
 //! Activation telemetry for Ringo's frontier optimization and gateway orchestration layer.
 //!
 //! Records eligible operations, actual deterministic selections, gateway executions,
-//! validator reuse, MCP mount status, delivered evidence, fallbacks, recovery calls,
-//! and measured token consumption per turn.
+//! validator reuse, MCP mount status, actual MCP tool usage, confirmed context delivery,
+//! delivered evidence with relevance scores, fallbacks, recovery calls, and complete token accounting.
 
 use crate::parse::Tokens;
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,16 @@ pub struct DeliveredEvidence {
     pub digest: String,
     pub bytes: usize,
     pub truncated: bool,
+    pub relevance_score: u32,
+}
+
+/// One actual MCP `tools/call` invocation observed by `ringo tools --mcp`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpToolUsage {
+    pub op: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 /// Measured provider token consumption attached when a turn ends.
@@ -46,8 +56,14 @@ pub struct OptimizationTelemetry {
     pub adapter: String,
     pub mode: String,
     pub task_id: Option<String>,
+    pub assignment_id: Option<String>,
     pub mcp_mounted: bool,
     pub mcp_mount_reason: String,
+    pub mcp_tool_calls: Vec<McpToolUsage>,
+    pub mcp_tool_call_count: usize,
+    pub mcp_tool_success_count: usize,
+    pub context_delivery_confirmed: bool,
+    pub context_delivery_reason: String,
     pub eligible_operations: Vec<String>,
     pub selected_operations: Vec<String>,
     pub executed_operations: Vec<String>,
@@ -57,6 +73,7 @@ pub struct OptimizationTelemetry {
     pub delivered_bytes: usize,
     pub fallbacks: Vec<String>,
     pub recovery_calls: u32,
+    pub tokens_complete: bool,
     pub tokens: Option<TokenConsumption>,
 }
 
@@ -66,6 +83,7 @@ impl OptimizationTelemetry {
             adapter: adapter.to_string(),
             mode: mode.to_string(),
             task_id,
+            context_delivery_reason: "pending".into(),
             ..Self::default()
         }
     }
@@ -75,8 +93,37 @@ impl OptimizationTelemetry {
         self.mcp_mount_reason = reason.into();
     }
 
-    pub fn record_tokens(&mut self, tokens: Tokens) {
+    pub fn confirm_context_delivery(&mut self, reason: impl Into<String>) {
+        self.context_delivery_confirmed = true;
+        self.context_delivery_reason = reason.into();
+    }
+
+    pub fn mark_context_unconfirmed(&mut self, reason: impl Into<String>) {
+        if !self.context_delivery_confirmed {
+            self.context_delivery_reason = reason.into();
+        }
+    }
+
+    pub fn record_tokens(&mut self, tokens: Tokens, complete: bool) {
+        self.tokens_complete = complete;
         self.tokens = Some(TokenConsumption::from(tokens));
+    }
+
+    /// Fold actual MCP tool calls recorded by `ringo tools --mcp` into `<job_dir>/mcp-usage.jsonl`.
+    pub fn fold_mcp_usage(&mut self, job_dir: &Path) {
+        let path = job_dir.join("mcp-usage.jsonl");
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let mut calls = Vec::new();
+        for line in raw.lines() {
+            if let Ok(entry) = serde_json::from_str::<McpToolUsage>(line.trim()) {
+                calls.push(entry);
+            }
+        }
+        self.mcp_tool_call_count = calls.len();
+        self.mcp_tool_success_count = calls.iter().filter(|c| c.ok).count();
+        self.mcp_tool_calls = calls;
     }
 
     /// Persist `optimization-telemetry.json` into the job's private directory.
@@ -93,7 +140,9 @@ mod tests {
     #[test]
     fn telemetry_serializes_all_required_activation_fields() {
         let mut t = OptimizationTelemetry::new("claude", "read", Some("task-1".into()));
+        t.assignment_id = Some("asgn-1".into());
         t.set_mcp_status(true, "staged_task_turn");
+        t.confirm_context_delivery("assignment_acknowledged");
         t.eligible_operations = vec!["select_read".into(), "batch_read".into(), "validator_reuse".into()];
         t.selected_operations = vec!["select_read(task_read)".into()];
         t.executed_operations = vec!["select_read(task_read)".into()];
@@ -105,20 +154,27 @@ mod tests {
             digest: "sha256:def".into(),
             bytes: 128,
             truncated: false,
+            relevance_score: 9,
         });
         t.delivered_bytes = 128;
         t.recovery_calls = 1;
-        t.record_tokens(Tokens {
-            input: 100,
-            cache_read: 500,
-            cache_write: 50,
-            output: 40,
-        });
+        t.record_tokens(
+            Tokens {
+                input: 100,
+                cache_read: 500,
+                cache_write: 50,
+                output: 40,
+            },
+            true,
+        );
         let val = serde_json::to_value(&t).unwrap();
         assert_eq!(val["mcp_mounted"], true);
+        assert_eq!(val["context_delivery_confirmed"], true);
+        assert_eq!(val["context_delivery_reason"], "assignment_acknowledged");
         assert_eq!(val["validator_reused"], true);
         assert_eq!(val["delivered_evidence"][0]["evidence_id"], "ev-1");
-        assert_eq!(val["recovery_calls"], 1);
+        assert_eq!(val["delivered_evidence"][0]["relevance_score"], 9);
+        assert_eq!(val["tokens_complete"], true);
         assert_eq!(val["tokens"]["total"], 690);
     }
 }

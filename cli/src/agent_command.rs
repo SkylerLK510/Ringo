@@ -137,14 +137,33 @@ impl Session {
                     cmd.args(["-c", "mcp_servers.ringo_ctx.default_tools_approval_mode=\"approve\""]);
                 }
                 if mount_tools_mcp {
-                    let tools_args = vec![
+                    let bound_task = self.jobs[id - 1]
+                        .task_assignment
+                        .as_ref()
+                        .map(|a| a.manifest.task_id.clone())
+                        .or_else(|| self.selected_task.clone());
+                    let bound_asgn = self.jobs[id - 1]
+                        .task_assignment
+                        .as_ref()
+                        .map(|a| a.manifest.assignment_id.clone());
+                    let mut tools_args = vec![
                         "tools".to_string(),
                         "--mcp".to_string(),
                         "--repo".to_string(),
                         self.repo.to_string_lossy().into_owned(),
                         "--state".to_string(),
                         self.root.to_string_lossy().into_owned(),
+                        "--usage-log".to_string(),
+                        dir.join("mcp-usage.jsonl").to_string_lossy().into_owned(),
                     ];
+                    if let Some(ref tid) = bound_task {
+                        tools_args.push("--task".to_string());
+                        tools_args.push(tid.clone());
+                    }
+                    if let Some(ref aid) = bound_asgn {
+                        tools_args.push("--assignment".to_string());
+                        tools_args.push(aid.clone());
+                    }
                     cmd.args([
                         "-c",
                         &format!("mcp_servers.ringo_tools.command={}", serde_json::json!(self.asker)),
@@ -155,6 +174,7 @@ impl Session {
                     ]);
                     cmd.args(["-c", "mcp_servers.ringo_tools.default_tools_approval_mode=\"approve\""]);
                     if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
+                        t.assignment_id = bound_asgn;
                         t.set_mcp_status(true, "staged_task_turn");
                     }
                 } else if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
@@ -447,14 +467,33 @@ impl Session {
                     allowed.push("mcp__ringo_ctx__ringo_ledger_read".into());
                 }
                 if mount_tools_mcp {
-                    let tools_args = vec![
+                    let bound_task = self.jobs[id - 1]
+                        .task_assignment
+                        .as_ref()
+                        .map(|a| a.manifest.task_id.clone())
+                        .or_else(|| self.selected_task.clone());
+                    let bound_asgn = self.jobs[id - 1]
+                        .task_assignment
+                        .as_ref()
+                        .map(|a| a.manifest.assignment_id.clone());
+                    let mut tools_args = vec![
                         "tools".to_string(),
                         "--mcp".to_string(),
                         "--repo".to_string(),
                         self.repo.to_string_lossy().into_owned(),
                         "--state".to_string(),
                         self.root.to_string_lossy().into_owned(),
+                        "--usage-log".to_string(),
+                        dir.join("mcp-usage.jsonl").to_string_lossy().into_owned(),
                     ];
+                    if let Some(ref tid) = bound_task {
+                        tools_args.push("--task".to_string());
+                        tools_args.push(tid.clone());
+                    }
+                    if let Some(ref aid) = bound_asgn {
+                        tools_args.push("--assignment".to_string());
+                        tools_args.push(aid.clone());
+                    }
                     mcp_servers.insert(
                         "ringo_tools".into(),
                         serde_json::json!({"command": self.asker, "args": tools_args}),
@@ -462,6 +501,7 @@ impl Session {
                     allowed.push("mcp__ringo_tools__select_read".into());
                     allowed.push("mcp__ringo_tools__batch_read".into());
                     if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
+                        t.assignment_id = bound_asgn;
                         t.set_mcp_status(true, "staged_task_turn");
                     }
                 } else if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {

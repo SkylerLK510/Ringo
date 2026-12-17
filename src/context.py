@@ -31,9 +31,11 @@ COMPACT_THRESHOLD = 48_000  # changed-file bytes above which default review cont
 WINDOW = 15           # lines of context above and below each match in a windowed file
 LISTED = 200          # manifest lines per list before it summarizes the rest
 CHANGED_WINDOW = 25   # lines above and below each changed line in a windowed changed file (to be tuned by measurement)
-DEP_REF_WINDOW = 3    # lines above and below each changed line scanned for intra-file referenced identifiers
-DEP_MAX_LINES = 40    # maximum lines included per referenced intra-file definition in compact mode
-DEP_MAX_DEFS = 12     # maximum referenced intra-file definitions included per file in compact mode
+DEP_REF_WINDOW = 3        # lines above and below each changed line scanned for intra-file referenced identifiers
+DEP_MAX_LINES = 40        # initial line target per referenced intra-file definition in compact mode
+DEP_EXPAND_MAX_LINES = 120  # auto-expanded line cap per referenced definition before escalating to whole file
+DEP_MAX_DEFS = 12         # maximum referenced intra-file definitions included per file before escalating to whole file
+DEP_MAX_HOPS = 3          # maximum transitive intra-file dependency hops in compact mode
 REFILL_STEPS = (60, 150)  # auto mode re-widens windowed changed files through these, then to the whole file
 LONG_LINE = 1000      # in windowed mode a longer line is cut to this many characters
 OUTLINE_LISTED = 200  # outline lines of one windowed changed file before it summarizes the rest
@@ -606,10 +608,15 @@ def changed_windows(path, rows, points, width, include_deps=False):
     """(block text after the label, shown spans 'a-b') of a large changed file: windows of +-width lines around each
     changed line, optional referenced intra-file definitions (compact mode), and the outline of the definitions
     outside them. rows are the file's lines, long ones already cut."""
+    body, spans, _ = _changed_windows_resolved(path, rows, points, width, include_deps)
+    return body, spans
+
+
+def _changed_windows_resolved(path, rows, points, width, include_deps=False):
     count = len(rows)
     clamped = {min(max(n, 1), count) for n in points}
     base_spans = spans_around(count, clamped, width)
-    deps = intra_file_dependency_spans(path, rows, clamped, base_spans) if include_deps else []
+    deps, needs_whole = resolve_intra_file_dependencies(path, rows, clamped, base_spans) if include_deps else ([], False)
     if deps:
         spans = merge_spans([*base_spans, *deps])
         head = (f'(windowed: {count} lines at head; shown: \u00b1{width} lines around each change, '
@@ -620,14 +627,14 @@ def changed_windows(path, rows, points, width, include_deps=False):
         head = (f'(windowed: {count} lines at head; shown: \u00b1{width} lines around each change and the outline below; '
                 'other lines are unchanged since the merge base)\n')
     return (head + ''.join(span_text(rows, a, b) for a, b in spans) + outline(rows, spans, path.endswith('.py')),
-            [f'{a}-{b}' for a, b in spans])
+            [f'{a}-{b}' for a, b in spans], needs_whole)
 
 
 def _ident_tokens(line):
     return {m for m in IDENT_RE.findall(line) if len(m) >= 3 and m not in COMMON and not re.fullmatch(r'_+', m)}
 
 
-def _definition_span(rows, line_no, python):
+def _definition_span(rows, line_no, python, max_lines=DEP_EXPAND_MAX_LINES):
     count = len(rows)
     row = rows[line_no - 1]
     start = line_no
@@ -639,17 +646,28 @@ def _definition_span(rows, line_no, python):
             start -= 1
         else:
             break
-    limit = min(count, line_no + DEP_MAX_LINES - 1)
+    limit = min(count, line_no + max_lines - 1)
+    truncated = False
     if python:
         base_indent = len(row) - len(row.lstrip(' \t'))
         last_nonblank = line_no
+        closed = False
         for j in range(line_no + 1, limit + 1):
             r = rows[j - 1]
             if r.strip(' \t') == '':
                 continue
             if len(r) - len(r.lstrip(' \t')) <= base_indent:
+                closed = True
                 break
             last_nonblank = j
+        if not closed and limit < count:
+            for j in range(limit + 1, count + 1):
+                r = rows[j - 1]
+                if r.strip(' \t') == '':
+                    continue
+                if len(r) - len(r.lstrip(' \t')) > base_indent:
+                    truncated = True
+                break
         end = last_nonblank
     elif '{' in row:
         depth = row.count('{') - row.count('}')
@@ -660,6 +678,8 @@ def _definition_span(rows, line_no, python):
                 end = j
                 if depth <= 0:
                     break
+            if depth > 0:
+                truncated = True
     elif line_no < limit and ';' not in row and '{' in rows[line_no]:
         depth = rows[line_no].count('{') - rows[line_no].count('}')
         end = line_no + 1
@@ -669,37 +689,57 @@ def _definition_span(rows, line_no, python):
                 end = j
                 if depth <= 0:
                     break
+            if depth > 0:
+                truncated = True
     else:
         end = line_no
-    return [start, end]
+    return [start, end], truncated
+
+
+def resolve_intra_file_dependencies(path, rows, points, base_spans):
+    """Transitive intra-file referenced definitions (up to DEP_MAX_HOPS) plus whether any referenced definition
+    was truncated or exceeded DEP_MAX_DEFS so the caller can auto-expand to the whole file."""
+    count = len(rows)
+    if count == 0 or not points:
+        return [], False
+    inside = set()
+    for a, b in base_spans:
+        inside.update(range(a, b + 1))
+    frontier = set()
+    for p in points:
+        for k in range(max(1, p - DEP_REF_WINDOW), min(count, p + DEP_REF_WINDOW) + 1):
+            frontier.update(_ident_tokens(rows[k - 1]))
+    if not frontier:
+        return [], False
+    python = path.endswith('.py')
+    dep_spans = []
+    seen_refs = set()
+    for _ in range(DEP_MAX_HOPS):
+        if not frontier:
+            break
+        next_refs = set()
+        for i in range(1, count + 1):
+            if i in inside:
+                continue
+            if text_symbols([], [rows[i - 1]]) & frontier:
+                if len(dep_spans) >= DEP_MAX_DEFS:
+                    return dep_spans, True
+                span, truncated = _definition_span(rows, i, python, DEP_EXPAND_MAX_LINES)
+                if truncated:
+                    return dep_spans, True
+                a, b = span
+                dep_spans.append([a, b])
+                inside.update(range(a, b + 1))
+                for k in range(a, b + 1):
+                    next_refs.update(_ident_tokens(rows[k - 1]))
+        seen_refs |= frontier
+        frontier = next_refs - seen_refs
+    return dep_spans, False
 
 
 def intra_file_dependency_spans(path, rows, points, base_spans):
     """Referenced unchanged definitions elsewhere in the same large changed file (compact mode)."""
-    count = len(rows)
-    if count == 0 or not points:
-        return []
-    inside = set()
-    for a, b in base_spans:
-        inside.update(range(a, b + 1))
-    refs = set()
-    for p in points:
-        for k in range(max(1, p - DEP_REF_WINDOW), min(count, p + DEP_REF_WINDOW) + 1):
-            refs.update(_ident_tokens(rows[k - 1]))
-    if not refs:
-        return []
-    python = path.endswith('.py')
-    dep_spans = []
-    for i in range(1, count + 1):
-        if i in inside:
-            continue
-        if text_symbols([], [rows[i - 1]]) & refs:
-            a, b = _definition_span(rows, i, python)
-            dep_spans.append([a, b])
-            inside.update(range(a, b + 1))
-            if len(dep_spans) >= DEP_MAX_DEFS:
-                break
-    return dep_spans
+    return resolve_intra_file_dependencies(path, rows, points, base_spans)[0]
 
 
 def changed_files_bytes(repo, base, head):
@@ -980,7 +1020,7 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
             entry = {'path': path, 'text': text, 'rows': [cut_line(r) for r in raw],
                      'points': points[pair_of[path]], 'index': len(parts), 'whole': False, 'units': None, 'long': [],
                      'clipped': [], 'cut': frozenset(n for n, r in enumerate(raw, 1) if len(r) > LONG_LINE),
-                     'include_deps': compact}
+                     'include_deps': compact, 'auto_expanded': False}
             if structured and path.endswith('.py'):
                 # a deletion's line above, past blank lines (git may put the deleted lines after a blank one)
                 above = {next((k for k in range(min(n, len(raw)), 0, -1) if raw[k - 1].strip(' \t\x0c')), n)
@@ -1052,6 +1092,8 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
                     f'Decode each {DIFF_ESCAPE.strip()} line from base64, including its original line ending.']
                    if diff_escaped else []),
                  *(['Changed files sent as windows:', *listing(wnotes),
+                    *(['Changed files auto-expanded to whole file (missing or truncated intra-file dependencies):',
+                       *listing([w['path'] for w in wfiles if w.get('auto_expanded')])] if any(w.get('auto_expanded') for w in wfiles) else []),
                     'Generated or lock files shown as a stat line (file block and diff):', *listing(cut_notes),
                     'Generated or lock files whose diff was kept:', *listing(kept_notes)] if windowed else []),
                  *([f'Enclosing units over {UNIT_LINES} lines, windowed instead of whole:',
@@ -1147,13 +1189,16 @@ def wide(entry, width):
     """Set a windowed changed file's block, spans and width: windows of +-width lines around its changes. A block
     that is not smaller in bytes than the whole file (a new file, or windows covering nearly all of it, with their
     line numbers and outline) is the whole file instead: windowing never sends more than full mode does."""
+    needs_whole = False
     if entry.get('units') is not None:
         body, entry['spans'], entry['long'], entry['clipped'] = structured_windows(
             entry['rows'], entry['points'], width, entry['units'], entry['cut'])
     else:
-        body, entry['spans'] = changed_windows(
+        body, entry['spans'], needs_whole = _changed_windows_resolved(
             entry['path'], entry['rows'], entry['points'], width, include_deps=bool(entry.get('include_deps')))
     block, entry['width'] = f"=== {entry['path']} (after the change) ===\n{body}", width
-    if len(block.encode()) >= len(whole_block(entry).encode()):
+    if needs_whole:
+        block, entry['whole'], entry['auto_expanded'] = whole_block(entry), True, True
+    elif len(block.encode()) >= len(whole_block(entry).encode()):
         block, entry['whole'] = whole_block(entry), True
     entry['block'] = block

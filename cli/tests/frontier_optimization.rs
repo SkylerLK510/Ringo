@@ -113,6 +113,14 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-claude-1
         "staged task turn must mount ringo_tools: {args1}"
     );
     assert!(
+        args1.contains("--task") && args1.contains(&task.id),
+        "ringo_tools MCP must be bound to the authorized task: {args1}"
+    );
+    assert!(
+        args1.contains("--assignment") && args1.contains("--usage-log"),
+        "ringo_tools MCP must be bound to the assignment and usage log: {args1}"
+    );
+    assert!(
         args1.contains("--strict-mcp-config"),
         "must keep strict MCP isolation: {args1}"
     );
@@ -138,6 +146,9 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-claude-1
         .as_ref()
         .expect("telemetry on j1");
     assert!(t1.mcp_mounted);
+    assert!(t1.assignment_id.is_some());
+    assert!(t1.context_delivery_confirmed);
+    assert!(t1.tokens_complete);
     assert!(!t1.validator_reused);
     assert!(t1.executed_operations.contains(&"select_read(task_read)".to_string()));
     assert_eq!(t1.tokens.as_ref().map(|tk| tk.total), Some(600));
@@ -300,6 +311,47 @@ printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"ok",
         .expect("telemetry on agy");
     assert!(!t1.mcp_mounted);
     assert_eq!(t1.mcp_mount_reason, "read_only_agy_host_orchestrated");
+    assert!(t1.context_delivery_confirmed);
+    assert!(t1.tokens_complete);
     assert!(t1.executed_operations.contains(&"select_read(task_read)".to_string()));
     assert_eq!(t1.tokens.as_ref().map(|tk| tk.total), Some(115));
+}
+
+#[test]
+fn failed_turn_leaves_context_delivery_unconfirmed_and_marks_tokens_incomplete() {
+    let tmp = TestDir::new("fail");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("bin");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+
+    // Fake claude exits immediately with error before reading input or reporting tokens.
+    let fake_claude = write_fake_agent(&bin, "claude", "#!/bin/sh\necho 'auth error' >&2\nexit 1\n");
+    let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
+    session.mode = Mode::Read;
+    let claude = Agent::from_name("claude").unwrap();
+    session.programs.insert(claude, fake_claude);
+
+    let task = session
+        .task_store()
+        .unwrap()
+        .create("req-fail-1", "Confirm unacknowledged delivery on crash")
+        .unwrap();
+    session.select_task(&task.id).unwrap();
+
+    let j1 = session.launch_agent(claude, false, "inspect task").unwrap();
+    wait_for_job(&mut session, j1);
+    assert!(matches!(session.job(j1).unwrap().status, Status::Failed(_)));
+    let t1 = session
+        .job(j1)
+        .unwrap()
+        .optimization_telemetry
+        .as_ref()
+        .expect("telemetry on failed turn");
+    assert!(!t1.context_delivery_confirmed);
+    assert_eq!(t1.context_delivery_reason, "failed_before_delivery");
+    assert!(!t1.tokens_complete);
 }

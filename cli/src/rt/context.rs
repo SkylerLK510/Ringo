@@ -35,10 +35,14 @@ pub const LISTED: usize = 200;
 pub const CHANGED_WINDOW: i64 = 25;
 /// Lines above and below each changed line scanned for intra-file referenced identifiers.
 pub const DEP_REF_WINDOW: i64 = 3;
-/// Maximum lines included per referenced intra-file definition in compact mode.
+/// Initial line target per referenced intra-file definition in compact mode.
 pub const DEP_MAX_LINES: i64 = 40;
-/// Maximum referenced intra-file definitions included per file in compact mode.
+/// Auto-expanded line cap per referenced definition before escalating to whole file.
+pub const DEP_EXPAND_MAX_LINES: i64 = 120;
+/// Maximum referenced intra-file definitions included per file before escalating to whole file.
 pub const DEP_MAX_DEFS: usize = 12;
+/// Maximum transitive intra-file dependency hops in compact mode.
+pub const DEP_MAX_HOPS: usize = 3;
 /// Auto mode re-widens windowed changed files through these, then to the whole file.
 pub const REFILL_STEPS: [i64; 2] = [60, 150];
 /// In windowed mode a longer line is cut to this many characters.
@@ -1647,13 +1651,24 @@ pub fn changed_windows_with_deps(
     width: i64,
     include_deps: bool,
 ) -> (String, Vec<String>) {
+    let (body, spans, _) = changed_windows_resolved(path, rows, points, width, include_deps);
+    (body, spans)
+}
+
+fn changed_windows_resolved(
+    path: &str,
+    rows: &[String],
+    points: &BTreeSet<u64>,
+    width: i64,
+    include_deps: bool,
+) -> (String, Vec<String>, bool) {
     let count = rows.len() as i64;
     let clamped: BTreeSet<u64> = points.iter().map(|&n| n.max(1).min(count as u64)).collect();
     let base_spans = spans_around(count, &clamped, width);
-    let deps = if include_deps {
-        intra_file_dependency_spans(path, rows, &clamped, &base_spans)
+    let (deps, needs_whole) = if include_deps {
+        resolve_intra_file_dependencies(path, rows, &clamped, &base_spans)
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
     let (spans, mut text) = if !deps.is_empty() {
         let mut combined = base_spans;
@@ -1674,7 +1689,11 @@ pub fn changed_windows_with_deps(
         text.push_str(&span_text(rows, a, b));
     }
     text.push_str(&outline(rows, &spans, path.ends_with(".py")));
-    (text, spans.iter().map(|(a, b)| format!("{a}-{b}")).collect())
+    (
+        text,
+        spans.iter().map(|(a, b)| format!("{a}-{b}")).collect(),
+        needs_whole,
+    )
 }
 
 fn ident_tokens(line: &str) -> BTreeSet<String> {
@@ -1686,7 +1705,7 @@ fn ident_tokens(line: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn definition_span(rows: &[String], line_no: i64, python: bool) -> (i64, i64) {
+fn definition_span(rows: &[String], line_no: i64, python: bool, max_lines: i64) -> ((i64, i64), bool) {
     let count = rows.len() as i64;
     let row = &rows[(line_no - 1) as usize];
     let mut start = line_no;
@@ -1701,10 +1720,12 @@ fn definition_span(rows: &[String], line_no: i64, python: bool) -> (i64, i64) {
             break;
         }
     }
-    let limit = count.min(line_no + DEP_MAX_LINES - 1);
+    let limit = count.min(line_no + max_lines - 1);
+    let mut truncated = false;
     let end = if python {
         let base_indent = row.len() - row.trim_start_matches([' ', '\t']).len();
         let mut last_nonblank = line_no;
+        let mut closed = false;
         for j in (line_no + 1)..=limit {
             let r = &rows[(j - 1) as usize];
             if r.trim_matches([' ', '\t']).is_empty() {
@@ -1712,9 +1733,23 @@ fn definition_span(rows: &[String], line_no: i64, python: bool) -> (i64, i64) {
             }
             let indent = r.len() - r.trim_start_matches([' ', '\t']).len();
             if indent <= base_indent {
+                closed = true;
                 break;
             }
             last_nonblank = j;
+        }
+        if !closed && limit < count {
+            for j in (limit + 1)..=count {
+                let r = &rows[(j - 1) as usize];
+                if r.trim_matches([' ', '\t']).is_empty() {
+                    continue;
+                }
+                let indent = r.len() - r.trim_start_matches([' ', '\t']).len();
+                if indent > base_indent {
+                    truncated = true;
+                }
+                break;
+            }
         }
         last_nonblank
     } else if row.contains('{') {
@@ -1730,6 +1765,9 @@ fn definition_span(rows: &[String], line_no: i64, python: bool) -> (i64, i64) {
                 if depth <= 0 {
                     break;
                 }
+            }
+            if depth > 0 {
+                truncated = true;
             }
         }
         end
@@ -1748,24 +1786,28 @@ fn definition_span(rows: &[String], line_no: i64, python: bool) -> (i64, i64) {
                     break;
                 }
             }
+            if depth > 0 {
+                truncated = true;
+            }
         }
         end
     } else {
         line_no
     };
-    (start, end)
+    ((start, end), truncated)
 }
 
-/// Referenced unchanged definitions elsewhere in the same large changed file (compact mode).
-pub fn intra_file_dependency_spans(
+/// Transitive intra-file referenced definitions (up to DEP_MAX_HOPS) plus whether any referenced definition
+/// was truncated or exceeded DEP_MAX_DEFS so the caller can auto-expand to the whole file.
+pub fn resolve_intra_file_dependencies(
     path: &str,
     rows: &[String],
     points: &BTreeSet<u64>,
     base_spans: &[(i64, i64)],
-) -> Vec<(i64, i64)> {
+) -> (Vec<(i64, i64)>, bool) {
     let count = rows.len() as i64;
     if count == 0 || points.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let mut inside = vec![false; rows.len() + 1];
     for &(a, b) in base_spans {
@@ -1775,37 +1817,60 @@ pub fn intra_file_dependency_spans(
             }
         }
     }
-    let mut refs = BTreeSet::new();
+    let mut frontier = BTreeSet::new();
     for &p in points {
         let p = p as i64;
         for k in 1.max(p - DEP_REF_WINDOW)..=count.min(p + DEP_REF_WINDOW) {
-            refs.extend(ident_tokens(&rows[(k - 1) as usize]));
+            frontier.extend(ident_tokens(&rows[(k - 1) as usize]));
         }
     }
-    if refs.is_empty() {
-        return Vec::new();
+    if frontier.is_empty() {
+        return (Vec::new(), false);
     }
     let python = path.ends_with(".py");
     let mut dep_spans = Vec::new();
-    for i in 1..=count {
-        if inside[i as usize] {
-            continue;
+    let mut seen_refs = BTreeSet::new();
+    for _ in 0..DEP_MAX_HOPS {
+        if frontier.is_empty() {
+            break;
         }
-        let defined = text_symbols(&[], std::slice::from_ref(&rows[(i - 1) as usize]));
-        if defined.iter().any(|name| refs.contains(name)) {
-            let (a, b) = definition_span(rows, i, python);
-            dep_spans.push((a, b));
-            for k in a..=b {
-                if let Some(slot) = inside.get_mut(k as usize) {
-                    *slot = true;
+        let mut next_refs = BTreeSet::new();
+        for i in 1..=count {
+            if inside[i as usize] {
+                continue;
+            }
+            let defined = text_symbols(&[], std::slice::from_ref(&rows[(i - 1) as usize]));
+            if defined.iter().any(|name| frontier.contains(name)) {
+                if dep_spans.len() >= DEP_MAX_DEFS {
+                    return (dep_spans, true);
+                }
+                let ((a, b), truncated) = definition_span(rows, i, python, DEP_EXPAND_MAX_LINES);
+                if truncated {
+                    return (dep_spans, true);
+                }
+                dep_spans.push((a, b));
+                for k in a..=b {
+                    if let Some(slot) = inside.get_mut(k as usize) {
+                        *slot = true;
+                    }
+                    next_refs.extend(ident_tokens(&rows[(k - 1) as usize]));
                 }
             }
-            if dep_spans.len() >= DEP_MAX_DEFS {
-                break;
-            }
         }
+        seen_refs.extend(frontier.into_iter());
+        frontier = next_refs.difference(&seen_refs).cloned().collect();
     }
-    dep_spans
+    (dep_spans, false)
+}
+
+/// Referenced unchanged definitions elsewhere in the same large changed file (compact mode).
+pub fn intra_file_dependency_spans(
+    path: &str,
+    rows: &[String],
+    points: &BTreeSet<u64>,
+    base_spans: &[(i64, i64)],
+) -> Vec<(i64, i64)> {
+    resolve_intra_file_dependencies(path, rows, points, base_spans).0
 }
 
 /// Total blob bytes of changed files at head (read-only, offline).
@@ -2046,6 +2111,8 @@ struct Wide {
     cut: BTreeSet<i64>,
     /// compact mode: include referenced intra-file definitions outside the changed windows
     include_deps: bool,
+    /// compact mode: escalated to whole file because referenced definitions were truncated or exceeded caps
+    auto_expanded: bool,
 }
 
 fn whole_block(entry: &Wide) -> String {
@@ -2056,6 +2123,7 @@ fn whole_block(entry: &Wide) -> String {
 /// not smaller in bytes than the whole file (a new file, or windows covering nearly all of it, with their line
 /// numbers and outline) is the whole file instead: windowing never sends more than full mode does.
 fn wide(entry: &mut Wide, width: i64) {
+    let mut needs_whole = false;
     let (body, spans) = match &entry.units {
         Some(units) => {
             let (body, spans, long, clipped) = structured_windows(&entry.rows, &entry.points, width, units, &entry.cut);
@@ -2063,13 +2131,22 @@ fn wide(entry: &mut Wide, width: i64) {
             entry.clipped = clipped;
             (body, spans)
         }
-        None => changed_windows_with_deps(&entry.path, &entry.rows, &entry.points, width, entry.include_deps),
+        None => {
+            let (body, spans, escalated) =
+                changed_windows_resolved(&entry.path, &entry.rows, &entry.points, width, entry.include_deps);
+            needs_whole = escalated;
+            (body, spans)
+        }
     };
     let block = format!("=== {} (after the change) ===\n{body}", entry.path);
     entry.spans = spans;
     entry.width = width;
     let whole = whole_block(entry);
-    if block.len() >= whole.len() {
+    if needs_whole {
+        entry.block = whole;
+        entry.whole = true;
+        entry.auto_expanded = true;
+    } else if block.len() >= whole.len() {
         entry.block = whole;
         entry.whole = true;
     } else {
@@ -2387,6 +2464,7 @@ fn _build(
                     clipped: Vec::new(),
                     cut,
                     include_deps: compact,
+                    auto_expanded: false,
                 };
                 wide(&mut entry, window);
                 let block = entry.block.clone();
@@ -2539,6 +2617,18 @@ fn _build(
                 .collect();
             lines.push("Changed files sent as windows:".to_string());
             lines.extend(listing(&wnotes));
+            let expanded: Vec<String> = wfiles
+                .iter()
+                .filter(|w| w.auto_expanded)
+                .map(|w| w.path.clone())
+                .collect();
+            if !expanded.is_empty() {
+                lines.push(
+                    "Changed files auto-expanded to whole file (missing or truncated intra-file dependencies):"
+                        .to_string(),
+                );
+                lines.extend(listing(&expanded));
+            }
             lines.push("Generated or lock files shown as a stat line (file block and diff):".to_string());
             lines.extend(listing(&cut_notes));
             lines.push("Generated or lock files whose diff was kept:".to_string());

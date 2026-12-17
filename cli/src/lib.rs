@@ -3799,6 +3799,7 @@ impl Session {
                         &task,
                         name,
                         self.mode.name(),
+                        prompt,
                         prior_val.as_deref(),
                     );
                     if let Some(v) = orch.updated_validator {
@@ -3826,6 +3827,7 @@ impl Session {
                         &task,
                         name,
                         self.mode.name(),
+                        prompt,
                         prior_val.as_deref(),
                     );
                     if let Some(v) = orch.updated_validator {
@@ -4840,8 +4842,21 @@ impl Session {
                 record["decision_id"] = seen.id.as_str().into(); // the Resume or Fresh decision this turn began with
             }
             if let Some(t) = job.optimization_telemetry.as_mut() {
+                t.fold_mcp_usage(&job.dir);
+                if !t.context_delivery_confirmed {
+                    let observed = status == Status::Done
+                        && (job.calls > 0 || used.total() > 0 || !job.steps.is_empty() || !reply.trim().is_empty());
+                    if observed {
+                        t.confirm_context_delivery("provider_activity_observed");
+                    } else {
+                        t.mark_context_unconfirmed("failed_before_delivery");
+                    }
+                }
+                let complete = job.counted && !unknown && job.uncounted == 0;
                 if !unknown {
-                    t.record_tokens(used);
+                    t.record_tokens(used, complete);
+                } else {
+                    t.tokens_complete = false;
                 }
                 if let Ok(val) = serde_json::to_value(&*t) {
                     record["optimization_telemetry"] = val;
@@ -4850,8 +4865,21 @@ impl Session {
             }
             usage_row = Some(append_row(&self.root.join("usage.jsonl"), &record));
         } else if let Some(t) = job.optimization_telemetry.as_mut() {
+            t.fold_mcp_usage(&job.dir);
+            if !t.context_delivery_confirmed {
+                let observed = status == Status::Done
+                    && (job.calls > 0 || used.total() > 0 || !job.steps.is_empty() || !reply.trim().is_empty());
+                if observed {
+                    t.confirm_context_delivery("provider_activity_observed");
+                } else {
+                    t.mark_context_unconfirmed("failed_before_delivery");
+                }
+            }
+            let complete = job.counted && !unknown && job.uncounted == 0;
             if !unknown && (job.counted || used.total() > 0) {
-                t.record_tokens(used);
+                t.record_tokens(used, complete);
+            } else {
+                t.tokens_complete = false;
             }
             let _ = t.write_to_job_dir(&job.dir);
         }
@@ -5447,8 +5475,15 @@ impl Session {
             // no other task's cursor on it survives.
             Ok(()) if refreshing => {
                 self.compacted_threads.remove(&(agent, thread));
+                if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
+                    t.confirm_context_delivery("assignment_acknowledged");
+                }
             }
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
+                    t.confirm_context_delivery("assignment_acknowledged");
+                }
+            }
             Err(why) => {
                 // Do not retry every event in this turn: the durable cursor is authoritative and unadvanced. The next
                 // assignment preparation will repeat the still-pending state.

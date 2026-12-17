@@ -901,6 +901,50 @@ class CompactDependencyTest(unittest.TestCase):
         self.assertEqual((mode, reason), ('compact', 'threshold'))
         self.assertGreater(size, context.COMPACT_THRESHOLD)
 
+    def test_compact_retains_multi_hop_dependencies_and_auto_expands_on_truncation(self):
+        repo = Path(self.tmp.name) / 'hop-repo'
+        repo.mkdir()
+        git(repo, 'init', '-q')
+        # Multi-hop chain: calculate -> apply_tier -> base_multiplier -> SCALE_FACTOR
+        header = (
+            'SCALE_FACTOR = 100\n\n'
+            'def base_multiplier():\n'
+            '    return SCALE_FACTOR * 2\n\n'
+            'def apply_tier(tier):\n'
+            '    return base_multiplier() + (10 if tier == "pro" else 0)\n\n'
+        )
+        padding = ''.join(f'def pad_fn_{i}(x):\n    return x + {i}\n\n' for i in range(600))
+        footer_old = 'def calculate(x, tier):\n    return x * apply_tier(tier)\n'
+        footer_new = 'def calculate(x, tier):\n    return x * apply_tier(tier) / SCALE_FACTOR\n'
+        (repo / 'chain.py').write_text(header + padding + footer_old)
+        git(repo, 'add', '-A')
+        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base')
+        base = git(repo, 'rev-parse', 'HEAD').strip()
+        (repo / 'chain.py').write_text(header + padding + footer_new)
+        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qam', 'head')
+        head = git(repo, 'rev-parse', 'HEAD').strip()
+
+        m = context.build(repo, base, head, mode='compact')
+        body = section(m, 'chain.py (after the change)').split('--- outline ---')[0]
+        self.assertIn('SCALE_FACTOR = 100', body)
+        self.assertIn('def base_multiplier():', body)
+        self.assertIn('def apply_tier(tier):', body)
+
+        # Now add an oversized (> DEP_EXPAND_MAX_LINES) referenced definition: compact must auto-expand to whole file.
+        huge_helper = 'def oversized_helper(x):\n' + ''.join(f'    x += {i}\n' for i in range(135)) + '    return x\n\n'
+        (repo / 'expand.py').write_text(huge_helper + padding + 'def entry(v):\n    return v\n')
+        git(repo, 'add', 'expand.py')
+        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base2')
+        base2 = git(repo, 'rev-parse', 'HEAD').strip()
+        (repo / 'expand.py').write_text(huge_helper + padding + 'def entry(v):\n    return oversized_helper(v)\n')
+        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qam', 'head2')
+        head2 = git(repo, 'rev-parse', 'HEAD').strip()
+
+        m2 = context.build(repo, base2, head2, mode='compact')
+        self.assertNotIn('(windowed:', section(m2, 'expand.py (after the change)'))
+        self.assertIn('    x += 134', section(m2, 'expand.py (after the change)'))
+        self.assertIn('Changed files auto-expanded to whole file', m2)
+
 
 if __name__ == '__main__':
     unittest.main()
