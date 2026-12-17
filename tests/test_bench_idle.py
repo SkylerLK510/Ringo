@@ -9,6 +9,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH_PATH = ROOT / "scripts" / "bench_idle.py"
@@ -103,6 +104,54 @@ class BenchIdleAccountingTests(unittest.TestCase):
         self.assertAlmostEqual(deltas["cpu_delta_s"], 0.36, places=6)
         self.assertEqual(deltas["idle_wkups_delta"], 11)
         self.assertEqual(deltas["int_wkups_delta"], 32)
+
+    def test_linux_resamples_discovered_processes_parent_first(self) -> None:
+        proc_dir = Path("fake-proc")
+        # Simulated procfs rows are ordered to discover the grandchild before its parent.
+        # Each value is (parent PID, start ticks, own ticks, reaped ticks).
+        rows = {
+            100: (1, 101, 10, 0),
+            300: (200, 301, 50, 0),
+            200: (100, 201, 20, 0),
+            400: (100, 401, 60, 0),
+            500: (100, 501, 70, 0),
+        }
+        dirs = [proc_dir / str(pid) for pid in rows]
+        parent_discovered = False
+
+        def read_stat(path: Path) -> bytes:
+            nonlocal parent_discovered
+            pid = int(path.parent.name)
+            if pid not in rows:
+                raise FileNotFoundError(path)
+            if pid == 200:
+                if parent_discovered:
+                    # By the time the parent is sampled, it has reaped the grandchild.
+                    del rows[300]
+                    rows[200] = (100, 201, 20, 50)
+                parent_discovered = True
+            ppid, start, own, reaped = rows[pid]
+            if pid == 400:
+                rows[400] = (100, 402, 1, 0)  # PID reused after discovery.
+            elif pid == 500:
+                rows[500] = (1, 501, 70, 0)  # Reparented outside the tree after discovery.
+            fields = ["0"] * 22
+            fields[0], fields[1] = "R", str(ppid)
+            fields[11], fields[13], fields[19], fields[21] = str(own), str(reaped), str(start), "3"
+            return f"{pid} (a process) with spaces) {' '.join(fields)}".encode()
+
+        sysconf = {"SC_CLK_TCK": 100, "SC_PAGE_SIZE": 4096}
+        with (
+            mock.patch.object(Path, "iterdir", return_value=iter(dirs)),
+            mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_stat),
+            mock.patch.object(os, "sysconf", side_effect=sysconf.__getitem__, create=True),
+        ):
+            snap = bench_idle._snapshot_linux(100, proc_dir)
+
+        self.assertEqual(set(snap["procs"]), {"100:101", "200:201"})
+        self.assertEqual(snap["child_count"], 1)
+        self.assertAlmostEqual(snap["tree_cputime_s"], 0.30)
+        self.assertAlmostEqual(snap["tree_cputime_incl_reaped_s"], 0.80)
 
     @unittest.skipUnless(os.name == "posix", "requires the Unix process sampler")
     def test_live_busy_child_exiting_mid_sample_is_counted(self) -> None:

@@ -35,6 +35,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 
 class _MachTimebaseInfo(ctypes.Structure):
@@ -167,56 +168,71 @@ def _snapshot_macos(root_pid: int) -> dict | None:
     }
 
 
-def _snapshot_linux(root_pid: int) -> dict | None:
+class _LinuxProcStat(NamedTuple):
+    parent_pid: int
+    start_ticks: int
+    own_ticks: int
+    reaped_ticks: int
+    rss_pages: int
+
+
+def _read_linux_stat(path: Path) -> _LinuxProcStat | None:
+    try:
+        # Field 2 (comm) is parenthesized and can contain spaces and ')'.
+        fields = (path / "stat").read_bytes().rsplit(b")", 1)[1].split()
+        return _LinuxProcStat(
+            parent_pid=int(fields[1]),
+            start_ticks=int(fields[19]),
+            own_ticks=int(fields[11]) + int(fields[12]),  # utime + stime
+            reaped_ticks=int(fields[13]) + int(fields[14]),  # cutime + cstime
+            rss_pages=int(fields[21]),
+        )
+    except (OSError, IndexError, ValueError):
+        return None  # A process may exit during the scan, or be unreadable.
+
+
+def _snapshot_linux(root_pid: int, proc_dir: Path = Path("/proc")) -> dict | None:
     ticks_per_second = os.sysconf("SC_CLK_TCK")
     page_mb = os.sysconf("SC_PAGE_SIZE") / 1_048_576.0
-    proc_dir = Path("/proc")
-    rows: dict[int, tuple[list[bytes], int]] = {}
-    children_of: dict[int, list[int]] = {}
-    # Read the root before its children. If a child is reaped while the tree is
-    # sampled, it cannot appear both in the root's child CPU and as a live row.
-    for path in [proc_dir / str(root_pid), *proc_dir.iterdir()]:
+    root = _read_linux_stat(proc_dir / str(root_pid))
+    if root is None:
+        return None
+
+    children_of: dict[int, list[tuple[int, int]]] = {}
+    for path in proc_dir.iterdir():
         if not path.name.isascii() or not path.name.isdecimal():
             continue
         pid = int(path.name)
-        if pid in rows:
+        if pid == root_pid:
             continue
-        try:
-            # Field 2 (comm) is parenthesized and can contain spaces and ')'.
-            fields = (path / "stat").read_bytes().rsplit(b")", 1)[1].split()
-            ppid = int(fields[1])
-            own_ticks = int(fields[11]) + int(fields[12])  # utime + stime
-        except (OSError, IndexError, ValueError):
-            continue  # A process may exit during the scan, or be unreadable.
-        rows[pid] = (fields, own_ticks)
-        children_of.setdefault(ppid, []).append(pid)
+        stat = _read_linux_stat(path)
+        if stat is not None:
+            children_of.setdefault(stat.parent_pid, []).append((pid, stat.start_ticks))
 
-    if root_pid not in rows:
-        return None
-
+    # Resample from each parent down to its children. Reusing discovery rows
+    # could count a process both as live and as already reaped by its parent.
     procs = {}
     total_ticks = total_inclusive_ticks = 0
-    stack = [root_pid]
-    seen = set()
+    stack: list[tuple[int, int, int | None]] = [(root_pid, root.start_ticks, None)]
     while stack:
-        pid = stack.pop()
-        if pid in seen:
+        pid, start, parent = stack.pop()
+        stat = _read_linux_stat(proc_dir / str(pid))
+        if stat is None or stat.start_ticks != start or (parent is not None and stat.parent_pid != parent):
             continue
-        seen.add(pid)
-        fields, own_ticks = rows[pid]
-        start = int(fields[19])
-        row = {
+        procs[f"{pid}:{start}"] = {
             "pid": pid,
-            "cputime_s": own_ticks / ticks_per_second,
-            "rss_mb": int(fields[21]) * page_mb,
+            "cputime_s": stat.own_ticks / ticks_per_second,
+            "rss_mb": stat.rss_pages * page_mb,
             "phys_mb": None,
             "idle_wkups": None,
             "int_wkups": None,
         }
-        procs[f"{pid}:{start}"] = row
-        total_ticks += own_ticks
-        total_inclusive_ticks += own_ticks + int(fields[13]) + int(fields[14])  # cutime + cstime
-        stack.extend(children_of.get(pid, []))
+        total_ticks += stat.own_ticks
+        total_inclusive_ticks += stat.own_ticks + stat.reaped_ticks
+        stack.extend((child, child_start, pid) for child, child_start in children_of.get(pid, []))
+
+    if not procs:
+        return None  # The sampled root exited or its PID was reused.
 
     return {
         "pid": root_pid,

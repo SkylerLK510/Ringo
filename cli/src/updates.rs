@@ -1593,6 +1593,8 @@ fn source_release_inventory(source: &Path) -> Result<HashMap<String, String>, St
 
 /// Native Rust equivalent of `ringo.py release update --check` (zero Python subprocess spawned).
 pub fn check_release_native(root: &Path, source: &Path) -> Result<serde_json::Value, String> {
+    // A trailing separator or `/.` makes symlink_metadata follow the link on Unix.
+    let root = root.components().as_path();
     if fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err("release state cannot be a symlink".into());
     }
@@ -2856,10 +2858,13 @@ print(rid)
 
         let state_link = dir.join("state_link");
         std::os::unix::fs::symlink(&dir, &state_link).unwrap();
-        assert_eq!(
-            check_release_native(&state_link, repo_root).unwrap_err(),
-            "release state cannot be a symlink"
-        );
+        for path in [&state_link, &state_link.join(""), &state_link.join(".")] {
+            assert_eq!(
+                check_release_native(path, repo_root).unwrap_err(),
+                "release state cannot be a symlink",
+                "path: {path:?}"
+            );
+        }
         fs::remove_file(&state_link).unwrap();
 
         // 2. Behind: copy source into temp dir and modify ringo.py -> exact parity (`behind: true`)
