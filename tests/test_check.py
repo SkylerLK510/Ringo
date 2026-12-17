@@ -93,6 +93,12 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(r['review']['findings'], [{'n': 1, 'title': 'add subtracts (`m.py:2`)',
                                                     'locations': ['m.py:2']}])
 
+    def test_an_unreadable_review_reply_is_not_a_clean_review(self):
+        self.reply.write_text('Looks fine to me overall, nothing jumped out.\n')
+        code, r = self.run_check('--test', PASS)
+        self.assertEqual(r['verdict'], 'blocked', r)
+        self.assertIn('No defects found', r['reason'])
+
     def test_a_failing_check_is_not_done_and_spends_no_model_call(self):
         code, r = self.run_check('--test', f'{PY} -c "print(1234); raise SystemExit(4)"')
         self.assertEqual((code, r['verdict']), (1, 'not_done'))

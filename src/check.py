@@ -243,6 +243,9 @@ def decide(checks, review, review_wanted):
     defects = len(review['findings']) if review else 0
     if defects:
         return 'needs_attention', f'the review reported {defects} defect' + ('' if defects == 1 else 's')
+    if review_wanted and not review.get('no_defects'):
+        return 'blocked', ('the review reply neither listed a defect nor said "No defects found", so it could not '
+                           'be read as a clean review')
     if not checks:
         return 'unverified', 'no check ran, so nothing executed backs "done" (add .ringo/checks.json or --test)'
     return 'done', f'{len(checks)} check' + ('' if len(checks) == 1 else 's') + ' passed' + \

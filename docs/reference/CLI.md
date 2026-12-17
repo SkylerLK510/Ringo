@@ -68,7 +68,7 @@ in a repository you did not write the way you would treat its `Makefile`.
 | `not_done` | a check failed or ran past its timeout; the review is skipped, so no model call is spent | 1 |
 | `needs_attention` | the checks passed (or none ran) and the review reported defects | 1 |
 | `unverified` | no check ran and the review found nothing: nothing executed backs a "done" | 1 |
-| `blocked` | Ringo could not decide: the reviewer is not installed, the review failed, or the change cannot be resolved | 2 |
+| `blocked` | Ringo could not decide: the reviewer is not installed, the review failed, its reply neither listed a defect nor said "No defects found", or the change cannot be resolved | 2 |
 
 **What is compared.** With uncommitted changes, the working tree as it is (tracked and untracked, not ignored) against
 `HEAD`. Ringo stores the working tree as a commit object that no branch points to; it touches neither the index nor
