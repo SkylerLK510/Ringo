@@ -39,7 +39,17 @@ impl LocalEndpoint {
     }
 
     pub fn parse(raw: &str) -> Result<Self, String> {
+        let allow_remote = std::env::var("RINGO_LOCAL_ALLOW_REMOTE")
+            .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        Self::parse_with_policy(raw, allow_remote)
+    }
+
+    fn parse_with_policy(raw: &str, allow_remote: bool) -> Result<Self, String> {
         let trimmed = raw.trim();
+        if trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+            return Err("local endpoint must not contain control characters or whitespace".into());
+        }
         let rest = trimmed.strip_prefix("http://").unwrap_or(trimmed);
         if rest.contains("://") {
             return Err(format!("local worker only supports plain HTTP endpoints (got '{raw}')"));
@@ -51,7 +61,26 @@ impl LocalEndpoint {
         if hp.is_empty() {
             return Err("empty local endpoint host".into());
         }
-        let host_port = if hp.contains(':') { hp } else { format!("{hp}:80") };
+        let host = if let Some(after_open) = hp.strip_prefix('[') {
+            after_open
+                .split_once(']')
+                .map(|(h, _)| h)
+                .ok_or_else(|| format!("invalid IPv6 host in '{raw}'"))?
+        } else {
+            hp.split_once(':').map(|(h, _)| h).unwrap_or(&hp)
+        };
+        if !allow_remote && !is_loopback_host(host) {
+            return Err(format!(
+                "refusing plain HTTP to non-loopback host '{host}' (set RINGO_LOCAL_ALLOW_REMOTE=1 to override)"
+            ));
+        }
+        let host_port = if hp.starts_with('[') {
+            if hp.contains("]:") { hp } else { format!("{hp}:80") }
+        } else if hp.contains(':') {
+            hp
+        } else {
+            format!("{hp}:80")
+        };
         Ok(Self { host_port, path })
     }
 }
@@ -1050,8 +1079,17 @@ fn execute_local_tool(
     }
 }
 
-/// Resolves a tool-supplied path inside the workspace. Absolute paths, `..` and symlinks that lead outside
-/// `cwd` are refused, so the model can read and write only the files of the task it was given.
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Resolves a tool-supplied path inside the workspace. Absolute paths, `..`, symlinks pointing outside `cwd`,
+/// and dangling symlinks (whose `Path::exists()` would be false) are refused.
 fn confine_path(cwd: &Path, rel: &str) -> Result<PathBuf, String> {
     use std::path::Component;
     let p = Path::new(rel.trim());
@@ -1066,21 +1104,33 @@ fn confine_path(cwd: &Path, rel: &str) -> Result<PathBuf, String> {
             "'{rel}' is outside the workspace (use a relative path without '..')"
         ));
     }
-    let full = cwd.join(p);
-    // A symlink inside the workspace may still point outside it: check the deepest part that exists.
     let root = fs::canonicalize(cwd).map_err(|e| format!("workspace {}: {e}", cwd.display()))?;
-    let mut probe = full.as_path();
-    while !probe.exists() {
-        match probe.parent() {
-            Some(parent) => probe = parent,
-            None => break,
+    let mut cur = cwd.to_path_buf();
+    for comp in p.components() {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    // Check symlinks (including dangling ones) and existing directories/files against `root`.
+                    let real = fs::canonicalize(&cur).map_err(|_| {
+                        if meta.file_type().is_symlink() {
+                            format!("'{rel}' traverses a dangling symlink")
+                        } else {
+                            format!("'{rel}' could not be resolved inside the workspace")
+                        }
+                    })?;
+                    if !real.starts_with(&root) {
+                        return Err(format!("'{rel}' leads outside the workspace"));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // Remaining segments do not exist yet; their parent has already been verified inside `root`.
+                }
+                Err(e) => return Err(format!("{rel}: {e}")),
+            }
         }
     }
-    let real = fs::canonicalize(probe).map_err(|e| format!("{rel}: {e}"))?;
-    if !real.starts_with(&root) {
-        return Err(format!("'{rel}' leads outside the workspace"));
-    }
-    Ok(full)
+    Ok(cur)
 }
 
 /// Runs `sh -c cmd` in `cwd`, killing it and every process it started once `limit` passes.
@@ -1373,8 +1423,25 @@ mod tests {
         {
             std::os::unix::fs::symlink(std::env::temp_dir(), dir.join("escape")).unwrap();
             assert!(confine_path(&dir, "escape/x.txt").is_err());
+            // Dangling symlink pointing outside the workspace must also be refused.
+            let outside_missing = std::env::temp_dir().join(format!("ringo-dangling-target-{}", std::process::id()));
+            let _ = fs::remove_file(&outside_missing);
+            std::os::unix::fs::symlink(&outside_missing, dir.join("dangling_leaf")).unwrap();
+            assert!(confine_path(&dir, "dangling_leaf").is_err());
+            assert!(confine_path(&dir, "dangling_leaf/child.txt").is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_endpoint_rejects_crlf_and_non_loopback_by_default() {
+        assert!(LocalEndpoint::parse_with_policy("127.0.0.1:11434/v1/chat/completions", false).is_ok());
+        assert!(LocalEndpoint::parse_with_policy("localhost:11434/v1/chat/completions", false).is_ok());
+        assert!(LocalEndpoint::parse_with_policy("[::1]:11434/v1/chat/completions", false).is_ok());
+        assert!(LocalEndpoint::parse_with_policy("127.0.0.1:11434/v1\r\nX-Test: 1", false).is_err());
+        assert!(LocalEndpoint::parse_with_policy("127.0.0.1:11434/v1 bad", false).is_err());
+        assert!(LocalEndpoint::parse_with_policy("remote.invalid:11434/v1/chat/completions", false).is_err());
+        assert!(LocalEndpoint::parse_with_policy("remote.invalid:11434/v1/chat/completions", true).is_ok());
     }
 
     #[cfg(unix)]

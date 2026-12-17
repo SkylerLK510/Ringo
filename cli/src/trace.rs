@@ -1169,7 +1169,7 @@ impl TraceChain {
                 sp.turn_uid,
                 short(&sp.label, 76),
                 ev,
-                &sp.span_hash[..10]
+                head(&sp.span_hash, 10)
             ));
         }
         out

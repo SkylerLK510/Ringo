@@ -6,7 +6,6 @@
 //! deterministic pointer stub (`ringo://ev/<id>#L1-L<N>`). Agents can then hydrate exact line
 //! ranges or regex matches on demand via `ringo_hydrate`, bounded by Guardrail G4 (120 lines/call).
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -251,7 +250,19 @@ impl SessionEvidenceStore {
 
     /// Hydrates lines matching a regex pattern inside a single evidence handle.
     pub fn hydrate_regex(&self, id: &str, pattern: &str, max_matches: usize) -> Result<Vec<SearchHit>, String> {
-        let re = Regex::new(pattern).map_err(|e| format!("invalid regex '{pattern}': {e}"))?;
+        const MAX_REGEX_PATTERN_BYTES: usize = 512;
+        const MAX_REGEX_COMPILED_BYTES: usize = 256 * 1024;
+        if pattern.len() > MAX_REGEX_PATTERN_BYTES {
+            return Err(format!(
+                "regex pattern too long ({} bytes, max {MAX_REGEX_PATTERN_BYTES})",
+                pattern.len()
+            ));
+        }
+        let re = regex::RegexBuilder::new(pattern)
+            .size_limit(MAX_REGEX_COMPILED_BYTES)
+            .dfa_size_limit(MAX_REGEX_COMPILED_BYTES)
+            .build()
+            .map_err(|e| format!("invalid or oversized regex '{pattern}': {e}"))?;
         let raw = self.read_raw(id)?;
         let cap = max_matches.clamp(1, MAX_HYDRATE_LINES);
         let mut hits = Vec::new();
@@ -375,12 +386,49 @@ fn format_folded_stub(entry: &EvidenceEntry, raw: &str) -> String {
 /// `ringo context-server <session_dir>`: stdio JSON-RPC 2.0 MCP server mounted on Claude and Codex
 /// sessions so models can deterministically hydrate folded evidence, search session records, and
 /// inspect the Proof-Carrying State Ledger without breaking warm process pooling.
-pub fn serve_context_mcp(session_dir: &Path, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+pub fn serve_context_mcp(session_dir: &Path, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
     let store = SessionEvidenceStore::open(session_dir);
     let mut hydration_counts: HashMap<(String, usize, usize), usize> = HashMap::new();
+    let mut buf = Vec::new();
 
-    for line in input.lines() {
-        let Ok(msg) = serde_json::from_str::<Value>(&line?) else {
+    loop {
+        buf.clear();
+        let mut oversized = false;
+        let mut eof = false;
+        loop {
+            let avail = input.fill_buf()?;
+            if avail.is_empty() {
+                eof = true;
+                break;
+            }
+            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                if !oversized && buf.len() + pos <= MAX_MCP_LINE_BYTES {
+                    buf.extend_from_slice(&avail[..pos]);
+                } else {
+                    oversized = true;
+                }
+                input.consume(pos + 1);
+                break;
+            }
+            let len = avail.len();
+            if !oversized && buf.len() + len <= MAX_MCP_LINE_BYTES {
+                buf.extend_from_slice(avail);
+            } else {
+                oversized = true;
+            }
+            input.consume(len);
+        }
+        if eof && buf.is_empty() && !oversized {
+            break;
+        }
+        if oversized || buf.is_empty() {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let Ok(msg) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let Some(id) = msg.get("id").cloned() else {
@@ -630,6 +678,32 @@ mod tests {
         assert!(text5.contains("guardrail G4"));
         let text6 = replies[5]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text6.contains("alpha=42"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hydrate_regex_and_mcp_server_enforce_size_bounds() {
+        let dir = temp_dir("bounds");
+        let store = SessionEvidenceStore::open(&dir);
+        let entry = store.ingest("bash", "test", "line 1\nline 2\n").unwrap();
+
+        let long_pattern = "a".repeat(600);
+        assert!(store.hydrate_regex(&entry.id, &long_pattern, 10).is_err());
+
+        let oversized_line = format!("{}\n", "x".repeat(1024 * 1024 + 64));
+        let ping = json!({"jsonrpc":"2.0","id":7,"method":"ping","params":{}});
+        // a blank line is skipped, not taken as the end of input
+        let input = format!("{oversized_line}\n\r\n{ping}\n");
+        let mut out = Vec::new();
+        serve_context_mcp(&dir, Cursor::new(input), &mut out).unwrap();
+        let replies: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], 7);
 
         let _ = fs::remove_dir_all(&dir);
     }
