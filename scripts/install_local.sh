@@ -88,7 +88,7 @@ trap cleanup EXIT
 
 WORKTREE="$SCRATCH/src"
 echo "Checking out clean commit ${SHORT} into temporary worktree..."
-git -C "$REPO_ROOT" worktree add --detach --quiet "$WORKTREE" "$COMMIT"
+git -C "$REPO_ROOT" -c core.hooksPath=/dev/null worktree add --detach --quiet "$WORKTREE" "$COMMIT"
 
 echo "Building Ringo ${SHORT} in @release mode..."
 TARGET_DIR="${CARGO_TARGET_DIR:-${STATE}/install/target}"
