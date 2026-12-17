@@ -4776,13 +4776,18 @@ impl Session {
         if let Some(before) = self.jobs[id - 1].before.clone()
             && let Ok(after) = self.snapshot_with_reuse(&self.jobs[id - 1].dir.join("index"), true)
         {
-            let changed = if before == after {
-                String::new()
+            let mut changed: Vec<String> = if before == after {
+                Vec::new()
             } else {
-                self.folder_git(&["diff", "--name-only", &before, &after])
+                run_git(self.folder(), &["-c", "core.quotepath=false", "diff", "--name-only", "-z", &before, &after])
+                    .map(|raw| {
+                        raw.split(|&b| b == 0)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| String::from_utf8_lossy(s).into_owned())
+                            .collect()
+                    })
                     .unwrap_or_default()
             };
-            let mut changed: Vec<String> = changed.lines().map(str::to_string).collect();
             // Another agent's turn here at the same time (/separate) is in this diff too: the turn keeps only the
             // files it said it edited and the other did not, so /undo never takes back the other's work. A command
             // the other ran may have written any file without saying so: then the turn keeps none.
@@ -6009,8 +6014,12 @@ impl Session {
         if let Some(g) = guardrails::Guardrails::load(&self.repo)? {
             let job = self.job(id)?;
             if let (Some(wt), Some(base)) = (&job.worktree, &job.base) {
-                let names = git(wt, &["diff", "--cached", "--name-only", base])?;
-                let changed: Vec<String> = names.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+                let raw = git_raw(wt, &["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "-z", base])?;
+                let changed: Vec<String> = raw
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect();
                 let hits = g.protected_hits(&changed);
                 if !hits.is_empty() && !allow_protected {
                     return Err(format!(
@@ -6391,7 +6400,9 @@ pub fn iso_secs(text: &str) -> Option<u64> {
     let tail = tail.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
     let offset = match tail.as_bytes().first() {
         Some(b'+' | b'-') if tail.len() >= 6 => {
-            let mins = tail[1..3].parse::<i64>().ok()? * 60 + tail[4..6].parse::<i64>().ok()?;
+            let hours = tail.get(1..3)?.parse::<i64>().ok()?;
+            let mins_part = tail.get(4..6)?.parse::<i64>().ok()?;
+            let mins = hours * 60 + mins_part;
             if tail.starts_with('-') { -mins } else { mins }
         }
         _ => 0, // Z, or none
