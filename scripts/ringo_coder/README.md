@@ -39,5 +39,7 @@ python3 scripts/ringo_coder/weight_space_merge.py \
   --out ./adapters/ringo-coder-merged/adapters.safetensors
 ```
 
+The script writes `adapter_config.json` beside the merged weights, so `mlx_lm` can load the folder as it is: `exact-linear` (the default) concatenates the factors, so its rank is the sum of the input ranks; `ties` refactors to `--rank` (default: the largest input rank). When the inputs share a LoRA `scale` it is kept; when they differ, each scale is folded into that adapter's weight and the merged config uses `scale` 1.0. Write `--out` to a new folder, never to an input adapter's folder.
+
 ## 5. Serve Directly into Ringo
 Either fuse with `mlx_lm.fuse` and serve via `mlx_lm.server`, or load the converted GGUF LoRA in Ollama with `ADAPTER` in `Modelfile.ringo-coder`.
