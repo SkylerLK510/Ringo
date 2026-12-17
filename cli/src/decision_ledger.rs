@@ -1,8 +1,8 @@
 //! Private observations of one decision: at the start of a read turn that could resume an agent's conversation,
-//! whether it did (`Resume`) or started fresh from Ringo's record (`Fresh`). See docs/TOKEN-USAGE.md. Two rows go in
-//! the job's own folder: `planned` before dispatch, `final` when the job ends. A planned row alone is an incomplete
-//! observation. Nothing here feeds back into a turn, and every write error is dropped: an observation is never a
-//! reason to fail or change one. The synchronous local writes can still add I/O latency.
+//! whether it did (`Resume`) or started fresh from Ringo's record (`Fresh`). See docs/reference/TOKEN-USAGE.md.
+//! Two rows go in the job's own folder: `planned` before dispatch, `final` when the job ends. A planned row alone
+//! is an incomplete observation. Nothing here feeds back into a turn, and every write error is dropped: an
+//! observation is never a reason to fail or change one. The synchronous local writes can still add I/O latency.
 //!
 //! A row holds fixed words, numbers, the provider's own model name and CLI version, and ids. Never a prompt, a reply,
 //! a tool's content, a path, a failure's text or a conversation id. What is not known is null, never zero. An `_est` or

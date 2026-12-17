@@ -20,6 +20,19 @@ jobs:
       - name: Lint all Rust targets
         run: cargo +1.99.1 clippy --manifest-path cli/Cargo.toml --locked --all-targets --all-features -- -D warnings
 
+  python-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Install the pinned Python linter
+        run: python -m pip install ruff==0.16.9
+      - name: Check Python for correctness errors (pyflakes rules, see ruff.toml)
+        run: ruff check --output-format github .
+
   local-worker-containment:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -94,6 +107,10 @@ jobs:
           RINGO_SCENARIO_BINARY: ${{ github.workspace }}/cli/target/debug/scenariorun
       - name: Exercise real Session and native continuation against local replay
         run: python -m unittest tests.test_turnrun_live -v
+        env:
+          RINGO_SCENARIO_BINARY: ${{ github.workspace }}/cli/target/debug/scenariorun
+      - name: Build handoff-bench prompts through the real Session
+        run: python -m unittest tests.test_handoffbench -v
         env:
           RINGO_SCENARIO_BINARY: ${{ github.workspace }}/cli/target/debug/scenariorun
 

@@ -17,7 +17,7 @@ For a code change, implement it, run the project's checks, then obtain one bound
 Ringo review before presenting it as finished. Verify each finding against the
 code and fix confirmed defects. For a substantial architecture decision, use
 `design`; for generating/revising a declared set of text files, read
-`docs/COUNCIL-WORKFLOW.md` and use `work`: checks, then one review whose findings
+`docs/reference/COUNCIL-WORKFLOW.md` and use `work`: checks, then one review whose findings
 drive one revision. Name a council bridge only when the user asks for a Council
 decision; it measured at 7x the tokens of checks alone with no significant quality
 gain on code. With a council, pick the rubric that fits the artifact (the council's
@@ -33,7 +33,7 @@ reports and traces in a private run folder outside both project checkouts.
 Use the stable checkout's `ringo.py` entrypoint so an explicitly activated local
 release is selected before runtime imports. Each CLI run records its release or
 dirty-checkout identity and effective plan; in-flight runs stay pinned. Management
-commands are `ringo.py release ...`; see `docs/RELEASES.md`. Staging and preview do
+commands are `ringo.py release ...`; see `docs/reference/RELEASES.md`. Staging and preview do
 not activate a release. Do not accept uncertain latency on the user's behalf:
 activation requires their explicit decision/rationale; clear slowdowns block it.
 RRSI candidate activation additionally requires an existing sealed-test pass and
@@ -65,7 +65,7 @@ the same or better quality. Count the outer agent, Ringo/Council calls, retries,
 failures and corrections; internal CLI counts alone are partial system coverage.
 Do not invent limits or claim savings without a matched comparison. Honor any
 explicit limits supplied later and preserve protected evaluation gates. See
-`docs/TOKEN-USAGE.md` for fields and the comparison objective.
+`docs/reference/TOKEN-USAGE.md` for fields and the comparison objective.
 
 ## 1. Collect the material
 
@@ -111,7 +111,7 @@ python3 ringo.py design --input BRIEF.txt --backend codex-chatgpt --timeout 180 
   its checks, at most `max_rounds + 2`; report `review` (the review it answered) with the result. With a council,
   a passing candidate gets `first_judges` judge calls (3 of the default 6) and the remaining samples only if those
   do not recommend, at most `max_rounds x (1 + samples)`; report `council_judges`. `--max-calls` was removed.
-- For lean `work` runs, use the opt-in spec fields in `docs/COUNCIL-WORKFLOW.md`: `roles` (model and effort per
+- For lean `work` runs, use the opt-in spec fields in `docs/reference/COUNCIL-WORKFLOW.md`: `roles` (model and effort per
   call role), `protocol: "text"`, `protocol_repair`, `no_regression` and, for documents, `scripts`. `planner` (or `work --planner BACKEND`) adds one plan call by a strong model for a cheaper writer; `builders` (`--builders N`, up to 4) splits round 1 into at most N parallel writer calls.
 - `--timeout` (review/design, default 900) and `timeout_s` (work, default 120) are soft: a call past it is not killed. Ringo checks it for free, sends one tiny probe call to the same backend (none under a cost cap), writes `incidents/<step>.<attempt>.json` in the trace (a private temporary folder without one) and prints one line, recommending a stop only when the evidence suggests a stall: the backend still answers and comparable calls in the run finished in a third of the time, or the output shows reconnects. Writing `stop` to the printed decision file stops the call and retries it once; nothing decides for you. Every call is stopped at twice its soft limit, never under 900 seconds (and, in `work`, at the run deadline), and is not retried after that. When an agent runs Ringo in the foreground it sees the line only afterwards, so the limiter decides;
   report incidents and probe calls with the call count.

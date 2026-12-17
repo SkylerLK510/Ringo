@@ -4,43 +4,47 @@
 
 Start with a task you want to do. The references and research notes can wait until you need them.
 
-## Start using Ringo
+| Folder | What belongs there |
+| --- | --- |
+| [`guides/`](guides/) | Task-oriented pages for people using Ringo |
+| [`reference/`](reference/) | Exact behavior of commands, pipelines, file formats and accounting |
+| [`architecture/`](architecture/) | How the runtime is built, why, and design plans for what comes next |
+| [`evaluation/`](evaluation/) | Measurement tooling, benchmarks, guardrails and the generated improvement log |
+| [`research/`](research/) | Study write-ups, experiment results, proposals and preregistrations |
+
+## Guides
 
 | Document | What you will find |
 | --- | --- |
-| [Getting started](GETTING-STARTED.md) | Install the shell or Python CLI, sign in, and run an example |
-| [User guide](USER-GUIDE.md) | Everyday terminal use: agents, permissions, input, images, usage and undo |
-| [Shell reference](SHELL.md) | Commands, configuration, platform behavior and session handling |
-| [Shared tasks and evidence](SHARED-TASK-TOOLS.md) | Task assignments, cross-agent handoffs, immutable evidence and the read-only gateway |
-| [Pipeline reference](CLI.md) | Review, design, work, research, backends, time limits and accounting |
-| [Research pipeline](RESEARCH-ROLE.md) | Source gathering, verification and report rules |
-| [Token usage](TOKEN-USAGE.md) | Which tokens are counted and how unknown usage is represented |
+| [Getting started](guides/GETTING-STARTED.md) | Install the shell or Python CLI, sign in, and run an example |
+| [User guide](guides/USER-GUIDE.md) | Everyday terminal use: agents, permissions, input, images, usage and undo |
 
-## Understand the runtime
+## Reference
 
 | Document | What you will find |
 | --- | --- |
-| [Native runtime](NATIVE-RUNTIME.md) | Rust/Python parity, measurements and release gates |
-| [Harness reference](HARNESS.md) | Detailed command behavior, plans, evaluation and improvement specs |
-| [Work specs and Council integration](COUNCIL-WORKFLOW.md) | Declared files, checks, judging and trust boundaries |
-| [Context compaction](CONTEXT-COMPACTION.md) | Context handling and its implementation limits |
-| [Releases](RELEASES.md) | Bundles, activation, rollback and latency checks |
-| [Latency measurement](LATENCY.md) | Offline timing methodology |
-| [Optimization regression cases](OPTIMIZE-CASES.md) | Release integrity and timing regression coverage |
+| [Shell reference](reference/SHELL.md) | Commands, configuration, platform behavior and session handling |
+| [Shared tasks and evidence](reference/SHARED-TASK-TOOLS.md) | Task assignments, cross-agent handoffs, immutable evidence and the read-only gateway |
+| [Pipeline reference](reference/CLI.md) | Review, design, work, research, backends, time limits and accounting |
+| [Harness reference](reference/HARNESS.md) | Detailed command behavior, plans, evaluation and improvement specs |
+| [Work specs and Council integration](reference/COUNCIL-WORKFLOW.md) | Declared files, checks, judging and trust boundaries |
+| [Research pipeline](reference/RESEARCH-ROLE.md) | Source gathering, verification and report rules |
+| [Token usage](reference/TOKEN-USAGE.md) | Which tokens are counted and how unknown usage is represented |
+| [Releases](reference/RELEASES.md) | Bundles, activation, rollback and latency checks |
+| [Local worker](reference/LOCAL-WORKER.md) | The standalone local inference worker, its deadlines, checks and routing policy |
+| [Stream invariants](reference/STREAM-INVARIANTS.md) | The contract for what Ringo reads from Claude Code and Codex child processes |
 
-## Read the evidence
+## Architecture and design
 
 | Document | What you will find |
 | --- | --- |
-| [Research overview](RESEARCH.md) | Study highlights, project status and an index of research notes |
-| [Experiments](EXPERIMENTS.md) | Study methods, outcomes, failed ideas and limitations |
-| [Improvement log](IMPROVEMENT-LOG.md) | Generated results backed by committed, pinned evidence |
-| [HarBenchmark](../HarBenchmark.md) | Public development cases and an offline scorer |
-| [Benchmark gaps](BENCHMARK-GAPS.md) | Where present evaluation falls short |
-| [Overfitting guardrails](OVERFITTING-GUARDRAILS.md) | Held-out data rules and remaining limits |
-
-The experiment summaries describe the configurations that were measured. They do not
-establish that every current shell feature or backend has the same performance.
+| [Native runtime](architecture/NATIVE-RUNTIME.md) | Rust/Python parity, measurements and release gates |
+| [Context compaction](architecture/CONTEXT-COMPACTION.md) | Context handling and its implementation limits |
+| [Latency measurement](architecture/LATENCY.md) | Where a shell answer's time goes, and the offline timing methodology |
+| [Terminal feedback](architecture/TERMINAL-PERFORMANCE.md) | Live status lines and throughput reporting |
+| [Idle efficiency](architecture/IDLE-EFFICIENCY.md) | CLI idle invariants, the idle benchmark script, and power budgets for a future GUI |
+| [Task engine plan](architecture/RINGO-TASK-ENGINE-PLAN.md) | Phased plan for persistent tasks, cross-agent handoff and evidence-backed completion |
+| [Task checks handoff](architecture/OPENCODE-TASK-VERIFICATION-HANDOFF.md) | Implementation brief for durable checks and reviews within a task |
 
 ## Evaluation and improvement
 
@@ -50,23 +54,48 @@ has yet to be demonstrated; offline checks and transport proofs answer narrower 
 
 Read these in order:
 
-1. [Engineering objectives](ENGINEERING-OBJECTIVES.md): what a useful improvement should achieve.
-2. [Turn runner](TURN-RUNNER.md): offline shell-turn measurement and scenarios.
-3. [Recursive campaigns](RRSI-CAMPAIGN.md): policy scope, splits, controls and advancement gates.
-4. [Native broker](NATIVE-RRSI-BROKER.md): isolated provider execution and process certification.
-5. [Live pilot](LIVE-RRSI-PILOT.md): preparation, phase authorization and standalone execution.
+1. [Engineering objectives](evaluation/ENGINEERING-OBJECTIVES.md): what a useful improvement should achieve.
+2. [Turn runner](evaluation/TURN-RUNNER.md): offline shell-turn measurement and scenarios.
+3. [Recursive campaigns](evaluation/RRSI-CAMPAIGN.md): policy scope, splits, controls and advancement gates.
+4. [Native broker](evaluation/NATIVE-RRSI-BROKER.md): isolated provider execution and process certification.
+5. [Live pilot](evaluation/LIVE-RRSI-PILOT.md): preparation, phase authorization and standalone execution.
 
 These are references, not authorization to launch a campaign. Live runs require fresh
 inputs and explicit numeric budgets; preparation and offline replay supply no live quality claim.
 
-## Research directions and earlier investigations
+| Document | What you will find |
+| --- | --- |
+| [Codex subscription controls](evaluation/CODEX-RRSI-BROKER.md) | The Codex live profile and what a change to it requires |
+| [Improvement log](evaluation/IMPROVEMENT-LOG.md) | Generated results backed by committed, pinned evidence in [`evaluation/improvements/`](evaluation/improvements/) |
+| [HarBenchmark](evaluation/HARBENCHMARK.md) | Public development cases and an offline scorer |
+| [Benchmark gaps](evaluation/BENCHMARK-GAPS.md) | Where present evaluation falls short |
+| [Handoff bench](evaluation/HANDOFF-BENCH.md) | One-turn trials of the handoff record and turn-policy instructions, with a spend cap |
+| [Overfitting guardrails](evaluation/OVERFITTING-GUARDRAILS.md) | Held-out data rules and remaining limits |
+| [Optimization regression cases](evaluation/OPTIMIZE-CASES.md) | Release integrity and timing regression coverage |
+
+## Research
+
+| Document | What you will find |
+| --- | --- |
+| [Research overview](research/RESEARCH.md) | Study highlights, project status and an index of research notes |
+| [Experiments](research/EXPERIMENTS.md) | Study methods, outcomes, failed ideas and limitations |
+
+The experiment summaries describe the configurations that were measured. They do not
+establish that every current shell feature or backend has the same performance.
 
 These documents explain proposals or narrower studies. Their presence is not a claim that
 the full workflow has shipped:
 
-- [Audit-Gated Continual Learning](AGCL.md) and the [preregistered MBPP study](prereg/2026-10-29-v3-refine-mbpp.md).
-- [Research requirements](RESEARCH-REQUIREMENTS.md) and [research role](RESEARCH-ROLE.md).
-- [Latency optimization](LATENCY-OPTIMIZATION.md), [results](LATENCY-RESULTS.md) and [verifier optimization](VERIFIER-OPTIMIZATION.md).
-- [Security and CI bot research](SECURITY-CI-BOT-RESEARCH.md).
+- [Audit-Gated Continual Learning](research/AGCL.md) and the [preregistered MBPP study](research/prereg/2026-10-29-v3-refine-mbpp.md).
+- [Research requirements](research/RESEARCH-REQUIREMENTS.md) and [research role](reference/RESEARCH-ROLE.md).
+- [Latency optimization](research/LATENCY-OPTIMIZATION.md), [results](research/LATENCY-RESULTS.md) and [verifier optimization](research/VERIFIER-OPTIMIZATION.md).
+- [Security and CI bot research](research/SECURITY-CI-BOT-RESEARCH.md).
+- [CLI usability, readability and ergonomics](research/RESEARCH-CLI-USABILITY.md).
+
+## Adding a document
+
+Put a new page in the folder whose description fits it, name it in `UPPER-KEBAB-CASE.md`,
+and add it to the matching table above. `tests/test_docs.py` fails on any relative link or
+heading anchor that does not resolve, so run it after moving or renaming a page.
 
 For a source-code map and development checks, use [Contributing](../CONTRIBUTING.md).

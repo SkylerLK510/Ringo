@@ -20,7 +20,7 @@ only the person running the command names it, never a plan file, which a model m
 usage:
   python3 ringo.py review --input MATERIAL [--backend claude] [--checker-backend SPEC] [--pipeline PLAN.json]
                             [--out FILE] [--trace DIR] [--max-cost USD] [--unpriced-call-usd USD] [--timeout S]
-  python3 ringo.py review --repo PATH --base SHA --head SHA [--pr-text FILE] [--context-budget BYTES] [--context-mode auto|full|windowed|structured] [same options]
+  python3 ringo.py review --repo PATH --base SHA --head SHA [--pr-text FILE] [--context-budget BYTES] [--context-mode auto|full|windowed|structured|compact] [same options]
   python3 ringo.py review ... --findings-json FILE [--rb-pr-json PR.json] [--agent NAME]
   python3 ringo.py design --input BRIEF [same options]
 
@@ -258,10 +258,10 @@ TOKEN_KEYS = ('input', 'cache_write', 'cache_read', 'output')
 PAID_STATUSES = ('ok', 'malformed', 'error')  # every attempt is paid for, a failed one too
 
 # Cost weights (W), integers over a per-unit divisor so Python and the Rust mirror agree exactly. See
-# docs/TOKEN-USAGE.md "Cost-weighted usage (W) and the ledger".
+# docs/reference/TOKEN-USAGE.md "Cost-weighted usage (W) and the ledger".
 WEIGHT_KEYS = ('input', 'cache_read', 'cache_write', 'output')
 WEIGHT_UNITS = {'codex_credits': 4_000_000, 'claude_weighted_tokens': 40}   # divisor; dict order = report order
-CODEX_CREDITS = {   # quarter-credits per million tokens; docs/EXPERIMENTS.md "Cost" (lines 24-25)
+CODEX_CREDITS = {   # quarter-credits per million tokens; docs/research/EXPERIMENTS.md "Cost" (lines 24-25)
     'gpt-6.1-sol': {'input': 200, 'cache_read': 10, 'cache_write': 200, 'output': 1000},  # 50 / 2.5 / 50 / 250
     'gpt-6-luna': {'input': 10, 'cache_read': 1, 'cache_write': 10, 'output': 50},        # 2.5 / 0.25 / 2.5 / 12.5
 }
@@ -1425,7 +1425,8 @@ def main(argv=None, *, prog='harness.py'):
                                 'outline, and lock/generated files as a stat line; auto is full unless the change alone '
                                 'is over the budget, then windowed, re-widened to fill the budget; structured (opt-in, '
                                 'experimental) is windowed but keeps the whole enclosing Python function, method or '
-                                'class around each change')
+                                'class around each change; compact (opt-in) keeps the full diff and uses it in place '
+                                'of duplicate file blocks for verified whole new text files')
             p.add_argument('--findings-json', help='also write the findings as ReviewBench agent-contract JSON here '
                                                    '(anchors checked against --head with --repo, unchecked otherwise)')
             p.add_argument('--rb-pr-json', help="with --findings-json: ReviewBench's pr.json, for the pr block's repo "
@@ -1474,7 +1475,7 @@ def main(argv=None, *, prog='harness.py'):
         if args.repo and args.context_mode is None:
             args.context_mode = 'auto'
     if args.max_calls is not None:
-        parser.error('--max-calls was removed: the plan sets the number of calls (docs/HARNESS.md)')
+        parser.error('--max-calls was removed: the plan sets the number of calls (docs/reference/HARNESS.md)')
     return task(args, args.command)
 
 
