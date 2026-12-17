@@ -131,6 +131,9 @@ class GitWorktreeWorkspace(Workspace):
         super().__init__(assignment, config)
         if not assignment.base_revision:
             raise WorkspaceError("a base_revision is required for a git worktree")
+        if assignment.base_revision.startswith("-"):
+            # git would read it as an option of `worktree add` (-f, --lock, -B ...), not as the base commit
+            raise WorkspaceError("base_revision must name a commit, not start with '-'")
         self._repo = repo_path.resolve()
         self._private_root = private_root.resolve()
         self._private_root.mkdir(parents=True, exist_ok=True)

@@ -590,8 +590,12 @@ def _sync_codex_auth(owner, snapshot, copy):
     if new == snapshot:
         return
     try:
-        json.loads(new)
+        login = json.loads(new)
     except ValueError:  # half-written or garbage: never hand it to the owner
+        return
+    # Only something that is still a login: a child that emptied or replaced the file ({} or []) would otherwise
+    # sign the owner out.
+    if not (isinstance(login, dict) and isinstance(login.get('tokens'), dict) and login['tokens']):
         return
     try:
         with _owner_lock(owner):

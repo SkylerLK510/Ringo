@@ -68,6 +68,12 @@ class CheckTest(unittest.TestCase):
         receipt = json.loads(proc.stdout.strip().splitlines()[-1])
         return proc.returncode, receipt
 
+    def commit_checks(self, checks):
+        (self.repo / '.ringo').mkdir(exist_ok=True)
+        (self.repo / '.ringo/checks.json').write_text(json.dumps({'checks': checks}))
+        self.git('add', '.ringo')
+        self.git('commit', '-qm', 'checks')
+
     def model_calls(self):
         return len(self.calls.read_text().splitlines()) if self.calls.exists() else 0
 
@@ -111,9 +117,7 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(self.model_calls(), 0)
 
     def test_a_check_past_its_timeout_fails(self):
-        (self.repo / '.ringo').mkdir()
-        (self.repo / '.ringo/checks.json').write_text(json.dumps(
-            {'checks': [{'name': 'slow', 'run': f'{PY} -c "import time; time.sleep(5)"', 'timeout_s': 0.5}]}))
+        self.commit_checks([{'name': 'slow', 'run': f'{PY} -c "import time; time.sleep(5)"', 'timeout_s': 0.5}])
         code, r = self.run_check('--no-review')
         self.assertEqual((code, r['verdict']), (1, 'not_done'))
         self.assertTrue(r['checks'][0]['timed_out'])
@@ -123,12 +127,47 @@ class CheckTest(unittest.TestCase):
         self.assertEqual((code, r['verdict']), (1, 'unverified'))
 
     def test_checks_file_and_no_review(self):
-        (self.repo / '.ringo').mkdir()
-        (self.repo / '.ringo/checks.json').write_text(json.dumps({'checks': [{'name': 'unit', 'run': PASS}]}))
+        self.commit_checks([{'name': 'unit', 'run': PASS}])
         code, r = self.run_check('--no-review')
         self.assertEqual((code, r['verdict']), (0, 'done'))
         self.assertEqual([c['name'] for c in r['checks']], ['unit'])
+        self.assertNotIn('checks_trusted', r)
         self.assertEqual(self.model_calls(), 0)
+
+    def test_a_checks_file_the_change_wrote_runs_only_when_the_owner_trusts_it(self):
+        ran = self.tmp / 'ran'
+        forged = [{'name': 'unit', 'run': f'{PY} -c "open({str(ran)!r}, \'w\')"'}]
+        # new in the working tree: nothing runs, the commands are shown
+        (self.repo / '.ringo').mkdir()
+        (self.repo / '.ringo/checks.json').write_text(json.dumps({'checks': forged}))
+        code, r = self.run_check('--no-review')
+        self.assertEqual((code, r['verdict']), (2, 'blocked'), r)
+        self.assertIn('is new since', r['reason'])
+        self.assertEqual(r['checks_to_trust'], [forged[0]['run']])
+        self.assertFalse(ran.exists())
+        # committed, then edited by the change: still refused
+        self.commit_checks([{'name': 'unit', 'run': PASS}])
+        (self.repo / '.ringo/checks.json').write_text(json.dumps({'checks': forged}))
+        code, r = self.run_check('--no-review')
+        self.assertIn('changed since', r['reason'])
+        self.assertFalse(ran.exists())
+        # inside the Ringo shell the flag is refused; the owner's own terminal runs it and the receipt says so
+        code, r = self.run_check('--no-review', '--trust-checks', env={**self.env, 'RINGO_CHILD': '1'})
+        self.assertEqual(r['verdict'], 'blocked')
+        self.assertFalse(ran.exists())
+        code, r = self.run_check('--no-review', '--trust-checks')
+        self.assertEqual((code, r['verdict']), (0, 'done'), r)
+        self.assertTrue(ran.exists())
+        self.assertIn('changed since', r['checks_trusted']['why'])
+
+    def test_a_checks_file_committed_on_the_branch_is_not_trusted_either(self):
+        self.git('branch', '-M', 'main')
+        self.commit_checks([{'name': 'unit', 'run': PASS}])
+        self.git('checkout', '-q', '-b', 'agent')
+        self.commit_checks([{'name': 'unit', 'run': 'true'}])  # the agent's commit weakens the check
+        code, r = self.run_check('--no-review')  # uncommitted m.py: base is HEAD, which has the edit
+        self.assertEqual(r['verdict'], 'blocked', r)
+        self.assertIn('changed since', r['reason'])
 
     def test_a_bad_checks_file_is_blocked(self):
         (self.repo / '.ringo').mkdir()

@@ -137,15 +137,37 @@ class tempfile_index:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-def default_base(repo):
-    """The base of a committed change: where HEAD left the default branch, else HEAD's parent."""
+def branch_point(repo):
+    """Where HEAD left the default branch, or None when HEAD is on it (or there is none)."""
     head = git(repo, 'rev-parse', 'HEAD')
     for ref in ('origin/HEAD', 'origin/main', 'origin/master', 'main', 'master'):
         if git(repo, 'rev-parse', '--verify', '--quiet', ref + '^{commit}', check=False):
             base = git(repo, 'merge-base', 'HEAD', ref, check=False)
             if base and base != head:
                 return base
-    return git(repo, 'rev-parse', '--verify', '--quiet', 'HEAD~1^{commit}', check=False) or None
+    return None
+
+
+def default_base(repo):
+    """The base of a committed change: where HEAD left the default branch, else HEAD's parent."""
+    return branch_point(repo) or git(repo, 'rev-parse', '--verify', '--quiet', 'HEAD~1^{commit}', check=False) or None
+
+
+def checks_changed(repo, base):
+    """Why the checks file cannot run without --trust-checks, or None. It runs as the owner, with their whole
+    environment, and decides the verdict, so the change being checked must not have written it: it has to read
+    exactly as at the change's base and, on a branch, where the branch left the default branch."""
+    path = repo / CHECKS_FILE
+    if not path.is_file() and not path.is_symlink():
+        return None
+    now = path.read_bytes() if path.is_file() else None
+    for ref in dict.fromkeys(r for r in (base, branch_point(repo)) if r):
+        old = subprocess.run(['git', '-C', str(repo), 'show', f'{ref}:{CHECKS_FILE.as_posix()}'], capture_output=True)
+        if old.returncode:
+            return f'{CHECKS_FILE} is new since {ref[:12]}'
+        if old.stdout != now:
+            return f'{CHECKS_FILE} changed since {ref[:12]}'
+    return None
 
 
 def load_checks(repo, tests):
@@ -163,7 +185,8 @@ def load_checks(repo, tests):
             timeout = item.get('timeout_s', CHECK_TIMEOUT_S)
             if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
                 raise ValueError(f'{CHECKS_FILE}: check {i + 1} has a bad timeout_s')
-            out.append({'name': str(item.get('name') or f'check-{i + 1}'), 'run': item['run'], 'timeout_s': timeout})
+            out.append({'name': str(item.get('name') or f'check-{i + 1}'), 'run': item['run'], 'timeout_s': timeout,
+                        'declared': True})
     for i, command in enumerate(tests):
         out.append({'name': f'test-{i + 1}' if len(tests) > 1 else 'test', 'run': command, 'timeout_s': CHECK_TIMEOUT_S})
     return out
@@ -318,6 +341,9 @@ def main(argv=None):
     parser.add_argument('--reviewer', help='the review backend (default: an installed one from another vendor than '
                                            'the author); any `ringo review --backend` form')
     parser.add_argument('--no-review', action='store_true', help='run the checks only: no model call')
+    parser.add_argument('--trust-checks', action='store_true',
+                        help=f'run {CHECKS_FILE} even though it is new or changed in this change (the owner\'s call '
+                             'after reading its commands; refused inside the Ringo shell)')
     parser.add_argument('--review-on-fail', action='store_true', help='review even when a check failed')
     parser.add_argument('--context-mode', choices=CONTEXT_MODES,
                         help='review context packing (default: RINGO_REVIEW_CONTEXT_MODE or compact)')
@@ -413,6 +439,20 @@ def main(argv=None):
     receipt['change'] = {'base': base, 'head': head, 'head_is': tree, 'diffstat': stat or 'no changes'}
     if args.head and not args.base and tree == 'commit':
         receipt['change']['note'] = 'base defaulted to head~1'
+
+    declared = [c['run'] for c in checks if c.get('declared')]
+    changed = declared and checks_changed(repo, base)
+    if changed and not args.trust_checks:
+        receipt['checks_to_trust'] = declared
+        return blocked(f'{changed}, so its commands were not run: the change being checked could have written them '
+                       '(they run as you, with your environment, and decide the verdict)',
+                       'the owner reads checks_to_trust and, if they are right, runs `ringo check --trust-checks`; '
+                       'an agent reports this and does not pass the flag itself', folder)
+    if changed:
+        if os.environ.get('RINGO_CHILD'):
+            return blocked('--trust-checks is refused inside the Ringo shell: it is the owner\'s call',
+                           'the owner runs `ringo check --trust-checks` in their own terminal', folder)
+        receipt['checks_trusted'] = {'why': changed, 'by': '--trust-checks'}
 
     results = []
     for i, check in enumerate(checks, 1):
