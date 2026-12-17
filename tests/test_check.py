@@ -17,7 +17,10 @@ CLEAN = 'What this change does: fixes add.\n\nNo defects found.\n'
 DEFECT = ('What this change does: changes add.\n\n### 1. add subtracts (`m.py:2`)\n- Code: `return a-b`\n'
           '- Problem: add(1, 2) returns -1; it should return 3.\n- Fix: return a+b\n')
 REVIEWER = '''import os, sys
-sys.stdin.read()
+prompt = sys.stdin.read()
+if os.environ.get("PROMPT_FILE"):
+    with open(os.environ["PROMPT_FILE"], "w") as pf:
+        pf.write(prompt)
 with open(os.environ["CALLS_FILE"], "a") as f:
     f.write("call\\n")
 if os.environ.get("FAIL_REVIEW"):
@@ -232,6 +235,27 @@ class CheckTest(unittest.TestCase):
         env = {**self.env, 'RINGO_CHILD': '1'}
         code, r = self.run_check('--test', PASS, '--no-review', env=env)
         self.assertEqual(r['verdict'], 'done')
+
+    def test_review_defaults_to_compact_context_mode_and_respects_override(self):
+        self.assertEqual(check.resolve_context_mode(None, {}), 'compact')
+        self.assertEqual(check.resolve_context_mode(None, {'RINGO_REVIEW_CONTEXT_MODE': 'full'}), 'full')
+        self.assertEqual(check.resolve_context_mode('auto', {'RINGO_REVIEW_CONTEXT_MODE': 'full'}), 'auto')
+        self.assertEqual(check.resolve_context_mode(None, {'RINGO_REVIEW_CONTEXT_MODE': 'bogus'}), 'compact')
+        # End-to-end: default compact mode omits duplicate file blocks for whole added files,
+        # while --context-mode full restores the full file block.
+        (self.repo / 'added.py').write_text(''.join(f'LINE_{i} = {i}\n' for i in range(40)))
+        p_compact = self.tmp / 'prompt_compact.txt'
+        code, r_compact = self.run_check('--test', PASS, env={**self.env, 'PROMPT_FILE': str(p_compact)})
+        self.assertEqual((code, r_compact['verdict']), (0, 'done'), r_compact)
+        compact_text = p_compact.read_text()
+        self.assertIn('; changed files: compact', compact_text)
+        p_full = self.tmp / 'prompt_full.txt'
+        code, r_full = self.run_check('--test', PASS, '--context-mode', 'full',
+                                      env={**self.env, 'PROMPT_FILE': str(p_full)})
+        self.assertEqual((code, r_full['verdict']), (0, 'done'), r_full)
+        full_text = p_full.read_text()
+        self.assertNotIn('; changed files: compact', full_text)
+        self.assertLess(len(compact_text), len(full_text))
 
 
 if __name__ == '__main__':

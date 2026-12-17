@@ -4105,6 +4105,16 @@ impl Session {
         self.launch_ringo(&format!("review {base}..{head}"), args, dir.join("trace"))
     }
 
+    fn review_context_mode(override_val: Option<&str>) -> &'static str {
+        match override_val.map(str::trim) {
+            Some("auto") => "auto",
+            Some("full") => "full",
+            Some("windowed") => "windowed",
+            Some("structured") => "structured",
+            _ => "compact",
+        }
+    }
+
     fn review_args(
         &self,
         repo: &Path,
@@ -4114,8 +4124,23 @@ impl Session {
         pr: Option<&Path>,
         backend: &str,
     ) -> Vec<OsString> {
+        let context_mode = Self::review_context_mode(std::env::var("RINGO_REVIEW_CONTEXT_MODE").ok().as_deref());
         let mut args: Vec<OsString> = vec!["review".into(), "--repo".into(), repo.into()];
-        args.extend(["--base", base, "--head", head, "--backend", backend, "--timeout", "180"].map(Into::into));
+        args.extend(
+            [
+                "--base",
+                base,
+                "--head",
+                head,
+                "--backend",
+                backend,
+                "--context-mode",
+                context_mode,
+                "--timeout",
+                "180",
+            ]
+            .map(Into::into),
+        );
         if let Some(pr) = pr {
             args.extend(["--pr-text".into(), pr.into()]);
         }

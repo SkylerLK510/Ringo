@@ -38,6 +38,7 @@ CHECK_TIMEOUT_S = 900
 TAIL = 4000  # characters of each check's output kept in the receipt; the whole output stays in the run folder
 EXIT = {'done': 0, 'not_done': 1, 'needs_attention': 1, 'unverified': 1, 'blocked': 2}
 VENDORS = ('claude', 'codex', 'agy', 'grok', 'unknown')
+CONTEXT_MODES = ('auto', 'full', 'windowed', 'compact', 'structured')
 # The reviewer Ringo picks for each author: always a model from another company when one is installed.
 OTHER_VENDOR = {'claude': ['codex-chatgpt'], 'codex': ['claude'], 'agy': ['claude', 'codex-chatgpt'],
                 'grok': ['claude', 'codex-chatgpt'], 'unknown': ['codex-chatgpt', 'claude']}
@@ -225,12 +226,20 @@ def parse_review(text):
     return {'findings': out, 'no_defects': bool(pipelines.NO_DEFECTS.search(text)) and not out}
 
 
-def run_review(repo, base, head, reviewer, folder, timeout, max_cost):
+def resolve_context_mode(cli_mode=None, env=None):
+    """Review context mode: explicit flag, else RINGO_REVIEW_CONTEXT_MODE, else compact (reversibly avoids duplicating whole new files)."""
+    env = os.environ if env is None else env
+    mode = cli_mode or (env.get('RINGO_REVIEW_CONTEXT_MODE') or '').strip() or 'compact'
+    return mode if mode in CONTEXT_MODES else 'compact'
+
+
+def run_review(repo, base, head, reviewer, folder, timeout, max_cost, context_mode=None):
     """Run Ringo's review pipeline as its own process; return the review part of the receipt."""
     trace, out = folder / 'review', folder / 'review.md'
+    mode = resolve_context_mode(context_mode)
     argv = [sys.executable, str(ROOT / 'ringo.py'), 'review', '--repo', str(repo), '--base', base, '--head', head,
-            '--backend', reviewer, '--trace', str(trace), '--out', str(out), '--summary-format', 'json',
-            '--progress', 'never']
+            '--backend', reviewer, '--context-mode', mode, '--trace', str(trace), '--out', str(out),
+            '--summary-format', 'json', '--progress', 'never']
     if timeout:
         argv += ['--timeout', str(timeout)]
     if max_cost is not None:
@@ -336,6 +345,8 @@ def main(argv=None):
                         help=f'run {CHECKS_FILE} even though it is new or changed in this change (the owner\'s call '
                              'after reading its commands; refused inside the Ringo shell)')
     parser.add_argument('--review-on-fail', action='store_true', help='review even when a check failed')
+    parser.add_argument('--context-mode', choices=CONTEXT_MODES,
+                        help='review context packing (default: RINGO_REVIEW_CONTEXT_MODE or compact)')
     parser.add_argument('--timeout', type=float, help='soft seconds for the review call (ringo review --timeout)')
     parser.add_argument('--max-cost', type=float, help='stop the review from starting calls past this many USD')
     parser.add_argument('--receipt', help='also write the receipt here')
@@ -450,7 +461,7 @@ def main(argv=None):
 
     review = None
     if review_wanted and (all(c['passed'] for c in results) or args.review_on_fail):
-        review = run_review(repo, base, head, reviewer, folder, args.timeout, args.max_cost)
+        review = run_review(repo, base, head, reviewer, folder, args.timeout, args.max_cost, args.context_mode)
     elif review_wanted:
         review = {'reviewer': reviewer, 'status': 'skipped', 'reason': 'a check failed (pass --review-on-fail)',
                   'findings': []}
