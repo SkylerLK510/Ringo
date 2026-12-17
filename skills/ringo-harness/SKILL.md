@@ -33,6 +33,7 @@ python3 SKILL_DIR/scripts/ringo_skill.py check --test "python3 -m pytest -q"
 ```
 
 - Declare checks once in the repository's `.ringo/checks.json` (`{"checks": [{"name": "test", "run": "...", "timeout_s": 600}]}`); `--test` adds more for one run.
+- If your change adds or edits `.ringo/checks.json`, the receipt is `blocked` with the commands in `checks_to_trust`: show them to the owner, who decides and runs `ringo check --trust-checks` in their own terminal. Never pass that flag yourself; the helper refuses it.
 - The reviewer is Codex (`codex-chatgpt`) when Claude wrote the change and Claude when Codex did; `--backend` overrides it. A reviewer that is not installed blocks the run up front, with the fix.
 - Only `done` (a check ran, every check passed, no defects found) means done. `not_done`, `needs_attention` (verify each finding as below), `unverified` and `blocked` (read `reason` and `fix`) do not. Report the verdict, reason, checks run and the receipt's `cost`; if you disagree with a finding, say why next to the receipt.
 - Needs `ringo check` in the checkout; an older checkout is refused with "update it".

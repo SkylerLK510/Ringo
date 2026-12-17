@@ -250,6 +250,13 @@ class Helper(unittest.TestCase):
             self.assertEqual((code, out['status']), (2, 'refused'), flag)
         self.assertFalse((self.tmp / 'runs').exists())
 
+    def test_an_agent_cannot_trust_a_changed_checks_file_for_the_owner(self):
+        for flag in ('--trust-checks', '--trust'):
+            code, out, _ = helper('check', '--repo', str(self.repo), '--', flag, env=self.env)
+            self.assertEqual((code, out['status']), (2, 'refused'), flag)
+            self.assertIn("owner's call", out['error'])
+        self.assertFalse((self.tmp / 'runs').exists())
+
     def test_pipeline_child_is_refused_by_presence_even_for_wait(self):
         env = {**self.env, 'RINGO_PIPELINE_CHILD': ''}
         for args in (['review', '--repo', str(self.repo)], ['wait', str(self.tmp)]):
