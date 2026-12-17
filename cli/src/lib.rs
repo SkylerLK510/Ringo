@@ -4951,6 +4951,25 @@ impl Session {
                 compactions: job.compactions,
             });
         }
+        // On an unchanged-task follow-up (`task_assignment` was None because no new assignment delta was needed),
+        // promote the pending validator once the turn completes with observed provider activity on a non-compacted thread.
+        if status == Status::Done
+            && job.task_assignment.is_none()
+            && (job.calls > 0 || used.total() > 0 || !job.steps.is_empty() || !reply.trim().is_empty())
+            && let Kind::Agent { agent, .. } = job.kind
+            && let Some(thread) = job.task_thread.clone().or_else(|| job.task_resume.clone())
+            && !self.compacted_threads.contains(&(agent, thread.clone()))
+            && let Some(pending) = job.pending_task_validator.take()
+        {
+            self.task_validators.insert(
+                (agent, pending.task_id),
+                ConfirmedTaskValidator {
+                    validator: pending.validator,
+                    native_thread: thread,
+                    delivered_refs: pending.delivered_refs,
+                },
+            );
+        }
         // A turn that failed before its agent counted a token, took a step or said a word never took its message
         // in: what its start marked as told goes back, so the agent's next turn is told it again. Before, only a
         // turn whose program could not start gave it back, and one that died while starting lost it for good.
