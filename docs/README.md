@@ -69,6 +69,7 @@ inputs and explicit numeric budgets; preparation and offline replay supply no li
 | [Improvement log](evaluation/IMPROVEMENT-LOG.md) | Generated results backed by committed, pinned evidence in [`evaluation/improvements/`](evaluation/improvements/) |
 | [HarBenchmark](evaluation/HARBENCHMARK.md) | Public development cases and an offline scorer |
 | [Benchmark gaps](evaluation/BENCHMARK-GAPS.md) | Where present evaluation falls short |
+| [Done bench](evaluation/DONE-BENCH.md) | Whether `ringo check` catches agent work called done that fails hidden tests, against bars set beforehand |
 | [Handoff bench](evaluation/HANDOFF-BENCH.md) | One-turn trials of the handoff record and turn-policy instructions, with a spend cap |
 | [Overfitting guardrails](evaluation/OVERFITTING-GUARDRAILS.md) | Held-out data rules and remaining limits |
 | [Optimization regression cases](evaluation/OPTIMIZE-CASES.md) | Release integrity and timing regression coverage |
