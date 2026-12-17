@@ -1378,81 +1378,21 @@ fn read_regular_json(path: &Path) -> Result<serde_json::Value, String> {
     if !is_regular_no_symlink(path) {
         return Err("release metadata must be a regular file".into());
     }
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    ringo_cli::rt::workflow::strict_json_with_depth_limit(&text, 128).map_err(|e| e.to_string())
 }
 
-/// Canonical JSON matching Python's `json.dumps(v, sort_keys=True, separators=(',', ':'), ensure_ascii=True)`.
-fn write_canonical_json(val: &serde_json::Value, out: &mut String) -> Result<(), String> {
-    use std::fmt::Write;
-    match val {
-        serde_json::Value::Null => out.push_str("null"),
-        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        serde_json::Value::Number(n) => {
-            if let Some(f) = n.as_f64() {
-                if !f.is_finite() {
-                    return Err("invalid JSON constant".into());
-                }
-            }
-            out.push_str(&n.to_string());
-        }
-        serde_json::Value::String(s) => {
-            out.push('"');
-            for ch in s.chars() {
-                match ch {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    '\x08' => out.push_str("\\b"),
-                    '\x0c' => out.push_str("\\f"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    c if (c as u32) < 0x20 => {
-                        let _ = write!(out, "\\u{:04x}", c as u32);
-                    }
-                    c if c.is_ascii() => out.push(c),
-                    c => {
-                        let mut buf = [0u16; 2];
-                        for unit in c.encode_utf16(&mut buf) {
-                            let _ = write!(out, "\\u{unit:04x}");
-                        }
-                    }
-                }
-            }
-            out.push('"');
-        }
-        serde_json::Value::Array(items) => {
-            out.push('[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                write_canonical_json(item, out)?;
-            }
-            out.push(']');
-        }
-        serde_json::Value::Object(map) => {
-            out.push('{');
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            for (idx, k) in keys.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                write_canonical_json(&serde_json::Value::String((*k).clone()), out)?;
-                out.push(':');
-                write_canonical_json(&map[*k], out)?;
-            }
-            out.push('}');
-        }
-    }
-    Ok(())
-}
-
-fn canonical_sha256(val: &serde_json::Value) -> Result<String, String> {
-    let mut text = String::new();
-    write_canonical_json(val, &mut text)?;
-    Ok(sha256_hex(text.as_bytes()))
+fn canonical_sha256(value: &serde_json::Value) -> String {
+    use ringo_cli::rt::pyjson::{Opts, dumps_with};
+    let text = dumps_with(
+        value,
+        Opts {
+            separators: Some((",", ":")),
+            sort_keys: true,
+            ..Opts::default()
+        },
+    );
+    sha256_hex(text.as_bytes())
 }
 
 fn valid_manifest_rel_path(name: &str) -> bool {
@@ -1461,7 +1401,6 @@ fn valid_manifest_rel_path(name: &str) -> bool {
         || name == "release.json"
         || name.starts_with('/')
         || name.ends_with('/')
-        || name.contains('\\')
         || name.contains("//")
     {
         return false;
@@ -1471,11 +1410,11 @@ fn valid_manifest_rel_path(name: &str) -> bool {
 
 fn release_pointer_active(root: &Path) -> Result<Option<String>, String> {
     let path = root.join("active.json");
-    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err("active pointer cannot be a symlink".into());
-    }
-    if !path.exists() {
-        return Ok(None);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => return Err("active pointer cannot be a symlink".into()),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
     }
     let value = read_regular_json(&path)?;
     let obj = value.as_object().ok_or("invalid active pointer")?;
@@ -1533,7 +1472,7 @@ fn verify_release_bundle(root: &Path, rid: &str) -> Result<HashMap<String, Strin
     if obj.len() != expected_len
         || !expected_keys.iter().all(|k| obj.contains_key(*k))
         || obj["version"].as_i64() != Some(1)
-        || canonical_sha256(&manifest)? != rid
+        || canonical_sha256(&manifest) != rid
         || !obj["quality"].is_object()
         || !obj["default_review_sha256"].as_str().is_some_and(is_hex_64)
     {
@@ -1579,7 +1518,8 @@ fn verify_release_bundle(root: &Path, rid: &str) -> Result<HashMap<String, Strin
             if ftype.is_symlink() {
                 return Err("bundle contains a symlink".into());
             }
-            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            let filename = entry.file_name();
+            let name = format!("{prefix}{}", filename.to_str().ok_or("invalid bundle filename")?);
             if ftype.is_dir() {
                 pending.push((entry.path(), format!("{name}/")));
             } else if ftype.is_file() {
@@ -1613,17 +1553,31 @@ fn source_release_inventory(source: &Path) -> Result<HashMap<String, String>, St
         }
     }
     let mut rel_paths: Vec<String> = RELEASE_RUNTIME.iter().map(|s| (*s).to_string()).collect();
-    for (dir, ext) in [("prompts", "md"), ("plans", "json")] {
-        let mut names = Vec::new();
-        for entry in fs::read_dir(source.join(dir)).map_err(|e| e.to_string())? {
+    for (dir, suffix) in [("prompts", ".md"), ("plans", ".json")] {
+        let entries = match fs::read_dir(source.join(dir)) {
+            Ok(entries) => entries,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some(ext) {
-                names.push(format!("{dir}/{}", entry.file_name().to_string_lossy()));
+            let name = entry.file_name();
+            let is_release_file = if cfg!(windows) {
+                name.to_string_lossy().to_ascii_lowercase().ends_with(suffix)
+            } else {
+                name.as_encoded_bytes().ends_with(suffix.as_bytes())
+            };
+            if is_release_file {
+                rel_paths.push(format!("{dir}/{}", name.to_str().ok_or("invalid source filename")?));
             }
         }
-        names.sort();
-        rel_paths.extend(names);
     }
     let mut inv = HashMap::with_capacity(rel_paths.len());
     for rel in rel_paths {
@@ -1639,6 +1593,14 @@ fn source_release_inventory(source: &Path) -> Result<HashMap<String, String>, St
 
 /// Native Rust equivalent of `ringo.py release update --check` (zero Python subprocess spawned).
 pub fn check_release_native(root: &Path, source: &Path) -> Result<serde_json::Value, String> {
+    if fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("release state cannot be a symlink".into());
+    }
+    if let (Ok(root), Ok(source)) = (fs::canonicalize(root), fs::canonicalize(source))
+        && root.starts_with(source)
+    {
+        return Err("release state must be outside the source repository".into());
+    }
     let Some(active) = release_pointer_active(root)? else {
         return Ok(serde_json::json!({"active": serde_json::Value::Null, "behind": false}));
     };
@@ -2780,7 +2742,10 @@ mod tests {
 
         // No active.json -> active: null, behind: false
         let res = check_release_native(&dir, repo_root).unwrap();
-        assert_eq!(res, serde_json::json!({"active": serde_json::Value::Null, "behind": false}));
+        assert_eq!(
+            res,
+            serde_json::json!({"active": serde_json::Value::Null, "behind": false})
+        );
 
         // Explicit active: null -> active: null, behind: false
         fs::write(
@@ -2790,11 +2755,29 @@ mod tests {
         )
         .unwrap();
         let res = check_release_native(&dir, repo_root).unwrap();
-        assert_eq!(res, serde_json::json!({"active": serde_json::Value::Null, "behind": false}));
+        assert_eq!(
+            res,
+            serde_json::json!({"active": serde_json::Value::Null, "behind": false})
+        );
 
         // Invalid active.json -> error
-        fs::write(dir.join("active.json"), r#"{"version": 2, "active": null, "previous": null}"#).unwrap();
+        fs::write(
+            dir.join("active.json"),
+            r#"{"version": 2, "active": null, "previous": null}"#,
+        )
+        .unwrap();
         assert!(check_release_native(&dir, repo_root).is_err());
+
+        fs::write(
+            dir.join("active.json"),
+            r#"{"version": 2, "version": 1, "active": null, "previous": null}"#,
+        )
+        .unwrap();
+        assert!(
+            check_release_native(&dir, repo_root)
+                .unwrap_err()
+                .contains("duplicate JSON key")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2820,7 +2803,7 @@ inv = releases.inventory(repo)
 manifest = {
     "version": 1,
     "files": inv,
-    "quality": {"passed": 10, "rate": 1.0},
+    "quality": {"passed": 10, "rate": 1.0, "small": 1e-05, "claim": "\x7f 🐈"},
     "default_review_sha256": inv["prompts/review.md"],
     "python_cache_tag": "cpython-314",
 }
@@ -2870,6 +2853,14 @@ print(rid)
         let rs_json = check_release_native(&dir, repo_root).unwrap();
         assert_eq!(rs_json, py_json);
         assert_eq!(rs_json, serde_json::json!({"active": rid, "behind": false}));
+
+        let state_link = dir.join("state_link");
+        std::os::unix::fs::symlink(&dir, &state_link).unwrap();
+        assert_eq!(
+            check_release_native(&state_link, repo_root).unwrap_err(),
+            "release state cannot be a symlink"
+        );
+        fs::remove_file(&state_link).unwrap();
 
         // 2. Behind: copy source into temp dir and modify ringo.py -> exact parity (`behind: true`)
         let src_copy = dir.join("src_copy");

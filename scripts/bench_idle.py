@@ -9,7 +9,8 @@ Two modes:
 
 On macOS, uses XNU `libproc` (`proc_pid_rusage` + `proc_listchildpids` + `mach_timebase_info`)
 for nanosecond CPU accounting, physical memory footprint, and exact kernel idle/interrupt wakeups
-without spawning `ps` or `top`. Falls back to `ps` on Linux/other Unix.
+without spawning `ps` or `top`. Linux uses `/proc` for CPU and RSS, including
+CPU from reaped children. Other Unix systems fall back to `ps`.
 
 Examples:
   /opt/homebrew/bin/python3 scripts/bench_idle.py --duration 15
@@ -23,7 +24,6 @@ import argparse
 import ctypes
 import json
 import os
-import pty
 import re
 import select
 import shutil
@@ -98,12 +98,13 @@ def _init_macos_libproc() -> tuple[ctypes.CDLL, float]:
 
 
 def _macos_list_children(lib: ctypes.CDLL, pid: int) -> list[int]:
-    buf = (ctypes.c_int32 * 256)()
-    nbytes = lib.proc_listchildpids(pid, ctypes.byref(buf), ctypes.sizeof(buf))
-    if nbytes <= 0:
-        return []
-    count = nbytes // ctypes.sizeof(ctypes.c_int32)
-    return [int(buf[i]) for i in range(count) if buf[i] > 0]
+    capacity = 256
+    while True:
+        buf = (ctypes.c_int32 * capacity)()
+        count = lib.proc_listchildpids(pid, ctypes.byref(buf), ctypes.sizeof(buf))
+        if count < capacity:
+            return [int(buf[i]) for i in range(count) if buf[i] > 0]
+        capacity *= 2
 
 
 def _snapshot_macos(root_pid: int) -> dict | None:
@@ -162,6 +163,73 @@ def _snapshot_macos(root_pid: int) -> dict | None:
         "tree_int_wkups": tree_int_wkups,
         "tree_int_wkups_incl_reaped": tree_int_wkups_incl_reaped,
         "child_count": len(descendants),
+        "procs": procs,
+    }
+
+
+def _snapshot_linux(root_pid: int) -> dict | None:
+    ticks_per_second = os.sysconf("SC_CLK_TCK")
+    page_mb = os.sysconf("SC_PAGE_SIZE") / 1_048_576.0
+    proc_dir = Path("/proc")
+    rows: dict[int, tuple[list[bytes], int]] = {}
+    children_of: dict[int, list[int]] = {}
+    # Read the root before its children. If a child is reaped while the tree is
+    # sampled, it cannot appear both in the root's child CPU and as a live row.
+    for path in [proc_dir / str(root_pid), *proc_dir.iterdir()]:
+        if not path.name.isascii() or not path.name.isdecimal():
+            continue
+        pid = int(path.name)
+        if pid in rows:
+            continue
+        try:
+            # Field 2 (comm) is parenthesized and can contain spaces and ')'.
+            fields = (path / "stat").read_bytes().rsplit(b")", 1)[1].split()
+            ppid = int(fields[1])
+            own_ticks = int(fields[11]) + int(fields[12])  # utime + stime
+        except (OSError, IndexError, ValueError):
+            continue  # A process may exit during the scan, or be unreadable.
+        rows[pid] = (fields, own_ticks)
+        children_of.setdefault(ppid, []).append(pid)
+
+    if root_pid not in rows:
+        return None
+
+    procs = {}
+    total_ticks = total_inclusive_ticks = 0
+    stack = [root_pid]
+    seen = set()
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        fields, own_ticks = rows[pid]
+        start = int(fields[19])
+        row = {
+            "pid": pid,
+            "cputime_s": own_ticks / ticks_per_second,
+            "rss_mb": int(fields[21]) * page_mb,
+            "phys_mb": None,
+            "idle_wkups": None,
+            "int_wkups": None,
+        }
+        procs[f"{pid}:{start}"] = row
+        total_ticks += own_ticks
+        total_inclusive_ticks += own_ticks + int(fields[13]) + int(fields[14])  # cutime + cstime
+        stack.extend(children_of.get(pid, []))
+
+    return {
+        "pid": root_pid,
+        "root_rss_mb": next(iter(procs.values()))["rss_mb"],
+        "tree_rss_mb": sum(row["rss_mb"] for row in procs.values()),
+        "tree_phys_mb": None,
+        "tree_cputime_s": total_ticks / ticks_per_second,
+        "tree_cputime_incl_reaped_s": total_inclusive_ticks / ticks_per_second,
+        "tree_idle_wkups": None,
+        "tree_idle_wkups_incl_reaped": None,
+        "tree_int_wkups": None,
+        "tree_int_wkups_incl_reaped": None,
+        "child_count": len(procs) - 1,
         "procs": procs,
     }
 
@@ -251,6 +319,8 @@ def _snapshot_ps(root_pid: int) -> dict | None:
 def snapshot_process_tree(root_pid: int) -> dict | None:
     if sys.platform == "darwin":
         return _snapshot_macos(root_pid)
+    if sys.platform == "linux":
+        return _snapshot_linux(root_pid)
     return _snapshot_ps(root_pid)
 
 
@@ -307,6 +377,8 @@ class LaunchedRingo:
         self._first_frame = threading.Event()
 
     def __enter__(self) -> subprocess.Popen:
+        import pty
+
         self.tmpdir = Path(tempfile.mkdtemp(prefix="ringo-idle-bench-"))
         home_dir = self.tmpdir / "home"
         state_dir = self.tmpdir / "state"
@@ -417,10 +489,10 @@ def sample_host_context() -> dict:
 def accumulate_tree_deltas(start_snap: dict, samples: list[dict]) -> dict:
     """Accumulate CPU and wakeup deltas across a process tree without losing exited children.
 
-    Tracks each process instance (`pid:start_abstime` on macOS, `pid` on ps fallback) across
+    Tracks each process instance (`pid:start_time` on macOS/Linux, `pid` on ps fallback) across
     all snapshots so a child that works and exits mid-window never subtracts from the tree total.
-    On macOS, also combines with XNU `ri_child_*` inclusive counters so short-lived children
-    that exit between samples (or after their last live sample) are still accounted for.
+    macOS and Linux also supply inclusive child CPU counters, and macOS supplies child wakeup
+    counters, to account for short-lived children that exit between samples.
     """
     end_snap = samples[-1]
     root_pid = start_snap["pid"]
@@ -621,6 +693,8 @@ def main() -> int:
         help="Fail (exit 1) if interrupt_wakeups_per_sec exceeds this threshold (macOS).",
     )
     args = parser.parse_args()
+    if os.name != "posix":
+        parser.error("idle benchmarks require a Unix process sampler")
 
     repo_root = Path(__file__).resolve().parent.parent
     if args.pid is not None:

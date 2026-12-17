@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 import time
@@ -103,6 +104,7 @@ class BenchIdleAccountingTests(unittest.TestCase):
         self.assertEqual(deltas["idle_wkups_delta"], 11)
         self.assertEqual(deltas["int_wkups_delta"], 32)
 
+    @unittest.skipUnless(os.name == "posix", "requires the Unix process sampler")
     def test_live_busy_child_exiting_mid_sample_is_counted(self) -> None:
         """End-to-end test: parent has a busy child alive at start that burns CPU and exits mid-window."""
         parent_code = r"""
@@ -137,9 +139,9 @@ time.sleep(5.0)
                 150.0,
                 f"Expected busy exiting child's CPU to be preserved, got {result}",
             )
-            if result["child_count_max"] >= 1:
-                self.assertTrue(result["tree_membership_changed"])
-                self.assertGreaterEqual(result["exited_children_observed"], 1)
+            self.assertGreaterEqual(result["child_count_max"], 1)
+            self.assertTrue(result["tree_membership_changed"])
+            self.assertGreaterEqual(result["exited_children_observed"], 1)
             self.assertIn("cpu_ms_per_idle_min", result)
         finally:
             proc.terminate()
