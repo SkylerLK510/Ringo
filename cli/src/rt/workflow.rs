@@ -204,6 +204,11 @@ const MAX_DEPTH: usize = 116_223;
 /// workflow.strict_json: JSON with duplicate keys, NaN/Infinity and non-finite floats refused (ValueError). Floats
 /// keep their text. A lone surrogate fails as `pyjson::Decoder::refuse_surrogates` says.
 pub fn strict_json(text: &str) -> Result<Value> {
+    strict_json_with_depth_limit(text, MAX_DEPTH)
+}
+
+/// Strict JSON for callers that recursively process the decoded value and need a smaller stack budget.
+pub fn strict_json_with_depth_limit(text: &str, max_depth: usize) -> Result<Value> {
     let pairs = |pairs: Vec<(String, Value)>| -> Result<Value> {
         let mut map = Map::new();
         let mut pairs = pairs.into_iter();
@@ -224,7 +229,7 @@ pub fn strict_json(text: &str) -> Result<Value> {
         parse_constant: &constant,
         parse_float: &float,
         object_pairs_hook: &pairs,
-        max_depth: MAX_DEPTH,
+        max_depth,
         hook_headroom: true,
         refuse_surrogates: true,
     };

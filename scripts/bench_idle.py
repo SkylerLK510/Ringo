@@ -9,7 +9,8 @@ Two modes:
 
 On macOS, uses XNU `libproc` (`proc_pid_rusage` + `proc_listchildpids` + `mach_timebase_info`)
 for nanosecond CPU accounting, physical memory footprint, and exact kernel idle/interrupt wakeups
-without spawning `ps` or `top`. Falls back to `ps` on Linux/other Unix.
+without spawning `ps` or `top`. Linux uses `/proc` for CPU and RSS, including
+CPU from reaped children. Other Unix systems fall back to `ps`.
 
 Examples:
   /opt/homebrew/bin/python3 scripts/bench_idle.py --duration 15
@@ -23,7 +24,6 @@ import argparse
 import ctypes
 import json
 import os
-import pty
 import re
 import select
 import shutil
@@ -35,6 +35,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 
 class _MachTimebaseInfo(ctypes.Structure):
@@ -98,12 +99,13 @@ def _init_macos_libproc() -> tuple[ctypes.CDLL, float]:
 
 
 def _macos_list_children(lib: ctypes.CDLL, pid: int) -> list[int]:
-    buf = (ctypes.c_int32 * 256)()
-    nbytes = lib.proc_listchildpids(pid, ctypes.byref(buf), ctypes.sizeof(buf))
-    if nbytes <= 0:
-        return []
-    count = nbytes // ctypes.sizeof(ctypes.c_int32)
-    return [int(buf[i]) for i in range(count) if buf[i] > 0]
+    capacity = 256
+    while True:
+        buf = (ctypes.c_int32 * capacity)()
+        count = lib.proc_listchildpids(pid, ctypes.byref(buf), ctypes.sizeof(buf))
+        if count < capacity:
+            return [int(buf[i]) for i in range(count) if buf[i] > 0]
+        capacity *= 2
 
 
 def _snapshot_macos(root_pid: int) -> dict | None:
@@ -126,11 +128,29 @@ def _snapshot_macos(root_pid: int) -> dict | None:
             stack.extend(_macos_list_children(lib, pid))
 
     all_infos = [root_info] + [info for _, info in descendants]
+    procs: dict[str, dict] = {}
+    for p, info in [(root_pid, root_info)] + descendants:
+        key = f"{p}:{info.ri_proc_start_abstime}"
+        procs[key] = {
+            "pid": p,
+            "cputime_s": (info.ri_user_time + info.ri_system_time) * tick_to_sec,
+            "idle_wkups": int(info.ri_pkg_idle_wkups),
+            "int_wkups": int(info.ri_interrupt_wkups),
+            "rss_mb": info.ri_resident_size / 1_048_576.0,
+            "phys_mb": info.ri_phys_footprint / 1_048_576.0,
+        }
+
     tree_cputime_s = sum((i.ri_user_time + i.ri_system_time) * tick_to_sec for i in all_infos)
+    tree_cputime_incl_reaped_s = sum(
+        (i.ri_user_time + i.ri_system_time + i.ri_child_user_time + i.ri_child_system_time) * tick_to_sec
+        for i in all_infos
+    )
     tree_rss_mb = sum(i.ri_resident_size for i in all_infos) / 1_048_576.0
     tree_phys_mb = sum(i.ri_phys_footprint for i in all_infos) / 1_048_576.0
-    tree_idle_wkups = sum(i.ri_pkg_idle_wkups for i in all_infos)
-    tree_int_wkups = sum(i.ri_interrupt_wkups for i in all_infos)
+    tree_idle_wkups = sum(int(i.ri_pkg_idle_wkups) for i in all_infos)
+    tree_idle_wkups_incl_reaped = sum(int(i.ri_pkg_idle_wkups + i.ri_child_pkg_idle_wkups) for i in all_infos)
+    tree_int_wkups = sum(int(i.ri_interrupt_wkups) for i in all_infos)
+    tree_int_wkups_incl_reaped = sum(int(i.ri_interrupt_wkups + i.ri_child_interrupt_wkups) for i in all_infos)
 
     return {
         "pid": root_pid,
@@ -138,9 +158,95 @@ def _snapshot_macos(root_pid: int) -> dict | None:
         "tree_rss_mb": tree_rss_mb,
         "tree_phys_mb": tree_phys_mb,
         "tree_cputime_s": tree_cputime_s,
+        "tree_cputime_incl_reaped_s": tree_cputime_incl_reaped_s,
         "tree_idle_wkups": tree_idle_wkups,
+        "tree_idle_wkups_incl_reaped": tree_idle_wkups_incl_reaped,
         "tree_int_wkups": tree_int_wkups,
+        "tree_int_wkups_incl_reaped": tree_int_wkups_incl_reaped,
         "child_count": len(descendants),
+        "procs": procs,
+    }
+
+
+class _LinuxProcStat(NamedTuple):
+    parent_pid: int
+    start_ticks: int
+    own_ticks: int
+    reaped_ticks: int
+    rss_pages: int
+
+
+def _read_linux_stat(path: Path) -> _LinuxProcStat | None:
+    try:
+        # Field 2 (comm) is parenthesized and can contain spaces and ')'.
+        fields = (path / "stat").read_bytes().rsplit(b")", 1)[1].split()
+        return _LinuxProcStat(
+            parent_pid=int(fields[1]),
+            start_ticks=int(fields[19]),
+            own_ticks=int(fields[11]) + int(fields[12]),  # utime + stime
+            reaped_ticks=int(fields[13]) + int(fields[14]),  # cutime + cstime
+            rss_pages=int(fields[21]),
+        )
+    except (OSError, IndexError, ValueError):
+        return None  # A process may exit during the scan, or be unreadable.
+
+
+def _snapshot_linux(root_pid: int, proc_dir: Path = Path("/proc")) -> dict | None:
+    ticks_per_second = os.sysconf("SC_CLK_TCK")
+    page_mb = os.sysconf("SC_PAGE_SIZE") / 1_048_576.0
+    root = _read_linux_stat(proc_dir / str(root_pid))
+    if root is None:
+        return None
+
+    children_of: dict[int, list[tuple[int, int]]] = {}
+    for path in proc_dir.iterdir():
+        if not path.name.isascii() or not path.name.isdecimal():
+            continue
+        pid = int(path.name)
+        if pid == root_pid:
+            continue
+        stat = _read_linux_stat(path)
+        if stat is not None:
+            children_of.setdefault(stat.parent_pid, []).append((pid, stat.start_ticks))
+
+    # Resample from each parent down to its children. Reusing discovery rows
+    # could count a process both as live and as already reaped by its parent.
+    procs = {}
+    total_ticks = total_inclusive_ticks = 0
+    stack: list[tuple[int, int, int | None]] = [(root_pid, root.start_ticks, None)]
+    while stack:
+        pid, start, parent = stack.pop()
+        stat = _read_linux_stat(proc_dir / str(pid))
+        if stat is None or stat.start_ticks != start or (parent is not None and stat.parent_pid != parent):
+            continue
+        procs[f"{pid}:{start}"] = {
+            "pid": pid,
+            "cputime_s": stat.own_ticks / ticks_per_second,
+            "rss_mb": stat.rss_pages * page_mb,
+            "phys_mb": None,
+            "idle_wkups": None,
+            "int_wkups": None,
+        }
+        total_ticks += stat.own_ticks
+        total_inclusive_ticks += stat.own_ticks + stat.reaped_ticks
+        stack.extend((child, child_start, pid) for child, child_start in children_of.get(pid, []))
+
+    if not procs:
+        return None  # The sampled root exited or its PID was reused.
+
+    return {
+        "pid": root_pid,
+        "root_rss_mb": next(iter(procs.values()))["rss_mb"],
+        "tree_rss_mb": sum(row["rss_mb"] for row in procs.values()),
+        "tree_phys_mb": None,
+        "tree_cputime_s": total_ticks / ticks_per_second,
+        "tree_cputime_incl_reaped_s": total_inclusive_ticks / ticks_per_second,
+        "tree_idle_wkups": None,
+        "tree_idle_wkups_incl_reaped": None,
+        "tree_int_wkups": None,
+        "tree_int_wkups_incl_reaped": None,
+        "child_count": len(procs) - 1,
+        "procs": procs,
     }
 
 
@@ -199,21 +305,38 @@ def _snapshot_ps(root_pid: int) -> dict | None:
         tree_pids.append(cur)
         stack.extend(children_of.get(cur, []))
 
+    procs = {
+        str(p): {
+            "pid": p,
+            "cputime_s": rows[p]["cputime_s"],
+            "idle_wkups": None,
+            "int_wkups": None,
+            "rss_mb": rows[p]["rss_mb"],
+            "phys_mb": None,
+        }
+        for p in tree_pids
+    }
     return {
         "pid": root_pid,
         "root_rss_mb": rows[root_pid]["rss_mb"],
         "tree_rss_mb": sum(rows[p]["rss_mb"] for p in tree_pids),
         "tree_phys_mb": None,
         "tree_cputime_s": sum(rows[p]["cputime_s"] for p in tree_pids),
+        "tree_cputime_incl_reaped_s": None,
         "tree_idle_wkups": None,
+        "tree_idle_wkups_incl_reaped": None,
         "tree_int_wkups": None,
+        "tree_int_wkups_incl_reaped": None,
         "child_count": len(tree_pids) - 1,
+        "procs": procs,
     }
 
 
 def snapshot_process_tree(root_pid: int) -> dict | None:
     if sys.platform == "darwin":
         return _snapshot_macos(root_pid)
+    if sys.platform == "linux":
+        return _snapshot_linux(root_pid)
     return _snapshot_ps(root_pid)
 
 
@@ -270,6 +393,8 @@ class LaunchedRingo:
         self._first_frame = threading.Event()
 
     def __enter__(self) -> subprocess.Popen:
+        import pty
+
         self.tmpdir = Path(tempfile.mkdtemp(prefix="ringo-idle-bench-"))
         home_dir = self.tmpdir / "home"
         state_dir = self.tmpdir / "state"
@@ -356,6 +481,139 @@ class LaunchedRingo:
             shutil.rmtree(self.tmpdir, ignore_errors=True)
 
 
+def sample_host_context() -> dict:
+    """Record host load average and power source for benchmark provenance."""
+    loadavg: list[float] | None = None
+    try:
+        loadavg = [round(x, 2) for x in os.getloadavg()]
+    except OSError:
+        loadavg = None
+
+    power_source: str | None = None
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(["pmset", "-g", "ps"], capture_output=True, text=True, check=False)
+            if proc.returncode == 0:
+                m = re.search(r"'([^']+)'", proc.stdout)
+                if m:
+                    power_source = m.group(1)
+        except OSError:
+            pass
+    return {"loadavg": loadavg, "power_source": power_source}
+
+
+def accumulate_tree_deltas(start_snap: dict, samples: list[dict]) -> dict:
+    """Accumulate CPU and wakeup deltas across a process tree without losing exited children.
+
+    Tracks each process instance (`pid:start_time` on macOS/Linux, `pid` on ps fallback) across
+    all snapshots so a child that works and exits mid-window never subtracts from the tree total.
+    macOS and Linux also supply inclusive child CPU counters, and macOS supplies child wakeup
+    counters, to account for short-lived children that exit between samples.
+    """
+    end_snap = samples[-1]
+    root_pid = start_snap["pid"]
+    baseline: dict[str, dict] = start_snap.get("procs", {})
+
+    max_cpu: dict[str, float] = {k: float(v["cputime_s"]) for k, v in baseline.items()}
+    has_idle = any(v.get("idle_wkups") is not None for v in baseline.values()) or any(
+        v.get("idle_wkups") is not None for s in samples for v in s.get("procs", {}).values()
+    )
+    has_int = any(v.get("int_wkups") is not None for v in baseline.values()) or any(
+        v.get("int_wkups") is not None for s in samples for v in s.get("procs", {}).values()
+    )
+    max_idle: dict[str, int] = {
+        k: int(v["idle_wkups"]) for k, v in baseline.items() if v.get("idle_wkups") is not None
+    }
+    max_int: dict[str, int] = {
+        k: int(v["int_wkups"]) for k, v in baseline.items() if v.get("int_wkups") is not None
+    }
+
+    start_keys = set(baseline.keys())
+    all_seen_keys = set(start_keys)
+    membership_changed = False
+
+    for snap in samples:
+        procs = snap.get("procs", {})
+        keys = set(procs.keys())
+        if keys != start_keys:
+            membership_changed = True
+        all_seen_keys.update(keys)
+        for k, v in procs.items():
+            cpu = float(v["cputime_s"])
+            if cpu > max_cpu.get(k, 0.0):
+                max_cpu[k] = cpu
+            if v.get("idle_wkups") is not None:
+                iw = int(v["idle_wkups"])
+                if iw > max_idle.get(k, 0):
+                    max_idle[k] = iw
+            if v.get("int_wkups") is not None:
+                nw = int(v["int_wkups"])
+                if nw > max_int.get(k, 0):
+                    max_int[k] = nw
+
+    per_pid_cpu_s = sum(
+        max(0.0, cpu - float(baseline[k]["cputime_s"])) if k in baseline else cpu
+        for k, cpu in max_cpu.items()
+    )
+    reaped_cpu_s = 0.0
+    if (
+        start_snap.get("tree_cputime_incl_reaped_s") is not None
+        and end_snap.get("tree_cputime_incl_reaped_s") is not None
+    ):
+        reaped_cpu_s = max(
+            0.0, float(end_snap["tree_cputime_incl_reaped_s"]) - float(start_snap["tree_cputime_incl_reaped_s"])
+        )
+    cpu_delta_s = max(per_pid_cpu_s, reaped_cpu_s)
+
+    idle_delta: int | None = None
+    if has_idle:
+        per_pid_idle = sum(
+            max(0, iw - int(baseline[k]["idle_wkups"]))
+            if k in baseline and baseline[k].get("idle_wkups") is not None
+            else iw
+            for k, iw in max_idle.items()
+        )
+        reaped_idle = 0
+        if (
+            start_snap.get("tree_idle_wkups_incl_reaped") is not None
+            and end_snap.get("tree_idle_wkups_incl_reaped") is not None
+        ):
+            reaped_idle = max(
+                0, int(end_snap["tree_idle_wkups_incl_reaped"]) - int(start_snap["tree_idle_wkups_incl_reaped"])
+            )
+        idle_delta = max(per_pid_idle, reaped_idle)
+
+    int_delta: int | None = None
+    if has_int:
+        per_pid_int = sum(
+            max(0, nw - int(baseline[k]["int_wkups"]))
+            if k in baseline and baseline[k].get("int_wkups") is not None
+            else nw
+            for k, nw in max_int.items()
+        )
+        reaped_int = 0
+        if (
+            start_snap.get("tree_int_wkups_incl_reaped") is not None
+            and end_snap.get("tree_int_wkups_incl_reaped") is not None
+        ):
+            reaped_int = max(
+                0, int(end_snap["tree_int_wkups_incl_reaped"]) - int(start_snap["tree_int_wkups_incl_reaped"])
+            )
+        int_delta = max(per_pid_int, reaped_int)
+
+    end_keys = set(end_snap.get("procs", {}).keys())
+    root_keys = {k for k in all_seen_keys if k == str(root_pid) or k.startswith(f"{root_pid}:")}
+    exited_children = len((all_seen_keys - end_keys) - root_keys)
+
+    return {
+        "cpu_delta_s": cpu_delta_s,
+        "idle_wkups_delta": idle_delta,
+        "int_wkups_delta": int_delta,
+        "tree_membership_changed": membership_changed,
+        "exited_children_observed": exited_children,
+    }
+
+
 def run_benchmark(
     pid: int,
     warmup: float,
@@ -366,6 +624,7 @@ def run_benchmark(
     if warmup > 0:
         time.sleep(warmup)
 
+    host_start = sample_host_context()
     start_snap = snapshot_process_tree(pid)
     if start_snap is None:
         raise RuntimeError(f"Process {pid} exited before measurement started.")
@@ -392,17 +651,19 @@ def run_benchmark(
             if gpu["renderer_util_pct"] is not None:
                 gpu_renderer_samples.append(gpu["renderer_util_pct"])
 
-    end_snap = samples[-1]
     elapsed = max(0.001, time.monotonic() - t_start)
-    cpu_delta_s = max(0.0, end_snap["tree_cputime_s"] - start_snap["tree_cputime_s"])
+    host_end = sample_host_context()
+    deltas = accumulate_tree_deltas(start_snap, samples)
+    cpu_delta_s = deltas["cpu_delta_s"]
     avg_cpu_pct = (cpu_delta_s / elapsed) * 100.0
+    cpu_ms_per_idle_min = (cpu_delta_s * 1000.0) * (60.0 / elapsed)
 
     idle_wkups_per_sec = None
     int_wkups_per_sec = None
-    if start_snap["tree_idle_wkups"] is not None and end_snap["tree_idle_wkups"] is not None:
-        idle_wkups_per_sec = round(max(0, end_snap["tree_idle_wkups"] - start_snap["tree_idle_wkups"]) / elapsed, 2)
-    if start_snap["tree_int_wkups"] is not None and end_snap["tree_int_wkups"] is not None:
-        int_wkups_per_sec = round(max(0, end_snap["tree_int_wkups"] - start_snap["tree_int_wkups"]) / elapsed, 2)
+    if deltas["idle_wkups_delta"] is not None:
+        idle_wkups_per_sec = round(deltas["idle_wkups_delta"] / elapsed, 2)
+    if deltas["int_wkups_delta"] is not None:
+        int_wkups_per_sec = round(deltas["int_wkups_delta"] / elapsed, 2)
 
     phys_values = [s["tree_phys_mb"] for s in samples if s["tree_phys_mb"] is not None]
     return {
@@ -411,12 +672,18 @@ def run_benchmark(
         "samples": len(samples),
         "avg_cpu_pct": round(avg_cpu_pct, 4),
         "cpu_time_ms": round(cpu_delta_s * 1000.0, 2),
+        "cpu_ms_per_idle_min": round(cpu_ms_per_idle_min, 2),
         "rss_mb_avg": round(statistics.fmean(s["tree_rss_mb"] for s in samples), 2),
         "rss_mb_max": round(max(s["tree_rss_mb"] for s in samples), 2),
         "phys_footprint_mb_avg": round(statistics.fmean(phys_values), 2) if phys_values else None,
-        "child_count_max": max(s["child_count"] for s in samples),
+        "child_count_max": max(s["child_count"] for s in [start_snap, *samples]),
         "idle_wakeups_per_sec": idle_wkups_per_sec,
         "interrupt_wakeups_per_sec": int_wkups_per_sec,
+        "tree_membership_changed": deltas["tree_membership_changed"],
+        "exited_children_observed": deltas["exited_children_observed"],
+        "loadavg_start": host_start["loadavg"],
+        "loadavg_end": host_end["loadavg"],
+        "power_source": host_end["power_source"] or host_start["power_source"],
         "gpu_device_util_pct_avg": round(statistics.fmean(gpu_device_samples), 2) if gpu_device_samples else None,
         "gpu_renderer_util_pct_avg": (
             round(statistics.fmean(gpu_renderer_samples), 2) if gpu_renderer_samples else None
@@ -442,6 +709,8 @@ def main() -> int:
         help="Fail (exit 1) if interrupt_wakeups_per_sec exceeds this threshold (macOS).",
     )
     args = parser.parse_args()
+    if os.name != "posix":
+        parser.error("idle benchmarks require a Unix process sampler")
 
     repo_root = Path(__file__).resolve().parent.parent
     if args.pid is not None:
