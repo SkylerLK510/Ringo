@@ -10,6 +10,7 @@ backends, accounting and evaluation tools. For interactive use, start with the
 
 | Command | What it does |
 | --- | --- |
+| `check` | Says whether a change is done: runs the project's checks, has another vendor's model review it, prints one receipt |
 | `review` | Reviews a code change and lists its findings |
 | `design` | Writes a design proposal from a brief |
 | `work` | Writes or revises a set of files until fixed checks pass, then gets one review and makes one revision |
@@ -35,6 +36,60 @@ python3 -m unittest discover -s tests -q
 
 ## Using Ringo
 
+### Check that a change is done
+
+`ringo check` answers one question with evidence: is the change really done? It runs the project's own checks, then
+has a model from another vendor than the one that wrote the change review it, and prints one JSON receipt.
+
+```sh
+ringo check --test "python3 -m pytest -q"     # or declare the checks once, below
+ringo check --last                            # print the newest receipt again
+ringo check --demo                            # no sign-in: a built-in change and a bundled example review
+```
+
+`--demo` checks a small built-in repository where an agent's change passes its visible test but is wrong for
+even-length input. Its review is a fixed example reply shipped with Ringo, not a live model, and the receipt says so.
+
+Declare the checks once in `.ringo/checks.json` in the repository; `--test` adds more for one run:
+
+```json
+{"checks": [{"name": "test", "run": "python3 -m pytest -q", "timeout_s": 600},
+            {"name": "lint", "run": "ruff check ."}]}
+```
+
+The commands run in the repository through the shell, exactly as a terminal would run them, so treat a checks file
+in a repository you did not write the way you would treat its `Makefile`.
+
+**The verdict is decided in code, never by a model:**
+
+| Verdict | When | Exit code |
+| --- | --- | --- |
+| `done` | at least one check ran, every check passed, and the review found no defects (or `--no-review`) | 0 |
+| `not_done` | a check failed or ran past its timeout; the review is skipped, so no model call is spent | 1 |
+| `needs_attention` | the checks passed (or none ran) and the review reported defects | 1 |
+| `unverified` | no check ran and the review found nothing: nothing executed backs a "done" | 1 |
+| `blocked` | Ringo could not decide: the reviewer is not installed, the review failed, its reply neither listed a defect nor said "No defects found", or the change cannot be resolved | 2 |
+
+**What is compared.** With uncommitted changes, the working tree as it is (tracked and untracked, not ignored) against
+`HEAD`. Ringo stores the working tree as a commit object that no branch points to; it touches neither the index nor
+the files. With a clean tree, `HEAD` against where it left the default branch, else its parent. `--base` and `--head`
+choose commits.
+
+**Who reviews.** The author comes from `--author`, else from the environment (Claude Code and Codex set variables for
+the commands they run), else `unknown`. The reviewer is the first installed backend from another vendor: Codex
+(`codex-chatgpt`) for Claude's work, Claude for Codex's, and Codex then Claude for anyone else. `--reviewer` takes any
+`review --backend` form. A reviewer that is not installed blocks the run before any check starts, with the fix.
+
+**Model calls.** The review is one call of the default review plan plus at most one retry, and none when a check fails
+(`--review-on-fail` reviews anyway) or with `--no-review`. `--max-cost` stops the review from starting calls past a
+dollar amount.
+
+**The receipt** is printed as one JSON line and kept, with each check's whole output and the review's trace, in a new
+folder under `~/.local/share/ringo/checks/`. Its fields: `schema` (`ringo.check/1`), `verdict`, `reason`, `author`,
+`reviewer` (backend, vendor, why it was chosen), `cross_vendor`, `change` (base, head, diffstat), `checks` (command,
+exit code, timeout, seconds, output tail and its hash), `review` (status, findings with their locations, usage) and
+`cost` (model calls, tokens, dollars where the backend reports them). Shell agents may run `ringo check`.
+
 ### Review a change
 
 Prefer `--repo PATH --base SHA --head SHA [--pr-text FILE]`. Ringo then builds the review material itself, in code,
@@ -47,12 +102,24 @@ from git objects. This is read-only and offline, and an incomplete partial clone
 
 Other options:
 
-- **Size:** the material fits a byte budget (`--context-budget`, default 400000). The budget only drops context,
-  never the change itself.
-- **Changed files:** `--context-mode auto|full|windowed` (default `auto`). `full` sends every changed file whole;
+- **Size** uses `--context-budget`, which defaults to 400000 bytes. The budget limits unchanged context. If
+  the change and its manifest exceed the budget, Ringo sends the required material and reports the excess.
+- **Changed files** use `--context-mode auto|full|windowed|structured|compact` (default `auto`). `full` sends every changed file whole.
   `windowed` sends a changed file over 16000 bytes as line windows around its changes plus an outline, and lock or
   generated files as a stat line; `auto` is `full` unless the change alone is over the budget, then `windowed`,
   re-widened to fill the budget. Recall of windowed material is untested; see `docs/architecture/CONTEXT-COMPACTION.md`.
+- **Compact review material** uses `review --repo PATH --base SHA --head SHA --context-mode compact`. This opt-in
+  mode keeps the full three-dot diff, PR description and README, and uses windowed context. When the diff already
+  contains an exact copy of a new text file, its file block gives its line range at head and the file patch's
+  zero-based byte offset and length in UTF-8 review material (`material.txt` in a trace). To recover the file,
+  remove the leading `+` from the hunk lines and follow Git's missing trailing newline marker. If the Git diff
+  contains non-UTF-8 bytes, the manifest gives the whole rendered diff's byte range. In that range, replace each
+  `!RINGO_B64! ` line, including its trailing LF, with the bytes decoded from its base64 payload. Copy the other
+  lines unchanged. Ambiguous paths, binary files, generated files, renames and metadata changes use the
+  usual file-block fallbacks. The diff keeps every hunk, including those for generated files and lockfiles, so a
+  generated change can take more space than in `windowed`. The manifest lists coverage and omissions. The space
+  saved in changed-file blocks stays out of the unchanged-context allowance. To test changes from a checkout,
+  use its `python3 ringo.py` or rebuild its native CLI, with a private `RINGO_RELEASE_HOME` that has no active release.
 - **Your own material:** `--input FILE` takes the material as one file instead.
 - **Tools:** the call has no tools on `claude`, `codex-chatgpt` and `ollama:`. The `codex` preset keeps a read-only
   shell, and a custom command's tools are unknown.

@@ -1,0 +1,199 @@
+"""Offline checks of `ringo check`: fake reviewers only, no model calls."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'src'))
+import check  # noqa: E402
+
+PY = f'"{sys.executable}"'
+PASS = f'{PY} -c "pass"'
+CLEAN = 'What this change does: fixes add.\n\nNo defects found.\n'
+DEFECT = ('What this change does: changes add.\n\n### 1. add subtracts (`m.py:2`)\n- Code: `return a-b`\n'
+          '- Problem: add(1, 2) returns -1; it should return 3.\n- Fix: return a+b\n')
+REVIEWER = '''import os, sys
+sys.stdin.read()
+with open(os.environ["CALLS_FILE"], "a") as f:
+    f.write("call\\n")
+if os.environ.get("FAIL_REVIEW"):
+    sys.exit(3)
+sys.stdout.write(open(os.environ["REPLY_FILE"]).read())
+'''
+
+
+class CheckTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='ringo-check-test-'))
+        self.repo = self.tmp / 'repo'
+        self.repo.mkdir()
+        self.git('init', '-q')
+        self.git('config', 'user.email', 'owner@example.com')
+        self.git('config', 'user.name', 'Owner')
+        (self.repo / 'm.py').write_text('def add(a, b):\n    return a - b\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'start')
+        (self.repo / 'm.py').write_text('def add(a, b):\n    return a + b\n')  # the agent's uncommitted fix
+        (self.tmp / 'reviewer.py').write_text(REVIEWER)
+        self.reply = self.tmp / 'reply.md'
+        self.reply.write_text(CLEAN)
+        self.calls = self.tmp / 'calls.txt'
+        self.env = {**os.environ, 'RINGO_RELEASE_HOME': str(self.tmp / 'state'), 'CALLS_FILE': str(self.calls),
+                    'REPLY_FILE': str(self.reply)}
+        for key in ('RINGO_CHILD', 'RINGO_PIPELINE_CHILD', 'CLAUDECODE', 'CODEX_SANDBOX',
+                    'CODEX_SANDBOX_NETWORK_DISABLED', 'CODEX_THREAD_ID'):
+            self.env.pop(key, None)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def git(self, *args):
+        return subprocess.run(['git', '-C', str(self.repo), *args], check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def run_check(self, *args, env=None):
+        reviewer = f'{sys.executable} {self.tmp / "reviewer.py"}'
+        argv = [sys.executable, str(ROOT / 'ringo.py'), 'check', '--repo', str(self.repo), *args]
+        if '--reviewer' not in args and '--no-review' not in args:
+            argv += ['--reviewer', reviewer]
+        proc = subprocess.run(argv, capture_output=True, text=True, env=env or self.env, timeout=120)
+        receipt = json.loads(proc.stdout.strip().splitlines()[-1])
+        return proc.returncode, receipt
+
+    def model_calls(self):
+        return len(self.calls.read_text().splitlines()) if self.calls.exists() else 0
+
+    def test_passing_checks_and_a_clean_review_make_done_with_one_call(self):
+        head, index = self.git('rev-parse', 'HEAD'), self.git('diff', '--cached', '--stat')
+        code, r = self.run_check('--test', f'{PY} -c "import m; assert m.add(1, 2) == 3"',
+                                 '--author', 'claude')
+        self.assertEqual((code, r['verdict']), (0, 'done'), r)
+        self.assertEqual(r['schema'], 'ringo.check/1')
+        self.assertEqual(r['change']['head_is'], 'working tree')
+        self.assertEqual(r['change']['base'], head)
+        self.assertTrue(r['checks'][0]['passed'])
+        self.assertEqual(r['review']['findings'], [])
+        self.assertEqual(r['cost']['model_calls'], 1)
+        self.assertEqual(self.model_calls(), 1)
+        # the snapshot moved no branch and left the index and the files alone
+        self.assertEqual((self.git('rev-parse', 'HEAD'), self.git('diff', '--cached', '--stat')), (head, index))
+        self.assertIn('a + b', (self.repo / 'm.py').read_text())
+        saved = json.loads((Path(r['folder']) / 'receipt.json').read_text())
+        self.assertEqual(saved['verdict'], 'done')
+
+    def test_review_defects_make_needs_attention_with_located_findings(self):
+        self.reply.write_text(DEFECT)
+        code, r = self.run_check('--test', PASS)
+        self.assertEqual((code, r['verdict']), (1, 'needs_attention'))
+        self.assertEqual(r['review']['findings'], [{'n': 1, 'title': 'add subtracts (`m.py:2`)',
+                                                    'locations': ['m.py:2']}])
+
+    def test_an_unreadable_review_reply_is_not_a_clean_review(self):
+        self.reply.write_text('Looks fine to me overall, nothing jumped out.\n')
+        code, r = self.run_check('--test', PASS)
+        self.assertEqual(r['verdict'], 'blocked', r)
+        self.assertIn('No defects found', r['reason'])
+
+    def test_a_failing_check_is_not_done_and_spends_no_model_call(self):
+        code, r = self.run_check('--test', f'{PY} -c "print(1234); raise SystemExit(4)"')
+        self.assertEqual((code, r['verdict']), (1, 'not_done'))
+        self.assertEqual(r['checks'][0]['exit_code'], 4)
+        self.assertIn('1234', r['checks'][0]['output_tail'])
+        self.assertEqual(r['review']['status'], 'skipped')
+        self.assertEqual(self.model_calls(), 0)
+
+    def test_a_check_past_its_timeout_fails(self):
+        (self.repo / '.ringo').mkdir()
+        (self.repo / '.ringo/checks.json').write_text(json.dumps(
+            {'checks': [{'name': 'slow', 'run': f'{PY} -c "import time; time.sleep(5)"', 'timeout_s': 0.5}]}))
+        code, r = self.run_check('--no-review')
+        self.assertEqual((code, r['verdict']), (1, 'not_done'))
+        self.assertTrue(r['checks'][0]['timed_out'])
+
+    def test_no_checks_cannot_be_done(self):
+        code, r = self.run_check()
+        self.assertEqual((code, r['verdict']), (1, 'unverified'))
+
+    def test_checks_file_and_no_review(self):
+        (self.repo / '.ringo').mkdir()
+        (self.repo / '.ringo/checks.json').write_text(json.dumps({'checks': [{'name': 'unit', 'run': PASS}]}))
+        code, r = self.run_check('--no-review')
+        self.assertEqual((code, r['verdict']), (0, 'done'))
+        self.assertEqual([c['name'] for c in r['checks']], ['unit'])
+        self.assertEqual(self.model_calls(), 0)
+
+    def test_a_bad_checks_file_is_blocked(self):
+        (self.repo / '.ringo').mkdir()
+        (self.repo / '.ringo/checks.json').write_text('{"checks": [{"name": "x"}]}')
+        code, r = self.run_check('--no-review')
+        self.assertEqual((code, r['verdict']), (2, 'blocked'))
+        self.assertIn('"run"', r['reason'])
+
+    def test_a_missing_reviewer_is_blocked_before_any_check_runs_and_last_finds_it(self):
+        code, r = self.run_check('--test', f'{PY} -c "open(\'ran\', \'w\')"', '--reviewer', 'ringo-no-such-program -p')
+        self.assertEqual((code, r['verdict']), (2, 'blocked'))
+        self.assertIn('not installed', r['reason'])
+        self.assertFalse((self.repo / 'ran').exists())
+        proc = subprocess.run([sys.executable, str(ROOT / 'ringo.py'), 'check', '--last'], capture_output=True,
+                              text=True, env=self.env)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(json.loads(proc.stdout)['folder'], r['folder'])
+
+    def test_a_failing_review_is_blocked_after_at_most_two_calls(self):
+        env = {**self.env, 'FAIL_REVIEW': '1'}
+        code, r = self.run_check('--test', PASS, env=env)
+        self.assertEqual((code, r['verdict']), (2, 'blocked'))
+        self.assertEqual(r['review']['status'], 'failed')
+        self.assertEqual(self.model_calls(), 2)  # the default plan's one call and its one retry
+
+    def test_committed_change_compares_with_the_parent(self):
+        self.git('commit', '-qam', 'fix')
+        code, r = self.run_check('--test', PASS)
+        self.assertEqual(r['change']['head_is'], 'commit')
+        self.assertEqual(r['change']['base'], self.git('rev-parse', 'HEAD~1'))
+
+    def test_the_reviewer_is_from_another_vendor(self):
+        installed = {'codex', 'claude'}
+        which = lambda p: p if p in installed else None  # noqa: E731
+        self.assertEqual(check.pick_reviewer('claude', which)[0], 'codex-chatgpt')
+        self.assertEqual(check.pick_reviewer('codex', which)[0], 'claude')
+        installed.discard('codex')
+        self.assertEqual(check.pick_reviewer('unknown', which)[0], 'claude')
+        self.assertIsNone(check.pick_reviewer('claude', which)[0])
+        self.assertEqual([check.vendor_of(b) for b in ('claude', 'codex-chatgpt@gpt-5/low', 'claude:my -p', 'x')],
+                         ['claude', 'codex', 'claude', 'unknown'])
+
+    def test_the_author_comes_from_the_environment(self):
+        self.assertEqual(check.detect_author({'CLAUDECODE': '1'}), 'claude')
+        self.assertEqual(check.detect_author({'CODEX_SANDBOX': 'seatbelt'}), 'codex')
+        self.assertEqual(check.detect_author({}), 'unknown')
+
+    def test_cross_vendor_is_recorded(self):
+        code, r = self.run_check('--test', PASS, '--author', 'codex', '--reviewer', 'claude:' + sys.executable +
+                                 ' ' + str(self.tmp / 'reviewer.py'))
+        self.assertEqual(r['reviewer']['vendor'], 'claude')
+        self.assertIs(r['cross_vendor'], True)
+
+    def test_the_demo_needs_no_sign_in_and_says_its_review_is_not_live(self):
+        proc = subprocess.run([sys.executable, str(ROOT / 'ringo.py'), 'check', '--demo'], capture_output=True,
+                              text=True, env=self.env, timeout=120)
+        r = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual((proc.returncode, r['verdict']), (1, 'needs_attention'))
+        self.assertTrue(r['checks'][0]['passed'])
+        self.assertIn('not a live model', r['demo'])
+        self.assertIn('even-length', r['review']['findings'][0]['title'])
+        self.assertIn('not a live model', proc.stderr)
+
+    def test_shell_agents_may_run_check(self):
+        env = {**self.env, 'RINGO_CHILD': '1'}
+        code, r = self.run_check('--test', PASS, '--no-review', env=env)
+        self.assertEqual(r['verdict'], 'done')
+
+
+if __name__ == '__main__':
+    unittest.main()

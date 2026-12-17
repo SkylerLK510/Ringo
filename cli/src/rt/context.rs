@@ -12,6 +12,7 @@
 #![cfg_attr(not(unix), allow(unused_imports, dead_code))]
 
 use crate::rt::{Error, Exc, Result, py};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fancy_regex::Regex as Fancy;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -37,7 +38,8 @@ pub const LONG_LINE: usize = 1000;
 /// Outline lines of one windowed changed file before it summarizes the rest.
 pub const OUTLINE_LISTED: usize = 200;
 /// 'structured' is opt-in and experimental: never chosen by 'auto', and recall against 'full' is not measured.
-pub const MODES: [&str; 4] = ["auto", "full", "windowed", "structured"];
+pub const MODES: [&str; 5] = ["auto", "full", "windowed", "structured", "compact"];
+const DIFF_ESCAPE: &str = "!RINGO_B64! ";
 /// Structured mode: an enclosing unit longer than this is windowed instead (not tuned yet).
 pub const UNIT_LINES: i64 = 400;
 /// Lock files and generated files (windowed mode): no file block, no diff section, only a stat line.
@@ -1735,7 +1737,8 @@ pub fn build(repo: &Path, base: &str, head: &str, pr_text: Option<&str>, budget:
 /// `build` with a mode: 'full' sends every changed file whole (the control of any comparison); 'windowed' sends a
 /// changed file over WHOLE_FILE as windows of +-changed_window lines around its changes plus an outline, and lock and
 /// generated files as a stat line; 'auto' builds 'full' and, only if the change alone is over the budget, 'windowed'
-/// instead, then spends what the budget has left re-widening the windows.
+/// instead, then spends what the budget has left re-widening the windows. 'compact' uses windowed context and
+/// keeps the full diff, using it in place of duplicate file blocks for verified whole new text files.
 pub fn build_mode(
     repo: &Path,
     base: &str,
@@ -1751,7 +1754,7 @@ pub fn build_mode(
     }
     if !MODES.contains(&mode) {
         return Err(ctx(format!(
-            "the context mode must be auto, full, windowed or structured, not {}",
+            "the context mode must be auto, full, windowed, structured or compact, not {}",
             py::repr(mode)
         )));
     }
@@ -1765,6 +1768,7 @@ pub fn build_mode(
     let how = |windowed, auto_need| How {
         windowed,
         structured: false,
+        compact: false,
         window: changed_window,
         auto_need,
     };
@@ -1783,9 +1787,11 @@ pub fn build_mode(
         return Ok(if plain.len() < material.len() { plain } else { material });
     }
     let structured = mode == "structured";
+    let compact = mode == "compact";
     let how = How {
         structured,
-        ..how(mode == "windowed" || structured, None)
+        compact,
+        ..how(mode == "windowed" || structured || compact, None)
     };
     Ok(_build(&repo, base, head, pr_text, budget, &mut objects, how)?.0)
 }
@@ -1802,6 +1808,7 @@ struct How {
     windowed: bool,
     /// with windowed: large changed Python files keep their changed lines' enclosing units whole
     structured: bool,
+    compact: bool,
     window: i64,
     auto_need: Option<i64>,
 }
@@ -1921,6 +1928,83 @@ pub fn replace_generated(
     (out, matched)
 }
 
+/// Render Git's exact patch as UTF-8, encoding only invalid lines or literal marker lines when needed.
+fn render_compact_diff(raw: Vec<u8>) -> (String, bool) {
+    let invalid = match String::from_utf8(raw) {
+        Ok(diff) => return (diff, false),
+        Err(invalid) => invalid.into_bytes(),
+    };
+    let mut diff = String::with_capacity(invalid.len());
+    for row in invalid.split_inclusive(|&b| b == b'\n') {
+        if let Ok(line) = std::str::from_utf8(row)
+            && !line.starts_with(DIFF_ESCAPE)
+        {
+            diff.push_str(line);
+        } else {
+            diff.push_str(DIFF_ESCAPE);
+            STANDARD.encode_string(row, &mut diff);
+            diff.push('\n');
+        }
+    }
+    (diff, true)
+}
+
+/// Byte bounds of unique diff sections for ordinary added paths. Git's fixed hunk prefixes keep source lines
+/// distinct from section headers. The PR description and other material never enter this parser.
+fn added_sections<'a>(diff: &str, pairs: &'a [Pair]) -> HashMap<&'a str, Option<(usize, usize)>> {
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^diff --git [^\n]*").unwrap());
+    let expected: HashMap<String, &str> = pairs
+        .iter()
+        .filter_map(|(old, new)| old.is_none().then_some(new.as_deref()).flatten())
+        .filter(|path| {
+            !path.is_empty()
+                && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+                && !is_noise(path)
+                && !READMES.contains(&path.rsplit('/').next().unwrap_or(""))
+        })
+        .map(|path| (format!("diff --git a/{path} b/{path}"), path))
+        .collect();
+    let mut sections = HashMap::new();
+    let mut headers = HEADER.find_iter(diff).peekable();
+    while let Some(header) = headers.next() {
+        if let Some(&path) = expected.get(header.as_str()) {
+            let end = headers.peek().map_or(diff.len(), |next| next.start());
+            sections
+                .entry(path)
+                .and_modify(|section| *section = None)
+                .or_insert(Some((header.start(), end)));
+        }
+    }
+    sections
+}
+
+/// Number of source lines iff this single new-file hunk represents the validated UTF-8 blob exactly.
+fn added_diff_lines(section: &str, path: &str, text: &str) -> Option<usize> {
+    static INDEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^index 0{4,64}\.\.[0-9a-f]{4,64}$").unwrap());
+    let (_, body) = section.split_once('\n')?;
+    let mut fields = body.splitn(6, '\n');
+    if fields.next()? != "new file mode 100644"
+        || !INDEX.is_match(fields.next()?)
+        || fields.next()? != "--- /dev/null"
+        || fields.next()? != format!("+++ b/{path}")
+        || text.is_empty()
+    {
+        return None;
+    }
+    let ended = text.ends_with('\n');
+    let lines = text.bytes().filter(|&b| b == b'\n').count() + usize::from(!ended);
+    let range = if lines == 1 { String::new() } else { format!(",{lines}") };
+    if fields.next()? != format!("@@ -0,0 +1{range} @@") {
+        return None;
+    }
+    let mut body = fields.next()?;
+    for row in text.split_inclusive('\n') {
+        body = body.strip_prefix('+')?.strip_prefix(row)?;
+    }
+    let tail = if ended { "" } else { "\n\\ No newline at end of file\n" };
+    (body == tail).then_some(lines)
+}
+
 /// (material, bytes of the change alone: PR text, diff, changed files, README).
 fn _build(
     repo: &Path,
@@ -1934,6 +2018,7 @@ fn _build(
     let How {
         windowed,
         structured,
+        compact,
         window,
         auto_need,
     } = how;
@@ -1947,20 +2032,35 @@ fn _build(
         }
     }
     complete(repo, &revs)?;
-    let diff = git(
-        repo,
-        &[
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-M",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            &format!("{base_id}...{head_id}"),
-        ],
-    )?;
+    let mut diff_args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-M",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ];
+    if compact {
+        diff_args.extend([
+            "--output-indicator-new=+",
+            "--output-indicator-old=-",
+            "--output-indicator-context= ",
+        ]);
+    }
+    let revisions = format!("{base_id}...{head_id}");
+    diff_args.push(&revisions);
+    let (diff, diff_escaped) = if compact {
+        render_compact_diff(git_binary(repo, &diff_args)?)
+    } else {
+        (git(repo, &diff_args)?, false)
+    };
     let pairs = changes(repo, &mb, &head_id)?;
+    let sections = if compact {
+        added_sections(&diff, &pairs)
+    } else {
+        HashMap::new()
+    };
     let changed: Vec<String> = pairs
         .iter()
         .filter_map(|(_, new)| new.clone().filter(|n| !n.is_empty()))
@@ -1977,7 +2077,9 @@ fn _build(
             if structured {
                 neighbors.insert(i, deletion_neighbors(&text));
             }
-            if let Some(kind) = generated_kind_of(repo, &mb, &head_id, old.as_deref(), new.as_deref(), objects)? {
+            if !(compact && new.as_deref().is_some_and(|path| READMES.contains(&path)))
+                && let Some(kind) = generated_kind_of(repo, &mb, &head_id, old.as_deref(), new.as_deref(), objects)?
+            {
                 kinds.insert(i, kind);
             }
         }
@@ -1992,12 +2094,30 @@ fn _build(
         parts.push(format!("=== PR description ===\n{pr}"));
     }
     let diff_at = parts.len();
-    parts.push(format!("=== change.diff ===\n{diff}"));
+    let diff_label = "=== change.diff ===\n";
+    let diff_start = if compact {
+        parts.iter().map(|part| part.len() + 1).sum::<usize>() + diff_label.len()
+    } else {
+        0
+    };
+    parts.push(format!("{diff_label}{diff}"));
     let mut submodules = Vec::new();
     let mut wfiles: Vec<Wide> = Vec::new(); // windowed changed files, in change order
     let mut fallbacks: Vec<String> = Vec::new(); // structured mode: large changed files windowed without structure, and why
+    let (mut compact_count, mut compact_saved) = (0, 0);
     for path in &changed {
-        let text = match blob(repo, &head_id, path, Some(objects))? {
+        let text = blob(repo, &head_id, path, Some(objects))?;
+        let label = format!("=== {path} (after the change) ===\n");
+        let coverage = sections
+            .get(path.as_str())
+            .and_then(|section| *section)
+            .filter(|_| !kinds.contains_key(&pair_of[path.as_str()]))
+            .zip(text.as_deref())
+            .and_then(|((start, end), text)| {
+                added_diff_lines(&diff[start..end], path, text).map(|lines| (start, end, lines))
+            });
+        let mut wide_entry = None;
+        let block = match text {
             Some(_) if windowed && kinds.contains_key(&pair_of[path.as_str()]) => {
                 let (added, deleted) = stats[&pair_of[path.as_str()]];
                 parts.push(format!(
@@ -2005,7 +2125,9 @@ fn _build(
                 ));
                 continue;
             }
-            Some(text) if windowed && text.len() > WHOLE_FILE as usize => {
+            Some(text)
+                if windowed && text.len() > WHOLE_FILE as usize && !(compact && READMES.contains(&path.as_str())) =>
+            {
                 let raw = line_rows(&text);
                 let cut: BTreeSet<i64> = raw
                     .iter()
@@ -2051,23 +2173,37 @@ fn _build(
                     cut,
                 };
                 wide(&mut entry, window);
-                parts.push(entry.block.clone());
-                wfiles.push(entry);
-                continue;
+                let block = entry.block.clone();
+                wide_entry = Some(entry);
+                block
             }
-            Some(text) => text,
+            Some(text) => format!("{label}{text}"),
             None => match tree_entry(repo, &head_id, path)? {
                 Some(e) if e[1] == "commit" => {
                     submodules.push(format!("{path} at {}", e[2]));
                     format!(
-                        "(submodule at commit {}; its contents are not in this repository and are not shown)\n",
+                        "{label}(submodule at commit {}; its contents are not in this repository and are not shown)\n",
                         e[2]
                     )
                 }
-                _ => "(binary or not UTF-8 text; not shown)\n".to_string(),
+                _ => format!("{label}(binary or not UTF-8 text; not shown)\n"),
             },
         };
-        parts.push(format!("=== {path} (after the change) ===\n{text}"));
+        if let Some((start, end, lines)) = coverage {
+            let reference = format!(
+                "{label}(Complete source in change.diff, new-file hunk, lines 1-{lines}. File patch at byte offset {}, length {}.)\n",
+                diff_start + start,
+                end - start,
+            );
+            if reference.len() < block.len() {
+                compact_count += 1;
+                compact_saved += (block.len() - reference.len()) as i64;
+                parts.push(reference);
+                continue;
+            }
+        }
+        wfiles.extend(wide_entry);
+        parts.push(block);
     }
     let locks: BTreeMap<usize, (usize, usize)> = kinds
         .iter()
@@ -2075,7 +2211,7 @@ fn _build(
         .map(|(i, _)| (*i, stats[i]))
         .collect();
     let mut matched = BTreeSet::new();
-    if !locks.is_empty() {
+    if !locks.is_empty() && !compact {
         let (cut, m) = replace_generated(&diff, &pairs, &locks);
         parts[diff_at] = format!("=== change.diff ===\n{cut}");
         matched = m;
@@ -2127,10 +2263,12 @@ fn _build(
         let (a, d) = stats[&i];
         if kind == "lock" && matched.contains(&i) {
             cut_notes.push(format!("{name}: +{a} -{d} lines"));
-        } else if kind == "lock" {
+        } else if kind == "lock" && !compact {
             kept_notes.push(format!(
                 "{name}: generated or lock file; diff kept (could not be matched)"
             ));
+        } else if kind == "lock" {
+            kept_notes.push(format!("{name}: +{a} -{d} lines; full diff kept"));
         } else {
             kept_notes.push(format!(
                 "{name}: +{a} -{d} lines; file block shown as a stat line (marked generated); diff kept"
@@ -2142,7 +2280,9 @@ fn _build(
             "=== context manifest ===".to_string(),
             format!(
                 "Built by Ringo from git objects, read-only: base {base_id}, head {head_id}, merge-base {mb}; budget {budget} bytes{}.",
-                if structured {
+                if compact {
+                    "; changed files: compact"
+                } else if structured {
                     "; changed files: structured"
                 } else if windowed {
                     "; changed files: windowed"
@@ -2157,6 +2297,18 @@ fn _build(
             ));
         }
         lines.push(format!("Always included: {always}."));
+        if compact {
+            lines.push(format!(
+                "Complete added files covered by the diff: {compact_count}; saved {compact_saved} file-block bytes."
+            ));
+        }
+        if diff_escaped {
+            lines.push(format!(
+                "Diff at byte offset {diff_start}, length {}. Decode each {} line from base64, including its original line ending.",
+                diff.len(),
+                DIFF_ESCAPE.trim_end(),
+            ));
+        }
         if windowed {
             let wnotes: Vec<String> = wfiles
                 .iter()
@@ -2230,10 +2382,12 @@ fn _build(
     let (mut added, mut skipped, mut unreadable): (Vec<Added>, Vec<String>, Vec<String>) = (vec![], vec![], vec![]);
     // Bytes so far: the change, the empty manifest, and slack for the '... and N more' lines. Exact check at the end.
     let mut used = required.len() as i64 + 1 + manifest(&added, &skipped, &unreadable, &wfiles).len() as i64 + 3 * 40;
+    // Leave the removed bytes out of the unchanged-context allowance instead of refilling it.
+    let selection_budget = budget - compact_saved;
     for (path, entry) in rank(found) {
         let why = describe(&entry.why);
         let label = format!("=== {path} (unchanged, at head) ===\n");
-        let room = budget
+        let room = selection_budget
             - used
             - 1
             - label.len() as i64
@@ -2294,17 +2448,21 @@ fn _build(
             all.push(&m);
             all.join("\n")
         };
-    while !added.is_empty() && material(&required, &added, &skipped, &unreadable, &wfiles).len() as i64 > budget {
+    while !added.is_empty()
+        && material(&required, &added, &skipped, &unreadable, &wfiles).len() as i64 > selection_budget
+    {
         // only if the estimate above was short
         let last = added.pop().expect("not empty");
         skipped.insert(0, last.skip);
     }
     if skipped.len() > 1
-        && (required.len() as i64) < budget
+        && (compact || (required.len() as i64) < budget)
         && budget < material(&required, &added, &skipped, &unreadable, &wfiles).len() as i64
     {
-        // the list itself overflows
-        skipped = vec![format!("{} unchanged file(s) that reference the change", skipped.len())];
+        let summary = format!("{} unchanged file(s) that reference the change", skipped.len());
+        if !compact || summary.len() + 3 < listing(&skipped).iter().map(|line| line.len() + 1).sum::<usize>() {
+            skipped = vec![summary];
+        }
     }
     if auto_need.is_some() {
         // Auto mode: the windows were the price of fitting; the context blocks are placed, so spend what is left on

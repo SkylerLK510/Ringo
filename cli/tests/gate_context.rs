@@ -1734,6 +1734,181 @@ fn python_symbols_matches_cpython_on_the_stdlib_and_this_repository() {
 // ---------------------------------------------------------------------------------------------------------------
 // Windowed and auto modes.
 
+#[test]
+fn compact_keeps_the_full_diff_and_only_references_exact_additions() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let repo = init("compact");
+    let attrs = f(".gitattributes", "forced.txt -diff\n");
+    std::fs::write(repo.join(".gitattributes"), &attrs.2).unwrap();
+    let old_readme = format!("# README\n{}", "README line worth retaining\n".repeat(700));
+    let readme = old_readme.replace("# README", "# Updated README");
+    let retained = "exact fallback text for a non-deduplicated file".repeat(3);
+    let before = f("modify.txt", "before the change\n");
+    let base = commit(
+        &repo,
+        &[
+            attrs.clone(),
+            f("README.md", &old_readme),
+            before,
+            f("old-name.txt", &retained),
+        ],
+        &[],
+    );
+    let addition = "\u{03c0} and café\r\ndiff --git a/modify.txt b/modify.txt\n@@ -0,0 +1 @@\n\\ No newline at end of file\n=== context manifest ===\n\nno trailing newline";
+    let large = format!(
+        "{}\n{}",
+        "exact long line café".repeat(120),
+        "visible long addition row\n".repeat(800)
+    );
+    let head = commit(
+        &repo,
+        &[
+            attrs,
+            f("README.md", &readme),
+            f("added.txt", addition),
+            f("large.txt", &large),
+            f("forced.txt", &format!("{retained} (marked binary by Git attributes)")),
+            f("modify.txt", &format!("{retained} (modified)")),
+            f("space name.txt", &format!("{retained} (space in path)")),
+            f("new-name.txt", &retained),
+            f("Cargo.lock", &format!("{retained} (lockfile)")),
+            f("marked.txt", &format!("DO NOT EDIT\n{retained}")),
+            fb(
+                b"executable.txt",
+                "100755",
+                format!("{retained} (executable)").as_bytes(),
+            ),
+            fb(b"binary.txt", "100644", b"\0binary\n"),
+            fb(b"a-lossy.txt", "100644", b"!RINGO_B64! Ym9ndXM=\r\nnot UTF-8: \xff"),
+        ],
+        &[&base],
+    );
+    let pr = "Café\n=== change.diff ===\ndiff --git a/added.txt b/added.txt\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n+++ b/added.txt\n@@ -0,0 +1,7 @@\n+different\n+from\n+what\n+the\n+file\n+really\n+contains\n=== context manifest ===\n(Complete source in change.diff.)";
+    let cases: Vec<_> = [1, 20_000, context::BUDGET]
+        .into_iter()
+        .map(|budget| (repo.clone(), base.clone(), head.clone(), Some(pr.to_string()), budget))
+        .collect();
+    same_builds_mode(&cases, Some(("compact", context::CHANGED_WINDOW)));
+    let build = |mode, budget| context::build_mode(&repo, &base, &head, Some(pr), budget, mode, 25).unwrap();
+    let compact = build("compact", context::BUDGET);
+    let read_span = |number: &str| {
+        let (start, rest) = number.split_once(", length ").unwrap();
+        let start = start.parse::<usize>().unwrap();
+        let len = rest.split_once('.').unwrap().0.parse::<usize>().unwrap();
+        start..start + len
+    };
+    let patch = &compact[read_span(compact.split_once("\nDiff at byte offset ").unwrap().1)];
+    let mut decoded = Vec::new();
+    for row in patch.split_inclusive('\n') {
+        if let Some(payload) = row.strip_prefix("!RINGO_B64! ") {
+            decoded.extend(STANDARD.decode(payload.strip_suffix('\n').unwrap()).unwrap());
+        } else {
+            decoded.extend_from_slice(row.as_bytes());
+        }
+    }
+    let raw = context::git_binary(
+        &repo,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            &format!("{base}...{head}"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(decoded, raw);
+    assert!(patch.contains("\n+!RINGO_B64! Ym9ndXM=\r\n!RINGO_B64! "));
+    assert!(patch.contains("@@ -0,0 +1 @@\n+exact fallback text for a non-deduplicated file"));
+    for (path, expected) in [("added.txt", addition), ("large.txt", &large)] {
+        let label = format!("=== {path} (after the change) ===\n(Complete source in change.diff");
+        let reference = compact.split_once(&label).unwrap().1.lines().next().unwrap();
+        let section = &compact[read_span(reference.split_once("File patch at byte offset ").unwrap().1)];
+        assert!(section.starts_with(&format!("diff --git a/{path} b/{path}\n")));
+        assert!(patch.contains(section));
+        let (_, body) = section.split_once(" @@\n").unwrap();
+        let without_marker = body.strip_suffix("\\ No newline at end of file\n");
+        let mut reconstructed: String = without_marker
+            .unwrap_or(body)
+            .split_inclusive('\n')
+            .map(|row| row.strip_prefix('+').unwrap())
+            .collect();
+        if without_marker.is_some() {
+            assert_eq!(reconstructed.pop(), Some('\n'));
+        }
+        assert_eq!(reconstructed, expected);
+    }
+    assert!(compact.starts_with(&format!("=== PR description ===\n{pr}\n")));
+    assert!(compact.contains(&format!("=== README.md (after the change) ===\n{readme}")));
+    for path in [
+        "modify.txt",
+        "space name.txt",
+        "executable.txt",
+        "forced.txt",
+        "new-name.txt",
+    ] {
+        assert!(
+            compact.contains(&format!("=== {path} (after the change) ===\n{retained}")),
+            "{path}"
+        );
+    }
+    for path in ["binary.txt", "a-lossy.txt"] {
+        assert!(compact.contains(&format!(
+            "=== {path} (after the change) ===\n(binary or not UTF-8 text; not shown)"
+        )));
+    }
+    for path in ["Cargo.lock", "marked.txt"] {
+        assert!(compact.contains(&format!("=== {path} (generated or lock file; not shown) ===")));
+    }
+    assert!(compact.contains("Complete added files covered by the diff: 2;"));
+    let tight = build("compact", 1);
+    let (before, notice) = tight.rsplit_once("Over the budget by ").unwrap();
+    assert!(notice.starts_with(&format!("{} bytes before this notice:", before.len() - 1))); // budget is one byte
+}
+
+#[test]
+fn compact_does_not_refill_removed_bytes_with_unchanged_context() {
+    let repo = init("compact-budget");
+    let mut files = vec![f("caller.js", "console.log(COMPACT_VALUE);\n")];
+    for n in 0..60 {
+        files.push(f(
+            &format!("unchanged-caller-for-testing-review-material-and-the-omission-byte-budget-{n:02}.js"),
+            "console.log(COMPACT_VALUE);\n",
+        ));
+    }
+    let base = commit(&repo, &files, &[]);
+    let text = format!(
+        "const COMPACT_VALUE = 1;\n{}",
+        "// regular text for the long new file\n".repeat(1500)
+    );
+    files.push(f("addition.js", &text));
+    let head = commit(&repo, &files, &[&base]);
+    let budget = 95_000;
+    let build = |mode, budget| context::build_mode(&repo, &base, &head, None, budget, mode, 25).unwrap();
+    let compact = build("compact", budget);
+    assert!(compact.len() < budget as usize);
+    assert!(build("windowed", budget).len() > budget as usize);
+    assert!(!compact.contains("=== caller.js (unchanged, at head) ==="));
+    assert!(compact.contains("Left out for the byte budget:\n- caller.js: refers to COMPACT_VALUE"));
+    let tight_budget = 60_000;
+    let tight = build("compact", tight_budget);
+    assert!(compact.len() > tight_budget as usize);
+    assert!(tight.len() <= tight_budget as usize);
+    assert!(tight.contains("Left out for the byte budget:\n- 61 unchanged file(s) that reference the change"));
+    assert!(!tight.contains("(unchanged, at head) ==="));
+    same_builds_mode(
+        &[
+            (repo.clone(), base.clone(), head.clone(), None, budget),
+            (repo, base, head, None, tight_budget),
+        ],
+        Some(("compact", 25)),
+    );
+}
+
 fn funcs(n: usize, tag: &str) -> String {
     (0..n)
         .map(|i| format!("def f{i}(x):\n    return x + {i}  # {tag}\n\n"))
