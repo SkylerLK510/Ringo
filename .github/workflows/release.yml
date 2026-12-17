@@ -6,8 +6,10 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+# Read-only by default: only the publish job writes the release. The build job runs every locked crate's build
+# script, so it must not hold a token that can replace release assets.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}
@@ -41,6 +43,8 @@ jobs:
             bin: ringo.exe
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
@@ -137,6 +141,10 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [tests, build]
+    # A manual run on another branch must not become the `latest` every install and update takes.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

@@ -392,7 +392,7 @@ class NativeWindowsPrivacyTest(unittest.TestCase):
     def test_refreshed_auth_does_not_inherit_the_owner_parents_acl(self):
         with tempfile.TemporaryDirectory() as d:
             owner, copy = Path(d) / 'auth.json', Path(d) / 'copy.json'
-            old, new = b'{"token":"old"}', b'{"token":"new"}'
+            old, new = b'{"tokens":{"refresh_token":"old"}}', b'{"tokens":{"refresh_token":"new"}}'
             owner.write_bytes(old)
             copy.write_bytes(new)
             backends._sync_codex_auth(owner, old, copy)

@@ -60,6 +60,13 @@ Declare the checks once in `.ringo/checks.json` in the repository; `--test` adds
 The commands run in the repository through the shell, exactly as a terminal would run them, so treat a checks file
 in a repository you did not write the way you would treat its `Makefile`.
 
+**A checks file the change wrote does not run.** The checks decide the verdict and run as you, with your whole
+environment, so `.ringo/checks.json` must read exactly as it did at the change's base and, on a branch, where the
+branch left the default branch. If it is new or different there, nothing runs: the receipt is `blocked` and lists the
+commands under `checks_to_trust`. Read them, and if they are right run `ringo check --trust-checks` yourself; the
+receipt then records `checks_trusted`. The flag is refused inside the Ringo shell, and the ringo-harness skill
+refuses it from an agent, so an agent cannot weaken its own checks and call the result done.
+
 **The verdict is decided in code, never by a model:**
 
 | Verdict | When | Exit code |

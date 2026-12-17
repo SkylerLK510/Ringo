@@ -789,7 +789,8 @@ if refresh:
         os.symlink(refresh[len('symlink:'):], a)
     else:
         body = {'garbage': b'{"tokens": ', 'utf16': json.dumps({'tokens': {'refresh_token': 'r16'}}).encode('utf-16'),
-                'nan': b'{"tokens": {"refresh_token": "rn"}, "x": NaN}',
+                'nan': b'{"tokens": {"refresh_token": "rn"}, "x": NaN}', 'empty': b'{}', 'list': b'[]',
+                'no-tokens': b'{"tokens": {}}',
                 'deep': b'{"x": ' + b'[' * 200000 + b']' * 200000 + b'}',
                 'deep5k': b'{"tokens": {"refresh_token": "rd"}, "x": ' + b'[' * 5000 + b']' * 5000 + b'}'}.get(refresh) or json.dumps({'tokens': {'refresh_token': refresh}}).encode()
         with open(os.path.join(c, 'tmp'), 'wb') as f:
@@ -1567,6 +1568,18 @@ fn private_codex_home_and_login_write_back() {
     same(codex_case("refresh-garbage").env("FAKE_REFRESH", "garbage"));
     same(codex_case("refresh-utf16").env("FAKE_REFRESH", "utf16"));
     same(codex_case("refresh-nan").env("FAKE_REFRESH", "nan"));
+    // a child that empties its copy does not sign the owner out
+    for (case, body) in [
+        ("refresh-empty", "empty"),
+        ("refresh-list", "list"),
+        ("refresh-no-tokens", "no-tokens"),
+    ] {
+        let seen = same(codex_case(case).env("FAKE_REFRESH", body));
+        assert_eq!(
+            seen.owner[".codex/auth.json"]["data"],
+            json!("{\"tokens\": {\"refresh_token\": \"r1\"}}")
+        );
+    }
     same(codex_case("refresh-deep-but-valid").env("FAKE_REFRESH", "deep5k"));
     let seen = same(
         codex_case("owner-changed")
