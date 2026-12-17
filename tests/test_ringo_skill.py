@@ -379,6 +379,22 @@ class Helper(unittest.TestCase):
                                    '--', '--backend', str(self.model), env=self.env)
         self.assertEqual((code, full_out['context_mode']), (0, 'full'))
 
+    def test_explicit_base_behind_main_uses_three_dot_diff_for_context_mode(self):
+        # Branch off main, add a small change on the branch, and advance main with a >48 KB file.
+        git(self.repo, 'checkout', '-b', 'feature')
+        (self.repo / 'small.py').write_text('x = 1\n')
+        git(self.repo, 'add', 'small.py')
+        git(self.repo, 'commit', '-m', 'small feature change')
+        git(self.repo, 'checkout', 'main')
+        (self.repo / 'unrelated_big.py').write_text('# main filler\n' * 4000)  # > 48 KB
+        git(self.repo, 'add', 'unrelated_big.py')
+        git(self.repo, 'commit', '-m', 'large unrelated commit on main')
+        git(self.repo, 'checkout', 'feature')
+        code, out, proc = helper('review', '--repo', str(self.repo), '--base', 'main',
+                                 '--', '--backend', str(self.model), env=self.env)
+        self.assertEqual(code, 0, proc.stdout + proc.stderr)
+        self.assertEqual(out['context_mode'], 'auto')
+
     def test_digest_budgets_sections_and_neutralizes_delimiters(self):
         rs = self.import_helper()
         with mock.patch.dict(os.environ, self.env, clear=True):

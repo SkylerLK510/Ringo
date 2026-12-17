@@ -230,7 +230,7 @@ def change(args):
 
 def changed_files_bytes(repo, base, head):
     """Total byte size of changed files at head (ignoring deletions), offline via git object metadata."""
-    names = git(repo, 'diff', '--name-only', '--diff-filter=ACMRT', f'{base}..{head}', check=False)
+    names = git(repo, 'diff', '--name-only', '--diff-filter=ACMRT', f'{base}...{head}', check=False)
     if not names:
         return 0
     specs = '\n'.join(f'{head}:{name}' for name in names.splitlines() if name) + '\n'
