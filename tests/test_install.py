@@ -49,9 +49,10 @@ class InstallScriptTest(unittest.TestCase):
         (self.feed / "manifest.json").write_text(json.dumps(
             {"tag": "latest", "commit": COMMIT, "assets": {TARGET: {"name": name, "sha256": digest}}}))
 
-    def install(self):
+    def install(self, **overrides):
         env = dict(os.environ, RINGO_RELEASE_URL=f"file://{self.feed}", RINGO_RELEASE_HOME=str(self.state),
                    RINGO_INSTALL_DIR=str(self.bin))
+        env.update(overrides)
         with (ROOT / "install.sh").open() as script:
             return subprocess.run(["sh"], stdin=script, cwd=self.root, env=env, capture_output=True,
                                   text=True, timeout=60)
@@ -83,11 +84,85 @@ class InstallScriptTest(unittest.TestCase):
         (self.dest / "ringo").write_text("tampered\n")
         self.assert_installed(self.install())
 
-
     def test_an_install_with_missing_nested_runtime_is_repaired(self):
         self.assert_installed(self.install())
         (self.dest / "src" / "backend.py").unlink()
         self.assert_installed(self.install())
+
+    def test_github_cli_fallback_replaces_a_partial_curl_download(self):
+        tools = self.root / "tools"
+        tools.mkdir()
+        for name, source in {
+            "curl": '''#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then
+    printf partial > "$2"
+    exit 1
+  fi
+  shift
+done
+exit 2
+''',
+            "gh": '''#!/bin/sh
+test "$1" = release && test "$2" = download && test "$3" = latest || exit 2
+test "$6" = -p && test "$8" = -O && test ! -e "$9" || exit 2
+cp "$FIXTURE_RELEASE/$7" "$9"
+''',
+        }.items():
+            stub = tools / name
+            stub.write_text(source)
+            stub.chmod(0o755)
+        self.assert_installed(self.install(
+            PATH=f"{tools}:{os.environ.get('PATH', '')}",
+            RINGO_RELEASE_REPO="SkylerLK510/Ringo",
+            RINGO_RELEASE_TAG="latest",
+            RINGO_RELEASE_URL="",
+            FIXTURE_RELEASE=str(self.feed),
+            GH_TOKEN="",
+            GITHUB_TOKEN="",
+        ))
+
+    def test_updates_existing_ringo_on_path_when_install_dir_not_set(self):
+        existing_dir = self.root / "cargo-bin"
+        existing_dir.mkdir()
+        existing_bin = existing_dir / "ringo"
+        existing_bin.write_text("#!/bin/sh\necho old ringo\n")
+        existing_bin.chmod(0o755)
+        env = dict(
+            os.environ,
+            RINGO_RELEASE_URL=f"file://{self.feed}",
+            RINGO_RELEASE_HOME=str(self.state),
+            PATH=f"{existing_dir}:{os.environ.get('PATH', '')}",
+        )
+        env.pop("RINGO_INSTALL_DIR", None)
+        with (ROOT / "install.sh").open() as script:
+            result = subprocess.run(["sh"], stdin=script, cwd=self.root, env=env, capture_output=True,
+                                    text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(existing_bin.read_text(), BINARY)
+        self.assertIn("release ringo", result.stdout)
+        self.assertEqual(result.stderr, "")
+
+    def test_warns_when_earlier_ringo_on_path_shadows_explicit_install_dir(self):
+        shadow_dir = self.root / "shadow-bin"
+        shadow_dir.mkdir()
+        shadow_bin = shadow_dir / "ringo"
+        shadow_bin.write_text("#!/bin/sh\necho stale ringo\n")
+        shadow_bin.chmod(0o755)
+        env = dict(
+            os.environ,
+            RINGO_RELEASE_URL=f"file://{self.feed}",
+            RINGO_RELEASE_HOME=str(self.state),
+            RINGO_INSTALL_DIR=str(self.bin),
+            PATH=f"{shadow_dir}:{self.bin}:{os.environ.get('PATH', '')}",
+        )
+        with (ROOT / "install.sh").open() as script:
+            result = subprocess.run(["sh"], stdin=script, cwd=self.root, env=env, capture_output=True,
+                                    text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.bin / "ringo").read_text(), BINARY)
+        self.assertIn("shadow", result.stderr)
+        self.assertIn(str(shadow_bin), result.stderr)
 
 
 if __name__ == "__main__":

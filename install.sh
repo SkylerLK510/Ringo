@@ -3,7 +3,27 @@ set -eu
 
 REPO="${RINGO_RELEASE_REPO:-SkylerLK510/Ringo}"
 TAG="${RINGO_RELEASE_TAG:-latest}"
-INSTALL_DIR="${RINGO_INSTALL_DIR:-$HOME/.local/bin}"
+STATE="${RINGO_RELEASE_HOME:-$HOME/.local/share/ringo}"
+
+if [ -n "${RINGO_INSTALL_DIR:-}" ]; then
+  INSTALL_DIR="$RINGO_INSTALL_DIR"
+else
+  # If ringo is already on PATH in a writable bin dir (for example ~/.cargo/bin from an earlier
+  # `cargo install`), update it in place so the old binary does not shadow ~/.local/bin/ringo.
+  EXISTING_BIN="$(command -v ringo 2>/dev/null || true)"
+  EXISTING_DIR=""
+  if [ -n "$EXISTING_BIN" ]; then
+    EXISTING_DIR="$(dirname "$EXISTING_BIN")"
+    case "$EXISTING_DIR" in
+      "${STATE}/install"|"${STATE}/install/"*) EXISTING_DIR="" ;;
+    esac
+  fi
+  if [ -n "$EXISTING_DIR" ] && [ -w "$EXISTING_DIR" ]; then
+    INSTALL_DIR="$EXISTING_DIR"
+  else
+    INSTALL_DIR="$HOME/.local/bin"
+  fi
+fi
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -19,14 +39,43 @@ case "${OS}:${ARCH}" in
     ;;
 esac
 
-BASE_URL="${RINGO_RELEASE_URL:-https://github.com/${REPO}/releases/download/${TAG}}"
+GITHUB_DEFAULT_URL="https://github.com/${REPO}/releases/download/${TAG}"
+BASE_URL="${RINGO_RELEASE_URL:-$GITHUB_DEFAULT_URL}"
 BASE_URL="${BASE_URL%/}"
-STATE="${RINGO_RELEASE_HOME:-$HOME/.local/share/ringo}"
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf "$SCRATCH"' EXIT
 
+fetch_https() {
+  url="$1"
+  dest="$2"
+  asset_name="${url##*/}"
+  token=""
+  case "$url" in
+    https://github.com/*|https://api.github.com/*)
+      token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+      ;;
+  esac
+  if [ -n "$token" ]; then
+    escaped="$(printf '%s' "$token" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    if printf 'header = "Authorization: Bearer %s"\n' "$escaped" \
+      | curl -q -fsSL --proto '=https' --proto-redir '=https' --config - "$url" -o "$dest"; then
+      return 0
+    fi
+  else
+    if curl -q -fsSL --proto '=https' --proto-redir '=https' "$url" -o "$dest"; then
+      return 0
+    fi
+  fi
+  if [ "$BASE_URL" = "$GITHUB_DEFAULT_URL" ] && command -v gh >/dev/null 2>&1; then
+    rm -f "$dest"
+    GH_PROMPT_DISABLED=1 gh release download "$TAG" -R "$REPO" -p "$asset_name" -O "$dest"
+    return $?
+  fi
+  return 1
+}
+
 case "$BASE_URL" in
-  https://*) fetch() { curl -q -fsSL --proto '=https' --proto-redir '=https' "$1" -o "$2"; } ;;
+  https://*) fetch() { fetch_https "$1" "$2"; } ;;
   file://*) fetch() { cp "${1#file://}" "$2"; } ;;
   *) echo "ringo install: release URL must start with https:// or file://" >&2; exit 1 ;;
 esac
@@ -164,7 +213,24 @@ with tempfile.TemporaryDirectory(prefix="unpack-", dir=state) as tmp:
         Path(staged).unlink(missing_ok=True)
 PYINSTALL
 
-echo "Installed ringo to ${INSTALL_DIR}/ringo (SHA-256 verified)."
+INSTALLED_BIN="${INSTALL_DIR}/ringo"
+INSTALLED_VER="$("$INSTALLED_BIN" --version 2>/dev/null || true)"
+if [ -n "$INSTALLED_VER" ]; then
+  echo "Installed ${INSTALLED_VER} to ${INSTALLED_BIN} (SHA-256 verified)."
+else
+  echo "Installed ringo (${COMMIT%%${COMMIT#???????}}) to ${INSTALLED_BIN} (SHA-256 verified)."
+fi
+
+ACTIVE_BIN="$(command -v ringo 2>/dev/null || true)"
+if [ -n "$ACTIVE_BIN" ]; then
+  ACTIVE_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$ACTIVE_BIN" 2>/dev/null || printf '%s' "$ACTIVE_BIN")"
+  INSTALLED_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$INSTALLED_BIN" 2>/dev/null || printf '%s' "$INSTALLED_BIN")"
+  if [ "$ACTIVE_REAL" != "$INSTALLED_REAL" ]; then
+    echo "Warning: '${ACTIVE_BIN}' appears earlier on PATH and will shadow '${INSTALLED_BIN}'." >&2
+    echo "Remove '${ACTIVE_BIN}' or put '${INSTALL_DIR}' earlier on PATH." >&2
+  fi
+fi
+
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *) echo "Add ${INSTALL_DIR} to your PATH to run 'ringo' from anywhere." ;;
