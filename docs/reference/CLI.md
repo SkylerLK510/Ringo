@@ -47,12 +47,24 @@ from git objects. This is read-only and offline, and an incomplete partial clone
 
 Other options:
 
-- **Size:** the material fits a byte budget (`--context-budget`, default 400000). The budget only drops context,
-  never the change itself.
-- **Changed files:** `--context-mode auto|full|windowed` (default `auto`). `full` sends every changed file whole;
+- **Size** uses `--context-budget`, which defaults to 400000 bytes. The budget limits unchanged context. If
+  the change and its manifest exceed the budget, Ringo sends the required material and reports the excess.
+- **Changed files** use `--context-mode auto|full|windowed|structured|compact` (default `auto`). `full` sends every changed file whole.
   `windowed` sends a changed file over 16000 bytes as line windows around its changes plus an outline, and lock or
   generated files as a stat line; `auto` is `full` unless the change alone is over the budget, then `windowed`,
   re-widened to fill the budget. Recall of windowed material is untested; see `docs/architecture/CONTEXT-COMPACTION.md`.
+- **Compact review material** uses `review --repo PATH --base SHA --head SHA --context-mode compact`. This opt-in
+  mode keeps the full three-dot diff, PR description and README, and uses windowed context. When the diff already
+  contains an exact copy of a new text file, its file block gives its line range at head and the file patch's
+  zero-based byte offset and length in UTF-8 review material (`material.txt` in a trace). To recover the file,
+  remove the leading `+` from the hunk lines and follow Git's missing trailing newline marker. If the Git diff
+  contains non-UTF-8 bytes, the manifest gives the whole rendered diff's byte range. In that range, replace each
+  `!RINGO_B64! ` line, including its trailing LF, with the bytes decoded from its base64 payload. Copy the other
+  lines unchanged. Ambiguous paths, binary files, generated files, renames and metadata changes use the
+  usual file-block fallbacks. The diff keeps every hunk, including those for generated files and lockfiles, so a
+  generated change can take more space than in `windowed`. The manifest lists coverage and omissions. The space
+  saved in changed-file blocks stays out of the unchanged-context allowance. To test changes from a checkout,
+  use its `python3 ringo.py` or rebuild its native CLI, with a private `RINGO_RELEASE_HOME` that has no active release.
 - **Your own material:** `--input FILE` takes the material as one file instead.
 - **Tools:** the call has no tools on `claude`, `codex-chatgpt` and `ollama:`. The `codex` preset keeps a read-only
   shell, and a custom command's tools are unknown.

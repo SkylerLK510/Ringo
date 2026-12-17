@@ -3365,7 +3365,7 @@ fn options(command: &str) -> Vec<Opt> {
                 "with --repo: material size limit in bytes (default {}); the change itself is never dropped, only unchanged context blocks",
                 super::context::BUDGET
             ))),
-            opt(&["--context-mode"], "context_mode", Kind::ContextMode, s("with --repo: how changed files are sent (default auto): full sends every changed file whole; windowed sends a file over 16000 bytes as line windows around its changes plus an outline, and lock/generated files as a stat line; auto is full unless the change alone is over the budget, then windowed, re-widened to fill the budget; structured (opt-in, experimental) is windowed but keeps the whole enclosing Python function, method or class around each change")),
+            opt(&["--context-mode"], "context_mode", Kind::ContextMode, s("with --repo: how changed files are sent (default auto): full sends every changed file whole; windowed sends a file over 16000 bytes as line windows around its changes plus an outline, and lock/generated files as a stat line; auto is full unless the change alone is over the budget, then windowed, re-widened to fill the budget; structured (opt-in, experimental) is windowed but keeps the whole enclosing Python function, method or class around each change; compact (opt-in) keeps the full diff and uses it in place of duplicate file blocks for verified whole new text files")),
             opt(&["--findings-json"], "findings_json", Kind::Str, s("also write the findings as ReviewBench agent-contract JSON here (anchors checked against --head with --repo, unchecked otherwise)")),
             opt(&["--rb-pr-json"], "rb_pr_json", Kind::Str, s("with --findings-json: ReviewBench's pr.json, for the pr block's repo and pr_number")),
             opt(&["--agent"], "agent", Kind::Str, s("with --findings-json: the agent and producer name (default ringo)")),
@@ -3555,7 +3555,7 @@ fn choices(kind: Kind) -> &'static [&'static str] {
     match kind {
         Kind::Progress => &["auto", "always", "never"],
         Kind::Summary => &["auto", "text", "json"],
-        Kind::ContextMode => &["auto", "full", "windowed", "structured"],
+        Kind::ContextMode => &super::context::MODES,
         _ => &[],
     }
 }

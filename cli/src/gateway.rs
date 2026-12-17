@@ -6,9 +6,13 @@
 //! a path is never an access authority — and every response reports protocol version, request ID, task revision and
 //! structured errors.
 
+mod search_context;
+mod selection;
+
 use crate::evidence::{EvidenceStore, artifact_origin, valid_digest};
 use crate::task::{RepositoryBinding, Task, TaskStore};
 use crate::task_assignment::AssignmentStore;
+use search_context::{MAX_CONTEXT_LINES, SearchContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -132,6 +136,12 @@ impl GatewayError {
     fn to_json(&self) -> Value {
         json!({ "code": self.code, "detail": self.detail })
     }
+    fn response_budget_exhausted() -> Self {
+        Self::new(
+            "budget_exhausted",
+            "the response would exceed the aggregate payload bound; narrow the request (evidence reads page with a cursor)",
+        )
+    }
 }
 
 /// Detail is diagnostics; it is clamped on a character boundary so it can never dominate a response.
@@ -250,7 +260,7 @@ impl Gateway {
                 )),
             );
         }
-        let Some(op) = op else {
+        let Some(mut op) = op else {
             return self.envelope(
                 Some(&request_id),
                 None,
@@ -260,16 +270,31 @@ impl Gateway {
                 )),
             );
         };
-        let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
-        let payload = match op.as_str() {
-            "discover" => {
-                if params.as_object().is_some_and(|object| !object.is_empty()) {
-                    Err(GatewayError::invalid("discover takes no parameters"))
-                } else {
-                    Ok((self.discover(), None))
+        let mut params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        let mut compact_excerpts = false;
+        if op == selection::OP {
+            match selection::route(&mut params) {
+                Ok((selected, share_excerpts)) => {
+                    op = selected.into();
+                    compact_excerpts = share_excerpts;
                 }
+                Err(error) => return self.envelope(Some(&request_id), Some(&op), None, Err(error)),
             }
-            "task_read" => self.task_read(&params),
+        }
+        let mut payload = match op.as_str() {
+            "discover" => match params.as_object().filter(|object| !object.is_empty()) {
+                None => Ok((self.discover(false), None)),
+                Some(object) => match object.get("only") {
+                    Some(Value::String(tool)) if object.len() == 1 && tool == selection::OP => {
+                        Ok((self.discover(true), None))
+                    }
+                    Some(_) => Err(GatewayError::invalid(
+                        "discover only accepts {\"only\":\"select_read\"}",
+                    )),
+                    None => Err(GatewayError::invalid("discover takes no parameters")),
+                },
+            },
+            "task_read" => self.task_read(&params, &request_id),
             "evidence_read" => self.evidence_read(&params, start),
             "evidence_search" => self.evidence_search(&params, start),
             "batch_read" => self.batch_read(&params, start, &request_id),
@@ -277,11 +302,18 @@ impl Gateway {
                 "unknown op {other:?}; run discover for the available tools"
             ))),
         };
+        if compact_excerpts && let Ok((result, _)) = &mut payload {
+            selection::share_excerpts(result);
+        }
         // A well-formed response is bounded by construction; the final check is the hard stop behind that.
         let response = self.envelope(Some(&request_id), Some(&op), None, payload);
         if serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() > MAX_RESPONSE_BYTES) {
-            return self.envelope(Some(&request_id), Some(&op), None, Err(GatewayError::new("budget_exhausted",
-                "the response would exceed the aggregate payload bound; narrow the request (evidence reads page with a cursor)")));
+            return self.envelope(
+                Some(&request_id),
+                Some(&op),
+                None,
+                Err(GatewayError::response_budget_exhausted()),
+            );
         }
         response
     }
@@ -342,15 +374,20 @@ impl Gateway {
     }
 
     /// Compact discovery: the tools, their parameters and the host-policy limits. Kept small on purpose.
-    fn discover(&self) -> Value {
-        json!({
-            "tools": [
+    fn discover(&self, selection_only: bool) -> Value {
+        let tools = if selection_only {
+            json!([selection::discovery()])
+        } else {
+            json!([
                 { "name": "discover", "summary": "list the gateway tools, their parameters and the host limits", "params": [] },
-                { "name": "task_read", "summary": "read a bounded projection of one task and its registered evidence ids", "params": ["task_id", "task_revision?"] },
+                { "name": "task_read", "summary": "read a bounded task projection and registered evidence ids; opt in to a validator for repeat reads", "params": ["task_id", "task_revision?", "include_validator?", "if_none_match?"] },
                 { "name": "evidence_read", "summary": "read a bounded slice of one registered immutable snapshot by opaque evidence id", "params": ["task_id", "evidence_id", "max_bytes?", "offset?", "cursor?", "assignment_id?"] },
-                { "name": "evidence_search", "summary": "literal (or linear-time regex) search of one registered snapshot; bounded excerpts with byte/line ranges; no match = none in the scanned range only", "params": ["task_id", "evidence_id", "query", "mode?", "ignore_case?", "max_matches?", "offset?", "cursor?", "assignment_id?"] },
+                { "name": "evidence_search", "summary": "literal (or linear-time regex) search of one registered snapshot; bounded excerpts, merged with context_lines; no match = none in the scanned range only", "params": ["task_id", "evidence_id", "query", "mode?", "ignore_case?", "max_matches?", "offset?", "cursor?", "assignment_id?", "context_lines?"] },
                 { "name": "batch_read", "summary": "up to 8 independent task_read/evidence_read/evidence_search steps; not atomic; steps may be skipped by budget or deadline", "params": ["steps"] },
-            ],
+            ])
+        };
+        json!({
+            "tools": tools,
             "limits": {
                 "batch_steps": MAX_BATCH_STEPS,
                 "read_bytes": MAX_READ_BYTES,
@@ -405,8 +442,32 @@ impl Gateway {
 
     /// The bounded task projection: owner state and registered evidence identities. Job directories, request
     /// receipts and other private bookkeeping are never part of a response.
-    fn task_read(&self, params: &Value) -> Result<(Value, Option<u64>), GatewayError> {
+    fn task_read(&self, params: &Value, request_id: &str) -> Result<(Value, Option<u64>), GatewayError> {
         let (task, revision) = self.load_task(params)?;
+        let include_validator = match params.get("include_validator") {
+            None => false,
+            Some(Value::Bool(include)) => *include,
+            Some(_) => return Err(GatewayError::invalid("include_validator must be a boolean")),
+        };
+        let if_none_match = match params.get("if_none_match") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .filter(|token| {
+                        token.strip_prefix("task:").is_some_and(|digest| {
+                            digest.len() == 64 && digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                        })
+                    })
+                    .ok_or_else(|| GatewayError::invalid("if_none_match must be a task_read validator"))?,
+            ),
+        };
+        let validate = include_validator || if_none_match.is_some();
+        if validate && params.get("assignment_id").is_some() {
+            return Err(GatewayError::invalid(
+                "task_read validators require task scope; assignment_id is only supported by evidence reads and searches",
+            ));
+        }
         let registered = self
             .evidence
             .registered(&task)
@@ -477,7 +538,7 @@ impl Gateway {
                 })
             })
             .collect();
-        let result = json!({
+        let mut result = json!({
             "task_id": task.id,
             "revision": task.revision,
             "objective": task.objective.text,
@@ -495,6 +556,29 @@ impl Gateway {
             "artifacts": artifacts,
             "jobs": jobs,
         });
+        if validate {
+            // Bind the full result to the same repository checked by load_task. Registration metadata is part of
+            // the projection, but this path neither opens snapshots nor verifies an evidence grant.
+            let scoped = serde_json::to_vec(&(&task.repository, &result))
+                .map_err(|e| GatewayError::new("internal", format!("could not encode task projection: {e}")))?;
+            let mut hasher = Sha256::new();
+            hasher.update(b"ringo:task_read:v1\0");
+            hasher.update(scoped);
+            let validator = format!("task:{}", hex(&hasher.finalize()));
+            result["validator"] = json!(validator);
+            if if_none_match == Some(validator.as_str()) {
+                // A receipt stands in for a full result, never for an oversized projection. Batch steps also
+                // need to fit alone, before the batch separately budgets their actual outcomes.
+                let full = self.envelope(Some(request_id), Some("task_read"), None, Ok((result, revision)));
+                if serde_json::to_vec(&full).is_ok_and(|bytes| bytes.len() > MAX_RESPONSE_BYTES) {
+                    return Err(GatewayError::response_budget_exhausted());
+                }
+                return Ok((
+                    json!({ "task_id": task.id, "revision": task.revision, "validator": validator, "unchanged": true }),
+                    revision,
+                ));
+            }
+        }
         Ok((result, revision))
     }
 
@@ -715,7 +799,8 @@ impl Gateway {
     /// and an excerpt of the line(s) around it of at most MAX_EXCERPT_BYTES with its own byte range. Results stop at
     /// `max_matches` (at most MAX_SEARCH_MATCHES), the response budget or the deadline; then `next_cursor` resumes at
     /// the first match not returned. No match is reported as no match in the scanned byte range of this snapshot,
-    /// which says nothing about anything else. Zero model calls.
+    /// which says nothing about anything else. Opt-in `context_lines` keeps per-match ranges and merges overlapping
+    /// context into separate, bounded excerpts. Zero model calls.
     fn evidence_search(&self, params: &Value, start: Instant) -> Result<(Value, Option<u64>), GatewayError> {
         let query = match params.get("query") {
             Some(Value::String(query)) if !query.is_empty() && query.len() <= MAX_QUERY_BYTES => query.clone(),
@@ -736,6 +821,17 @@ impl Gateway {
             None => false,
             Some(Value::Bool(flag)) => *flag,
             Some(_) => return Err(GatewayError::invalid("ignore_case must be a boolean")),
+        };
+        let context_lines = match params.get("context_lines") {
+            None => None,
+            Some(value) => match value.as_u64() {
+                Some(lines) if (1..=MAX_CONTEXT_LINES).contains(&lines) => Some(lines as usize),
+                _ => {
+                    return Err(GatewayError::invalid(format!(
+                        "context_lines must be an integer from 1 to {MAX_CONTEXT_LINES}"
+                    )));
+                }
+            },
         };
         let max_matches = match params.get("max_matches") {
             None => DEFAULT_SEARCH_MATCHES,
@@ -830,6 +926,7 @@ impl Gateway {
             .unwrap_or(0)
             .saturating_sub(SEARCH_SUMMARY_RESERVE);
         let mut matches: Vec<Value> = Vec::new();
+        let mut context = context_lines.map(|lines| SearchContext::new(&bytes, lines));
         // line bookkeeping, linear: newlines are counted once from the last position to the next match
         let (mut line, mut counted_to) = (1 + bytes[..from].iter().filter(|b| **b == b'\n').count(), from);
         let mut resume_at: Option<usize> = None;
@@ -859,13 +956,21 @@ impl Gateway {
             }
             line += bytes[counted_to..a].iter().filter(|byte| **byte == b'\n').count();
             counted_to = a;
-            let entry = search_hit(&bytes, a, b, line);
+            let entry = if context.is_some() {
+                json!({ "start": a, "end": b, "line": line })
+            } else {
+                search_hit(&bytes, a, b, line)
+            };
             let cost = serde_json::to_vec(&entry).map_or(usize::MAX, |encoded| encoded.len() + 1);
-            if cost > room {
+            let next_room = room.checked_sub(cost).and_then(|room| match &mut context {
+                Some(context) => context.add(a, b, line, room),
+                None => Some(room),
+            });
+            let Some(next_room) = next_room else {
                 resume_at = Some(a);
                 break;
-            }
-            room -= cost;
+            };
+            room = next_room;
             matches.push(entry);
         }
         let scanned_to = resume_at.unwrap_or(bytes.len());
@@ -878,6 +983,10 @@ impl Gateway {
             "matches": matches,
         });
         let map = result.as_object_mut().expect("the result is an object");
+        if let (Some(lines), Some(context)) = (context_lines, context) {
+            map.insert("context_lines".into(), json!(lines));
+            map.insert("excerpts".into(), context.into_result());
+        }
         if let Some(at) = resume_at {
             let next = Cursor {
                 v: GATEWAY_PROTOCOL,
@@ -978,7 +1087,7 @@ impl Gateway {
             let tool = step.get("tool").and_then(Value::as_str).unwrap_or_default();
             let step_params = step.get("params").cloned().unwrap_or_else(|| json!({}));
             let outcome = match tool {
-                "task_read" => self.task_read(&step_params),
+                "task_read" => self.task_read(&step_params, request_id),
                 "evidence_read" => self.evidence_read(&step_params, start),
                 "evidence_search" => self.evidence_search(&step_params, start),
                 "batch_read" => Err(GatewayError::invalid("nested batches are not allowed")),
@@ -1147,7 +1256,7 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::evidence::{EvidenceStatus, EvidenceStore};
-    use crate::task::{ArtifactRef, JobRef, TaskStore, TaskUpdate};
+    use crate::task::{ArtifactRef, DecisionStatus, JobRef, TaskStore, TaskUpdate};
     use crate::task_assignment::{AssignmentKind, AssignmentStore, ContextPolicy, PreparedAssignment, Section};
     use serde_json::json;
     use sha2::Sha256;
@@ -1270,7 +1379,7 @@ mod tests {
         let bytes = serde_json::to_vec(&response).unwrap().len();
         assert!(bytes < 2_000, "discovery must stay compact: {bytes} bytes");
         assert_eq!(response["task_revision"], json!(null));
-        // discovery takes no parameters
+        // Discovery still rejects unrecognized parameters.
         assert_eq!(
             error_code(&gateway(&temp).dispatch(&request("discover", json!({"x": 1})))),
             "invalid_request"
@@ -1315,6 +1424,224 @@ mod tests {
     }
 
     #[test]
+    fn task_read_validator_round_trips_the_projection_and_preserves_owner_corrections() {
+        let temp = Temp::new("task-validator");
+        let store = store(&temp);
+        let objective = "Investigate the generated brief. ".repeat(118);
+        let task = store.create("create", &objective).unwrap();
+        let task = store
+            .update(
+                &task.id,
+                task.revision,
+                "next",
+                TaskUpdate::NextAction("Inspect résumé data 🧪".into()),
+            )
+            .unwrap();
+        let task = store
+            .update(
+                &task.id,
+                task.revision,
+                "decision",
+                TaskUpdate::AddDecision {
+                    text: "Use the previous data layout".into(),
+                    status: DecisionStatus::Accepted,
+                },
+            )
+            .unwrap();
+        let g = gateway(&temp);
+        let read = |params| g.dispatch(&request("task_read", params));
+        let legacy = read(json!({ "task_id": task.id }));
+        let first = read(json!({ "task_id": task.id, "include_validator": true }));
+        let mut cached = ok(&first).clone();
+        let validator = cached.as_object_mut().unwrap().remove("validator").unwrap();
+        assert_eq!(&cached, ok(&legacy));
+        assert_eq!(read(json!({ "task_id": task.id, "include_validator": false })), legacy);
+
+        // A new gateway instance can verify the cached projection. No server cache or revision pin is required.
+        let repeat = gateway(&temp).dispatch(&request(
+            "task_read",
+            json!({ "task_id": task.id, "if_none_match": validator }),
+        ));
+        assert_eq!(
+            ok(&repeat),
+            &json!({ "task_id": task.id, "revision": task.revision, "validator": validator, "unchanged": true })
+        );
+        assert_eq!(repeat["task_revision"], legacy["task_revision"]);
+        assert_eq!(cached["next_action"]["text"], "Inspect résumé data 🧪");
+        let wire_bytes = |value: &Value| serde_json::to_vec(value).unwrap().len() + 1;
+        assert!(wire_bytes(&repeat) * 5 <= wire_bytes(&legacy));
+
+        let revised = store
+            .update(
+                &task.id,
+                task.revision,
+                "retract",
+                TaskUpdate::RetractDecision {
+                    index: 1,
+                    reason: Some("Owner found incompatible records".into()),
+                },
+            )
+            .unwrap();
+        let stale = read(json!({
+            "task_id": task.id, "task_revision": task.revision, "if_none_match": validator,
+        }));
+        assert_eq!(error_code(&stale), "stale_task_revision");
+        let changed = read(json!({ "task_id": task.id, "if_none_match": validator }));
+        let recovered = read(json!({ "task_id": task.id, "include_validator": true }));
+        assert_eq!(changed, recovered, "request a full read after losing the cache");
+        let fresh = ok(&changed);
+        assert_eq!(fresh["revision"], revised.revision);
+        assert_ne!(fresh["validator"], validator);
+        assert!(fresh.get("unchanged").is_none());
+        assert_eq!(fresh["next_action"], cached["next_action"]);
+        assert_eq!(fresh["decisions"][0]["status"], "rejected");
+        assert_eq!(fresh["decisions"][0]["was"], "accepted");
+        assert_eq!(fresh["decisions"][0]["reason"], "Owner found incompatible records");
+    }
+
+    #[test]
+    fn task_read_validator_checks_scope_and_keeps_batch_steps_independent() {
+        let temp = Temp::new("task-validator-scope");
+        let task = store(&temp).create("create", "an objective").unwrap();
+        let g = gateway(&temp);
+        let first = g.dispatch(&request(
+            "task_read",
+            json!({ "task_id": task.id, "include_validator": true }),
+        ));
+        let validator = &ok(&first)["validator"];
+        for params in [
+            json!({ "task_id": task.id, "include_validator": "true" }),
+            json!({ "task_id": task.id, "if_none_match": null }),
+            json!({ "task_id": task.id, "if_none_match": "sha256:0000" }),
+            json!({ "task_id": task.id, "if_none_match": validator, "assignment_id": null }),
+        ] {
+            assert_eq!(
+                error_code(&g.dispatch(&request("task_read", params))),
+                "invalid_request"
+            );
+        }
+        let batch = g.dispatch(&request(
+            "batch_read",
+            json!({ "steps": [
+                { "tool": "task_read", "params": { "task_id": task.id, "if_none_match": validator } },
+                { "tool": "task_read", "params": { "task_id": task.id, "task_revision": 0, "if_none_match": validator } },
+                { "tool": "task_read", "params": { "task_id": task.id, "include_validator": true } }
+            ] }),
+        ));
+        let batch = ok(&batch);
+        assert_eq!(batch["complete"], false);
+        let steps = &batch["results"];
+        assert_eq!(steps[0]["result"]["unchanged"], true);
+        assert_eq!(steps[1]["error"]["code"], "stale_task_revision");
+        assert_eq!(&steps[2]["result"], ok(&first));
+
+        let other = Temp::new("task-validator-other-repo");
+        let wrong_repo = gateway(&other);
+        let conditional = request("task_read", json!({ "task_id": task.id, "if_none_match": validator }));
+        assert_eq!(error_code(&wrong_repo.dispatch(&conditional)), "unknown_task");
+        // Task IDs are deterministic from create request IDs. Identical public projections still differ by repo.
+        let rebound = store(&other).create("create", "an objective").unwrap();
+        assert_eq!(rebound.id, task.id);
+        let response = wrong_repo.dispatch(&conditional);
+        let mut projection = ok(&response).clone();
+        assert_ne!(
+            projection.as_object_mut().unwrap().remove("validator").as_ref(),
+            Some(validator)
+        );
+        let mut original = ok(&first).clone();
+        original.as_object_mut().unwrap().remove("validator");
+        assert_eq!(projection, original);
+    }
+
+    #[test]
+    fn task_read_validator_refuses_oversize_full_results() {
+        let temp = Temp::new("task-validator-bound");
+        let task = store(&temp)
+            .create("create", &"x".repeat(MAX_RESPONSE_BYTES - 600))
+            .unwrap();
+        let g = gateway(&temp);
+        let first = g.dispatch(&request(
+            "task_read",
+            json!({ "task_id": task.id, "include_validator": true }),
+        ));
+        let mut repeat = request(
+            "task_read",
+            json!({ "task_id": task.id, "if_none_match": ok(&first)["validator"] }),
+        );
+        // Escape expansion can push the full response out of bounds even when the request ID itself fits.
+        repeat["request_id"] = json!("\0".repeat(200));
+        assert_eq!(error_code(&g.dispatch(&repeat)), "budget_exhausted");
+    }
+
+    #[test]
+    fn task_read_validator_tracks_current_registration_and_never_extends_a_stale_grant() {
+        let temp = Temp::new("task-validator-evidence");
+        let task = task_with_artifact(&temp, "note.txt", "original evidence");
+        let assignments = AssignmentStore::new(&temp.0.join("state"), &task.repository).unwrap();
+        let assigned = assignments
+            .prepare(&task, "claude", None, ContextPolicy::bounded())
+            .unwrap()
+            .unwrap();
+        let old_id = assigned_evidence(&assigned, "note.txt");
+        let assignment_id = assigned.manifest.assignment_id;
+        let g = gateway(&temp);
+        let read = |params| g.dispatch(&request("task_read", params));
+        let first = read(json!({ "task_id": task.id, "include_validator": true }));
+        let validator = &ok(&first)["validator"];
+
+        fs::write(temp.0.join("repo/note.txt"), "new evidence").unwrap();
+        let conditional = json!({ "task_id": task.id, "task_revision": task.revision, "if_none_match": validator });
+        assert_eq!(
+            ok(&read(conditional.clone()))["unchanged"],
+            true,
+            "live sources are outside the projection"
+        );
+        let new_id = evidence(&temp, &task)
+            .register_task(&task)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .evidence_id
+            .unwrap();
+        let updated = read(conditional.clone());
+        let updated = ok(&updated);
+        assert_eq!(updated["revision"], task.revision);
+        assert_eq!(updated["artifacts"][0]["evidence_id"], new_id);
+        assert_ne!(&updated["validator"], validator);
+        assert!(updated.get("unchanged").is_none());
+
+        let mut scoped = conditional;
+        scoped["assignment_id"] = json!(assignment_id);
+        assert_eq!(error_code(&read(scoped)), "invalid_request");
+        let denied = g.dispatch(&request(
+            "evidence_read",
+            json!({ "task_id": task.id, "evidence_id": new_id, "assignment_id": assignment_id }),
+        ));
+        assert_eq!(error_code(&denied), "unknown_evidence");
+
+        let key = hex(&Sha256::digest(task.repository.path.as_os_str().as_encoded_bytes()));
+        let published = temp
+            .0
+            .join("state/task-evidence")
+            .join(key)
+            .join(&task.id)
+            .join("published");
+        fs::remove_file(published.join(&new_id)).unwrap();
+        fs::remove_file(published.join(&old_id)).unwrap();
+        let withdrawn = read(json!({ "task_id": task.id, "if_none_match": updated["validator"] }));
+        let withdrawn = ok(&withdrawn);
+        assert_eq!(withdrawn["revision"], task.revision);
+        assert!(withdrawn["artifacts"][0]["evidence_id"].is_null());
+        assert_ne!(withdrawn["validator"], updated["validator"]);
+        assert!(withdrawn.get("unchanged").is_none());
+        let revoked = g.dispatch(&request(
+            "evidence_read",
+            json!({ "task_id": task.id, "evidence_id": old_id, "assignment_id": assignment_id }),
+        ));
+        assert_eq!(error_code(&revoked), "unknown_evidence");
+    }
+
+    #[test]
     fn task_read_reports_a_redeclared_artifact_stale_not_ready_with_the_old_snapshot() {
         // The owner removes and re-adds the same reference with a different declared identity, without a new
         // registration. Matching on origin alone would label the old snapshot ready for the new declaration.
@@ -1327,6 +1654,10 @@ mod tests {
             .unwrap()
             .evidence_id
             .unwrap();
+        let first = gateway(&temp).dispatch(&request(
+            "task_read",
+            json!({ "task_id": task.id, "include_validator": true }),
+        ));
         let store = store(&temp);
         let task = store
             .update(&task.id, task.revision, "rm", TaskUpdate::RemoveArtifact(1))
@@ -1343,8 +1674,12 @@ mod tests {
                 }),
             )
             .unwrap();
-        let response = gateway(&temp).dispatch(&request("task_read", json!({ "task_id": task.id })));
+        let response = gateway(&temp).dispatch(&request(
+            "task_read",
+            json!({ "task_id": task.id, "if_none_match": ok(&first)["validator"] }),
+        ));
         let result = ok(&response);
+        assert!(result.get("unchanged").is_none());
         let artifact = &result["artifacts"][0];
         assert_eq!(artifact["status"], json!("stale"), "{artifact}");
         assert_eq!(artifact["evidence_id"], json!(null), "{artifact}");

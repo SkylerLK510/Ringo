@@ -18,6 +18,7 @@ names on definition-like changed lines and in hunk headers. References come from
 word matches on names, not resolved bindings: common names can pull in unrelated files, which ranking demotes.
 """
 import ast
+import base64
 import os
 import re
 import subprocess
@@ -34,7 +35,8 @@ LONG_LINE = 1000      # in windowed mode a longer line is cut to this many chara
 OUTLINE_LISTED = 200  # outline lines of one windowed changed file before it summarizes the rest
 UNIT_LINES = 400      # structured mode: an enclosing unit longer than this is windowed instead (not tuned yet)
 # 'structured' is opt-in and experimental: never chosen by 'auto', and recall against 'full' is not measured.
-MODES = ('auto', 'full', 'windowed', 'structured')
+MODES = ('auto', 'full', 'windowed', 'structured', 'compact')
+DIFF_ESCAPE = '!RINGO_B64! '
 # Lock files and generated files (windowed mode): no file block, no diff section, only a stat line.
 LOCK_NAMES = frozenset({'Cargo.lock', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml',
                         'poetry.lock', 'uv.lock', 'Pipfile.lock', 'composer.lock', 'Gemfile.lock', 'go.sum', 'flake.lock'})
@@ -669,12 +671,13 @@ def build(repo, base, head, pr_text=None, budget=BUDGET, mode='auto', changed_wi
     the smaller of the two builds. 'structured' (opt-in, experimental; auto never picks it) is 'windowed' where a
     large changed Python file also keeps each changed line's whole enclosing function, method or class
     (python_units); a file that does not parse, or is not Python, is windowed as in 'windowed' and the manifest
-    says so."""
+    says so. 'compact' uses windowed context and keeps the full diff, using it in place of duplicate file blocks
+    for verified whole new text files."""
     repo = Path(repo)
     if not isinstance(budget, int) or budget <= 0:
         raise ContextError('the context budget must be a positive number of bytes')
     if mode not in MODES:
-        raise ContextError(f'the context mode must be auto, full, windowed or structured, not {mode!r}')
+        raise ContextError(f'the context mode must be auto, full, windowed, structured or compact, not {mode!r}')
     if not isinstance(changed_window, int) or changed_window < 0:
         raise ContextError('the changed window must be a non-negative number of lines')
     if not repo.is_dir():
@@ -691,8 +694,8 @@ def build(repo, base, head, pr_text=None, budget=BUDGET, mode='auto', changed_wi
             # the plain windowed build (what mode='windowed' gives, without auto's explanation and refill); a tie: full.
             plain = _build(repo, base, head, pr_text, budget, objects, True, changed_window)[0]
             return plain if len(plain.encode()) < len(material.encode()) else material
-        return _build(repo, base, head, pr_text, budget, objects, mode in ('windowed', 'structured'), changed_window,
-                      structured=mode == 'structured')[0]
+        return _build(repo, base, head, pr_text, budget, objects, mode in ('windowed', 'structured', 'compact'),
+                      changed_window, structured=mode == 'structured', compact=mode == 'compact')[0]
 
 
 def replace_generated(diff, pairs, stats):
@@ -732,24 +735,87 @@ def generated_kind_of(repo, mb, head, old, new, objects):
     return generated_kind(new or old, blob(repo, head, new, objects) if new else base_text, base_text, new is None, existed)
 
 
+def render_compact_diff(raw):
+    """Render Git's exact patch as UTF-8, encoding only invalid lines or literal marker lines when needed."""
+    try:
+        return raw.decode(), False
+    except UnicodeDecodeError:
+        pass
+    prefix = DIFF_ESCAPE.encode()
+    rendered = []
+    for match in re.finditer(rb'[^\n]*\n|[^\n]+\Z', raw):
+        row = match[0]
+        try:
+            if not row.startswith(prefix):
+                rendered.append(row.decode())
+                continue
+        except UnicodeDecodeError:
+            pass
+        rendered.append(DIFF_ESCAPE + base64.b64encode(row).decode('ascii') + '\n')
+    return ''.join(rendered), True
+
+
+def added_sections(diff, pairs):
+    """Bounds of unique diff sections for ordinary added paths. Git's fixed hunk prefixes keep source lines
+    distinct from these section headers. The PR description and other material never enter this parser."""
+    expected = {f'diff --git a/{new} b/{new}'.encode(): new for old, new in pairs if old is None and new
+                and re.fullmatch(r'[A-Za-z0-9._/-]+', new) and not is_noise(new)
+                and new.rsplit('/', 1)[-1] not in READMES}
+    sections = {}
+    start, path = 0, None
+    for header in re.finditer(rb'^diff --git [^\n]*', diff, re.M):
+        if path is not None:
+            sections[path] = None if path in sections else (start, header.start())
+        start, path = header.start(), expected.get(header[0])
+    if path is not None:
+        sections[path] = None if path in sections else (start, len(diff))
+    return sections
+
+
+def added_diff_lines(section, path, text):
+    """Number of source lines iff this single new-file hunk represents the validated UTF-8 blob exactly."""
+    fields = section.split(b'\n', 6)
+    if len(fields) != 7:
+        return None
+    _, mode, index, old, new, hunk, body = fields
+    if (mode != b'new file mode 100644' or not re.fullmatch(rb'index 0{4,64}\.\.[0-9a-f]{4,64}', index)
+            or old != b'--- /dev/null' or new != f'+++ b/{path}'.encode() or not text):
+        return None
+    ended = text.endswith('\n')
+    lines = text.count('\n') + (not ended)
+    if hunk != f'@@ -0,0 +1{f",{lines}" if lines > 1 else ""} @@'.encode():
+        return None
+    payload = '+' + text.removesuffix('\n').replace('\n', '\n+') + '\n'
+    if not ended:
+        payload += '\\ No newline at end of file\n'
+    return lines if body == payload.encode() else None
+
+
 def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CHANGED_WINDOW, auto_need=None,
-           structured=False):
+           structured=False, compact=False):
     """(material, bytes of the change alone: PR text, diff, changed files, README). auto_need: set when auto mode
     chose windowed because the full change needed that many bytes; windowed changed files are then re-widened.
     structured (with windowed): large changed Python files keep their changed lines' enclosing units whole."""
     base_id, head_id = commit(repo, base, 'base'), commit(repo, head, 'head')
     mb = git(repo, 'merge-base', base_id, head_id).strip()
     complete(repo, *dict.fromkeys((head_id, mb, base_id)))
-    diff = git(repo, 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '-M', '--src-prefix=a/', '--dst-prefix=b/',
-               f'{base_id}...{head_id}')
+    indicators = ('--output-indicator-new=+', '--output-indicator-old=-', '--output-indicator-context= ') if compact else ()
+    diff_args = ('diff', '--no-color', '--no-ext-diff', '--no-textconv', '-M', '--src-prefix=a/', '--dst-prefix=b/',
+                 *indicators, f'{base_id}...{head_id}')
+    if compact:
+        diff, diff_escaped = render_compact_diff(git(repo, *diff_args, binary=True))
+        diff_bytes = diff.encode()
+    else:
+        diff, diff_escaped, diff_bytes = git(repo, *diff_args), False, b''
     pairs = changes(repo, mb, head_id)
     changed = [new for _, new in pairs if new]
+    sections = added_sections(diff_bytes, pairs) if compact else {}
     # windowed, by change index: (added, removed) line counts, new-side changed lines, and how it counts as generated
     stats, points, kinds, neighbors = {}, {}, {}, {}
     if windowed:
         for i, ((old, new), text) in enumerate(zip(pairs, diff_texts(repo, mb, head_id, pairs))):
             stats[i], points[i] = change_counts(text), new_points(text)
-            kinds[i] = generated_kind_of(repo, mb, head_id, old, new, objects)
+            kinds[i] = None if compact and new in READMES else generated_kind_of(repo, mb, head_id, old, new, objects)
             if structured:
                 neighbors[i] = deletion_neighbors(text)
     pair_of = {new: i for i, (_, new) in enumerate(pairs) if new}
@@ -757,11 +823,18 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
     if pr_text is not None:
         parts.append(f'=== PR description ===\n{pr_text}')
     diff_at = len(parts)
-    parts.append(f'=== change.diff ===\n{diff}')
+    diff_label = '=== change.diff ===\n'
+    diff_start = sum(len(part.encode()) + 1 for part in parts) + len(diff_label) if compact else 0
+    parts.append(diff_label + diff)
     submodules, wfiles = [], []  # wfiles: windowed changed files, in change order
     fallbacks = []  # structured mode: large changed files windowed without structure, and why
+    compact_count, compact_saved = 0, 0
     for path in changed:
         text = blob(repo, head_id, path, objects)
+        entry, lines = None, None
+        bounds = sections.get(path)
+        if bounds and text is not None and not kinds[pair_of[path]]:
+            lines = added_diff_lines(diff_bytes[bounds[0]:bounds[1]], path, text)
         if text is None:
             e = tree_entry(repo, head_id, path)
             if e and e[1] == 'commit':
@@ -773,7 +846,7 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
             added, deleted = stats[pair_of[path]]
             parts.append(f'=== {path} (generated or lock file; not shown) ===\n+{added} -{deleted} lines\n')
             continue
-        elif windowed and len(text.encode()) > WHOLE_FILE:
+        elif windowed and len(text.encode()) > WHOLE_FILE and not (compact and path in READMES):
             raw = line_rows(text)
             entry = {'path': path, 'text': text, 'rows': [cut_line(r) for r in raw],
                      'points': points[pair_of[path]], 'index': len(parts), 'whole': False, 'units': None, 'long': [],
@@ -789,13 +862,23 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
             elif structured:
                 fallbacks.append(f'{path}: no structure parser for this language; windowed')
             wide(entry, window)
+        label = f'=== {path} (after the change) ===\n'
+        block = label + text if entry is None else entry['block']
+        if lines is not None:
+            reference = (f'{label}(Complete source in change.diff, new-file hunk, lines 1-{lines}. '
+                         f'File patch at byte offset {diff_start + bounds[0]}, length {bounds[1] - bounds[0]}.)\n')
+            saved = len(block.encode()) - len(reference.encode())
+            if saved > 0:
+                compact_count += 1
+                compact_saved += saved
+                parts.append(reference)
+                continue
+        if entry is not None:
             wfiles.append(entry)
-            parts.append(entry['block'])
-            continue
-        parts.append(f'=== {path} (after the change) ===\n{text}')
+        parts.append(block)
     locks = {i: stats[i] for i, kind in kinds.items() if kind == 'lock'}
     matched = set()
-    if locks:
+    if locks and not compact:
         cut, matched = replace_generated(diff, pairs, locks)
         parts[diff_at] = f'=== change.diff ===\n{cut}'
     readme = next((r for r in READMES if r not in changed and (objects.read(head_id, r) or ('',))[0] == 'blob'), None)
@@ -814,8 +897,10 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
         name = pairs[i][1] or pairs[i][0]
         if kind == 'lock' and i in matched:
             cut_notes.append(f'{name}: +{stats[i][0]} -{stats[i][1]} lines')
-        elif kind == 'lock':
+        elif kind == 'lock' and not compact:
             kept_notes.append(f'{name}: generated or lock file; diff kept (could not be matched)')
+        elif kind == 'lock':
+            kept_notes.append(f'{name}: +{stats[i][0]} -{stats[i][1]} lines; full diff kept')
         elif kind == 'marked':
             kept_notes.append(f'{name}: +{stats[i][0]} -{stats[i][1]} lines; file block shown as a stat line (marked generated); diff kept')
     def manifest():
@@ -823,13 +908,19 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
                   else f"{w['path']}: no changed lines of {len(w['rows'])}" for w in wfiles if not w['whole']]
         lines = ['=== context manifest ===',
                  f'Built by Ringo from git objects, read-only: base {base_id}, head {head_id}, merge-base {mb}; '
-                 f'budget {budget} bytes' + ('; changed files: structured' if structured else
+                 f'budget {budget} bytes' + ('; changed files: compact' if compact else
+                                             '; changed files: structured' if structured else
                                              '; changed files: windowed' if windowed else '') + '.',
                  *([f'(auto mode: windowed because the change alone is {auto_need} bytes, over the {budget}-byte budget)']
                    if auto_need is not None else []),
                  'Always included: ' + ', '.join(filter(None, ['the PR description' if pr_text is not None else None,
                                                              'the three-dot diff', f'{len(changed)} changed file(s) at head',
                                                              readme])) + '.',
+                 *([f'Complete added files covered by the diff: {compact_count}; saved {compact_saved} file-block bytes.']
+                   if compact else []),
+                 *([f'Diff at byte offset {diff_start}, length {len(diff_bytes)}. '
+                    f'Decode each {DIFF_ESCAPE.strip()} line from base64, including its original line ending.']
+                   if diff_escaped else []),
                  *(['Changed files sent as windows:', *listing(wnotes),
                     'Generated or lock files shown as a stat line (file block and diff):', *listing(cut_notes),
                     'Generated or lock files whose diff was kept:', *listing(kept_notes)] if windowed else []),
@@ -853,10 +944,12 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
         return len(f'- {line}\n'.encode()) if len(items) <= LISTED else 0
     # Bytes so far: the change, the empty manifest, and slack for the '... and N more' lines. Exact check at the end.
     used = len(required.encode()) + 1 + len(manifest().encode()) + 3 * 40
+    # Leave the removed bytes out of the unchanged-context allowance instead of refilling it.
+    selection_budget = budget - compact_saved
     for path, entry in rank(found):
         why = describe(entry['why'])
         label = f'=== {path} (unchanged, at head) ===\n'
-        room = budget - used - 1 - len(label.encode()) - len(f'- {path}: lines ; {why}\n'.encode()) - len(' (partial: 000 of 000 windows)')
+        room = selection_budget - used - 1 - len(label.encode()) - len(f'- {path}: lines ; {why}\n'.encode()) - len(' (partial: 000 of 000 windows)')
         if room <= 0:
             used += note(skipped, f'{path}: {why}')
             continue
@@ -882,10 +975,12 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
         used += 1 + len(block.encode()) + (len(f'- {line}\n'.encode()) if len(added) <= LISTED else 0)
     def material():
         return '\n'.join([required, *[a['block'] for a in added], manifest()])
-    while added and len(material().encode()) > budget:  # only if the estimate above was short
+    while added and len(material().encode()) > selection_budget:  # only if the estimate above was short
         skipped.insert(0, added.pop()['skip'])
-    if len(skipped) > 1 and len(required.encode()) < budget < len(material().encode()):  # the list itself overflows
-        skipped[:] = [f'{len(skipped)} unchanged file(s) that reference the change']
+    if len(skipped) > 1 and (compact or len(required.encode()) < budget) and budget < len(material().encode()):
+        summary = f'{len(skipped)} unchanged file(s) that reference the change'
+        if not compact or len(summary.encode()) + 3 < sum(len(line.encode()) + 1 for line in listing(skipped)):
+            skipped[:] = [summary]
     if auto_need is not None:
         # Auto mode: the windows were the price of fitting; the context blocks are placed, so spend what is left on
         # wider windows. Steps in order: every file at 60 lines, then at 150, then whole; a file takes a step only if
