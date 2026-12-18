@@ -4159,11 +4159,12 @@ impl Session {
         self.launch_ringo(&format!("review {base}..{head}"), args, dir.join("trace"))
     }
 
-    fn review_context_mode(repo: &Path, base: &str, head: &str, override_val: Option<&str>) -> String {
-        let valid_override = override_val
+    /// The review context mode the owner opted into with RINGO_REVIEW_CONTEXT_MODE, if it names one; otherwise
+    /// `ringo review` keeps its own default (`auto`).
+    fn review_context_mode(override_val: Option<&str>) -> Option<&str> {
+        override_val
             .map(str::trim)
-            .filter(|m| crate::rt::context::MODES.contains(m));
-        crate::rt::context::choose_context_mode(repo, base, head, None, valid_override).0
+            .filter(|m| crate::rt::context::MODES.contains(m))
     }
 
     fn review_args(
@@ -4175,28 +4176,12 @@ impl Session {
         pr: Option<&Path>,
         backend: &str,
     ) -> Vec<OsString> {
-        let context_mode = Self::review_context_mode(
-            repo,
-            base,
-            head,
-            std::env::var("RINGO_REVIEW_CONTEXT_MODE").ok().as_deref(),
-        );
         let mut args: Vec<OsString> = vec!["review".into(), "--repo".into(), repo.into()];
-        args.extend(
-            [
-                "--base",
-                base,
-                "--head",
-                head,
-                "--backend",
-                backend,
-                "--context-mode",
-                context_mode.as_str(),
-                "--timeout",
-                "180",
-            ]
-            .map(Into::into),
-        );
+        args.extend(["--base", base, "--head", head, "--backend", backend, "--timeout", "180"].map(Into::into));
+        let env_mode = std::env::var("RINGO_REVIEW_CONTEXT_MODE").ok();
+        if let Some(mode) = Self::review_context_mode(env_mode.as_deref()) {
+            args.extend(["--context-mode", mode].map(Into::into));
+        }
         if let Some(pr) = pr {
             args.extend(["--pr-text".into(), pr.into()]);
         }

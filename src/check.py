@@ -26,7 +26,6 @@ import sys
 import time
 from pathlib import Path
 
-import context
 import findings as findings_mod
 import harness
 import ledger
@@ -227,30 +226,27 @@ def parse_review(text):
     return {'findings': out, 'no_defects': bool(pipelines.NO_DEFECTS.search(text)) and not out}
 
 
-def resolve_context_mode_detail(cli_mode=None, env=None, repo=None, base=None, head=None):
-    """Unified review context mode: explicit flag > RINGO_REVIEW_CONTEXT_MODE > dependency-aware compact over
-    48 KB of changed files, else auto. Returns (mode, reason, changed_bytes)."""
+def resolve_context_mode_detail(cli_mode=None, env=None):
+    """(mode, reason) of the review's context: the --context-mode flag, else RINGO_REVIEW_CONTEXT_MODE when it
+    names a mode (both opt-in), else `ringo review`'s own default, auto."""
     env = os.environ if env is None else env
     if cli_mode in CONTEXT_MODES:
-        return cli_mode, 'explicit', None
+        return cli_mode, 'explicit'
     env_mode = (env.get('RINGO_REVIEW_CONTEXT_MODE') or '').strip()
     if env_mode in CONTEXT_MODES:
-        return env_mode, 'env', None
-    if repo is not None and base and head:
-        mode, reason, changed_bytes = context.choose_context_mode(repo, base, head, None, {})
-        return (mode if mode in CONTEXT_MODES else 'auto'), reason, changed_bytes
-    return 'auto', 'default', None
+        return env_mode, 'env'
+    return 'auto', 'default'
 
 
-def resolve_context_mode(cli_mode=None, env=None, repo=None, base=None, head=None):
-    """Review context mode: explicit flag, else RINGO_REVIEW_CONTEXT_MODE, else compact over 48 KB, else auto."""
-    return resolve_context_mode_detail(cli_mode, env, repo=repo, base=base, head=head)[0]
+def resolve_context_mode(cli_mode=None, env=None):
+    """Review context mode: the --context-mode flag, else RINGO_REVIEW_CONTEXT_MODE, else auto."""
+    return resolve_context_mode_detail(cli_mode, env)[0]
 
 
 def run_review(repo, base, head, reviewer, folder, timeout, max_cost, context_mode=None):
     """Run Ringo's review pipeline as its own process; return the review part of the receipt."""
     trace, out = folder / 'review', folder / 'review.md'
-    mode, reason, changed_bytes = resolve_context_mode_detail(context_mode, repo=repo, base=base, head=head)
+    mode, reason = resolve_context_mode_detail(context_mode)
     argv = [sys.executable, str(ROOT / 'ringo.py'), 'review', '--repo', str(repo), '--base', base, '--head', head,
             '--backend', reviewer, '--context-mode', mode, '--trace', str(trace), '--out', str(out),
             '--summary-format', 'json', '--progress', 'never']
@@ -269,8 +265,7 @@ def run_review(repo, base, head, reviewer, folder, timeout, max_cost, context_mo
              'tokens': {k: state.get(k) for k in ('input', 'cache_read', 'cache_write', 'output')}}
     review = {'reviewer': reviewer, 'exit_code': proc.returncode, 'status': state.get('status') or 'failed',
               'trace': str(trace), 'usage': usage, 'context_mode': mode,
-              'context_telemetry': {'mode': mode, 'reason': reason, 'changed_bytes': changed_bytes,
-                                    'threshold_bytes': context.COMPACT_THRESHOLD}}
+              'context_telemetry': {'mode': mode, 'reason': reason}}
     if proc.returncode or not out.is_file():
         review['status'] = 'failed'
         lines = [ln for ln in proc.stderr.strip().splitlines() if not ln.startswith('harness: ')]
@@ -362,7 +357,7 @@ def main(argv=None):
                              'after reading its commands; refused inside the Ringo shell)')
     parser.add_argument('--review-on-fail', action='store_true', help='review even when a check failed')
     parser.add_argument('--context-mode', choices=CONTEXT_MODES,
-                        help='review context packing (default: RINGO_REVIEW_CONTEXT_MODE, else compact over 48 KB of changed files, else auto)')
+                        help='review context packing (default: RINGO_REVIEW_CONTEXT_MODE when it names a mode, else auto)')
     parser.add_argument('--timeout', type=float, help='soft seconds for the review call (ringo review --timeout)')
     parser.add_argument('--max-cost', type=float, help='stop the review from starting calls past this many USD')
     parser.add_argument('--receipt', help='also write the receipt here')

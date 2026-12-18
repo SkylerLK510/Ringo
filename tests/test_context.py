@@ -564,14 +564,22 @@ class WindowedTest(unittest.TestCase):
                 self.assertRegex(err.getvalue(), r'--context-mode works only with --repo|invalid choice')
 
     def test_review_repo_passes_the_mode_to_the_material(self):
-        repo, base, head = self.repo(lambda r: edit(r, 'a.py', ('return x + 100 ', 'return x + 1000 ')))
-        for mode in ('full', 'windowed', None):
-            trace = Path(self.tmp.name) / f'trace-{mode}'
+        # two changed files of about 38,000 bytes each: no flag still means auto, whatever the change's size
+        repo, base, head = self.repo(lambda r: (edit(r, 'a.py', ('return x + 100 ', 'return x + 1000 ')),
+                                                edit(r, 'b.py', ('return x + 100 ', 'return x + 1000 '))))
+        # RINGO_REVIEW_CONTEXT_MODE opts in to a mode when the flag is absent; a value that names no mode is ignored
+        for mode, env_mode, want in (('full', 'compact', 'full'), ('windowed', None, 'windowed'), (None, None, 'auto'),
+                                     (None, 'compact', 'compact'), (None, 'bogus', 'auto')):
+            trace = Path(self.tmp.name) / f'trace-{mode}-{env_mode}'
             argv = ['review', '--repo', str(repo), '--base', base, '--head', head, '--backend', 'finder-cmd', '--trace', str(trace)]
+            env = {k: v for k, v in os.environ.items() if k != 'RINGO_REVIEW_CONTEXT_MODE'}
             with mock.patch.object(backends, 'run_isolated', return_value='No defects found.'), \
+                    mock.patch.dict(os.environ, {**env, **({'RINGO_REVIEW_CONTEXT_MODE': env_mode} if env_mode else {})},
+                                    clear=True), \
                     mock.patch('sys.stderr', new_callable=io.StringIO), mock.patch('sys.stdout', new_callable=io.StringIO):
                 self.assertEqual(harness.main(argv + (['--context-mode', mode] if mode else [])), 0)
-            self.assertEqual((trace / 'material.txt').read_bytes().decode('utf-8'), context.build(repo, base, head, mode=mode or 'auto'))
+            self.assertEqual((trace / 'material.txt').read_bytes().decode('utf-8'), context.build(repo, base, head, mode=want),
+                             (mode, env_mode))
 
 
 def structured_source(bug='    total = total + 1  # the defect sits here\n', extra_class_attr='', long_body=0):
@@ -871,35 +879,6 @@ class CompactDependencyTest(unittest.TestCase):
         self.assertIn('def compute_tax_rate(tier):', compact_body)
         self.assertIn('return rates.get(tier, 0) / TAX_PRECISION', compact_body)
         self.assertIn('rate = compute_tax_rate(tier) / TAX_PRECISION', compact_body)
-
-    def test_choose_context_mode_unified_policy(self):
-        repo = Path(self.tmp.name) / 'mode-repo'
-        repo.mkdir()
-        git(repo, 'init', '-q')
-        (repo / 'small.py').write_text('x = 1\n')
-        git(repo, 'add', '-A')
-        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base')
-        base = git(repo, 'rev-parse', 'HEAD').strip()
-        (repo / 'small.py').write_text('x = 2\n')
-        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qam', 'small-head')
-        small_head = git(repo, 'rev-parse', 'HEAD').strip()
-
-        mode, reason, size = context.choose_context_mode(repo, base, small_head, env={})
-        self.assertEqual((mode, reason), ('auto', 'threshold'))
-        self.assertLessEqual(size, context.COMPACT_THRESHOLD)
-        self.assertEqual(context.choose_context_mode(repo, base, small_head, env={'RINGO_REVIEW_CONTEXT_MODE': 'full'})[:2],
-                         ('full', 'env'))
-        self.assertEqual(context.choose_context_mode(repo, base, small_head, explicit_mode='windowed',
-                                                     env={'RINGO_REVIEW_CONTEXT_MODE': 'full'})[:2],
-                         ('windowed', 'explicit'))
-
-        (repo / 'huge.py').write_text('# filler line\n' * 4000)
-        git(repo, 'add', 'huge.py')
-        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'huge-head')
-        huge_head = git(repo, 'rev-parse', 'HEAD').strip()
-        mode, reason, size = context.choose_context_mode(repo, base, huge_head, env={})
-        self.assertEqual((mode, reason), ('compact', 'threshold'))
-        self.assertGreater(size, context.COMPACT_THRESHOLD)
 
     def test_compact_retains_multi_hop_dependencies_and_auto_expands_on_truncation(self):
         repo = Path(self.tmp.name) / 'hop-repo'

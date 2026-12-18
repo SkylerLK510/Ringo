@@ -25,8 +25,6 @@ use std::sync::LazyLock;
 pub const BUDGET: i64 = 400_000;
 /// An unchanged file up to this size goes in whole; a larger one as windows around matches.
 pub const WHOLE_FILE: i64 = 16_000;
-/// Changed-file bytes above which default review context uses dependency-aware compact mode.
-pub const COMPACT_THRESHOLD: usize = 48_000;
 /// Lines of context above and below each match in a windowed file.
 pub const WINDOW: i64 = 15;
 /// Manifest lines per list before it summarizes the rest.
@@ -1878,51 +1876,6 @@ pub fn intra_file_dependency_spans(
     base_spans: &[(i64, i64)],
 ) -> Vec<(i64, i64)> {
     resolve_intra_file_dependencies(path, rows, points, base_spans).0
-}
-
-/// Total blob bytes of changed files at head (read-only, offline).
-pub fn changed_files_bytes(repo: &Path, base: &str, head: &str) -> Result<usize> {
-    let repo = py::path(repo);
-    let base_id = commit(&repo, base, "base")?;
-    let head_id = commit(&repo, head, "head")?;
-    let mb = py::strip(&git(&repo, &["merge-base", &base_id, &head_id])?).to_string();
-    let pairs = changes(&repo, &mb, &head_id)?;
-    let mut objects = Objects::new(&repo);
-    let mut total = 0usize;
-    for (_, new) in &pairs {
-        let Some(path) = new.as_deref().filter(|p| !p.is_empty()) else {
-            continue;
-        };
-        if let Some((kind, data)) = objects.read(&head_id, path)?
-            && kind == "blob"
-        {
-            total = total.saturating_add(data.len());
-        }
-    }
-    Ok(total)
-}
-
-/// Unified dependency-aware review context mode selection: explicit > RINGO_REVIEW_CONTEXT_MODE >
-/// 'compact' when changed files exceed COMPACT_THRESHOLD bytes else 'auto'.
-/// Returns (mode, reason, changed_bytes).
-pub fn choose_context_mode(
-    repo: &Path,
-    base: &str,
-    head: &str,
-    explicit_mode: Option<&str>,
-    env_mode: Option<&str>,
-) -> (String, &'static str, Option<usize>) {
-    if let Some(explicit) = explicit_mode.map(str::trim).filter(|s| !s.is_empty()) {
-        return (explicit.to_string(), "explicit", None);
-    }
-    if let Some(env_val) = env_mode.map(str::trim).filter(|s| !s.is_empty()) {
-        return (env_val.to_string(), "env", None);
-    }
-    match changed_files_bytes(repo, base, head) {
-        Ok(total) if total > COMPACT_THRESHOLD => ("compact".to_string(), "threshold", Some(total)),
-        Ok(total) => ("auto".to_string(), "threshold", Some(total)),
-        Err(_) => ("auto".to_string(), "fallback", None),
-    }
 }
 
 /// (a, b) spans sorted and merged when they touch, as spans_around merges its own.

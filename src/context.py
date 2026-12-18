@@ -27,7 +27,6 @@ from pathlib import Path, PurePosixPath
 
 BUDGET = 400_000      # bytes of material, including the change itself and the manifest
 WHOLE_FILE = 16_000   # an unchanged file up to this size goes in whole; a larger one as windows around matches
-COMPACT_THRESHOLD = 48_000  # changed-file bytes above which default review context uses dependency-aware compact mode
 WINDOW = 15           # lines of context above and below each match in a windowed file
 LISTED = 200          # manifest lines per list before it summarizes the rest
 CHANGED_WINDOW = 25   # lines above and below each changed line in a windowed changed file (to be tuned by measurement)
@@ -744,41 +743,6 @@ def resolve_intra_file_dependencies(path, rows, points, base_spans):
 def intra_file_dependency_spans(path, rows, points, base_spans):
     """Referenced unchanged definitions elsewhere in the same large changed file (compact mode)."""
     return resolve_intra_file_dependencies(path, rows, points, base_spans)[0]
-
-
-def changed_files_bytes(repo, base, head):
-    """Total blob bytes of changed files at head (read-only, offline)."""
-    repo = Path(repo)
-    base_id, head_id = commit(repo, base, 'base'), commit(repo, head, 'head')
-    mb = git(repo, 'merge-base', base_id, head_id).strip()
-    pairs = changes(repo, mb, head_id)
-    total = 0
-    with Objects(repo) as objects:
-        for _, new in pairs:
-            if not new:
-                continue
-            found = objects.read(head_id, new)
-            if found and found[0] == 'blob':
-                total += len(found[1])
-    return total
-
-
-def choose_context_mode(repo, base, head, explicit_mode=None, env=None):
-    """Unified dependency-aware review context mode selection: explicit > RINGO_REVIEW_CONTEXT_MODE >
-    'compact' when changed files exceed COMPACT_THRESHOLD bytes else 'auto'. Returns (mode, reason, changed_bytes)."""
-    if explicit_mode:
-        return explicit_mode, 'explicit', None
-    source_env = os.environ if env is None else env
-    env_mode = (source_env.get('RINGO_REVIEW_CONTEXT_MODE') or '').strip()
-    if env_mode:
-        return env_mode, 'env', None
-    try:
-        total = changed_files_bytes(repo, base, head)
-    except ContextError:
-        return 'auto', 'fallback', None
-    if total > COMPACT_THRESHOLD:
-        return 'compact', 'threshold', total
-    return 'auto', 'threshold', total
 
 
 def merge_spans(spans):
