@@ -35,6 +35,9 @@ impl Parser {
             }
             "call" => {
                 notes.push(Note::Call);
+                if event["usage_known"].as_bool() == Some(false) {
+                    notes.push(Note::Uncounted);
+                }
                 let input = u(event, "input_tokens");
                 let cached = u(event, "cached_tokens");
                 let total_in = input.saturating_add(cached);
@@ -83,7 +86,7 @@ impl Parser {
                     cache_read: u(event, "cache_read"),
                     output: u(event, "output_tokens"),
                 };
-                if tokens.total() > 0 {
+                if tokens.total() > 0 || event["usage_known"].as_bool() == Some(true) {
                     notes.push(Note::Tokens(tokens));
                 }
                 let ctx = u(event, "context");
