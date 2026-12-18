@@ -630,6 +630,10 @@ def _changed_windows_resolved(path, rows, points, width, include_deps=False):
             [f'{a}-{b}' for a, b in spans], needs_whole)
 
 
+# Local assignments matter to compact windows, but must not flood the global symbol index or outline.
+LOCAL_BINDING = re.compile(rf'^\s*(?:(?:let(?:\s+mut)?|var|const)\s+)?({IDENT})\s*(?::[^=]*)?=(?!=|>)')
+
+
 def _ident_tokens(line):
     return {m for m in IDENT_RE.findall(line) if len(m) >= 3 and m not in COMMON and not re.fullmatch(r'_+', m)}
 
@@ -722,7 +726,10 @@ def resolve_intra_file_dependencies(path, rows, points, base_spans):
         for i in range(1, count + 1):
             if i in visited_defs:
                 continue
-            if text_symbols([], [rows[i - 1]]) & frontier:
+            row = rows[i - 1]
+            binding = LOCAL_BINDING.match(row)
+            local_ref = binding and binding[1] in frontier
+            if local_ref or text_symbols([], [row]) & frontier:
                 visited_defs.add(i)
                 span, truncated = _definition_span(rows, i, python, DEP_EXPAND_MAX_LINES)
                 a, b = span
@@ -732,7 +739,9 @@ def resolve_intra_file_dependencies(path, rows, points, base_spans):
                         return dep_spans, True
                     dep_spans.append([a, b])
                     displayed.update(range(a, b + 1))
-                if truncated:
+                # Indentation alone cannot establish the end of a continued expression.
+                if truncated or (local_ref and (row.rstrip().endswith('\\') or any(
+                        row.count(a) > row.count(b) for a, b in ('()', '[]', '{}')))):
                     return dep_spans, True
                 for k in range(a, b + 1):
                     next_refs.update(_ident_tokens(rows[k - 1]))

@@ -1696,6 +1696,13 @@ fn changed_windows_resolved(
     )
 }
 
+// Match compact dependencies without adding every local to the global symbol index or outline.
+static LOCAL_BINDING: LazyLock<Fancy> = LazyLock::new(|| {
+    fancy(&format!(
+        r"^\s*(?:(?:let(?:\s+mut)?|var|const)\s+)?({IDENT})\s*(?::[^=]*)?=(?!=|>)"
+    ))
+});
+
 fn ident_tokens(line: &str) -> BTreeSet<String> {
     IDENT_RE
         .find_iter(line)
@@ -1840,8 +1847,15 @@ pub fn resolve_intra_file_dependencies(
             if visited_defs.contains(&i) {
                 continue;
             }
-            let defined = text_symbols(&[], std::slice::from_ref(&rows[(i - 1) as usize]));
-            if defined.iter().any(|name| frontier.contains(name)) {
+            let row = &rows[(i - 1) as usize];
+            let local_ref = found_all(&LOCAL_BINDING, row)
+                .iter()
+                .any(|name| frontier.contains(name));
+            if local_ref
+                || text_symbols(&[], std::slice::from_ref(row))
+                    .iter()
+                    .any(|name| frontier.contains(name))
+            {
                 visited_defs.insert(i);
                 let ((a, b), truncated) = definition_span(rows, i, python, DEP_EXPAND_MAX_LINES);
                 let already_displayed = (a..=b).all(|k| displayed.get(k as usize).copied().unwrap_or(false));
@@ -1856,7 +1870,13 @@ pub fn resolve_intra_file_dependencies(
                         }
                     }
                 }
-                if truncated {
+                if truncated
+                    || (local_ref
+                        && (row.trim_end().ends_with('\\')
+                            || [('(', ')'), ('[', ']'), ('{', '}')]
+                                .iter()
+                                .any(|&(a, b)| row.matches(a).count() > row.matches(b).count())))
+                {
                     return (dep_spans, true);
                 }
                 for k in a..=b {
@@ -2838,4 +2858,20 @@ fn _build(
         return Ok((out, change_bytes));
     }
     Ok((result, change_bytes))
+}
+
+#[cfg(test)]
+mod compact_binding_tests {
+    use super::*;
+    #[test]
+    fn compact_follows_local_values_and_expands_unfinished_expressions() {
+        let mut rows = vec![String::new(); 200];
+        rows[1] = "    rate: float = 0.25 if premium else 0.05".into();
+        rows[199] = "    return price * (1 - rate / 100)".into();
+        let points = BTreeSet::from([200]);
+        let (body, _, expand) = changed_windows_resolved("price.py", &rows, &points, 5, true);
+        assert!(body.contains("0.25 if premium") && !expand);
+        rows[1] = "    rate = (".into();
+        assert!(changed_windows_resolved("price.py", &rows, &points, 5, true).2);
+    }
 }

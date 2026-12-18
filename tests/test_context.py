@@ -901,6 +901,16 @@ class CompactDependencyTest(unittest.TestCase):
         self.assertEqual((mode, reason), ('compact', 'threshold'))
         self.assertGreater(size, context.COMPACT_THRESHOLD)
 
+    def test_compact_follows_local_values_and_expands_unfinished_expressions(self):
+        rows = [''] * 200
+        rows[1] = '    rate: float = 0.25 if premium else 0.05'
+        rows[-1] = '    return price * (1 - rate / 100)'
+        body, _, expand = context._changed_windows_resolved('price.py', rows, {200}, 5, True)
+        self.assertIn('0.25 if premium', body)
+        self.assertFalse(expand)
+        rows[1] = '    rate = ('
+        self.assertTrue(context._changed_windows_resolved('price.py', rows, {200}, 5, True)[2])
+
     def test_compact_retains_multi_hop_dependencies_and_auto_expands_on_truncation(self):
         repo = Path(self.tmp.name) / 'hop-repo'
         repo.mkdir()
