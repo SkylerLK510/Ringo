@@ -515,7 +515,9 @@ mod tests {
                 .unwrap();
         }
         // Attach a job with reply.md so we verify attached-job evidence is also collected and ranked.
-        let job_dir = dir.0.join("private/job-claude");
+        // Job evidence is opened without following any symlink on its path, and macOS temp dirs sit behind one
+        // (/var -> /private/var), so the job directory is built from the canonical temp path.
+        let job_dir = std::fs::canonicalize(&dir.0).unwrap().join("private/job-claude");
         std::fs::create_dir_all(&job_dir).unwrap();
         std::fs::write(job_dir.join("reply.md"), "Claude audit found a pricing tax_rate bug.\n").unwrap();
         std::fs::write(
