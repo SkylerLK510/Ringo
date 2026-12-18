@@ -283,6 +283,10 @@ pub fn orchestrate_task_turn(
                         continue;
                     }
                     let res = &step["result"];
+                    if res.get("encoding").and_then(Value::as_str) != Some("utf8") {
+                        telemetry.fallbacks.push(format!("evidence_not_utf8:{ev_id}"));
+                        continue;
+                    }
                     let content = res.get("content").and_then(Value::as_str).unwrap_or("");
                     if content.is_empty() || total_bytes + content.len() > MAX_TOTAL_BYTES {
                         if !content.is_empty() {
@@ -477,6 +481,7 @@ mod tests {
         // Attach a job with reply.md so we verify attached-job evidence is also collected and ranked.
         let job_dir = dir.0.join("private/job-claude");
         std::fs::create_dir_all(&job_dir).unwrap();
+        let job_dir = job_dir.canonicalize().unwrap();
         std::fs::write(job_dir.join("reply.md"), "Claude audit found a pricing tax_rate bug.\n").unwrap();
         let job_id: String = Sha256::digest(job_dir.as_os_str().as_encoded_bytes())
             .iter()
@@ -509,6 +514,11 @@ mod tests {
             .unwrap()
             .unwrap();
         let grant = draft.evidence_grant();
+        assert!(
+            !draft.prepared().manifest.claims.is_empty(),
+            "{:?}",
+            draft.prepared().manifest
+        );
         // Real production Gateway dispatch: z_pricing.py (4th artifact) and claude reply.md must beat a_readme/b_auth/c_ui!
         let out = orchestrate_task_turn(
             &state,
@@ -532,7 +542,8 @@ mod tests {
         );
         assert!(
             paths.iter().any(|p| p.ends_with("/reply.md")),
-            "attached job reply.md must be included and ranked: {paths:?}"
+            "attached job reply.md must be included and ranked: {paths:?}, {:?}",
+            out.telemetry
         );
         let pricing_ev = out
             .telemetry
