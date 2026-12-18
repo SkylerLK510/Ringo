@@ -56,6 +56,16 @@ impl Session {
         let spec = agent.spec();
         let mut cmd = Command::new(self.program(agent));
         let sandbox = if edits { "workspace-write" } else { "read-only" };
+        // Track B, opt-in (`RINGO_TOOLS_MCP=1`, `Session::tools_mcp`): off, no turn mounts `ringo_tools`, so its
+        // arguments, tools and safe mode stay as they were. On, only a turn whose assignment grant is known mounts it.
+        let tools_mcp_enabled = self.tools_mcp;
+        let mount_tools_mcp = self.jobs[id - 1]
+            .optimization_telemetry
+            .as_ref()
+            .is_some_and(|telemetry| telemetry.assignment_id.is_some())
+            && !write
+            && prompt.trim() != "/compact"
+            && tools_mcp_enabled;
         let (mut input, mut turn, mut warm_payload) = (Some(sent.clone()), None, None::<String>);
         let style = match spec.adapter {
             #[cfg(feature = "turnrun")]
@@ -129,6 +139,55 @@ impl Session {
                         &format!("mcp_servers.ringo_ctx.args={}", serde_json::json!(ctx_args)),
                     ]);
                     cmd.args(["-c", "mcp_servers.ringo_ctx.default_tools_approval_mode=\"approve\""]);
+                }
+                if mount_tools_mcp {
+                    let bound_task = self.jobs[id - 1]
+                        .optimization_telemetry
+                        .as_ref()
+                        .and_then(|t| t.task_id.clone());
+                    let bound_asgn = self.jobs[id - 1]
+                        .optimization_telemetry
+                        .as_ref()
+                        .and_then(|t| t.assignment_id.clone());
+                    let mut tools_args = vec![
+                        "tools".to_string(),
+                        "--mcp".to_string(),
+                        "--repo".to_string(),
+                        self.repo.to_string_lossy().into_owned(),
+                        "--state".to_string(),
+                        self.root.to_string_lossy().into_owned(),
+                        "--usage-log".to_string(),
+                        dir.join("mcp-usage.jsonl").to_string_lossy().into_owned(),
+                    ];
+                    if let Some(ref tid) = bound_task {
+                        tools_args.push("--task".to_string());
+                        tools_args.push(tid.clone());
+                    }
+                    if let Some(ref aid) = bound_asgn {
+                        tools_args.push("--assignment".to_string());
+                        tools_args.push(aid.clone());
+                    }
+                    cmd.args([
+                        "-c",
+                        &format!("mcp_servers.ringo_tools.command={}", serde_json::json!(self.asker)),
+                    ]);
+                    cmd.args([
+                        "-c",
+                        &format!("mcp_servers.ringo_tools.args={}", serde_json::json!(tools_args)),
+                    ]);
+                    cmd.args(["-c", "mcp_servers.ringo_tools.default_tools_approval_mode=\"approve\""]);
+                    if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
+                        t.set_mcp_status(true, "staged_task_turn");
+                    }
+                } else if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
+                    t.set_mcp_status(
+                        false,
+                        if !tools_mcp_enabled {
+                            "disabled_by_env"
+                        } else {
+                            "not_eligible"
+                        },
+                    );
                 }
                 let auto = edits && self.mode == Mode::Auto;
                 let net = auto && self.web_access;
@@ -295,8 +354,10 @@ impl Session {
                     .filter(|_| names_agent(prompt, &self.askable(agent)))
                     .collect();
                 let can_ask = !others.is_empty();
-                // a turn that would have run in safe mode, and has the tool instead (see below)
-                let lean_asks = can_ask && !(self.mode != Mode::Read && (spec.skills || connectors));
+                let mount_ctx = !write && prompt.trim() != "/compact" && self.context_mcp_enabled();
+                let any_mcp = can_ask || mount_ctx || mount_tools_mcp;
+                // a turn that would have run in safe mode, and has Ringo's read-only MCP tool(s) instead
+                let lean_asks = any_mcp && !(self.mode != Mode::Read && (spec.skills || connectors));
                 if self.mode != Mode::Read && (spec.skills || connectors) {
                     // The owner's connectors (MCP servers, plugins) load, but not their CLAUDE.md, memory, skills or
                     // main agent: 27.5k tokens a trivial turn instead of 57.8k with all of it (Claude Code 2.1.316).
@@ -321,7 +382,7 @@ impl Session {
                     if prompt.trim() != "/compact" {
                         cmd.arg("--disable-slash-commands");
                     }
-                    match can_ask {
+                    match any_mcp {
                         false => cmd.arg("--safe-mode"),
                         // Safe mode would drop the one tool this turn is given with the rest (checked live, Claude
                         // Code 2.1.322: the tool was not there). So what it drops is turned off piece by piece: no
@@ -389,33 +450,73 @@ impl Session {
                 } else {
                     Vec::new()
                 };
-                let mount_ctx = !write && prompt.trim() != "/compact" && self.context_mcp_enabled();
-                if can_ask || mount_ctx {
-                    let mut servers = serde_json::Map::new();
-                    if can_ask {
-                        let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
-                        args.extend(others.iter().map(|a| a.name().to_string()));
-                        servers.insert("ringo".into(), serde_json::json!({"command": self.asker, "args": args}));
-                        allowed.push("mcp__ringo__ask_agent".into());
-                        self.jobs[id - 1].can_ask = true;
-                    }
-                    if mount_ctx {
-                        let ctx_args = vec!["context-server".to_string(), self.dir.to_string_lossy().into_owned()];
-                        servers.insert(
-                            "ringo_ctx".into(),
-                            serde_json::json!({"command": self.asker, "args": ctx_args}),
-                        );
-                        allowed.push("mcp__ringo_ctx__ringo_hydrate".into());
-                        allowed.push("mcp__ringo_ctx__ringo_evidence_search".into());
-                        allowed.push("mcp__ringo_ctx__ringo_ledger_read".into());
-                    }
-                    cmd.arg("--mcp-config").arg(
-                        serde_json::Value::Object(serde_json::Map::from_iter([(
-                            "mcpServers".into(),
-                            serde_json::Value::Object(servers),
-                        )]))
-                        .to_string(),
+                let mut mcp_servers = serde_json::Map::new();
+                if can_ask {
+                    let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
+                    args.extend(others.iter().map(|a| a.name().to_string()));
+                    mcp_servers.insert("ringo".into(), serde_json::json!({"command": self.asker, "args": args}));
+                    allowed.push("mcp__ringo__ask_agent".into());
+                    self.jobs[id - 1].can_ask = true;
+                }
+                if mount_ctx {
+                    let ctx_args = vec!["context-server".to_string(), self.dir.to_string_lossy().into_owned()];
+                    mcp_servers.insert(
+                        "ringo_ctx".into(),
+                        serde_json::json!({"command": self.asker, "args": ctx_args}),
                     );
+                    allowed.push("mcp__ringo_ctx__ringo_hydrate".into());
+                    allowed.push("mcp__ringo_ctx__ringo_evidence_search".into());
+                    allowed.push("mcp__ringo_ctx__ringo_ledger_read".into());
+                }
+                if mount_tools_mcp {
+                    let bound_task = self.jobs[id - 1]
+                        .optimization_telemetry
+                        .as_ref()
+                        .and_then(|t| t.task_id.clone());
+                    let bound_asgn = self.jobs[id - 1]
+                        .optimization_telemetry
+                        .as_ref()
+                        .and_then(|t| t.assignment_id.clone());
+                    let mut tools_args = vec![
+                        "tools".to_string(),
+                        "--mcp".to_string(),
+                        "--repo".to_string(),
+                        self.repo.to_string_lossy().into_owned(),
+                        "--state".to_string(),
+                        self.root.to_string_lossy().into_owned(),
+                        "--usage-log".to_string(),
+                        dir.join("mcp-usage.jsonl").to_string_lossy().into_owned(),
+                    ];
+                    if let Some(ref tid) = bound_task {
+                        tools_args.push("--task".to_string());
+                        tools_args.push(tid.clone());
+                    }
+                    if let Some(ref aid) = bound_asgn {
+                        tools_args.push("--assignment".to_string());
+                        tools_args.push(aid.clone());
+                    }
+                    mcp_servers.insert(
+                        "ringo_tools".into(),
+                        serde_json::json!({"command": self.asker, "args": tools_args}),
+                    );
+                    allowed.push("mcp__ringo_tools__select_read".into());
+                    allowed.push("mcp__ringo_tools__batch_read".into());
+                    if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
+                        t.set_mcp_status(true, "staged_task_turn");
+                    }
+                } else if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
+                    t.set_mcp_status(
+                        false,
+                        if !tools_mcp_enabled {
+                            "disabled_by_env"
+                        } else {
+                            "not_eligible"
+                        },
+                    );
+                }
+                if !mcp_servers.is_empty() {
+                    cmd.arg("--mcp-config")
+                        .arg(serde_json::json!({"mcpServers": mcp_servers}).to_string());
                     if resume.is_some() {
                         cmd.env("MCP_CONNECTION_NONBLOCKING", "0");
                     }
@@ -584,6 +685,16 @@ impl Session {
                 Style::Claude
             }
             Adapter::Agy => {
+                if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
+                    t.set_mcp_status(
+                        false,
+                        if !edits {
+                            "read_only_agy_host_orchestrated"
+                        } else {
+                            "agy_host_orchestrated"
+                        },
+                    );
+                }
                 // Measured with agy 1.5.8 (2026-11-14): headless cannot prompt, and a tool without an allow rule is
                 // auto-denied — write_file included, so the 1.4-era `--mode accept-edits` authorized nothing here and
                 // an edits turn could not edit at all. The rules live in the settings now, and deny wins over allow

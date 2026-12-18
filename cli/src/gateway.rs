@@ -6,8 +6,11 @@
 //! a path is never an access authority — and every response reports protocol version, request ID, task revision and
 //! structured errors.
 
+pub mod mcp;
+pub mod orchestrator;
 mod search_context;
-mod selection;
+pub(crate) mod selection;
+pub mod telemetry;
 
 use crate::evidence::{EvidenceStore, artifact_origin, valid_digest};
 use crate::task::{RepositoryBinding, Task, TaskStore};
@@ -167,24 +170,128 @@ impl Drop for AdmissionGuard<'_> {
     }
 }
 
+/// Optional host-enforced task and assignment authorization scope for a `Gateway` instance.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GatewayScope {
+    pub task_id: Option<String>,
+    pub assignment_id: Option<String>,
+}
+
 pub struct Gateway {
     tasks: TaskStore,
     evidence: EvidenceStore,
     assignments: AssignmentStore,
+    scope: GatewayScope,
     in_flight: AtomicUsize,
 }
 
 impl Gateway {
     pub fn new(state_root: &Path, repository: &RepositoryBinding) -> Result<Self, String> {
+        Self::new_scoped(state_root, repository, GatewayScope::default())
+    }
+
+    /// Construct a `Gateway` bound to a verified task and/or assignment scope. Fails closed if
+    /// `assignment_id` does not exist in this repository, does not match `task_id`, or if `task_id` is absent.
+    pub fn new_scoped(
+        state_root: &Path,
+        repository: &RepositoryBinding,
+        mut scope: GatewayScope,
+    ) -> Result<Self, String> {
         let tasks = TaskStore::new(state_root, repository.path.clone(), repository.git).map_err(|e| e.to_string())?;
         let evidence = EvidenceStore::new(state_root, repository).map_err(|e| e.to_string())?;
         let assignments = AssignmentStore::new(state_root, repository).map_err(|e| e.to_string())?;
+        if let Some(assignment_id) = scope.assignment_id.clone() {
+            let resolved = assignments
+                .resolve_assignment_task(&assignment_id)
+                .map_err(|e| format!("assignment scope error: {e}"))?
+                .ok_or_else(|| format!("unknown assignment '{assignment_id}' in this repository"))?;
+            if let Some(requested_task) = &scope.task_id
+                && requested_task != &resolved
+            {
+                return Err(format!(
+                    "assignment '{assignment_id}' belongs to task '{resolved}', not '{requested_task}'"
+                ));
+            }
+            scope.task_id = Some(resolved);
+        }
+        if let Some(task_id) = &scope.task_id {
+            tasks
+                .load(task_id)
+                .map_err(|e| format!("invalid task scope '{task_id}': {e}"))?;
+        }
         Ok(Self {
             tasks,
             evidence,
             assignments,
+            scope,
             in_flight: AtomicUsize::new(0),
         })
+    }
+
+    pub fn scope(&self) -> &GatewayScope {
+        &self.scope
+    }
+
+    fn apply_scope(&self, op: &str, params: &mut Value) -> Result<(), GatewayError> {
+        if self.scope.task_id.is_none() && self.scope.assignment_id.is_none() {
+            return Ok(());
+        }
+        if !matches!(op, "task_read" | "evidence_read" | "evidence_search" | "select_read") {
+            return Ok(());
+        }
+        let Some(obj) = params.as_object_mut() else {
+            return Err(GatewayError::invalid(format!("{op} params must be an object")));
+        };
+        if let Some(bound_task) = &self.scope.task_id {
+            match obj.get("task_id") {
+                Some(Value::String(req)) if req == bound_task => {}
+                Some(Value::String(req)) => {
+                    return Err(GatewayError::new(
+                        "unauthorized_task_scope",
+                        format!("gateway is bound to task '{bound_task}'; access to '{req}' is refused"),
+                    ));
+                }
+                Some(_) => {
+                    return Err(GatewayError::new(
+                        "unauthorized_task_scope",
+                        format!("gateway is bound to task '{bound_task}'; task_id must be a string"),
+                    ));
+                }
+                None => {
+                    obj.insert("task_id".into(), Value::String(bound_task.clone()));
+                }
+            }
+        }
+        if let Some(bound_asgn) = &self.scope.assignment_id {
+            match obj.get("assignment_id") {
+                Some(Value::String(req)) if req == bound_asgn => {}
+                Some(Value::String(req)) => {
+                    return Err(GatewayError::new(
+                        "unauthorized_assignment_scope",
+                        format!("gateway is bound to assignment '{bound_asgn}'; access to '{req}' is refused"),
+                    ));
+                }
+                Some(_) => {
+                    return Err(GatewayError::new(
+                        "unauthorized_assignment_scope",
+                        format!("gateway is bound to assignment '{bound_asgn}'; assignment_id must be a string"),
+                    ));
+                }
+                None => {}
+            }
+            let is_evidence_op = matches!(op, "evidence_read" | "evidence_search")
+                || (op == selection::OP
+                    && (obj.contains_key("pattern")
+                        || obj.contains_key("offset")
+                        || obj.contains_key("cursor")
+                        || obj.contains_key("evidence_id")));
+            if is_evidence_op {
+                obj.insert("assignment_id".into(), Value::String(bound_asgn.clone()));
+            } else {
+                obj.remove("assignment_id");
+            }
+        }
+        Ok(())
     }
 
     /// Admit one dispatch, or `None` when the concurrency limit is already met: callers are refused, not queued.
@@ -271,6 +378,9 @@ impl Gateway {
             );
         };
         let mut params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        if let Err(error) = self.apply_scope(&op, &mut params) {
+            return self.envelope(Some(&request_id), Some(&op), None, Err(error));
+        }
         let mut compact_excerpts = false;
         if op == selection::OP {
             match selection::route(&mut params) {
@@ -717,10 +827,20 @@ impl Gateway {
         // one it builds on) told it about. Without the parameter the read stays task-scoped, which is the host's
         // coarser grant; the assignment is the narrower capability. A present but non-string value is refused: a
         // host must never fall back to the wider scope because the caller's narrower one was malformed.
-        let assignment_id = match params.get("assignment_id") {
+        let requested_assignment = match params.get("assignment_id") {
             None => None,
             Some(Value::String(id)) => Some(id.as_str()),
             Some(_) => return Err(GatewayError::invalid("assignment_id must be a string")),
+        };
+        let assignment_id = match (&self.scope.assignment_id, requested_assignment) {
+            (Some(bound), Some(req)) if req != bound => {
+                return Err(GatewayError::new(
+                    "unauthorized_assignment_scope",
+                    format!("gateway is bound to assignment '{bound}'; access to '{req}' is refused"),
+                ));
+            }
+            (Some(bound), _) => Some(bound.as_str()),
+            (None, req) => req,
         };
         if let Some(assignment_id) = assignment_id {
             match self.assignments.allowed_evidence(&task, assignment_id) {
@@ -1085,11 +1205,15 @@ impl Gateway {
                 continue;
             }
             let tool = step.get("tool").and_then(Value::as_str).unwrap_or_default();
-            let step_params = step.get("params").cloned().unwrap_or_else(|| json!({}));
+            let mut step_params = step.get("params").cloned().unwrap_or_else(|| json!({}));
+            // select_read is a direct, opt-in operation only (gate_tool_lookup): a batch runs the three plain reads.
             let outcome = match tool {
-                "task_read" => self.task_read(&step_params, request_id),
-                "evidence_read" => self.evidence_read(&step_params, start),
-                "evidence_search" => self.evidence_search(&step_params, start),
+                "task_read" | "evidence_read" | "evidence_search" => match self.apply_scope(tool, &mut step_params) {
+                    Err(err) => Err(err),
+                    Ok(()) if tool == "task_read" => self.task_read(&step_params, request_id),
+                    Ok(()) if tool == "evidence_read" => self.evidence_read(&step_params, start),
+                    Ok(()) => self.evidence_search(&step_params, start),
+                },
                 "batch_read" => Err(GatewayError::invalid("nested batches are not allowed")),
                 "" => Err(GatewayError::invalid(
                     "each step names a tool: task_read, evidence_read or evidence_search",

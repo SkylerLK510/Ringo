@@ -89,13 +89,14 @@ the commands they run), else `unknown`. The reviewer is the first installed back
 
 **Model calls.** The review is one call of the default review plan plus at most one retry, and none when a check fails
 (`--review-on-fail` reviews anyway) or with `--no-review`. `--max-cost` stops the review from starting calls past a
-dollar amount.
+dollar amount. `--context-mode` (or `RINGO_REVIEW_CONTEXT_MODE`) picks the review's context mode; the default is
+`auto`, as for `ringo review`.
 
 **The receipt** is printed as one JSON line and kept, with each check's whole output and the review's trace, in a new
 folder under `~/.local/share/ringo/checks/`. Its fields: `schema` (`ringo.check/1`), `verdict`, `reason`, `author`,
 `reviewer` (backend, vendor, why it was chosen), `cross_vendor`, `change` (base, head, diffstat), `checks` (command,
-exit code, timeout, seconds, output tail and its hash), `review` (status, findings with their locations, usage) and
-`cost` (model calls, tokens, dollars where the backend reports them). Shell agents may run `ringo check`.
+exit code, timeout, seconds, output tail and its hash), `review` (status, context mode, findings with their locations,
+usage) and `cost` (model calls, tokens, dollars where the backend reports them). Shell agents may run `ringo check`.
 
 ### Review a change
 
@@ -111,14 +112,18 @@ Other options:
 
 - **Size** uses `--context-budget`, which defaults to 400000 bytes. The budget limits unchanged context. If
   the change and its manifest exceed the budget, Ringo sends the required material and reports the excess.
-- **Changed files** use `--context-mode auto|full|windowed|structured|compact` (default `auto`). `full` sends every changed file whole.
+- **Changed files** use `--context-mode auto|full|windowed|structured|compact` (default `auto`, or the mode that
+  `RINGO_REVIEW_CONTEXT_MODE` names; `ringo check` and the shell's `/review` use the same default). `full` sends
+  every changed file whole.
   `windowed` sends a changed file over 16000 bytes as line windows around its changes plus an outline, and lock or
   generated files as a stat line; `auto` is `full` unless the change alone is over the budget, then `windowed`,
   re-widened to fill the budget. Recall of windowed material is untested; see `docs/architecture/CONTEXT-COMPACTION.md`.
 - **Compact review material** uses `review --repo PATH --base SHA --head SHA --context-mode compact`. This opt-in
-  mode keeps the full three-dot diff, PR description and README, and uses windowed context. When the diff already
-  contains an exact copy of a new text file, its file block gives its line range at head and the file patch's
-  zero-based byte offset and length in UTF-8 review material (`material.txt` in a trace). To recover the file,
+  mode keeps the full three-dot diff, PR description and README, and uses windowed context. A large changed file's
+  windows also show the definitions elsewhere in that file that its changed lines reference, up to three hops away
+  and at most 12 definitions of at most 120 lines each; the manifest lists the files where a cap cut one. When the
+  diff already contains an exact copy of a new text file, its file block gives its line range at head and the file
+  patch's zero-based byte offset and length in UTF-8 review material (`material.txt` in a trace). To recover the file,
   remove the leading `+` from the hunk lines and follow Git's missing trailing newline marker. If the Git diff
   contains non-UTF-8 bytes, the manifest gives the whole rendered diff's byte range. In that range, replace each
   `!RINGO_B64! ` line, including its trailing LF, with the bytes decoded from its base64 payload. Copy the other
@@ -403,7 +408,8 @@ The skill's helper (`scripts/ringo_skill.py`) prefers the native `ringo` binary 
 path, call count and token usage. `review` accepts an inline `--description` (avoiding a separate file-write turn),
 reviews the current branch from its merge-base with the default branch including uncommitted and untracked work
 through a non-destructive snapshot commit, and automatically uses `--context-mode windowed` when changed files
-exceed 48 KB unless overridden. `RINGO_HOME` overrides the checkout it finds.
+exceed 48 KB unless overridden (`--context-mode`, or `RINGO_REVIEW_CONTEXT_MODE`). `RINGO_HOME` overrides the
+checkout it finds.
 
 Its opt-in learning loop records verdicts (`verdict`) and standing notes (`note`) per repository, outside every
 checkout (persisting `repo_key` in `run.json` across deleted worktrees). When enabled (`--with-memory` or

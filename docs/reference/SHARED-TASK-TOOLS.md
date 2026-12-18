@@ -5,17 +5,43 @@ immutable evidence snapshots and serve both agents the same evidence through a r
 describes what exists, the state it keeps, the wire shapes and the limits. The shell reference (`SHELL.md`) covers
 `/task` itself; the plan is `RINGO-TASK-ENGINE-PLAN.md`.
 
-Scope of this milestone:
+Gateway capabilities
 
 | Capability | State |
 | --- | --- |
 | Persistent repository-bound tasks, owner updates, attached agent jobs | Phase 1, `/task ...` |
 | Versioned full and delta assignments with durable acknowledgement | Implemented |
 | Registered immutable evidence with opaque, task-scoped IDs | Implemented |
-| Read-only `discover`, `task_read`, `evidence_read`, `evidence_search`, `batch_read` | Implemented |
+| Read-only `discover`, `task_read`, `evidence_read`, `evidence_search`, `batch_read`; opt-in `select_read` | Implemented |
 | `ringo tools` stdin/stdout adapter | Implemented |
 | Configured checks and model-producing reviews | Not in this milestone |
-| MCP transport, JavaScript runtime, arbitrary shell, RAG, automatic routing, local agent loop | Deliberately absent |
+| Task-bound MCP and host-side evidence selection | Implemented, opt-in, off by default |
+
+## Opt-in evidence delivery and task-bound MCP
+
+Both parts are off by default. Each is turned on by its own environment variable, read once when the session
+starts: `1`, `true`, `yes` or `on` (trimmed, any case) turns it on; unset or any other value leaves it off. With
+both off, a task turn is the same as without them: the same arguments (Claude's read turns keep `--safe-mode`),
+no MCP server, the same prompt and assignment text, and no optimization telemetry.
+
+- `RINGO_GATEWAY_ORCHESTRATOR`: host-side evidence delivery. On a selected-task turn, after the assignment is
+  published, the host ranks the registered evidence that the turn's assignment grants against the current prompt
+  and task objective. Up to three bounded UTF-8 excerpts go ahead of the assignment, framed as
+  `RINGO REFERENCE MATERIAL (begin)` / `(end)`: file contents and agents' replies, never the owner's words or
+  instructions. Each excerpt says whether it is complete or cut. Evidence that matches nothing, pages that are not
+  UTF-8 text (binary, or text cut inside a character) and an attached job's `events.jsonl` are never sent. An excerpt already delivered on the same
+  uncompacted conversation (same evidence ID and digest) is not sent again. A block that would pass the owner's
+  prompt ceiling is left out whole, never clipped.
+- `RINGO_TOOLS_MCP`: Claude and Codex read task turns get `ringo tools --mcp` over stdio as `ringo_tools`,
+  exposing `select_read` and `batch_read`. The host passes `--task` and `--assignment` to bind both to the turn's
+  task and assignment grant. Mounting it takes Claude's read turns out of `--safe-mode`. Antigravity uses the
+  host-side delivery only.
+
+When a turn resumes without a new assignment, Ringo uses the assignment that conversation acknowledged and its
+grant. If that grant cannot be established, Ringo neither delivers evidence nor mounts the tools on that turn.
+With either part on, the job's `optimization-telemetry.json` records the calls and per-call outcomes, and the
+input tokens priced with the agent's cache prices (`priced_input_permille`). A mounted server alone does not
+establish that the provider used a tool or that tokens were saved.
 
 ## Where state lives
 
@@ -264,8 +290,7 @@ be used as a search cursor, and a changed query refuses a stale cursor. Offsets 
 so paged word boundaries and anchors have the same meaning as a single search. A no-match result means only no
 match in the scanned range of this snapshot; it establishes nothing about other evidence or the live repository.
 Use `evidence_read` to recover the surrounding bytes when needed. Assignment scope is optional and has exactly the
-same capability semantics as a scoped read. This adds no provider-native MCP transport or automatic tool attachment;
-callers use the existing `ringo tools` adapter.
+same capability semantics as a scoped read. The task-bound MCP adapter enforces the assignment grant on evidence reads and searches.
 
 ### Host limits (fixed in code)
 
@@ -322,9 +347,8 @@ input, unwritable output, or a state root that cannot be opened). It is allowed 
 
 ## Adapter limitations
 
-- There is no MCP server, no JavaScript runtime, no arbitrary shell and no unrestricted MCP federation. Hosts that
-  cannot call a command get the rendered assignment text as a bounded textual fallback and nothing more; support is
-  not claimed to be identical across providers.
+- The MCP adapter exposes two read tools. It has no JavaScript runtime, arbitrary shell or MCP federation.
+  Hosts without tool support can still receive a bounded textual assignment.
 - `task_read` is task-scoped. It reports evidence IDs, digests and sizes, not contents, and it never emits private job
   directories, request receipts or file-read capabilities. Narrow grants belong to `evidence_read`'s
   `assignment_id`.

@@ -1035,6 +1035,25 @@ pub struct Job {
     pub assembly: Option<serde_json::Value>,
     /// The observation of this turn's Resume or Fresh decision, when it had one (`decision_ledger`).
     decision: Option<decision_ledger::Observation>,
+    /// Activation telemetry for Ringo's deterministic gateway orchestrator and MCP tool mounting.
+    pub optimization_telemetry: Option<gateway::telemetry::OptimizationTelemetry>,
+    /// Gateway task_read validator awaiting confirmed delivery before promotion to `Session::task_validators`.
+    pending_task_validator: Option<PendingTaskValidator>,
+}
+
+#[derive(Clone, Debug)]
+struct ConfirmedTaskValidator {
+    validator: String,
+    native_thread: String,
+    /// The `(evidence_id, digest)` pairs the gateway orchestrator delivered on `native_thread`: not sent again there.
+    delivered: BTreeSet<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingTaskValidator {
+    task_id: String,
+    validator: String,
+    delivered: BTreeSet<(String, String)>,
 }
 
 /// Per-call contexts split against the agent's fixed base `b` (decompose.py's definitions): fixed = min(c, b),
@@ -1415,6 +1434,16 @@ pub struct Session {
     configured_mcps: Vec<String>,
     /// Whether Resume or Fresh decisions are observed (`decision_ledger`); off only for a matched check without them.
     pub observe_decisions: bool,
+    /// Confirmed gateway `task_read` validators per `(agent, task_id)`, gated by thread continuity and delivery.
+    task_validators: HashMap<(Agent, String), ConfirmedTaskValidator>,
+    /// Track B, opt-in with `RINGO_GATEWAY_ORCHESTRATOR=1` (off by default, unmeasured): before a turn with a
+    /// selected task, Ringo reads the task's evidence through its gateway and puts a few relevant excerpts it has
+    /// not yet sent on that conversation into the prompt. Read once when the session opens.
+    pub gateway_orchestrator: bool,
+    /// Track B, opt-in with `RINGO_TOOLS_MCP=1` (off by default, unmeasured): Claude and Codex read turns with a
+    /// selected task get the task-scoped `ringo tools --mcp` server (`select_read`, `batch_read`). Read once when
+    /// the session opens, as `RINGO_CONTEXT_MCP` is fixed for the process.
+    pub tools_mcp: bool,
 }
 
 /// `RINGO_PROMPT_MAX_BYTES`: unset or empty is no ceiling; a positive whole number of bytes is the ceiling; anything
@@ -2366,6 +2395,9 @@ impl Session {
             last_base_parts: HashMap::new(),
             configured_mcps,
             observe_decisions: true,
+            task_validators: HashMap::new(),
+            gateway_orchestrator: gateway::orchestrator::enabled(),
+            tools_mcp: env_flag("RINGO_TOOLS_MCP"),
         })
     }
 
@@ -2928,6 +2960,7 @@ impl Session {
         self.usage_so_far.remove(&(agent, old.clone()));
         self.usage_synced.remove(&(agent, old));
         self.context.remove(&agent);
+        self.task_validators.retain(|(a, _), _| *a != agent);
         true
     }
 
@@ -3320,6 +3353,7 @@ impl Session {
         self.told.clear();
         self.before.clear();
         self.reached_before.clear();
+        self.task_validators.clear();
         self.start = self.jobs.len() + 1;
     }
 
@@ -3604,6 +3638,8 @@ impl Session {
                 || title.trim() == "/compact",
             assembly: None,
             decision: None,
+            optimization_telemetry: None,
+            pending_task_validator: None,
         });
         if let Some(note) = self.awake_note.take() {
             self.jobs[id - 1].push_log(note);
@@ -3814,6 +3850,10 @@ impl Session {
         // The resumed conversation is known even for the provider's exact /compact control command.
         self.jobs[id - 1].task_resume = resume.clone();
         let mut staged_assignment = None;
+        let mut track_b_task = None;
+        // Where Track B's reference block goes: ahead of the assignment and the rest, after the turn policy's
+        // instruction once that is put in front.
+        let mut reference_at = 0;
         if let Some(task) = selected {
             if let Some(seen) = self.jobs[id - 1].decision.as_mut() {
                 seen.task = Some((task.id.clone(), task.revision));
@@ -3826,26 +3866,51 @@ impl Session {
             let prepared = task_assignment::AssignmentStore::new(&self.root, &task.repository).and_then(|store| {
                 store
                     .stage(&task, name, baseline, task_assignment::ContextPolicy::bounded())
-                    .map(|draft| draft.map(|draft| (store, draft)))
+                    .map(|draft| (store, draft))
             });
+            let track_b = self.gateway_orchestrator || self.tools_mcp;
+            let mut track_b_scope = None;
             match prepared {
-                Ok(Some((store, draft))) => {
-                    let prepared = draft.prepared().clone();
-                    staged_assignment = Some((store, draft));
-                    let kind = match prepared.manifest.kind {
-                        task_assignment::AssignmentKind::Full => "full assignment",
-                        task_assignment::AssignmentKind::Delta => "assignment delta",
-                    };
-                    self.jobs[id - 1].push_log(format!(
-                        "prepared {} {} for task {} at revision {}",
-                        kind, prepared.manifest.assignment_id, task.id, task.revision
-                    ));
-                    sent = format!("{}\n\n{sent}", prepared.text);
-                    self.jobs[id - 1].task_assignment = Some(prepared);
-                    // Only the thread this turn resumed may later stand in for an unobserved thread id.
-                    self.jobs[id - 1].task_resume = resume.clone();
+                Ok((store, draft)) => {
+                    // Track B (opt-in) binds its evidence and tools to the assignment this turn delivers, or to the one
+                    // the resumed thread acknowledged, and to the evidence that assignment grants. Unknown: neither runs.
+                    if track_b {
+                        let scope = match &draft {
+                            Some(draft) => Ok(Some((
+                                draft.prepared().manifest.assignment_id.clone(),
+                                draft.evidence_grant(),
+                            ))),
+                            None => store
+                                .acknowledged(&task, name, baseline.unwrap_or_default())
+                                .and_then(|id| {
+                                    let Some(id) = id else { return Ok(None) };
+                                    Ok(store.allowed_evidence(&task, &id)?.map(|grant| (id, grant)))
+                                }),
+                        };
+                        match scope {
+                            Ok(scope) => track_b_scope = scope,
+                            Err(why) => self.jobs[id - 1].push_log(format!(
+                                "task evidence and MCP disabled: assignment grant unavailable ({why})"
+                            )),
+                        }
+                    }
+                    if let Some(draft) = draft {
+                        let prepared = draft.prepared().clone();
+                        let kind = match prepared.manifest.kind {
+                            task_assignment::AssignmentKind::Full => "full assignment",
+                            task_assignment::AssignmentKind::Delta => "assignment delta",
+                        };
+                        self.jobs[id - 1].push_log(format!(
+                            "prepared {} {} for task {} at revision {}",
+                            kind, prepared.manifest.assignment_id, task.id, task.revision
+                        ));
+                        sent = format!("{}\n\n{sent}", prepared.text);
+                        self.jobs[id - 1].task_assignment = Some(prepared);
+                        // Only the thread this turn resumed may later stand in for an unobserved thread id.
+                        self.jobs[id - 1].task_resume = resume.clone();
+                        staged_assignment = Some((store, draft));
+                    }
                 }
-                Ok(None) => {}
                 Err(why) => {
                     let why = why.to_string();
                     // Assignment state is required once a task is selected. Fail before dispatch and roll back the
@@ -3854,6 +3919,10 @@ impl Session {
                     self.end(id, Status::Failed(why.clone()));
                     return Err(why);
                 }
+            }
+            // Track B (opt-in) runs after the assignment is published, below, so this turn's own evidence is readable.
+            if track_b {
+                track_b_task = Some((task, track_b_scope));
             }
         }
         // The connectors load for a message that names one, and for the conversation's turn after one that called one
@@ -3884,10 +3953,12 @@ impl Session {
         }
         if prompt.trim() != "/compact" && !self.turn_policy.instruction.is_empty() {
             sent = format!("{}\n\n{sent}", self.turn_policy.instruction);
+            reference_at += self.turn_policy.instruction.len() + 2;
         }
         // The text is complete: account for it exactly, and hold it to the owner's opt-in ceiling before any model
-        // call. Nothing below changes `sent`.
-        let assembly = Assembly {
+        // call. Nothing below changes `sent` but Track B's optional reference block (opt-in), which is admitted only
+        // within the same ceiling and accounted for again.
+        let mut assembly = Assembly {
             assignment: self.jobs[id - 1]
                 .task_assignment
                 .as_ref()
@@ -3919,6 +3990,15 @@ impl Session {
             self.jobs[id - 1].task_assignment = None;
             self.end(id, Status::Failed(why.clone()));
             return Err(why);
+        }
+        if let Some((task, scope)) = track_b_task {
+            let room = self.prompt_ceiling.map(|max| max.saturating_sub(sent.len()));
+            if let Some(block) = self.track_b_task_turn(id, agent, name, &task, scope, resume.as_deref(), prompt, room)
+            {
+                sent.insert_str(reference_at, &block);
+                assembly.total = sent.len();
+                self.jobs[id - 1].assembly = Some(assembly.report(self.prompt_ceiling));
+            }
         }
         // Keep the validated image blocks, with the handoff added to the text alone.
         if let Some(blocks) = content.as_array_mut() {
@@ -3991,9 +4071,15 @@ impl Session {
         let broker_active = false;
         // A turn that can ask another agent stays cold: its ask server writes into its own job's folder, which a
         // process kept for the next turn would go on using (`take_asks` reads only running jobs' folders).
+        // A turn that mounts Track B's `ringo_tools` (opt-in) stays cold too: a warmed process keeps its original MCP
+        // configuration, and the task grant and usage log it is bound to are this turn's.
         let warm_eligible = !write
             && !broker_active
             && !self.jobs[id - 1].can_ask
+            && !self.jobs[id - 1]
+                .optimization_telemetry
+                .as_ref()
+                .is_some_and(|t| t.mcp_mounted)
             && warm::enabled()
             && matches!(spec.adapter, Adapter::Codex | Adapter::Claude);
         if let Some(seen) = self.jobs[id - 1].decision.as_mut() {
@@ -4165,6 +4251,14 @@ impl Session {
         self.launch_ringo(&format!("review {base}..{head}"), args, dir.join("trace"))
     }
 
+    /// The review context mode the owner opted into with RINGO_REVIEW_CONTEXT_MODE, if it names one; otherwise
+    /// `ringo review` keeps its own default (`auto`).
+    fn review_context_mode(override_val: Option<&str>) -> Option<&str> {
+        override_val
+            .map(str::trim)
+            .filter(|m| crate::rt::context::MODES.contains(m))
+    }
+
     fn review_args(
         &self,
         repo: &Path,
@@ -4176,6 +4270,10 @@ impl Session {
     ) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec!["review".into(), "--repo".into(), repo.into()];
         args.extend(["--base", base, "--head", head, "--backend", backend, "--timeout", "180"].map(Into::into));
+        let env_mode = std::env::var("RINGO_REVIEW_CONTEXT_MODE").ok();
+        if let Some(mode) = Self::review_context_mode(env_mode.as_deref()) {
+            args.extend(["--context-mode", mode].map(Into::into));
+        }
         if let Some(pr) = pr {
             args.extend(["--pr-text".into(), pr.into()]);
         }
@@ -4682,6 +4780,10 @@ impl Session {
             Kind::Agent { agent, .. } => self.base_median(agent),
             _ => None,
         };
+        let price = match self.jobs[id - 1].kind {
+            Kind::Agent { agent, .. } => self.price_of(agent),
+            _ => context_policy::Price::TOKENS,
+        };
         let job = &mut self.jobs[id - 1];
         job.elapsed = Some(job.started.elapsed());
         // The monotonic clock stops while the computer sleeps and the wall clock does not: a turn whose wall time ran
@@ -4726,6 +4828,50 @@ impl Session {
         // Message-level counts without a final total cover only part of the call.
         if matches!(job.kind, Kind::Agent { .. }) && job.live.total() > 0 {
             job.uncounted += 1;
+        }
+        // On an unchanged-task follow-up (`task_assignment` was None because no new assignment delta was needed),
+        // promote the pending validator once the turn completes with observed provider activity on a non-compacted thread.
+        if status == Status::Done
+            && job.task_assignment.is_none()
+            && (job.calls > 0 || used.total() > 0 || !job.steps.is_empty() || !reply.trim().is_empty())
+            && let Kind::Agent { agent, .. } = job.kind
+            && let Some(thread) = job.task_thread.clone().or_else(|| job.task_resume.clone())
+            && job.task_resume.as_deref() == Some(thread.as_str())
+            && !self.compacted_threads.contains(&(agent, thread.clone()))
+            && let Some(pending) = job.pending_task_validator.take()
+        {
+            if let Some(t) = job.optimization_telemetry.as_mut() {
+                t.confirm_context_delivery("resumed_assignment_continuity");
+            }
+            self.task_validators.insert(
+                (agent, pending.task_id),
+                ConfirmedTaskValidator {
+                    validator: pending.validator,
+                    native_thread: thread,
+                    delivered: pending.delivered,
+                },
+            );
+        }
+        // Track B's activation telemetry (opt-in; only a turn that had it): finished once, kept beside the job, and
+        // copied into the usage row below without its per-call list.
+        if let Some(t) = job.optimization_telemetry.as_mut() {
+            t.fold_mcp_usage(&job.dir);
+            if !t.context_delivery_confirmed {
+                let observed = status == Status::Done
+                    && (job.calls > 0 || used.total() > 0 || !job.steps.is_empty() || !reply.trim().is_empty());
+                if observed {
+                    t.observe_provider_activity("provider_activity_observed");
+                } else {
+                    t.mark_context_unconfirmed("failed_before_delivery");
+                }
+            }
+            let complete = job.counted && !unknown && job.uncounted == 0;
+            if !unknown && (job.counted || used.total() > 0 || job.limit.is_some()) {
+                t.record_tokens(used, complete, price);
+            } else {
+                t.tokens_complete = false;
+            }
+            let _ = t.write_to_job_dir(&job.dir);
         }
         // A turn that ran into a limit is a row too, with nothing used: /usage says which limit was hit and when it ends.
         let mut usage_row = None;
@@ -4821,6 +4967,15 @@ impl Session {
             }
             if let Some(seen) = &job.decision {
                 record["decision_id"] = seen.id.as_str().into(); // the Resume or Fresh decision this turn began with
+            }
+            if let Some(t) = &job.optimization_telemetry
+                && let Ok(mut val) = serde_json::to_value(t)
+            {
+                // the per-call list is unbounded; the job's optimization-telemetry.json keeps it, the row its counts
+                if let Some(fields) = val.as_object_mut() {
+                    fields.remove("mcp_tool_calls");
+                }
+                record["optimization_telemetry"] = val;
             }
             usage_row = Some(append_row(&self.root.join("usage.jsonl"), &record));
         }
@@ -5415,9 +5570,36 @@ impl Session {
             // A complete assignment acknowledged on a conversation compacted earlier is the refresh it was owed, once
             // no other task's cursor on it survives.
             Ok(()) if refreshing => {
-                self.compacted_threads.remove(&(agent, thread));
+                self.compacted_threads.remove(&(agent, thread.clone()));
+                if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
+                    t.confirm_context_delivery("assignment_acknowledged");
+                }
+                if let Some(pending) = self.jobs[id - 1].pending_task_validator.take() {
+                    self.task_validators.insert(
+                        (agent, pending.task_id),
+                        ConfirmedTaskValidator {
+                            validator: pending.validator,
+                            native_thread: thread,
+                            delivered: pending.delivered,
+                        },
+                    );
+                }
             }
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
+                    t.confirm_context_delivery("assignment_acknowledged");
+                }
+                if let Some(pending) = self.jobs[id - 1].pending_task_validator.take() {
+                    self.task_validators.insert(
+                        (agent, pending.task_id),
+                        ConfirmedTaskValidator {
+                            validator: pending.validator,
+                            native_thread: thread,
+                            delivered: pending.delivered,
+                        },
+                    );
+                }
+            }
             Err(why) => {
                 // Do not retry every event in this turn: the durable cursor is authoritative and unadvanced. The next
                 // assignment preparation will repeat the still-pending state.
@@ -5426,6 +5608,93 @@ impl Session {
                 ));
             }
         }
+    }
+
+    /// Track B for turn `id` on a selected task (opt-in: `gateway_orchestrator` or `tools_mcp`). Starts the turn's
+    /// activation telemetry and, with the orchestrator on, returns the reference block to put into the prompt
+    /// (with its trailing blank line), or `None`. It runs after the assignment is published, so evidence this turn
+    /// registered is readable. What the resumed conversation was already given (its confirmed validator and the
+    /// `(evidence_id, digest)` pairs delivered on it) is not sent again. `room` is what the owner's prompt ceiling
+    /// leaves: a block that does not fit is left out, never clipped, and the turn is not refused for it.
+    /// `scope` is the turn's assignment and the evidence it grants: only granted evidence is read, and the
+    /// `ringo_tools` mount is bound to that assignment. Without a known scope neither the block nor the mount happens.
+    #[allow(clippy::too_many_arguments)]
+    fn track_b_task_turn(
+        &mut self,
+        id: usize,
+        agent: Agent,
+        name: &str,
+        task: &task::Task,
+        scope: Option<(String, BTreeSet<String>)>,
+        resume: Option<&str>,
+        prompt: &str,
+        room: Option<usize>,
+    ) -> Option<String> {
+        let (assignment_id, grant) = match scope {
+            Some(scope) if self.gateway_orchestrator => scope,
+            scope => {
+                let mut telemetry =
+                    gateway::telemetry::OptimizationTelemetry::new(name, self.mode.name(), Some(task.id.clone()));
+                match scope {
+                    Some((assignment_id, _)) => telemetry.assignment_id = Some(assignment_id),
+                    None => telemetry.fallbacks.push("assignment_grant_unavailable".into()),
+                }
+                if !self.gateway_orchestrator {
+                    telemetry.fallbacks.push("orchestrator_off".into());
+                }
+                self.jobs[id - 1].optimization_telemetry = Some(telemetry);
+                return None;
+            }
+        };
+        // Only the same resumed, uncompacted native thread carries what an earlier turn confirmed it was given.
+        let prior = resume
+            .filter(|thread| !self.compacted_threads.contains(&(agent, thread.to_string())))
+            .and_then(|thread| {
+                self.task_validators
+                    .get(&(agent, task.id.clone()))
+                    .filter(|confirmed| confirmed.native_thread == thread)
+            });
+        let prior_validator = prior.map(|confirmed| confirmed.validator.clone());
+        let mut delivered = prior.map(|confirmed| confirmed.delivered.clone()).unwrap_or_default();
+        let mut orch = gateway::orchestrator::orchestrate_task_turn(
+            &self.root,
+            task,
+            name,
+            self.mode.name(),
+            prompt,
+            prior_validator.as_deref(),
+            &delivered,
+            &grant,
+        );
+        orch.telemetry.assignment_id = Some(assignment_id);
+        let block = orch.evidence_block.take().map(|block| format!("{block}\n\n"));
+        if let Some(over) = block
+            .as_ref()
+            .filter(|block| room.is_some_and(|room| block.len() > room))
+        {
+            // Left out whole. The thread's confirmed validator stays as it was, so a later turn reads the task again
+            // and can still offer what this one could not fit.
+            orch.telemetry.fallbacks.push(format!("prompt_ceiling:{}", over.len()));
+            orch.telemetry.delivered_evidence.clear();
+            orch.telemetry.delivered_bytes = 0;
+            self.jobs[id - 1].optimization_telemetry = Some(orch.telemetry);
+            return None;
+        }
+        delivered.extend(
+            orch.telemetry
+                .delivered_evidence
+                .iter()
+                .map(|e| (e.evidence_id.clone(), e.digest.clone())),
+        );
+        if let Some(validator) = orch.updated_validator {
+            self.jobs[id - 1].pending_task_validator = Some(PendingTaskValidator {
+                task_id: task.id.clone(),
+                validator,
+                delivered,
+            });
+        }
+        self.jobs[id - 1].optimization_telemetry = Some(orch.telemetry);
+        block
     }
 
     /// The provider compacted turn `id`'s root conversation in place (`Note::Compacted`). Its summary is opaque, so
@@ -5446,6 +5715,7 @@ impl Session {
                 agent.name()
             ));
         }
+        job.pending_task_validator = None;
         let dropped = job.task_assignment.take();
         if let Some(prepared) = &dropped {
             job.push_log(format!(
@@ -5455,9 +5725,12 @@ impl Session {
             ));
         }
         let Some(thread) = job.task_thread.clone().or(job.task_resume.clone()) else {
+            self.task_validators.retain(|(a, _), _| *a != agent);
             return;
         };
         self.compacted_threads.insert((agent, thread.clone()));
+        self.task_validators
+            .retain(|(a, _), v| !(*a == agent && v.native_thread == thread));
         let invalidated = self.task_store().and_then(|store| {
             task_assignment::AssignmentStore::new(&self.root, store.repository())
                 .and_then(|assignments| assignments.invalidate_thread(agent.name(), &thread))

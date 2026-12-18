@@ -15,11 +15,12 @@ provider too: an empty working folder is not filesystem isolation.
   changed symbols as `=== path (unchanged, at head) ===` blocks, then a `=== context manifest ===` of what it added
   and what the budget left out.
   - `--context-budget` (default 400000 bytes): the change itself is never dropped, only unchanged context.
-  - `--context-mode auto|full|windowed|structured` (default `auto`): `full` sends every changed file whole;
-    `windowed` sends a file over 16000 bytes as line windows around its changes plus an outline; `auto` is `full`
-    unless the change alone is over the budget. `structured` is opt-in and experimental. To keep routine skill
-    reviews lean, `ringo_skill.py review` automatically selects `windowed` when changed files at head exceed
-    48,000 bytes unless `--context-mode` is passed explicitly.
+  - `--context-mode auto|full|windowed|structured|compact` (default `auto`, or the mode `RINGO_REVIEW_CONTEXT_MODE`
+    names): `full` sends every changed file whole; `windowed` sends a file over 16000 bytes as line windows around
+    its changes plus an outline; `auto` is `full` unless the change alone is over the budget. `structured` and
+    `compact` are opt-in. To keep routine skill reviews lean, `ringo_skill.py review` automatically selects
+    `windowed` when changed files at head exceed 48,000 bytes unless `--context-mode` or
+    `RINGO_REVIEW_CONTEXT_MODE` chooses a mode.
   - `--description TEXT` (on `ringo_skill.py review`, `design`, and `research`) writes the brief straight into the
     private run folder so the outer agent avoids spending an extra tool turn creating a file first.
   - It never fetches: a partial clone missing objects is refused, so fetch them first.

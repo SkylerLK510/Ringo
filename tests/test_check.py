@@ -17,7 +17,10 @@ CLEAN = 'What this change does: fixes add.\n\nNo defects found.\n'
 DEFECT = ('What this change does: changes add.\n\n### 1. add subtracts (`m.py:2`)\n- Code: `return a-b`\n'
           '- Problem: add(1, 2) returns -1; it should return 3.\n- Fix: return a+b\n')
 REVIEWER = '''import os, sys
-sys.stdin.read()
+prompt = sys.stdin.read()
+if os.environ.get("PROMPT_FILE"):
+    with open(os.environ["PROMPT_FILE"], "w") as pf:
+        pf.write(prompt)
 with open(os.environ["CALLS_FILE"], "a") as f:
     f.write("call\\n")
 if os.environ.get("FAIL_REVIEW"):
@@ -233,6 +236,28 @@ class CheckTest(unittest.TestCase):
         code, r = self.run_check('--test', PASS, '--no-review', env=env)
         self.assertEqual(r['verdict'], 'done')
 
+    def test_review_context_defaults_to_auto_and_compact_is_opt_in(self):
+        # No flag and no RINGO_REVIEW_CONTEXT_MODE: `ringo review`'s own default, auto, whatever the change's size.
+        self.assertEqual(check.resolve_context_mode(None, {}), 'auto')
+        self.assertEqual(check.resolve_context_mode(None, {'RINGO_REVIEW_CONTEXT_MODE': 'full'}), 'full')
+        self.assertEqual(check.resolve_context_mode('compact', {'RINGO_REVIEW_CONTEXT_MODE': 'full'}), 'compact')
+        self.assertEqual(check.resolve_context_mode(None, {'RINGO_REVIEW_CONTEXT_MODE': 'bogus'}), 'auto')
+        env = {k: v for k, v in self.env.items() if k != 'RINGO_REVIEW_CONTEXT_MODE'}
+        (self.repo / 'large.py').write_text('# filler line\n' * 4000)  # > 48 KB of changed files
+        prompts = {}
+        for name, args, extra in (('default', (), {}), ('flag', ('--context-mode', 'compact'), {}),
+                                  ('env', (), {'RINGO_REVIEW_CONTEXT_MODE': 'compact'})):
+            prompts[name] = self.tmp / f'prompt_{name}.txt'
+            code, r = self.run_check('--test', PASS, *args, env={**env, **extra, 'PROMPT_FILE': str(prompts[name])})
+            self.assertEqual((code, r['verdict']), (0, 'done'), r)
+            want = ('auto', 'default') if name == 'default' else ('compact', {'flag': 'explicit'}.get(name, name))
+            self.assertEqual((r['review']['context_mode'], r['review']['context_telemetry']['reason']), want, name)
+        default_text = prompts['default'].read_text()
+        self.assertNotIn('; changed files:', default_text)  # auto equals full when the change fits the budget
+        self.assertIn('# filler line\n' * 4000, default_text)
+        for name in ('flag', 'env'):
+            self.assertIn('; changed files: compact', prompts[name].read_text())
+            self.assertLess(len(prompts[name].read_text()), len(default_text))
 
 if __name__ == '__main__':
     unittest.main()

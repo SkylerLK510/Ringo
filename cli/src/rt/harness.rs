@@ -3980,7 +3980,12 @@ pub fn main(argv: &[String], identity: Value, display_name: &str) -> i32 {
             args.context_budget = Some(super::context::BUDGET);
         }
         if given(&args.repo).is_some() && args.context_mode.is_none() {
-            args.context_mode = Some("auto".to_string());
+            let env_mode = std::env::var("RINGO_REVIEW_CONTEXT_MODE").ok();
+            let valid_env = env_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| super::context::MODES.contains(m));
+            args.context_mode = Some(valid_env.unwrap_or("auto").to_string());
         }
     }
     if args.max_calls.is_some() {
