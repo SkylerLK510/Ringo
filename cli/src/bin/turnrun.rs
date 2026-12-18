@@ -384,6 +384,7 @@ fn run_set(set: Set) -> Run {
     let mut status_detail = Value::Null;
 
     let started = Instant::now();
+    session.owner_words = Some(set.message.clone()); // the set's message is the owner's, as the shell's typed line is
     let id = match session.launch_agent(agent, set.write, &set.message) {
         Ok(id) => id,
         Err(e) => {

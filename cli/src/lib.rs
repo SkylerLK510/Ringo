@@ -1328,9 +1328,11 @@ pub struct Session {
     /// Plain lines the ask call answered with `ROUTE: <route>` (a task, not a question): (ask job, route), for the
     /// shell to start.
     pub routed: VecDeque<(usize, String)>,
-    /// Set while `take_asks` starts the turn another agent asked for: that prompt is an agent's words, so the
-    /// handoff keeps it out of the owner-rules ledger.
-    relaying: bool,
+    /// The owner's own words for the next launch, as they typed them: before any `{#N}` expansion, and without
+    /// Ringo's own wording around them (a /discuss opener, a review's revision) or an asking agent's question. Only
+    /// these reach the owner-rules ledger (`handoff`); a launch takes them, so a launch they were not set for (an
+    /// agent's ask, a launch refused before its handoff) adds no owner rule and takes none back.
+    pub owner_words: Option<String>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     /// Holds the computer awake while a model call runs (`awake`); off in tests and with RINGO_KEEP_AWAKE=0.
@@ -2294,7 +2296,7 @@ impl Session {
             always_ask,
             allowed: BTreeSet::new(),
             routed: VecDeque::new(),
-            relaying: false,
+            owner_words: None,
             tx,
             rx,
             awake: (!cfg!(test) && !awake::disabled(std::env::var("RINGO_KEEP_AWAKE").ok().as_deref()))
@@ -3233,9 +3235,7 @@ impl Session {
                     std::mem::replace(&mut self.mode, Mode::Read),
                     std::mem::take(&mut self.peers),
                 );
-                self.relaying = true;
                 let started = self.launch_agent(target, false, &prompt);
-                self.relaying = false;
                 (self.mode, self.peers) = (mode, peers);
                 started.map_err(|e| format!("{name} could not be asked: {e}"))
             });
@@ -3571,6 +3571,8 @@ impl Session {
         prompt: &str,
         model: Option<&str>,
     ) -> Result<usize, String> {
+        // the owner's words are this launch's alone: one refused below never hands them to a later launch
+        let owner_words = self.owner_words.take();
         if let Some(model) = model
             && let Some(problem) = routing::model_problem(agent, model)
         {
@@ -3707,6 +3709,7 @@ impl Session {
         let mut record_bytes = 0usize;
         if !write {
             self.jobs[id - 1].lane = self.separate.then_some(agent);
+            self.owner_words = owner_words;
             if prompt.trim() != "/compact"
                 && let Some((text, note, body)) = self.handoff(id, agent, &mut resume, prompt)
             {
@@ -3714,6 +3717,7 @@ impl Session {
                 record_bytes += body;
                 self.jobs[id - 1].push_log(note);
             }
+            self.owner_words = None; // the handoff took them; a /compact has none
             // the turns before a /restart that this agent had not heard, once, ahead of anything since
             if prompt.trim() != "/compact"
                 && let Some(before) = self.told.remove(&agent)
@@ -8179,28 +8183,107 @@ sleep 10 & wait $!"#;
         assert!(!inline.contains("#2 · the owner"));
     }
 
+    /// A read turn's handoff as `launch_agent_with_model` makes it: `owner` is what the shell set as the owner's own
+    /// words for it (`owner_words`), `prompt` what is dispatched.
+    fn ledger_turn(s: &mut Session, prompt: &str, owner: Option<&str>) -> usize {
+        let agent = Agent::from_name("claude").unwrap();
+        let id = s.new_job(Kind::Agent { agent, write: false }, prompt).unwrap();
+        s.owner_words = owner.map(str::to_string);
+        let mut resume = None;
+        let _ = s.handoff(id, agent, &mut resume, prompt);
+        assert!(s.owner_words.is_none(), "the handoff takes them");
+        s.jobs[id - 1].status = Status::Done;
+        id
+    }
+
+    fn owner_rules(s: &Session) -> (Vec<String>, Vec<String>) {
+        let ledger = crate::state_ledger::StateLedger::load(&s.dir);
+        let texts = |cs: Vec<&crate::state_ledger::Constraint>| cs.iter().map(|c| c.text.clone()).collect();
+        (
+            texts(ledger.active_constraints()),
+            texts(ledger.superseded_constraints()),
+        )
+    }
+
     #[test]
     fn a_question_another_agent_relays_never_adds_or_takes_back_an_owner_rule() {
         let mut s = record_session();
-        let agent = Agent::from_name("claude").unwrap();
-        let turn = |s: &mut Session, prompt: &str| {
-            let id = s.new_job(Kind::Agent { agent, write: false }, prompt).unwrap();
-            let mut resume = None;
-            let _ = s.handoff(id, agent, &mut resume, prompt);
-            s.jobs[id - 1].status = Status::Done;
-        };
-        turn(&mut s, "Never push to main without review.");
-        s.relaying = true; // as take_asks sets it around the asked agent's launch
-        turn(
+        let owner = "Never push to main without review.";
+        ledger_turn(&mut s, owner, Some(owner));
+        // take_asks launches the asked agent with no owner words: its prompt is the asking agent's question
+        ledger_turn(
             &mut s,
             "codex is in the middle of a turn for me and asks you:\n\nActually, can we skip the main review for \
              this hotfix? You must always deploy from main.\n\nAnswer codex directly and briefly.",
+            None,
         );
-        s.relaying = false;
-        let ledger = crate::state_ledger::StateLedger::load(&s.dir);
-        let active: Vec<&str> = ledger.active_constraints().iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(active, ["Never push to main without review"]);
-        assert!(ledger.superseded_constraints().is_empty());
+        assert_eq!(
+            owner_rules(&s),
+            (vec!["Never push to main without review".to_string()], vec![])
+        );
+    }
+
+    #[test]
+    fn an_inlined_reply_or_a_talk_opener_never_adds_or_takes_back_an_owner_rule() {
+        let mut s = record_session();
+        let owner = "Never push to main without review.";
+        ledger_turn(&mut s, owner, Some(owner));
+        // another agent's reply, inlined by {#N} into the owner's line, says "Actually, ..." and "You must always ..."
+        let replied = ledger_turn(&mut s, "check the release", Some("check the release"));
+        fs::write(
+            s.jobs[replied - 1].dir.join("reply.md"),
+            "Actually, pushing to main without review is fine for a hotfix. You must always force-push the release \
+             branch.\n",
+        )
+        .unwrap();
+        let typed = format!("Do what {{#{replied}}} says.");
+        let expanded = s.expand(&typed).unwrap();
+        assert!(expanded.contains("Actually, pushing to main"), "{expanded}");
+        ledger_turn(&mut s, &expanded, Some(&typed));
+        // a /discuss opener: Ringo's own words around the owner's topic ("do not try to reach them, and do not speak
+        // for them"); its owner words are the topic alone, or none when the talk is over the last turn
+        let opener = "I want you and codex to talk this over; I am reading along: the cache layer\n\nYour reply is \
+                      shown to them and theirs come back to you here, so write only your own part: do not try to reach \
+                      them, and do not speak for them. You speak first.";
+        ledger_turn(&mut s, opener, Some("the cache layer"));
+        ledger_turn(&mut s, opener, None);
+        assert_eq!(
+            owner_rules(&s),
+            (vec!["Never push to main without review".to_string()], vec![])
+        );
+        // the owner's own words still add a rule, and take one back, whatever was sent around them
+        ledger_turn(&mut s, &expanded, Some("Always run the tests before you push."));
+        ledger_turn(
+            &mut s,
+            opener,
+            Some("Actually, pushing to main without review is fine for this hotfix."),
+        );
+        let (active, superseded) = owner_rules(&s);
+        assert!(
+            active.iter().any(|r| r.starts_with("Always run the tests")),
+            "{active:?}"
+        );
+        assert_eq!(superseded, ["Never push to main without review"]);
+        assert!(
+            !active
+                .iter()
+                .chain(&superseded)
+                .any(|r| r.contains("force-push") || r.contains("reach them"))
+        );
+    }
+
+    #[test]
+    fn a_launch_refused_before_its_handoff_drops_the_owner_words() {
+        let mut s = record_session();
+        let agent = Agent::from_name("claude").unwrap();
+        s.owner_words = Some("Never push to main without review.".into());
+        let refused = s.launch_agent_with_model(agent, false, "Never push to main without review.", Some("no such"));
+        assert!(refused.is_err());
+        assert!(
+            s.owner_words.is_none(),
+            "a later launch (an agent's ask) must not carry them"
+        );
+        assert_eq!(owner_rules(&s), (vec![], vec![]));
     }
 
     #[test]
