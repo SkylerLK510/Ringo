@@ -1703,6 +1703,22 @@ static LOCAL_BINDING: LazyLock<Fancy> = LazyLock::new(|| {
     ))
 });
 
+fn binding_continues(row: &str, python: bool) -> bool {
+    static LITERAL_OR_COMMENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|#.*|//.*"#).expect("valid literal pattern"));
+    let code = LITERAL_OR_COMMENT.replace_all(row, |m: &regex::Captures<'_>| {
+        if m[0].starts_with(if python { "//" } else { "#" }) {
+            m[0].to_string()
+        } else {
+            String::new()
+        }
+    });
+    code.trim_end().ends_with('\\')
+        || [('(', ')'), ('[', ']'), ('{', '}')]
+            .iter()
+            .any(|&(a, b)| code.matches(a).count() > code.matches(b).count())
+}
+
 fn ident_tokens(line: &str) -> BTreeSet<String> {
     IDENT_RE
         .find_iter(line)
@@ -1870,13 +1886,7 @@ pub fn resolve_intra_file_dependencies(
                         }
                     }
                 }
-                if truncated
-                    || (local_ref
-                        && (row.trim_end().ends_with('\\')
-                            || [('(', ')'), ('[', ']'), ('{', '}')]
-                                .iter()
-                                .any(|&(a, b)| row.matches(a).count() > row.matches(b).count())))
-                {
+                if truncated || (local_ref && binding_continues(row, python)) {
                     return (dep_spans, true);
                 }
                 for k in a..=b {
@@ -2871,6 +2881,8 @@ mod compact_binding_tests {
         let points = BTreeSet::from([200]);
         let (body, _, expand) = changed_windows_resolved("price.py", &rows, &points, 5, true);
         assert!(body.contains("0.25 if premium") && !expand);
+        rows[1] = r#"    rate = "("  # ["#.into();
+        assert!(!changed_windows_resolved("price.py", &rows, &points, 5, true).2);
         rows[1] = "    rate = (".into();
         assert!(changed_windows_resolved("price.py", &rows, &points, 5, true).2);
     }

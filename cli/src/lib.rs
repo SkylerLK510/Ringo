@@ -3807,6 +3807,11 @@ impl Session {
                                 Ok(store.allowed_evidence(&task, &id)?.map(|grant| (id, grant)))
                             }),
                     };
+                    if let Err(why) = &scope {
+                        self.jobs[id - 1].push_log(format!(
+                            "task evidence and MCP disabled: assignment grant unavailable ({why})"
+                        ));
+                    }
                     if let Ok(Some((assignment_id, grant))) = scope {
                         let prior_val = draft
                             .is_none()

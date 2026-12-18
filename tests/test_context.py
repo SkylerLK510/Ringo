@@ -908,6 +908,8 @@ class CompactDependencyTest(unittest.TestCase):
         body, _, expand = context._changed_windows_resolved('price.py', rows, {200}, 5, True)
         self.assertIn('0.25 if premium', body)
         self.assertFalse(expand)
+        rows[1] = '    rate = "("  # ['
+        self.assertFalse(context._changed_windows_resolved('price.py', rows, {200}, 5, True)[2])
         rows[1] = '    rate = ('
         self.assertTrue(context._changed_windows_resolved('price.py', rows, {200}, 5, True)[2])
 

@@ -634,6 +634,14 @@ def _changed_windows_resolved(path, rows, points, width, include_deps=False):
 LOCAL_BINDING = re.compile(rf'^\s*(?:(?:let(?:\s+mut)?|var|const)\s+)?({IDENT})\s*(?::[^=]*)?=(?!=|>)')
 
 
+_LITERAL_OR_COMMENT = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|#.*|//.*""")
+
+
+def _binding_continues(row, python):
+    code = _LITERAL_OR_COMMENT.sub(lambda m: m[0] if m[0].startswith('//' if python else '#') else '', row)
+    return code.rstrip().endswith('\\') or any(code.count(a) > code.count(b) for a, b in ('()', '[]', '{}'))
+
+
 def _ident_tokens(line):
     return {m for m in IDENT_RE.findall(line) if len(m) >= 3 and m not in COMMON and not re.fullmatch(r'_+', m)}
 
@@ -740,8 +748,7 @@ def resolve_intra_file_dependencies(path, rows, points, base_spans):
                     dep_spans.append([a, b])
                     displayed.update(range(a, b + 1))
                 # Indentation alone cannot establish the end of a continued expression.
-                if truncated or (local_ref and (row.rstrip().endswith('\\') or any(
-                        row.count(a) > row.count(b) for a, b in ('()', '[]', '{}')))):
+                if truncated or (local_ref and _binding_continues(row, python)):
                     return dep_spans, True
                 for k in range(a, b + 1):
                     next_refs.update(_ident_tokens(rows[k - 1]))
