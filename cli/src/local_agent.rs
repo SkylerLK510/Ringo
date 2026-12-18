@@ -318,7 +318,7 @@ pub fn run_worker_with(
         .ok();
     let turn_span_id = turn_span.as_ref().map(|s| s.span_id.clone());
 
-    let (route, preloaded_file) = resolve_route_and_preload(cfg)?;
+    let (route, preloaded_file) = resolve_route_and_preload(cfg);
 
     let (thread_id, mut messages) = match (&route, &cfg.resume, cfg.compact_handoff) {
         (LocalRoute::DirectSingleFile { .. }, _, _) => {
@@ -737,24 +737,28 @@ fn answer_only_system_messages(with_file: bool) -> Vec<Value> {
     vec![json!({ "role": "system", "content": content })]
 }
 
-fn resolve_route_and_preload(cfg: &LocalWorkerConfig) -> Result<(LocalRoute, Option<PreloadedFile>), String> {
+/// Picks the route and, for `DirectSingleFile`, reads the file. It never fails and never stops the turn: whenever
+/// the answer-only route cannot be sure that the one preloaded file is everything the answer needs (the named
+/// path is missing, a directory, outside the workspace, unreadable, too large, or loads another workspace file),
+/// the turn runs on the normal interactive tool loop, whose `read_file` reports or denies the path to the model.
+fn resolve_route_and_preload(cfg: &LocalWorkerConfig) -> (LocalRoute, Option<PreloadedFile>) {
     let initial = select_route(cfg);
     let LocalRoute::DirectSingleFile { rel_path } = initial else {
-        return Ok((initial, None));
+        return (initial, None);
     };
 
     let budget = read_inline_budget(cfg.window);
     match read_confined_regular_file(&cfg.cwd, &rel_path, Some(budget)) {
         ConfinedRead::Ok { full, content } => {
             if has_local_workspace_import(&cfg.cwd, &rel_path, &content) {
-                return Ok((
+                return (
                     LocalRoute::InteractiveTools {
                         reason: "local_workspace_import",
                     },
                     None,
-                ));
+                );
             }
-            Ok((
+            (
                 LocalRoute::DirectSingleFile {
                     rel_path: rel_path.clone(),
                 },
@@ -763,23 +767,28 @@ fn resolve_route_and_preload(cfg: &LocalWorkerConfig) -> Result<(LocalRoute, Opt
                     full_path: full,
                     content,
                 }),
-            ))
+            )
         }
-        ConfinedRead::Oversized => Ok((
+        ConfinedRead::Oversized => (
             LocalRoute::InteractiveTools {
                 reason: "exceeds_inline_budget",
             },
             None,
-        )),
-        // Only treat a missing filename as an inline code label when the filename literally labels
-        // an adjacent fenced code block (e.g. `pricing.py:\n```python`) and the prompt does not
-        // ask to read/open the file from disk. Otherwise preserve the missing-file error.
-        ConfinedRead::NotFound(_) if is_inline_code_label(&cfg.prompt, &rel_path) => {
-            Ok((LocalRoute::DirectSelfContained, None))
+        ),
+        // A missing filename is inline code only when it literally labels an adjacent fenced code block (e.g.
+        // `pricing.py:\n```python`), the prompt does not ask to read/open it from disk, and the rest of the
+        // prompt is self-contained.
+        ConfinedRead::NotFound(_)
+            if is_inline_code_label(&cfg.prompt, &rel_path) && is_clearly_self_contained(&cfg.prompt) =>
+        {
+            (LocalRoute::DirectSelfContained, None)
         }
-        ConfinedRead::NotFound(msg) => Err(msg),
-        ConfinedRead::Denied(msg) => Err(msg),
-        ConfinedRead::Failed(msg) => Err(msg),
+        ConfinedRead::NotFound(_) | ConfinedRead::Denied(_) | ConfinedRead::Failed(_) => (
+            LocalRoute::InteractiveTools {
+                reason: "named_file_unreadable",
+            },
+            None,
+        ),
     }
 }
 
@@ -804,48 +813,86 @@ fn is_inline_code_label(prompt: &str, rel_path: &str) -> bool {
     false
 }
 
-fn has_negative_file_access_instruction(prompt: &str) -> bool {
-    let lower = prompt.to_ascii_lowercase();
-    [
-        "do not open",
-        "don't open",
-        "do not read",
-        "don't read",
-        "never open",
-        "never read",
-        "without opening",
-        "without reading",
-        "do not inspect",
-        "don't inspect",
-        "do not access",
-        "don't access",
-        "do not touch",
-        "don't touch",
-        "avoid opening",
-        "avoid reading",
-        "skip opening",
-        "skip reading",
-        "not to open",
-        "not to read",
-        "not opening",
-        "not reading",
-        "do not look at",
-        "don't look at",
-        "without inspecting",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+/// Lowercases and maps typographic apostrophes and quotes to ASCII, so `Don’t` (the macOS smart-quote default)
+/// reads as `don't`.
+fn normalize_prompt_text(prompt: &str) -> String {
+    prompt
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' | '\u{201B}' | '\u{2032}' | '\u{02BC}' | '\u{00B4}' | '\u{FF07}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{201F}' | '\u{2033}' | '\u{FF02}' => '"',
+            other => other,
+        })
+        .collect::<String>()
+        .to_lowercase()
 }
 
+/// Whether the prompt tells the model to stay away from a file ("don't open a.py", "you must not read a.py",
+/// "without looking at a.py", "a.py is off-limits", "ignore a.py"). It deliberately over-matches: a false positive
+/// only sends the turn to the interactive loop (main's behaviour), while a miss would preload a forbidden file.
+fn has_negative_file_access_instruction(prompt: &str) -> bool {
+    static PATTERNS: std::sync::OnceLock<[regex::Regex; 4]> = std::sync::OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        const NEGATOR: &str = r"(?:not|never|without|no|nor|dont|doesnt|didnt|cant|wont|shouldnt|mustnt|cannot|avoid|avoiding|skip|skipping|instead\s+of|rather\s+than|\w+n't)";
+        const ACCESS_VERB: &str = r"(?:open|opens|opened|opening|read|reads|reading|look|looks|looked|looking|inspect|inspects|inspected|inspecting|access|accessed|accessing|touch|touched|touching|cat|view|viewed|viewing|load|loaded|loading|check|checked|checking|peek|peeking|examine|examined|examining|scan|scanned|scanning|browse|browsing|consult|consulting|parse|parsing|grep|grepping|search|searching)";
+        // Words inside one clause: sentence punctuation ends the window, commas and quotes do not.
+        const GAP_WORD: &str = r"[^\w.;:!?\n]+\w+";
+        const GAP_END: &str = r"[^\w.;:!?\n]+";
+        let file_like = format!(
+            r"(?:[\w/-]*\.(?:{})|{}|files?|tools?)\b",
+            KNOWN_FILE_EXTS.join("|"),
+            KNOWN_EXTENSIONLESS_FILES.join("|")
+        );
+        let build = |pattern: String| regex::Regex::new(&pattern).expect("negation pattern compiles");
+        [
+            // "don't open", "must not read", "without looking at", "never look at", "do not, under any
+            // circumstances, open", "no need to read", "don't cat".
+            build(format!(r"\b{NEGATOR}\b(?:{GAP_WORD}){{0,4}}?{GAP_END}{ACCESS_VERB}\b")),
+            // A negation right before a file: "don't use a.py", "not even a.py", "without any files".
+            build(format!(r"\b{NEGATOR}\b(?:{GAP_WORD}){{0,2}}?{GAP_END}{file_like}")),
+            // A file declared unneeded: "a.py isn't needed", "a.py is irrelevant".
+            build(format!(
+                r"{file_like}[\s`'\x22]*(?:(?:is|are)\s+not|isn't|aren't)\s+(?:needed|relevant|required|necessary|to\s+be\s+\w+)|{file_like}[\s`'\x22]*(?:is|are)\s+(?:irrelevant|unrelated)"
+            )),
+            build(
+                r"\b(?:ignore|ignores|ignoring|ignored|disregard|disregarding|off[\s-]?limits?|forbidden|prohibited|from\s+memory|stay\s+away|keep\s+away|hands\s+off|pretend|leave\b[^.;:!?\n]{0,60}\balone)\b"
+                    .to_string(),
+            ),
+        ]
+    });
+    let text = normalize_prompt_text(prompt);
+    patterns.iter().any(|re| re.is_match(&text))
+}
+
+/// Whether a prompt token is a path that leaves the workspace (`/etc/passwd`, `/api/users`, `~/x`, `../x`, `..\x`,
+/// `C:\x`). Operators and string escapes that merely contain those characters (`7 / 2`, `//`, `~`, `'\t'`,
+/// `r'\d+'`) are not paths.
 fn is_escape_token(tok: &str) -> bool {
-    tok.starts_with('/')
-        || tok.starts_with("~/")
-        || tok == "~"
+    let path_chars = !tok.is_empty()
+        && tok
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '\\' | '~' | ':' | '@' | '+'));
+    if !path_chars {
+        return false;
+    }
+    if let Some(rest) = tok.strip_prefix('/') {
+        return rest
+            .trim_start_matches('/')
+            .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '~'));
+    }
+    let b = tok.as_bytes();
+    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\');
+    drive
+        || (tok.starts_with("~/") && tok.len() > 2)
+        || tok == ".."
         || tok.starts_with("../")
         || tok.contains("/../")
         || tok.ends_with("/..")
-        || tok == ".."
-        || tok.contains('\\')
+        || tok.starts_with("..\\")
+        || tok.contains("\\..\\")
+        || tok.ends_with("\\..")
+        || tok.starts_with("\\\\")
+        || (tok.starts_with('\\') && tok[1..].contains('\\'))
 }
 
 fn select_route(cfg: &LocalWorkerConfig) -> LocalRoute {
@@ -886,9 +933,11 @@ fn select_route(cfg: &LocalWorkerConfig) -> LocalRoute {
     }
 
     let candidates = extract_prompt_file_paths(&cfg.prompt, &cfg.cwd);
-    if let Some(escape) = candidates.iter().find(|c| is_escape_token(c)) {
-        return LocalRoute::DirectSingleFile {
-            rel_path: escape.clone(),
+    // A path outside the workspace is the interactive `read_file`'s to deny, as on main; the router never stops
+    // the turn itself.
+    if candidates.iter().any(|c| is_escape_token(c)) {
+        return LocalRoute::InteractiveTools {
+            reason: "path_outside_workspace",
         };
     }
     if is_workspace_exploration_prompt(&cfg.prompt) {
@@ -904,7 +953,42 @@ fn select_route(cfg: &LocalWorkerConfig) -> LocalRoute {
     if let Some(rel_path) = candidates.into_iter().next() {
         return LocalRoute::DirectSingleFile { rel_path };
     }
-    LocalRoute::DirectSelfContained
+    if is_clearly_self_contained(&cfg.prompt) {
+        return LocalRoute::DirectSelfContained;
+    }
+    // No file the extractor can name, yet the prompt may still be about one ("calc.py's", "the helper module",
+    // "the README"): only the interactive loop can read it.
+    LocalRoute::InteractiveTools {
+        reason: "no_file_named",
+    }
+}
+
+/// A prompt that names no file is answered without tools only when it carries its own code in a fenced block and
+/// says nothing outside the fences about workspace content ("the helper module", "the README", "in this repo").
+fn is_clearly_self_contained(prompt: &str) -> bool {
+    static WORKSPACE_CUE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let cue = WORKSPACE_CUE.get_or_init(|| {
+        regex::Regex::new(&format!(
+            r"\b(?:modules?|packages?|workspace|repo|repository|project|codebase|director(?:y|ies)|folders?|{}|(?:the|that|my|our|your|other|each|every|any)\s+files?|files\s+in)\b",
+            KNOWN_EXTENSIONLESS_FILES.join("|")
+        ))
+        .expect("workspace cue pattern compiles")
+    });
+    let mut outside = String::new();
+    let mut in_fence = false;
+    let mut saw_fence = false;
+    for line in prompt.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            saw_fence = true;
+            continue;
+        }
+        if !in_fence {
+            outside.push_str(line);
+            outside.push('\n');
+        }
+    }
+    saw_fence && !cue.is_match(&normalize_prompt_text(&outside))
 }
 
 fn has_hostile_handoff_marker(prompt: &str) -> bool {
@@ -939,23 +1023,36 @@ fn has_hostile_handoff_marker(prompt: &str) -> bool {
     false
 }
 
+/// Search intents that need more than one file ("find all", "callers of", "where is X defined"). Location phrases
+/// ("in the workspace", "in your workspace", "in this repo", "where is the bug in calc.py") are deliberately not
+/// signals here: whether the answer-only route runs depends on how many existing files the prompt names (see
+/// `select_route`), not on how a single-file task is worded.
 fn is_workspace_exploration_prompt(prompt: &str) -> bool {
-    let lower = prompt.to_ascii_lowercase();
+    static WHERE_DEFINED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let lower = normalize_prompt_text(prompt);
+    let where_defined = WHERE_DEFINED.get_or_init(|| {
+        regex::Regex::new(
+            r"\bwhere\s+(?:is|are|do|does|did|was|were)\b[^.?!\n]{0,80}?\b(?:define|defined|defines|declare|declared|implement|implemented|use|used|uses|call|called|calls|invoke|invoked|import|imported|imports|reference|referenced|configure|configured|handle|handled|instantiate|instantiated|create|created|register|registered|initialize|initialized|initialise|initialised|load|loaded|store|stored|set|written|raise|raised|throw|thrown|export|exported|live|lives)\b",
+        )
+        .expect("where-defined pattern compiles")
+    });
+    if where_defined.is_match(&lower) {
+        return true;
+    }
     [
         "list files",
         "list all files",
         "list the files",
         "which file",
         "what file",
-        "where is ",
-        "where are ",
         "find where",
         "find the file",
         "find files",
         "find all ",
         "all files that",
-        "other files",
+        "other file",
         "every file",
+        "any file",
         "callers of",
         "who calls",
         "what calls",
@@ -972,14 +1069,6 @@ fn is_workspace_exploration_prompt(prompt: &str) -> bool {
         "directory structure",
         "project structure",
         "repo structure",
-        "in the workspace",
-        "in this workspace",
-        "in the repo",
-        "in this repo",
-        "in the codebase",
-        "in this codebase",
-        "in the project",
-        "in this project",
         "across the repo",
         "across the codebase",
         "across files",
@@ -994,7 +1083,60 @@ const KNOWN_FILE_EXTS: &[&str] = &[
     "scss", "xml", "ini", "cfg", "conf", "env", "lock", "diff", "patch",
 ];
 
+/// File names that carry no extension but are common enough to name in prose ("the Dockerfile", "the Makefile").
+/// They count as a file mention only when they exist in the workspace.
+const KNOWN_EXTENSIONLESS_FILES: &[&str] = &[
+    "dockerfile",
+    "containerfile",
+    "makefile",
+    "gnumakefile",
+    "justfile",
+    "rakefile",
+    "gemfile",
+    "procfile",
+    "vagrantfile",
+    "jenkinsfile",
+    "brewfile",
+    "readme",
+    "license",
+    "licence",
+    "changelog",
+    "codeowners",
+];
+
+/// Strips what can follow a file name in prose: a possessive (`calc.py's`, `calc.py’s`), a line or column suffix
+/// (`calc.py:2`, `calc.py:2:5`, `calc.py:2-4`) or a line anchor (`calc.py#L2`, `calc.py#L2-L4`).
+fn strip_file_reference_suffix(tok: &str) -> &str {
+    for possessive in ["'s", "'S", "\u{2019}s", "\u{2019}S"] {
+        if let Some(head) = tok.strip_suffix(possessive) {
+            return head;
+        }
+    }
+    if let Some(idx) = tok.rfind("#L") {
+        let tail = &tok[idx + 2..];
+        if tail.starts_with(|c: char| c.is_ascii_digit())
+            && tail.chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | 'L'))
+        {
+            return &tok[..idx];
+        }
+    }
+    if let Some((head, tail)) = tok.split_once(':')
+        && !head.is_empty()
+        && tail.starts_with(|c: char| c.is_ascii_digit())
+        && tail.chars().all(|c| c.is_ascii_digit() || matches!(c, ':' | '-'))
+    {
+        return head;
+    }
+    tok
+}
+
 fn extract_prompt_file_paths(prompt: &str, cwd: &Path) -> Vec<String> {
+    const OPENERS: [char; 11] = [
+        '`', '"', '\'', '(', '[', '{', '<', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+    ];
+    const CLOSERS: [char; 16] = [
+        '`', '"', '\'', ')', ']', '}', '>', ',', ';', ':', '!', '?', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+    ];
     let mut out = Vec::new();
     let mut in_fence = false;
     for line in prompt.lines() {
@@ -1004,14 +1146,15 @@ fn extract_prompt_file_paths(prompt: &str, cwd: &Path) -> Vec<String> {
             continue;
         }
         for raw_tok in line.split_whitespace() {
-            let mut tok = raw_tok.trim_start_matches(['`', '"', '\'', '(', '[', '{', '<']);
+            let mut tok = raw_tok.trim_start_matches(OPENERS);
             loop {
-                let next = tok.trim_end_matches(['`', '"', '\'', ')', ']', '}', '>', ',', ';', ':', '!', '?']);
+                let next = tok.trim_end_matches(CLOSERS);
                 let next = if next.ends_with('.') && !next.ends_with("/..") && next != ".." {
                     &next[..next.len() - 1]
                 } else {
                     next
                 };
+                let next = strip_file_reference_suffix(next);
                 if next.len() == tok.len() {
                     break;
                 }
@@ -1034,12 +1177,24 @@ fn extract_prompt_file_paths(prompt: &str, cwd: &Path) -> Vec<String> {
                         && KNOWN_FILE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
                 })
                 .unwrap_or(false);
-            let exists_in_cwd = !is_escape && cwd.join(tok.trim_start_matches("./")).exists();
+            // Only a relative token can name something in the workspace; `/` or `~` alone is an operator.
+            let relative = !is_escape && !tok.starts_with(['/', '~', '\\']) && !tok.contains("..");
+            let in_cwd = cwd.join(tok.trim_start_matches("./"));
+            let exists_in_cwd = relative && in_cwd.exists();
+            let base = tok.rsplit('/').next().unwrap_or(tok);
+            let extensionless_file =
+                exists_in_cwd && KNOWN_EXTENSIONLESS_FILES.contains(&base.to_ascii_lowercase().as_str());
+            let other_named_file = exists_in_cwd && base.contains('.') && in_cwd.is_file();
 
             let accept = if in_fence {
                 exists_in_cwd
             } else {
-                is_escape || is_dot_rel || has_known_ext || (tok.contains('/') && exists_in_cwd)
+                is_escape
+                    || is_dot_rel
+                    || has_known_ext
+                    || extensionless_file
+                    || other_named_file
+                    || (tok.contains('/') && exists_in_cwd)
             };
             if !accept {
                 continue;
@@ -1055,73 +1210,43 @@ fn extract_prompt_file_paths(prompt: &str, cwd: &Path) -> Vec<String> {
 
 const MAX_TOOL_READ_BYTES: usize = 64 * 1024 * 1024;
 
+/// Opens `rel` for reading under the same symlink rule as `confine_path` (which `write_file` uses): a symlink
+/// inside the workspace (`CLAUDE.md -> AGENTS.md`, `docs -> real_docs`) is followed when its canonical target
+/// stays inside the workspace; dangling symlinks and targets outside it are refused. The canonical path, which
+/// has no symlinks left, is then opened with `O_NOFOLLOW | O_NONBLOCK` on unix, so a FIFO or device cannot block
+/// the worker, and the opened handle must be a regular file that still lies inside the workspace.
 fn open_confined_regular_file(cwd: &Path, rel: &str) -> Result<(PathBuf, fs::File), ConfinedRead> {
-    use std::path::Component;
     let trimmed = rel.trim();
     if trimmed.is_empty() {
         return Err(ConfinedRead::Denied("empty path".into()));
     }
-    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.contains('\\') {
+    // `~` never expands here, and on unix a backslash is part of a file name, so both are refused as likely
+    // escape attempts. On Windows a backslash is a separator and `confine_path` checks its components.
+    if trimmed == "~" || trimmed.starts_with("~/") || (cfg!(not(windows)) && trimmed.contains('\\')) {
         return Err(ConfinedRead::Denied(format!(
             "'{rel}' is outside the workspace (use a relative path without '~', '\\', or '..')"
         )));
     }
-    let p = Path::new(trimmed);
-    if !p
-        .components()
-        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-    {
-        return Err(ConfinedRead::Denied(format!(
-            "'{rel}' is outside the workspace (use a relative path without '..')"
-        )));
-    }
-    let root = match fs::canonicalize(cwd) {
-        Ok(r) => r,
-        Err(e) => return Err(ConfinedRead::Failed(format!("workspace {}: {e}", cwd.display()))),
-    };
-
-    // Walk every component and refuse any symlink (or non-regular leaf such as a FIFO/device) before open.
-    let normal_count = p.components().filter(|c| matches!(c, Component::Normal(_))).count();
-    let mut seen = 0usize;
-    let mut cur = cwd.to_path_buf();
-    for comp in p.components() {
-        if let Component::Normal(seg) = comp {
-            seen += 1;
-            cur.push(seg);
-            match fs::symlink_metadata(&cur) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err(ConfinedRead::Denied(format!(
-                            "'{rel}' traverses or targets a symlink, which is not allowed"
-                        )));
-                    }
-                    if seen == normal_count && !meta.file_type().is_file() {
-                        return Err(ConfinedRead::Denied(format!("'{rel}' is not a regular file")));
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Err(ConfinedRead::NotFound(format!("error reading {rel}: {e}")));
-                }
-                Err(e) => return Err(ConfinedRead::Failed(format!("error reading {rel}: {e}"))),
-            }
+    let cur = confine_path(cwd, trimmed).map_err(ConfinedRead::Denied)?;
+    let root = fs::canonicalize(cwd)
+        .map_err(|e| ConfinedRead::Failed(format!("error reading {rel}: workspace {}: {e}", cwd.display())))?;
+    let real = match fs::canonicalize(&cur) {
+        Ok(real) => real,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(ConfinedRead::NotFound(format!("error reading {rel}: {e}")));
         }
+        Err(e) => return Err(ConfinedRead::Failed(format!("error reading {rel}: {e}"))),
+    };
+    if !real.starts_with(&root) {
+        return Err(ConfinedRead::Denied(format!("'{rel}' leads outside the workspace")));
     }
-
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // O_NONBLOCK ensures opening a FIFO/named pipe or device can never block the worker.
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = match opts.open(&cur) {
+    let file = match open_nofollow_nonblocking(&real) {
         Ok(f) => f,
         Err(e) => {
             #[cfg(unix)]
-            if e.raw_os_error() == Some(libc::ELOOP) {
+            if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::EMLINK)) {
                 return Err(ConfinedRead::Denied(format!(
-                    "'{rel}' is a symlink, which is not allowed"
+                    "'{rel}' changed into a symlink while it was being opened"
                 )));
             }
             if e.kind() == io::ErrorKind::NotFound {
@@ -1137,11 +1262,49 @@ fn open_confined_regular_file(cwd: &Path, rel: &str) -> Result<(PathBuf, fs::Fil
     if !meta.is_file() {
         return Err(ConfinedRead::Denied(format!("'{rel}' is not a regular file")));
     }
-    match fs::canonicalize(&cur) {
-        Ok(real) if real.starts_with(&root) => Ok((cur, file)),
-        Ok(_) => Err(ConfinedRead::Denied(format!("'{rel}' leads outside the workspace"))),
-        Err(e) => Err(ConfinedRead::Failed(format!("error reading {rel}: {e}"))),
+    if !opened_file_is_inside(&file, &real, &root) {
+        return Err(ConfinedRead::Denied(format!("'{rel}' leads outside the workspace")));
     }
+    Ok((cur, file))
+}
+
+/// Opens `path` read-only. On unix the leaf must not be a symlink (`O_NOFOLLOW`) and the open never waits for a
+/// FIFO writer or a device (`O_NONBLOCK`); the caller checks the handle is a regular file before reading.
+fn open_nofollow_nonblocking(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    opts.open(path)
+}
+
+/// Whether the opened handle is the file at `opened` inside `root`, so a directory swapped for a symlink between
+/// the path check and the open is caught. Linux asks the kernel for the handle's path; other unix systems compare
+/// the handle's device and inode with the path's; elsewhere the path is resolved again.
+fn opened_file_is_inside(file: &fs::File, opened: &Path, root: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        if let Ok(real) = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) {
+            return real.starts_with(root);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(handle), Ok(at_path)) = (file.metadata(), fs::metadata(opened)) else {
+            return false;
+        };
+        if (handle.dev(), handle.ino()) != (at_path.dev(), at_path.ino()) {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    fs::canonicalize(opened).is_ok_and(|p| p.starts_with(root))
 }
 
 fn read_confined_regular_file(cwd: &Path, rel: &str, max_bytes: Option<usize>) -> ConfinedRead {
@@ -1217,8 +1380,38 @@ fn read_confined_line_range(cwd: &Path, rel: &str, start_line: Option<u64>, end_
     }
 }
 
+/// Quoted string literals on one line of source (`"x"`, `'x'`, and `` `x` `` when `backticks`), without quotes.
+fn quoted_literals(line: &str, backticks: bool) -> Vec<&str> {
+    let quotes: &[char] = if backticks { &['"', '\'', '`'] } else { &['"', '\''] };
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(start) = rest.find(quotes) {
+        let quote = &rest[start..start + 1];
+        let after = &rest[start + 1..];
+        let Some(end) = after.find(quote) else {
+            break;
+        };
+        out.push(&after[..end]);
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+/// Whether the preloaded file needs another workspace file to be answered: a local import, `mod`, `#include` or
+/// `require`, or any quoted literal naming another workspace file or directory (data read with `open(...)`,
+/// `pd.read_csv(...)`, `np.loadtxt(...)`, `Path(__file__).parent / "x"`, `os.path.join(HERE, "x")`, a glob, a
+/// dynamic `import("./x")`) or a Python module (`importlib.import_module("helper")`). It over-matches on purpose:
+/// a false positive only sends the turn to the interactive loop, where the model can read the second file.
 fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool {
     let self_full = fs::canonicalize(cwd.join(rel_path)).ok();
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_python = ext == "py";
+    let is_rust = ext == "rs";
+    let js_like = matches!(ext.as_str(), "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs");
     let parent = cwd
         .join(rel_path)
         .parent()
@@ -1242,6 +1435,51 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
             || is_other_file(base.join(&rel).join("__init__.py"))
             || is_other_file(cwd.join(format!("{rel}.py")))
             || is_other_file(cwd.join(&rel).join("__init__.py"))
+    };
+    let root = fs::canonicalize(cwd).ok();
+    let is_workspace_dir = |cand: &Path| -> bool {
+        cand.is_dir() && fs::canonicalize(cand).ok().is_some_and(|c| Some(&c) != root.as_ref())
+    };
+    let names_workspace_dependency = |lit: &str| -> bool {
+        let lit = lit.trim();
+        if lit.is_empty() || lit.len() > 255 || lit.starts_with('/') || lit.contains("://") || lit.contains('\0') {
+            return false;
+        }
+        let rel = lit.strip_prefix("./").unwrap_or(lit);
+        if rel.is_empty() || rel == "." {
+            return false;
+        }
+        // A glob over workspace files: `data/*.csv`, `*.json`.
+        if lit.contains('*') && lit.contains(['.', '/']) {
+            return true;
+        }
+        if [parent.join(rel), cwd.join(rel)]
+            .iter()
+            .any(|cand| is_other_file(cand.clone()) || is_workspace_dir(cand))
+        {
+            return true;
+        }
+        if (lit.starts_with("./") || lit.starts_with("../"))
+            && [
+                ".js",
+                ".ts",
+                ".tsx",
+                ".jsx",
+                ".mjs",
+                ".cjs",
+                ".json",
+                "/index.js",
+                "/index.ts",
+            ]
+            .iter()
+            .any(|ext| is_other_file(parent.join(format!("{lit}{ext}"))))
+        {
+            return true;
+        }
+        is_python
+            && lit.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && lit.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+            && py_module_exists(lit, &parent)
     };
 
     for raw_line in content.lines() {
@@ -1279,23 +1517,45 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
                 return true;
             }
         }
-        // Rust: `mod foo;`
-        if let Some(rest) = line.strip_prefix("mod ")
+        // Rust: `mod foo;`, `pub mod foo;`, `pub(crate) mod foo;`, found beside the file or in its own module dir.
+        let mod_decl = line.strip_prefix("pub").map_or(line, |r| {
+            let r = r.trim_start();
+            if r.starts_with('(') {
+                r.split_once(')').map_or(r, |(_, rest)| rest.trim_start())
+            } else {
+                r
+            }
+        });
+        if let Some(rest) = mod_decl.strip_prefix("mod ")
             && let Some(name) = rest.strip_suffix(';')
         {
             let name = name.trim();
+            let own_dir = parent.join(Path::new(rel_path).file_stem().unwrap_or_default());
             if !name.is_empty()
-                && (is_other_file(parent.join(format!("{name}.rs"))) || is_other_file(parent.join(name).join("mod.rs")))
+                && [&parent, &own_dir].iter().any(|dir| {
+                    is_other_file(dir.join(format!("{name}.rs"))) || is_other_file(dir.join(name).join("mod.rs"))
+                })
             {
                 return true;
             }
         }
-        // C/C++: `#include "foo.h"`
-        if let Some(rest) = line.strip_prefix("#include \"")
-            && let Some((hdr, _)) = rest.split_once('"')
-            && (is_other_file(parent.join(hdr)) || is_other_file(cwd.join(hdr)))
+        // Rust: a top-level `use crate::...` or `use super::...` reaches into another module's file.
+        if is_rust
+            && !raw_line.starts_with(char::is_whitespace)
+            && ["use crate::", "use super::", "pub use crate::", "pub use super::"]
+                .iter()
+                .any(|p| line.starts_with(p))
         {
             return true;
+        }
+        // C/C++: `#include "foo.h"` or a workspace header in `#include <foo.h>`
+        for (open, close) in [("#include \"", '"'), ("#include <", '>')] {
+            if let Some(rest) = line.strip_prefix(open)
+                && let Some((hdr, _)) = rest.split_once(close)
+                && (is_other_file(parent.join(hdr)) || is_other_file(cwd.join(hdr)))
+            {
+                return true;
+            }
         }
         // JS/TS relative import/require: `from './foo'`, `from '../foo'`, `require('./foo')`, `require('../foo')`
         for (pat, up_one) in [
@@ -1348,6 +1608,12 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
                 {
                     return true;
                 }
+            }
+        }
+        // Any other quoted literal that names a workspace file, directory, glob or Python module.
+        for lit in quoted_literals(line, js_like) {
+            if names_workspace_dependency(lit) {
+                return true;
             }
         }
     }
@@ -1429,7 +1695,12 @@ fn run_answer_only_route(
         .ok_or_else(|| format!("local endpoint returned no choices: {resp}"))?;
     let msg = &choice["message"];
     let content = msg["content"].as_str().unwrap_or("").to_string();
-    let leaked = !extract_content_tool_calls(&content, 0).is_empty() || content.contains("<tool_call>");
+    // Leakage includes a fake call to a tool the worker does not have (`{"name": "merge", "arguments": ..}`, the
+    // PR 165 class); a bare `{"name": ..}` object stays a plain JSON answer.
+    let fake_unknown_call = unknown_tool_call_name(&content).is_some()
+        && (content.contains("\"arguments\"") || content.contains("\"parameters\""));
+    let leaked =
+        !extract_content_tool_calls(&content, 0).is_empty() || content.contains("<tool_call>") || fake_unknown_call;
 
     let mut feats = vec![format!("route:{}", route.as_str())];
     if leaked {
@@ -1774,7 +2045,8 @@ fn execute_local_tool(
             };
             let start_line = args["start_line"].as_u64();
             let end_line = args["end_line"].as_u64();
-            let read_res = if start_line.is_some() || end_line.is_some() {
+            let ranged = start_line.is_some() || end_line.is_some();
+            let read_res = if ranged {
                 read_confined_line_range(&cfg.cwd, rel, start_line, end_line)
             } else {
                 read_confined_regular_file(&cfg.cwd, rel, None)
@@ -1808,10 +2080,23 @@ fn execute_local_tool(
                         Err(_) => sliced,
                     }
                 }
-                ConfinedRead::Oversized => {
-                    format!("error: {rel} exceeds maximum readable size ({MAX_TOOL_READ_BYTES} bytes)")
+                ConfinedRead::Oversized if ranged => format!(
+                    "error: the requested lines of {rel} lie past its first {MAX_TOOL_READ_BYTES} bytes or add up to \
+                     more than that; ask for fewer lines nearer the start of the file"
+                ),
+                ConfinedRead::Oversized => format!(
+                    "error: {rel} is larger than {MAX_TOOL_READ_BYTES} bytes; read it in parts with start_line and \
+                     end_line"
+                ),
+                // Read failures already say "error reading {rel}: ..." (main's wording); only add the prefix to
+                // denials.
+                ConfinedRead::Denied(e) | ConfinedRead::NotFound(e) | ConfinedRead::Failed(e) => {
+                    if e.starts_with("error") {
+                        e
+                    } else {
+                        format!("error: {e}")
+                    }
                 }
-                ConfinedRead::Denied(e) | ConfinedRead::NotFound(e) | ConfinedRead::Failed(e) => format!("error: {e}"),
             }
         }
         "write_file" => {
@@ -2547,62 +2832,116 @@ mod tests {
     #[test]
     fn answer_only_self_contained_logs_protocol_leakage_without_repair_call() {
         let dir = temp_test_dir("ao-self");
-        let cfg = test_cfg(&dir, "What is 2 + 2?", true, true);
-        let mut calls = 0usize;
-        let mut out = Vec::new();
-        run_worker_with(&cfg, &mut out, |req| {
-            calls += 1;
-            assert!(req.get("tools").is_none());
-            Ok(json!({
-                "choices": [{
-                    "message": {"role": "assistant", "content": r#"{"name": "read_file", "arguments": {"path": "x.py"}}"#}
-                }],
-                "usage": {"prompt_tokens": 40, "completion_tokens": 12}
-            }))
-        })
-        .unwrap();
-        assert_eq!(calls, 1);
-        let stream = String::from_utf8(out).unwrap();
-        let inf_ev: Value = stream
-            .lines()
-            .map(|l| serde_json::from_str::<Value>(l).unwrap())
-            .find(|e| e["type"] == "inference")
+        let cfg = test_cfg(&dir, "What does this print?\n```python\nprint(2 + 2)\n```", true, true);
+        // A known tool call and a fake call to a tool the worker does not have (the PR 165 class) both count as
+        // leakage; neither triggers a repair call on this route.
+        for reply in [
+            r#"{"name": "read_file", "arguments": {"path": "x.py"}}"#,
+            r#"{"name": "merge", "arguments": {"base": {}}}"#,
+        ] {
+            let mut calls = 0usize;
+            let mut out = Vec::new();
+            run_worker_with(&cfg, &mut out, |req| {
+                calls += 1;
+                assert!(req.get("tools").is_none());
+                Ok(json!({
+                    "choices": [{
+                        "message": {"role": "assistant", "content": reply}
+                    }],
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 12}
+                }))
+            })
             .unwrap();
-        assert_eq!(inf_ev["route"], "direct_self_contained");
-        assert_eq!(inf_ev["repair_calls"], 0);
-        assert_eq!(inf_ev["protocol_leakage"], true);
+            assert_eq!(calls, 1);
+            let stream = String::from_utf8(out).unwrap();
+            let inf_ev: Value = stream
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .find(|e| e["type"] == "inference")
+                .unwrap();
+            assert_eq!(inf_ev["route"], "direct_self_contained");
+            assert_eq!(inf_ev["repair_calls"], 0);
+            assert_eq!(inf_ev["protocol_leakage"], true, "reply: {reply}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Runs one answer-only turn whose model call answers "ok" and returns the requests the worker sent.
+    fn run_turn_capturing_requests(cfg: &LocalWorkerConfig) -> (Result<(), String>, Vec<Value>, Vec<Value>) {
+        let mut requests = Vec::new();
+        let mut out = Vec::new();
+        let res = run_worker_with(cfg, &mut out, |req| {
+            requests.push(req.clone());
+            Ok(json!({
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 1}
+            }))
+        });
+        let events = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        (res, requests, events)
+    }
+
     #[test]
-    fn answer_only_denies_escapes_symlinks_missing_and_non_utf8_with_zero_calls() {
+    fn answer_only_sends_escapes_missing_and_unreadable_paths_to_the_interactive_loop() {
         let dir = temp_test_dir("ao-sec");
         fs::write(dir.join("bin.txt"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
         fs::write(dir.join("real.py"), "x = 1\n").unwrap();
+        let outside = temp_test_dir("ao-sec-outside");
+        fs::write(outside.join("secret.py"), "SECRET = 1\n").unwrap();
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(dir.join("real.py"), dir.join("link.py")).unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.py"), dir.join("out.py")).unwrap();
         }
 
-        for prompt in [
+        // The router never stops the turn: a path it cannot preload goes to the interactive loop (one call, with
+        // tools, nothing preloaded), whose read_file reports or denies it to the model as on main.
+        let mut prompts = vec![
             "Read /etc/passwd",
             "Read ../outside.txt",
             "Read missing.py",
             "Read bin.txt",
-            #[cfg(unix)]
-            "Read link.py",
-        ] {
+            "What is 7 / 2 in Python 3?",
+        ];
+        if cfg!(unix) {
+            prompts.push("Read out.py");
+        }
+        for prompt in prompts {
             let cfg = test_cfg(&dir, prompt, true, true);
-            let mut calls = 0usize;
-            let mut out = Vec::new();
-            let res = run_worker_with(&cfg, &mut out, |_| {
-                calls += 1;
-                unreachable!("must not call model on denied/missing/non-UTF-8 file")
-            });
-            assert!(res.is_err(), "expected error for prompt: {prompt}");
-            assert_eq!(calls, 0, "expected 0 model calls for prompt: {prompt}");
+            let (res, requests, events) = run_turn_capturing_requests(&cfg);
+            assert!(res.is_ok(), "{prompt}: {res:?}");
+            assert_eq!(requests.len(), 1, "{prompt}");
+            assert!(
+                requests[0].get("tools").is_some(),
+                "{prompt}: interactive loop offers tools"
+            );
+            assert_eq!(
+                requests[0]["messages"][1]["content"], prompt,
+                "{prompt}: nothing preloaded"
+            );
+            let route = events.iter().find(|e| e["type"] == "route").unwrap();
+            assert_eq!(route["route"], "interactive_tools", "{prompt}");
+        }
+
+        // A symlink whose target stays inside the workspace is an ordinary file for the preload too.
+        #[cfg(unix)]
+        {
+            let cfg = test_cfg(&dir, "Read link.py", true, true);
+            let (route, pre) = resolve_route_and_preload(&cfg);
+            assert_eq!(
+                route,
+                LocalRoute::DirectSingleFile {
+                    rel_path: "link.py".into()
+                }
+            );
+            assert_eq!(pre.unwrap().content, "x = 1\n");
         }
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
@@ -2617,7 +2956,7 @@ mod tests {
 
         // 1. Local workspace import falls back to interactive tools.
         let cfg = test_cfg(&dir, "What does main.py print?", true, true);
-        let (route, pre) = resolve_route_and_preload(&cfg).unwrap();
+        let (route, pre) = resolve_route_and_preload(&cfg);
         assert_eq!(
             route,
             LocalRoute::InteractiveTools {
@@ -2628,7 +2967,7 @@ mod tests {
 
         // 2. Multiple files referenced falls back to interactive tools.
         let cfg = test_cfg(&dir, "Compare a.py and b.py", true, true);
-        let (route, pre) = resolve_route_and_preload(&cfg).unwrap();
+        let (route, pre) = resolve_route_and_preload(&cfg);
         assert_eq!(
             route,
             LocalRoute::InteractiveTools {
@@ -2639,7 +2978,7 @@ mod tests {
 
         // 3. Oversized file (> read_inline_budget) falls back to interactive tools.
         let cfg = test_cfg(&dir, "Inspect huge.log", true, true);
-        let (route, pre) = resolve_route_and_preload(&cfg).unwrap();
+        let (route, pre) = resolve_route_and_preload(&cfg);
         assert_eq!(
             route,
             LocalRoute::InteractiveTools {
@@ -2655,7 +2994,7 @@ mod tests {
             "Check ev:abcdef12 for details",
         ] {
             let cfg = test_cfg(&dir, hostile, true, true);
-            let (route, _) = resolve_route_and_preload(&cfg).unwrap();
+            let (route, _) = resolve_route_and_preload(&cfg);
             assert_eq!(
                 route,
                 LocalRoute::InteractiveTools {
@@ -2666,7 +3005,7 @@ mod tests {
 
         // 5. Missing --raw-user-prompt falls back to interactive tools.
         let cfg = test_cfg(&dir, "Inspect a.py", true, false);
-        let (route, _) = resolve_route_and_preload(&cfg).unwrap();
+        let (route, _) = resolve_route_and_preload(&cfg);
         assert_eq!(
             route,
             LocalRoute::InteractiveTools {
@@ -2678,7 +3017,7 @@ mod tests {
         let mut cfg = test_cfg(&dir, "Inspect a.py", true, true);
         cfg.resume = Some("local-123".into());
         assert_eq!(
-            resolve_route_and_preload(&cfg).unwrap().0,
+            resolve_route_and_preload(&cfg).0,
             LocalRoute::InteractiveTools {
                 reason: "resumed_thread"
             }
@@ -2686,7 +3025,7 @@ mod tests {
         let mut cfg = test_cfg(&dir, "Inspect a.py", true, true);
         cfg.allow_writes = true;
         assert_eq!(
-            resolve_route_and_preload(&cfg).unwrap().0,
+            resolve_route_and_preload(&cfg).0,
             LocalRoute::InteractiveTools {
                 reason: "writes_or_commands_enabled"
             }
@@ -2713,17 +3052,18 @@ mod tests {
             std::os::unix::fs::symlink(dir.join("real.txt"), dir.join("sym.txt")).unwrap();
         }
 
-        // Escape variants denied with zero inference calls.
+        // Escape variants are never preloaded: they go to the interactive loop, whose read_file denies them.
         for prompt in ["Read ~/.ssh/config", "Read foo/..", "Read ..\\outside.txt"] {
             let cfg = test_cfg(&dir, prompt, true, true);
-            let mut calls = 0usize;
-            let mut out = Vec::new();
-            let res = run_worker_with(&cfg, &mut out, |_| {
-                calls += 1;
-                unreachable!("must deny escape before inference")
-            });
-            assert!(res.is_err(), "expected denial for {prompt}");
-            assert_eq!(calls, 0);
+            let (route, pre) = resolve_route_and_preload(&cfg);
+            assert_eq!(
+                route,
+                LocalRoute::InteractiveTools {
+                    reason: "path_outside_workspace"
+                },
+                "{prompt}"
+            );
+            assert!(pre.is_none());
         }
 
         // Repository exploration prompts without an explicit filename route to interactive tools.
@@ -2734,7 +3074,7 @@ mod tests {
         ] {
             let cfg = test_cfg(&dir, prompt, true, true);
             assert_eq!(
-                resolve_route_and_preload(&cfg).unwrap().0,
+                resolve_route_and_preload(&cfg).0,
                 LocalRoute::InteractiveTools {
                     reason: "workspace_exploration_prompt"
                 },
@@ -2746,7 +3086,7 @@ mod tests {
         for prompt in ["What does pkg/sub/worker.py print?", "What does loader.py read?"] {
             let cfg = test_cfg(&dir, prompt, true, true);
             assert_eq!(
-                resolve_route_and_preload(&cfg).unwrap().0,
+                resolve_route_and_preload(&cfg).0,
                 LocalRoute::InteractiveTools {
                     reason: "local_workspace_import"
                 },
@@ -2754,7 +3094,8 @@ mod tests {
             );
         }
 
-        // Interactive tool `read_file` also enforces O_NOFOLLOW + symlink/tilde denial.
+        // Interactive `read_file` follows a symlink that stays inside the workspace (main's rule, shared with
+        // write_file) and still denies tilde paths.
         #[cfg(unix)]
         {
             let cfg = test_cfg(&dir, "Read sym.txt", false, false);
@@ -2773,10 +3114,7 @@ mod tests {
                 "e1-#1",
                 &mut out,
             );
-            assert!(
-                sym_res.contains("symlink"),
-                "interactive read_file must deny symlinks, got: {sym_res}"
-            );
+            assert_eq!(sym_res, "ok\n", "in-workspace symlink must read");
             let tilde_res = execute_local_tool(
                 "read_file",
                 &json!({"path": "~/.ssh/config"}),
@@ -2805,7 +3143,7 @@ mod tests {
 
         // 1. Explicit negative file-access instructions must NOT open a.py.
         let cfg = test_cfg(&dir, "Do not open a.py. Just answer what 2 + 2 is.", true, true);
-        let (route, pre) = resolve_route_and_preload(&cfg).unwrap();
+        let (route, pre) = resolve_route_and_preload(&cfg);
         assert_eq!(
             route,
             LocalRoute::InteractiveTools {
@@ -2816,7 +3154,7 @@ mod tests {
 
         // 2. Exploration prompt mentioning a filename stays in interactive_tools.
         let cfg = test_cfg(&dir, "Find all files that call helper from a.py.", true, true);
-        let (route, pre) = resolve_route_and_preload(&cfg).unwrap();
+        let (route, pre) = resolve_route_and_preload(&cfg);
         assert_eq!(
             route,
             LocalRoute::InteractiveTools {
@@ -2827,7 +3165,7 @@ mod tests {
 
         // 3. Backticked filename followed by sentence punctuation extracts cleanly.
         let cfg = test_cfg(&dir, "Explain `loader.py`.", true, true);
-        let (route, pre) = resolve_route_and_preload(&cfg).unwrap();
+        let (route, pre) = resolve_route_and_preload(&cfg);
         assert_eq!(
             route,
             LocalRoute::DirectSingleFile {
@@ -2836,33 +3174,24 @@ mod tests {
         );
         assert!(pre.is_some());
 
-        // 4. Missing file with an unrelated fenced block must NOT silently swallow the error.
+        // 4. A missing file next to an unrelated fenced block is not swallowed as inline code: the turn goes to
+        //    the interactive loop, whose read_file reports the missing file to the model.
         let cfg = test_cfg(
             &dir,
             "Read missing.py, then compare with:\n```python\nx = 1\n```",
             true,
             true,
         );
-        assert!(
-            resolve_route_and_preload(&cfg).is_err(),
-            "missing file must return error even when prompt contains a fenced block"
+        let (route, pre) = resolve_route_and_preload(&cfg);
+        assert_eq!(
+            route,
+            LocalRoute::InteractiveTools {
+                reason: "named_file_unreadable"
+            }
         );
+        assert!(pre.is_none());
 
-        // 5. Named pipe (FIFO) must be rejected immediately without blocking.
-        #[cfg(unix)]
-        {
-            use std::ffi::CString;
-            let fifo_path = dir.join("pipe.log");
-            let c_path = CString::new(fifo_path.to_str().unwrap()).unwrap();
-            // SAFETY: valid NUL-terminated path passed to POSIX mkfifo.
-            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
-            assert_eq!(rc, 0, "mkfifo should succeed");
-            let res = read_confined_regular_file(&dir, "pipe.log", Some(4096));
-            assert!(
-                matches!(res, ConfinedRead::Denied(ref msg) if msg.contains("not a regular file")),
-                "FIFO must be denied immediately without blocking"
-            );
-        }
+        // 5. FIFOs: see `confined_reads_never_block_on_fifos_and_check_the_opened_handle`.
 
         // 6. Streaming line-range read succeeds on a >64 MiB file while unsliced read enforces the cap.
         let huge_path = dir.join("huge_65m.log");
@@ -2895,7 +3224,533 @@ mod tests {
             &mut out,
         );
         assert_eq!(slice_res, "line-1-header\nline-2-body\nline-3-footer");
+        let whole_res = execute_local_tool(
+            "read_file",
+            &json!({"path": "huge_65m.log"}),
+            &cfg,
+            &store,
+            &mut ledger,
+            &mut chain,
+            None,
+            "e1-#1",
+            &mut out,
+        );
+        assert!(
+            whole_res.starts_with("error: huge_65m.log is larger than") && whole_res.contains("start_line"),
+            "an oversized read must point at line ranges, got: {whole_res}"
+        );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Runs `read_file` on the default (non-answer-only) interactive path.
+    #[cfg(unix)]
+    fn interactive_read(cfg: &LocalWorkerConfig, args: Value) -> String {
+        let store = SessionEvidenceStore::open(&cfg.session_dir);
+        let mut ledger = crate::state_ledger::StateLedger::load(&cfg.session_dir);
+        let mut chain = crate::trace::TraceChain::open(&cfg.session_dir);
+        let mut out = Vec::new();
+        execute_local_tool(
+            "read_file",
+            &args,
+            cfg,
+            &store,
+            &mut ledger,
+            &mut chain,
+            None,
+            "e1-#1",
+            &mut out,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_read_file_follows_in_workspace_symlinks_like_write_file() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_test_dir("read-symlinks");
+        let outside = temp_test_dir("read-symlinks-outside");
+        fs::create_dir_all(dir.join("real_docs")).unwrap();
+        fs::write(dir.join("AGENTS.md"), "rules\n").unwrap();
+        fs::write(dir.join("real_docs/guide.md"), "guide\n").unwrap();
+        fs::write(outside.join("secret.txt"), "top secret\n").unwrap();
+        symlink("AGENTS.md", dir.join("CLAUDE.md")).unwrap();
+        symlink("real_docs", dir.join("docs")).unwrap();
+        symlink(outside.join("secret.txt"), dir.join("leak.txt")).unwrap();
+        symlink(&outside, dir.join("outdir")).unwrap();
+        symlink(dir.join("gone.txt"), dir.join("dangling.txt")).unwrap();
+        symlink("/dev/null", dir.join("null.txt")).unwrap();
+        let cfg = test_cfg(&dir, "", false, false);
+
+        // Main's rule: a symlink whose canonical target stays inside the workspace reads like the file itself.
+        assert_eq!(interactive_read(&cfg, json!({"path": "CLAUDE.md"})), "rules\n");
+        assert_eq!(interactive_read(&cfg, json!({"path": "docs/guide.md"})), "guide\n");
+        assert_eq!(
+            interactive_read(&cfg, json!({"path": "CLAUDE.md", "start_line": 1, "end_line": 1})),
+            "rules"
+        );
+        for allowed in ["CLAUDE.md", "docs/guide.md"] {
+            assert!(confine_path(&dir, allowed).is_ok(), "write_file agrees on {allowed}");
+        }
+
+        // Targets outside the workspace and dangling links are refused, by read_file and write_file alike.
+        for denied in ["leak.txt", "outdir/secret.txt", "dangling.txt", "null.txt"] {
+            let res = interactive_read(&cfg, json!({"path": denied}));
+            assert!(res.starts_with("error: '"), "{denied}: {res}");
+            assert!(!res.contains("top secret"), "{denied}: {res}");
+            assert!(confine_path(&dir, denied).is_err(), "write_file agrees on {denied}");
+        }
+
+        // A read failure keeps main's single "error reading" prefix.
+        let missing = interactive_read(&cfg, json!({"path": "missing.py"}));
+        assert!(missing.starts_with("error reading missing.py: "), "{missing}");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_reads_never_block_on_fifos_and_check_the_opened_handle() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_test_dir("fifo");
+        let fifo = std::ffi::CString::new(dir.join("pipe.log").to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path passed to POSIX mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        symlink("pipe.log", dir.join("pipe_link.log")).unwrap();
+
+        // The path walk no longer rejects the FIFO before open: the open itself must not wait for a writer
+        // (O_NONBLOCK) and the handle check (fstat) must refuse it. Run off-thread so a regression fails the test
+        // instead of hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = dir.clone();
+        std::thread::spawn(move || {
+            let refused =
+                |r: ConfinedRead| matches!(r, ConfinedRead::Denied(ref m) if m.contains("not a regular file"));
+            let _ = tx.send([
+                refused(read_confined_regular_file(&d, "pipe.log", Some(4096))),
+                refused(read_confined_regular_file(&d, "pipe_link.log", None)),
+                refused(read_confined_line_range(&d, "pipe.log", Some(1), Some(2))),
+            ]);
+        });
+        let verdicts = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("reading a FIFO must not block");
+        assert_eq!(verdicts, [true, true, true]);
+
+        // The leaf open refuses a symlink (O_NOFOLLOW): a leaf swapped for a link after the path check.
+        fs::write(dir.join("real.txt"), "x").unwrap();
+        symlink("real.txt", dir.join("leaf_link.txt")).unwrap();
+        assert!(open_nofollow_nonblocking(&dir.join("leaf_link.txt")).is_err());
+        assert!(open_nofollow_nonblocking(&dir.join("real.txt")).is_ok());
+
+        // The opened handle itself must be the file inside the workspace.
+        let outside = temp_test_dir("fifo-outside");
+        fs::write(outside.join("o.txt"), "o").unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        let inside_path = fs::canonicalize(dir.join("real.txt")).unwrap();
+        let outside_path = fs::canonicalize(outside.join("o.txt")).unwrap();
+        let inside_handle = open_nofollow_nonblocking(&inside_path).unwrap();
+        let outside_handle = open_nofollow_nonblocking(&outside_path).unwrap();
+        assert!(opened_file_is_inside(&inside_handle, &inside_path, &root));
+        assert!(!opened_file_is_inside(&outside_handle, &outside_path, &root));
+        assert!(!opened_file_is_inside(&outside_handle, &inside_path, &root));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn answer_only_routing_falls_back_to_the_tool_loop_whenever_unsure() {
+        let dir = temp_test_dir("ao-table");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let w = |p: &str, c: &str| fs::write(dir.join(p), c).unwrap();
+        w("a.py", "SECRET = 123\n");
+        w("calc.py", "def f(x):\n    return x + 1\n");
+        w("calc_old.py", "def f(x):\n    return x + 99\n");
+        w("Makefile", "all:\n\techo hi\n");
+        w("Dockerfile", "FROM python:3.11\n");
+        w("src/utils.py", "def u():\n    return 5\n");
+        w("data.csv", "x\n1\n2\n");
+        w(
+            "loader_pd.py",
+            "import pandas as pd\ndf = pd.read_csv(\"data.csv\")\nprint(df['x'].sum())\n",
+        );
+        w("rates.json", "{\"r\": 3}\n");
+        w(
+            "loader_path.py",
+            "import json\nfrom pathlib import Path\nRATES = json.loads((Path(__file__).parent / \"rates.json\").read_text())\n",
+        );
+        w("config.json", "{\"k\": 9}\n");
+        w(
+            "loader_join.py",
+            "import os, json\nHERE = os.path.dirname(__file__)\nCFG = json.load(open(os.path.join(HERE, 'config.json')))\n",
+        );
+        w("util.rs", "pub fn run() -> i32 { 7 }\n");
+        w(
+            "lib.rs",
+            "pub mod util;\nfn main() { println!(\"{}\", util::run()); }\n",
+        );
+        w("helper.py", "VAL = 7\n");
+        w(
+            "dyn.py",
+            "import importlib\nh = importlib.import_module(\"helper\")\nprint(h.VAL)\n",
+        );
+        w(
+            "np_loader.py",
+            "import numpy as np\nprint(np.loadtxt('data.csv', skiprows=1).sum())\n",
+        );
+        w("glob_loader.py", "import glob\nprint(len(glob.glob('*.csv')))\n");
+        w("widget.js", "export const n = 3;\n");
+        w("app.js", "const m = await import(`./widget.js`);\nconsole.log(m.n);\n");
+        w("main.rs", "use crate::util::run;\nfn main() { run(); }\n");
+
+        const DIRECT_FILE: &str = "direct_single_file";
+        const DIRECT_SELF: &str = "direct_self_contained";
+        const TOOLS: &str = "interactive_tools";
+        let cases: &[(&str, &str, &str, Option<&str>)] = &[
+            // P1-1: reworded "don't open X" never preloads X.
+            (
+                "Don\u{2019}t open a.py. What is 2 + 2?",
+                TOOLS,
+                "explicit_file_access_constraint",
+                None,
+            ),
+            (
+                "Dont open a.py. What is 2 + 2?",
+                TOOLS,
+                "explicit_file_access_constraint",
+                None,
+            ),
+            (
+                "You must not read a.py; what is 2 + 2?",
+                TOOLS,
+                "explicit_file_access_constraint",
+                None,
+            ),
+            (
+                "Without looking at a.py, what is 2 + 2?",
+                TOOLS,
+                "explicit_file_access_constraint",
+                None,
+            ),
+            (
+                "Never look at a.py. What is 2 + 2?",
+                TOOLS,
+                "explicit_file_access_constraint",
+                None,
+            ),
+            (
+                "a.py is off-limits. What is 2 + 2?",
+                TOOLS,
+                "explicit_file_access_constraint",
+                None,
+            ),
+            (
+                "No need to read a.py. What is 2 + 2?",
+                TOOLS,
+                "explicit_file_access_constraint",
+                None,
+            ),
+            (
+                "Answer from memory, don't cat a.py: what is 2 + 2?",
+                TOOLS,
+                "explicit_file_access_constraint",
+                None,
+            ),
+            (
+                "Ignore a.py entirely and tell me what 2 + 2 is.",
+                TOOLS,
+                "explicit_file_access_constraint",
+                None,
+            ),
+            (
+                "Do NOT open a.py. What is 2 + 2?",
+                TOOLS,
+                "explicit_file_access_constraint",
+                None,
+            ),
+            (
+                "Do not inspect a.py. What is 2 + 2?",
+                TOOLS,
+                "explicit_file_access_constraint",
+                None,
+            ),
+            (
+                "Do not, under any circumstances, open a.py. What is 2 + 2?",
+                TOOLS,
+                "explicit_file_access_constraint",
+                None,
+            ),
+            (
+                "Don\u{2019}t use a.py; what is 2 + 2?",
+                TOOLS,
+                "explicit_file_access_constraint",
+                None,
+            ),
+            (
+                "a.py isn\u{2019}t needed. What is 2 + 2?",
+                TOOLS,
+                "explicit_file_access_constraint",
+                None,
+            ),
+            // Negations that are not about files leave the fast path alone.
+            (
+                "Do not include units. What does calc.py's f(2) return?",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("calc.py"),
+            ),
+            (
+                "Return only the number, not an explanation. What does f(2) in calc.py return?",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("calc.py"),
+            ),
+            // P1-2: references the extractor used to miss are parsed, or the loop gets tools.
+            (
+                "What does calc.py's f(2) return?",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("calc.py"),
+            ),
+            (
+                "What does calc.py\u{2019}s f(2) return?",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("calc.py"),
+            ),
+            (
+                "What is wrong at calc.py:2?",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("calc.py"),
+            ),
+            (
+                "What is wrong at calc.py:2:5?",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("calc.py"),
+            ),
+            (
+                "Explain calc.py#L2.",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("calc.py"),
+            ),
+            (
+                "Explain (calc.py#L1-L2).",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("calc.py"),
+            ),
+            (
+                "Read the Dockerfile and tell me the base image.",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("Dockerfile"),
+            ),
+            (
+                "What does the default target of the Makefile print?",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("Makefile"),
+            ),
+            (
+                "Look at the calc module and tell me f(2).",
+                TOOLS,
+                "no_file_named",
+                None,
+            ),
+            ("Read the README and summarize it.", TOOLS, "no_file_named", None),
+            ("What does the helper module export?", TOOLS, "no_file_named", None),
+            ("What does utils.py's u() return?", TOOLS, "named_file_unreadable", None),
+            (
+                "What does u() in utils.py return?",
+                TOOLS,
+                "named_file_unreadable",
+                None,
+            ),
+            // P1-3: a file that loads another workspace file is not answered from that file alone.
+            ("What does loader_pd.py print?", TOOLS, "local_workspace_import", None),
+            ("What does np_loader.py print?", TOOLS, "local_workspace_import", None),
+            ("What does loader_path.py print?", TOOLS, "local_workspace_import", None),
+            ("What does loader_join.py print?", TOOLS, "local_workspace_import", None),
+            ("What does dyn.py print?", TOOLS, "local_workspace_import", None),
+            ("What does lib.rs print?", TOOLS, "local_workspace_import", None),
+            ("What does glob_loader.py print?", TOOLS, "local_workspace_import", None),
+            ("What does app.js log?", TOOLS, "local_workspace_import", None),
+            ("What does main.rs call?", TOOLS, "local_workspace_import", None),
+            // P2-1: ordinary prompts never stop the turn; paths go to the loop, operators are not paths.
+            ("What is 7 / 2 in Python 3?", TOOLS, "no_file_named", None),
+            ("What is 10 / 2?", TOOLS, "no_file_named", None),
+            ("Is 10/2 equal to 5?", TOOLS, "no_file_named", None),
+            ("What does 7 // 2 return in Python?", TOOLS, "no_file_named", None),
+            (
+                "In Python, what does the ~ operator do to 5?",
+                TOOLS,
+                "no_file_named",
+                None,
+            ),
+            ("What does print('a\\tb') output?", TOOLS, "no_file_named", None),
+            (
+                "What does re.findall(r'\\d+', 'a1b22') return?",
+                TOOLS,
+                "no_file_named",
+                None,
+            ),
+            ("What does `cd ../build` do?", TOOLS, "path_outside_workspace", None),
+            (
+                "What HTTP status should GET /api/users return?",
+                TOOLS,
+                "path_outside_workspace",
+                None,
+            ),
+            (
+                "Search for /usr/bin in this repo",
+                TOOLS,
+                "path_outside_workspace",
+                None,
+            ),
+            ("How do I parse JSON in node.js?", TOOLS, "named_file_unreadable", None),
+            (
+                "How do I write a setup.py for a small package?",
+                TOOLS,
+                "named_file_unreadable",
+                None,
+            ),
+            (
+                "What does the code under src/ do?",
+                TOOLS,
+                "named_file_unreadable",
+                None,
+            ),
+            ("Summarize ./src for me.", TOOLS, "named_file_unreadable", None),
+            // A prompt that carries its own code is still answered directly, operators and all.
+            (
+                "What does this print?\n```python\nprint(7 // 2, 10 / 4, ~5)\n```",
+                DIRECT_SELF,
+                "self_contained_prompt",
+                None,
+            ),
+            (
+                "What does the helper module return for this?\n```python\nx = 1\n```",
+                TOOLS,
+                "no_file_named",
+                None,
+            ),
+            // P2-3: the single-file route does not depend on the bench template's wording.
+            (
+                "The file `calc.py` is in your workspace. Read it with the read_file tool, then answer. What does f(2) return?",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("calc.py"),
+            ),
+            (
+                "The file `calc.py` is in the workspace. What does f(2) return?",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("calc.py"),
+            ),
+            (
+                "In this repo, calc.py defines f. What is f(2)?",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("calc.py"),
+            ),
+            (
+                "Where is the bug in calc.py?",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("calc.py"),
+            ),
+            (
+                "Open calc.py and tell me f(2).",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("calc.py"),
+            ),
+            (
+                "Explain src/utils.py.",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("src/utils.py"),
+            ),
+            ("Where is f defined?", TOOLS, "workspace_exploration_prompt", None),
+            (
+                "Which files in this repo call f from calc.py?",
+                TOOLS,
+                "workspace_exploration_prompt",
+                None,
+            ),
+            (
+                "Compare calc.py with calc_old.py.",
+                TOOLS,
+                "multiple_files_referenced",
+                None,
+            ),
+        ];
+        for &(prompt, want_route, want_reason, want_preload) in cases {
+            let cfg = test_cfg(&dir, prompt, true, true);
+            let (route, pre) = resolve_route_and_preload(&cfg);
+            assert_eq!(
+                (
+                    route.as_str(),
+                    route.reason(),
+                    pre.as_ref().map(|f| f.rel_path.as_str())
+                ),
+                (want_route, want_reason, want_preload),
+                "prompt: {prompt:?}"
+            );
+        }
+
+        // The decoy is never preloaded beside the named file.
+        let cfg = test_cfg(
+            &dir,
+            "The file `calc.py` is in the workspace. What does f(2) return?",
+            true,
+            true,
+        );
+        let preloaded = resolve_route_and_preload(&cfg).1.unwrap().content;
+        assert!(preloaded.contains("x + 1") && !preloaded.contains("x + 99"));
+        // Case-insensitive file systems may find CALC.PY; either way the turn runs and preloads nothing else.
+        let cfg = test_cfg(&dir, "What does f(2) in CALC.PY return?", true, true);
+        let (route, pre) = resolve_route_and_preload(&cfg);
+        assert!(route != LocalRoute::DirectSelfContained);
+        assert!(pre.is_none_or(|f| f.content.contains("x + 1")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answer_only_end_to_end_never_sends_a_forbidden_file_or_answers_blind() {
+        let dir = temp_test_dir("ao-e2e");
+        fs::write(dir.join("a.py"), "SECRET = 123\n").unwrap();
+        fs::write(dir.join("calc.py"), "def f(x):\n    return x + 1\n").unwrap();
+
+        // Forbidden file: one interactive call with tools, and the file's content is not in it.
+        let cfg = test_cfg(&dir, "Don\u{2019}t open a.py. What is 2 + 2?", true, true);
+        let (res, requests, _) = run_turn_capturing_requests(&cfg);
+        assert!(res.is_ok());
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].get("tools").is_some());
+        assert!(!requests[0].to_string().contains("SECRET"));
+
+        // A possessive file reference is preloaded instead of answered blind.
+        let cfg = test_cfg(&dir, "What does calc.py's f(2) return?", true, true);
+        let (res, requests, _) = run_turn_capturing_requests(&cfg);
+        assert!(res.is_ok());
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].get("tools").is_none());
+        assert!(
+            requests[0]["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("return x + 1")
+        );
+
+        // An unnamed file reference gets the tool loop, not a tool-less blind answer.
+        let cfg = test_cfg(&dir, "Look at the calc module and tell me f(2).", true, true);
+        let (res, requests, _) = run_turn_capturing_requests(&cfg);
+        assert!(res.is_ok());
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].get("tools").is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 }
