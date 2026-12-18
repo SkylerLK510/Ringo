@@ -250,10 +250,10 @@ pub const EDIT_TX_SAFETY_PERCENT: u64 = 85;
 
 /// Edit-transaction-aware wrapper around `decide()`: when `open_edit_tx` is true (the agent edited
 /// files without yet running a verifying test/build command), defers an adaptive `Fresh` verdict
-/// unless `fills` exceeds `EDIT_TX_SAFETY_PERCENT` (85%) of `window`.
+/// while the cache is warm, unless `fills` exceeds `EDIT_TX_SAFETY_PERCENT` (85%) of `window`.
 pub fn decide_with_edit_tx(s: &Signals, fallback_threshold: u64, window: u64, open_edit_tx: bool) -> Verdict {
     let verdict = decide(s, fallback_threshold);
-    if open_edit_tx && verdict.action == Action::Fresh {
+    if open_edit_tx && !s.cold() && verdict.action == Action::Fresh {
         let ceiling = if window > 0 {
             window.saturating_mul(EDIT_TX_SAFETY_PERCENT) / 100
         } else {
@@ -949,6 +949,27 @@ mod tests {
         let deferred = decide_with_edit_tx(&s, 160_000, 200_000, true);
         assert_eq!(deferred.action, Action::Resume);
         assert!(deferred.reason.contains("open edit transaction"));
+        // Expired cache: retaining the full edit history would pay uncached rates.
+        let cold = Signals {
+            idle_s: Some(s.ttl_s + 1),
+            ..s
+        };
+        let fresh = decide_with_edit_tx(&cold, 160_000, 200_000, true);
+        assert_eq!(fresh.action, Action::Fresh);
+        assert_eq!(fresh.saving, decide(&cold, 160_000).saving);
+        assert_eq!(
+            decide_with_edit_tx(
+                &Signals {
+                    previous_ended_badly: true,
+                    ..cold
+                },
+                160_000,
+                200_000,
+                true
+            )
+            .action,
+            Action::Resume
+        );
         // Above 85% safety ceiling (175k >= 170k), yields to Fresh.
         let over = Signals { fills: 175_000, ..s };
         assert_eq!(decide_with_edit_tx(&over, 160_000, 200_000, true).action, Action::Fresh);

@@ -205,12 +205,24 @@ impl Session {
     /// size. Ringo's own code writes the record from what it kept of each turn: no model call, and never a summary of
     /// a summary. The record uncut goes in the job's folder.
     /// The third value is the bytes of Ringo's record (anchor included) inside the text, for the assembly report.
+    #[cfg(test)]
     pub(super) fn handoff(
         &mut self,
         id: usize,
         agent: Agent,
         resume: &mut Option<String>,
         prompt: &str,
+    ) -> Option<(String, String, usize)> {
+        self.handoff_from(id, agent, resume, prompt, Some(prompt))
+    }
+
+    pub(super) fn handoff_from(
+        &mut self,
+        id: usize,
+        agent: Agent,
+        resume: &mut Option<String>,
+        prompt: &str,
+        owner_input: Option<&str>,
     ) -> Option<(String, String, usize)> {
         let fills = self.context.get(&agent).copied().unwrap_or(0);
         let threshold = self.static_threshold(agent);
@@ -225,12 +237,12 @@ impl Session {
         // The owner's own words go into the session's state ledger (Guardrails G1/G2). A turn another agent asked for
         // (`take_asks`) carries that agent's words, which may neither add an owner rule nor take one back.
         let mut state_ledger = crate::state_ledger::StateLedger::load(&self.dir);
-        if !self.relaying {
+        if let Some(owner) = owner_input {
             let before = (
                 state_ledger.active_constraints().len(),
                 state_ledger.superseded_constraints().len(),
             );
-            let _ = state_ledger.record_user_turn(id as u32, prompt);
+            let _ = state_ledger.record_user_turn(id as u32, owner);
             let after = (
                 state_ledger.active_constraints().len(),
                 state_ledger.superseded_constraints().len(),
