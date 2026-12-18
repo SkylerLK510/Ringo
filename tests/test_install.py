@@ -87,6 +87,21 @@ class InstallScriptTest(unittest.TestCase):
         (self.dest / "ringo").write_text("tampered\n")
         self.assert_installed(self.install())
 
+    def test_cached_binary_must_match_the_archive_even_if_its_receipt_matches(self):
+        self.assert_installed(self.install())
+        modified = b"#!/bin/sh\necho modified\n"
+        (self.dest / "ringo").write_bytes(modified)
+        receipt_path = self.dest / ".prebuilt.json"
+        receipt = json.loads(receipt_path.read_text())
+        receipt["binary_sha256"] = hashlib.sha256(modified).hexdigest()
+        receipt_path.write_text(json.dumps(receipt))
+        self.assert_installed(self.install())
+
+    def test_an_install_with_modified_nested_runtime_is_repaired(self):
+        self.assert_installed(self.install())
+        (self.dest / "src" / "backend.py").write_text("# changed backend\n")
+        self.assert_installed(self.install())
+
     def test_an_install_with_missing_nested_runtime_is_repaired(self):
         self.assert_installed(self.install())
         (self.dest / "src" / "backend.py").unlink()

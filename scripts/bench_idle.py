@@ -564,6 +564,11 @@ def _inclusive_delta(
     return max(0.0, total)
 
 
+def _root_instance(snap: dict) -> str | None:
+    """The root's process-instance key in a snapshot: the same `procs` key the accounting tracks it by."""
+    return next((key for key, row in snap.get("procs", {}).items() if row.get("pid") == snap["pid"]), None)
+
+
 def accumulate_tree_deltas(start_snap: dict, samples: list[dict]) -> dict:
     """Accumulate CPU and wakeup deltas across a process tree without losing exited children.
 
@@ -674,6 +679,7 @@ def run_benchmark(
     start_snap = snapshot_process_tree(pid)
     if start_snap is None:
         raise RuntimeError(f"Process {pid} exited before measurement started.")
+    root_instance = _root_instance(start_snap)
     t_start = time.monotonic()
 
     samples: list[dict] = []
@@ -687,7 +693,7 @@ def run_benchmark(
             break
         time.sleep(min(interval, max(0.05, deadline - now)))
         snap = snapshot_process_tree(pid)
-        if snap is None:
+        if snap is None or _root_instance(snap) != root_instance:  # a reused root PID is another process
             raise RuntimeError(f"Process {pid} exited during measurement.")
         samples.append(snap)
         if measure_gpu:

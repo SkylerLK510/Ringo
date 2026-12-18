@@ -21,6 +21,17 @@ _spec.loader.exec_module(bench_idle)
 
 
 class BenchIdleAccountingTests(unittest.TestCase):
+    def test_benchmark_rejects_a_reused_root_pid(self) -> None:
+        start = {"pid": 100, "procs": {"100:1": {"pid": 100, "ppid": None}}}
+        reused = {"pid": 100, "procs": {"100:2": {"pid": 100, "ppid": None}}}
+        with (
+            mock.patch.object(bench_idle, "snapshot_process_tree", side_effect=[start, reused]),
+            mock.patch.object(bench_idle, "sample_host_context"),
+            mock.patch.object(time, "sleep"),
+            self.assertRaisesRegex(RuntimeError, "Process 100 exited during measurement"),
+        ):
+            bench_idle.run_benchmark(pid=100, warmup=0, duration=1, interval=0.1, measure_gpu=False)
+
     def test_synthetic_exiting_child_does_not_erase_cpu_or_wakeups(self) -> None:
         # Root starts at 0.10s CPU; busy child starts at 0.50s, burns 0.40s more, then exits before end_snap.
         # Old naive differencing (end_tree - start_tree) gave (0.12 - 0.60) -> clamped to 0.0!
