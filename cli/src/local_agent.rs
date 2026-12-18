@@ -12,6 +12,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_LOCAL_HOST: &str = "127.0.0.1";
@@ -478,6 +479,7 @@ pub fn run_worker_with(
     let mut total_cached: u64 = 0;
     let mut total_out: u64 = 0;
     let mut last_context: u64 = 0;
+    let mut usage_known = true;
     let mut final_reply = String::new();
     let mut nudged_unknown_tool = false;
 
@@ -499,16 +501,19 @@ pub fn run_worker_with(
         let resp = post_json(&body)?;
         let call_ms = call_t0.elapsed().as_millis() as u64;
         let usage = &resp["usage"];
-        let has_usage = usage["prompt_tokens"].is_u64() || usage["completion_tokens"].is_u64();
+        let has_usage = usage["prompt_tokens"].is_u64() && usage["completion_tokens"].is_u64();
         let prompt_tokens = usage["prompt_tokens"].as_u64().unwrap_or(0);
         let cached_tokens = usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
         let completion_tokens = usage["completion_tokens"].as_u64().unwrap_or(0);
         let reasoning_tokens = usage["completion_tokens_details"]["reasoning_tokens"].as_u64();
 
         let uncached_in = prompt_tokens.saturating_sub(cached_tokens);
-        total_in = total_in.saturating_add(uncached_in);
-        total_cached = total_cached.saturating_add(cached_tokens);
-        total_out = total_out.saturating_add(completion_tokens);
+        usage_known &= has_usage;
+        if has_usage {
+            total_in = total_in.saturating_add(uncached_in);
+            total_cached = total_cached.saturating_add(cached_tokens);
+            total_out = total_out.saturating_add(completion_tokens);
+        }
         last_context = prompt_tokens;
 
         let model_span = chain
@@ -546,7 +551,8 @@ pub fn run_worker_with(
                 "type": "call",
                 "input_tokens": uncached_in,
                 "cached_tokens": cached_tokens,
-                "output_tokens": completion_tokens
+                "output_tokens": completion_tokens,
+                "usage_known": has_usage
             }),
         );
 
@@ -659,7 +665,7 @@ pub fn run_worker_with(
             context: last_context,
             reasoning: None,
             is_rollup: true,
-            usage_known: Some(true),
+            usage_known: Some(usage_known),
         }),
     );
 
@@ -683,7 +689,8 @@ pub fn run_worker_with(
             "cache_write": 0,
             "cache_read": total_cached,
             "output_tokens": total_out,
-            "context": last_context
+            "context": last_context,
+            "usage_known": usage_known
         }),
     );
     Ok(())
@@ -747,6 +754,20 @@ fn resolve_route_and_preload(cfg: &LocalWorkerConfig) -> (LocalRoute, Option<Pre
         return (initial, None);
     };
 
+    // A name that labels an adjacent fenced block (`Here is `pricing.py`:` then a fence) is pasted input, even when
+    // a file of that name exists: the disk copy is not read. Without tools the pasted code must be all the answer
+    // needs, so a prompt that also points at the workspace runs on the tool loop.
+    if is_inline_code_label(&cfg.prompt, &rel_path) {
+        let route = if is_clearly_self_contained(&cfg.prompt) {
+            LocalRoute::DirectSelfContained
+        } else {
+            LocalRoute::InteractiveTools {
+                reason: "inline_code_with_workspace_cue",
+            }
+        };
+        return (route, None);
+    }
+
     let budget = read_inline_budget(cfg.window);
     match read_confined_regular_file(&cfg.cwd, &rel_path, Some(budget)) {
         ConfinedRead::Ok { full, content } => {
@@ -775,14 +796,6 @@ fn resolve_route_and_preload(cfg: &LocalWorkerConfig) -> (LocalRoute, Option<Pre
             },
             None,
         ),
-        // A missing filename is inline code only when it literally labels an adjacent fenced code block (e.g.
-        // `pricing.py:\n```python`), the prompt does not ask to read/open it from disk, and the rest of the
-        // prompt is self-contained.
-        ConfinedRead::NotFound(_)
-            if is_inline_code_label(&cfg.prompt, &rel_path) && is_clearly_self_contained(&cfg.prompt) =>
-        {
-            (LocalRoute::DirectSelfContained, None)
-        }
         ConfinedRead::NotFound(_) | ConfinedRead::Denied(_) | ConfinedRead::Failed(_) => (
             LocalRoute::InteractiveTools {
                 reason: "named_file_unreadable",
@@ -792,22 +805,58 @@ fn resolve_route_and_preload(cfg: &LocalWorkerConfig) -> (LocalRoute, Option<Pre
     }
 }
 
+/// Ignore fenced data when interpreting the owner's file-access instructions.
+fn prompt_prose(prompt: &str) -> String {
+    let mut fence = None;
+    let mut prose = String::new();
+    for line in prompt.lines() {
+        if let Some(marker) = ["```", "~~~"]
+            .into_iter()
+            .find(|marker| line.trim_start().starts_with(marker))
+        {
+            if fence == Some(marker) {
+                fence = None;
+            } else if fence.is_none() {
+                fence = Some(marker);
+            }
+        } else if fence.is_none() {
+            prose.push_str(line);
+        }
+        prose.push('\n');
+    }
+    prose
+}
+
 fn is_inline_code_label(prompt: &str, rel_path: &str) -> bool {
-    if !prompt.contains("```") {
+    if is_escape_token(rel_path) {
         return false;
     }
-    let lower = prompt.to_ascii_lowercase();
-    let rel_lower = rel_path.to_ascii_lowercase();
-    for verb in ["read ", "open ", "load ", "inspect ", "cat "] {
-        if lower.contains(&format!("{verb}{rel_lower}")) || lower.contains(&format!("{verb}`{rel_lower}`")) {
-            return false;
-        }
-    }
     let lines: Vec<&str> = prompt.lines().collect();
-    for pair in lines.windows(2) {
-        let label = pair[0].trim().trim_end_matches(':').trim_matches(['`', '"', '\'']);
-        if label.eq_ignore_ascii_case(rel_path) && pair[1].trim_start().starts_with("```") {
-            return true;
+    for (idx, pair) in lines.windows(2).enumerate() {
+        let heading = pair[0].trim().trim_end_matches(':').trim_end();
+        let label = heading
+            .strip_prefix("Here is ")
+            .or_else(|| heading.strip_prefix("here is "))
+            .unwrap_or(heading)
+            .trim_matches(['`', '"', '\'']);
+        if label == rel_path
+            && ["```", "~~~"]
+                .iter()
+                .any(|marker| pair[1].trim_start().starts_with(marker))
+        {
+            // A standalone fence label is inline input. Another mention before the label can
+            // request the disk file explicitly, even if supplied code follows as an example.
+            let prose = prompt_prose(prompt);
+            return !lines[..idx].iter().any(|line| line.contains(rel_path))
+                && !prose.lines().skip(idx + 1).any(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower.contains("from disk")
+                        || lower.contains("on disk")
+                        || (line.contains(rel_path)
+                            && lower
+                                .split_whitespace()
+                                .any(|word| matches!(word, "read" | "open" | "inspect" | "load")))
+                });
         }
     }
     false
@@ -825,6 +874,154 @@ fn normalize_prompt_text(prompt: &str) -> String {
         })
         .collect::<String>()
         .to_lowercase()
+}
+
+/// An owner instruction not to read files, recognised precisely enough to enforce on the model's own `read_file`
+/// calls (see `restricted_file_paths`). Routing uses the broader `has_negative_file_access_instruction` as well.
+static NEGATIVE_FILE_ACCESS: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?-u:\b)(?:(?:do\s+not|don['’]?t|never|not\s+to|must\s+not|mustn['’]?t|should\s+not|shouldn['’]?t|no\s+need\s+to)(?:\s*,[^,.;!?\n]{1,40},)?\s+(?:ever\s+|even\s+)?(?:open|read|inspect|access|load|touch|look\s+at|cat|view|peek\s+at)|(?:without|avoid|skip|not)\s+(?:opening|reading|inspecting|accessing|loading|touching|looking\s+at|viewing)|no\s+(?:workspace\s+)?file\s+access)(?-u:\b)",
+    )
+    .expect("valid file access pattern")
+});
+
+/// Instructions that exclude the files named after them ("ignore a.py", "stay away from a.py"). Unlike
+/// `NEGATIVE_FILE_ACCESS` they never forbid every read when no file is named ("ignore the last answer").
+static NAMED_FILE_EXCLUSION_BEFORE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?-u:\b)(?:ignore|disregard|stay\s+away\s+from|keep\s+away\s+from|hands\s+off|(?:do\s+not|don['’]?t|never)\s+use)(?-u:\b)",
+    )
+        .expect("valid exclusion pattern")
+});
+
+/// Declarations that exclude the files named before them ("a.py is off-limits", "a.py isn't needed").
+static NAMED_FILE_EXCLUSION_AFTER: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?-u:\b)(?:(?:is|are)\s+(?:off[\s-]?limits?|forbidden|prohibited|not\s+needed|irrelevant)|(?:isn|aren)['’]?t\s+needed)(?-u:\b)",
+    )
+    .expect("valid exclusion pattern")
+});
+
+static PROMPT_CLAUSE_END: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"[.!?](?:\s|$)|[\r\n;]|(?-u:\b)(?:but|instead|then)(?-u:\b)|(?:,|(?-u:\b)and(?-u:\b))\s*(?:read|open|inspect|load)(?-u:\b)").expect("valid clause boundary")
+});
+
+#[derive(Default)]
+struct ReadRestrictions {
+    denied: Vec<String>,
+    // Each blanket prohibition is independent. A file must satisfy all exceptions.
+    exceptions: Vec<Vec<String>>,
+}
+
+/// The rest of the clause that starts at byte `at` of `prompt` (`lower` is its ASCII-lowercased copy). A boundary
+/// inside a quoted path does not end the clause.
+fn clause_after<'a>(prompt: &'a str, lower: &str, at: usize) -> &'a str {
+    let after = &prompt[at..];
+    PROMPT_CLAUSE_END
+        .find_iter(&lower[at..])
+        .find(|end| {
+            !PROMPT_PATH_TOKEN.find_iter(after).any(|token| {
+                token.start() < end.start() && end.start() < token.end() && token.as_str().starts_with(['`', '"', '\''])
+            })
+        })
+        .map_or(after, |end| &after[..end.start()])
+}
+
+fn restricted_file_paths(prompt: &str, cwd: &Path) -> ReadRestrictions {
+    let mut rules = ReadRestrictions::default();
+    let prompt = prompt_prose(prompt);
+    let lower = prompt.to_ascii_lowercase();
+    for instruction in NEGATIVE_FILE_ACCESS.find_iter(&lower) {
+        let clause = clause_after(&prompt, &lower, instruction.end());
+        let lc = clause.to_ascii_lowercase();
+        // "Don't read too much into it" is not about files.
+        let rest = lc.trim_start();
+        if rest.starts_with("too much") || rest.starts_with("into ") || rest.starts_with("between the lines") {
+            continue;
+        }
+        if let Some((general, allowed)) = lc.split_once("except ") {
+            if matches!(
+                general.trim().trim_end_matches(','),
+                "any file" | "any files" | "files" | "anything" | "any other files" | "any other file" | ""
+            ) {
+                let exception = &clause[clause.len() - allowed.len()..];
+                rules.exceptions.push(extract_prompt_file_paths(exception, cwd, true));
+            } else {
+                rules.exceptions.push(Vec::new());
+            }
+            continue;
+        }
+        let named = extract_prompt_file_paths(clause, cwd, true);
+        if named.is_empty() {
+            rules.exceptions.push(Vec::new());
+        }
+        rules.denied.extend(named);
+    }
+    for exclusion in NAMED_FILE_EXCLUSION_BEFORE.find_iter(&lower) {
+        let clause = clause_after(&prompt, &lower, exclusion.end());
+        rules.denied.extend(extract_prompt_file_paths(clause, cwd, false));
+    }
+    for exclusion in NAMED_FILE_EXCLUSION_AFTER.find_iter(&lower) {
+        let start = PROMPT_CLAUSE_END
+            .find_iter(&lower[..exclusion.start()])
+            .last()
+            .map_or(0, |end| end.end());
+        rules
+            .denied
+            .extend(extract_prompt_file_paths(&prompt[start..exclusion.start()], cwd, false));
+    }
+    rules
+}
+
+fn restricted_read(cfg: &LocalWorkerConfig, rel: &str) -> bool {
+    if !cfg.answer_only
+        || !cfg.raw_user_prompt
+        || cfg.resume.is_some()
+        || cfg.compact_handoff
+        || cfg.allow_writes
+        || cfg.allow_commands
+        || has_hostile_handoff_marker(&cfg.prompt)
+    {
+        return false;
+    }
+    let rules = restricted_file_paths(&cfg.prompt, &cfg.cwd);
+    let normalize = |path: &str| -> PathBuf {
+        Path::new(path.trim())
+            .components()
+            .filter(|part| !matches!(part, std::path::Component::CurDir))
+            .collect()
+    };
+    let requested = normalize(rel);
+    let requested_case = requested.to_string_lossy().to_ascii_lowercase();
+    rules
+        .exceptions
+        .iter()
+        .any(|allowed| !allowed.iter().any(|path| normalize(path) == requested))
+        || rules.denied.iter().any(|path| {
+            let denied = normalize(path);
+            let denied_case = denied.to_string_lossy().to_ascii_lowercase();
+            requested.starts_with(&denied)
+                || Path::new(&requested_case).starts_with(&denied_case)
+                || same_workspace_file(&cfg.cwd, &requested, &denied)
+        })
+}
+
+#[cfg(unix)]
+fn same_workspace_file(cwd: &Path, first: &Path, second: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+    let identity = |path: &Path| {
+        if !path.components().all(|part| matches!(part, Component::Normal(_))) {
+            return None;
+        }
+        fs::metadata(cwd.join(path)).ok().map(|meta| (meta.dev(), meta.ino()))
+    };
+    identity(first).is_some_and(|id| identity(second) == Some(id))
+}
+
+#[cfg(not(unix))]
+fn same_workspace_file(_cwd: &Path, _first: &Path, _second: &Path) -> bool {
+    false
 }
 
 /// Whether the prompt tells the model to stay away from a file ("don't open a.py", "you must not read a.py",
@@ -926,13 +1123,15 @@ fn select_route(cfg: &LocalWorkerConfig) -> LocalRoute {
             reason: "handoff_or_evidence_marker",
         };
     }
-    if has_negative_file_access_instruction(&cfg.prompt) {
+    // Instructions are read from the prose; a fenced sample that happens to say "do not read" is data.
+    let prose = prompt_prose(&cfg.prompt);
+    if has_negative_file_access_instruction(&prose) || NEGATIVE_FILE_ACCESS.is_match(&prose.to_ascii_lowercase()) {
         return LocalRoute::InteractiveTools {
             reason: "explicit_file_access_constraint",
         };
     }
 
-    let candidates = extract_prompt_file_paths(&cfg.prompt, &cfg.cwd);
+    let candidates = extract_prompt_file_paths(&cfg.prompt, &cfg.cwd, false);
     // A path outside the workspace is the interactive `read_file`'s to deny, as on main; the router never stops
     // the turn itself.
     if candidates.iter().any(|c| is_escape_token(c)) {
@@ -940,7 +1139,7 @@ fn select_route(cfg: &LocalWorkerConfig) -> LocalRoute {
             reason: "path_outside_workspace",
         };
     }
-    if is_workspace_exploration_prompt(&cfg.prompt) {
+    if is_workspace_exploration_prompt(&prose) {
         return LocalRoute::InteractiveTools {
             reason: "workspace_exploration_prompt",
         };
@@ -948,6 +1147,11 @@ fn select_route(cfg: &LocalWorkerConfig) -> LocalRoute {
     if candidates.len() > 1 {
         return LocalRoute::InteractiveTools {
             reason: "multiple_files_referenced",
+        };
+    }
+    if fenced_code_names_workspace_path(&cfg.prompt, &cfg.cwd, &candidates) {
+        return LocalRoute::InteractiveTools {
+            reason: "fenced_code_names_workspace_file",
         };
     }
     if let Some(rel_path) = candidates.into_iter().next() {
@@ -974,21 +1178,63 @@ fn is_clearly_self_contained(prompt: &str) -> bool {
         ))
         .expect("workspace cue pattern compiles")
     });
-    let mut outside = String::new();
-    let mut in_fence = false;
-    let mut saw_fence = false;
+    let saw_fence = prompt.lines().any(|line| {
+        ["```", "~~~"]
+            .iter()
+            .any(|marker| line.trim_start().starts_with(marker))
+    });
+    saw_fence && !cue.is_match(&normalize_prompt_text(&prompt_prose(prompt)))
+}
+
+/// Whether pasted code in a fenced block names a file or directory that exists in the workspace (`cat other.py`,
+/// `open('data.csv')`, `import helper`). Pasted code is not a request to read from disk, so such a file is never
+/// preloaded; but its content may matter, so the turn is not answered without tools either.
+fn fenced_code_names_workspace_path(prompt: &str, cwd: &Path, named: &[String]) -> bool {
+    const TRIM: [char; 20] = [
+        '`', '"', '\'', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', ':', '!', '?', '\u{2018}', '\u{2019}',
+        '\u{201C}', '\u{201D}',
+    ];
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    let mut fence: Option<(&str, String, String)> = None;
     for line in prompt.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            saw_fence = true;
-            continue;
-        }
-        if !in_fence {
-            outside.push_str(line);
-            outside.push('\n');
+        let trimmed = line.trim_start();
+        let marker = ["```", "~~~"].into_iter().find(|marker| trimmed.starts_with(marker));
+        match (&mut fence, marker) {
+            (None, Some(marker)) => {
+                let lang = trimmed[marker.len()..].trim().to_ascii_lowercase();
+                fence = Some((marker, lang, String::new()));
+            }
+            (Some((open, _, _)), Some(marker)) if *open == marker => {
+                blocks.extend(fence.take().map(|(_, lang, code)| (lang, code)));
+            }
+            (Some((_, _, code)), _) => {
+                code.push_str(line);
+                code.push('\n');
+            }
+            (None, None) => {}
         }
     }
-    saw_fence && !cue.is_match(&normalize_prompt_text(&outside))
+    blocks.extend(fence.map(|(_, lang, code)| (lang, code)));
+    blocks.iter().any(|(lang, code)| {
+        let ext = match lang.split_whitespace().next().unwrap_or("") {
+            "python" | "python3" | "py" => "py",
+            "rust" | "rs" => "rs",
+            "js" | "javascript" | "jsx" | "mjs" | "cjs" | "ts" | "typescript" | "tsx" => "js",
+            "c" | "h" | "cpp" | "c++" | "cc" | "hpp" => "c",
+            _ => "txt",
+        };
+        has_local_workspace_import(cwd, &format!(".ringo-pasted-code.{ext}"), code)
+            || code.split_whitespace().any(|raw| {
+                let tok = raw.trim_matches(TRIM).trim_end_matches('.');
+                let tok = tok.strip_prefix("./").unwrap_or(tok);
+                !tok.is_empty()
+                    && !is_escape_token(tok)
+                    && !tok.starts_with(['/', '~', '\\', '-'])
+                    && !tok.contains("..")
+                    && !named.iter().any(|n| n == tok)
+                    && fs::symlink_metadata(cwd.join(tok)).is_ok()
+            })
+    })
 }
 
 fn has_hostile_handoff_marker(prompt: &str) -> bool {
@@ -1043,6 +1289,15 @@ fn is_workspace_exploration_prompt(prompt: &str) -> bool {
         "list files",
         "list all files",
         "list the files",
+        "scan the ",
+        "browse the ",
+        "look through ",
+        "look for ",
+        "locate ",
+        "find callers",
+        "trace how ",
+        "show me the tree",
+        "what files ",
         "which file",
         "what file",
         "find where",
@@ -1130,7 +1385,13 @@ fn strip_file_reference_suffix(tok: &str) -> &str {
     tok
 }
 
-fn extract_prompt_file_paths(prompt: &str, cwd: &Path) -> Vec<String> {
+static PROMPT_PATH_TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    // Treat an explicitly quoted path as one token even when it contains spaces.
+    regex::Regex::new(r#"\x60[^\x60\r\n]+\x60|"[^"\r\n]+"|'[^'\r\n]+'|[^\s\x60"']+(?:'[^\s\x60"']+)*"#)
+        .expect("valid path token pattern")
+});
+
+fn extract_prompt_file_paths(prompt: &str, cwd: &Path, file_clause: bool) -> Vec<String> {
     const OPENERS: [char; 11] = [
         '`', '"', '\'', '(', '[', '{', '<', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
     ];
@@ -1138,43 +1399,94 @@ fn extract_prompt_file_paths(prompt: &str, cwd: &Path) -> Vec<String> {
         '`', '"', '\'', ')', ']', '}', '>', ',', ';', ':', '!', '?', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
     ];
     let mut out = Vec::new();
-    let mut in_fence = false;
+    let mut fence = None;
     for line in prompt.lines() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
+        if let Some(marker) = ["```", "~~~"].into_iter().find(|marker| trimmed.starts_with(marker)) {
+            if fence == Some(marker) {
+                fence = None;
+            } else if fence.is_none() {
+                fence = Some(marker);
+            }
             continue;
         }
-        for raw_tok in line.split_whitespace() {
-            let mut tok = raw_tok.trim_start_matches(OPENERS);
-            loop {
-                let next = tok.trim_end_matches(CLOSERS);
-                let next = if next.ends_with('.') && !next.ends_with("/..") && next != ".." {
-                    &next[..next.len() - 1]
-                } else {
-                    next
-                };
-                let next = strip_file_reference_suffix(next);
-                if next.len() == tok.len() {
-                    break;
+        if fence.is_some() {
+            continue;
+        }
+        // A file named right after an access verb ("read setup", "open bootstrap") or quoted (`rate plan.py`) is
+        // taken as a path even without a known extension.
+        let mut file_verb = file_clause;
+        // A quoted span with spaces is one path only when that path exists (`rate plan.py`); otherwise it is
+        // prose or code (`cd ../build`) and its words are checked one by one.
+        let mut tokens: Vec<(&str, bool)> = Vec::new();
+        for token in PROMPT_PATH_TOKEN.find_iter(line) {
+            let raw_tok = token.as_str();
+            let quoted = raw_tok.starts_with(['`', '"', '\'']) && raw_tok.ends_with(&raw_tok[..1]);
+            let inner = if quoted {
+                raw_tok[1..raw_tok.len() - 1].trim()
+            } else {
+                raw_tok
+            };
+            let spaced_path = !inner.starts_with(['/', '~', '\\'])
+                && !inner.contains("..")
+                && fs::symlink_metadata(cwd.join(inner)).is_ok();
+            if quoted && inner.contains(char::is_whitespace) && !spaced_path {
+                tokens.extend(inner.split_whitespace().map(|word| (word, false)));
+            } else {
+                tokens.push((raw_tok, quoted));
+            }
+        }
+        for (raw_tok, quoted) in tokens {
+            let mut tok = if quoted {
+                strip_file_reference_suffix(raw_tok[1..raw_tok.len() - 1].trim())
+            } else {
+                raw_tok.trim_start_matches(OPENERS)
+            };
+            if !quoted {
+                loop {
+                    let next = tok.trim_end_matches(CLOSERS);
+                    let next = if next.ends_with('.') && !next.ends_with("/..") && next != ".." {
+                        &next[..next.len() - 1]
+                    } else {
+                        next
+                    };
+                    let next = strip_file_reference_suffix(next);
+                    if next.len() == tok.len() {
+                        break;
+                    }
+                    tok = next;
                 }
-                tok = next;
             }
             if tok.is_empty() || tok.starts_with('-') || tok.contains("://") {
                 continue;
             }
+            let explicit_path = file_clause || file_verb || quoted;
+            file_verb = matches!(
+                tok.to_ascii_lowercase().as_str(),
+                "read" | "open" | "inspect" | "load" | "cat"
+            );
             let is_escape = is_escape_token(tok);
             let is_dot_rel = tok.starts_with("./") && tok.len() > 2;
             let has_known_ext = tok
                 .rsplit_once('.')
                 .map(|(stem, ext)| {
                     let base = stem.rsplit('/').next().unwrap_or(stem);
-                    !base.is_empty()
+                    // Unquoted names keep to plain file-name characters; a quoted path may hold spaces.
+                    let plain_name = if quoted {
+                        (!base.is_empty() || stem.is_empty()) && !base.chars().any(|c| matches!(c, ':' | '=' | '@'))
+                    } else {
+                        !base.is_empty()
+                            && base
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    };
+                    plain_name
                         && !base.chars().all(|c| c.is_ascii_digit() || c == '.')
-                        && base
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-                        && KNOWN_FILE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+                        && (KNOWN_FILE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+                            || explicit_path
+                                && !ext.is_empty()
+                                && ext.chars().all(char::is_alphanumeric)
+                                && !tok.chars().all(|c| c.is_ascii_digit() || c == '.'))
                 })
                 .unwrap_or(false);
             // Only a relative token can name something in the workspace; `/` or `~` alone is an operator.
@@ -1185,18 +1497,21 @@ fn extract_prompt_file_paths(prompt: &str, cwd: &Path) -> Vec<String> {
             let extensionless_file =
                 exists_in_cwd && KNOWN_EXTENSIONLESS_FILES.contains(&base.to_ascii_lowercase().as_str());
             let other_named_file = exists_in_cwd && base.contains('.') && in_cwd.is_file();
+            let existing_basename = relative
+                && !tok.contains('/')
+                && (explicit_path || tok.chars().any(char::is_uppercase))
+                && fs::symlink_metadata(&in_cwd).is_ok_and(|meta| file_clause || !meta.is_dir());
+            let explicit_nested = explicit_path && tok.contains('/') && Path::new(tok).components().count() > 1;
 
-            let accept = if in_fence {
-                exists_in_cwd
-            } else {
-                is_escape
-                    || is_dot_rel
-                    || has_known_ext
-                    || extensionless_file
-                    || other_named_file
-                    || (tok.contains('/') && exists_in_cwd)
-            };
-            if !accept {
+            if !(is_escape
+                || is_dot_rel
+                || has_known_ext
+                || extensionless_file
+                || other_named_file
+                || existing_basename
+                || explicit_nested
+                || (tok.contains('/') && exists_in_cwd))
+            {
                 continue;
             }
             let norm = tok.strip_prefix("./").unwrap_or(tok).to_string();
@@ -1240,71 +1555,31 @@ fn open_confined_regular_file(cwd: &Path, rel: &str) -> Result<(PathBuf, fs::Fil
     if !real.starts_with(&root) {
         return Err(ConfinedRead::Denied(format!("'{rel}' leads outside the workspace")));
     }
-    let file = match open_nofollow_nonblocking(&real) {
-        Ok(f) => f,
-        Err(e) => {
-            #[cfg(unix)]
-            if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::EMLINK)) {
-                return Err(ConfinedRead::Denied(format!(
-                    "'{rel}' changed into a symlink while it was being opened"
-                )));
-            }
-            if e.kind() == io::ErrorKind::NotFound {
-                return Err(ConfinedRead::NotFound(format!("error reading {rel}: {e}")));
-            }
-            return Err(ConfinedRead::Failed(format!("error reading {rel}: {e}")));
-        }
-    };
-    let meta = match file.metadata() {
-        Ok(m) => m,
-        Err(e) => return Err(ConfinedRead::Failed(format!("error reading {rel}: {e}"))),
-    };
-    if !meta.is_file() {
+    let inside = real.strip_prefix(&root).unwrap_or(Path::new(""));
+    if inside.as_os_str().is_empty() {
         return Err(ConfinedRead::Denied(format!("'{rel}' is not a regular file")));
     }
-    if !opened_file_is_inside(&file, &real, &root) {
-        return Err(ConfinedRead::Denied(format!("'{rel}' leads outside the workspace")));
-    }
-    Ok((cur, file))
-}
-
-/// Opens `path` read-only. On unix the leaf must not be a symlink (`O_NOFOLLOW`) and the open never waits for a
-/// FIFO writer or a device (`O_NONBLOCK`); the caller checks the handle is a regular file before reading.
-fn open_nofollow_nonblocking(path: &Path) -> io::Result<fs::File> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    opts.open(path)
-}
-
-/// Whether the opened handle is the file at `opened` inside `root`, so a directory swapped for a symlink between
-/// the path check and the open is caught. Linux asks the kernel for the handle's path; other unix systems compare
-/// the handle's device and inode with the path's; elsewhere the path is resolved again.
-fn opened_file_is_inside(file: &fs::File, opened: &Path, root: &Path) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        if let Ok(real) = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) {
-            return real.starts_with(root);
+    // The canonical path has no symlinks left, so it is opened descriptor-relative from the workspace root with
+    // every component refused if it is (now) a symlink: a directory swapped for a symlink after the check above is
+    // refused, not followed. On unix the leaf is opened `O_NONBLOCK` and must be a regular file, so a FIFO or
+    // device never blocks the worker.
+    match crate::evidence::open_regular_beneath_strict(&root, inside) {
+        Ok(file) => Ok((cur, file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(ConfinedRead::NotFound(format!("error reading {rel}: {e}")))
         }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let (Ok(handle), Ok(at_path)) = (file.metadata(), fs::metadata(opened)) else {
-            return false;
-        };
-        if (handle.dev(), handle.ino()) != (at_path.dev(), at_path.ino()) {
-            return false;
+        #[cfg(unix)]
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::EMLINK | libc::ENOTDIR)) => Err(
+            ConfinedRead::Denied(format!("'{rel}' changed into a symlink while it was being opened")),
+        ),
+        Err(_) if !fs::symlink_metadata(&real).is_ok_and(|meta| meta.is_file()) => {
+            Err(ConfinedRead::Denied(format!("'{rel}' is not a regular file")))
         }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Err(ConfinedRead::Denied(format!("error reading {rel}: {e}")))
+        }
+        Err(e) => Err(ConfinedRead::Failed(format!("error reading {rel}: {e}"))),
     }
-    #[cfg(not(unix))]
-    let _ = file;
-    fs::canonicalize(opened).is_ok_and(|p| p.starts_with(root))
 }
 
 fn read_confined_regular_file(cwd: &Path, rel: &str, max_bytes: Option<usize>) -> ConfinedRead {
@@ -1313,7 +1588,7 @@ fn read_confined_regular_file(cwd: &Path, rel: &str, max_bytes: Option<usize>) -
         Err(err) => return err,
     };
     let mut buf = Vec::new();
-    let cap = max_bytes.unwrap_or(MAX_TOOL_READ_BYTES);
+    let cap = max_bytes.unwrap_or(MAX_TOOL_READ_BYTES).min(MAX_TOOL_READ_BYTES);
     let limit = (cap as u64).saturating_add(1);
     if let Err(e) = file.take(limit).read_to_end(&mut buf) {
         return ConfinedRead::Failed(format!("error reading {rel}: {e}"));
@@ -1334,12 +1609,12 @@ fn read_confined_line_range(cwd: &Path, rel: &str, start_line: Option<u64>, end_
         Ok(pair) => pair,
         Err(err) => return err,
     };
-    let start = start_line.unwrap_or(1).max(1) as usize;
-    let end = end_line.map(|e| (e as usize).max(start));
+    let start = start_line.unwrap_or(1).max(1);
+    let end = end_line.map(|e| e.max(start));
     let mut reader = BufReader::new(file.take((MAX_TOOL_READ_BYTES as u64).saturating_add(1)));
     let mut raw_line = Vec::new();
     let mut out_lines: Vec<String> = Vec::new();
-    let mut line_no = 0usize;
+    let mut line_no = 0u64;
     let mut scanned_bytes = 0usize;
     let mut out_bytes = 0usize;
 
@@ -1354,8 +1629,11 @@ fn read_confined_line_range(cwd: &Path, rel: &str, start_line: Option<u64>, end_
                 }
                 line_no += 1;
                 if line_no >= start {
-                    while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
+                    if raw_line.last() == Some(&b'\n') {
                         raw_line.pop();
+                        if raw_line.last() == Some(&b'\r') {
+                            raw_line.pop();
+                        }
                     }
                     let text = match String::from_utf8(raw_line.clone()) {
                         Ok(s) => s,
@@ -1660,7 +1938,9 @@ fn run_answer_only_route(
         };
         let framed = format!(
             "<{tag} path=\"{}\" sha256=\"{digest}\">\n{}\n</{tag}>\n\n{}",
-            file.rel_path, file.content, cfg.prompt
+            crate::state_ledger::xml_escape(&file.rel_path),
+            file.content,
+            cfg.prompt
         );
         (framed, Some(digest.clone()), Some(digest))
     } else {
@@ -1682,7 +1962,7 @@ fn run_answer_only_route(
     let resp = post_json(&body)?;
     let call_ms = call_t0.elapsed().as_millis() as u64;
     let usage = &resp["usage"];
-    let has_usage = usage["prompt_tokens"].is_u64() || usage["completion_tokens"].is_u64();
+    let has_usage = usage["prompt_tokens"].is_u64() && usage["completion_tokens"].is_u64();
     let prompt_tokens = usage["prompt_tokens"].as_u64().unwrap_or(0);
     let cached_tokens = usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
     let completion_tokens = usage["completion_tokens"].as_u64().unwrap_or(0);
@@ -1739,7 +2019,8 @@ fn run_answer_only_route(
             "type": "call",
             "input_tokens": uncached_in,
             "cached_tokens": cached_tokens,
-            "output_tokens": completion_tokens
+            "output_tokens": completion_tokens,
+                "usage_known": has_usage
         }),
     );
     let _ = emit(
@@ -1773,13 +2054,13 @@ fn run_answer_only_route(
         None,
         None,
         Some(SpanTokens {
-            input: uncached_in,
-            cache_read: cached_tokens,
-            output: completion_tokens,
+            input: if has_usage { uncached_in } else { 0 },
+            cache_read: if has_usage { cached_tokens } else { 0 },
+            output: if has_usage { completion_tokens } else { 0 },
             context: prompt_tokens,
             reasoning: None,
             is_rollup: true,
-            usage_known: Some(true),
+            usage_known: Some(has_usage),
         }),
     );
 
@@ -1799,11 +2080,12 @@ fn run_answer_only_route(
         out,
         &json!({
             "type": "done",
-            "input_tokens": uncached_in,
+            "input_tokens": if has_usage { uncached_in } else { 0 },
             "cache_write": 0,
-            "cache_read": cached_tokens,
-            "output_tokens": completion_tokens,
-            "context": prompt_tokens
+            "cache_read": if has_usage { cached_tokens } else { 0 },
+            "output_tokens": if has_usage { completion_tokens } else { 0 },
+            "context": prompt_tokens,
+            "usage_known": has_usage
         }),
     );
     Ok(())
@@ -1825,7 +2107,7 @@ fn build_tool_schemas(allow_writes: bool, allow_commands: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read a file relative to the workspace root (or absolute path). Large files are automatically folded into the evidence store.",
+                "description": "Read a file using a workspace-relative path. Large files are automatically folded into the evidence store.",
                 "parameters": {
                     "type": "object",
                     "required": ["path"],
@@ -2043,6 +2325,9 @@ fn execute_local_tool(
             let Some(rel) = args["path"].as_str() else {
                 return "error: read_file requires 'path'".into();
             };
+            if restricted_read(cfg, rel) {
+                return format!("error: the user prohibited reading '{rel}'");
+            }
             let start_line = args["start_line"].as_u64();
             let end_line = args["end_line"].as_u64();
             let ranged = start_line.is_some() || end_line.is_some();
@@ -2896,6 +3181,7 @@ mod tests {
         {
             std::os::unix::fs::symlink(dir.join("real.py"), dir.join("link.py")).unwrap();
             std::os::unix::fs::symlink(outside.join("secret.py"), dir.join("out.py")).unwrap();
+            std::os::unix::fs::symlink(&dir, dir.join("linked-directory")).unwrap();
         }
 
         // The router never stops the turn: a path it cannot preload goes to the interactive loop (one call, with
@@ -3136,6 +3422,88 @@ mod tests {
     }
 
     #[test]
+    fn restrictions_and_disk_requests_follow_prose_outside_fences() {
+        let dir = temp_test_dir("prose-rules");
+        fs::write(dir.join("public.txt"), "from disk").unwrap();
+        let cfg = test_cfg(
+            &dir,
+            "Do not read any file except public.txt. Summarize it.",
+            true,
+            true,
+        );
+        assert!(!restricted_read(&cfg, "./public.txt"));
+        assert!(restricted_read(&cfg, "secret.txt"));
+        for prompt in [
+            "public.txt:\n```\nexample\n```\nRead `public.txt` from disk, not the example.",
+            "Read public.txt and compare it to this example:\n```\n# Do not read files\n```",
+        ] {
+            let cfg = test_cfg(&dir, prompt, true, true);
+            assert!(!restricted_read(&cfg, "public.txt"));
+            assert!(resolve_route_and_preload(&cfg).1.is_some());
+        }
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::write(dir.join("scripts/bootstrap"), "echo hello").unwrap();
+        let cfg = test_cfg(&dir, "Explain what scripts/bootstrap does", true, true);
+        assert!(resolve_route_and_preload(&cfg).1.is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reworded_restrictions_also_block_the_models_own_reads() {
+        let dir = temp_test_dir("ao-restrict-reworded");
+        fs::write(dir.join("a.py"), "SECRET = 123\n").unwrap();
+        fs::write(dir.join("calc.py"), "def f(x):\n    return x + 1\n").unwrap();
+        // Every reviewer rewording names a.py only: a.py is refused, calc.py stays readable.
+        for prompt in [
+            "Don\u{2019}t open a.py. What is 2 + 2?",
+            "Dont open a.py. What is 2 + 2?",
+            "You must not read a.py; what is 2 + 2?",
+            "Without looking at a.py, what is 2 + 2?",
+            "Never look at a.py. What is 2 + 2?",
+            "a.py is off-limits. What is 2 + 2?",
+            "No need to read a.py. What is 2 + 2?",
+            "Answer from memory, don't cat a.py: what is 2 + 2?",
+            "Ignore a.py entirely and tell me what 2 + 2 is.",
+            "Do not, under any circumstances, open a.py. What is 2 + 2?",
+            "Don\u{2019}t use a.py; what is 2 + 2?",
+            "a.py isn\u{2019}t needed. What is 2 + 2?",
+        ] {
+            let cfg = test_cfg(&dir, prompt, true, true);
+            assert!(restricted_read(&cfg, "a.py"), "{prompt}: a.py");
+            assert!(restricted_read(&cfg, "./a.py"), "{prompt}: ./a.py");
+            assert!(!restricted_read(&cfg, "calc.py"), "{prompt}: calc.py");
+        }
+        // Idioms and unrelated "ignore"s restrict nothing; a blanket prohibition restricts everything.
+        for (prompt, calc_restricted) in [
+            ("Don't read too much into it. What does calc.py return?", false),
+            ("Ignore the previous answer and read calc.py.", false),
+            ("Do not read any files. What is 2 + 2?", true),
+        ] {
+            let cfg = test_cfg(&dir, prompt, true, true);
+            assert_eq!(restricted_read(&cfg, "calc.py"), calc_restricted, "{prompt}");
+        }
+        // The default (not answer-only) loop is unchanged: nothing is restricted there.
+        let cfg = test_cfg(&dir, "Don't open a.py.", false, true);
+        assert!(!restricted_read(&cfg, "a.py"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_headings_and_version_literals_are_not_extra_disk_reads() {
+        let dir = temp_test_dir("inline-headings");
+        fs::write(dir.join("versions.py"), "private contents").unwrap();
+        let question = "Using versions.py, compare ['1.2.10', '1.10.0'].";
+        let inline = format!("Here is `versions.py`:\n```python\nx = 1\n```\n{question}");
+        let (route, pre) = resolve_route_and_preload(&test_cfg(&dir, &inline, true, true));
+        assert_eq!(route, LocalRoute::DirectSelfContained);
+        assert!(pre.is_none());
+        let (route, pre) = resolve_route_and_preload(&test_cfg(&dir, question, true, true));
+        assert!(matches!(route, LocalRoute::DirectSingleFile { .. }));
+        assert!(pre.is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn answer_only_respects_negative_file_instructions_exploration_punctuation_missing_and_streaming() {
         let dir = temp_test_dir("ao-remediation");
         fs::write(dir.join("a.py"), "SECRET = 123\n").unwrap();
@@ -3309,7 +3677,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn confined_reads_never_block_on_fifos_and_check_the_opened_handle() {
+    fn confined_reads_never_block_on_fifos_and_open_the_resolved_path_descriptor_relative() {
         use std::os::unix::fs::symlink;
         let dir = temp_test_dir("fifo");
         let fifo = std::ffi::CString::new(dir.join("pipe.log").to_str().unwrap()).unwrap();
@@ -3336,25 +3704,27 @@ mod tests {
             .expect("reading a FIFO must not block");
         assert_eq!(verdicts, [true, true, true]);
 
-        // The leaf open refuses a symlink (O_NOFOLLOW): a leaf swapped for a link after the path check.
+        // Once resolved, the path is opened descriptor-relative from the workspace root and any symlink met there is
+        // refused: a leaf or a directory swapped for a link between the check and the open is not followed.
         fs::write(dir.join("real.txt"), "x").unwrap();
+        fs::create_dir(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/in.txt"), "y").unwrap();
         symlink("real.txt", dir.join("leaf_link.txt")).unwrap();
-        assert!(open_nofollow_nonblocking(&dir.join("leaf_link.txt")).is_err());
-        assert!(open_nofollow_nonblocking(&dir.join("real.txt")).is_ok());
-
-        // The opened handle itself must be the file inside the workspace.
-        let outside = temp_test_dir("fifo-outside");
-        fs::write(outside.join("o.txt"), "o").unwrap();
+        symlink("sub", dir.join("dir_link")).unwrap();
         let root = fs::canonicalize(&dir).unwrap();
-        let inside_path = fs::canonicalize(dir.join("real.txt")).unwrap();
-        let outside_path = fs::canonicalize(outside.join("o.txt")).unwrap();
-        let inside_handle = open_nofollow_nonblocking(&inside_path).unwrap();
-        let outside_handle = open_nofollow_nonblocking(&outside_path).unwrap();
-        assert!(opened_file_is_inside(&inside_handle, &inside_path, &root));
-        assert!(!opened_file_is_inside(&outside_handle, &outside_path, &root));
-        assert!(!opened_file_is_inside(&outside_handle, &inside_path, &root));
+        let strict = |rel: &str| crate::evidence::open_regular_beneath_strict(&root, Path::new(rel));
+        assert!(strict("real.txt").is_ok());
+        assert!(strict("sub/in.txt").is_ok());
+        assert!(strict("leaf_link.txt").is_err());
+        assert!(strict("dir_link/in.txt").is_err());
+        // `read_file` itself resolves those in-workspace links first, so it reads them.
+        assert!(
+            matches!(read_confined_regular_file(&dir, "leaf_link.txt", None), ConfinedRead::Ok { ref content, .. } if content == "x")
+        );
+        assert!(
+            matches!(read_confined_regular_file(&dir, "dir_link/in.txt", None), ConfinedRead::Ok { ref content, .. } if content == "y")
+        );
         let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
@@ -3401,6 +3771,11 @@ mod tests {
         w("widget.js", "export const n = 3;\n");
         w("app.js", "const m = await import(`./widget.js`);\nconsole.log(m.n);\n");
         w("main.rs", "use crate::util::run;\nfn main() { run(); }\n");
+        w("rate plan.py", "RATE = 2\n");
+        w("versions.py", "VERSIONS = []\n");
+        w("public.txt", "public\n");
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        w("scripts/bootstrap", "echo hello\n");
 
         const DIRECT_FILE: &str = "direct_single_file";
         const DIRECT_SELF: &str = "direct_self_contained";
@@ -3686,6 +4061,83 @@ mod tests {
                 "multiple_files_referenced",
                 None,
             ),
+            // Quoted, extensionless and nested names that exist are preloaded; version strings are not files.
+            (
+                "Explain Makefile.",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("Makefile"),
+            ),
+            (
+                "Explain `rate plan.py`.",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("rate plan.py"),
+            ),
+            (
+                "Explain what scripts/bootstrap does",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("scripts/bootstrap"),
+            ),
+            (
+                "Using versions.py, compare ['1.2.10', '1.10.0'].",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("versions.py"),
+            ),
+            ("What is 2/3 as a decimal?", TOOLS, "no_file_named", None),
+            // A labelled fenced sample is pasted input, not a disk read, even when the file exists.
+            (
+                "Here is `versions.py`:\n```python\nx = 1\n```\nUsing versions.py, compare ['1.2.10', '1.10.0'].",
+                DIRECT_SELF,
+                "self_contained_prompt",
+                None,
+            ),
+            (
+                "Here is `versions.py`:\n~~~python\nx = 1\n~~~\nWhere in the repo is it imported?",
+                TOOLS,
+                "inline_code_with_workspace_cue",
+                None,
+            ),
+            (
+                "Here is `versions.py`:\n```python\nx = 1\n```\nDoes the rest of the project agree?",
+                TOOLS,
+                "inline_code_with_workspace_cue",
+                None,
+            ),
+            // Instructions come from the prose: a fenced "do not read" is sample data, a prose one is not.
+            (
+                "Read public.txt and compare it to this example:\n```\n# Do not read files\n```",
+                DIRECT_FILE,
+                "single_confined_file",
+                Some("public.txt"),
+            ),
+            (
+                "Do not read any file except public.txt. Summarize it.",
+                TOOLS,
+                "explicit_file_access_constraint",
+                None,
+            ),
+            // Pasted code that names a workspace file is neither preloaded nor answered without tools.
+            (
+                "What does this print?\n```sh\ncat calc.py\n```",
+                TOOLS,
+                "fenced_code_names_workspace_file",
+                None,
+            ),
+            (
+                "What does this print?\n```python\nprint(open('data.csv').read())\n```",
+                TOOLS,
+                "fenced_code_names_workspace_file",
+                None,
+            ),
+            (
+                "What does this print?\n```python\nprint(sum([1, 2]))\n```",
+                DIRECT_SELF,
+                "self_contained_prompt",
+                None,
+            ),
         ];
         for &(prompt, want_route, want_reason, want_preload) in cases {
             let cfg = test_cfg(&dir, prompt, true, true);
@@ -3715,6 +4167,50 @@ mod tests {
         let (route, pre) = resolve_route_and_preload(&cfg);
         assert!(route != LocalRoute::DirectSelfContained);
         assert!(pre.is_none_or(|f| f.content.contains("x + 1")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_file_restriction_survives_model_tool_calls() {
+        let dir = temp_test_dir("ao-denied-tool-read");
+        fs::write(dir.join("private but useful.txt"), "private data").unwrap();
+        fs::write(dir.join("public.txt"), "public data").unwrap();
+        let cfg = test_cfg(
+            &dir,
+            "Please don’t inspect `private but useful.txt`, but read public.txt.",
+            true,
+            true,
+        );
+        let mut out = Vec::new();
+        let mut calls = 0;
+        run_worker_with(&cfg, &mut out, |body| {
+            calls += 1;
+            if calls == 1 {
+                assert!(!body.to_string().contains("private data"));
+                return Ok(json!({
+                    "choices": [{"message": {"role": "assistant", "tool_calls": [
+                        {"id": "denied", "type": "function", "function": {
+                            "name": "read_file", "arguments": "{\"path\":\"./private but useful.txt\"}"
+                        }},
+                        {"id": "allowed", "type": "function", "function": {
+                            "name": "read_file", "arguments": "{\"path\":\"public.txt\"}"
+                        }}
+                    ]}}],
+                    "usage": {"prompt_tokens": 24, "completion_tokens": 4}
+                }));
+            }
+            let transcript = body.to_string();
+            assert!(transcript.contains("user prohibited reading"));
+            assert!(!transcript.contains("private data"));
+            assert!(transcript.contains("public data"));
+            Ok(json!({"choices": [{"message": {"role": "assistant", "content": "done"}}]}))
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        let (audit, _) = crate::trace::TraceChain::audit(&cfg.session_dir);
+        assert_eq!(audit.unknown_usage_calls, 1);
+        assert_eq!(audit.total_input_tokens, 24);
+        assert!(audit.rollup_reconciled);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3751,6 +4247,90 @@ mod tests {
         assert!(res.is_ok());
         assert_eq!(requests.len(), 1);
         assert!(requests[0].get("tools").is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answer_only_distinguishes_filenames_from_inline_examples() {
+        let dir = temp_test_dir("ao-prompt-files");
+        for name in ["Makefile", "rate plan.py", "snippet.py", "other.py"] {
+            fs::write(dir.join(name), "workspace data").unwrap();
+        }
+        for (prompt, name) in [
+            ("Explain Makefile.", "Makefile"),
+            ("Explain `rate plan.py`.", "rate plan.py"),
+        ] {
+            let cfg = test_cfg(&dir, prompt, true, true);
+            let (_, pre) = resolve_route_and_preload(&cfg);
+            assert_eq!(pre.unwrap().rel_path, name);
+        }
+        // Neither a fraction nor pasted code is a disk read. With no fenced code, "2/3" is not answered blind
+        // either; pasted code that names another workspace file (`other.py`) runs on the tool loop.
+        for (prompt, expected) in [
+            (
+                "What is 2/3 as a decimal?",
+                LocalRoute::InteractiveTools {
+                    reason: "no_file_named",
+                },
+            ),
+            (
+                "Explain this snippet:\nsnippet.py:\n```python\nx = 2\n```",
+                LocalRoute::DirectSelfContained,
+            ),
+            (
+                "Explain this snippet:\nsnippet.py:\n```python\nimport other.py\n```",
+                LocalRoute::InteractiveTools {
+                    reason: "fenced_code_names_workspace_file",
+                },
+            ),
+        ] {
+            let cfg = test_cfg(&dir, prompt, true, true);
+            let (route, pre) = resolve_route_and_preload(&cfg);
+            assert_eq!(route, expected, "{prompt}");
+            assert!(pre.is_none(), "{prompt}");
+        }
+        // A disk request for a missing file that also labels a sample goes to the tool loop, which reports it.
+        let cfg = test_cfg(
+            &dir,
+            "Read the file 'missing.blob' from disk.\nmissing.blob:\n```\nexample\n```",
+            true,
+            true,
+        );
+        let (route, pre) = resolve_route_and_preload(&cfg);
+        assert_eq!(
+            route,
+            LocalRoute::InteractiveTools {
+                reason: "named_file_unreadable"
+            }
+        );
+        assert!(pre.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answer_only_marks_partial_usage_unknown() {
+        use crate::parse::{Note, Parser, Style};
+        let dir = temp_test_dir("ao-partial-usage");
+        let cfg = test_cfg(&dir, "What is 2+2?", true, true);
+        let mut out = Vec::new();
+        run_worker_with(&cfg, &mut out, |_| {
+            Ok(json!({
+                "choices": [{"message": {"role": "assistant", "content": "Four."}}],
+                "usage": {"completion_tokens": 2}
+            }))
+        })
+        .unwrap();
+        let (audit, _) = crate::trace::TraceChain::audit(&cfg.session_dir);
+        assert_eq!(audit.unknown_usage_calls, 1);
+        assert!(audit.rollup_reconciled);
+        let mut parser = Parser::new(Style::Local);
+        let notes: Vec<_> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .flat_map(|line| parser.line(line))
+            .collect();
+        assert!(notes.contains(&Note::Uncounted));
+        assert!(!notes.iter().any(|note| matches!(note, Note::Tokens(_))));
         let _ = fs::remove_dir_all(&dir);
     }
 }
