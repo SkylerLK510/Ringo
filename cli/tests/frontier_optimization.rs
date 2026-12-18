@@ -157,6 +157,8 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-claude-1
     assert!(!t1.validator_reused);
     assert!(t1.executed_operations.contains(&"select_read(task_read)".to_string()));
     assert_eq!(t1.tokens.as_ref().map(|tk| tk.total), Some(600));
+    // Priced with Claude's weights: 120 fresh + 400 cache reads at 0.05 + 50 cache writes at 2.0 = 240 fresh tokens.
+    assert_eq!(t1.tokens.as_ref().map(|tk| tk.priced_input_permille), Some(240_000));
     assert!(
         session
             .job(j1)

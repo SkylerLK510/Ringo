@@ -4703,6 +4703,10 @@ impl Session {
             Kind::Agent { agent, .. } => self.base_median(agent),
             _ => None,
         };
+        let price = match self.jobs[id - 1].kind {
+            Kind::Agent { agent, .. } => self.price_of(agent),
+            _ => context_policy::Price::TOKENS,
+        };
         let job = &mut self.jobs[id - 1];
         job.elapsed = Some(job.started.elapsed());
         // The monotonic clock stops while the computer sleeps and the wall clock does not: a turn whose wall time ran
@@ -4763,7 +4767,7 @@ impl Session {
             }
             let complete = job.counted && !unknown && job.uncounted == 0;
             if !unknown && (job.counted || used.total() > 0 || job.limit.is_some()) {
-                t.record_tokens(used, complete);
+                t.record_tokens(used, complete, price);
             } else {
                 t.tokens_complete = false;
             }
