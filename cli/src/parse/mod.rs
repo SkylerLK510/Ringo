@@ -26,6 +26,199 @@ use serde_json::Value;
 
 pub(super) type DefaultEffort = dyn Fn(Option<&str>) -> Option<String> + Send;
 
+/// Polymorphic stream-parsing dialect contract for each [`Style`] (OCP + LSP).
+///
+/// Encapsulates line framing, event dispatch, leftover flushing, and fail-closed completion
+/// validation so [`Parser`] does not scatter `match self.style` switches across its lifecycle.
+pub(super) trait StreamDialect: Send + Sync {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn style(&self) -> Style;
+    fn adapter_label(&self) -> &'static str;
+    fn is_plain_text(&self) -> bool {
+        false
+    }
+    fn ignore_non_json_lines(&self) -> bool {
+        false
+    }
+    fn requires_answered_to_settle(&self) -> bool {
+        false
+    }
+    fn parse_event(&self, parser: &mut Parser, event: &Value) -> Vec<Note>;
+    fn leftover_notes(&self, _parser: &mut Parser) -> Vec<Note> {
+        Vec::new()
+    }
+    fn validate_finish(&self, completed: u32, reply_empty: bool) -> Result<(), String>;
+}
+
+struct CodexDialect;
+impl StreamDialect for CodexDialect {
+    fn style(&self) -> Style {
+        Style::Codex
+    }
+    fn adapter_label(&self) -> &'static str {
+        "codex"
+    }
+    fn parse_event(&self, parser: &mut Parser, event: &Value) -> Vec<Note> {
+        parser.codex(event)
+    }
+    fn leftover_notes(&self, parser: &mut Parser) -> Vec<Note> {
+        if !parser.codex.counted && parser.codex.usage.is_object() {
+            vec![parser.codex_tokens()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn validate_finish(&self, completed: u32, reply_empty: bool) -> Result<(), String> {
+        if completed != 1 {
+            Err(format!("{completed} turn/completed messages"))
+        } else if reply_empty {
+            Err("no final reply".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct ClaudeDialect;
+impl StreamDialect for ClaudeDialect {
+    fn style(&self) -> Style {
+        Style::Claude
+    }
+    fn adapter_label(&self) -> &'static str {
+        "claude"
+    }
+    fn requires_answered_to_settle(&self) -> bool {
+        true
+    }
+    fn parse_event(&self, parser: &mut Parser, event: &Value) -> Vec<Note> {
+        parser.claude(event)
+    }
+    fn validate_finish(&self, completed: u32, reply_empty: bool) -> Result<(), String> {
+        if completed == 0 {
+            Err("no result event".into())
+        } else if reply_empty {
+            Err("no final reply".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct AgyDialect;
+impl StreamDialect for AgyDialect {
+    fn style(&self) -> Style {
+        Style::Agy
+    }
+    fn adapter_label(&self) -> &'static str {
+        "agy"
+    }
+    fn parse_event(&self, parser: &mut Parser, event: &Value) -> Vec<Note> {
+        parser.agy(event)
+    }
+    fn validate_finish(&self, completed: u32, reply_empty: bool) -> Result<(), String> {
+        if completed != 1 {
+            Err("no result event".into())
+        } else if reply_empty {
+            Err("no final reply".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct LocalDialect;
+impl StreamDialect for LocalDialect {
+    fn style(&self) -> Style {
+        Style::Local
+    }
+    fn adapter_label(&self) -> &'static str {
+        "local"
+    }
+    fn parse_event(&self, parser: &mut Parser, event: &Value) -> Vec<Note> {
+        parser.local(event)
+    }
+    fn validate_finish(&self, completed: u32, reply_empty: bool) -> Result<(), String> {
+        if completed != 1 {
+            Err("no done event".into())
+        } else if reply_empty {
+            Err("no final reply".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct PlainDialect;
+impl StreamDialect for PlainDialect {
+    fn style(&self) -> Style {
+        Style::Plain
+    }
+    fn adapter_label(&self) -> &'static str {
+        "plain"
+    }
+    fn is_plain_text(&self) -> bool {
+        true
+    }
+    fn parse_event(&self, _parser: &mut Parser, _event: &Value) -> Vec<Note> {
+        Vec::new()
+    }
+    fn validate_finish(&self, _completed: u32, reply_empty: bool) -> Result<(), String> {
+        if reply_empty {
+            Err("no final reply".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct TraceDialect;
+impl StreamDialect for TraceDialect {
+    fn style(&self) -> Style {
+        Style::Trace
+    }
+    fn adapter_label(&self) -> &'static str {
+        "trace"
+    }
+    fn ignore_non_json_lines(&self) -> bool {
+        true
+    }
+    fn parse_event(&self, parser: &mut Parser, event: &Value) -> Vec<Note> {
+        parser.trace(event)
+    }
+    fn validate_finish(&self, _completed: u32, _reply_empty: bool) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+static CODEX_DIALECT: CodexDialect = CodexDialect;
+static CLAUDE_DIALECT: ClaudeDialect = ClaudeDialect;
+static AGY_DIALECT: AgyDialect = AgyDialect;
+static LOCAL_DIALECT: LocalDialect = LocalDialect;
+static PLAIN_DIALECT: PlainDialect = PlainDialect;
+static TRACE_DIALECT: TraceDialect = TraceDialect;
+
+impl Style {
+    pub const ALL: [Style; 6] = [
+        Style::Codex,
+        Style::Claude,
+        Style::Agy,
+        Style::Local,
+        Style::Plain,
+        Style::Trace,
+    ];
+
+    pub(super) fn dialect(self) -> &'static dyn StreamDialect {
+        match self {
+            Style::Codex => &CODEX_DIALECT,
+            Style::Claude => &CLAUDE_DIALECT,
+            Style::Agy => &AGY_DIALECT,
+            Style::Local => &LOCAL_DIALECT,
+            Style::Plain => &PLAIN_DIALECT,
+            Style::Trace => &TRACE_DIALECT,
+        }
+    }
+}
+
 /// What a missing field reads as: borrowed, so no event payload is copied just to be read.
 pub(super) static NULL: Value = Value::Null;
 
@@ -474,7 +667,9 @@ impl Parser {
 
     /// Whether the turn is over with all `sent` of the owner's lines for it taken in, so its stdin may close.
     pub fn settled(&self, sent: usize) -> bool {
-        self.completed() && self.steered >= sent && (self.style != Style::Claude || self.claude.answered)
+        self.completed()
+            && self.steered >= sent
+            && (!self.style.dialect().requires_answered_to_settle() || self.claude.answered)
     }
 
     /// How many of the owner's lines for the running turn it has taken in (or, Codex, answered).
@@ -492,7 +687,8 @@ impl Parser {
         if line.trim().is_empty() {
             return Vec::new();
         }
-        if self.style == Style::Plain {
+        let dialect = self.style.dialect();
+        if dialect.is_plain_text() {
             self.reply.push_str(line);
             self.reply.push('\n');
             return vec![
@@ -505,7 +701,7 @@ impl Parser {
         }
         let event: Value = match serde_json::from_str(line) {
             Ok(v @ Value::Object(_)) => v,
-            _ if self.style == Style::Trace => return Vec::new(),
+            _ if dialect.ignore_non_json_lines() => return Vec::new(),
             _ => {
                 const PREVIEW_CHARS: usize = 96;
                 let mut chars = line.chars();
@@ -515,26 +711,14 @@ impl Parser {
                     .flat_map(char::escape_default)
                     .collect();
                 let suffix = if chars.next().is_some() { "…" } else { "" };
-                let adapter = match self.style {
-                    Style::Claude => "claude",
-                    Style::Codex => "codex",
-                    Style::Agy => "agy",
-                    Style::Local => "local",
-                    _ => unreachable!("plain and trace streams are handled above"),
-                };
                 return self.fail(format!(
-                    "{adapter} line {} is not a JSON event: \"{preview}{suffix}\"",
+                    "{} line {} is not a JSON event: \"{preview}{suffix}\"",
+                    dialect.adapter_label(),
                     self.line_number
                 ));
             }
         };
-        match self.style {
-            Style::Codex => self.codex(&event),
-            Style::Claude => self.claude(&event),
-            Style::Agy => self.agy(&event),
-            Style::Local => self.local(&event),
-            _ => self.trace(&event),
-        }
+        dialect.parse_event(self, &event)
     }
 
     pub fn failed_explicitly(&self) -> bool {
@@ -572,9 +756,7 @@ impl Parser {
         self.clock = at;
         let mut notes = Vec::new();
         notes.extend(self.end_thinking());
-        if self.style == Style::Codex && !self.codex.counted && self.codex.usage.is_object() {
-            notes.push(self.codex_tokens());
-        }
+        notes.extend(self.style.dialect().leftover_notes(self));
         notes
     }
 
@@ -583,16 +765,9 @@ impl Parser {
         if let Some(reason) = &self.failure {
             return Err(reason.clone());
         }
-        match self.style {
-            Style::Codex if self.completed != 1 => Err(format!("{} turn/completed messages", self.completed)),
-            Style::Claude if self.completed == 0 => Err("no result event".into()),
-            Style::Agy if self.completed != 1 => Err("no result event".into()),
-            Style::Local if self.completed != 1 => Err("no done event".into()),
-            Style::Codex | Style::Claude | Style::Agy | Style::Local | Style::Plain if self.reply.trim().is_empty() => {
-                Err("no final reply".into())
-            }
-            _ => Ok(()),
-        }
+        self.style
+            .dialect()
+            .validate_finish(self.completed, self.reply.trim().is_empty())
     }
 }
 
@@ -700,5 +875,28 @@ mod thinking_edge_tests {
                 text: "thinking · Recovered summary · ~50 tokens".into(),
             }
         );
+    }
+
+    #[test]
+    fn lsp_all_stream_dialects_satisfy_contract() {
+        let mut labels = std::collections::BTreeSet::new();
+        for style in Style::ALL {
+            let dialect = style.dialect();
+            assert_eq!(dialect.style(), style);
+            assert!(!dialect.adapter_label().is_empty());
+            assert!(labels.insert(dialect.adapter_label()), "duplicate dialect label");
+
+            // Fresh parser handles blank lines and leftover without panicking.
+            let mut p = Parser::new(style);
+            assert!(p.line("").is_empty());
+            assert!(p.leftover(Clock::now()).is_empty());
+
+            // Fail-closed contract: every non-Trace dialect rejects an empty, uncompleted stream.
+            if style != Style::Trace {
+                assert!(p.finish().is_err(), "{style:?} must fail closed when empty");
+            } else {
+                assert!(p.finish().is_ok());
+            }
+        }
     }
 }

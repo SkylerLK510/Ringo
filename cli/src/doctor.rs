@@ -5,7 +5,7 @@
 //! on subscription billing), Python runtime version, and local git / release state.
 
 use crate::theme::Theme;
-use ringo_cli::{Adapter, Agent, SignIn};
+use ringo_cli::{Agent, SignIn};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -83,11 +83,13 @@ fn fix_for(agent: Agent, installed: bool, sign_in: &SignIn) -> Option<String> {
         });
     }
     if matches!(sign_in, SignIn::No(_)) {
-        return Some(match spec.adapter {
-            Adapter::Codex => "codex login  (or run `ringo setup` / `/setup`)".into(),
-            Adapter::Claude => "claude auth login  (or run `ringo setup` / `/setup`)".into(),
-            _ => format!("sign in to {} and run `ringo setup`", spec.name),
-        });
+        return Some(
+            spec.adapter
+                .protocol()
+                .doctor_login_hint()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("sign in to {} and run `ringo setup`", spec.name)),
+        );
     }
     None
 }
@@ -119,7 +121,7 @@ fn probe_one(agent: Agent, configured: bool, include_limits: bool) -> Subscripti
     };
     let fix = fix_for(agent, true, &sign_in);
     let plan_summary =
-        if include_limits && signed_in == Some(true) && matches!(spec.adapter, Adapter::Claude | Adapter::Codex) {
+        if include_limits && signed_in == Some(true) && spec.adapter.capabilities().supports_plan_limits {
             match ringo_cli::plan(agent, &program) {
                 Ok(plan) if !plan.windows.is_empty() => {
                     let parts: Vec<String> = plan
@@ -272,11 +274,7 @@ pub fn failure_hint(agent: Agent, reason: &str, configured: &[Agent]) -> Option<
         "api key",
     ]) || has_word(&lower, "401")
     {
-        let cmd = match agent.spec().adapter {
-            Adapter::Codex => "codex login",
-            Adapter::Claude => "claude auth login",
-            _ => "/setup",
-        };
+        let cmd = agent.spec().adapter.protocol().login_hint().unwrap_or("/setup");
         return Some(format!(
             "{}'s subscription login needs attention — run `{cmd}` (or `/setup`), then `/doctor` to verify",
             agent.name()

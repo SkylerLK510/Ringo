@@ -179,11 +179,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// agy only at a turn's end; a plain agent never. The record carries this, so no one reads a
 /// post-turn cap as an exact stop.
 fn cap_detection(agent: Agent) -> &'static str {
-    match agent.spec().adapter {
-        Adapter::Claude => "live",
-        Adapter::Codex | Adapter::Agy | Adapter::Local => "post_turn",
-        Adapter::Plain => "none",
-    }
+    agent.spec().adapter.protocol().observation_mode()
 }
 
 fn main() -> ExitCode {

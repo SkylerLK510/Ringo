@@ -34,8 +34,12 @@ use unicode_width::UnicodeWidthChar;
 
 mod commands;
 mod legacy;
+mod talk;
 use commands::menu;
 pub use commands::{Cmd, DevCmd, OwnAgent, TaskCmd, parse};
+#[cfg(test)]
+use talk::{TALK_ROUNDS, agreed};
+use talk::{Talk, TalkStep};
 mod markdown;
 use markdown::{cols, fit, markdown_cached};
 #[cfg(test)]
@@ -211,44 +215,6 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// How many times each agent speaks in a talk (/discuss) at most, a line of the owner's aside: with `n` agents a talk
-/// is at most `n * TALK_ROUNDS` turns.
-const TALK_ROUNDS: usize = 2;
-
-/// The agents' talk under way (/discuss): they take turns in the conversation they share, each answering what the
-/// others said, until none has more to add or each has spoken TALK_ROUNDS times.
-struct Talk {
-    order: Vec<Agent>,
-    /// Whose turn runs now (in `order`), and its job.
-    at: usize,
-    job: usize,
-    /// Its turns so far, the running one included, and the most it may take: a line of the owner's adds a round.
-    jobs: Vec<usize>,
-    limit: usize,
-    /// Replies in a row that added nothing.
-    passes: usize,
-    /// The owner's lines since the running turn began, which the next speaker hears.
-    said: Vec<String>,
-    started: Instant,
-}
-
-/// What a talk's first speaker is told of how it works, so it writes its part and leaves the carrying to Ringo.
-const TALK_RELAY: &str = "Your reply is shown to them and theirs come back to you here, so write only your own part: do not \
-                          try to reach them, and do not speak for them.";
-
-/// Whether a reply in a talk adds nothing: the one word its turn was asked for.
-fn agreed(reply: &str) -> bool {
-    reply.trim().trim_end_matches(['.', '!']).eq_ignore_ascii_case("agreed")
-}
-
-/// Names as a sentence lists them: a, b and c.
-fn listed(names: &[&str]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => one.to_string(),
-        [most @ .., last] => format!("{} and {last}", most.join(", ")),
-    }
-}
 
 /// The names Claude Code takes for its models whatever the plan (its `--model` aliases); it has no list to read.
 const CLAUDE_MODELS: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
@@ -2049,93 +2015,19 @@ impl App {
         if self.talking.is_some() {
             return Err("the agents are talking already: Esc stops them, and a line of yours joins in".into());
         }
-        if self.s.separate {
-            return Err("the agents work separately here, so none hears the others: /together first".into());
-        }
-        let mut order: Vec<Agent> = if named.is_empty() {
-            self.agents.iter().copied().filter(|a| a.spec().read).collect()
-        } else {
-            Vec::new()
-        };
-        for agent in named {
-            if !self.agents.contains(&agent) {
-                return Err(format!("{} is not set up here; /setup adds it", agent.name()));
-            }
-            if !agent.spec().read {
-                return Err(format!(
-                    "{0} works only in its own copy of the folder, where it hears no one: a talk is for agents \
-                                    that work here",
-                    agent.name()
-                ));
-            }
-            if !order.contains(&agent) {
-                order.push(agent);
-            }
-        }
-        if order.len() < 2 {
-            return Err(format!(
-                "a talk takes two agents that work in this folder, and here there is {}: /setup adds another, \
-                                /agent add makes a specialist of your own",
-                order
-                    .first()
-                    .map_or("none".to_string(), |a| format!("only {}", a.name()))
-            ));
-        }
-        if topic.is_empty() && !order.iter().any(|a| self.s.has_conversation(*a)) {
-            return Err(
-                "say what they should talk over: /discuss TOPIC (alone, it is the last turn, and there is none yet)"
-                    .into(),
-            );
-        }
-        // The agent the owner talks to opens a topic. With none it is the last turn they talk over, which that
-        // agent took, so the others answer it first.
-        let main = order.iter().position(|a| *a == self.main);
-        let opens = match (main, topic.is_empty()) {
-            (Some(at), false) => at,
-            (Some(at), true) => (at + 1) % order.len(),
-            (None, _) => 0,
-        };
-        order.rotate_left(opens);
-        let first = order[0];
+        let plan = Talk::plan(named, &self.agents, self.main, topic, self.s.separate, |a| {
+            self.s.has_conversation(a)
+        })?;
+        let first = plan.order[0];
         if self.must_wait(first) {
             return Err(format!(
                 "{} is at work here: the talk can start when its turn ends (Esc stops it)",
                 first.name()
             ));
         }
-        let names: Vec<&str> = order.iter().map(|a| a.name()).collect();
-        let others = listed(&names[1..]);
-        // Said outright that the replies are carried: asked only to "talk it over with codex", Claude went looking
-        // for a way to run Codex itself (live, 11/10: 1:46 and 155k tokens for two turns, and no view of its own).
-        let prompt = match topic.is_empty() {
-            false => format!(
-                "I want you and {others} to talk this over; I am reading along: {topic}\n\n{TALK_RELAY} You \
-                              speak first. Say what you think and what you would do, in a few short paragraphs. Look at the \
-                              files if it helps; change nothing."
-            ),
-            true => format!(
-                "I want you and {others} to talk the last turn above over; I am reading along.\n\n{TALK_RELAY} \
-                             You speak first. Say where you agree with it, where you differ and why, and what you would do, \
-                             in a few short paragraphs. Look at the files if it helps; change nothing."
-            ),
-        };
-        let job = self.talk_turn(first, &prompt, (!topic.is_empty()).then(|| topic.clone()))?;
-        let limit = order.len() * TALK_ROUNDS;
-        self.talking = Some(Talk {
-            order,
-            at: 0,
-            job,
-            jobs: vec![job],
-            limit,
-            passes: 0,
-            said: Vec::new(),
-            started: Instant::now(),
-        });
-        Ok(Some(format!(
-            "  {} talk it over, one at a time, looking but not touching · at most {TALK_ROUNDS} turns each · a line \
-                         of yours joins in · Esc stops them",
-            listed(&names)
-        )))
+        let job = self.talk_turn(first, &plan.prompt, plan.owner_words)?;
+        self.talking = Some(Talk::start(plan.order, job));
+        Ok(Some(plan.banner))
     }
 
     /// One turn of the agents' talk: in read mode whatever the session's (a running turn keeps its own), its reply
@@ -2162,61 +2054,31 @@ impl App {
     /// stopped, a round that added nothing, every round taken, or the next agent at work on something else).
     fn talk_on(&mut self, id: usize) {
         let Some(mut talk) = self.talking.take() else { return };
-        let job = &self.s.jobs[id - 1];
-        let (done, speaker) = (job.status == Status::Done, talk.order[talk.at]);
-        talk.passes = if done && agreed(&job.reply()) {
-            talk.passes + 1
-        } else {
-            0
+        let (status, reply) = {
+            let job = &self.s.jobs[id - 1];
+            (job.status.clone(), job.reply())
         };
-        let rounds = talk.limit / talk.order.len();
-        let mut over = match &job.status {
-            Status::Done if !talk.said.is_empty() => None, // the owner spoke: the next one answers them
-            Status::Done if talk.passes + 1 >= talk.order.len() => Some("no one has more to add".to_string()),
-            Status::Done if talk.jobs.len() >= talk.limit => Some(format!(
-                "each has spoken {}",
-                match rounds {
-                    1 => "once".into(),
-                    2 => "twice".into(),
-                    n => format!("{n} times"),
-                }
-            )),
-            Status::Done => None,
-            Status::Cancelled => Some("stopped".into()),
-            _ => Some(format!("{}'s turn failed", speaker.name())),
-        };
-        if over.is_none() {
-            talk.at = (talk.at + 1) % talk.order.len();
-            let next = talk.order[talk.at];
-            let others: Vec<&str> = talk.order.iter().filter(|a| **a != next).map(|a| a.name()).collect();
-            let said = std::mem::take(&mut talk.said);
-            let adds = if said.is_empty() {
-                String::new()
-            } else {
-                format!("I add: {}\n\n", said.join("\n"))
-            };
-            let prompt = format!(
-                "{adds}Go on with the talk: answer what {} said above{}. Write only your own part: where \
-                                  you agree, where you differ and why, what you would do, in a few short paragraphs; change \
-                                  nothing. If you have nothing to add, reply with the one word AGREED.",
-                listed(&others),
-                if said.is_empty() { "" } else { ", and what I add" }
-            );
-            let started = match self.must_wait(next) {
-                true => Err(format!("{} is at work on something else", next.name())),
-                false => self.talk_turn(next, &prompt, (!said.is_empty()).then(|| said.join("\n"))),
-            };
-            match started {
-                Ok(job) => {
-                    talk.job = job;
-                    talk.jobs.push(job);
-                    if !said.is_empty() {
-                        talk.passes = 0;
+        let over = match talk.advance(&status, &reply) {
+            TalkStep::Over(why) => Some(why),
+            TalkStep::Next {
+                agent: next,
+                prompt,
+                owner_words,
+                owner_spoke,
+            } => {
+                let started = match self.must_wait(next) {
+                    true => Err(format!("{} is at work on something else", next.name())),
+                    false => self.talk_turn(next, &prompt, owner_words),
+                };
+                match started {
+                    Ok(job) => {
+                        talk.record_launched(job, owner_spoke);
+                        None
                     }
+                    Err(why) => Some(why),
                 }
-                Err(why) => over = Some(why),
             }
-        }
+        };
         let Some(why) = over else {
             self.talking = Some(talk);
             return;
@@ -2252,10 +2114,7 @@ impl App {
         let Some(talk) = &mut self.talking else {
             return String::new();
         };
-        talk.said.push(line);
-        talk.limit = talk.limit.max(talk.jobs.len() + talk.order.len());
-        let next = talk.order[(talk.at + 1) % talk.order.len()];
-        format!("  ↳ {} hears this next, and the talk goes on", next.name())
+        talk.join(line)
     }
 
     /// A line for `agent` in this folder, continuing their conversation: now, or next while a turn runs here (as it
@@ -2767,13 +2626,7 @@ impl App {
         let mut used = Vec::new();
         for agent in &own {
             let spec = agent.spec();
-            let on = match spec.adapter {
-                ringo_cli::Adapter::Claude => "claude",
-                ringo_cli::Adapter::Codex => "codex",
-                ringo_cli::Adapter::Agy => "agy",
-                ringo_cli::Adapter::Local => "local",
-                ringo_cli::Adapter::Plain => "a program of its own",
-            };
+            let on = spec.adapter.protocol().display_kind();
             let what = match (&spec.instructions, ringo_cli::instructions(spec)) {
                 (Some(file), Ok(Some(text))) => {
                     let file = ringo_cli::home_path(file);

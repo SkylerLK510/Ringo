@@ -2,6 +2,7 @@
 //! agent edits in private git worktrees until the owner applies them. The terminal shell (`ringo`) and, later,
 //! the IDE drive a `Session` and render its jobs.
 
+pub mod adapter;
 mod agent_command;
 pub mod awake;
 pub mod base_prompt;
@@ -26,10 +27,18 @@ pub mod task_assignment;
 pub mod task_check;
 
 pub mod images;
+pub mod snapshot;
 pub mod trace;
 pub mod turn_policy;
+pub mod usage_ledger;
+use snapshot::{git, git_raw, run_git};
+#[cfg(test)]
+use snapshot::{fits_store, git_path_text, undo_store};
 pub mod warm;
 pub mod workspace;
+pub use usage_ledger::JobUsage;
+#[cfg(test)]
+use usage_ledger::{append_row, read_usage_rows};
 use parse::{Note, Parser, Permission, Style, Tokens};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -330,38 +339,16 @@ impl Spec {
                 "`{name}` cannot be an agent name: use letters, digits, - _ or ."
             ));
         }
-        let adapter = match text("adapter").as_deref().unwrap_or("plain") {
-            "codex" => Adapter::Codex,
-            "claude" => Adapter::Claude,
-            "agy" => Adapter::Agy,
-            "local" => Adapter::Local,
-            "plain" => Adapter::Plain,
-            other => {
-                return Err(format!(
-                    "{name}: no adapter `{other}` (codex, claude, agy, local or plain)"
-                ));
-            }
-        };
+        let adapter_name = text("adapter").unwrap_or_else(|| "plain".to_string());
+        let adapter = Adapter::from_name(&adapter_name).ok_or_else(|| {
+            format!("{name}: no adapter `{adapter_name}` (codex, claude, agy, local or plain)")
+        })?;
         let read = v.get("read").and_then(|b| b.as_bool()).unwrap_or(false);
-        if read && adapter == Adapter::Plain {
-            return Err(format!(
-                "{name}: Ringo cannot verify a read-only mode for a plain agent, so \"read\" must be \
-                                false"
-            ));
-        }
         let instructions = text("instructions").filter(|p| !p.trim().is_empty());
-        if instructions.is_some() && !matches!(adapter, Adapter::Claude | Adapter::Codex) {
-            return Err(format!(
-                "{name}: \"instructions\" go to a claude or codex agent; Ringo has no place to give them \
-                                to another"
-            ));
-        }
         let skills = v.get("skills").and_then(|b| b.as_bool()).unwrap_or(false);
-        if skills && adapter != Adapter::Claude {
-            return Err(format!(
-                "{name}: \"skills\" are Claude Code's, so its adapter must be claude"
-            ));
-        }
+        adapter
+            .protocol()
+            .validate_spec(&name, read, instructions.is_some(), skills)?;
         let os = if cfg!(windows) { "windows" } else { "unix" };
         let installer = v
             .get("installer")
@@ -427,7 +414,7 @@ fn with_modelfile(install: &str, home: &Path) -> String {
 /// the model it needs or of the owner wanting it. It is listed, and set up when the owner names it.
 pub fn set_up_by_default(agent: Agent) -> bool {
     let spec = agent.spec();
-    !spec.custom && spec.adapter != Adapter::Local
+    !spec.custom && spec.adapter.capabilities().set_up_by_default
 }
 
 /// An agent: a handle on its entry, cheap to copy and compare.
@@ -547,11 +534,7 @@ impl Tier {
     /// The effort an agent of `adapter` is asked for: agy's default model tops out at high, so it gets high where
     /// the others get xhigh; a plain agent is given none.
     pub fn effort_for(self, adapter: Adapter) -> Option<&'static str> {
-        match (adapter, self.effort()) {
-            (Adapter::Plain, _) => None,
-            (Adapter::Agy, Some("xhigh")) => Some("high"),
-            (_, effort) => effort,
-        }
+        adapter.protocol().map_effort(self.effort())
     }
 }
 
@@ -858,15 +841,6 @@ pub fn always_asks(rules: &[String], p: &Permission) -> bool {
                 .is_some_and(rewrites_remote))
 }
 
-/// Added to a Claude turn that reaches a connector. One ClickUp question (Claude Code 2.1.316) loaded 30 ClickUp tools
-/// to use 3, and read the whole workspace's week (a 42,839-character answer) before asking for the owner's own (1,308):
-/// every call after re-read both, 254k tokens in 7 calls.
-const CLAUDE_CONNECTOR_NOTE: &str = "\n\n(Ringo: this reaches a connector. Load only the tools it needs (ToolSearch with \
-    max_results 5 or fewer: each loaded tool is re-read by every later call), and ask for only what answers it, filtered \
-    on the service's side: the owner's own items unless the message says otherwise, only the dates and fields needed.)";
-/// The same for Codex, whose connectors come as apps rather than tools to search for.
-const CODEX_CONNECTOR_NOTE: &str = "\n\n(Ringo: this reaches a connector. Ask for only what answers it, filtered on the \
-    service's side: the owner's own items unless the message says otherwise, only the dates and fields needed.)";
 
 /// Whether a task names a service only the owner's connectors reach. An identifier (`email_parser`) is one word.
 pub fn names_connector(task: &str) -> bool {
@@ -1177,15 +1151,6 @@ fn step_poll_key(step: &str) -> Option<String> {
     }
 }
 
-/// What a finished job's usage record says, found by its durable private folder. No record is unknown, never zero: a
-/// turn whose adapter reported no counts, or one from a shell that did not reach `usage.jsonl`, stays unaccounted.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct JobUsage {
-    pub recorded: bool,
-    pub unknown: bool,
-    pub uncounted_calls: u64,
-    pub tokens: Tokens,
-}
 
 /// Codex's retries as the output thread sees them (since when, the last error), shared with the runner so a turn
 /// that keeps retrying and then goes quiet is still stopped (`Session::check_retry_stalls`); `stalled` is the message
@@ -1264,11 +1229,10 @@ pub struct Session {
     pub repo: PathBuf,
     /// Whether `repo` is a git project; outside one, agents can read and answer but not edit in a worktree.
     pub git: bool,
-    /// The project's own index file and the branch it is on, read once when the session opens.
-    index: Option<PathBuf>,
+    /// The branch the project is on, read once when the session opens.
     pub branch: Option<String>,
-    /// Outside a git project: Ringo's own undo store for the folder (see `undo_store`).
-    store: Option<PathBuf>,
+    /// Polymorphic snapshot and `/undo` backend (git repo, bare undo store, or disabled).
+    snapshot_store: Box<dyn snapshot::SnapshotStore>,
     /// Why /undo is off here, when it is.
     pub no_undo: Option<String>,
     /// Whether the session opened in the owner's home folder (or above it), where no one project is meant.
@@ -1382,6 +1346,8 @@ pub struct Session {
     thread_models: HashMap<Agent, Option<String>>,
     /// Ringo's state folder, where `usage.jsonl` keeps what each finished job used.
     root: PathBuf,
+    /// Usage ledger backend (DIP): defaults to `JsonlUsageLedger` at `<root>/usage.jsonl`.
+    usage_ledger: std::sync::Arc<dyn usage_ledger::UsageLedger>,
     /// The owner's home folder, where the agents they made for Claude Code are (`.claude/agents`).
     pub home: PathBuf,
     /// The agents set up in the shell that runs this session: the ones a turn here may ask a question in the middle
@@ -1742,75 +1708,6 @@ fn record_cap(fills: u64, base: Option<u64>) -> usize {
     4 * (fills.saturating_sub(base.unwrap_or(fills / 2)) * 3 / 8) as usize
 }
 
-/// Add one row to a JSON-lines file as a single locked write. Several shells (and a shell and its detached
-/// pipelines) share one `usage.jsonl`; `writeln!` on an unbuffered file is two writes (the text, then the newline) and
-/// a long row can be split by the OS, so two writers could interleave and leave one unreadable line that every
-/// reader then skips. The row is formatted whole (newline included), written with one `write_all` under an exclusive
-/// advisory lock (`File::lock`: flock on Unix, LockFileEx on Windows) and unlocked. A failed write is dropped: a
-/// usage row is a record, never a reason to fail a job. Whether it was written.
-fn append_row(path: &Path, record: &serde_json::Value) -> bool {
-    let line = format!("{record}\n");
-    // Read and append together: on Windows LockFileEx needs read or write access, which an append-only handle may
-    // not give `File::lock`. If the lock still cannot be had, the row is written unlocked rather than dropped: a
-    // row that might interleave with another is better kept than lost (readers count and skip an unreadable one).
-    let Ok(mut f) = fs::OpenOptions::new().create(true).read(true).append(true).open(path) else {
-        return false;
-    };
-    let locked = f.lock().is_ok();
-    let written = f.write_all(line.as_bytes()).is_ok();
-    if locked {
-        let _ = f.unlock();
-    }
-    written
-}
-
-/// Every row of a usage file, each line read on its own: the bytes are split on `\n` and a line that is not UTF-8
-/// is read lossily, so one bad byte costs that line alone and never the whole record (`read_to_string` failed the
-/// whole file). The rows that are JSON objects, and how many non-blank lines were not. One reader for the totals,
-/// the limits, a job's row and the unreadable-row count. Cached by `(path, len, mtime)` so `/usage` and `/dev log`
-/// do not re-read and re-parse the entire file multiple times in a row.
-fn read_usage_rows(path: &Path) -> std::sync::Arc<(Vec<serde_json::Value>, usize)> {
-    use std::sync::{Arc, Mutex, OnceLock};
-    type UsageCacheKey = (PathBuf, u64, Option<SystemTime>);
-    type UsageCacheEntry = (UsageCacheKey, Arc<(Vec<serde_json::Value>, usize)>);
-    static CACHE: OnceLock<Mutex<Vec<UsageCacheEntry>>> = OnceLock::new();
-
-    let key = fs::metadata(path)
-        .ok()
-        .map(|m| (path.to_path_buf(), m.len(), m.modified().ok()));
-    if let Some(ref k) = key {
-        let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-        if let Ok(guard) = cache.lock()
-            && let Some((_, cached)) = guard.iter().rev().find(|(ck, _)| ck == k)
-        {
-            return Arc::clone(cached);
-        }
-    }
-    let bytes = fs::read(path).unwrap_or_default();
-    let (mut rows, mut bad) = (Vec::new(), 0);
-    for line in bytes.split(|b| *b == b'\n') {
-        let text = String::from_utf8_lossy(line);
-        if text.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<serde_json::Value>(&text) {
-            Ok(v) if v.is_object() => rows.push(v),
-            _ => bad += 1,
-        }
-    }
-    let parsed = Arc::new((rows, bad));
-    if let Some(k) = key {
-        let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-        if let Ok(mut guard) = cache.lock() {
-            guard.retain(|((p, ..), _)| p != path);
-            if guard.len() >= 8 {
-                guard.remove(0);
-            }
-            guard.push((k, Arc::clone(&parsed)));
-        }
-    }
-    parsed
-}
 
 const RECORD_CUT: &str = "… (cut; the whole is in the record)";
 
@@ -1929,7 +1826,7 @@ pub fn installed(program: &Path) -> bool {
     })
 }
 
-fn private_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
     #[cfg(unix)]
     {
@@ -1939,170 +1836,8 @@ fn private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Git for Windows rejects verbatim prefixes in worktree destinations and patch filenames. Preserve the
-/// absolute drive/UNC path, and translate only filesystem arguments at the Git boundary (never file content).
-fn git_path_text(path: &str) -> std::borrow::Cow<'_, str> {
-    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-        return std::borrow::Cow::Owned(format!(r"\\{unc}"));
-    }
-    if let Some(drive) = path.strip_prefix(r"\\?\") {
-        let bytes = drive.as_bytes();
-        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
-            return std::borrow::Cow::Borrowed(drive);
-        }
-    }
-    std::borrow::Cow::Borrowed(path)
-}
-
-/// The git command's stdout exactly as written (a patch must stay byte-for-byte intact).
-fn run_git(mut cmd: Command, args: &[&str]) -> Result<Vec<u8>, String> {
-    for (index, arg) in args.iter().enumerate() {
-        let path_argument = (index == 3
-            && (args.starts_with(&["worktree", "add", "--detach"])
-                || args.starts_with(&["worktree", "remove", "--force"])))
-            || (args.first() == Some(&"apply") && index > 0 && index + 1 == args.len());
-        if cfg!(windows) && path_argument {
-            cmd.arg(&*git_path_text(arg));
-        } else {
-            cmd.arg(arg);
-        }
-    }
-    let out = cmd.output().map_err(|e| format!("git: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(out.stdout)
-}
-
-fn trimmed(out: Vec<u8>) -> String {
-    String::from_utf8_lossy(&out).trim_end().to_string()
-}
-
-fn git_in(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir);
-    cmd
-}
-
-fn git_raw(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    run_git(git_in(dir), args)
-}
-
-/// git's stdout as a trimmed value (an id, a path, a status).
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    git_raw(dir, args).map(trimmed)
-}
-
-/// `git` with a private index file in place of the repository's own.
-fn git_index(dir: &Path, index: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = git_in(dir);
-    cmd.env("GIT_INDEX_FILE", index);
-    run_git(cmd, args).map(trimmed)
-}
-
-/// What Ringo's undo store ignores, past the folder's own .gitignore files: tools' caches and installed packages.
-const STORE_IGNORES: &[&str] = &[
-    "node_modules",
-    ".venv",
-    "venv",
-    "__pycache__",
-    "*.pyc",
-    ".DS_Store",
-    ".gradle",
-];
-/// The most a folder outside git may hold for Ringo's undo store, past what it ignores: each turn's start and end
-/// hash every new or changed file in it.
-const STORE_FILES: u64 = 5_000;
-const STORE_BYTES: u64 = 200 << 20;
-
-/// Ok when `dir` suits the undo store: at most `files` files and `bytes` bytes, not counting what the store ignores,
-/// and no git project inside it (git would keep only a link to its commit, not the files a turn edits there). Stops
-/// at the first limit it passes; symlinks are not followed.
-fn fits_store(dir: &Path, files: u64, bytes: u64) -> Result<(), String> {
-    let ignored = |name: &str| {
-        STORE_IGNORES.iter().any(|i| match i.strip_prefix('*') {
-            Some(ext) => name.ends_with(ext),
-            None => name == *i,
-        })
-    };
-    let (mut seen, mut size, mut todo) = (0, 0, vec![dir.to_path_buf()]);
-    while let Some(d) = todo.pop() {
-        for entry in fs::read_dir(&d).into_iter().flatten().flatten() {
-            let (Ok(kind), name) = (entry.file_type(), entry.file_name()) else {
-                continue;
-            };
-            if name == ".git" {
-                let inner = d.strip_prefix(dir).unwrap_or(&d).display().to_string();
-                return Err(format!(
-                    "{inner} is a git project of its own; start ringo in it, where /undo works"
-                ));
-            }
-            if ignored(&name.to_string_lossy()) {
-                continue;
-            }
-            if kind.is_dir() {
-                todo.push(entry.path());
-            } else if kind.is_file() {
-                seen += 1;
-                size += entry.metadata().map(|m| m.len()).unwrap_or(0);
-                if seen > files || size > bytes {
-                    return Err(format!(
-                        "this folder holds more than {files} files or {} MB; run `git init` here once \
-                                        to turn /undo on",
-                        bytes >> 20
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Outside a git project, each turn's before and after for /undo live in a git store of Ringo's own, one for each
-/// folder, under its state folder (`root`/undo); the folder itself gets no repository. Not for the home folder or
-/// one holding it or Ringo's state, and not for a folder too big to hash at every turn.
-// ceiling: a store is never pruned, and a folder moved or renamed starts a new one; delete `root`/undo to reclaim it.
-fn undo_store(root: &Path, folder: &Path, home: &Path) -> Result<PathBuf, String> {
-    if folder.parent().is_none() || (!home.as_os_str().is_empty() && home.starts_with(folder)) {
-        return Err("Ringo keeps no /undo for your whole home folder; start ringo in the folder you work on".into());
-    }
-    let root = resolved(root); // the store is used from the folder: a relative root would point elsewhere there
-    if root.starts_with(folder) {
-        return Err("Ringo's own state is inside this folder".into());
-    }
-    fits_store(folder, STORE_FILES, STORE_BYTES)?;
-    let hash = folder
-        .as_os_str()
-        .as_encoded_bytes()
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
-            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-        }); // FNV-1a
-    let store = root.join("undo").join(format!("{hash:016x}"));
-    if !store.join("HEAD").is_file() {
-        // Made beside it and renamed into place, so two sessions opening the folder at once never meet halfway.
-        let new = store.with_extension(format!("new-{}-{:?}", std::process::id(), thread::current().id()));
-        private_dir(&new)?;
-        git(&new, &["init", "--bare", "-q", "."])?;
-        let ignores: String = STORE_IGNORES.iter().map(|i| format!("{i}\n")).collect();
-        fs::write(new.join("info").join("exclude"), ignores).map_err(|e| e.to_string())?;
-        fs::write(new.join("folder"), folder.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
-        if fs::rename(&new, &store).is_err() {
-            let _ = fs::remove_dir_all(&new); // another session's store is there first
-            if !store.join("HEAD").is_file() {
-                return Err(format!("cannot make the undo store {}", store.display()));
-            }
-        }
-    }
-    Ok(store)
-}
-
 /// An absolute path with symlinks and `..`/`.` components resolved, even when the tail does not exist yet.
-fn resolved(path: &Path) -> PathBuf {
+pub(crate) fn resolved(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -2293,13 +2028,8 @@ impl Session {
                 .filter(|r| !always_ask.contains(r))
                 .collect::<Vec<_>>(),
         );
-        let (store, no_undo) = match project {
-            Some(_) => (None, None),
-            None => match undo_store(root, &repo, &home) {
-                Ok(store) => (Some(store), None),
-                Err(why) => (None, Some(why)),
-            },
-        };
+        let snapshot_store = snapshot::open_snapshot_store(root, &repo, &home, index);
+        let no_undo = snapshot_store.disabled_reason().map(str::to_string);
         let at_home = !home.as_os_str().is_empty() && home.starts_with(&repo);
         let (context_mode, context_note) = context_policy::Mode::parse(std::env::var("RINGO_CONTEXT").ok().as_deref());
         let (prompt_ceiling, prompt_ceiling_error) =
@@ -2314,9 +2044,8 @@ impl Session {
         Ok(Session {
             repo,
             git: project.is_some(),
-            index,
             branch,
-            store,
+            snapshot_store,
             no_undo,
             at_home,
             codex_home,
@@ -2374,6 +2103,9 @@ impl Session {
             diagnostics_dropped: 0,
             pending_dev_diagnostics: VecDeque::new(),
             started_at: Instant::now(),
+            usage_ledger: std::sync::Arc::new(usage_ledger::JsonlUsageLedger::new(
+                resolved(root).join("usage.jsonl"),
+            )),
             root: resolved(root),
             claude_limits: None,
             codex_limits: None,
@@ -2949,7 +2681,7 @@ impl Session {
     pub fn start_over(&mut self, agent: Agent) -> bool {
         // Claude's persistent stream-json process is bound to its single session ID, so a session reset recycles it.
         // Codex app-server is natively multi-thread (`thread/start`), so it stays warm across resets.
-        if agent.spec().adapter == Adapter::Claude
+        if agent.spec().adapter.capabilities().supports_session_reset_recycle
             && let Some(note) = self.warm.recycle(agent, "session reset")
         {
             self.warm_notes.insert(agent, note);
@@ -3048,11 +2780,8 @@ impl Session {
 
     /// What the cost model takes `agent`'s tokens to cost (see `context_policy::Price`).
     pub fn price_of(&self, agent: Agent) -> context_policy::Price {
-        self.context_price.unwrap_or_else(|| match agent.spec().adapter {
-            Adapter::Claude => context_policy::Price::CLAUDE,
-            Adapter::Local => context_policy::Price::TOKENS,
-            _ => context_policy::Price::CODEX,
-        })
+        self.context_price
+            .unwrap_or_else(|| agent.spec().adapter.protocol().price_model())
     }
 
     /// Pure preview of what Ringo's adaptive compaction policy will do on `agent`'s next turn (zero I/O, zero model calls).
@@ -3060,7 +2789,7 @@ impl Session {
         if self.context_mode != context_policy::Mode::Adaptive || !self.has_conversation(agent) {
             return None;
         }
-        if !matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude | Adapter::Local) {
+        if !agent.spec().adapter.capabilities().supports_adaptive_compaction {
             return None;
         }
         let fills = self.context.get(&agent).copied().unwrap_or(0);
@@ -3073,11 +2802,7 @@ impl Session {
             .collect();
         let last = mine.last();
         let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-        let ttl_s = match agent.spec().adapter {
-            Adapter::Claude => context_policy::CLAUDE_TTL_S,
-            Adapter::Local => context_policy::LOCAL_TTL_S,
-            _ => context_policy::CODEX_TTL_S,
-        };
+        let ttl_s = agent.spec().adapter.protocol().cache_ttl_s();
         let cold = idle_s.is_some_and(|i| i > ttl_s);
         let price = self.price_of(agent);
         // Estimate lean handoff record size without running git diff; bounded conservatively at 1.5k tokens if unknown.
@@ -3123,7 +2848,7 @@ impl Session {
     /// for Claude and Codex only with `RINGO_EPOCH_BRIEF=1` until the handoff bench shows it helps, since the
     /// handoff record already carries the owner's own words.
     pub fn epoch_brief_enabled(&self, adapter: Adapter) -> bool {
-        adapter == Adapter::Local || env_flag("RINGO_EPOCH_BRIEF")
+        adapter.capabilities().default_epoch_brief || env_flag("RINGO_EPOCH_BRIEF")
     }
 
     /// Live context & compaction inspector for `/context`: shows active policy mode, per-agent context fill,
@@ -3145,11 +2870,7 @@ impl Session {
                 .collect();
             let last = mine.last();
             let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-            let ttl_s = match agent.spec().adapter {
-                Adapter::Claude => context_policy::CLAUDE_TTL_S,
-                Adapter::Local => context_policy::LOCAL_TTL_S,
-                _ => context_policy::CODEX_TTL_S,
-            };
+            let ttl_s = agent.spec().adapter.protocol().cache_ttl_s();
             let warmth = match idle_s {
                 Some(i) if i > ttl_s => format!("cold ({}m idle)", i / 60),
                 Some(i) => format!("warm ({}m idle)", i / 60),
@@ -3367,45 +3088,17 @@ impl Session {
     /// Like `snapshot`, optionally reusing an existing private `index` file (e.g. at turn end, reusing the index
     /// built at turn start so git's stat cache avoids re-hashing unchanged untracked/modified files).
     fn snapshot_with_reuse(&self, index: &Path, reuse_index: bool) -> Result<String, String> {
-        if self.store.is_some() {
-            // the store keeps its own index: each file's stat stays in it, so only new or changed files are hashed
-            self.folder_git(&["add", "-A"])?;
-            return self.folder_git(&["write-tree"]);
-        }
-        if !(reuse_index && index.is_file()) {
-            let own = self.index.clone().ok_or("not a git project")?;
-            match own.is_file() {
-                true => fs::copy(&own, index)
-                    .map(|_| ())
-                    .map_err(|e| format!("{}: {e}", own.display()))?,
-                false => {
-                    let _ = fs::remove_file(index);
-                } // a repository with nothing staged yet has no index
-            }
-        }
-        git_index(&self.repo, index, &["add", "-A"])?;
-        git_index(&self.repo, index, &["write-tree"])
+        self.snapshot_store.snapshot(index, reuse_index)
     }
 
     /// git on the owner's folder as /undo keeps it: the project's repository, or outside one Ringo's undo store,
     /// run from the folder's top (a patch applied from below it would skip the files outside it).
     fn folder(&self) -> Command {
-        match &self.store {
-            Some(store) => {
-                let mut cmd = Command::new("git");
-                cmd.arg("--git-dir")
-                    .arg(store)
-                    .arg("--work-tree")
-                    .arg(&self.repo)
-                    .current_dir(&self.repo);
-                cmd
-            }
-            None => git_in(&self.repo),
-        }
+        self.snapshot_store.git_command()
     }
 
     fn folder_git(&self, args: &[&str]) -> Result<String, String> {
-        run_git(self.folder(), args).map(trimmed)
+        self.snapshot_store.run_git(args)
     }
 
     /// Whether the owner's own Codex instructions (the first of AGENTS.override.md and AGENTS.md with any text in it)
@@ -3465,27 +3158,13 @@ impl Session {
 
     /// Whether /undo works here: a git project, or Ringo's own store for the folder.
     pub fn undoable(&self) -> bool {
-        self.git || self.store.is_some()
+        self.snapshot_store.is_enabled()
     }
 
     /// A commit holding `tree`, on `parent` when there is one; no branch points at it. It goes where the folder's
     /// trees are: the project's repository, or outside one Ringo's undo store.
     fn commit(&self, tree: &str, parent: Option<&str>, message: &str) -> Result<String, String> {
-        let mut args = vec![
-            "-c",
-            "user.name=ringo",
-            "-c",
-            "user.email=ringo@localhost",
-            "commit-tree",
-            "--no-gpg-sign",
-            tree,
-            "-m",
-            message,
-        ];
-        if let Some(parent) = parent {
-            args.extend(["-p", parent]);
-        }
-        self.folder_git(&args)
+        self.snapshot_store.commit(tree, parent, message)
     }
 
     /// Refuses a change to the owner's folder while an agent turn works in it: the turn's own after would take it in.
@@ -3679,8 +3358,10 @@ impl Session {
             ));
         }
         let (name, spec) = (agent.name(), agent.spec());
-        if name == "grok" && self.mode == Mode::Ask {
-            return Err("Grok cannot request permission for tools in ask mode. Choose an ask-capable agent, or switch to /mode auto to run @grok! with tool approval.".into());
+        if self.mode == Mode::Ask
+            && let Some(err) = spec.adapter.protocol().ask_mode_error(name)
+        {
+            return Err(err);
         }
         // Validate before creating a job or taking a snapshot. A failed attachment starts no model call.
         let mut content = images::content(spec.adapter, prompt, prompt)?;
@@ -3931,13 +3612,11 @@ impl Session {
         // 104k tokens and three minutes, and said the data was a day old. Claude's load outside read mode, Codex's in
         // every mode.
         if connectors {
-            self.jobs[id - 1].connectors =
-                spec.adapter == Adapter::Codex || (spec.adapter == Adapter::Claude && self.mode != Mode::Read);
-            sent.push_str(match spec.adapter {
-                Adapter::Claude if self.mode != Mode::Read => CLAUDE_CONNECTOR_NOTE,
-                Adapter::Codex => CODEX_CONNECTOR_NOTE,
-                _ => "",
-            });
+            let proto = spec.adapter.protocol();
+            self.jobs[id - 1].connectors = proto.connectors_enabled(self.mode);
+            if let Some(note) = proto.connector_note(self.mode) {
+                sent.push_str(note);
+            }
         }
         let ws_ctx = (prompt.trim() != "/compact")
             .then(|| self.workspace.as_ref().map(|ws| ws.prompt_context()))
@@ -4081,7 +3760,7 @@ impl Session {
                 .as_ref()
                 .is_some_and(|t| t.mcp_mounted)
             && warm::enabled()
-            && matches!(spec.adapter, Adapter::Codex | Adapter::Claude);
+            && spec.adapter.capabilities().supports_warm_pool;
         if let Some(seen) = self.jobs[id - 1].decision.as_mut() {
             seen.requested = Some(if resume.is_some() {
                 context_policy::Action::Resume
@@ -4183,7 +3862,7 @@ impl Session {
             (_, _, Some(before), Some(after)) if !job.changed.is_empty() => {
                 let base = self.commit(&before, None, &format!("ringo job {of}: before"))?;
                 let head = self.commit(&after, Some(&base), &format!("ringo job {of}"))?;
-                (self.store.clone().unwrap_or_else(|| self.repo.clone()), base, head)
+                (self.snapshot_store.review_repo_dir(), base, head)
             }
             _ => return Err(format!("#{of} changed no files to review")),
         };
@@ -4897,13 +4576,7 @@ impl Session {
             // it made when it reported them, how its context splits into fixed, carried and growth, and the sizes of the
             // record a fresh start began from. Additive: older rows lack these and every reader ignores unknown keys.
             let (surface, billing) = match &job.kind {
-                Kind::Agent { agent, .. } => match agent.spec().adapter {
-                    Adapter::Codex => ("cli:codex", "subscription"),
-                    Adapter::Claude => ("cli:claude", "subscription"),
-                    Adapter::Agy => ("cli:agy", "subscription"),
-                    Adapter::Local => ("local:openai", "local"),
-                    Adapter::Plain => ("plain", "unknown"),
-                },
+                Kind::Agent { agent, .. } => agent.spec().adapter.protocol().surface_and_billing(),
                 Kind::Ringo { .. } => ("pipeline", "unknown"),
             };
             record["surface"] = surface.into();
@@ -4977,7 +4650,7 @@ impl Session {
                 }
                 record["optimization_telemetry"] = val;
             }
-            usage_row = Some(append_row(&self.root.join("usage.jsonl"), &record));
+            usage_row = Some(self.usage_ledger.append(&record));
         }
         if let Some(seen) = job.decision.as_mut() {
             seen.finish(decision_ledger::End {
@@ -5307,14 +4980,8 @@ impl Session {
         let turn_saved = self.trace.record_turn(trace_entry.clone(), &self.dir);
         // Emit unified Traceability v2 SHA-256 spans for all subscription-backed adapters
         // (Claude, Codex, Agy/Gemini) and plain agents; Adapter::Local emits per-round live spans.
-        if agent.spec().adapter != Adapter::Local {
-            let adapter_name = match agent.spec().adapter {
-                Adapter::Claude => "claude",
-                Adapter::Codex => "codex",
-                Adapter::Agy => "agy",
-                Adapter::Local => "local",
-                Adapter::Plain => "plain",
-            };
+        if !agent.spec().adapter.capabilities().emits_live_trace_spans {
+            let adapter_name = agent.spec().adapter.protocol().id();
             let in_tok = job.tokens.input.saturating_add(job.live.input);
             let cache_tok = job.tokens.cache_read.saturating_add(job.live.cache_read);
             let out_tok = job.tokens.output.saturating_add(job.live.output);
@@ -6170,76 +5837,28 @@ impl Session {
         (windows.remove(0), first)
     }
 
+    /// Replaces the session's usage ledger backend (for dependency injection and testing).
+    pub fn set_usage_ledger(&mut self, ledger: std::sync::Arc<dyn usage_ledger::UsageLedger>) {
+        self.usage_ledger = ledger;
+    }
+
     /// How many non-blank lines of `usage.jsonl` are not a readable JSON row (a torn or hand-edited line). Every
     /// reader skips them, so /usage says how many there were rather than silently under-counting.
     pub fn unreadable_usage_rows(&self) -> usize {
-        read_usage_rows(&self.root.join("usage.jsonl")).1
+        usage_ledger::unreadable_rows(self.usage_ledger.as_ref())
     }
 
     /// The same counts for each of several windows in one read of `usage.jsonl`: /usage asks for a day and a week,
     /// and the record is one short line a job (a year of daily use is a few MB).
     pub fn used_windows(&self, secs: &[u64]) -> (Vec<BTreeMap<String, Tokens>>, Option<u64>) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let mut by: Vec<BTreeMap<String, Tokens>> = secs.iter().map(|_| BTreeMap::new()).collect();
-        let mut first = None;
-        let usage = read_usage_rows(&self.root.join("usage.jsonl"));
-        for r in &usage.0 {
-            let at = r["at"].as_u64().unwrap_or(0);
-            first = first.or(Some(at));
-            let age = now.saturating_sub(at);
-            let n = |k: &str| r[k].as_u64().unwrap_or(0);
-            for (window, &limit) in by.iter_mut().zip(secs) {
-                if age <= limit {
-                    let t: &mut Tokens = window
-                        .entry(r["agent"].as_str().unwrap_or("?").to_string())
-                        .or_default();
-                    t.add(Tokens {
-                        input: n("input"),
-                        cache_read: n("cache_read"),
-                        cache_write: n("cache_write"),
-                        output: n("output"),
-                    });
-                }
-            }
-        }
-        (by, first)
+        usage_ledger::used_windows(self.usage_ledger.as_ref(), secs)
     }
 
     /// The limits turns ran into in the last `secs` seconds, from `usage.jsonl` (every session's): for each agent the
     /// latest one, as (agent, kind, when it was hit, when it starts over when known). A row without a `limit` is
     /// not one; rows from before the field was added read as they always did.
     pub fn limits_hit_since(&self, secs: u64) -> Vec<(String, String, u64, Option<u64>)> {
-        let now = limits::unix_now();
-        let mut last: BTreeMap<String, (String, u64, Option<u64>)> = BTreeMap::new();
-        let usage = read_usage_rows(&self.root.join("usage.jsonl"));
-        for r in &usage.0 {
-            let (Some(kind), at) = (
-                r.pointer("/limit/kind").and_then(|k| k.as_str()),
-                r["at"].as_u64().unwrap_or(0),
-            ) else {
-                continue;
-            };
-            if now.saturating_sub(at) <= secs
-                && last
-                    .get(r["agent"].as_str().unwrap_or("?"))
-                    .is_none_or(|(_, before, _)| *before <= at)
-            {
-                last.insert(
-                    r["agent"].as_str().unwrap_or("?").to_string(),
-                    (
-                        kind.to_string(),
-                        at,
-                        r.pointer("/limit/resets_at").and_then(|v| v.as_u64()),
-                    ),
-                );
-            }
-        }
-        last.into_iter()
-            .map(|(agent, (kind, at, resets))| (agent, kind, at, resets))
-            .collect()
+        usage_ledger::limits_hit_since(self.usage_ledger.as_ref(), secs)
     }
 
     /// The live job whose durable private folder is `dir`. A job from an earlier shell has no entry: its record and
@@ -6251,60 +5870,12 @@ impl Session {
     /// A finished job's usage record, read from `usage.jsonl` by its durable folder. An operation with no record is
     /// unknown, never a free call.
     pub fn job_usage(&self, dir: &Path) -> JobUsage {
-        let wanted = dir.to_string_lossy();
-        let mut found = None;
-        let usage = read_usage_rows(&self.root.join("usage.jsonl"));
-        for r in &usage.0 {
-            if r["job"].as_str() != Some(wanted.as_ref()) {
-                continue;
-            }
-            let n = |key: &str| r[key].as_u64().unwrap_or(0);
-            found = Some(JobUsage {
-                recorded: true,
-                unknown: r["unknown"].as_bool().unwrap_or(false)
-                    || ["input", "cache_read", "cache_write", "output"]
-                        .iter()
-                        .any(|key| r[*key].as_u64().is_none())
-                    || (r.get("uncounted_calls").is_some() && r["uncounted_calls"].as_u64().is_none()),
-                uncounted_calls: n("uncounted_calls"),
-                tokens: Tokens {
-                    input: n("input"),
-                    cache_read: n("cache_read"),
-                    cache_write: n("cache_write"),
-                    output: n("output"),
-                },
-            });
-        }
-        found.unwrap_or_default()
+        usage_ledger::job_usage(self.usage_ledger.as_ref(), dir)
     }
 
     /// Per-agent Time to First Token (p50_ms, p95_ms, sample_count) from `usage.jsonl` over the last `secs` seconds.
     pub fn ttft_summary(&self, secs: u64) -> BTreeMap<String, (u64, u64, usize)> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let mut by_agent: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        let usage = read_usage_rows(&self.root.join("usage.jsonl"));
-        for r in &usage.0 {
-            let (Some(at), Some(agent), Some(ms)) = (r["at"].as_u64(), r["agent"].as_str(), r["ttft_ms"].as_u64())
-            else {
-                continue;
-            };
-            if now.saturating_sub(at) <= secs {
-                by_agent.entry(agent.to_string()).or_default().push(ms);
-            }
-        }
-        by_agent
-            .into_iter()
-            .map(|(agent, mut samples)| {
-                samples.sort_unstable();
-                let n = samples.len();
-                let p50 = samples[(n - 1) / 2];
-                let p95 = samples[((n * 95).div_ceil(100)).saturating_sub(1).min(n - 1)];
-                (agent, (p50, p95, n))
-            })
-            .collect()
+        usage_ledger::ttft_summary(self.usage_ledger.as_ref(), secs)
     }
 
     /// The oldest action an agent waits on the owner for, across every job: (job, what it asks).
@@ -6769,11 +6340,11 @@ fn env_flag(name: &str) -> bool {
 
 pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
     let adapter = agent.spec().adapter;
-    let args: &[&str] = match adapter {
-        Adapter::Codex => &["login", "status"],
-        Adapter::Claude => &["auth", "status", "--json"],
-        Adapter::Local => return SignIn::Yes("local".into()),
-        Adapter::Agy | Adapter::Plain => return SignIn::Unknown,
+    if adapter == Adapter::Local {
+        return SignIn::Yes("local".into());
+    }
+    let Some(args) = adapter.protocol().sign_in_status_args() else {
+        return SignIn::Unknown;
     };
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null());

@@ -221,7 +221,7 @@ impl Session {
             ));
         }
         let (mode, pinned) = (self.context_mode, self.handoff_pinned);
-        let eligible = matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude | Adapter::Local);
+        let eligible = agent.spec().adapter.capabilities().supports_adaptive_compaction;
         // The owner's own words go into the session's state ledger (Guardrails G1/G2): `owner_words`, never the
         // dispatched `prompt`. That can carry other agents' words (an ask relayed by `take_asks`, a reply and patch
         // inlined by `{#N}`) and Ringo's own (a /discuss opener), which may neither add an owner rule nor take one back.
@@ -373,11 +373,7 @@ impl Session {
                 .collect();
             let last = mine.last();
             let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-            let ttl_s = match agent.spec().adapter {
-                Adapter::Claude => context_policy::CLAUDE_TTL_S,
-                Adapter::Local => context_policy::LOCAL_TTL_S,
-                _ => context_policy::CODEX_TTL_S,
-            };
+            let ttl_s = agent.spec().adapter.protocol().cache_ttl_s();
             let open_edit_tx = self.edit_tx_guard && last.is_some_and(|j| !j.touched.is_empty() && !j.ran);
             let price = self.price_of(agent);
             let mut signals = context_policy::Signals {
@@ -514,7 +510,7 @@ impl Session {
                     .len();
                 if !state_ledger.is_empty() || ev_count > 0 {
                     // The local worker has the lookup tools built in; Claude and Codex only when they are mounted.
-                    let tools = agent.spec().adapter == Adapter::Local || self.context_mcp_enabled();
+                    let tools = agent.spec().adapter.capabilities().native_tools_without_mcp || self.context_mcp_enabled();
                     let mut brief = state_ledger.render_epoch_brief(id as u32, ev_count, Some(&self.repo), tools);
                     let receipt = state_ledger.verify_and_sign(&mut brief, ev_count, Some(&self.repo));
                     let mut chain = crate::trace::TraceChain::open(&self.dir);
