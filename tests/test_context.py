@@ -880,7 +880,7 @@ class CompactDependencyTest(unittest.TestCase):
         self.assertIn('return rates.get(tier, 0) / TAX_PRECISION', compact_body)
         self.assertIn('rate = compute_tax_rate(tier) / TAX_PRECISION', compact_body)
 
-    def test_compact_retains_multi_hop_dependencies_and_auto_expands_on_truncation(self):
+    def test_compact_retains_multi_hop_dependencies_and_lists_definitions_cut_at_caps(self):
         repo = Path(self.tmp.name) / 'hop-repo'
         repo.mkdir()
         git(repo, 'init', '-q')
@@ -908,21 +908,41 @@ class CompactDependencyTest(unittest.TestCase):
         self.assertIn('SCALE_FACTOR = 100', body)
         self.assertIn('def base_multiplier():', body)
         self.assertIn('def apply_tier(tier):', body)
+        self.assertNotIn('referenced definitions were cut', m)
 
-        # Now add an oversized (> DEP_EXPAND_MAX_LINES) referenced definition: compact must auto-expand to whole file.
+        # An oversized (> DEP_EXPAND_MAX_LINES) referenced definition and more than DEP_MAX_DEFS referenced ones are
+        # cut at their caps: the file stays windowed (the budget still holds) and the manifest names it.
         huge_helper = 'def oversized_helper(x):\n' + ''.join(f'    x += {i}\n' for i in range(135)) + '    return x\n\n'
-        (repo / 'expand.py').write_text(huge_helper + padding + 'def entry(v):\n    return v\n')
-        git(repo, 'add', 'expand.py')
+        many = ''.join(f'def many_{i}(x):\n    return x + {i}\n\n' + f'GAP_{i} = 0\n' * 60 for i in range(14))
+        old_entry = 'def entry(v):\n    return v\n'
+        (repo / 'expand.py').write_text(huge_helper + padding + old_entry)
+        (repo / 'many.py').write_text(many + padding + old_entry)
+        git(repo, 'add', 'expand.py', 'many.py')
         git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base2')
         base2 = git(repo, 'rev-parse', 'HEAD').strip()
         (repo / 'expand.py').write_text(huge_helper + padding + 'def entry(v):\n    return oversized_helper(v)\n')
+        (repo / 'many.py').write_text(many + padding + 'def entry(v):\n    return '
+                                      + ' + '.join(f'many_{i}(v)' for i in range(14)) + '\n')
         git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qam', 'head2')
         head2 = git(repo, 'rev-parse', 'HEAD').strip()
 
         m2 = context.build(repo, base2, head2, mode='compact')
-        self.assertNotIn('(windowed:', section(m2, 'expand.py (after the change)'))
-        self.assertIn('    x += 134', section(m2, 'expand.py (after the change)'))
-        self.assertIn('Changed files auto-expanded to whole file', m2)
+        expand = section(m2, 'expand.py (after the change)')
+        self.assertIn('(windowed:', expand)
+        self.assertIn('    x += 118', expand)  # the first DEP_EXPAND_MAX_LINES lines of the definition
+        self.assertNotIn('    x += 119', expand)
+        many_block = section(m2, 'many.py (after the change)').split('--- outline ---')[0]
+        self.assertIn(f'{context.DEP_MAX_DEFS} referenced intra-file definition(s)', many_block)
+        self.assertEqual([i for i in range(14) if f'    return x + {i}\n' in many_block], list(range(12)))
+        self.assertIn('Changed files whose referenced definitions were cut (120-line or 12-definition cap):\n'
+                      '- expand.py\n- many.py\n', m2)
+        self.assertNotIn('auto-expanded', m2)
+        full2 = context.build(repo, base2, head2, mode='full')
+        self.assertLess(len(m2.encode()), len(full2.encode()) / 2)
+        # The changed files still go in at any budget, but the cut ones no longer go in whole.
+        tight = context.build(repo, base2, head2, budget=30_000, mode='compact')
+        self.assertNotIn('    x += 134', tight)
+        self.assertLess(len(tight.encode()), len(full2.encode()) / 2)
 
     def test_transitive_dependency_through_already_displayed_helper_and_bounded_excerpt(self):
         # Regression for extra.txt: when an intermediate helper (`mid`) is already inside `base_spans`
@@ -945,7 +965,7 @@ class CompactDependencyTest(unittest.TestCase):
             self.assertIn('def leaf():', body, f'width={width} dropped leaf(): deps={deps}')
 
         # Oversized referenced definition (> DEP_EXPAND_MAX_LINES) must retain its bounded excerpt in dep_spans
-        # AND signal auto-expansion (`expand=True`).
+        # AND report the cut (`cut=True`).
         huge_rows = [
             'def huge_helper(x):',
             *[f'    x += {i}' for i in range(135)],
@@ -956,10 +976,9 @@ class CompactDependencyTest(unittest.TestCase):
         ]
         c_point = len(huge_rows)
         c_base = context.spans_around(len(huge_rows), {c_point}, 5)
-        c_deps, c_expand = context.resolve_intra_file_dependencies('huge.py', huge_rows, {c_point}, c_base)
-        self.assertTrue(c_expand)
-        self.assertTrue(c_deps, 'bounded excerpt must be retained even when auto_expanded=True')
-        self.assertEqual(c_deps[0][0], 1)
+        c_deps, c_cut = context.resolve_intra_file_dependencies('huge.py', huge_rows, {c_point}, c_base)
+        self.assertTrue(c_cut)
+        self.assertEqual(c_deps, [[1, context.DEP_EXPAND_MAX_LINES]], 'the bounded excerpt is kept when cut')
 
 
 if __name__ == '__main__':

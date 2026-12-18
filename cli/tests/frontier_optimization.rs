@@ -388,8 +388,8 @@ fn rust_context_retains_transitive_deps_inside_base_spans_and_oversized_excerpt(
     let points = std::collections::BTreeSet::from([point]);
     for width in [5_i64, 20_i64] {
         let base = ringo_cli::rt::context::spans_around(rows.len() as i64, &points, width);
-        let (deps, expand) = ringo_cli::rt::context::resolve_intra_file_dependencies("app.py", &rows, &points, &base);
-        assert!(!expand, "width={width} should not escalate");
+        let (deps, cut) = ringo_cli::rt::context::resolve_intra_file_dependencies("app.py", &rows, &points, &base);
+        assert!(!cut, "width={width} cut nothing");
         assert!(
             deps.iter().any(|&(a, _)| a == 1),
             "width={width} must retain leaf() via already-displayed mid(): {deps:?}"
@@ -408,11 +408,20 @@ fn rust_context_retains_transitive_deps_inside_base_spans_and_oversized_excerpt(
     huge_rows.push("    return huge_helper(v)".to_string());
     let h_points = std::collections::BTreeSet::from([huge_rows.len() as u64]);
     let h_base = ringo_cli::rt::context::spans_around(huge_rows.len() as i64, &h_points, 5);
-    let (h_deps, h_expand) =
+    let (h_deps, h_cut) =
         ringo_cli::rt::context::resolve_intra_file_dependencies("huge.py", &huge_rows, &h_points, &h_base);
-    assert!(h_expand);
-    assert!(!h_deps.is_empty(), "oversized definition must retain bounded excerpt");
-    assert_eq!(h_deps[0].0, 1);
+    assert!(h_cut, "an oversized definition is reported as cut");
+    assert_eq!(
+        h_deps,
+        vec![(1, ringo_cli::rt::context::DEP_EXPAND_MAX_LINES)],
+        "an oversized definition keeps its bounded excerpt"
+    );
+    // The excerpt stays a window: the file is not sent whole.
+    let (body, _) = ringo_cli::rt::context::changed_windows_with_deps("huge.py", &huge_rows, &h_points, 5, true);
+    assert!(
+        body.contains("    x += 118\n") && !body.contains("    x += 119\n"),
+        "{body}"
+    );
 }
 
 #[test]

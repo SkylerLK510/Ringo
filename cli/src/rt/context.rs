@@ -35,9 +35,9 @@ pub const CHANGED_WINDOW: i64 = 25;
 pub const DEP_REF_WINDOW: i64 = 3;
 /// Initial line target per referenced intra-file definition in compact mode.
 pub const DEP_MAX_LINES: i64 = 40;
-/// Auto-expanded line cap per referenced definition before escalating to whole file.
+/// Line cap per referenced definition; a longer one is cut there and the manifest says so.
 pub const DEP_EXPAND_MAX_LINES: i64 = 120;
-/// Maximum referenced intra-file definitions included per file before escalating to whole file.
+/// Maximum referenced intra-file definitions included per file; past it the manifest says so.
 pub const DEP_MAX_DEFS: usize = 12;
 /// Maximum transitive intra-file dependency hops in compact mode.
 pub const DEP_MAX_HOPS: usize = 3;
@@ -1663,7 +1663,7 @@ fn changed_windows_resolved(
     let count = rows.len() as i64;
     let clamped: BTreeSet<u64> = points.iter().map(|&n| n.max(1).min(count as u64)).collect();
     let base_spans = spans_around(count, &clamped, width);
-    let (deps, needs_whole) = if include_deps {
+    let (deps, deps_cut) = if include_deps {
         resolve_intra_file_dependencies(path, rows, &clamped, &base_spans)
     } else {
         (Vec::new(), false)
@@ -1687,11 +1687,7 @@ fn changed_windows_resolved(
         text.push_str(&span_text(rows, a, b));
     }
     text.push_str(&outline(rows, &spans, path.ends_with(".py")));
-    (
-        text,
-        spans.iter().map(|(a, b)| format!("{a}-{b}")).collect(),
-        needs_whole,
-    )
+    (text, spans.iter().map(|(a, b)| format!("{a}-{b}")).collect(), deps_cut)
 }
 
 fn ident_tokens(line: &str) -> BTreeSet<String> {
@@ -1795,8 +1791,8 @@ fn definition_span(rows: &[String], line_no: i64, python: bool, max_lines: i64) 
     ((start, end), truncated)
 }
 
-/// Transitive intra-file referenced definitions (up to DEP_MAX_HOPS) plus whether any referenced definition
-/// was truncated or exceeded DEP_MAX_DEFS so the caller can auto-expand to the whole file.
+/// Transitive intra-file referenced definitions (up to DEP_MAX_HOPS) plus whether any were cut: a referenced
+/// definition longer than DEP_EXPAND_MAX_LINES (kept as its first lines), or more than DEP_MAX_DEFS of them.
 pub fn resolve_intra_file_dependencies(
     path: &str,
     rows: &[String],
@@ -1827,6 +1823,7 @@ pub fn resolve_intra_file_dependencies(
     }
     let python = path.ends_with(".py");
     let mut dep_spans = Vec::new();
+    let mut cut = false;
     let mut visited_defs = BTreeSet::new();
     let mut seen_refs = BTreeSet::new();
     for _ in 0..DEP_MAX_HOPS {
@@ -1854,9 +1851,7 @@ pub fn resolve_intra_file_dependencies(
                         }
                     }
                 }
-                if truncated {
-                    return (dep_spans, true);
-                }
+                cut |= truncated;
                 for k in a..=b {
                     next_refs.extend(ident_tokens(&rows[(k - 1) as usize]));
                 }
@@ -1865,7 +1860,7 @@ pub fn resolve_intra_file_dependencies(
         seen_refs.extend(frontier);
         frontier = next_refs.difference(&seen_refs).cloned().collect();
     }
-    (dep_spans, false)
+    (dep_spans, cut)
 }
 
 /// Referenced unchanged definitions elsewhere in the same large changed file (compact mode).
@@ -2071,8 +2066,8 @@ struct Wide {
     cut: BTreeSet<i64>,
     /// compact mode: include referenced intra-file definitions outside the changed windows
     include_deps: bool,
-    /// compact mode: escalated to whole file because referenced definitions were truncated or exceeded caps
-    auto_expanded: bool,
+    /// compact mode: a referenced definition was cut at DEP_EXPAND_MAX_LINES, or there were over DEP_MAX_DEFS
+    deps_cut: bool,
 }
 
 fn whole_block(entry: &Wide) -> String {
@@ -2081,9 +2076,9 @@ fn whole_block(entry: &Wide) -> String {
 
 /// Set a windowed changed file's block, spans and width: windows of +-width lines around its changes. A block that is
 /// not smaller in bytes than the whole file (a new file, or windows covering nearly all of it, with their line
-/// numbers and outline) is the whole file instead: windowing never sends more than full mode does.
+/// numbers and outline) is the whole file instead: windowing never sends more than full mode does. In compact mode the
+/// windows also hold referenced definitions, within their caps (the manifest lists files cut by them).
 fn wide(entry: &mut Wide, width: i64) {
-    let mut needs_whole = false;
     let (body, spans) = match &entry.units {
         Some(units) => {
             let (body, spans, long, clipped) = structured_windows(&entry.rows, &entry.points, width, units, &entry.cut);
@@ -2092,9 +2087,9 @@ fn wide(entry: &mut Wide, width: i64) {
             (body, spans)
         }
         None => {
-            let (body, spans, escalated) =
+            let (body, spans, deps_cut) =
                 changed_windows_resolved(&entry.path, &entry.rows, &entry.points, width, entry.include_deps);
-            needs_whole = escalated;
+            entry.deps_cut = deps_cut;
             (body, spans)
         }
     };
@@ -2102,11 +2097,7 @@ fn wide(entry: &mut Wide, width: i64) {
     entry.spans = spans;
     entry.width = width;
     let whole = whole_block(entry);
-    if needs_whole {
-        entry.block = whole;
-        entry.whole = true;
-        entry.auto_expanded = true;
-    } else if block.len() >= whole.len() {
+    if block.len() >= whole.len() {
         entry.block = whole;
         entry.whole = true;
     } else {
@@ -2424,7 +2415,7 @@ fn _build(
                     clipped: Vec::new(),
                     cut,
                     include_deps: compact,
-                    auto_expanded: false,
+                    deps_cut: false,
                 };
                 wide(&mut entry, window);
                 let block = entry.block.clone();
@@ -2577,17 +2568,16 @@ fn _build(
                 .collect();
             lines.push("Changed files sent as windows:".to_string());
             lines.extend(listing(&wnotes));
-            let expanded: Vec<String> = wfiles
+            let deps_cut: Vec<String> = wfiles
                 .iter()
-                .filter(|w| w.auto_expanded)
+                .filter(|w| w.deps_cut && !w.whole)
                 .map(|w| w.path.clone())
                 .collect();
-            if !expanded.is_empty() {
-                lines.push(
-                    "Changed files auto-expanded to whole file (missing or truncated intra-file dependencies):"
-                        .to_string(),
-                );
-                lines.extend(listing(&expanded));
+            if !deps_cut.is_empty() {
+                lines.push(format!(
+                    "Changed files whose referenced definitions were cut ({DEP_EXPAND_MAX_LINES}-line or {DEP_MAX_DEFS}-definition cap):"
+                ));
+                lines.extend(listing(&deps_cut));
             }
             lines.push("Generated or lock files shown as a stat line (file block and diff):".to_string());
             lines.extend(listing(&cut_notes));

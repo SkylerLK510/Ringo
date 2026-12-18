@@ -119,9 +119,11 @@ Other options:
   generated files as a stat line; `auto` is `full` unless the change alone is over the budget, then `windowed`,
   re-widened to fill the budget. Recall of windowed material is untested; see `docs/architecture/CONTEXT-COMPACTION.md`.
 - **Compact review material** uses `review --repo PATH --base SHA --head SHA --context-mode compact`. This opt-in
-  mode keeps the full three-dot diff, PR description and README, and uses windowed context. When the diff already
-  contains an exact copy of a new text file, its file block gives its line range at head and the file patch's
-  zero-based byte offset and length in UTF-8 review material (`material.txt` in a trace). To recover the file,
+  mode keeps the full three-dot diff, PR description and README, and uses windowed context. A large changed file's
+  windows also show the definitions elsewhere in that file that its changed lines reference, up to three hops away
+  and at most 12 definitions of at most 120 lines each; the manifest lists the files where a cap cut one. When the
+  diff already contains an exact copy of a new text file, its file block gives its line range at head and the file
+  patch's zero-based byte offset and length in UTF-8 review material (`material.txt` in a trace). To recover the file,
   remove the leading `+` from the hunk lines and follow Git's missing trailing newline marker. If the Git diff
   contains non-UTF-8 bytes, the manifest gives the whole rendered diff's byte range. In that range, replace each
   `!RINGO_B64! ` line, including its trailing LF, with the bytes decoded from its base64 payload. Copy the other
