@@ -91,19 +91,8 @@ echo "Checking out clean commit ${SHORT} into temporary worktree..."
 git -C "$REPO_ROOT" -c core.hooksPath=/dev/null worktree add --detach --quiet "$WORKTREE" "$COMMIT"
 
 echo "Building Ringo ${SHORT} in @release mode..."
-TARGET_DIR="${CARGO_TARGET_DIR:-${STATE}/install/target/${COMMIT}}"
-RINGO_COMMIT="$COMMIT" \
-RINGO_BUILD_HOME="@release" \
-CARGO_TARGET_DIR="$TARGET_DIR" \
-  cargo build --release --locked --manifest-path "${WORKTREE}/cli/Cargo.toml"
-
-BUILT_BIN="${TARGET_DIR}/release/ringo"
-if [ ! -f "$BUILT_BIN" ]; then
-  echo "install_local.sh: expected binary at ${BUILT_BIN}" >&2
-  exit 1
-fi
-
-python3 - "$WORKTREE" "$BUILT_BIN" "${STATE}/install" "$COMMIT" "$INSTALL_DIR" <<'PYLOCAL'
+TARGET_DIR="${CARGO_TARGET_DIR:-${STATE}/install/target}"
+python3 - "$WORKTREE" "$TARGET_DIR" "${STATE}/install" "$COMMIT" "$INSTALL_DIR" <<'PYLOCAL'
 import fcntl
 import os
 from pathlib import Path
@@ -112,8 +101,8 @@ import subprocess
 import sys
 import tempfile
 
-src, built_bin, install_root, commit, install_dir = sys.argv[1:]
-src, built_bin, install_root, install_dir = map(Path, (src, built_bin, install_root, install_dir))
+src, target, install_root, commit, install_dir = sys.argv[1:]
+src, target, install_root, install_dir = map(Path, (src, target, install_root, install_dir))
 
 tracked = subprocess.check_output(
     ["git", "-C", str(src), "ls-files", "-z", "--",
@@ -134,7 +123,15 @@ with tempfile.TemporaryDirectory(prefix="local-stage-", dir=install_root) as tmp
         dst = bundle / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src / rel, dst)
-    shutil.copy2(built_bin, bundle / "ringo")
+    # Cargo drops its target lock before returning. Hold an installer lock through the
+    # copy so concurrent installs can share dependency builds without swapping binaries.
+    target.mkdir(parents=True, exist_ok=True)
+    with (target / ".ringo-install.lock").open("a") as build_lock:
+        fcntl.flock(build_lock, fcntl.LOCK_EX)
+        subprocess.run(["cargo", "build", "--release", "--locked", "--manifest-path", str(src / "cli/Cargo.toml")],
+                       env=dict(os.environ, RINGO_COMMIT=commit, RINGO_BUILD_HOME="@release",
+                                CARGO_TARGET_DIR=str(target)), check=True)
+        shutil.copy2(target / "release/ringo", bundle / "ringo")
     (bundle / "ringo").chmod(0o755)
     # Use this build's private binary copy even if another installer replaces
     # the runtime directory after we publish it.
