@@ -96,7 +96,7 @@ pub fn tools_list() -> Value {
             },
             {
                 "name": "batch_read",
-                "description": "Execute multiple read-only task_read, evidence_read, evidence_search, or select_read steps in one round-trip with deduplicated excerpts.",
+                "description": "Execute up to 8 read-only task_read, evidence_read or evidence_search steps in one round-trip.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["steps"],
@@ -107,7 +107,7 @@ pub fn tools_list() -> Value {
                                 "type": "object",
                                 "required": ["tool"],
                                 "properties": {
-                                    "tool": {"type": "string", "enum": ["task_read", "evidence_read", "evidence_search", "select_read"]},
+                                    "tool": {"type": "string", "enum": ["task_read", "evidence_read", "evidence_search"]},
                                     "params": {"type": "object"}
                                 }
                             }
@@ -184,10 +184,10 @@ fn enforce_binding(op: &str, arguments: &mut Value, binding: &McpBinding) -> Res
     }
     match op {
         "select_read" => {
-            if !arguments.is_object() {
-                *arguments = json!({});
-            }
-            bind_params_object(op, arguments.as_object_mut().unwrap(), binding)
+            let obj = arguments
+                .as_object_mut()
+                .ok_or_else(|| ("invalid_request", "select_read arguments must be an object".into()))?;
+            bind_params_object(op, obj, binding)
         }
         "batch_read" => {
             if let Some(steps) = arguments.get_mut("steps").and_then(Value::as_array_mut) {
@@ -195,10 +195,10 @@ fn enforce_binding(op: &str, arguments: &mut Value, binding: &McpBinding) -> Res
                     if let Some(step_obj) = step.as_object_mut() {
                         let step_op = step_obj.get("tool").and_then(Value::as_str).unwrap_or("").to_string();
                         let params = step_obj.entry("params").or_insert_with(|| json!({}));
-                        if !params.is_object() {
-                            *params = json!({});
-                        }
-                        bind_params_object(&step_op, params.as_object_mut().unwrap(), binding)?;
+                        let params = params
+                            .as_object_mut()
+                            .ok_or_else(|| ("invalid_request", "batch read step params must be an object".into()))?;
+                        bind_params_object(&step_op, params, binding)?;
                     }
                 }
             }
@@ -306,6 +306,30 @@ mod tests {
     }
 
     #[test]
+    fn scope_binding_preserves_rejection_of_malformed_arguments() {
+        let binding = McpBinding {
+            task_id: Some("task".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            enforce_binding("select_read", &mut json!(null), &binding)
+                .unwrap_err()
+                .0,
+            "invalid_request"
+        );
+        assert_eq!(
+            enforce_binding(
+                "batch_read",
+                &mut json!({"steps": [{"tool": "task_read", "params": null}]}),
+                &binding,
+            )
+            .unwrap_err()
+            .0,
+            "invalid_request"
+        );
+    }
+
+    #[test]
     fn mcp_initialize_list_and_select_read_with_validator_reuse() {
         let (_dir, gateway, task_id, _other) = temp_gateway();
         let reqs = [
@@ -337,10 +361,10 @@ mod tests {
         assert_eq!(payload["ok"], true);
         let validator = payload["result"]["validator"].as_str().expect("validator returned");
 
-        // Second call via batch_read + select_read with if_none_match hits unchanged validator reuse.
+        // Second call via batch_read + task_read with if_none_match hits unchanged validator reuse.
         let req2 = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
             "name": "batch_read",
-            "arguments": {"steps": [{"tool": "select_read", "params": {"task_id": task_id, "if_none_match": validator}}]}
+            "arguments": {"steps": [{"tool": "task_read", "params": {"task_id": task_id, "if_none_match": validator}}]}
         }});
         let mut out2 = Vec::new();
         serve_mcp(&gateway, Cursor::new(format!("{req2}\n")), &mut out2).unwrap();

@@ -376,15 +376,27 @@ class Helper(unittest.TestCase):
                                   '--pr-text', str(pr_file), env=self.env)
         self.assertEqual((code, refused['status']), (2, 'refused'))
 
-    def test_large_change_auto_selects_compact_context_mode(self):
+    def test_large_change_auto_selects_windowed_context_mode(self):
         (self.repo / 'big.py').write_text('# filler line\n' * 4000)  # > 48 KB
-        code, out, proc = helper('review', '--repo', str(self.repo), '--', '--backend', str(self.model), env=self.env)
+        env = {k: v for k, v in self.env.items() if k != 'RINGO_REVIEW_CONTEXT_MODE'}
+        code, out, proc = helper('review', '--repo', str(self.repo), '--', '--backend', str(self.model), env=env)
         self.assertEqual(code, 0, proc.stdout + proc.stderr)
-        self.assertEqual(out['context_mode'], 'compact')
-        self.assertIn('--context-mode compact', out['command'])
+        self.assertEqual(out['context_mode'], 'windowed')
+        self.assertIn('--context-mode windowed', out['command'])
         code, full_out, _ = helper('review', '--repo', str(self.repo), '--context-mode', 'full',
-                                   '--', '--backend', str(self.model), env=self.env)
+                                   '--', '--backend', str(self.model), env=env)
         self.assertEqual((code, full_out['context_mode']), (0, 'full'))
+        # compact is opt-in: the flag or RINGO_REVIEW_CONTEXT_MODE (the flag wins); a value that names no mode is ignored
+        code, flag_out, _ = helper('review', '--repo', str(self.repo), '--context-mode', 'compact',
+                                   '--', '--backend', str(self.model), env={**env, 'RINGO_REVIEW_CONTEXT_MODE': 'full'})
+        self.assertEqual((code, flag_out['context_mode']), (0, 'compact'))
+        code, env_out, _ = helper('review', '--repo', str(self.repo), '--', '--backend', str(self.model),
+                                  env={**env, 'RINGO_REVIEW_CONTEXT_MODE': 'compact'})
+        self.assertEqual((code, env_out['context_mode']), (0, 'compact'))
+        self.assertIn('--context-mode compact', env_out['command'])
+        code, bogus_out, _ = helper('review', '--repo', str(self.repo), '--', '--backend', str(self.model),
+                                    env={**env, 'RINGO_REVIEW_CONTEXT_MODE': 'bogus'})
+        self.assertEqual((code, bogus_out['context_mode']), (0, 'windowed'))
 
     def test_digest_budgets_sections_and_neutralizes_delimiters(self):
         rs = self.import_helper()

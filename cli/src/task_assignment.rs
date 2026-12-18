@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 pub const ASSIGNMENT_SCHEMA_VERSION: u32 = 1;
 // Text changes get a new immutable identity without invalidating readable legacy records.
-const ASSIGNMENT_RENDERER_VERSION: u32 = 3;
+const ASSIGNMENT_RENDERER_VERSION: u32 = 2;
 pub const DEFAULT_CONTEXT_BUDGET: usize = 32 * 1024;
 const MAX_CLAIM_BYTES: usize = 4 * 1024;
 
@@ -200,6 +200,10 @@ pub struct StagedAssignment {
 impl StagedAssignment {
     pub fn prepared(&self) -> &PreparedAssignment {
         &self.prepared
+    }
+
+    pub(crate) fn evidence_grant(&self) -> BTreeSet<String> {
+        self.record.grant.iter().flatten().cloned().collect()
     }
 }
 
@@ -1059,7 +1063,7 @@ fn render_parts(manifest: &AssignmentManifest) -> (String, String, String) {
             json(rejected)
         );
     }
-    prefix += "\nALLOWED HOST OPERATIONS: read-only task and evidence tools through Ringo's host gateway (`ringo tools`: discover, task_read with optional include_validator/if_none_match, evidence_read, evidence_search, select_read, batch_read). Evidence IDs name immutable snapshots, never file paths; a search covers one snapshot, and no match there means only that. A read-only batch or select_read makes no model calls. No mutation, shell, JavaScript, routes or nested-agent operation is available.\n";
+    prefix += "\nALLOWED HOST OPERATIONS: read-only task and evidence tools through Ringo's host gateway (`ringo tools`: discover, task_read, evidence_read, evidence_search, batch_read). Evidence IDs name immutable snapshots, never file paths; a search covers one snapshot, and no match there means only that. A read-only batch makes no model calls. No mutation, shell, JavaScript, routes or nested-agent operation is available.\n";
     let mut suffix = String::from("\nINCLUSION MANIFEST / OMISSIONS:\n");
     suffix += &json(&manifest.omissions);
     suffix += "\nEnd of Ringo task assignment. The owner's new message follows separately.\n";
@@ -1430,7 +1434,7 @@ mod tests {
         assert_ne!(old_id, id);
         legacy.manifest.assignment_id = old_id.clone();
         legacy.text = render(&legacy.manifest).replace(
-            "through Ringo's host gateway (`ringo tools`: discover, task_read with optional include_validator/if_none_match, evidence_read, evidence_search, select_read, batch_read). Evidence IDs name immutable snapshots, never file paths; a search covers one snapshot, and no match there means only that. A read-only batch or select_read makes no model calls.",
+            "through Ringo's host gateway (`ringo tools`: discover, task_read, evidence_read, evidence_search, batch_read). Evidence IDs name immutable snapshots, never file paths; a search covers one snapshot, and no match there means only that. A read-only batch makes no model calls.",
             "through Ringo's host gateway (discover, task_read, evidence_read, batch_read). Evidence IDs name immutable snapshots, never file paths, and a read-only batch makes no model calls.");
         legacy.manifest.assignment_bytes = legacy.text.len();
         store.persist(&legacy).unwrap();

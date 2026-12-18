@@ -56,9 +56,13 @@ impl Session {
         let spec = agent.spec();
         let mut cmd = Command::new(self.program(agent));
         let sandbox = if edits { "workspace-write" } else { "read-only" };
-        let tools_mcp_enabled = std::env::var("RINGO_TOOLS_MCP").ok().as_deref() != Some("0");
-        let mount_tools_mcp = (self.jobs[id - 1].task_assignment.is_some()
-            || self.jobs[id - 1].optimization_telemetry.is_some())
+        // Track B, opt-in (`RINGO_TOOLS_MCP=1`, `Session::tools_mcp`): off, no turn mounts `ringo_tools`, so its
+        // arguments, tools and safe mode stay as they were. On, only a turn whose assignment grant is known mounts it.
+        let tools_mcp_enabled = self.tools_mcp;
+        let mount_tools_mcp = self.jobs[id - 1]
+            .optimization_telemetry
+            .as_ref()
+            .is_some_and(|telemetry| telemetry.assignment_id.is_some())
             && !write
             && prompt.trim() != "/compact"
             && tools_mcp_enabled;
@@ -138,14 +142,13 @@ impl Session {
                 }
                 if mount_tools_mcp {
                     let bound_task = self.jobs[id - 1]
-                        .task_assignment
+                        .optimization_telemetry
                         .as_ref()
-                        .map(|a| a.manifest.task_id.clone())
-                        .or_else(|| self.selected_task.clone());
+                        .and_then(|t| t.task_id.clone());
                     let bound_asgn = self.jobs[id - 1]
-                        .task_assignment
+                        .optimization_telemetry
                         .as_ref()
-                        .map(|a| a.manifest.assignment_id.clone());
+                        .and_then(|t| t.assignment_id.clone());
                     let mut tools_args = vec![
                         "tools".to_string(),
                         "--mcp".to_string(),
@@ -174,7 +177,6 @@ impl Session {
                     ]);
                     cmd.args(["-c", "mcp_servers.ringo_tools.default_tools_approval_mode=\"approve\""]);
                     if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
-                        t.assignment_id = bound_asgn;
                         t.set_mcp_status(true, "staged_task_turn");
                     }
                 } else if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
@@ -468,14 +470,13 @@ impl Session {
                 }
                 if mount_tools_mcp {
                     let bound_task = self.jobs[id - 1]
-                        .task_assignment
+                        .optimization_telemetry
                         .as_ref()
-                        .map(|a| a.manifest.task_id.clone())
-                        .or_else(|| self.selected_task.clone());
+                        .and_then(|t| t.task_id.clone());
                     let bound_asgn = self.jobs[id - 1]
-                        .task_assignment
+                        .optimization_telemetry
                         .as_ref()
-                        .map(|a| a.manifest.assignment_id.clone());
+                        .and_then(|t| t.assignment_id.clone());
                     let mut tools_args = vec![
                         "tools".to_string(),
                         "--mcp".to_string(),
@@ -501,7 +502,6 @@ impl Session {
                     allowed.push("mcp__ringo_tools__select_read".into());
                     allowed.push("mcp__ringo_tools__batch_read".into());
                     if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
-                        t.assignment_id = bound_asgn;
                         t.set_mcp_status(true, "staged_task_turn");
                     }
                 } else if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {

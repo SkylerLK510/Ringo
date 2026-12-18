@@ -3985,13 +3985,7 @@ pub fn main(argv: &[String], identity: Value, display_name: &str) -> i32 {
                 .as_deref()
                 .map(str::trim)
                 .filter(|m| super::context::MODES.contains(m));
-            let mode = match (given(&args.repo), args.base.as_deref(), args.head.as_deref()) {
-                (Some(repo), Some(base), Some(head)) => {
-                    super::context::choose_context_mode(Path::new(repo), base, head, None, valid_env).0
-                }
-                _ => valid_env.unwrap_or("auto").to_string(),
-            };
-            args.context_mode = Some(mode);
+            args.context_mode = Some(valid_env.unwrap_or("auto").to_string());
         }
     }
     if args.max_calls.is_some() {

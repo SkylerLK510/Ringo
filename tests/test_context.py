@@ -564,14 +564,22 @@ class WindowedTest(unittest.TestCase):
                 self.assertRegex(err.getvalue(), r'--context-mode works only with --repo|invalid choice')
 
     def test_review_repo_passes_the_mode_to_the_material(self):
-        repo, base, head = self.repo(lambda r: edit(r, 'a.py', ('return x + 100 ', 'return x + 1000 ')))
-        for mode in ('full', 'windowed', None):
-            trace = Path(self.tmp.name) / f'trace-{mode}'
+        # two changed files of about 38,000 bytes each: no flag still means auto, whatever the change's size
+        repo, base, head = self.repo(lambda r: (edit(r, 'a.py', ('return x + 100 ', 'return x + 1000 ')),
+                                                edit(r, 'b.py', ('return x + 100 ', 'return x + 1000 '))))
+        # RINGO_REVIEW_CONTEXT_MODE opts in to a mode when the flag is absent; a value that names no mode is ignored
+        for mode, env_mode, want in (('full', 'compact', 'full'), ('windowed', None, 'windowed'), (None, None, 'auto'),
+                                     (None, 'compact', 'compact'), (None, 'bogus', 'auto')):
+            trace = Path(self.tmp.name) / f'trace-{mode}-{env_mode}'
             argv = ['review', '--repo', str(repo), '--base', base, '--head', head, '--backend', 'finder-cmd', '--trace', str(trace)]
+            env = {k: v for k, v in os.environ.items() if k != 'RINGO_REVIEW_CONTEXT_MODE'}
             with mock.patch.object(backends, 'run_isolated', return_value='No defects found.'), \
+                    mock.patch.dict(os.environ, {**env, **({'RINGO_REVIEW_CONTEXT_MODE': env_mode} if env_mode else {})},
+                                    clear=True), \
                     mock.patch('sys.stderr', new_callable=io.StringIO), mock.patch('sys.stdout', new_callable=io.StringIO):
                 self.assertEqual(harness.main(argv + (['--context-mode', mode] if mode else [])), 0)
-            self.assertEqual((trace / 'material.txt').read_bytes().decode('utf-8'), context.build(repo, base, head, mode=mode or 'auto'))
+            self.assertEqual((trace / 'material.txt').read_bytes().decode('utf-8'), context.build(repo, base, head, mode=want),
+                             (mode, env_mode))
 
 
 def structured_source(bug='    total = total + 1  # the defect sits here\n', extra_class_attr='', long_body=0):
@@ -872,36 +880,23 @@ class CompactDependencyTest(unittest.TestCase):
         self.assertIn('return rates.get(tier, 0) / TAX_PRECISION', compact_body)
         self.assertIn('rate = compute_tax_rate(tier) / TAX_PRECISION', compact_body)
 
-    def test_choose_context_mode_unified_policy(self):
-        repo = Path(self.tmp.name) / 'mode-repo'
-        repo.mkdir()
-        git(repo, 'init', '-q')
-        (repo / 'small.py').write_text('x = 1\n')
-        git(repo, 'add', '-A')
-        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base')
-        base = git(repo, 'rev-parse', 'HEAD').strip()
-        (repo / 'small.py').write_text('x = 2\n')
-        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qam', 'small-head')
-        small_head = git(repo, 'rev-parse', 'HEAD').strip()
+    def test_compact_follows_local_values_and_marks_unfinished_expressions_cut(self):
+        rows = [''] * 200
+        rows[1] = '    rate: float = 0.25 if premium else 0.05'
+        rows[-1] = '    return price * (1 - rate / 100)'
+        body, _, cut = context._changed_windows_resolved('price.py', rows, {200}, 5, True)
+        self.assertIn('0.25 if premium', body)
+        self.assertFalse(cut)
+        rows[1] = '    rate = "("  # ['
+        self.assertFalse(context._changed_windows_resolved('price.py', rows, {200}, 5, True)[2])
+        # A continued expression is reported as cut; the file is still windowed, never sent whole.
+        rows[1] = '    rate = ('
+        body, spans, cut = context._changed_windows_resolved('price.py', rows, {200}, 5, True)
+        self.assertTrue(cut)
+        self.assertIn('rate = (', body)
+        self.assertNotIn('1-200', spans)
 
-        mode, reason, size = context.choose_context_mode(repo, base, small_head, env={})
-        self.assertEqual((mode, reason), ('auto', 'threshold'))
-        self.assertLessEqual(size, context.COMPACT_THRESHOLD)
-        self.assertEqual(context.choose_context_mode(repo, base, small_head, env={'RINGO_REVIEW_CONTEXT_MODE': 'full'})[:2],
-                         ('full', 'env'))
-        self.assertEqual(context.choose_context_mode(repo, base, small_head, explicit_mode='windowed',
-                                                     env={'RINGO_REVIEW_CONTEXT_MODE': 'full'})[:2],
-                         ('windowed', 'explicit'))
-
-        (repo / 'huge.py').write_text('# filler line\n' * 4000)
-        git(repo, 'add', 'huge.py')
-        git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'huge-head')
-        huge_head = git(repo, 'rev-parse', 'HEAD').strip()
-        mode, reason, size = context.choose_context_mode(repo, base, huge_head, env={})
-        self.assertEqual((mode, reason), ('compact', 'threshold'))
-        self.assertGreater(size, context.COMPACT_THRESHOLD)
-
-    def test_compact_retains_multi_hop_dependencies_and_auto_expands_on_truncation(self):
+    def test_compact_retains_multi_hop_dependencies_and_lists_definitions_cut_at_caps(self):
         repo = Path(self.tmp.name) / 'hop-repo'
         repo.mkdir()
         git(repo, 'init', '-q')
@@ -929,21 +924,41 @@ class CompactDependencyTest(unittest.TestCase):
         self.assertIn('SCALE_FACTOR = 100', body)
         self.assertIn('def base_multiplier():', body)
         self.assertIn('def apply_tier(tier):', body)
+        self.assertNotIn('referenced definitions were cut', m)
 
-        # Now add an oversized (> DEP_EXPAND_MAX_LINES) referenced definition: compact must auto-expand to whole file.
+        # An oversized (> DEP_EXPAND_MAX_LINES) referenced definition and more than DEP_MAX_DEFS referenced ones are
+        # cut at their caps: the file stays windowed (the budget still holds) and the manifest names it.
         huge_helper = 'def oversized_helper(x):\n' + ''.join(f'    x += {i}\n' for i in range(135)) + '    return x\n\n'
-        (repo / 'expand.py').write_text(huge_helper + padding + 'def entry(v):\n    return v\n')
-        git(repo, 'add', 'expand.py')
+        many = ''.join(f'def many_{i}(x):\n    return x + {i}\n\n' + f'GAP_{i} = 0\n' * 60 for i in range(14))
+        old_entry = 'def entry(v):\n    return v\n'
+        (repo / 'expand.py').write_text(huge_helper + padding + old_entry)
+        (repo / 'many.py').write_text(many + padding + old_entry)
+        git(repo, 'add', 'expand.py', 'many.py')
         git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base2')
         base2 = git(repo, 'rev-parse', 'HEAD').strip()
         (repo / 'expand.py').write_text(huge_helper + padding + 'def entry(v):\n    return oversized_helper(v)\n')
+        (repo / 'many.py').write_text(many + padding + 'def entry(v):\n    return '
+                                      + ' + '.join(f'many_{i}(v)' for i in range(14)) + '\n')
         git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qam', 'head2')
         head2 = git(repo, 'rev-parse', 'HEAD').strip()
 
         m2 = context.build(repo, base2, head2, mode='compact')
-        self.assertNotIn('(windowed:', section(m2, 'expand.py (after the change)'))
-        self.assertIn('    x += 134', section(m2, 'expand.py (after the change)'))
-        self.assertIn('Changed files auto-expanded to whole file', m2)
+        expand = section(m2, 'expand.py (after the change)')
+        self.assertIn('(windowed:', expand)
+        self.assertIn('    x += 118', expand)  # the first DEP_EXPAND_MAX_LINES lines of the definition
+        self.assertNotIn('    x += 119', expand)
+        many_block = section(m2, 'many.py (after the change)').split('--- outline ---')[0]
+        self.assertIn(f'{context.DEP_MAX_DEFS} referenced intra-file definition(s)', many_block)
+        self.assertEqual([i for i in range(14) if f'    return x + {i}\n' in many_block], list(range(12)))
+        self.assertIn('Changed files whose referenced definitions were cut (120-line or 12-definition cap):\n'
+                      '- expand.py\n- many.py\n', m2)
+        self.assertNotIn('auto-expanded', m2)
+        full2 = context.build(repo, base2, head2, mode='full')
+        self.assertLess(len(m2.encode()), len(full2.encode()) / 2)
+        # The changed files still go in at any budget, but the cut ones no longer go in whole.
+        tight = context.build(repo, base2, head2, budget=30_000, mode='compact')
+        self.assertNotIn('    x += 134', tight)
+        self.assertLess(len(tight.encode()), len(full2.encode()) / 2)
 
     def test_transitive_dependency_through_already_displayed_helper_and_bounded_excerpt(self):
         # Regression for extra.txt: when an intermediate helper (`mid`) is already inside `base_spans`
@@ -966,7 +981,7 @@ class CompactDependencyTest(unittest.TestCase):
             self.assertIn('def leaf():', body, f'width={width} dropped leaf(): deps={deps}')
 
         # Oversized referenced definition (> DEP_EXPAND_MAX_LINES) must retain its bounded excerpt in dep_spans
-        # AND signal auto-expansion (`expand=True`).
+        # AND report the cut (`cut=True`).
         huge_rows = [
             'def huge_helper(x):',
             *[f'    x += {i}' for i in range(135)],
@@ -977,10 +992,9 @@ class CompactDependencyTest(unittest.TestCase):
         ]
         c_point = len(huge_rows)
         c_base = context.spans_around(len(huge_rows), {c_point}, 5)
-        c_deps, c_expand = context.resolve_intra_file_dependencies('huge.py', huge_rows, {c_point}, c_base)
-        self.assertTrue(c_expand)
-        self.assertTrue(c_deps, 'bounded excerpt must be retained even when auto_expanded=True')
-        self.assertEqual(c_deps[0][0], 1)
+        c_deps, c_cut = context.resolve_intra_file_dependencies('huge.py', huge_rows, {c_point}, c_base)
+        self.assertTrue(c_cut)
+        self.assertEqual(c_deps, [[1, context.DEP_EXPAND_MAX_LINES]], 'the bounded excerpt is kept when cut')
 
 
 if __name__ == '__main__':

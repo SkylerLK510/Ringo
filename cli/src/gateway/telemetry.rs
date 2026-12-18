@@ -4,6 +4,7 @@
 //! validator reuse, MCP mount status, actual MCP tool usage, confirmed context delivery,
 //! delivered evidence with relevance scores, fallbacks, recovery calls, and complete token accounting.
 
+use crate::context_policy::Price;
 use crate::parse::Tokens;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -28,24 +29,42 @@ pub struct McpToolUsage {
     pub error_code: Option<String>,
 }
 
-/// Measured provider token consumption attached when a turn ends.
+/// Measured provider token consumption attached when a turn ends: the raw counts, and the input priced with the
+/// session's per-adapter `Price` (`Session::price_of`), so a cache read is not counted as if it were fresh input.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TokenConsumption {
     pub input: u64,
     pub cache_read: u64,
     pub cache_write: u64,
     pub output: u64,
+    /// Raw sum of the four counts above (a cache read counts as much as a fresh input token here).
     pub total: u64,
+    /// Input in thousandths of one fresh input token: `input * 1000 + cache_read * read_permille +
+    /// cache_write * write_permille`. Output is left out (`output` above): `Price` weighs only the input kinds.
+    #[serde(default)]
+    pub priced_input_permille: u64,
+    /// The price that weighted `priced_input_permille` (thousandths of a fresh input token per token).
+    #[serde(default)]
+    pub read_permille: u64,
+    #[serde(default)]
+    pub write_permille: u64,
 }
 
-impl From<Tokens> for TokenConsumption {
-    fn from(t: Tokens) -> Self {
+impl TokenConsumption {
+    pub fn priced(t: Tokens, price: Price) -> Self {
         Self {
             input: t.input,
             cache_read: t.cache_read,
             cache_write: t.cache_write,
             output: t.output,
             total: t.total(),
+            priced_input_permille: t
+                .input
+                .saturating_mul(1_000)
+                .saturating_add(t.cache_read.saturating_mul(price.read_permille))
+                .saturating_add(t.cache_write.saturating_mul(price.write_permille)),
+            read_permille: price.read_permille,
+            write_permille: price.write_permille,
         }
     }
 }
@@ -114,9 +133,9 @@ impl OptimizationTelemetry {
         }
     }
 
-    pub fn record_tokens(&mut self, tokens: Tokens, complete: bool) {
+    pub fn record_tokens(&mut self, tokens: Tokens, complete: bool, price: Price) {
         self.tokens_complete = complete;
-        self.tokens = Some(TokenConsumption::from(tokens));
+        self.tokens = Some(TokenConsumption::priced(tokens, price));
     }
 
     /// Fold actual MCP tool calls recorded by `ringo tools --mcp` into `<job_dir>/mcp-usage.jsonl`.
@@ -176,6 +195,7 @@ mod tests {
                 output: 40,
             },
             true,
+            Price::CLAUDE,
         );
         let val = serde_json::to_value(&t).unwrap();
         assert_eq!(val["mcp_mounted"], true);
@@ -186,5 +206,33 @@ mod tests {
         assert_eq!(val["delivered_evidence"][0]["relevance_score"], 9);
         assert_eq!(val["tokens_complete"], true);
         assert_eq!(val["tokens"]["total"], 690);
+        // 100 fresh + 500 reads at 0.05 + 50 one-hour writes at 2.0 = 225 fresh-input equivalents.
+        assert_eq!(val["tokens"]["priced_input_permille"], 225_000);
+        assert_eq!(val["tokens"]["read_permille"], 50);
+        assert_eq!(val["tokens"]["write_permille"], 2_000);
+    }
+
+    #[test]
+    fn priced_input_does_not_count_a_cache_read_as_fresh_input() {
+        let cached = Tokens {
+            input: 0,
+            cache_read: 10_000,
+            cache_write: 0,
+            output: 0,
+        };
+        let fresh = Tokens {
+            input: 2_000,
+            cache_read: 0,
+            cache_write: 0,
+            output: 0,
+        };
+        // More raw tokens, yet cheaper: the raw total alone would rank these the wrong way round.
+        let (a, b) = (
+            TokenConsumption::priced(cached, Price::CODEX),
+            TokenConsumption::priced(fresh, Price::CODEX),
+        );
+        assert!(a.total > b.total);
+        assert!(a.priced_input_permille < b.priced_input_permille);
+        assert_eq!((a.priced_input_permille, b.priced_input_permille), (500_000, 2_000_000));
     }
 }

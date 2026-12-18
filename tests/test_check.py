@@ -236,31 +236,28 @@ class CheckTest(unittest.TestCase):
         code, r = self.run_check('--test', PASS, '--no-review', env=env)
         self.assertEqual(r['verdict'], 'done')
 
-    def test_review_uses_unified_context_mode_and_respects_override(self):
-        # Small changes default to 'auto' (full changed files); overrides win cleanly.
+    def test_review_context_defaults_to_auto_and_compact_is_opt_in(self):
+        # No flag and no RINGO_REVIEW_CONTEXT_MODE: `ringo review`'s own default, auto, whatever the change's size.
         self.assertEqual(check.resolve_context_mode(None, {}), 'auto')
         self.assertEqual(check.resolve_context_mode(None, {'RINGO_REVIEW_CONTEXT_MODE': 'full'}), 'full')
         self.assertEqual(check.resolve_context_mode('compact', {'RINGO_REVIEW_CONTEXT_MODE': 'full'}), 'compact')
         self.assertEqual(check.resolve_context_mode(None, {'RINGO_REVIEW_CONTEXT_MODE': 'bogus'}), 'auto')
-        # Large changes (> 48 KB changed files) automatically select dependency-aware 'compact'.
-        (self.repo / 'large.py').write_text('# filler line\n' * 4000)
-        p_compact = self.tmp / 'prompt_compact.txt'
-        code, r_compact = self.run_check('--test', PASS, env={**self.env, 'PROMPT_FILE': str(p_compact)})
-        self.assertEqual((code, r_compact['verdict']), (0, 'done'), r_compact)
-        self.assertEqual(r_compact['review']['context_mode'], 'compact')
-        self.assertEqual(r_compact['review']['context_telemetry']['reason'], 'threshold')
-        compact_text = p_compact.read_text()
-        self.assertIn('; changed files: compact', compact_text)
-        p_full = self.tmp / 'prompt_full.txt'
-        code, r_full = self.run_check('--test', PASS, '--context-mode', 'full',
-                                      env={**self.env, 'PROMPT_FILE': str(p_full)})
-        self.assertEqual((code, r_full['verdict']), (0, 'done'), r_full)
-        self.assertEqual(r_full['review']['context_mode'], 'full')
-        self.assertEqual(r_full['review']['context_telemetry']['reason'], 'explicit')
-        full_text = p_full.read_text()
-        self.assertNotIn('; changed files: compact', full_text)
-        self.assertLess(len(compact_text), len(full_text))
-
+        env = {k: v for k, v in self.env.items() if k != 'RINGO_REVIEW_CONTEXT_MODE'}
+        (self.repo / 'large.py').write_text('# filler line\n' * 4000)  # > 48 KB of changed files
+        prompts = {}
+        for name, args, extra in (('default', (), {}), ('flag', ('--context-mode', 'compact'), {}),
+                                  ('env', (), {'RINGO_REVIEW_CONTEXT_MODE': 'compact'})):
+            prompts[name] = self.tmp / f'prompt_{name}.txt'
+            code, r = self.run_check('--test', PASS, *args, env={**env, **extra, 'PROMPT_FILE': str(prompts[name])})
+            self.assertEqual((code, r['verdict']), (0, 'done'), r)
+            want = ('auto', 'default') if name == 'default' else ('compact', {'flag': 'explicit'}.get(name, name))
+            self.assertEqual((r['review']['context_mode'], r['review']['context_telemetry']['reason']), want, name)
+        default_text = prompts['default'].read_text()
+        self.assertNotIn('; changed files:', default_text)  # auto equals full when the change fits the budget
+        self.assertIn('# filler line\n' * 4000, default_text)
+        for name in ('flag', 'env'):
+            self.assertIn('; changed files: compact', prompts[name].read_text())
+            self.assertLess(len(prompts[name].read_text()), len(default_text))
 
 if __name__ == '__main__':
     unittest.main()

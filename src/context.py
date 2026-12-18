@@ -27,14 +27,13 @@ from pathlib import Path, PurePosixPath
 
 BUDGET = 400_000      # bytes of material, including the change itself and the manifest
 WHOLE_FILE = 16_000   # an unchanged file up to this size goes in whole; a larger one as windows around matches
-COMPACT_THRESHOLD = 48_000  # changed-file bytes above which default review context uses dependency-aware compact mode
 WINDOW = 15           # lines of context above and below each match in a windowed file
 LISTED = 200          # manifest lines per list before it summarizes the rest
 CHANGED_WINDOW = 25   # lines above and below each changed line in a windowed changed file (to be tuned by measurement)
 DEP_REF_WINDOW = 3        # lines above and below each changed line scanned for intra-file referenced identifiers
 DEP_MAX_LINES = 40        # initial line target per referenced intra-file definition in compact mode
-DEP_EXPAND_MAX_LINES = 120  # auto-expanded line cap per referenced definition before escalating to whole file
-DEP_MAX_DEFS = 12         # maximum referenced intra-file definitions included per file before escalating to whole file
+DEP_EXPAND_MAX_LINES = 120  # line cap per referenced definition; a longer one is cut there and the manifest says so
+DEP_MAX_DEFS = 12         # maximum referenced intra-file definitions included per file; past it the manifest says so
 DEP_MAX_HOPS = 3          # maximum transitive intra-file dependency hops in compact mode
 REFILL_STEPS = (60, 150)  # auto mode re-widens windowed changed files through these, then to the whole file
 LONG_LINE = 1000      # in windowed mode a longer line is cut to this many characters
@@ -616,7 +615,7 @@ def _changed_windows_resolved(path, rows, points, width, include_deps=False):
     count = len(rows)
     clamped = {min(max(n, 1), count) for n in points}
     base_spans = spans_around(count, clamped, width)
-    deps, needs_whole = resolve_intra_file_dependencies(path, rows, clamped, base_spans) if include_deps else ([], False)
+    deps, deps_cut = resolve_intra_file_dependencies(path, rows, clamped, base_spans) if include_deps else ([], False)
     if deps:
         spans = merge_spans([*base_spans, *deps])
         head = (f'(windowed: {count} lines at head; shown: \u00b1{width} lines around each change, '
@@ -627,7 +626,19 @@ def _changed_windows_resolved(path, rows, points, width, include_deps=False):
         head = (f'(windowed: {count} lines at head; shown: \u00b1{width} lines around each change and the outline below; '
                 'other lines are unchanged since the merge base)\n')
     return (head + ''.join(span_text(rows, a, b) for a, b in spans) + outline(rows, spans, path.endswith('.py')),
-            [f'{a}-{b}' for a, b in spans], needs_whole)
+            [f'{a}-{b}' for a, b in spans], deps_cut)
+
+
+# Local assignments matter to compact windows, but must not flood the global symbol index or outline.
+LOCAL_BINDING = re.compile(rf'^\s*(?:(?:let(?:\s+mut)?|var|const)\s+)?({IDENT})\s*(?::[^=]*)?=(?!=|>)')
+
+
+_LITERAL_OR_COMMENT = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|#.*|//.*""")
+
+
+def _binding_continues(row, python):
+    code = _LITERAL_OR_COMMENT.sub(lambda m: m[0] if m[0].startswith('//' if python else '#') else '', row)
+    return code.rstrip().endswith('\\') or any(code.count(a) > code.count(b) for a, b in ('()', '[]', '{}'))
 
 
 def _ident_tokens(line):
@@ -697,8 +708,8 @@ def _definition_span(rows, line_no, python, max_lines=DEP_EXPAND_MAX_LINES):
 
 
 def resolve_intra_file_dependencies(path, rows, points, base_spans):
-    """Transitive intra-file referenced definitions (up to DEP_MAX_HOPS) plus whether any referenced definition
-    was truncated or exceeded DEP_MAX_DEFS so the caller can auto-expand to the whole file."""
+    """Transitive intra-file referenced definitions (up to DEP_MAX_HOPS) plus whether any were cut: a referenced
+    definition longer than DEP_EXPAND_MAX_LINES (kept as its first lines), or more than DEP_MAX_DEFS of them."""
     count = len(rows)
     if count == 0 or not points:
         return [], False
@@ -713,6 +724,7 @@ def resolve_intra_file_dependencies(path, rows, points, base_spans):
         return [], False
     python = path.endswith('.py')
     dep_spans = []
+    cut = False
     visited_defs = set()
     seen_refs = set()
     for _ in range(DEP_MAX_HOPS):
@@ -722,7 +734,10 @@ def resolve_intra_file_dependencies(path, rows, points, base_spans):
         for i in range(1, count + 1):
             if i in visited_defs:
                 continue
-            if text_symbols([], [rows[i - 1]]) & frontier:
+            row = rows[i - 1]
+            binding = LOCAL_BINDING.match(row)
+            local_ref = binding and binding[1] in frontier
+            if local_ref or text_symbols([], [row]) & frontier:
                 visited_defs.add(i)
                 span, truncated = _definition_span(rows, i, python, DEP_EXPAND_MAX_LINES)
                 a, b = span
@@ -732,53 +747,18 @@ def resolve_intra_file_dependencies(path, rows, points, base_spans):
                         return dep_spans, True
                     dep_spans.append([a, b])
                     displayed.update(range(a, b + 1))
-                if truncated:
-                    return dep_spans, True
+                # Indentation alone cannot establish the end of a continued expression: such a binding counts as cut.
+                cut = cut or truncated or bool(local_ref and _binding_continues(row, python))
                 for k in range(a, b + 1):
                     next_refs.update(_ident_tokens(rows[k - 1]))
         seen_refs |= frontier
         frontier = next_refs - seen_refs
-    return dep_spans, False
+    return dep_spans, cut
 
 
 def intra_file_dependency_spans(path, rows, points, base_spans):
     """Referenced unchanged definitions elsewhere in the same large changed file (compact mode)."""
     return resolve_intra_file_dependencies(path, rows, points, base_spans)[0]
-
-
-def changed_files_bytes(repo, base, head):
-    """Total blob bytes of changed files at head (read-only, offline)."""
-    repo = Path(repo)
-    base_id, head_id = commit(repo, base, 'base'), commit(repo, head, 'head')
-    mb = git(repo, 'merge-base', base_id, head_id).strip()
-    pairs = changes(repo, mb, head_id)
-    total = 0
-    with Objects(repo) as objects:
-        for _, new in pairs:
-            if not new:
-                continue
-            found = objects.read(head_id, new)
-            if found and found[0] == 'blob':
-                total += len(found[1])
-    return total
-
-
-def choose_context_mode(repo, base, head, explicit_mode=None, env=None):
-    """Unified dependency-aware review context mode selection: explicit > RINGO_REVIEW_CONTEXT_MODE >
-    'compact' when changed files exceed COMPACT_THRESHOLD bytes else 'auto'. Returns (mode, reason, changed_bytes)."""
-    if explicit_mode:
-        return explicit_mode, 'explicit', None
-    source_env = os.environ if env is None else env
-    env_mode = (source_env.get('RINGO_REVIEW_CONTEXT_MODE') or '').strip()
-    if env_mode:
-        return env_mode, 'env', None
-    try:
-        total = changed_files_bytes(repo, base, head)
-    except ContextError:
-        return 'auto', 'fallback', None
-    if total > COMPACT_THRESHOLD:
-        return 'compact', 'threshold', total
-    return 'auto', 'threshold', total
 
 
 def merge_spans(spans):
@@ -1024,7 +1004,7 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
             entry = {'path': path, 'text': text, 'rows': [cut_line(r) for r in raw],
                      'points': points[pair_of[path]], 'index': len(parts), 'whole': False, 'units': None, 'long': [],
                      'clipped': [], 'cut': frozenset(n for n, r in enumerate(raw, 1) if len(r) > LONG_LINE),
-                     'include_deps': compact, 'auto_expanded': False}
+                     'include_deps': compact, 'deps_cut': False}
             if structured and path.endswith('.py'):
                 # a deletion's line above, past blank lines (git may put the deleted lines after a blank one)
                 above = {next((k for k in range(min(n, len(raw)), 0, -1) if raw[k - 1].strip(' \t\x0c')), n)
@@ -1080,6 +1060,7 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
     def manifest():
         wnotes = [f"{w['path']}: lines {', '.join(w['spans'])} of {len(w['rows'])}" if w['spans']
                   else f"{w['path']}: no changed lines of {len(w['rows'])}" for w in wfiles if not w['whole']]
+        deps_cut = [w['path'] for w in wfiles if w['deps_cut'] and not w['whole']]
         lines = ['=== context manifest ===',
                  f'Built by Ringo from git objects, read-only: base {base_id}, head {head_id}, merge-base {mb}; '
                  f'budget {budget} bytes' + ('; changed files: compact' if compact else
@@ -1096,8 +1077,8 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
                     f'Decode each {DIFF_ESCAPE.strip()} line from base64, including its original line ending.']
                    if diff_escaped else []),
                  *(['Changed files sent as windows:', *listing(wnotes),
-                    *(['Changed files auto-expanded to whole file (missing or truncated intra-file dependencies):',
-                       *listing([w['path'] for w in wfiles if w.get('auto_expanded')])] if any(w.get('auto_expanded') for w in wfiles) else []),
+                    *([f'Changed files whose referenced definitions were cut ({DEP_EXPAND_MAX_LINES}-line or '
+                       f'{DEP_MAX_DEFS}-definition cap):', *listing(deps_cut)] if deps_cut else []),
                     'Generated or lock files shown as a stat line (file block and diff):', *listing(cut_notes),
                     'Generated or lock files whose diff was kept:', *listing(kept_notes)] if windowed else []),
                  *([f'Enclosing units over {UNIT_LINES} lines, windowed instead of whole:',
@@ -1192,17 +1173,15 @@ def whole_block(entry):
 def wide(entry, width):
     """Set a windowed changed file's block, spans and width: windows of +-width lines around its changes. A block
     that is not smaller in bytes than the whole file (a new file, or windows covering nearly all of it, with their
-    line numbers and outline) is the whole file instead: windowing never sends more than full mode does."""
-    needs_whole = False
+    line numbers and outline) is the whole file instead: windowing never sends more than full mode does. In compact
+    mode the windows also hold referenced definitions, within their caps (the manifest lists files cut by them)."""
     if entry.get('units') is not None:
         body, entry['spans'], entry['long'], entry['clipped'] = structured_windows(
             entry['rows'], entry['points'], width, entry['units'], entry['cut'])
     else:
-        body, entry['spans'], needs_whole = _changed_windows_resolved(
+        body, entry['spans'], entry['deps_cut'] = _changed_windows_resolved(
             entry['path'], entry['rows'], entry['points'], width, include_deps=bool(entry.get('include_deps')))
     block, entry['width'] = f"=== {entry['path']} (after the change) ===\n{body}", width
-    if needs_whole:
-        block, entry['whole'], entry['auto_expanded'] = whole_block(entry), True, True
-    elif len(block.encode()) >= len(whole_block(entry).encode()):
+    if len(block.encode()) >= len(whole_block(entry).encode()):
         block, entry['whole'] = whole_block(entry), True
     entry['block'] = block
