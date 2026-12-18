@@ -5,17 +5,32 @@ immutable evidence snapshots and serve both agents the same evidence through a r
 describes what exists, the state it keeps, the wire shapes and the limits. The shell reference (`SHELL.md`) covers
 `/task` itself; the plan is `RINGO-TASK-ENGINE-PLAN.md`.
 
-Scope of this milestone:
+Gateway capabilities
 
 | Capability | State |
 | --- | --- |
 | Persistent repository-bound tasks, owner updates, attached agent jobs | Phase 1, `/task ...` |
 | Versioned full and delta assignments with durable acknowledgement | Implemented |
 | Registered immutable evidence with opaque, task-scoped IDs | Implemented |
-| Read-only `discover`, `task_read`, `evidence_read`, `evidence_search`, `batch_read` | Implemented |
+| Read-only `discover`, `select_read`, `task_read`, `evidence_read`, `evidence_search`, `batch_read` | Implemented |
 | `ringo tools` stdin/stdout adapter | Implemented |
 | Configured checks and model-producing reviews | Not in this milestone |
-| MCP transport, JavaScript runtime, arbitrary shell, RAG, automatic routing, local agent loop | Deliberately absent |
+| Task-bound MCP and host-side evidence selection | Implemented |
+
+## Automatic evidence delivery
+
+On eligible selected-task turns the host ranks registered evidence against the current prompt and task objective.
+It filters candidates through the assignment grant, then includes up to three bounded UTF-8 excerpts as
+untrusted data. New snapshots become available after the assignment is published. When a turn resumes without
+a new assignment, Ringo looks up the acknowledged grant for that thread. If the grant cannot be established,
+Ringo skips prefetch and tool attachment.
+
+Claude and Codex can use `ringo tools --mcp` over stdio on eligible read turns. The host passes
+`--task` and `--assignment` to bind `select_read` and `batch_read` to the turn. Antigravity uses host-side
+selection only. Set `RINGO_TOOLS_MCP=0` to disable tool attachment or `RINGO_GATEWAY_ORCHESTRATOR=0`
+to disable host-side prefetch. These settings are independent. Check the job's
+`optimization-telemetry.json` for recorded calls and per-call outcomes. An attached server alone does
+not establish that the provider used a tool or that tokens were saved.
 
 ## Where state lives
 
@@ -148,7 +163,7 @@ response limit.
 | `task_read` | `task_id`, `task_revision?`, `include_validator?`, `if_none_match?` | bounded owner state and registration metadata, or an opt-in unchanged receipt |
 | `evidence_read` | `task_id`, `evidence_id`, `max_bytes?`, `offset?`, `cursor?`, `assignment_id?` | one bounded slice of an immutable snapshot |
 | `evidence_search` | `task_id`, `evidence_id`, `query`, `mode?`, `ignore_case?`, `max_matches?`, `offset?`, `cursor?`, `assignment_id?`, `context_lines?` | matches and bounded excerpts from one verified immutable snapshot |
-| `batch_read` | `steps` (≤ 8 `{tool, params}`) | independent `task_read`/`evidence_read`/`evidence_search` results with per-step status and `complete` |
+| `batch_read` | `steps` (≤ 8 `{tool, params}`) | independent `task_read`/`evidence_read`/`evidence_search`/`select_read` results with per-step status and `complete` |
 | `select_read` | task and [read intent](#select-one-read) | the selected operation's envelope, including its name in `op` |
 
 #### Select one read
@@ -183,7 +198,7 @@ For hits with partially overlapping excerpts or when neighboring lines matter, u
 On a valid selection the response `op` names the operation that ran, including when that operation refuses
 the request. The result, absence note, revision, cursor and error semantics are those of the named operation.
 Conflicting or unrecognized selectors return `invalid_request` with `op: "select_read"` before a read. For
-example, a pattern with an offset is ambiguous. Batches accept only explicit operations.
+example, a pattern with an offset is ambiguous. In a batch, each `select_read` step resolves its own intent. Nested batches are rejected.
 
 For a task state read that the host plans to retain, set `"include_validator":true` to get a validator
 with the full projection. Confirm a retained projection by passing its validator as `if_none_match`. After
@@ -264,8 +279,7 @@ be used as a search cursor, and a changed query refuses a stale cursor. Offsets 
 so paged word boundaries and anchors have the same meaning as a single search. A no-match result means only no
 match in the scanned range of this snapshot; it establishes nothing about other evidence or the live repository.
 Use `evidence_read` to recover the surrounding bytes when needed. Assignment scope is optional and has exactly the
-same capability semantics as a scoped read. This adds no provider-native MCP transport or automatic tool attachment;
-callers use the existing `ringo tools` adapter.
+same capability semantics as a scoped read. The task-bound MCP adapter enforces the assignment grant on evidence reads and searches.
 
 ### Host limits (fixed in code)
 
@@ -322,9 +336,8 @@ input, unwritable output, or a state root that cannot be opened). It is allowed 
 
 ## Adapter limitations
 
-- There is no MCP server, no JavaScript runtime, no arbitrary shell and no unrestricted MCP federation. Hosts that
-  cannot call a command get the rendered assignment text as a bounded textual fallback and nothing more; support is
-  not claimed to be identical across providers.
+- The MCP adapter exposes two read tools. It has no JavaScript runtime, arbitrary shell or MCP federation.
+  Hosts without tool support can still receive a bounded textual assignment.
 - `task_read` is task-scoped. It reports evidence IDs, digests and sizes, not contents, and it never emits private job
   directories, request receipts or file-read capabilities. Narrow grants belong to `evidence_read`'s
   `assignment_id`.
