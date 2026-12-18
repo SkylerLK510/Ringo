@@ -1,5 +1,14 @@
 # Local worker (standalone, bounded)
 
+Ringo has two local-model paths, and this page covers both. They share no code:
+
+- The standalone Python worker (`python3 -m local_worker`, the `local_worker/` package), described from the next
+  paragraph on. It refuses live generation until a runtime is certified, and it never writes into the owner's
+  folder.
+- The experimental `ollama` agent (`@ollama`, run as `ringo local-worker` from `cli/src/local_agent.rs`). It does
+  live generation and edits the owner's folder. See
+  [The experimental ollama agent](#the-experimental-ollama-agent-ollama) below.
+
 This is the first deliverable of `OPENCODE-LOCAL-WORKHORSE-HANDOFF.md`: an
 independent local inference worker with versioned input/output, a real deadline,
 bounded checks and a local-only routing policy. It has no dependency on the
@@ -129,3 +138,40 @@ behavior, no-cloud-call rule, cancellation cleanup, malformed output bounds,
 request-ID conflict handling and the hung-request server-side stop. Live
 smoke, the 12-task development comparison and opt-in gateway integration are
 later deliverables and are not authorized by this implementation.
+
+## The experimental ollama agent (`@ollama`)
+
+`@ollama` is **experimental and opt-in**. It is not the Python worker above, and none of that worker's
+certification, two-call ceiling or worktree isolation applies.
+
+- **Setup.** First-run setup lists `ollama` when the `ollama` program is on PATH, but leaves it unselected:
+  pressing Enter never sets it up, and `ringo doctor` checks it only once it is set up. To add it, type `ollama` at
+  `ringo setup` (or `/setup`). The turns need a model the agent can call. By default that is `ringo-coder`: run
+  `ollama pull qwen2.5-coder:7b`, then `ollama create ringo-coder -f` with Ringo's
+  `scripts/ringo_coder/Modelfile.ringo-coder`. Setup prints these commands, with the file's whole path when this
+  install has a copy.
+- **What a turn does.** The shell runs `ringo local-worker`, which makes live calls to an OpenAI-compatible
+  endpoint. The endpoint is `RINGO_LOCAL_URL` (default `http://127.0.0.1:11434/v1/chat/completions`); plain HTTP
+  goes only to a loopback host unless `RINGO_LOCAL_ALLOW_REMOTE=1`. The model is `RINGO_LOCAL_MODEL` (default
+  `ringo-coder`), and the window is `RINGO_LOCAL_WINDOW` (default 32768).
+- **Tools by mode.**
+  - Read mode: `read_file`, `ringo_hydrate` and `ringo_evidence_search`.
+  - Ask and auto mode add `write_file`, which edits the **owner's folder** as any agent's turn there does (with
+    `/undo` where Ringo can take one). Paths are confined to the folder: no absolute paths, no `..`, no symlink
+    that leads out.
+  - `run_command` exists only in **auto** mode with `RINGO_LOCAL_COMMANDS=1`. It runs `/bin/sh -c` in the folder
+    with **no OS sandbox**, and its process group is killed after `RINGO_LOCAL_COMMAND_TIMEOUT_S` seconds (default
+    120). The worker cannot ask the owner. So in ask mode it runs no command, and in auto mode it refuses any
+    command an always-ask rule names (Ringo's own, such as `sudo` or a force push, and the owner's
+    `permissions.json` ones).
+- **What it keeps.** These live in the session folder (`~/.local/share/ringo/shell/<session>/`, private to the
+  owner, outside the repository):
+  - `local_threads/*.json`: the whole conversation, file contents included;
+  - the evidence store (`evidence/blobs/`) of folded tool output;
+  - the owner-rules ledger, `state_ledger.jsonl`, which holds the owner's own words only;
+  - `compaction_receipts.jsonl` and the `spans.jsonl` hash chain, which `ringo trace-audit SESSION_DIR` checks.
+- A fresh `@ollama` conversation always opens with Ringo's `<ringo_epoch_brief>` (owner rules and evidence
+  handles). Claude and Codex get it only with `RINGO_EPOCH_BRIEF=1`, and the `ringo_ctx` tools only with
+  `RINGO_CONTEXT_MCP=1`. Both are experimental too, as is `RINGO_EDIT_TX_GUARD=1`, which keeps a warm
+  conversation after a turn that edited files and ran no command where the cost model would start fresh. Ringo
+  keeps the ledger and the `spans.jsonl` chain for Claude and Codex turns as well; `/trace` shows the chain's check.
