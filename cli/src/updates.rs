@@ -1659,7 +1659,9 @@ pub fn check_release_detailed(full: bool) -> (String, Option<Release>, Option<St
     let outcome = if full {
         release(&["update"])
     } else {
-        check_release_native(&ringo_cli::state_root(), &ringo_cli::ringo_home())
+        quick_release_check(&ringo_cli::state_root(), &ringo_cli::ringo_home(), || {
+            release(&["update", "--check"])
+        })
     };
     match outcome {
         Ok(answer) => {
@@ -1668,6 +1670,21 @@ pub fn check_release_detailed(full: bool) -> (String, Option<Release>, Option<St
         }
         Err(e) if full => (format!("  the pipelines' release was not checked: {e}"), None, Some(e)),
         Err(e) => (String::new(), None, Some(e)),
+    }
+}
+
+/// The shell's opening check, `release update --check`. Native on unix, where a differential test holds it to
+/// Python's answer; Python's own (`python`) when the native check fails, since it refuses a few states Python
+/// accepts, and on other systems, which have no native parity test.
+fn quick_release_check(
+    root: &Path,
+    source: &Path,
+    python: impl FnOnce() -> Result<serde_json::Value, String>,
+) -> Result<serde_json::Value, String> {
+    if cfg!(unix) {
+        check_release_native(root, source).or_else(|_| python())
+    } else {
+        python()
     }
 }
 
@@ -1914,14 +1931,19 @@ fn status_text(
         out.push(format!("  {:<pad$}  {detail}", s.name));
     }
     if pipelines {
-        let (line, _) = check_release(false);
-        if line.is_empty() {
-            out.push("  pipelines  up to date with this Ringo".into());
-        } else {
-            out.push(line);
-        }
+        let (line, _, error) = check_release_detailed(false);
+        out.push(pipelines_status(line, error));
     }
     out.join("\n")
+}
+
+/// `/update status`'s pipelines line: a check that failed says so rather than passing for up to date.
+fn pipelines_status(line: String, error: Option<String>) -> String {
+    match error {
+        Some(e) => format!("  pipelines  not checked: {e}"),
+        None if line.is_empty() => "  pipelines  up to date with this Ringo".into(),
+        None => line,
+    }
 }
 
 const UPDATE_USAGE: &str = "\
@@ -2989,6 +3011,7 @@ mod tests {
 
         // Build a real staged & active release bundle using Python's own src/releases.py
         let setup_script = r#"
+import json
 import sys
 from pathlib import Path
 repo = Path(sys.argv[1])
@@ -3003,6 +3026,8 @@ manifest = {
     "default_review_sha256": inv["prompts/review.md"],
     "python_cache_tag": "cpython-314",
 }
+if sys.argv[3:] == ["deep"]:  # nested past the native parser's limit, which Python reads
+    manifest["quality"]["deep"] = json.loads("[" * 200 + "]" * 200)
 rid = releases.sha(manifest)
 bundle = root / "bundles" / rid
 bundle.mkdir(parents=True, exist_ok=True)
@@ -3115,7 +3140,101 @@ print(rid)
         assert!(check_release_native(&dir, repo_root).is_err());
         let _ = fs::remove_file(&link_path);
 
+        // 5. A release the native check refuses and Python accepts: the shell's check gives Python's answer
+        let deep = dir.join("deep");
+        let out = Command::new(&python)
+            .args(["-c", setup_script])
+            .arg(repo_root)
+            .arg(&deep)
+            .arg("deep")
+            .output()
+            .expect("python setup");
+        assert!(
+            out.status.success(),
+            "setup failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let deep_rid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let python_check = || {
+            let out = Command::new(&python)
+                .arg(repo_root.join("ringo.py"))
+                .args(["release", "--state"])
+                .arg(&deep)
+                .args(["update", "--check"])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+            }
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).map_err(|e| e.to_string())
+        };
+        assert!(check_release_native(&deep, repo_root).is_err());
+        assert_eq!(
+            python_check(),
+            Ok(serde_json::json!({"active": deep_rid, "behind": false}))
+        );
+        assert_eq!(quick_release_check(&deep, repo_root, python_check), python_check());
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_opening_release_check_falls_back_to_python_when_the_native_check_fails() {
+        let dir = std::env::temp_dir().join(format!("ringo-rel-check-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let python_said = serde_json::json!({"active": "a".repeat(64), "behind": true});
+
+        // A pointer the native check refuses (a duplicate key): Python's answer, or Python's reason, stands.
+        fs::write(
+            dir.join("active.json"),
+            r#"{"version": 1, "version": 1, "active": null, "previous": null}"#,
+        )
+        .unwrap();
+        assert!(check_release_native(&dir, repo_root).is_err());
+        assert_eq!(
+            quick_release_check(&dir, repo_root, || Ok(python_said.clone())),
+            Ok(python_said.clone())
+        );
+        assert_eq!(
+            quick_release_check(&dir, repo_root, || Err("python refused it".into())),
+            Err("python refused it".to_string())
+        );
+
+        // The native check answers: Python runs only where there is no native check.
+        fs::remove_file(dir.join("active.json")).unwrap();
+        let ran = std::cell::Cell::new(false);
+        let answer = quick_release_check(&dir, repo_root, || {
+            ran.set(true);
+            Ok(python_said.clone())
+        })
+        .unwrap();
+        assert_eq!(ran.get(), !cfg!(unix));
+        if cfg!(unix) {
+            assert_eq!(
+                answer,
+                serde_json::json!({"active": serde_json::Value::Null, "behind": false})
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pipelines_status_says_when_the_release_check_failed() {
+        assert_eq!(
+            pipelines_status(String::new(), None),
+            "  pipelines  up to date with this Ringo"
+        );
+        assert_eq!(
+            pipelines_status("  the pipelines run an older release".into(), None),
+            "  the pipelines run an older release"
+        );
+        assert_eq!(
+            pipelines_status(String::new(), Some("bundle file was changed".into())),
+            "  pipelines  not checked: bundle file was changed"
+        );
     }
 
     #[test]

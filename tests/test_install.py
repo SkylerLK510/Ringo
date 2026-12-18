@@ -21,6 +21,9 @@ TARGETS = {
 TARGET = TARGETS.get((platform.system(), platform.machine()))
 COMMIT = "b19799a17c4c8de0c3333b1123d57d846f564006"
 BINARY = "#!/bin/sh\necho release ringo\n"
+# a ringo of an earlier install: the installers know Ringo's binary by this string in it, read and never run
+EARLIER_RINGO = "#!/bin/sh\n# RINGO_RELEASE_HOME\necho old ringo\n"
+AS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 
 
 @unittest.skipUnless(TARGET and shutil.which("sh") and shutil.which("python3"), "install.sh is for macOS and Linux")
@@ -84,6 +87,21 @@ class InstallScriptTest(unittest.TestCase):
         (self.dest / "ringo").write_text("tampered\n")
         self.assert_installed(self.install())
 
+    def test_cached_binary_must_match_the_archive_even_if_its_receipt_matches(self):
+        self.assert_installed(self.install())
+        modified = b"#!/bin/sh\necho modified\n"
+        (self.dest / "ringo").write_bytes(modified)
+        receipt_path = self.dest / ".prebuilt.json"
+        receipt = json.loads(receipt_path.read_text())
+        receipt["binary_sha256"] = hashlib.sha256(modified).hexdigest()
+        receipt_path.write_text(json.dumps(receipt))
+        self.assert_installed(self.install())
+
+    def test_an_install_with_modified_nested_runtime_is_repaired(self):
+        self.assert_installed(self.install())
+        (self.dest / "src" / "backend.py").write_text("# changed backend\n")
+        self.assert_installed(self.install())
+
     def test_an_install_with_missing_nested_runtime_is_repaired(self):
         self.assert_installed(self.install())
         (self.dest / "src" / "backend.py").unlink()
@@ -122,26 +140,62 @@ cp "$FIXTURE_RELEASE/$7" "$9"
             GITHUB_TOKEN="",
         ))
 
-    def test_updates_existing_ringo_on_path_when_install_dir_not_set(self):
-        existing_dir = self.root / "cargo-bin"
-        existing_dir.mkdir()
-        existing_bin = existing_dir / "ringo"
-        existing_bin.write_text("#!/bin/sh\necho old ringo\n")
-        existing_bin.chmod(0o755)
+    def install_with_ringo_first_on_path(self, existing_dir):
         env = dict(
             os.environ,
             RINGO_RELEASE_URL=f"file://{self.feed}",
             RINGO_RELEASE_HOME=str(self.state),
+            HOME=str(self.root / "home"),
             PATH=f"{existing_dir}:{os.environ.get('PATH', '')}",
         )
         env.pop("RINGO_INSTALL_DIR", None)
         with (ROOT / "install.sh").open() as script:
-            result = subprocess.run(["sh"], stdin=script, cwd=self.root, env=env, capture_output=True,
-                                    text=True, timeout=60)
+            return subprocess.run(["sh"], stdin=script, cwd=self.root, env=env, capture_output=True,
+                                  text=True, timeout=60)
+
+    @unittest.skipIf(AS_ROOT, "as root the installer never takes over a ringo on PATH")
+    def test_updates_existing_ringo_on_path_when_install_dir_not_set(self):
+        existing_dir = self.root / "cargo-bin"
+        existing_dir.mkdir()
+        existing_bin = existing_dir / "ringo"
+        existing_bin.write_text(EARLIER_RINGO)
+        existing_bin.chmod(0o755)
+        result = self.install_with_ringo_first_on_path(existing_dir)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(existing_bin.read_text(), BINARY)
         self.assertIn("release ringo", result.stdout)
         self.assertEqual(result.stderr, "")
+        self.assertFalse((self.root / "home" / ".local" / "bin" / "ringo").exists())
+
+    def test_a_ringo_on_path_that_is_not_this_users_ringo_binary_is_left_alone(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        cases = {
+            "another program called ringo": ("#!/bin/sh\necho some other ringo\n", False),
+            "a package manager's symlink to Ringo": (EARLIER_RINGO, True),
+        }
+        if AS_ROOT:
+            cases["Ringo's binary, installing as root"] = (EARLIER_RINGO, False)
+        for number, (case, (text, linked)) in enumerate(cases.items()):
+            with self.subTest(case):
+                existing_dir = self.root / f"bin-{number}"
+                existing_dir.mkdir()
+                existing_bin = existing_dir / "ringo"
+                target = elsewhere / f"ringo-{number}" if linked else existing_bin
+                target.write_text(text)
+                target.chmod(0o755)
+                if linked:
+                    existing_bin.symlink_to(target)
+                installed = self.root / "home" / ".local" / "bin" / "ringo"
+                installed.unlink(missing_ok=True)
+                result = self.install_with_ringo_first_on_path(existing_dir)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(existing_bin.is_symlink(), linked)
+                self.assertEqual(target.read_text(), text)
+                self.assertEqual(sorted(path.name for path in existing_dir.iterdir()), ["ringo"])
+                self.assertEqual(installed.read_text(), BINARY)
+                self.assertIn("shadow", result.stderr)
+                self.assertIn(str(existing_bin), result.stderr)
 
     def test_warns_when_earlier_ringo_on_path_shadows_explicit_install_dir(self):
         shadow_dir = self.root / "shadow-bin"
@@ -163,6 +217,49 @@ cp "$FIXTURE_RELEASE/$7" "$9"
         self.assertEqual((self.bin / "ringo").read_text(), BINARY)
         self.assertIn("shadow", result.stderr)
         self.assertIn(str(shadow_bin), result.stderr)
+
+
+@unittest.skipUnless(TARGET and shutil.which("sh") and shutil.which("git"), "install_local.sh is for macOS and Linux")
+class InstallLocalScriptTest(unittest.TestCase):
+    def test_builds_inside_the_clean_checkout_and_never_runs_the_repos_fsmonitor(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        repo, tools, bin_dir = root / "repo", root / "tools", root / "bin"
+        for rel in ("ringo.py", "src/backend.py", "prompts/p.md", "plans/p.json", "local_worker/w.py",
+                    "cli/Cargo.toml"):
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(f"# {rel}\n")
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+               "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "fixture"], check=True)
+        fsmonitor = root / "fsmonitor"
+        fsmonitor.write_text(f"#!/bin/sh\ntouch '{root / 'fsmonitor-ran'}'\nexit 1\n")
+        fsmonitor.chmod(0o755)
+        subprocess.run([*git, "config", "core.fsmonitor", str(fsmonitor)], check=True)
+        # cargo reads .cargo/config.toml and rust-toolchain.toml where it runs: that must be the clean checkout
+        tools.mkdir()
+        (tools / "cargo").write_text(
+            '#!/bin/sh\n'
+            '{ pwd; test -f ../ringo.py && echo checkout; } > "$CARGO_LOG"\n'
+            'mkdir -p "$CARGO_TARGET_DIR/release"\n'
+            'printf "#!/bin/sh\\necho built ringo\\n" > "$CARGO_TARGET_DIR/release/ringo"\n'
+        )
+        (tools / "cargo").chmod(0o755)
+        env = dict(os.environ, PATH=f"{tools}:{os.environ.get('PATH', '')}", HOME=str(root / "home"),
+                   RINGO_RELEASE_HOME=str(root / "state"), RINGO_INSTALL_DIR=str(bin_dir),
+                   CARGO_LOG=str(root / "cargo.log"))
+        env.pop("CARGO_TARGET_DIR", None)
+        result = subprocess.run(["sh", str(ROOT / "scripts" / "install_local.sh")], cwd=repo, env=env,
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cwd, *where = (root / "cargo.log").read_text().split()
+        self.assertEqual((Path(cwd).name, where), ("cli", ["checkout"]), f"cargo ran in {cwd}")
+        self.assertNotEqual(Path(cwd).parent.resolve(), repo.resolve())
+        self.assertFalse((root / "fsmonitor-ran").exists(), "the repository's fsmonitor ran")
+        self.assertEqual((bin_dir / "ringo").read_text(), "#!/bin/sh\necho built ringo\n")
 
 
 if __name__ == "__main__":

@@ -114,28 +114,32 @@ def _snapshot_macos(root_pid: int) -> dict | None:
     if lib.proc_pid_rusage(root_pid, 4, ctypes.byref(root_info)) != 0:
         return None
 
-    descendants: list[tuple[int, _RusageInfoV4]] = []
-    stack = _macos_list_children(lib, root_pid)
+    descendants: list[tuple[int, int, _RusageInfoV4]] = []
+    stack = [(child, root_pid) for child in _macos_list_children(lib, root_pid)]
     seen = {root_pid}
     while stack:
-        pid = stack.pop()
+        pid, parent = stack.pop()
         if pid in seen:
             continue
         seen.add(pid)
         info = _RusageInfoV4()
         if lib.proc_pid_rusage(pid, 4, ctypes.byref(info)) == 0:
-            descendants.append((pid, info))
-            stack.extend(_macos_list_children(lib, pid))
+            descendants.append((pid, parent, info))
+            stack.extend((child, pid) for child in _macos_list_children(lib, pid))
 
-    all_infos = [root_info] + [info for _, info in descendants]
+    all_infos = [root_info] + [info for _, _, info in descendants]
     procs: dict[str, dict] = {}
-    for p, info in [(root_pid, root_info)] + descendants:
+    for p, parent, info in [(root_pid, None, root_info)] + descendants:
         key = f"{p}:{info.ri_proc_start_abstime}"
         procs[key] = {
             "pid": p,
+            "ppid": parent,
             "cputime_s": (info.ri_user_time + info.ri_system_time) * tick_to_sec,
+            "reaped_s": (info.ri_child_user_time + info.ri_child_system_time) * tick_to_sec,
             "idle_wkups": int(info.ri_pkg_idle_wkups),
+            "reaped_idle_wkups": int(info.ri_child_pkg_idle_wkups),
             "int_wkups": int(info.ri_interrupt_wkups),
+            "reaped_int_wkups": int(info.ri_child_interrupt_wkups),
             "rss_mb": info.ri_resident_size / 1_048_576.0,
             "phys_mb": info.ri_phys_footprint / 1_048_576.0,
         }
@@ -221,7 +225,9 @@ def _snapshot_linux(root_pid: int, proc_dir: Path = Path("/proc")) -> dict | Non
             continue
         procs[f"{pid}:{start}"] = {
             "pid": pid,
+            "ppid": parent,
             "cputime_s": stat.own_ticks / ticks_per_second,
+            "reaped_s": stat.reaped_ticks / ticks_per_second,
             "rss_mb": stat.rss_pages * page_mb,
             "phys_mb": None,
             "idle_wkups": None,
@@ -502,13 +508,74 @@ def sample_host_context() -> dict:
     return {"loadavg": loadavg, "power_source": power_source}
 
 
+def _inclusive_delta(
+    snaps: list[dict], tree_key: str, own_key: str, reaped_key: str, slack: float
+) -> float | None:
+    """Change over the window in a whole-tree counter that includes reaped children, or None without one.
+
+    Summed over the live tree, (own + reaped-children) counters are conserved when a member reaps a child, but
+    they drop by everything a process had when it leaves the tree without a member reaping it (an orphan
+    reparented to init or launchd, an auto-reaped child). Left alone, that drop erases what the children the
+    tree did reap used. So each process gone by the end is matched against the reaped counter of its nearest
+    ancestor still there in the next sample, parents before their children; one the ancestor did not reap is
+    added back with what it had when last seen. `slack` absorbs rounding in the counters (clock ticks on Linux).
+    """
+    start, end = snaps[0], snaps[-1]
+    if start.get(tree_key) is None or end.get(tree_key) is None:
+        return None
+    total = float(end[tree_key]) - float(start[tree_key])
+    rows = [snap.get("procs", {}) for snap in snaps]
+    if not all(
+        row.get(own_key) is not None and row.get(reaped_key) is not None and "ppid" in row
+        for procs in rows
+        for row in procs.values()
+    ):
+        return max(0.0, total)  # no per-process reaped counters to tell where a departed process went
+
+    def lineage(i: int, key: str) -> list[str]:
+        """The process's ancestors in sample i, nearest first."""
+        by_pid = {row["pid"]: k for k, row in rows[i].items()}
+        found: list[str] = []
+        parent = by_pid.get(rows[i][key]["ppid"])
+        while parent is not None and parent not in found and parent != key:
+            found.append(parent)
+            parent = by_pid.get(rows[i][parent]["ppid"])
+        return found
+
+    last_seen = {key: i for i, procs in enumerate(rows) for key in procs}
+    departed = sorted(
+        (key for key, i in last_seen.items() if i < len(rows) - 1),
+        key=lambda key: (last_seen[key], len(lineage(last_seen[key], key))),
+    )
+    unmatched: dict[tuple[int, str], float] = {}  # an ancestor's reaped growth in an interval, not yet matched
+    for key in departed:
+        i = last_seen[key]
+        row = rows[i][key]
+        had = float(row[own_key]) + float(row[reaped_key])
+        ancestor = next((k for k in lineage(i, key) if k in rows[i + 1]), None)
+        if ancestor is not None:
+            slot = (i, ancestor)
+            if slot not in unmatched:
+                unmatched[slot] = float(rows[i + 1][ancestor][reaped_key]) - float(rows[i][ancestor][reaped_key])
+            if unmatched[slot] + slack >= had:
+                unmatched[slot] -= had
+                continue  # reaped inside the tree: its parent's counter carries it
+        total += had  # left the tree unreaped: keep what it had when last seen
+    return max(0.0, total)
+
+
+def _root_instance(snap: dict) -> str | None:
+    """The root's process-instance key in a snapshot: the same `procs` key the accounting tracks it by."""
+    return next((key for key, row in snap.get("procs", {}).items() if row.get("pid") == snap["pid"]), None)
+
+
 def accumulate_tree_deltas(start_snap: dict, samples: list[dict]) -> dict:
     """Accumulate CPU and wakeup deltas across a process tree without losing exited children.
 
     Tracks each process instance (`pid:start_time` on macOS/Linux, `pid` on ps fallback) across
     all snapshots so a child that works and exits mid-window never subtracts from the tree total.
     macOS and Linux also supply inclusive child CPU counters, and macOS supplies child wakeup
-    counters, to account for short-lived children that exit between samples.
+    counters, to account for short-lived children that exit between samples (see _inclusive_delta).
     """
     end_snap = samples[-1]
     root_pid = start_snap["pid"]
@@ -555,14 +622,8 @@ def accumulate_tree_deltas(start_snap: dict, samples: list[dict]) -> dict:
         max(0.0, cpu - float(baseline[k]["cputime_s"])) if k in baseline else cpu
         for k, cpu in max_cpu.items()
     )
-    reaped_cpu_s = 0.0
-    if (
-        start_snap.get("tree_cputime_incl_reaped_s") is not None
-        and end_snap.get("tree_cputime_incl_reaped_s") is not None
-    ):
-        reaped_cpu_s = max(
-            0.0, float(end_snap["tree_cputime_incl_reaped_s"]) - float(start_snap["tree_cputime_incl_reaped_s"])
-        )
+    snaps = [start_snap, *samples]
+    reaped_cpu_s = _inclusive_delta(snaps, "tree_cputime_incl_reaped_s", "cputime_s", "reaped_s", 0.02) or 0.0
     cpu_delta_s = max(per_pid_cpu_s, reaped_cpu_s)
 
     idle_delta: int | None = None
@@ -573,14 +634,9 @@ def accumulate_tree_deltas(start_snap: dict, samples: list[dict]) -> dict:
             else iw
             for k, iw in max_idle.items()
         )
-        reaped_idle = 0
-        if (
-            start_snap.get("tree_idle_wkups_incl_reaped") is not None
-            and end_snap.get("tree_idle_wkups_incl_reaped") is not None
-        ):
-            reaped_idle = max(
-                0, int(end_snap["tree_idle_wkups_incl_reaped"]) - int(start_snap["tree_idle_wkups_incl_reaped"])
-            )
+        reaped_idle = round(
+            _inclusive_delta(snaps, "tree_idle_wkups_incl_reaped", "idle_wkups", "reaped_idle_wkups", 0) or 0
+        )
         idle_delta = max(per_pid_idle, reaped_idle)
 
     int_delta: int | None = None
@@ -591,14 +647,9 @@ def accumulate_tree_deltas(start_snap: dict, samples: list[dict]) -> dict:
             else nw
             for k, nw in max_int.items()
         )
-        reaped_int = 0
-        if (
-            start_snap.get("tree_int_wkups_incl_reaped") is not None
-            and end_snap.get("tree_int_wkups_incl_reaped") is not None
-        ):
-            reaped_int = max(
-                0, int(end_snap["tree_int_wkups_incl_reaped"]) - int(start_snap["tree_int_wkups_incl_reaped"])
-            )
+        reaped_int = round(
+            _inclusive_delta(snaps, "tree_int_wkups_incl_reaped", "int_wkups", "reaped_int_wkups", 0) or 0
+        )
         int_delta = max(per_pid_int, reaped_int)
 
     end_keys = set(end_snap.get("procs", {}).keys())
@@ -628,6 +679,7 @@ def run_benchmark(
     start_snap = snapshot_process_tree(pid)
     if start_snap is None:
         raise RuntimeError(f"Process {pid} exited before measurement started.")
+    root_instance = _root_instance(start_snap)
     t_start = time.monotonic()
 
     samples: list[dict] = []
@@ -641,7 +693,7 @@ def run_benchmark(
             break
         time.sleep(min(interval, max(0.05, deadline - now)))
         snap = snapshot_process_tree(pid)
-        if snap is None:
+        if snap is None or _root_instance(snap) != root_instance:  # a reused root PID is another process
             raise RuntimeError(f"Process {pid} exited during measurement.")
         samples.append(snap)
         if measure_gpu:

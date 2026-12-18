@@ -8,16 +8,26 @@ STATE="${RINGO_RELEASE_HOME:-$HOME/.local/share/ringo}"
 if [ -n "${RINGO_INSTALL_DIR:-}" ]; then
   INSTALL_DIR="$RINGO_INSTALL_DIR"
 else
-  # If ringo is already on PATH in a writable bin dir (for example ~/.cargo/bin from an earlier
-  # `cargo install`), update it in place so the old binary does not shadow ~/.local/bin/ringo.
+  # A ringo already on PATH in a writable bin dir (for example ~/.cargo/bin from an earlier `cargo install`) is
+  # updated in place so it does not shadow ~/.local/bin/ringo, but only when it is Ringo's own binary and this
+  # user's: a regular file (not a package manager's symlink), owned by this user, not as root, with Ringo's marker
+  # in it (read, never run). Anything else keeps its place, the install goes to ~/.local/bin, and the shadow
+  # warning at the end names it.
   EXISTING_BIN="$(command -v ringo 2>/dev/null || true)"
   EXISTING_DIR=""
-  if [ -n "$EXISTING_BIN" ]; then
-    EXISTING_DIR="$(dirname "$EXISTING_BIN")"
-    case "$EXISTING_DIR" in
-      "${STATE}/install"|"${STATE}/install/"*) EXISTING_DIR="" ;;
-    esac
-  fi
+  case "$EXISTING_BIN" in
+    /*)
+      # -O is not POSIX, but bash, dash, ash and zsh have it; a shell without it fails the test, taking nothing over.
+      # shellcheck disable=SC3067
+      if [ -f "$EXISTING_BIN" ] && [ ! -L "$EXISTING_BIN" ] && [ -O "$EXISTING_BIN" ] && [ "$(id -u)" != 0 ] \
+          && LC_ALL=C grep -q RINGO_RELEASE_HOME "$EXISTING_BIN" 2>/dev/null; then
+        EXISTING_DIR="$(dirname "$EXISTING_BIN")"
+      fi
+      ;;
+  esac
+  case "$EXISTING_DIR" in
+    "${STATE}/install"|"${STATE}/install/"*) EXISTING_DIR="" ;;
+  esac
   if [ -n "$EXISTING_DIR" ] && [ -w "$EXISTING_DIR" ]; then
     INSTALL_DIR="$EXISTING_DIR"
   else
@@ -161,23 +171,29 @@ with tempfile.TemporaryDirectory(prefix="unpack-", dir=state) as tmp:
             and all((bundle / name).is_dir() for name in ("prompts", "plans", "local_worker"))):
         sys.exit("ringo install: archive is missing its binary or runtime files")
     binary.chmod(0o755)
+    binary_digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     (bundle / ".prebuilt.json").write_text(json.dumps({
         "commit": commit, "asset": archive.name, "archive_sha256": expected,
-        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "binary_sha256": binary_digest,
     }))
     dest = state / commit
     runtime = [path.relative_to(bundle) for path in bundle.rglob("*")
                if path.is_file() and path.name not in {"ringo", ".prebuilt.json", ".ringo-commit"}]
 
+    def same_runtime(folder):
+        return all((folder / path).is_file()
+                   and (folder / path).read_bytes() == (bundle / path).read_bytes()
+                   for path in runtime)
+
     def whole(folder):
-        # as the updater's cached_prebuilt: this archive's bundle, its binary as unpacked, its runtime all there
+        # Compare cached content to the verified archive, not to the cache's own claims.
         try:
             meta = json.loads((folder / ".prebuilt.json").read_text())
             return (meta.get("archive_sha256") == expected
                     and (folder / "ringo.py").is_file()
                     and all((folder / name).is_dir() for name in ("prompts", "plans", "local_worker"))
-                    and all((folder / path).is_file() for path in runtime)
-                    and hashlib.sha256((folder / "ringo").read_bytes()).hexdigest() == meta.get("binary_sha256"))
+                    and same_runtime(folder)
+                    and hashlib.sha256((folder / "ringo").read_bytes()).hexdigest() == binary_digest)
         except (OSError, ValueError, AttributeError):
             return False
 
@@ -189,16 +205,22 @@ with tempfile.TemporaryDirectory(prefix="unpack-", dir=state) as tmp:
             pass  # installed before: the binary below is the same
         elif (dest / ".git").exists():
             # a version Ringo built from source: kept only when its runtime is this bundle's
-            for path in runtime:
-                existing = dest / path
-                if not existing.is_file() or existing.read_bytes() != (bundle / path).read_bytes():
-                    sys.exit(f"ringo install: existing runtime at {dest} differs from the verified bundle")
+            if not same_runtime(dest):
+                sys.exit(f"ringo install: existing runtime at {dest} differs from the verified bundle")
         else:
             # missing, damaged, or the binary alone (Ringo before #126 staged a release that way): replaced
+            previous = Path(tmp) / "replaced"
             if dest.exists() or dest.is_symlink():
-                dest.rename(Path(tmp) / "replaced")
-            bundle.rename(dest)
-            binary = dest / "ringo"
+                dest.rename(previous)
+            try:
+                bundle.rename(dest)
+            except OSError:
+                if previous.exists() or previous.is_symlink():
+                    previous.rename(dest)
+                raise
+            # Copy the verified binary while its version directory is locked.
+            binary = Path(tmp) / "ringo"
+            shutil.copyfile(dest / "ringo", binary)
     finally:
         os.close(lock)
 

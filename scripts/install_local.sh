@@ -11,7 +11,7 @@ continues auto-updating cleanly from future GitHub Releases.
 
 Options:
   --ref <git-ref>       Git commit, branch, or tag to build (default: HEAD)
-  --install-dir <dir>   Destination bin directory (default: active ringo dir on PATH, else ~/.local/bin)
+  --install-dir <dir>   Destination bin directory (default: the dir of your Ringo already on PATH, else ~/.local/bin)
   --state-dir <dir>     Ringo state root (default: $RINGO_RELEASE_HOME or ~/.local/share/ringo)
   -h, --help            Show this help message
 EOF
@@ -61,14 +61,26 @@ COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify --end-of-options "${REF}^{commi
 SHORT="${COMMIT%"${COMMIT#???????}"}"
 
 if [ -z "$INSTALL_DIR" ]; then
+  # A ringo already on PATH in a writable bin dir (for example ~/.cargo/bin from an earlier `cargo install`) is
+  # updated in place so it does not shadow ~/.local/bin/ringo, but only when it is Ringo's own binary and this
+  # user's: a regular file (not a package manager's symlink), owned by this user, not as root, with Ringo's marker
+  # in it (read, never run). Anything else keeps its place, the install goes to ~/.local/bin, and the shadow
+  # warning at the end names it.
   EXISTING_BIN="$(command -v ringo 2>/dev/null || true)"
   EXISTING_DIR=""
-  if [ -n "$EXISTING_BIN" ]; then
-    EXISTING_DIR="$(dirname "$EXISTING_BIN")"
-    case "$EXISTING_DIR" in
-      "${STATE}/install"|"${STATE}/install/"*) EXISTING_DIR="" ;;
-    esac
-  fi
+  case "$EXISTING_BIN" in
+    /*)
+      # -O is not POSIX, but bash, dash, ash and zsh have it; a shell without it fails the test, taking nothing over.
+      # shellcheck disable=SC3067
+      if [ -f "$EXISTING_BIN" ] && [ ! -L "$EXISTING_BIN" ] && [ -O "$EXISTING_BIN" ] && [ "$(id -u)" != 0 ] \
+          && LC_ALL=C grep -q RINGO_RELEASE_HOME "$EXISTING_BIN" 2>/dev/null; then
+        EXISTING_DIR="$(dirname "$EXISTING_BIN")"
+      fi
+      ;;
+  esac
+  case "$EXISTING_DIR" in
+    "${STATE}/install"|"${STATE}/install/"*) EXISTING_DIR="" ;;
+  esac
   if [ -n "$EXISTING_DIR" ] && [ -w "$EXISTING_DIR" ]; then
     INSTALL_DIR="$EXISTING_DIR"
   else
@@ -80,7 +92,7 @@ SCRATCH="$(mktemp -d)"
 WORKTREE=""
 cleanup() {
   if [ -n "$WORKTREE" ]; then
-    git -C "$REPO_ROOT" worktree remove --force "$WORKTREE" >/dev/null 2>&1 || true
+    git -C "$REPO_ROOT" -c core.fsmonitor=false worktree remove --force "$WORKTREE" >/dev/null 2>&1 || true
   fi
   rm -rf "$SCRATCH"
 }
@@ -88,22 +100,12 @@ trap cleanup EXIT
 
 WORKTREE="$SCRATCH/src"
 echo "Checking out clean commit ${SHORT} into temporary worktree..."
-git -C "$REPO_ROOT" -c core.hooksPath=/dev/null worktree add --detach --quiet "$WORKTREE" "$COMMIT"
+git -C "$REPO_ROOT" -c core.hooksPath=/dev/null -c core.fsmonitor=false worktree add --detach --quiet "$WORKTREE" "$COMMIT"
 
 echo "Building Ringo ${SHORT} in @release mode..."
 TARGET_DIR="${CARGO_TARGET_DIR:-${STATE}/install/target}"
-RINGO_COMMIT="$COMMIT" \
-RINGO_BUILD_HOME="@release" \
-CARGO_TARGET_DIR="$TARGET_DIR" \
-  cargo build --release --locked --manifest-path "${WORKTREE}/cli/Cargo.toml"
-
-BUILT_BIN="${TARGET_DIR}/release/ringo"
-if [ ! -f "$BUILT_BIN" ]; then
-  echo "install_local.sh: expected binary at ${BUILT_BIN}" >&2
-  exit 1
-fi
-
-python3 - "$WORKTREE" "$BUILT_BIN" "${STATE}/install" "$COMMIT" "$INSTALL_DIR" <<'PYLOCAL'
+case "$TARGET_DIR" in /*) ;; *) TARGET_DIR="$(pwd)/$TARGET_DIR" ;; esac
+python3 - "$WORKTREE" "$TARGET_DIR" "${STATE}/install" "$COMMIT" "$INSTALL_DIR" <<'PYLOCAL'
 import fcntl
 import os
 from pathlib import Path
@@ -112,11 +114,11 @@ import subprocess
 import sys
 import tempfile
 
-src, built_bin, install_root, commit, install_dir = sys.argv[1:]
-src, built_bin, install_root, install_dir = map(Path, (src, built_bin, install_root, install_dir))
+src, target, install_root, commit, install_dir = sys.argv[1:]
+src, target, install_root, install_dir = map(Path, (src, target, install_root, install_dir))
 
 tracked = subprocess.check_output(
-    ["git", "-C", str(src), "ls-files", "-z", "--",
+    ["git", "-c", "core.fsmonitor=false", "-C", str(src), "ls-files", "-z", "--",
      "ringo.py", "src/", "prompts/", "plans/", "local_worker/", "scripts/bench_latency.py"]
 )
 runtime = [Path(os.fsdecode(name)) for name in tracked.split(b"\0") if name]
@@ -134,8 +136,27 @@ with tempfile.TemporaryDirectory(prefix="local-stage-", dir=install_root) as tmp
         dst = bundle / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src / rel, dst)
-    shutil.copy2(built_bin, bundle / "ringo")
+    # Cargo drops its target lock before returning. Hold an installer lock through the
+    # copy so concurrent installs can share dependency builds without swapping binaries.
+    target.mkdir(parents=True, exist_ok=True)
+    with (target / ".ringo-install.lock").open("a") as build_lock:
+        fcntl.flock(build_lock, fcntl.LOCK_EX)
+        # From inside the clean checkout: cargo and rustup read .cargo/config.toml and rust-toolchain.toml from the
+        # directory they run in and its parents, so the caller's (possibly dirty) working tree must not be that one.
+        cargo = subprocess.run(["cargo", "build", "--release", "--locked"], cwd=src / "cli",
+                               env=dict(os.environ, RINGO_COMMIT=commit, RINGO_BUILD_HOME="@release",
+                                        CARGO_TARGET_DIR=str(target)))
+        if cargo.returncode:
+            sys.exit(cargo.returncode)
+        built = target / "release" / "ringo"
+        if not built.is_file():
+            sys.exit(f"install_local.sh: expected binary at {built}")
+        shutil.copy2(built, bundle / "ringo")
     (bundle / "ringo").chmod(0o755)
+    # Use this build's private binary copy even if another installer replaces
+    # the runtime directory after we publish it.
+    install_binary = Path(tmp) / "ringo"
+    os.link(bundle / "ringo", install_binary)
     (bundle / ".ringo-commit").write_text(commit + "\n")
     (bundle / ".used").write_text("")
 
@@ -159,7 +180,7 @@ with tempfile.TemporaryDirectory(prefix="local-stage-", dir=install_root) as tmp
     fd, staged = tempfile.mkstemp(prefix=".ringo-", dir=install_dir)
     os.close(fd)
     try:
-        shutil.copyfile(dest / "ringo", staged)
+        shutil.copyfile(install_binary, staged)
         os.chmod(staged, 0o755)
         os.replace(staged, install_dir / "ringo")
     finally:
