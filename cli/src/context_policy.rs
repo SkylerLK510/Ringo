@@ -250,10 +250,12 @@ pub const EDIT_TX_SAFETY_PERCENT: u64 = 85;
 
 /// Edit-transaction-aware wrapper around `decide()`: when `open_edit_tx` is true (the agent edited
 /// files without yet running a verifying test/build command), defers an adaptive `Fresh` verdict
-/// unless `fills` exceeds `EDIT_TX_SAFETY_PERCENT` (85%) of `window`.
+/// unless `fills` exceeds `EDIT_TX_SAFETY_PERCENT` (85%) of `window`. Only while the cache is warm: a cold
+/// cache re-sends the whole conversation uncached on resume, the dearer start by the price model, so a cold
+/// `Fresh` verdict stands.
 pub fn decide_with_edit_tx(s: &Signals, fallback_threshold: u64, window: u64, open_edit_tx: bool) -> Verdict {
     let verdict = decide(s, fallback_threshold);
-    if open_edit_tx && verdict.action == Action::Fresh {
+    if open_edit_tx && verdict.action == Action::Fresh && !s.cold() {
         let ceiling = if window > 0 {
             window.saturating_mul(EDIT_TX_SAFETY_PERCENT) / 100
         } else {
@@ -952,6 +954,37 @@ mod tests {
         // Above 85% safety ceiling (175k >= 170k), yields to Fresh.
         let over = Signals { fills: 175_000, ..s };
         assert_eq!(decide_with_edit_tx(&over, 160_000, 200_000, true).action, Action::Fresh);
+    }
+
+    #[test]
+    fn an_open_edit_transaction_keeps_a_warm_conversation_but_never_a_cold_one() {
+        // PR 156's cold Codex turn: an hour away, resuming re-sends the whole 27.4k uncached, so it starts fresh
+        let cold = priced(27_446, 14_233, 3_509, 3_600, CODEX_TTL_S, Price::CODEX);
+        assert!(cold.cold());
+        assert_eq!(decide(&cold, 160_000).action, Action::Fresh);
+        for window in [0, 272_000] {
+            let v = decide_with_edit_tx(&cold, 160_000, window, true);
+            assert_eq!(v.action, Action::Fresh, "{}", v.reason);
+            assert!(!v.reason.contains("open edit transaction"), "{}", v.reason);
+        }
+        // Claude with a 1M window, 400k carried, two hours away: the cold verdict stands below the 850k ceiling
+        let cold = priced(400_000, 9_700, 5_400, 7_200, CLAUDE_TTL_S, Price::CLAUDE);
+        assert_eq!(decide(&cold, 800_000).action, Action::Fresh);
+        assert_eq!(
+            decide_with_edit_tx(&cold, 800_000, 1_000_000, true).action,
+            Action::Fresh
+        );
+        // warm, below the ceiling: the open edit keeps its conversation, as before
+        let warm = priced(140_000, 20_000, 5_000, 60, CLAUDE_TTL_S, TOKENS);
+        assert!(!warm.cold());
+        assert_eq!(decide(&warm, 160_000).action, Action::Fresh);
+        let kept = decide_with_edit_tx(&warm, 160_000, 200_000, true);
+        assert_eq!(kept.action, Action::Resume);
+        assert!(kept.reason.contains("open edit transaction"), "{}", kept.reason);
+        assert_eq!(
+            decide_with_edit_tx(&warm, 160_000, 200_000, false).action,
+            Action::Fresh
+        );
     }
 
     /// A revision 4 fresh start from ringo-bench 2026-12-09, priced for `price`.

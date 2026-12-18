@@ -1255,6 +1255,10 @@ pub struct Session {
     /// The prices the cost model weighs a fresh start by, for every agent. None: each agent's own
     /// (`context_policy::Price::CODEX` or `CLAUDE`); tests set `Price::TOKENS` to check the token rule alone.
     pub context_price: Option<context_policy::Price>,
+    /// `RINGO_EDIT_TX_GUARD=1`, read once when the session opens (tests set the field): an open edit (files changed,
+    /// no command run since) then keeps a warm conversation the cost model would start fresh. Off by default: it is
+    /// unmeasured and only ever picks the dearer start (`context_policy::decide_with_edit_tx`).
+    pub edit_tx_guard: bool,
     /// Number of zero-token Ringo handoff compactions performed in this session.
     pub compactions: u32,
     /// Cumulative context tokens shed across Ringo handoff compactions in this session.
@@ -2266,6 +2270,7 @@ impl Session {
             context_mode,
             compaction_window: None,
             context_price: None,
+            edit_tx_guard: env_flag("RINGO_EDIT_TX_GUARD"),
             compactions: 0,
             context_saved: 0,
             context_note,
@@ -3018,7 +3023,7 @@ impl Session {
             &signals,
             threshold,
             self.context_window(agent).unwrap_or(0),
-            last.is_some_and(|j| !j.touched.is_empty() && !j.ran),
+            self.edit_tx_guard && last.is_some_and(|j| !j.touched.is_empty() && !j.ran),
         ))
     }
 
@@ -10088,6 +10093,29 @@ sleep 10 & wait $!"#;
         s.separate = true;
         assert!(s.handoff_to(codex, claude).is_err(), "refuses handoff in separate mode");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_open_edit_keeps_a_conversation_only_with_the_edit_guard_switched_on() {
+        let mut s = record_session();
+        let codex = Agent::from_name("codex").unwrap();
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.threads.insert(codex, "t-codex".into());
+        s.context.insert(codex, 180_000);
+        s.windows.insert(codex, 272_000);
+        let id = record_turn(&mut s, "edit it");
+        s.jobs[id - 1].touched.insert("src/a.rs".into()); // edited, and ran no command since
+        if std::env::var_os("RINGO_EDIT_TX_GUARD").is_none() {
+            assert!(!s.edit_tx_guard, "off unless the owner sets RINGO_EDIT_TX_GUARD");
+        }
+        s.edit_tx_guard = false;
+        let v = s.adaptive_preview(codex).unwrap();
+        assert_eq!(v.action, context_policy::Action::Fresh, "{}", v.reason);
+        // switched on, the warm conversation is kept below 85% of the window
+        s.edit_tx_guard = true;
+        let v = s.adaptive_preview(codex).unwrap();
+        assert_eq!(v.action, context_policy::Action::Resume, "{}", v.reason);
+        assert!(v.reason.contains("open edit transaction"), "{}", v.reason);
     }
 
     #[test]

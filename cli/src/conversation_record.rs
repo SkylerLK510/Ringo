@@ -378,7 +378,7 @@ impl Session {
                 Adapter::Local => context_policy::LOCAL_TTL_S,
                 _ => context_policy::CODEX_TTL_S,
             };
-            let open_edit_tx = last.is_some_and(|j| !j.touched.is_empty() && !j.ran);
+            let open_edit_tx = self.edit_tx_guard && last.is_some_and(|j| !j.touched.is_empty() && !j.ran);
             let price = self.price_of(agent);
             let mut signals = context_policy::Signals {
                 fills,
