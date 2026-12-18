@@ -21,6 +21,9 @@ TARGETS = {
 TARGET = TARGETS.get((platform.system(), platform.machine()))
 COMMIT = "b19799a17c4c8de0c3333b1123d57d846f564006"
 BINARY = "#!/bin/sh\necho release ringo\n"
+# a ringo of an earlier install: the installers know Ringo's binary by this string in it, read and never run
+EARLIER_RINGO = "#!/bin/sh\n# RINGO_RELEASE_HOME\necho old ringo\n"
+AS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 
 
 @unittest.skipUnless(TARGET and shutil.which("sh") and shutil.which("python3"), "install.sh is for macOS and Linux")
@@ -122,26 +125,62 @@ cp "$FIXTURE_RELEASE/$7" "$9"
             GITHUB_TOKEN="",
         ))
 
-    def test_updates_existing_ringo_on_path_when_install_dir_not_set(self):
-        existing_dir = self.root / "cargo-bin"
-        existing_dir.mkdir()
-        existing_bin = existing_dir / "ringo"
-        existing_bin.write_text("#!/bin/sh\necho old ringo\n")
-        existing_bin.chmod(0o755)
+    def install_with_ringo_first_on_path(self, existing_dir):
         env = dict(
             os.environ,
             RINGO_RELEASE_URL=f"file://{self.feed}",
             RINGO_RELEASE_HOME=str(self.state),
+            HOME=str(self.root / "home"),
             PATH=f"{existing_dir}:{os.environ.get('PATH', '')}",
         )
         env.pop("RINGO_INSTALL_DIR", None)
         with (ROOT / "install.sh").open() as script:
-            result = subprocess.run(["sh"], stdin=script, cwd=self.root, env=env, capture_output=True,
-                                    text=True, timeout=60)
+            return subprocess.run(["sh"], stdin=script, cwd=self.root, env=env, capture_output=True,
+                                  text=True, timeout=60)
+
+    @unittest.skipIf(AS_ROOT, "as root the installer never takes over a ringo on PATH")
+    def test_updates_existing_ringo_on_path_when_install_dir_not_set(self):
+        existing_dir = self.root / "cargo-bin"
+        existing_dir.mkdir()
+        existing_bin = existing_dir / "ringo"
+        existing_bin.write_text(EARLIER_RINGO)
+        existing_bin.chmod(0o755)
+        result = self.install_with_ringo_first_on_path(existing_dir)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(existing_bin.read_text(), BINARY)
         self.assertIn("release ringo", result.stdout)
         self.assertEqual(result.stderr, "")
+        self.assertFalse((self.root / "home" / ".local" / "bin" / "ringo").exists())
+
+    def test_a_ringo_on_path_that_is_not_this_users_ringo_binary_is_left_alone(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        cases = {
+            "another program called ringo": ("#!/bin/sh\necho some other ringo\n", False),
+            "a package manager's symlink to Ringo": (EARLIER_RINGO, True),
+        }
+        if AS_ROOT:
+            cases["Ringo's binary, installing as root"] = (EARLIER_RINGO, False)
+        for number, (case, (text, linked)) in enumerate(cases.items()):
+            with self.subTest(case):
+                existing_dir = self.root / f"bin-{number}"
+                existing_dir.mkdir()
+                existing_bin = existing_dir / "ringo"
+                target = elsewhere / f"ringo-{number}" if linked else existing_bin
+                target.write_text(text)
+                target.chmod(0o755)
+                if linked:
+                    existing_bin.symlink_to(target)
+                installed = self.root / "home" / ".local" / "bin" / "ringo"
+                installed.unlink(missing_ok=True)
+                result = self.install_with_ringo_first_on_path(existing_dir)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(existing_bin.is_symlink(), linked)
+                self.assertEqual(target.read_text(), text)
+                self.assertEqual(sorted(path.name for path in existing_dir.iterdir()), ["ringo"])
+                self.assertEqual(installed.read_text(), BINARY)
+                self.assertIn("shadow", result.stderr)
+                self.assertIn(str(existing_bin), result.stderr)
 
     def test_warns_when_earlier_ringo_on_path_shadows_explicit_install_dir(self):
         shadow_dir = self.root / "shadow-bin"
