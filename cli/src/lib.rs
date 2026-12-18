@@ -994,14 +994,15 @@ pub struct Job {
 struct ConfirmedTaskValidator {
     validator: String,
     native_thread: String,
-    delivered_refs: BTreeSet<String>,
+    /// The `(evidence_id, digest)` pairs the gateway orchestrator delivered on `native_thread`: not sent again there.
+    delivered: BTreeSet<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
 struct PendingTaskValidator {
     task_id: String,
     validator: String,
-    delivered_refs: BTreeSet<String>,
+    delivered: BTreeSet<(String, String)>,
 }
 
 /// Per-call contexts split against the agent's fixed base `b` (decompose.py's definitions): fixed = min(c, b),
@@ -1378,6 +1379,14 @@ pub struct Session {
     pub observe_decisions: bool,
     /// Confirmed gateway `task_read` validators per `(agent, task_id)`, gated by thread continuity and delivery.
     task_validators: HashMap<(Agent, String), ConfirmedTaskValidator>,
+    /// Track B, opt-in with `RINGO_GATEWAY_ORCHESTRATOR=1` (off by default, unmeasured): before a turn with a
+    /// selected task, Ringo reads the task's evidence through its gateway and puts a few relevant excerpts it has
+    /// not yet sent on that conversation into the prompt. Read once when the session opens.
+    pub gateway_orchestrator: bool,
+    /// Track B, opt-in with `RINGO_TOOLS_MCP=1` (off by default, unmeasured): Claude and Codex read turns with a
+    /// selected task get the task-scoped `ringo tools --mcp` server (`select_read`, `batch_read`). Read once when
+    /// the session opens, as `RINGO_CONTEXT_MCP` is fixed for the process.
+    pub tools_mcp: bool,
 }
 
 /// `RINGO_PROMPT_MAX_BYTES`: unset or empty is no ceiling; a positive whole number of bytes is the ceiling; anything
@@ -2329,6 +2338,8 @@ impl Session {
             configured_mcps,
             observe_decisions: true,
             task_validators: HashMap::new(),
+            gateway_orchestrator: gateway::orchestrator::enabled(),
+            tools_mcp: env_flag("RINGO_TOOLS_MCP"),
         })
     }
 
@@ -3779,6 +3790,10 @@ impl Session {
         // The resumed conversation is known even for the provider's exact /compact control command.
         self.jobs[id - 1].task_resume = resume.clone();
         let mut staged_assignment = None;
+        let mut track_b_task = None;
+        // Where Track B's reference block goes: ahead of the assignment and the rest, after the turn policy's
+        // instruction once that is put in front.
+        let mut reference_at = 0;
         if let Some(task) = selected {
             if let Some(seen) = self.jobs[id - 1].decision.as_mut() {
                 seen.task = Some((task.id.clone(), task.revision));
@@ -3805,87 +3820,12 @@ impl Session {
                         "prepared {} {} for task {} at revision {}",
                         kind, prepared.manifest.assignment_id, task.id, task.revision
                     ));
-                    let binding = task::RepositoryBinding {
-                        path: self.repo.clone(),
-                        git: self.git,
-                    };
-                    let prior_val = self.eligible_task_validator(agent, &task, resume.as_deref(), prompt);
-                    let orch = gateway::orchestrator::orchestrate_task_turn(
-                        &self.root,
-                        &binding,
-                        &task,
-                        name,
-                        self.mode.name(),
-                        prompt,
-                        prior_val.as_deref(),
-                    );
-                    let mut delivered_refs: BTreeSet<String> = orch
-                        .telemetry
-                        .delivered_evidence
-                        .iter()
-                        .map(|e| e.path.clone())
-                        .collect();
-                    if orch.telemetry.validator_reused
-                        && let Some(prev) = self.task_validators.get(&(agent, task.id.clone()))
-                    {
-                        delivered_refs.extend(prev.delivered_refs.iter().cloned());
-                    }
-                    if let Some(v) = orch.updated_validator {
-                        self.jobs[id - 1].pending_task_validator = Some(PendingTaskValidator {
-                            task_id: task.id.clone(),
-                            validator: v,
-                            delivered_refs,
-                        });
-                    }
-                    if let Some(ev_block) = orch.evidence_block {
-                        sent = format!("{}\n\n{ev_block}\n\n{sent}", prepared.text);
-                    } else {
-                        sent = format!("{}\n\n{sent}", prepared.text);
-                    }
-                    self.jobs[id - 1].optimization_telemetry = Some(orch.telemetry);
+                    sent = format!("{}\n\n{sent}", prepared.text);
                     self.jobs[id - 1].task_assignment = Some(prepared);
                     // Only the thread this turn resumed may later stand in for an unobserved thread id.
                     self.jobs[id - 1].task_resume = resume.clone();
                 }
-                Ok(None) => {
-                    let binding = task::RepositoryBinding {
-                        path: self.repo.clone(),
-                        git: self.git,
-                    };
-                    let prior_val = self.eligible_task_validator(agent, &task, resume.as_deref(), prompt);
-                    let orch = gateway::orchestrator::orchestrate_task_turn(
-                        &self.root,
-                        &binding,
-                        &task,
-                        name,
-                        self.mode.name(),
-                        prompt,
-                        prior_val.as_deref(),
-                    );
-                    let mut delivered_refs: BTreeSet<String> = orch
-                        .telemetry
-                        .delivered_evidence
-                        .iter()
-                        .map(|e| e.path.clone())
-                        .collect();
-                    if orch.telemetry.validator_reused
-                        && let Some(prev) = self.task_validators.get(&(agent, task.id.clone()))
-                    {
-                        delivered_refs.extend(prev.delivered_refs.iter().cloned());
-                    }
-                    if let Some(v) = orch.updated_validator {
-                        self.jobs[id - 1].pending_task_validator = Some(PendingTaskValidator {
-                            task_id: task.id.clone(),
-                            validator: v,
-                            delivered_refs,
-                        });
-                    }
-                    if let Some(ev_block) = orch.evidence_block {
-                        sent = format!("{ev_block}\n\n{sent}");
-                    }
-                    self.jobs[id - 1].optimization_telemetry = Some(orch.telemetry);
-                    self.jobs[id - 1].task_resume = resume.clone();
-                }
+                Ok(None) => {}
                 Err(why) => {
                     let why = why.to_string();
                     // Assignment state is required once a task is selected. Fail before dispatch and roll back the
@@ -3894,6 +3834,10 @@ impl Session {
                     self.end(id, Status::Failed(why.clone()));
                     return Err(why);
                 }
+            }
+            // Track B (opt-in) runs after the assignment is published, below, so this turn's own evidence is readable.
+            if self.gateway_orchestrator || self.tools_mcp {
+                track_b_task = Some(task);
             }
         }
         // The connectors load for a message that names one, and for the conversation's turn after one that called one
@@ -3924,10 +3868,12 @@ impl Session {
         }
         if prompt.trim() != "/compact" && !self.turn_policy.instruction.is_empty() {
             sent = format!("{}\n\n{sent}", self.turn_policy.instruction);
+            reference_at += self.turn_policy.instruction.len() + 2;
         }
         // The text is complete: account for it exactly, and hold it to the owner's opt-in ceiling before any model
-        // call. Nothing below changes `sent`.
-        let assembly = Assembly {
+        // call. Nothing below changes `sent` but Track B's optional reference block (opt-in), which is admitted only
+        // within the same ceiling and accounted for again.
+        let mut assembly = Assembly {
             assignment: self.jobs[id - 1]
                 .task_assignment
                 .as_ref()
@@ -3959,6 +3905,14 @@ impl Session {
             self.jobs[id - 1].task_assignment = None;
             self.end(id, Status::Failed(why.clone()));
             return Err(why);
+        }
+        if let Some(task) = track_b_task {
+            let room = self.prompt_ceiling.map(|max| max.saturating_sub(sent.len()));
+            if let Some(block) = self.track_b_task_turn(id, agent, name, &task, resume.as_deref(), prompt, room) {
+                sent.insert_str(reference_at, &block);
+                assembly.total = sent.len();
+                self.jobs[id - 1].assembly = Some(assembly.report(self.prompt_ceiling));
+            }
         }
         // Keep the validated image blocks, with the handoff added to the text alone.
         if let Some(blocks) = content.as_array_mut() {
@@ -4794,6 +4748,27 @@ impl Session {
         if matches!(job.kind, Kind::Agent { .. }) && job.live.total() > 0 {
             job.uncounted += 1;
         }
+        // Track B's activation telemetry (opt-in; only a turn that had it): finished once, kept beside the job, and
+        // copied into the usage row below without its per-call list.
+        if let Some(t) = job.optimization_telemetry.as_mut() {
+            t.fold_mcp_usage(&job.dir);
+            if !t.context_delivery_confirmed {
+                let observed = status == Status::Done
+                    && (job.calls > 0 || used.total() > 0 || !job.steps.is_empty() || !reply.trim().is_empty());
+                if observed {
+                    t.observe_provider_activity("provider_activity_observed");
+                } else {
+                    t.mark_context_unconfirmed("failed_before_delivery");
+                }
+            }
+            let complete = job.counted && !unknown && job.uncounted == 0;
+            if !unknown && (job.counted || used.total() > 0 || job.limit.is_some()) {
+                t.record_tokens(used, complete);
+            } else {
+                t.tokens_complete = false;
+            }
+            let _ = t.write_to_job_dir(&job.dir);
+        }
         // A turn that ran into a limit is a row too, with nothing used: /usage says which limit was hit and when it ends.
         let mut usage_row = None;
         if job.counted || used.total() > 0 || unknown || job.limit.is_some() {
@@ -4889,47 +4864,16 @@ impl Session {
             if let Some(seen) = &job.decision {
                 record["decision_id"] = seen.id.as_str().into(); // the Resume or Fresh decision this turn began with
             }
-            if let Some(t) = job.optimization_telemetry.as_mut() {
-                t.fold_mcp_usage(&job.dir);
-                if !t.context_delivery_confirmed {
-                    let observed = status == Status::Done
-                        && (job.calls > 0 || used.total() > 0 || !job.steps.is_empty() || !reply.trim().is_empty());
-                    if observed {
-                        t.observe_provider_activity("provider_activity_observed");
-                    } else {
-                        t.mark_context_unconfirmed("failed_before_delivery");
-                    }
+            if let Some(t) = &job.optimization_telemetry
+                && let Ok(mut val) = serde_json::to_value(t)
+            {
+                // the per-call list is unbounded; the job's optimization-telemetry.json keeps it, the row its counts
+                if let Some(fields) = val.as_object_mut() {
+                    fields.remove("mcp_tool_calls");
                 }
-                let complete = job.counted && !unknown && job.uncounted == 0;
-                if !unknown {
-                    t.record_tokens(used, complete);
-                } else {
-                    t.tokens_complete = false;
-                }
-                if let Ok(val) = serde_json::to_value(&*t) {
-                    record["optimization_telemetry"] = val;
-                }
-                let _ = t.write_to_job_dir(&job.dir);
+                record["optimization_telemetry"] = val;
             }
             usage_row = Some(append_row(&self.root.join("usage.jsonl"), &record));
-        } else if let Some(t) = job.optimization_telemetry.as_mut() {
-            t.fold_mcp_usage(&job.dir);
-            if !t.context_delivery_confirmed {
-                let observed = status == Status::Done
-                    && (job.calls > 0 || used.total() > 0 || !job.steps.is_empty() || !reply.trim().is_empty());
-                if observed {
-                    t.observe_provider_activity("provider_activity_observed");
-                } else {
-                    t.mark_context_unconfirmed("failed_before_delivery");
-                }
-            }
-            let complete = job.counted && !unknown && job.uncounted == 0;
-            if !unknown && (job.counted || used.total() > 0) {
-                t.record_tokens(used, complete);
-            } else {
-                t.tokens_complete = false;
-            }
-            let _ = t.write_to_job_dir(&job.dir);
         }
         if let Some(seen) = job.decision.as_mut() {
             seen.finish(decision_ledger::End {
@@ -4966,7 +4910,7 @@ impl Session {
                 ConfirmedTaskValidator {
                     validator: pending.validator,
                     native_thread: thread,
-                    delivered_refs: pending.delivered_refs,
+                    delivered: pending.delivered,
                 },
             );
         }
@@ -5551,7 +5495,7 @@ impl Session {
                         ConfirmedTaskValidator {
                             validator: pending.validator,
                             native_thread: thread,
-                            delivered_refs: pending.delivered_refs,
+                            delivered: pending.delivered,
                         },
                     );
                 }
@@ -5566,7 +5510,7 @@ impl Session {
                         ConfirmedTaskValidator {
                             validator: pending.validator,
                             native_thread: thread,
-                            delivered_refs: pending.delivered_refs,
+                            delivered: pending.delivered,
                         },
                     );
                 }
@@ -5581,37 +5525,82 @@ impl Session {
         }
     }
 
-    /// Return a cached `task_read` validator only when provider-session continuity holds (same resumed,
-    /// non-compacted native thread), prior delivery was confirmed, and prompt relevance does not require
-    /// fresh evidence metadata from `task_read`.
-    fn eligible_task_validator(
-        &self,
+    /// Track B for turn `id` on a selected task (opt-in: `gateway_orchestrator` or `tools_mcp`). Starts the turn's
+    /// activation telemetry and, with the orchestrator on, returns the reference block to put into the prompt
+    /// (with its trailing blank line), or `None`. It runs after the assignment is published, so evidence this turn
+    /// registered is readable. What the resumed conversation was already given (its confirmed validator and the
+    /// `(evidence_id, digest)` pairs delivered on it) is not sent again. `room` is what the owner's prompt ceiling
+    /// leaves: a block that does not fit is left out, never clipped, and the turn is not refused for it.
+    #[allow(clippy::too_many_arguments)]
+    fn track_b_task_turn(
+        &mut self,
+        id: usize,
         agent: Agent,
+        name: &str,
         task: &task::Task,
         resume: Option<&str>,
         prompt: &str,
+        room: Option<usize>,
     ) -> Option<String> {
-        let thread = resume?;
-        if self.compacted_threads.contains(&(agent, thread.to_string())) {
+        if !self.gateway_orchestrator {
+            let mut telemetry =
+                gateway::telemetry::OptimizationTelemetry::new(name, self.mode.name(), Some(task.id.clone()));
+            telemetry.fallbacks.push("orchestrator_off".into());
+            self.jobs[id - 1].optimization_telemetry = Some(telemetry);
             return None;
         }
-        let confirmed = self.task_validators.get(&(agent, task.id.clone()))?;
-        if confirmed.native_thread != thread {
+        // Only the same resumed, uncompacted native thread carries what an earlier turn confirmed it was given.
+        let prior = resume
+            .filter(|thread| !self.compacted_threads.contains(&(agent, thread.to_string())))
+            .and_then(|thread| {
+                self.task_validators
+                    .get(&(agent, task.id.clone()))
+                    .filter(|confirmed| confirmed.native_thread == thread)
+            });
+        let prior_validator = prior.map(|confirmed| confirmed.validator.clone());
+        let mut delivered = prior.map(|confirmed| confirmed.delivered.clone()).unwrap_or_default();
+        let binding = task::RepositoryBinding {
+            path: self.repo.clone(),
+            git: self.git,
+        };
+        let mut orch = gateway::orchestrator::orchestrate_task_turn(
+            &self.root,
+            &binding,
+            task,
+            name,
+            self.mode.name(),
+            prompt,
+            prior_validator.as_deref(),
+            &delivered,
+        );
+        let block = orch.evidence_block.take().map(|block| format!("{block}\n\n"));
+        if let Some(over) = block
+            .as_ref()
+            .filter(|block| room.is_some_and(|room| block.len() > room))
+        {
+            // Left out whole. The thread's confirmed validator stays as it was, so a later turn reads the task again
+            // and can still offer what this one could not fit.
+            orch.telemetry.fallbacks.push(format!("prompt_ceiling:{}", over.len()));
+            orch.telemetry.delivered_evidence.clear();
+            orch.telemetry.delivered_bytes = 0;
+            self.jobs[id - 1].optimization_telemetry = Some(orch.telemetry);
             return None;
         }
-        let has_evidence = !task.artifacts.is_empty() || !task.jobs.is_empty();
-        if has_evidence {
-            let prompt_toks = gateway::orchestrator::prompt_tokens(prompt);
-            let delivered_toks: BTreeSet<String> = confirmed
-                .delivered_refs
+        delivered.extend(
+            orch.telemetry
+                .delivered_evidence
                 .iter()
-                .flat_map(|r| gateway::orchestrator::prompt_tokens(r))
-                .collect();
-            if prompt_toks.iter().any(|tok| !delivered_toks.contains(tok)) {
-                return None;
-            }
+                .map(|e| (e.evidence_id.clone(), e.digest.clone())),
+        );
+        if let Some(validator) = orch.updated_validator {
+            self.jobs[id - 1].pending_task_validator = Some(PendingTaskValidator {
+                task_id: task.id.clone(),
+                validator,
+                delivered,
+            });
         }
-        Some(confirmed.validator.clone())
+        self.jobs[id - 1].optimization_telemetry = Some(orch.telemetry);
+        block
     }
 
     /// The provider compacted turn `id`'s root conversation in place (`Note::Compacted`). Its summary is opaque, so

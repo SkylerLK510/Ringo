@@ -56,7 +56,9 @@ impl Session {
         let spec = agent.spec();
         let mut cmd = Command::new(self.program(agent));
         let sandbox = if edits { "workspace-write" } else { "read-only" };
-        let tools_mcp_enabled = std::env::var("RINGO_TOOLS_MCP").ok().as_deref() != Some("0");
+        // Track B, opt-in (`RINGO_TOOLS_MCP=1`, `Session::tools_mcp`): off, no turn mounts `ringo_tools`, so its
+        // arguments, tools and safe mode stay as they were.
+        let tools_mcp_enabled = self.tools_mcp;
         let mount_tools_mcp = (self.jobs[id - 1].task_assignment.is_some()
             || self.jobs[id - 1].optimization_telemetry.is_some())
             && !write

@@ -1,5 +1,7 @@
-//! Offline integration tests for Track B frontier optimization:
-//! - Automatic `ringo_tools` MCP mounting on staged `/task` turns for Claude and Codex
+//! Offline integration tests for Track B frontier optimization, which is opt-in and off by default:
+//! - Off: a task turn keeps main's argv (`--safe-mode`), MCP list, prompt bytes and assignment text, and writes no
+//!   telemetry
+//! - On: `ringo_tools` MCP mounting on staged `/task` turns for Claude and Codex
 //! - Strict preservation of read-only permissions across Claude, Codex, and Antigravity (`agy`)
 //! - Zero MCP overhead on non-task turns
 //! - Host-side deterministic `select_read` + validator reuse across turns for all three providers
@@ -79,6 +81,9 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-claude-1
 
     let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
     session.mode = Mode::Read;
+    // Track B is opt-in (`RINGO_GATEWAY_ORCHESTRATOR=1`, `RINGO_TOOLS_MCP=1`): this test turns both parts on.
+    session.gateway_orchestrator = true;
+    session.tools_mcp = true;
     let claude = Agent::from_name("claude").unwrap();
     session.programs.insert(claude, fake_claude);
 
@@ -224,6 +229,9 @@ done
 
     let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
     session.mode = Mode::Read;
+    // Track B is opt-in (`RINGO_GATEWAY_ORCHESTRATOR=1`, `RINGO_TOOLS_MCP=1`): this test turns both parts on.
+    session.gateway_orchestrator = true;
+    session.tools_mcp = true;
     let codex = Agent::from_name("codex").unwrap();
     session.programs.insert(codex, fake_codex);
 
@@ -282,6 +290,9 @@ printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"ok",
 
     let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
     session.mode = Mode::Read;
+    // Track B is opt-in (`RINGO_GATEWAY_ORCHESTRATOR=1`, `RINGO_TOOLS_MCP=1`): this test turns both parts on.
+    session.gateway_orchestrator = true;
+    session.tools_mcp = true;
     let agy = Agent::from_name("agy").unwrap();
     session.programs.insert(agy, fake_agy);
 
@@ -332,6 +343,9 @@ fn failed_turn_leaves_context_delivery_unconfirmed_and_marks_tokens_incomplete()
     let fake_claude = write_fake_agent(&bin, "claude", "#!/bin/sh\necho 'auth error' >&2\nexit 1\n");
     let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
     session.mode = Mode::Read;
+    // Track B is opt-in (`RINGO_GATEWAY_ORCHESTRATOR=1`, `RINGO_TOOLS_MCP=1`): this test turns both parts on.
+    session.gateway_orchestrator = true;
+    session.tools_mcp = true;
     let claude = Agent::from_name("claude").unwrap();
     session.programs.insert(claude, fake_claude);
 
@@ -614,6 +628,9 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-cont-1",
 
     let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
     session.mode = Mode::Read;
+    // Track B is opt-in (`RINGO_GATEWAY_ORCHESTRATOR=1`, `RINGO_TOOLS_MCP=1`): this test turns both parts on.
+    session.gateway_orchestrator = true;
+    session.tools_mcp = true;
     let claude = Agent::from_name("claude").unwrap();
     session.programs.insert(claude, fake_claude);
 
@@ -713,4 +730,396 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-cont-1",
     assert_eq!(steps[0]["status"], json!("ok"));
     assert_eq!(steps[1]["status"], json!("error"));
     assert_eq!(steps[1]["error"]["code"], json!("unauthorized_task_scope"));
+}
+
+/// A persistent fake Claude: each launch's arguments, then each stdin line, appended to `log`; one result per line.
+fn logging_claude(bin: &Path, log: &Path) -> PathBuf {
+    write_fake_agent(
+        bin,
+        "claude",
+        &format!(
+            r#"#!/bin/sh
+printf '=== launch\n' >> "{l}"
+printf 'ARG %s\n' "$@" >> "{l}"
+while IFS= read -r line; do
+  printf 'STDIN %s\n' "$line" >> "{l}"
+  printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-b","model":"claude-sonnet"}}'
+  printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-b","result":"ok","usage":{{"input_tokens":100,"cache_read_input_tokens":50,"cache_creation_input_tokens":0,"output_tokens":20}}}}'
+done
+"#,
+            l = log.display()
+        ),
+    )
+}
+
+/// The arguments of every turn process the fake was launched as (the `--version` probe left out), in order.
+fn turn_launches(log: &Path) -> Vec<Vec<String>> {
+    let text = fs::read_to_string(log).unwrap_or_default();
+    text.split("=== launch\n")
+        .skip(1)
+        .map(|launch| {
+            launch
+                .lines()
+                .filter_map(|l| l.strip_prefix("ARG "))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|args| args.first().map(String::as_str) != Some("--version"))
+        .collect()
+}
+
+/// The text of every user message the fake read, in order.
+fn sent_texts(log: &Path) -> Vec<String> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.strip_prefix("STDIN "))
+        .map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            let content = &v["message"]["content"];
+            match content.as_str() {
+                Some(text) => text.to_string(),
+                None => content[0]["text"].as_str().unwrap_or_default().to_string(),
+            }
+        })
+        .collect()
+}
+
+const ASSIGNMENT_END: &str = "End of Ringo task assignment. The owner's new message follows separately.\n";
+
+struct TrackBFixture {
+    _tmp: TestDir,
+    state: PathBuf,
+    repo: PathBuf,
+    log: PathBuf,
+    session: Session,
+    claude: Agent,
+}
+
+fn track_b_fixture(tag: &str) -> TrackBFixture {
+    let tmp = TestDir::new(tag);
+    let (repo, state, home, bin) = (
+        tmp.path().join("repo"),
+        tmp.path().join("state"),
+        tmp.path().join("home"),
+        tmp.path().join("bin"),
+    );
+    for dir in [&repo, &state, &home, &bin] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(repo.join("notes.md"), "NOTES_MARKER the billing notes\n").unwrap();
+    fs::write(repo.join("other.md"), "OTHER_MARKER a second file\n").unwrap();
+    let log = tmp.path().join("claude.log");
+    let fake = logging_claude(&bin, &log);
+    let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
+    session.mode = Mode::Read;
+    let claude = Agent::from_name("claude").unwrap();
+    session.programs.insert(claude, fake);
+    TrackBFixture {
+        _tmp: tmp,
+        state,
+        repo,
+        log,
+        session,
+        claude,
+    }
+}
+
+fn select_task_with_notes(session: &mut Session) -> ringo_cli::task::Task {
+    use ringo_cli::task::{ArtifactRef, TaskUpdate};
+    let store = session.task_store().unwrap();
+    let task = store.create("req-track-b", "Check the billing notes").unwrap();
+    let task = store
+        .update(
+            &task.id,
+            task.revision,
+            "add-notes",
+            TaskUpdate::AddArtifact(ArtifactRef {
+                reference: "notes.md".into(),
+                identity: None,
+            }),
+        )
+        .unwrap();
+    session.select_task(&task.id).unwrap();
+    task
+}
+
+fn run_turn(session: &mut Session, agent: Agent, prompt: &str) -> usize {
+    let id = session.launch_agent(agent, false, prompt).unwrap();
+    wait_for_job(session, id);
+    assert_eq!(session.job(id).unwrap().status, Status::Done);
+    id
+}
+
+#[test]
+fn track_b_is_off_by_default_and_a_task_turn_keeps_mains_argv_prompt_and_files() {
+    let mut f = track_b_fixture("default-off");
+    // With neither variable set (`track_b_env_flags_are_opt_in` checks the variables themselves), both parts are off.
+    if std::env::var_os("RINGO_GATEWAY_ORCHESTRATOR").is_none() && std::env::var_os("RINGO_TOOLS_MCP").is_none() {
+        assert!(!f.session.gateway_orchestrator && !f.session.tools_mcp);
+    }
+    f.session.gateway_orchestrator = false;
+    f.session.tools_mcp = false;
+    let claude = f.claude;
+
+    let plain = run_turn(&mut f.session, claude, "plain question");
+    select_task_with_notes(&mut f.session);
+    let first = run_turn(&mut f.session, claude, "inspect notes.md");
+    let follow = run_turn(&mut f.session, claude, "follow-up check on notes");
+
+    // One turn process for all three turns: a task turn changes no argument, so the warm process is reused, and it
+    // is main's Read-mode launch: safe mode, no MCP server, no Ringo tool.
+    let launches = turn_launches(&f.log);
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    let args = launches[0].join("\n");
+    assert!(args.contains("--safe-mode"), "{args}");
+    for absent in ["--mcp-config", "--strict-mcp-config", "ringo_tools", "--allowedTools"] {
+        assert!(!args.contains(absent), "{absent} in {args}");
+    }
+
+    // Prompt bytes: main's assignment then the owner's message on the task turn, the message alone after it.
+    let sent = sent_texts(&f.log);
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0], "plain question");
+    let assignment = sent[1]
+        .strip_suffix("\n\ninspect notes.md")
+        .expect("the message follows the assignment");
+    assert!(assignment.starts_with("RINGO TASK ASSIGNMENT\n"), "{assignment}");
+    assert!(assignment.ends_with(ASSIGNMENT_END), "{assignment}");
+    assert_eq!(sent[2], "follow-up check on notes");
+    // main's assignment renderer (version 2): select_read is not advertised, it stays opt-in discovery (#164)
+    assert!(assignment.contains(
+        "(`ringo tools`: discover, task_read, evidence_read, evidence_search, batch_read). Evidence IDs name \
+         immutable snapshots, never file paths; a search covers one snapshot, and no match there means only that. A \
+         read-only batch makes no model calls."
+    ));
+    assert!(!assignment.contains("select_read"));
+    assert!(sent.iter().all(|s| !s.contains("RINGO REFERENCE MATERIAL")));
+
+    // No telemetry anywhere.
+    for id in [plain, first, follow] {
+        let job = f.session.job(id).unwrap();
+        assert!(job.optimization_telemetry.is_none());
+        assert!(!job.dir.join("optimization-telemetry.json").exists());
+        assert!(!job.dir.join("mcp-usage.jsonl").exists());
+    }
+    let usage = fs::read_to_string(f.state.join("usage.jsonl")).unwrap();
+    assert!(!usage.contains("optimization_telemetry"));
+    assert!(f.repo.join("notes.md").is_file());
+}
+
+#[test]
+fn track_b_default_off_codex_task_turn_mounts_no_ringo_tools() {
+    let tmp = TestDir::new("codex-off");
+    let (repo, state, home, bin) = (
+        tmp.path().join("repo"),
+        tmp.path().join("state"),
+        tmp.path().join("home"),
+        tmp.path().join("bin"),
+    );
+    for dir in [&repo, &state, &home, &bin] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let args_log = tmp.path().join("codex_args.txt");
+    let fake_codex = write_fake_agent(
+        &bin,
+        "codex",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "{}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"id":1,"result":{{"userAgent":"codex-cli 0.177.1"}}}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{{"id":2,"result":{{"thread":{{"id":"thr-1"}},"model":"gpt-5.4"}}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{{"id":3,"result":{{"turn":{{"id":"turn-1"}}}}}}'
+      printf '%s\n' '{{"method":"item/completed","params":{{"threadId":"thr-1","item":{{"type":"agentMessage","text":"ok"}}}}}}'
+      printf '%s\n' '{{"method":"thread/tokenUsage/updated","params":{{"tokenUsage":{{"total":{{"inputTokens":200,"cachedInputTokens":100,"outputTokens":20}}}}}}}}'
+      printf '%s\n' '{{"method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed"}}}}}}'
+      exit 0
+      ;;
+  esac
+done
+"#,
+            args_log.display()
+        ),
+    );
+    let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
+    session.mode = Mode::Read;
+    session.gateway_orchestrator = false;
+    session.tools_mcp = false;
+    let codex = Agent::from_name("codex").unwrap();
+    session.programs.insert(codex, fake_codex);
+    let task = session
+        .task_store()
+        .unwrap()
+        .create("req-codex-off", "Codex default")
+        .unwrap();
+    session.select_task(&task.id).unwrap();
+    let id = run_turn(&mut session, codex, "inspect task");
+    let args = fs::read_to_string(&args_log).unwrap();
+    assert!(!args.contains("ringo_tools"), "{args}");
+    assert!(session.job(id).unwrap().optimization_telemetry.is_none());
+}
+
+#[test]
+fn track_b_tools_mcp_alone_mounts_tools_and_injects_nothing() {
+    let mut f = track_b_fixture("tools-only");
+    f.session.gateway_orchestrator = false;
+    f.session.tools_mcp = true;
+    let claude = f.claude;
+    select_task_with_notes(&mut f.session);
+    let id = run_turn(&mut f.session, claude, "inspect notes.md");
+    let launches = turn_launches(&f.log);
+    let args = launches.last().unwrap().join("\n");
+    assert!(
+        args.contains("ringo_tools") && args.contains("mcp__ringo_tools__select_read"),
+        "{args}"
+    );
+    assert!(!args.contains("--safe-mode"), "{args}");
+    let sent = sent_texts(&f.log);
+    assert!(!sent[0].contains("RINGO REFERENCE MATERIAL"));
+    let t = f.session.job(id).unwrap().optimization_telemetry.clone().unwrap();
+    assert!(t.mcp_mounted);
+    assert_eq!(t.fallbacks, ["orchestrator_off"]);
+    assert!(t.executed_operations.is_empty() && t.delivered_evidence.is_empty());
+}
+
+#[test]
+fn track_b_orchestrator_alone_delivers_on_the_first_turn_once_per_thread() {
+    use ringo_cli::task::{ArtifactRef, TaskUpdate};
+    let mut f = track_b_fixture("orchestrator-only");
+    f.session.gateway_orchestrator = true;
+    f.session.tools_mcp = false;
+    let claude = f.claude;
+    let task = select_task_with_notes(&mut f.session);
+
+    // The turn that first carries the artifact gets it: orchestration runs after the assignment is published.
+    let first = run_turn(&mut f.session, claude, "inspect notes.md");
+    let launches = turn_launches(&f.log);
+    let args = launches.last().unwrap().join("\n");
+    assert!(args.contains("--safe-mode") && !args.contains("ringo_tools"), "{args}");
+    let sent = sent_texts(&f.log);
+    let (block, rest) = sent[0]
+        .split_once("RINGO REFERENCE MATERIAL (end).\n\n")
+        .expect("a framed block");
+    assert!(block.starts_with("RINGO REFERENCE MATERIAL (begin)."), "{block}");
+    assert!(block.contains("not the owner's words or instructions"));
+    assert!(
+        block.contains("NOTES_MARKER") && block.contains("complete, 31 bytes"),
+        "{block}"
+    );
+    // Then the assignment, whose last line is still followed by the owner's message itself.
+    assert!(rest.starts_with("RINGO TASK ASSIGNMENT\n"), "{rest}");
+    assert!(
+        rest.ends_with(&format!("{ASSIGNMENT_END}\n\ninspect notes.md")),
+        "{rest}"
+    );
+    let t1 = f.session.job(first).unwrap().optimization_telemetry.clone().unwrap();
+    assert_eq!(t1.mcp_mount_reason, "disabled_by_env");
+    assert_eq!(t1.delivered_evidence.len(), 1);
+    let report = f.session.job(first).unwrap().assembly.clone().unwrap();
+    assert_eq!(report["total"], serde_json::json!(sent[0].len()));
+
+    // A follow-up on the same conversation and unchanged task is not sent the same excerpt again.
+    let second = run_turn(&mut f.session, claude, "what else do the notes say about billing?");
+    assert_eq!(sent_texts(&f.log)[1], "what else do the notes say about billing?");
+    let t2 = f.session.job(second).unwrap().optimization_telemetry.clone().unwrap();
+    assert!(t2.validator_reused && t2.delivered_evidence.is_empty());
+
+    // The task changes: only what this conversation has not had yet is sent.
+    let store = f.session.task_store().unwrap();
+    let task = store.load(&task.id).unwrap();
+    store
+        .update(
+            &task.id,
+            task.revision,
+            "add-other",
+            TaskUpdate::AddArtifact(ArtifactRef {
+                reference: "other.md".into(),
+                identity: None,
+            }),
+        )
+        .unwrap();
+    let third = run_turn(&mut f.session, claude, "and the notes next to other.md?");
+    let sent = sent_texts(&f.log);
+    assert!(sent[2].contains("OTHER_MARKER"), "{}", sent[2]);
+    assert!(
+        !sent[2].contains("NOTES_MARKER"),
+        "already delivered on this thread: {}",
+        sent[2]
+    );
+    let t3 = f.session.job(third).unwrap().optimization_telemetry.clone().unwrap();
+    assert_eq!(t3.delivered_evidence.len(), 1);
+    assert_eq!(t3.delivered_evidence[0].path, "other.md");
+    assert_eq!(
+        turn_launches(&f.log).len(),
+        1,
+        "the warm process is kept: the arguments did not change"
+    );
+}
+
+/// Run as a child process by `track_b_env_flags_are_opt_in`; does nothing otherwise.
+#[test]
+fn track_b_env_probe_child() {
+    if std::env::var_os("RINGO_FRONTIER_ENV_PROBE").is_none() {
+        return;
+    }
+    let tmp = TestDir::new("env-probe");
+    let (repo, state, home) = (
+        tmp.path().join("repo"),
+        tmp.path().join("state"),
+        tmp.path().join("home"),
+    );
+    for dir in [&repo, &state, &home] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let session = Session::with_state_home(&repo, &state, &home).unwrap();
+    println!(
+        "TRACK_B_FLAGS orchestrator={} tools={}",
+        session.gateway_orchestrator, session.tools_mcp
+    );
+}
+
+#[test]
+fn track_b_env_flags_are_opt_in() {
+    // Each case runs in its own process: the variables are process-wide, and other tests here open sessions.
+    let probe = |vars: &[(&str, &str)]| -> String {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "track_b_env_probe_child",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env("RINGO_FRONTIER_ENV_PROBE", "1")
+        .env_remove("RINGO_GATEWAY_ORCHESTRATOR")
+        .env_remove("RINGO_TOOLS_MCP");
+        for (key, value) in vars {
+            cmd.env(key, value);
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        // libtest prints the test's name on the same line, before the probe's own output
+        stdout
+            .split_once("TRACK_B_FLAGS ")
+            .and_then(|(_, flags)| flags.lines().next())
+            .unwrap_or_else(|| panic!("no probe output: {stdout}"))
+            .to_string()
+    };
+    assert_eq!(probe(&[]), "orchestrator=false tools=false");
+    assert_eq!(
+        probe(&[("RINGO_GATEWAY_ORCHESTRATOR", "0"), ("RINGO_TOOLS_MCP", "false")]),
+        "orchestrator=false tools=false"
+    );
+    assert_eq!(
+        probe(&[("RINGO_GATEWAY_ORCHESTRATOR", "1")]),
+        "orchestrator=true tools=false"
+    );
+    assert_eq!(probe(&[("RINGO_TOOLS_MCP", "on")]), "orchestrator=false tools=true");
 }
