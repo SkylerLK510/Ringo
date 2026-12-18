@@ -7,6 +7,9 @@
 //! - Host-side deterministic `select_read` + validator reuse across turns for all three providers
 //! - Activation telemetry persistence (`optimization-telemetry.json` and `usage.jsonl`)
 
+// The fake agents are POSIX shell scripts, so these tests run on unix only.
+#![cfg(unix)]
+
 use ringo_cli::{Agent, Mode, Session, Status};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
