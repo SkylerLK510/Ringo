@@ -69,9 +69,9 @@ static WAKE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1
 #[cfg(unix)]
 const END_WITHIN: Duration = Duration::from_secs(20);
 
-/// Ceiling for `event::poll` when the shell is completely idle (0.5 Hz vs. 4 Hz; terminal input still wakes
-/// immediately, and `SIGTERM`/`SIGHUP` exit stays well within `END_WITHIN`).
-const IDLE_POLL_MAX: Duration = Duration::from_secs(2);
+/// Ceiling for `event::poll` when the shell is completely idle (0.2 Hz vs. 0.5 Hz; terminal input still wakes
+/// immediately, scheduled deadlines wake on time, and `SIGTERM`/`SIGHUP` exit stays 4x inside `END_WITHIN`).
+const IDLE_POLL_MAX: Duration = Duration::from_secs(5);
 /// Minimum sleep when an idle deadline is already due, preventing a 0 ms spin before the loop clears it.
 const IDLE_POLL_MIN: Duration = Duration::from_millis(10);
 
@@ -178,14 +178,77 @@ fn load_history() -> Vec<String> {
 }
 
 fn load_history_from(path: &Path) -> Vec<String> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let mut lines: Vec<String> = text
-        .lines()
-        .rev()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<String>(l).ok())
-        .take(HISTORY)
-        .collect();
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL_THRESHOLD: u64 = 256 * 1024;
+    const CHUNK_SIZE: u64 = 64 * 1024;
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    if len <= TAIL_THRESHOLD {
+        let mut text = String::new();
+        if file.read_to_string(&mut text).is_err() {
+            return Vec::new();
+        }
+        let mut lines: Vec<String> = text
+            .lines()
+            .rev()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<String>(l).ok())
+            .take(HISTORY)
+            .collect();
+        lines.reverse();
+        return lines;
+    }
+
+    // For large multi-year history files, read backwards in 64 KiB chunks until HISTORY valid entries are found.
+    let mut pos = len;
+    let mut carry = Vec::new();
+    let mut lines = Vec::with_capacity(HISTORY);
+    let mut buf = vec![0u8; CHUNK_SIZE as usize];
+    while pos > 0 && lines.len() < HISTORY {
+        let read_len = pos.min(CHUNK_SIZE) as usize;
+        pos -= read_len as u64;
+        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut buf[..read_len]).is_err() {
+            break;
+        }
+        let mut combined = Vec::with_capacity(read_len + carry.len());
+        combined.extend_from_slice(&buf[..read_len]);
+        combined.extend_from_slice(&carry);
+        carry.clear();
+
+        let mut end = combined.len();
+        while let Some(nl) = combined[..end].iter().rposition(|&b| b == b'\n') {
+            let slice = &combined[nl + 1..end];
+            if let Ok(line) = std::str::from_utf8(slice) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty()
+                    && let Ok(parsed) = serde_json::from_str::<String>(trimmed)
+                {
+                    lines.push(parsed);
+                    if lines.len() == HISTORY {
+                        break;
+                    }
+                }
+            }
+            end = nl;
+        }
+        if pos == 0 && lines.len() < HISTORY {
+            if let Ok(line) = std::str::from_utf8(&combined[..end]) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty()
+                    && let Ok(parsed) = serde_json::from_str::<String>(trimmed)
+                {
+                    lines.push(parsed);
+                }
+            }
+        } else {
+            carry.extend_from_slice(&combined[..end]);
+        }
+    }
     lines.reverse();
     lines
 }
@@ -1682,8 +1745,12 @@ impl App {
             if self.ended.len() == i {
                 self.ended.push(false);
             }
+            let ends = !self.s.jobs[i].running() && !self.ended[i];
+            if self.s.jobs[i].fresh.is_empty() && !ends {
+                continue;
+            }
             let fresh = std::mem::take(&mut self.s.jobs[i].fresh);
-            let (id, ends) = (self.s.jobs[i].id, !self.s.jobs[i].running() && !self.ended[i]);
+            let id = self.s.jobs[i].id;
             let (who, style) = self.who(&self.s.jobs[i]);
             if !fresh.is_empty() && self.last != id {
                 self.gap();
@@ -11348,5 +11415,31 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             IDLE_POLL_MIN,
             "an already-due deadline never triggers a 0 ms busy spin"
         );
+    }
+
+    #[test]
+    fn load_history_from_reads_tail_identically_for_large_files() {
+        let dir = std::env::temp_dir().join(format!("ringo-hist-tail-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shell-history.jsonl");
+
+        // Write > 256 KiB (~2,500 lines) to exercise the bounded 64 KiB backwards tail reader.
+        let mut content = String::new();
+        let pad = "x".repeat(120);
+        for i in 0..2_500usize {
+            let line = format!("cmd-{i:04}-{pad}");
+            content.push_str(&serde_json::json!(line).to_string());
+            content.push('\n');
+        }
+        assert!(content.len() > 256 * 1024);
+        std::fs::write(&path, &content).unwrap();
+
+        let loaded = load_history_from(&path);
+        assert_eq!(loaded.len(), HISTORY);
+        assert_eq!(loaded.first().unwrap(), &format!("cmd-1500-{pad}"));
+        assert_eq!(loaded.last().unwrap(), &format!("cmd-2499-{pad}"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

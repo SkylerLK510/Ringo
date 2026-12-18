@@ -596,8 +596,10 @@ fn rebuilds_prompt(program: &std::ffi::OsStr) -> bool {
         .stderr(Stdio::null());
     let Ok(mut child) = ask.spawn() else { return false };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut pause = Duration::from_millis(2);
     while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(25));
     }
     if !matches!(child.try_wait(), Ok(Some(status)) if status.success()) {
         let _ = (child.kill(), child.wait());
@@ -2997,6 +2999,9 @@ impl Session {
     /// without the means to ask in its turn; its reply is the answer (`end_with`). An ask that cannot be served is
     /// answered at once with the reason, which the asking agent reads and works around. True when one came.
     fn take_asks(&mut self) -> bool {
+        if !self.jobs.iter().any(|j| j.running() && j.can_ask) {
+            return false;
+        }
         let asking: Vec<usize> = self
             .jobs
             .iter()
@@ -6705,6 +6710,7 @@ fn ask(asks: &Path, peers: &[String], asked: &mut usize, agent: &str, question: 
     .map_err(|e| format!("the ask could not be written: {e}"))?;
     *asked = n;
     let (answer, until) = (asks.join(format!("{n}.answer")), Instant::now() + ASK_WAIT);
+    let mut pause = Duration::from_millis(20);
     loop {
         if let Some(v) = fs::read(&answer)
             .ok()
@@ -6716,7 +6722,8 @@ fn ask(asks: &Path, peers: &[String], asked: &mut usize, agent: &str, question: 
         if Instant::now() > until {
             return Err(format!("{agent} did not answer in time: go on without it"));
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(100));
     }
 }
 
