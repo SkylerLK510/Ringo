@@ -59,13 +59,14 @@ impl Session {
         // Track B, opt-in (`RINGO_TOOLS_MCP=1`, `Session::tools_mcp`): off, no turn mounts `ringo_tools`, so its
         // arguments, tools and safe mode stay as they were. On, only a turn whose assignment grant is known mounts it.
         let tools_mcp_enabled = self.tools_mcp;
-        let mount_tools_mcp = self.jobs[id - 1]
-            .optimization_telemetry
-            .as_ref()
-            .is_some_and(|telemetry| telemetry.assignment_id.is_some())
+        let mount_tools_mcp = tools_mcp_enabled
             && !write
             && prompt.trim() != "/compact"
-            && tools_mcp_enabled;
+            && self
+                .jobs
+                .get(id.wrapping_sub(1))
+                .and_then(|job| job.optimization_telemetry.as_ref())
+                .is_some_and(|telemetry| telemetry.assignment_id.is_some());
         let (mut input, mut turn, mut warm_payload) = (Some(sent.clone()), None, None::<String>);
         let style = match spec.adapter {
             #[cfg(feature = "turnrun")]
