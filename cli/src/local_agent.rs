@@ -788,13 +788,40 @@ fn resolve_route_and_preload(cfg: &LocalWorkerConfig) -> Result<(LocalRoute, Opt
     }
 }
 
+/// Ignore fenced data when interpreting the owner's file-access instructions.
+fn prompt_prose(prompt: &str) -> String {
+    let mut fence = None;
+    let mut prose = String::new();
+    for line in prompt.lines() {
+        if let Some(marker) = ["```", "~~~"]
+            .into_iter()
+            .find(|marker| line.trim_start().starts_with(marker))
+        {
+            if fence == Some(marker) {
+                fence = None;
+            } else if fence.is_none() {
+                fence = Some(marker);
+            }
+        } else if fence.is_none() {
+            prose.push_str(line);
+        }
+        prose.push('\n');
+    }
+    prose
+}
+
 fn is_inline_code_label(prompt: &str, rel_path: &str) -> bool {
     if is_escape_token(rel_path) {
         return false;
     }
     let lines: Vec<&str> = prompt.lines().collect();
     for (idx, pair) in lines.windows(2).enumerate() {
-        let label = pair[0].trim().trim_end_matches(':').trim_matches(['`', '"', '\'']);
+        let heading = pair[0].trim().trim_end_matches(':').trim_end();
+        let label = heading
+            .strip_prefix("Here is ")
+            .or_else(|| heading.strip_prefix("here is "))
+            .unwrap_or(heading)
+            .trim_matches(['`', '"', '\'']);
         if label == rel_path
             && ["```", "~~~"]
                 .iter()
@@ -802,7 +829,17 @@ fn is_inline_code_label(prompt: &str, rel_path: &str) -> bool {
         {
             // A standalone fence label is inline input. Another mention before the label can
             // request the disk file explicitly, even if supplied code follows as an example.
-            return !lines[..idx].iter().any(|line| line.contains(rel_path));
+            let prose = prompt_prose(prompt);
+            return !lines[..idx].iter().any(|line| line.contains(rel_path))
+                && !prose.lines().skip(idx + 1).any(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower.contains("from disk")
+                        || lower.contains("on disk")
+                        || (line.contains(rel_path)
+                            && lower
+                                .split_whitespace()
+                                .any(|word| matches!(word, "read" | "open" | "inspect" | "load")))
+                });
         }
     }
     false
@@ -819,13 +856,18 @@ static PROMPT_CLAUSE_END: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"[.!?](?:\s|$)|[\r\n;]|(?-u:\b)(?:but|instead|then)(?-u:\b)|(?:,|(?-u:\b)and(?-u:\b))\s*(?:read|open|inspect|load)(?-u:\b)").expect("valid clause boundary")
 });
 
-/// An empty list means a general restriction on workspace reads.
-fn restricted_file_paths(prompt: &str, cwd: &Path) -> Option<Vec<String>> {
-    let mut paths = Vec::new();
-    let mut has_constraint = false;
+#[derive(Default)]
+struct ReadRestrictions {
+    denied: Vec<String>,
+    // Each blanket prohibition is independent. A file must satisfy all exceptions.
+    exceptions: Vec<Vec<String>>,
+}
+
+fn restricted_file_paths(prompt: &str, cwd: &Path) -> ReadRestrictions {
+    let mut rules = ReadRestrictions::default();
+    let prompt = prompt_prose(prompt);
     let lower = prompt.to_ascii_lowercase();
     for instruction in NEGATIVE_FILE_ACCESS.find_iter(&lower) {
-        has_constraint = true;
         let after = &prompt[instruction.end()..];
         let clause = PROMPT_CLAUSE_END
             .find_iter(&lower[instruction.end()..])
@@ -837,13 +879,26 @@ fn restricted_file_paths(prompt: &str, cwd: &Path) -> Option<Vec<String>> {
                 })
             })
             .map_or(after, |end| &after[..end.start()]);
+        let lc = clause.to_ascii_lowercase();
+        if let Some((general, allowed)) = lc.split_once("except ") {
+            if matches!(
+                general.trim().trim_end_matches(','),
+                "any file" | "any files" | "files" | "anything" | "any other files" | "any other file" | ""
+            ) {
+                let exception = &clause[clause.len() - allowed.len()..];
+                rules.exceptions.push(extract_prompt_file_paths(exception, cwd, true));
+            } else {
+                rules.exceptions.push(Vec::new());
+            }
+            continue;
+        }
         let named = extract_prompt_file_paths(clause, cwd, true);
         if named.is_empty() {
-            return Some(Vec::new());
+            rules.exceptions.push(Vec::new());
         }
-        paths.extend(named);
+        rules.denied.extend(named);
     }
-    has_constraint.then_some(paths)
+    rules
 }
 
 fn restricted_read(cfg: &LocalWorkerConfig, rel: &str) -> bool {
@@ -857,9 +912,7 @@ fn restricted_read(cfg: &LocalWorkerConfig, rel: &str) -> bool {
     {
         return false;
     }
-    let Some(paths) = restricted_file_paths(&cfg.prompt, &cfg.cwd) else {
-        return false;
-    };
+    let rules = restricted_file_paths(&cfg.prompt, &cfg.cwd);
     let normalize = |path: &str| -> PathBuf {
         Path::new(path.trim())
             .components()
@@ -868,8 +921,11 @@ fn restricted_read(cfg: &LocalWorkerConfig, rel: &str) -> bool {
     };
     let requested = normalize(rel);
     let requested_case = requested.to_string_lossy().to_ascii_lowercase();
-    paths.is_empty()
-        || paths.iter().any(|path| {
+    rules
+        .exceptions
+        .iter()
+        .any(|allowed| !allowed.iter().any(|path| normalize(path) == requested))
+        || rules.denied.iter().any(|path| {
             let denied = normalize(path);
             let denied_case = denied.to_string_lossy().to_ascii_lowercase();
             requested.starts_with(&denied)
@@ -938,7 +994,7 @@ fn select_route(cfg: &LocalWorkerConfig) -> LocalRoute {
             reason: "handoff_or_evidence_marker",
         };
     }
-    if NEGATIVE_FILE_ACCESS.is_match(&cfg.prompt.to_ascii_lowercase()) {
+    if NEGATIVE_FILE_ACCESS.is_match(&prompt_prose(&cfg.prompt).to_ascii_lowercase()) {
         return LocalRoute::InteractiveTools {
             reason: "explicit_file_access_constraint",
         };
@@ -950,7 +1006,7 @@ fn select_route(cfg: &LocalWorkerConfig) -> LocalRoute {
             rel_path: escape.clone(),
         };
     }
-    if is_workspace_exploration_prompt(&cfg.prompt) {
+    if is_workspace_exploration_prompt(&prompt_prose(&cfg.prompt)) {
         return LocalRoute::InteractiveTools {
             reason: "workspace_exploration_prompt",
         };
@@ -1125,7 +1181,10 @@ fn extract_prompt_file_paths(prompt: &str, cwd: &Path, file_clause: bool) -> Vec
                         && (quoted || !base.chars().any(char::is_whitespace))
                         && !base.chars().any(|c| matches!(c, ':' | '=' | '@'))
                         && (KNOWN_FILE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
-                            || explicit_path && !ext.is_empty() && ext.chars().all(char::is_alphanumeric))
+                            || explicit_path
+                                && !ext.is_empty()
+                                && ext.chars().all(char::is_alphanumeric)
+                                && !tok.chars().all(|c| c.is_ascii_digit() || c == '.'))
                 })
                 .unwrap_or(false);
             let common_extensionless = matches!(
@@ -1141,7 +1200,9 @@ fn extract_prompt_file_paths(prompt: &str, cwd: &Path, file_clause: bool) -> Vec
                 || has_known_ext
                 || common_extensionless
                 || existing_basename
-                || explicit_path && tok.contains('/') && Path::new(tok).components().count() > 1)
+                || tok.contains('/')
+                    && Path::new(tok).components().count() > 1
+                    && (explicit_path || cwd.join(tok).is_file()))
             {
                 continue;
             }
@@ -2892,6 +2953,48 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restrictions_and_disk_requests_follow_prose_outside_fences() {
+        let dir = temp_test_dir("prose-rules");
+        fs::write(dir.join("public.txt"), "from disk").unwrap();
+        let cfg = test_cfg(
+            &dir,
+            "Do not read any file except public.txt. Summarize it.",
+            true,
+            true,
+        );
+        assert!(!restricted_read(&cfg, "./public.txt"));
+        assert!(restricted_read(&cfg, "secret.txt"));
+        for prompt in [
+            "public.txt:\n```\nexample\n```\nRead `public.txt` from disk, not the example.",
+            "Read public.txt and compare it to this example:\n```\n# Do not read files\n```",
+        ] {
+            let cfg = test_cfg(&dir, prompt, true, true);
+            assert!(!restricted_read(&cfg, "public.txt"));
+            assert!(resolve_route_and_preload(&cfg).unwrap().1.is_some());
+        }
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::write(dir.join("scripts/bootstrap"), "echo hello").unwrap();
+        let cfg = test_cfg(&dir, "Explain what scripts/bootstrap does", true, true);
+        assert!(resolve_route_and_preload(&cfg).unwrap().1.is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inline_headings_and_version_literals_are_not_extra_disk_reads() {
+        let dir = temp_test_dir("inline-headings");
+        fs::write(dir.join("versions.py"), "private contents").unwrap();
+        let question = "Using versions.py, compare ['1.2.10', '1.10.0'].";
+        let inline = format!("Here is `versions.py`:\n```python\nx = 1\n```\n{question}");
+        let (route, pre) = resolve_route_and_preload(&test_cfg(&dir, &inline, true, true)).unwrap();
+        assert_eq!(route, LocalRoute::DirectSelfContained);
+        assert!(pre.is_none());
+        let (route, pre) = resolve_route_and_preload(&test_cfg(&dir, question, true, true)).unwrap();
+        assert!(matches!(route, LocalRoute::DirectSingleFile { .. }));
+        assert!(pre.is_some());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
