@@ -8383,7 +8383,10 @@ sleep 10 & wait $!"#;
         // a checkout has Ringo's own copy of the Modelfile: the hint names it whole, wherever the owner is
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let hint = with_modelfile("ollama create ringo-coder -f {ringo_coder_modelfile}", checkout);
-        let file = checkout.join("scripts/ringo_coder/Modelfile.ringo-coder");
+        let file = checkout
+            .join("scripts")
+            .join("ringo_coder")
+            .join("Modelfile.ringo-coder");
         assert_eq!(hint, format!("ollama create ringo-coder -f '{}'", file.display()));
         // a release install has none: the hint says where it comes from
         let release = with_modelfile(
