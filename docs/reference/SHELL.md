@@ -58,7 +58,8 @@ the agent's own status command, which makes no model call: `codex login status`,
 agent is not signed in, Ringo runs that agent's own sign-in (`codex login`, `claude auth login`, or the browser
 sign-in `grok` and `agy` open on their first start) in your terminal. Ringo uses subscription logins only: it removes API-key variables from every
 agent it starts, forces Codex's ChatGPT login, and stops a Claude turn that reports an API key. `/setup` in the
-shell, or `ringo setup`, adds another agent later.
+shell, or `ringo setup`, adds another agent later. The experimental local agent `ollama` is listed but never set up
+unless you type its name ([what it does](LOCAL-WORKER.md#the-experimental-ollama-agent-ollama)).
 
 ### Agents Ringo does not ship
 

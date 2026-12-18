@@ -95,9 +95,10 @@ pub struct LocalWorkerConfig {
     pub window: u64,
     pub resume: Option<String>,
     pub allow_writes: bool,
-    /// `run_command` is offered only when this is set (`--allow-commands` or `RINGO_LOCAL_COMMANDS=1`) as well as
-    /// `allow_writes`. Unlike Codex and Claude Code, the local worker has no OS sandbox: a command it runs can do
-    /// anything the owner's account can, so it is off unless the owner turns it on.
+    /// `run_command` is offered only when this is set (`--allow-commands` or `RINGO_LOCAL_COMMANDS=1`) and the mode is
+    /// `auto`. Unlike Codex and Claude Code, the local worker has no OS sandbox and no way to ask the owner: a command
+    /// it runs can do anything the owner's account can, so it is off unless the owner turns it on, and off in ask
+    /// mode, where a command waits for the owner's yes.
     pub allow_commands: bool,
     pub command_timeout_s: u64,
     pub compact_handoff: bool,
@@ -110,6 +111,9 @@ pub struct LocalWorkerConfig {
     pub turn_number: u32,
     pub epoch: u32,
     pub prompt: String,
+    /// The owner's own always-ask rules (`--ask-rule`), checked with the shell's ALWAYS_ASK before any command: the
+    /// worker cannot ask, so a command one of them names is not run.
+    pub ask_rules: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +168,8 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
     let mut turn_number: u32 = 1;
     let mut epoch: u32 = 1;
     let mut prompt: Option<String> = None;
+    let mut mode = "read";
+    let mut ask_rules = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -199,8 +205,15 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
             }
             "--mode" => {
                 i += 1;
-                let mode = args.get(i).ok_or("--mode requires read|ask|auto")?;
+                mode = match args.get(i).map(String::as_str) {
+                    Some(m @ ("read" | "ask" | "auto")) => m,
+                    _ => return Err("--mode requires read|ask|auto".into()),
+                };
                 allow_writes = mode != "read";
+            }
+            "--ask-rule" => {
+                i += 1;
+                ask_rules.push(args.get(i).ok_or("--ask-rule requires a rule")?.clone());
             }
             "--allow-commands" => allow_commands = true,
             "--compact" => {
@@ -251,6 +264,8 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
         return Err("empty prompt".into());
     }
     let session_dir = session_dir.unwrap_or_else(|| cwd.join(".ringo-local"));
+    // in ask mode a command waits for the owner's yes, which the worker cannot ask for: it runs none
+    let allow_commands = allow_commands && mode == "auto";
     Ok(LocalWorkerConfig {
         session_dir,
         cwd,
@@ -267,7 +282,26 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
         turn_number,
         epoch,
         prompt,
+        ask_rules,
     })
+}
+
+/// Whether a command waits for the owner in every mode: the shell's ALWAYS_ASK, the owner's own rules, and any push
+/// that can overwrite or delete what is on the remote, matched as the shell matches them for Claude.
+fn asks_owner(own_rules: &[String], command: &str) -> bool {
+    let rules: Vec<String> = crate::ALWAYS_ASK
+        .iter()
+        .map(|r| r.to_string())
+        .chain(own_rules.iter().cloned())
+        .collect();
+    let p = crate::parse::Permission {
+        id: String::new(),
+        tool: "Bash".into(),
+        input: json!({ "command": command }),
+        what: command.to_string(),
+        rule: String::new(),
+    };
+    crate::always_asks(&rules, &p)
 }
 
 fn emit(out: &mut impl Write, v: &Value) -> io::Result<()> {
@@ -2417,6 +2451,15 @@ fn execute_local_tool(
             let Some(cmd_str) = args["command"].as_str() else {
                 return "error: run_command requires 'command'".into();
             };
+            if asks_owner(&cfg.ask_rules, cmd_str) {
+                let _ = emit(
+                    out,
+                    &json!({"type": "step", "text": format!("✗ $ {cmd_str} · not run: an always-ask rule names it")}),
+                );
+                return "error: not run: an always-ask rule names this command, so it needs the owner's yes, which this \
+                        worker cannot ask for. Leave it to the owner and say what you would run."
+                    .into();
+            }
             let _ = emit(out, &json!({"type": "ran"}));
             let res = run_with_timeout(cmd_str, &cfg.cwd, Duration::from_secs(cfg.command_timeout_s));
             match res {
@@ -2812,6 +2855,7 @@ mod tests {
             turn_number: 1,
             epoch: 1,
             prompt: "Inspect big.log".into(),
+            ask_rules: Vec::new(),
         };
         let mut round = 0usize;
         let mut out = Vec::new();
@@ -2955,6 +2999,94 @@ mod tests {
     }
 
     #[test]
+    fn ask_mode_runs_no_command_whatever_the_switch_says() {
+        let parsed = |args: &[&str]| {
+            let mut all: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            all.extend(["--prompt".to_string(), "x".to_string()]);
+            parse_args(&all).map(|c| (c.allow_writes, c.allow_commands))
+        };
+        assert_eq!(parsed(&["--mode", "ask", "--allow-commands"]), Ok((true, false)));
+        assert_eq!(parsed(&["--mode", "auto", "--allow-commands"]), Ok((true, true)));
+        assert_eq!(parsed(&["--mode", "read", "--allow-commands"]), Ok((false, false)));
+        assert_eq!(
+            parsed(&["--allow-commands"]),
+            Ok((false, false)),
+            "read unless told otherwise"
+        );
+        assert!(parsed(&["--mode", "yolo"]).is_err());
+        let cfg = parse_args(&["--ask-rule", "Bash(make deploy:*)", "--prompt", "x"].map(String::from)).unwrap();
+        assert_eq!(cfg.ask_rules, ["Bash(make deploy:*)"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_an_always_ask_rule_names_is_not_run() {
+        let dir = std::env::temp_dir().join(format!("ringo-local-always-ask-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = LocalWorkerConfig {
+            session_dir: dir.join("session"),
+            cwd: dir.clone(),
+            endpoint: LocalEndpoint::default_ollama(),
+            model: "ringo-coder".into(),
+            window: 16_384,
+            resume: None,
+            allow_writes: true,
+            allow_commands: true,
+            command_timeout_s: DEFAULT_COMMAND_TIMEOUT_S,
+            compact_handoff: false,
+            answer_only: false,
+            raw_user_prompt: false,
+            turn_number: 1,
+            epoch: 1,
+            prompt: "x".into(),
+            ask_rules: vec!["Bash(make deploy:*)".into()],
+        };
+        let store = SessionEvidenceStore::open(&cfg.session_dir);
+        let mut ledger = crate::state_ledger::StateLedger::load(&cfg.session_dir);
+        let mut chain = crate::trace::TraceChain::open(&cfg.session_dir);
+        let mut run = |command: &str| {
+            let mut out = Vec::new();
+            let args = json!({ "command": command });
+            let said = execute_local_tool(
+                "run_command",
+                &args,
+                &cfg,
+                &store,
+                &mut ledger,
+                &mut chain,
+                None,
+                "e1-#1",
+                &mut out,
+            );
+            (said, String::from_utf8(out).unwrap())
+        };
+        // the shell's ALWAYS_ASK (sudo, by its path too), a push that rewrites the remote, and the owner's own rule
+        for command in [
+            "touch held-1 && sudo -n true",
+            "touch held-2; /usr/bin/sudo -n true",
+            "touch held-3 && git push origin main --force-with-lease",
+            "touch held-4 && make deploy",
+        ] {
+            let (said, events) = run(command);
+            assert!(
+                said.starts_with("error: not run: an always-ask rule"),
+                "{command}: {said}"
+            );
+            assert!(!events.contains(r#""type":"ran""#), "{events}");
+        }
+        assert!(
+            (1..=4).all(|n| !dir.join(format!("held-{n}")).exists()),
+            "none of them ran"
+        );
+        // any other command runs as before
+        let (said, _) = run("touch ran");
+        assert!(said.starts_with("exit_code=0"), "{said}");
+        assert!(dir.join("ran").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn extract_content_tool_calls_handles_raw_fenced_and_xml_json() {
         let raw = r#"{"name": "read_file", "arguments": {"path": "cli/src/context_policy.rs"}}"#;
         let parsed = extract_content_tool_calls(raw, 0);
@@ -3025,6 +3157,7 @@ mod tests {
             turn_number: 1,
             epoch: 1,
             prompt: prompt.into(),
+            ask_rules: Vec::new(),
         }
     }
 

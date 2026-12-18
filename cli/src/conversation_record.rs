@@ -222,15 +222,16 @@ impl Session {
         }
         let (mode, pinned) = (self.context_mode, self.handoff_pinned);
         let eligible = matches!(agent.spec().adapter, Adapter::Codex | Adapter::Claude | Adapter::Local);
-        // The owner's own words go into the session's state ledger (Guardrails G1/G2). A turn another agent asked for
-        // (`take_asks`) carries that agent's words, which may neither add an owner rule nor take one back.
+        // The owner's own words go into the session's state ledger (Guardrails G1/G2): `owner_words`, never the
+        // dispatched `prompt`. That can carry other agents' words (an ask relayed by `take_asks`, a reply and patch
+        // inlined by `{#N}`) and Ringo's own (a /discuss opener), which may neither add an owner rule nor take one back.
         let mut state_ledger = crate::state_ledger::StateLedger::load(&self.dir);
-        if !self.relaying {
+        if let Some(words) = self.owner_words.take() {
             let before = (
                 state_ledger.active_constraints().len(),
                 state_ledger.superseded_constraints().len(),
             );
-            let _ = state_ledger.record_user_turn(id as u32, prompt);
+            let _ = state_ledger.record_user_turn(id as u32, &words);
             let after = (
                 state_ledger.active_constraints().len(),
                 state_ledger.superseded_constraints().len(),
@@ -377,7 +378,7 @@ impl Session {
                 Adapter::Local => context_policy::LOCAL_TTL_S,
                 _ => context_policy::CODEX_TTL_S,
             };
-            let open_edit_tx = last.is_some_and(|j| !j.touched.is_empty() && !j.ran);
+            let open_edit_tx = self.edit_tx_guard && last.is_some_and(|j| !j.touched.is_empty() && !j.ran);
             let price = self.price_of(agent);
             let mut signals = context_policy::Signals {
                 fills,

@@ -157,14 +157,11 @@ fn probe_one(agent: Agent, configured: bool, include_limits: bool) -> Subscripti
 /// Probes every configured agent (and any installed-but-unconfigured built-in agents) in parallel.
 pub fn probe_subscriptions(configured: &[Agent], include_limits: bool) -> Vec<SubscriptionCheck> {
     let mut targets: Vec<(Agent, bool)> = configured.iter().map(|&a| (a, true)).collect();
-    for agent in Agent::all() {
-        if !agent.spec().custom
-            && !configured.contains(&agent)
-            && ringo_cli::installed(&PathBuf::from(&agent.spec().program))
-        {
-            targets.push((agent, false));
-        }
-    }
+    targets.extend(
+        unconfigured(configured, |a| ringo_cli::installed(&PathBuf::from(&a.spec().program)))
+            .into_iter()
+            .map(|a| (a, false)),
+    );
     let handles: Vec<_> = targets
         .into_iter()
         .map(|(agent, is_cfg)| {
@@ -176,6 +173,15 @@ pub fn probe_subscriptions(configured: &[Agent], include_limits: bool) -> Vec<Su
         })
         .collect();
     collect_subscription_probes(handles)
+}
+
+/// The built-in agents installed here that the owner has not set up, which doctor checks too. Not the experimental
+/// local agent: it is checked once the owner sets it up (`set_up_by_default`).
+fn unconfigured(configured: &[Agent], installed: impl Fn(Agent) -> bool) -> Vec<Agent> {
+    Agent::all()
+        .into_iter()
+        .filter(|&a| ringo_cli::set_up_by_default(a) && !configured.contains(&a) && installed(a))
+        .collect()
 }
 
 fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
@@ -657,5 +663,14 @@ mod tests {
             "{}",
             results[0].sign_in_detail
         );
+    }
+
+    #[test]
+    fn doctor_checks_the_experimental_local_agent_only_once_it_is_set_up() {
+        let (claude, ollama) = (Agent::from_name("claude").unwrap(), Agent::from_name("ollama").unwrap());
+        let found = unconfigured(&[], |_| true);
+        assert!(found.contains(&claude) && !found.contains(&ollama), "{found:?}");
+        assert!(!unconfigured(&[claude], |_| true).contains(&claude));
+        assert!(unconfigured(&[], |a| a != claude).iter().all(|&a| a != claude));
     }
 }

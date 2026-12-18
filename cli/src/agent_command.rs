@@ -59,13 +59,14 @@ impl Session {
         // Track B, opt-in (`RINGO_TOOLS_MCP=1`, `Session::tools_mcp`): off, no turn mounts `ringo_tools`, so its
         // arguments, tools and safe mode stay as they were. On, only a turn whose assignment grant is known mounts it.
         let tools_mcp_enabled = self.tools_mcp;
-        let mount_tools_mcp = self.jobs[id - 1]
-            .optimization_telemetry
-            .as_ref()
-            .is_some_and(|telemetry| telemetry.assignment_id.is_some())
+        let mount_tools_mcp = tools_mcp_enabled
             && !write
             && prompt.trim() != "/compact"
-            && tools_mcp_enabled;
+            && self
+                .jobs
+                .get(id.wrapping_sub(1))
+                .and_then(|job| job.optimization_telemetry.as_ref())
+                .is_some_and(|telemetry| telemetry.assignment_id.is_some());
         let (mut input, mut turn, mut warm_payload) = (Some(sent.clone()), None, None::<String>);
         let style = match spec.adapter {
             #[cfg(feature = "turnrun")]
@@ -769,7 +770,14 @@ impl Session {
                 Style::Agy
             }
             Adapter::Local => {
-                // Native local small-model worker (`ringo local-worker`) with Tier-0 ingress folding.
+                // Native local small-model worker (`ringo local-worker`) with Tier-0 ingress folding. It has no way to
+                // ask the owner, so it gets the session's real mode: in ask mode a command waits for the owner's yes,
+                // which the worker cannot get, so it runs none (`local_agent::parse_args`).
+                let mode = match (edits, self.mode) {
+                    (false, _) => "read",
+                    (true, Mode::Auto) => "auto",
+                    (true, _) => "ask",
+                };
                 cmd = Command::new(&self.asker);
                 cmd.args([
                     "local-worker",
@@ -778,12 +786,16 @@ impl Session {
                     "--cwd",
                     &cwd.to_string_lossy(),
                     "--mode",
-                    if edits { "auto" } else { "read" },
+                    mode,
                     "--turn",
                     &id.to_string(),
                     "--epoch",
                     &self.trace.epoch.max(1).to_string(),
                 ]);
+                // the owner's own always-ask rules (ALWAYS_ASK the worker knows): a command one names is not run
+                for rule in self.always_ask.iter().filter(|r| !ALWAYS_ASK.contains(&r.as_str())) {
+                    cmd.args(["--ask-rule", rule]);
+                }
                 if let Some(model) = chosen_model {
                     cmd.args(["--model", model]);
                 }

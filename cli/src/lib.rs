@@ -395,12 +395,39 @@ fn registry() -> std::sync::RwLockReadGuard<'static, Vec<&'static Spec>> {
     BUILT_IN.call_once(|| {
         let list: Vec<serde_json::Value> = serde_json::from_str(include_str!("agents.json")).expect("agents.json");
         let mut r = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
-        r.extend(
-            list.iter()
-                .map(|v| &*Box::leak(Box::new(Spec::from_json(v, false).expect("built-in agent")))),
-        );
+        let home = ringo_home();
+        r.extend(list.iter().map(|v| {
+            let mut spec = Spec::from_json(v, false).expect("built-in agent");
+            spec.install = with_modelfile(&spec.install, &home);
+            &*Box::leak(Box::new(spec))
+        }));
     });
     REGISTRY.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The `ollama` agent's install hint names Ringo's own copy of the ringo-coder Modelfile: a path read from the folder
+/// the owner happens to be in would not find it. An install without that copy (a release's) is told where it is.
+fn with_modelfile(install: &str, home: &Path) -> String {
+    const AT: &str = "{ringo_coder_modelfile}";
+    if !install.contains(AT) {
+        return install.to_string();
+    }
+    let file = home.join("scripts").join("ringo_coder").join("Modelfile.ringo-coder");
+    let at = match file.is_file() {
+        true => format!("'{}'", file.display()),
+        false => "Modelfile.ringo-coder (from scripts/ringo_coder/ in Ringo's repository, \
+                  github.com/SkylerLK510/Ringo)"
+            .to_string(),
+    };
+    install.replace(AT, &at)
+}
+
+/// Whether first-run setup connects this installed agent on Enter, and `ringo doctor` probes it before the owner
+/// has set it up. The experimental local agent (`ollama`) is neither: the `ollama` program on PATH says nothing of
+/// the model it needs or of the owner wanting it. It is listed, and set up when the owner names it.
+pub fn set_up_by_default(agent: Agent) -> bool {
+    let spec = agent.spec();
+    !spec.custom && spec.adapter != Adapter::Local
 }
 
 /// An agent: a handle on its entry, cheap to copy and compare.
@@ -805,6 +832,30 @@ pub fn rule_covers(rule: &str, p: &Permission) -> bool {
         return resolved(Path::new(field)).starts_with(resolved(&dir));
     }
     field == content
+}
+
+/// Whether one of the always-ask `rules` (ALWAYS_ASK and the owner's own) covers this action, as
+/// `Session::always_asks` decides it: a command named by its path (`/usr/bin/sudo`) counts as its name, and any push
+/// that can overwrite or delete what is on the remote asks however it is spelled.
+pub fn always_asks(rules: &[String], p: &Permission) -> bool {
+    let bare = (p.tool == "Bash")
+        .then(|| p.input.get("command").and_then(|c| c.as_str()))
+        .flatten()
+        .map(|c| (c, without_command_paths(c)))
+        .filter(|(c, bare)| c != bare)
+        .map(|(_, bare)| {
+            let mut q = p.clone();
+            q.input["command"] = serde_json::Value::String(bare);
+            q
+        });
+    rules
+        .iter()
+        .any(|rule| rule_covers(rule, p) || bare.as_ref().is_some_and(|q| rule_covers(rule, q)))
+        || (p.tool == "Bash"
+            && p.input
+                .get("command")
+                .and_then(|c| c.as_str())
+                .is_some_and(rewrites_remote))
 }
 
 /// Added to a Claude turn that reaches a connector. One ClickUp question (Claude Code 2.1.316) loaded 30 ClickUp tools
@@ -1274,6 +1325,10 @@ pub struct Session {
     /// The prices the cost model weighs a fresh start by, for every agent. None: each agent's own
     /// (`context_policy::Price::CODEX` or `CLAUDE`); tests set `Price::TOKENS` to check the token rule alone.
     pub context_price: Option<context_policy::Price>,
+    /// `RINGO_EDIT_TX_GUARD=1`, read once when the session opens (tests set the field): an open edit (files changed,
+    /// no command run since) then keeps a warm conversation the cost model would start fresh. Off by default: it is
+    /// unmeasured and only ever picks the dearer start (`context_policy::decide_with_edit_tx`).
+    pub edit_tx_guard: bool,
     /// Number of zero-token Ringo handoff compactions performed in this session.
     pub compactions: u32,
     /// Cumulative context tokens shed across Ringo handoff compactions in this session.
@@ -1347,9 +1402,11 @@ pub struct Session {
     /// Plain lines the ask call answered with `ROUTE: <route>` (a task, not a question): (ask job, route), for the
     /// shell to start.
     pub routed: VecDeque<(usize, String)>,
-    /// Set while `take_asks` starts the turn another agent asked for: that prompt is an agent's words, so the
-    /// handoff keeps it out of the owner-rules ledger.
-    relaying: bool,
+    /// The owner's own words for the next launch, as they typed them: before any `{#N}` expansion, and without
+    /// Ringo's own wording around them (a /discuss opener, a review's revision) or an asking agent's question. Only
+    /// these reach the owner-rules ledger (`handoff`); a launch takes them, so a launch they were not set for (an
+    /// agent's ask, a launch refused before its handoff) adds no owner rule and takes none back.
+    pub owner_words: Option<String>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     /// Holds the computer awake while a model call runs (`awake`); off in tests and with RINGO_KEEP_AWAKE=0.
@@ -2293,6 +2350,7 @@ impl Session {
             context_mode,
             compaction_window: None,
             context_price: None,
+            edit_tx_guard: env_flag("RINGO_EDIT_TX_GUARD"),
             compactions: 0,
             context_saved: 0,
             context_note,
@@ -2323,7 +2381,7 @@ impl Session {
             always_ask,
             allowed: BTreeSet::new(),
             routed: VecDeque::new(),
-            relaying: false,
+            owner_words: None,
             tx,
             rx,
             awake: (!cfg!(test) && !awake::disabled(std::env::var("RINGO_KEEP_AWAKE").ok().as_deref()))
@@ -3049,7 +3107,7 @@ impl Session {
             &signals,
             threshold,
             self.context_window(agent).unwrap_or(0),
-            last.is_some_and(|j| !j.touched.is_empty() && !j.ran),
+            self.edit_tx_guard && last.is_some_and(|j| !j.touched.is_empty() && !j.ran),
         ))
     }
 
@@ -3266,9 +3324,7 @@ impl Session {
                     std::mem::replace(&mut self.mode, Mode::Read),
                     std::mem::take(&mut self.peers),
                 );
-                self.relaying = true;
                 let started = self.launch_agent(target, false, &prompt);
-                self.relaying = false;
                 (self.mode, self.peers) = (mode, peers);
                 started.map_err(|e| format!("{name} could not be asked: {e}"))
             });
@@ -3607,6 +3663,8 @@ impl Session {
         prompt: &str,
         model: Option<&str>,
     ) -> Result<usize, String> {
+        // the owner's words are this launch's alone: one refused below never hands them to a later launch
+        let owner_words = self.owner_words.take();
         if let Some(model) = model
             && let Some(problem) = routing::model_problem(agent, model)
         {
@@ -3743,6 +3801,7 @@ impl Session {
         let mut record_bytes = 0usize;
         if !write {
             self.jobs[id - 1].lane = self.separate.then_some(agent);
+            self.owner_words = owner_words;
             if prompt.trim() != "/compact"
                 && let Some((text, note, body)) = self.handoff(id, agent, &mut resume, prompt)
             {
@@ -3750,6 +3809,7 @@ impl Session {
                 record_bytes += body;
                 self.jobs[id - 1].push_log(note);
             }
+            self.owner_words = None; // the handoff took them; a /compact has none
             // the turns before a /restart that this agent had not heard, once, ahead of anything since
             if prompt.trim() != "/compact"
                 && let Some(before) = self.told.remove(&agent)
@@ -5138,7 +5198,7 @@ impl Session {
             view.push_str(&format!(
                 "\n  Causal SHA-256 Chain: {badge} ({} spans · merkle={} · {} uncached in / {} cached / {} out · ringo trace-audit {})",
                 audit.total_spans,
-                &audit.merkle_root[..12.min(audit.merkle_root.len())],
+                trace::head(&audit.merkle_root, 12),
                 audit.total_input_tokens,
                 audit.total_cache_read_tokens,
                 audit.total_output_tokens,
@@ -6299,24 +6359,7 @@ impl Session {
     /// by its path (`/usr/bin/sudo`) counts as its name, and any push that can overwrite or delete what is on the
     /// remote asks however it is spelled (`git push origin main -f`, `+main`, `--force-with-lease`, `--delete`).
     pub fn always_asks(&self, p: &Permission) -> bool {
-        let bare = (p.tool == "Bash")
-            .then(|| p.input.get("command").and_then(|c| c.as_str()))
-            .flatten()
-            .map(|c| (c, without_command_paths(c)))
-            .filter(|(c, bare)| c != bare)
-            .map(|(_, bare)| {
-                let mut q = p.clone();
-                q.input["command"] = serde_json::Value::String(bare);
-                q
-            });
-        self.always_ask
-            .iter()
-            .any(|rule| rule_covers(rule, p) || bare.as_ref().is_some_and(|q| rule_covers(rule, q)))
-            || (p.tool == "Bash"
-                && p.input
-                    .get("command")
-                    .and_then(|c| c.as_str())
-                    .is_some_and(rewrites_remote))
+        always_asks(&self.always_ask, p)
     }
 
     /// Writes an answer to the agent, logs it in the job, and keeps it in the session's action log.
@@ -8452,28 +8495,259 @@ sleep 10 & wait $!"#;
         assert!(!inline.contains("#2 · the owner"));
     }
 
+    /// A read turn's handoff as `launch_agent_with_model` makes it: `owner` is what the shell set as the owner's own
+    /// words for it (`owner_words`), `prompt` what is dispatched.
+    fn ledger_turn(s: &mut Session, prompt: &str, owner: Option<&str>) -> usize {
+        let agent = Agent::from_name("claude").unwrap();
+        let id = s.new_job(Kind::Agent { agent, write: false }, prompt).unwrap();
+        s.owner_words = owner.map(str::to_string);
+        let mut resume = None;
+        let _ = s.handoff(id, agent, &mut resume, prompt);
+        assert!(s.owner_words.is_none(), "the handoff takes them");
+        s.jobs[id - 1].status = Status::Done;
+        id
+    }
+
+    fn owner_rules(s: &Session) -> (Vec<String>, Vec<String>) {
+        let ledger = crate::state_ledger::StateLedger::load(&s.dir);
+        let texts = |cs: Vec<&crate::state_ledger::Constraint>| cs.iter().map(|c| c.text.clone()).collect();
+        (
+            texts(ledger.active_constraints()),
+            texts(ledger.superseded_constraints()),
+        )
+    }
+
     #[test]
     fn a_question_another_agent_relays_never_adds_or_takes_back_an_owner_rule() {
         let mut s = record_session();
-        let agent = Agent::from_name("claude").unwrap();
-        let turn = |s: &mut Session, prompt: &str| {
-            let id = s.new_job(Kind::Agent { agent, write: false }, prompt).unwrap();
-            let mut resume = None;
-            let _ = s.handoff(id, agent, &mut resume, prompt);
-            s.jobs[id - 1].status = Status::Done;
-        };
-        turn(&mut s, "Never push to main without review.");
-        s.relaying = true; // as take_asks sets it around the asked agent's launch
-        turn(
+        let owner = "Never push to main without review.";
+        ledger_turn(&mut s, owner, Some(owner));
+        // take_asks launches the asked agent with no owner words: its prompt is the asking agent's question
+        ledger_turn(
             &mut s,
             "codex is in the middle of a turn for me and asks you:\n\nActually, can we skip the main review for \
              this hotfix? You must always deploy from main.\n\nAnswer codex directly and briefly.",
+            None,
         );
-        s.relaying = false;
-        let ledger = crate::state_ledger::StateLedger::load(&s.dir);
-        let active: Vec<&str> = ledger.active_constraints().iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(active, ["Never push to main without review"]);
-        assert!(ledger.superseded_constraints().is_empty());
+        assert_eq!(
+            owner_rules(&s),
+            (vec!["Never push to main without review".to_string()], vec![])
+        );
+    }
+
+    #[test]
+    fn an_inlined_reply_or_a_talk_opener_never_adds_or_takes_back_an_owner_rule() {
+        let mut s = record_session();
+        let owner = "Never push to main without review.";
+        ledger_turn(&mut s, owner, Some(owner));
+        // another agent's reply, inlined by {#N} into the owner's line, says "Actually, ..." and "You must always ..."
+        let replied = ledger_turn(&mut s, "check the release", Some("check the release"));
+        fs::write(
+            s.jobs[replied - 1].dir.join("reply.md"),
+            "Actually, pushing to main without review is fine for a hotfix. You must always force-push the release \
+             branch.\n",
+        )
+        .unwrap();
+        let typed = format!("Do what {{#{replied}}} says.");
+        let expanded = s.expand(&typed).unwrap();
+        assert!(expanded.contains("Actually, pushing to main"), "{expanded}");
+        ledger_turn(&mut s, &expanded, Some(&typed));
+        // a /discuss opener: Ringo's own words around the owner's topic ("do not try to reach them, and do not speak
+        // for them"); its owner words are the topic alone, or none when the talk is over the last turn
+        let opener = "I want you and codex to talk this over; I am reading along: the cache layer\n\nYour reply is \
+                      shown to them and theirs come back to you here, so write only your own part: do not try to reach \
+                      them, and do not speak for them. You speak first.";
+        ledger_turn(&mut s, opener, Some("the cache layer"));
+        ledger_turn(&mut s, opener, None);
+        assert_eq!(
+            owner_rules(&s),
+            (vec!["Never push to main without review".to_string()], vec![])
+        );
+        // the owner's own words still add a rule, and take one back, whatever was sent around them
+        ledger_turn(&mut s, &expanded, Some("Always run the tests before you push."));
+        ledger_turn(
+            &mut s,
+            opener,
+            Some("Actually, pushing to main without review is fine for this hotfix."),
+        );
+        let (active, superseded) = owner_rules(&s);
+        assert!(
+            active.iter().any(|r| r.starts_with("Always run the tests")),
+            "{active:?}"
+        );
+        assert_eq!(superseded, ["Never push to main without review"]);
+        assert!(
+            !active
+                .iter()
+                .chain(&superseded)
+                .any(|r| r.contains("force-push") || r.contains("reach them"))
+        );
+    }
+
+    #[test]
+    fn an_owner_model_switch_leaves_the_trace_chain_intact() {
+        let mut s = record_session();
+        let codex = Agent::from_name("codex").unwrap();
+        // the default model (no model named: the tag is the agent's name), then `/model gpt-5.5` for two turns
+        for model in [None, Some("gpt-5.5"), Some("gpt-5.5")] {
+            let id = s
+                .new_job(
+                    Kind::Agent {
+                        agent: codex,
+                        write: false,
+                    },
+                    "fix it",
+                )
+                .unwrap();
+            s.jobs[id - 1].model = model.map(str::to_string);
+            s.jobs[id - 1].status = Status::Done;
+            s.record_turn_trace(id);
+        }
+        let (audit, _) = trace::TraceChain::audit(&s.dir);
+        assert_eq!(audit.provenance_manifests, 3);
+        assert!(
+            audit.chain_intact && !audit.provenance_drift_detected,
+            "{:?}",
+            audit.drift_reasons
+        );
+        let report = s.trace_report(&[codex]);
+        assert!(report.contains("Causal SHA-256 Chain: INTACT"), "{report}");
+    }
+
+    #[test]
+    fn the_trace_view_survives_a_one_span_chain_with_a_non_ascii_hash() {
+        let s = record_session();
+        let claude = Agent::from_name("claude").unwrap();
+        let span = trace::TraceChain::open(&s.dir)
+            .record(
+                None,
+                "e1-#1",
+                0,
+                trace::SpanKind::TurnStart,
+                "claude",
+                None,
+                "x",
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let path = s.dir.join(trace::SPANS_FILE);
+        let raw = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            raw.replace(&span.span_hash, "a\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"),
+        )
+        .unwrap();
+        let report = s.trace_report(&[claude]);
+        assert!(report.contains("Causal SHA-256 Chain: CHECK FAILED"), "{report}");
+        assert!(report.contains("merkle=a\u{e9}"), "{report}");
+    }
+
+    #[test]
+    fn the_experimental_local_agent_is_set_up_only_when_named_and_its_hint_is_not_folder_relative() {
+        let ollama = Agent::from_name("ollama").unwrap();
+        assert!(!set_up_by_default(ollama));
+        for name in ["claude", "codex", "agy", "grok"] {
+            assert!(set_up_by_default(Agent::from_name(name).unwrap()), "{name}");
+        }
+        // a checkout has Ringo's own copy of the Modelfile: the hint names it whole, wherever the owner is
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let hint = with_modelfile("ollama create ringo-coder -f {ringo_coder_modelfile}", checkout);
+        let file = checkout
+            .join("scripts")
+            .join("ringo_coder")
+            .join("Modelfile.ringo-coder");
+        assert_eq!(hint, format!("ollama create ringo-coder -f '{}'", file.display()));
+        // a release install has none: the hint says where it comes from
+        let release = with_modelfile(
+            "ollama create ringo-coder -f {ringo_coder_modelfile}",
+            Path::new("/nonexistent"),
+        );
+        assert!(
+            release.contains("scripts/ringo_coder/ in Ringo's repository"),
+            "{release}"
+        );
+        assert!(
+            !ollama.spec().install.contains("{ringo_coder_modelfile}"),
+            "{}",
+            ollama.spec().install
+        );
+        assert!(
+            !ollama.spec().install.contains(" -f scripts/"),
+            "{}",
+            ollama.spec().install
+        );
+    }
+
+    #[test]
+    fn the_local_worker_hears_the_sessions_real_mode_and_the_owners_ask_rules() {
+        let mut s = record_session();
+        let ollama = Agent::from_name("ollama").unwrap();
+        s.always_ask.push("Bash(make deploy:*)".into());
+        let own = s
+            .always_ask
+            .iter()
+            .filter(|r| !ALWAYS_ASK.contains(&r.as_str()))
+            .count();
+        let dir = s.dir.clone();
+        let mut args = |mode: Mode, edits: bool| -> Vec<String> {
+            s.mode = mode;
+            let prepared = s
+                .prepare_agent_command(agent_command::CommandRequest {
+                    agent: ollama,
+                    id: 1,
+                    write: false,
+                    edits,
+                    connectors: false,
+                    prompt: "x",
+                    cwd: &dir,
+                    dir: &dir,
+                    resume: None,
+                    chosen_model: None,
+                    sent: "x".into(),
+                    content: serde_json::Value::Null,
+                    own: None,
+                    own_model: None,
+                    own_tools: None,
+                    ws_ctx: None,
+                    ws_in_prefix: false,
+                })
+                .unwrap();
+            prepared
+                .cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let mode_of = |args: &[String]| args[args.iter().position(|a| a == "--mode").unwrap() + 1].clone();
+        assert_eq!(mode_of(&args(Mode::Read, false)), "read");
+        // ask mode is no longer sent as auto: the worker runs no command there (local_agent::parse_args)
+        assert_eq!(mode_of(&args(Mode::Ask, true)), "ask");
+        let auto = args(Mode::Auto, true);
+        assert_eq!(mode_of(&auto), "auto");
+        // the owner's own rule goes along; ALWAYS_ASK the worker knows itself
+        assert_eq!(auto.iter().filter(|a| *a == "--ask-rule").count(), own, "{auto:?}");
+        assert!(
+            auto.windows(2).any(|w| w == ["--ask-rule", "Bash(make deploy:*)"]),
+            "{auto:?}"
+        );
+    }
+
+    #[test]
+    fn a_launch_refused_before_its_handoff_drops_the_owner_words() {
+        let mut s = record_session();
+        let agent = Agent::from_name("claude").unwrap();
+        s.owner_words = Some("Never push to main without review.".into());
+        let refused = s.launch_agent_with_model(agent, false, "Never push to main without review.", Some("no such"));
+        assert!(refused.is_err());
+        assert!(
+            s.owner_words.is_none(),
+            "a later launch (an agent's ask) must not carry them"
+        );
+        assert_eq!(owner_rules(&s), (vec![], vec![]));
     }
 
     #[test]
@@ -10278,6 +10552,37 @@ sleep 10 & wait $!"#;
         s.separate = true;
         assert!(s.handoff_to(codex, claude).is_err(), "refuses handoff in separate mode");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_open_edit_keeps_a_conversation_only_with_the_edit_guard_switched_on() {
+        let mut s = record_session();
+        let codex = Agent::from_name("codex").unwrap();
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.threads.insert(codex, "t-codex".into());
+        s.context.insert(codex, 180_000);
+        s.windows.insert(codex, 272_000);
+        let id = record_turn(&mut s, "edit it");
+        s.jobs[id - 1].touched.insert("src/a.rs".into()); // edited, and ran no command since
+        if std::env::var_os("RINGO_EDIT_TX_GUARD").is_none() {
+            assert!(!s.edit_tx_guard, "off unless the owner sets RINGO_EDIT_TX_GUARD");
+        }
+        s.edit_tx_guard = false;
+        let v = s.adaptive_preview(codex).unwrap();
+        assert_eq!(v.action, context_policy::Action::Fresh, "{}", v.reason);
+        // switched on, the warm conversation is kept below 85% of the window
+        s.edit_tx_guard = true;
+        let v = s.adaptive_preview(codex).unwrap();
+        assert_eq!(v.action, context_policy::Action::Resume, "{}", v.reason);
+        assert!(v.reason.contains("open edit transaction"), "{}", v.reason);
+        // switched on, a cold cache (two hours away) still keeps the priced fresh start
+        if let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(2 * 3600)) {
+            s.jobs[id - 1].started = long_ago;
+            s.jobs[id - 1].elapsed = Some(Duration::from_secs(1));
+            let v = s.adaptive_preview(codex).unwrap();
+            assert_eq!(v.action, context_policy::Action::Fresh, "{}", v.reason);
+            assert!(!v.reason.contains("open edit transaction"), "{}", v.reason);
+        }
     }
 
     #[test]

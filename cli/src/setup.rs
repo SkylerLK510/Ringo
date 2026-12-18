@@ -161,11 +161,14 @@ fn found(t: &Theme) -> Result<Option<Vec<Agent>>, String> {
     println!("{}", t.paint(t.title.patch(t.running), "Welcome to Ringo."));
     println!("Ringo works with the AI coding agents already on this computer, on your own subscription logins.\n");
     let known: Vec<Agent> = Agent::all().into_iter().filter(|a| !a.spec().custom).collect();
+    let installed = |a: &Agent| ringo_cli::installed(&PathBuf::from(&a.spec().program));
+    // the experimental local agent is offered unselected: Enter never sets it up (`set_up_by_default`)
     let here: Vec<Agent> = known
         .iter()
         .copied()
-        .filter(|a| ringo_cli::installed(&PathBuf::from(&a.spec().program)))
+        .filter(|a| installed(a) && ringo_cli::set_up_by_default(*a))
         .collect();
+    let mut optional = false;
     for agent in &known {
         let spec = agent.spec();
         let mode = if agent.name() == "grok" {
@@ -175,6 +178,14 @@ fn found(t: &Theme) -> Result<Option<Vec<Agent>>, String> {
         };
         if here.contains(agent) {
             println!("  {} {:<7} {}{mode}", t.paint(t.ok, "✓"), agent.name(), spec.company);
+        } else if installed(agent) {
+            optional = true;
+            println!(
+                "  · {:<7} {} is installed; experimental, so not set up unless you type its name. Its model: {}",
+                agent.name(),
+                spec.company,
+                spec.install
+            );
         } else {
             println!(
                 "  · {:<7} {}{mode} is not installed; to add it: {}",
@@ -183,6 +194,10 @@ fn found(t: &Theme) -> Result<Option<Vec<Agent>>, String> {
                 spec.install
             );
         }
+    }
+    if here.is_empty() && optional {
+        println!("\nNone of the agents Ringo sets up by default is installed. Type an agent's name below to add one.");
+        return Ok(Some(Vec::new()));
     }
     if here.is_empty() {
         println!(
@@ -193,8 +208,9 @@ fn found(t: &Theme) -> Result<Option<Vec<Agent>>, String> {
     }
     let names: Vec<&str> = here.iter().map(|a| a.name()).collect();
     let Some(answer) = ask(&format!(
-        "\nPress Enter to use {} (Ringo signs you in where needed), or type n to choose: ",
-        names.join(" and ")
+        "\nPress Enter to use {} (Ringo signs you in where needed), or type n to choose{}: ",
+        names.join(" and "),
+        if optional { " (an experimental one too)" } else { "" }
     )) else {
         return Ok(None);
     };

@@ -295,6 +295,7 @@ fn run() -> Result<Value, String> {
                     } else {
                         action["message"].as_str().unwrap()
                     };
+                    session.owner_words = Some(message.to_string()); // the scenario's owner line
                     let id = session.launch_agent(agent, false, message)?;
                     while session.job(id)?.running() {
                         session.pump();

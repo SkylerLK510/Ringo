@@ -201,8 +201,12 @@ pub fn agent_capability(
     }
 }
 
-/// The standalone local worker, described from its checked-in readiness rather than assumed. It refuses live
-/// generation today, so its capability is unavailable even when the package is present.
+/// The standalone Python local worker (`python3 -m local_worker`, the `local_worker/` package), described from its
+/// checked-in readiness rather than assumed. It refuses live generation today, so its capability is unavailable even
+/// when the package is present; its "no shell from the model" and "never the owner's folder" are that package's.
+/// The experimental `ollama` agent (`@ollama`, run as `ringo local-worker` from `local_agent.rs`) is a different path,
+/// opt-in and listed with the other agents: it generates live, edits the owner's folder in ask and auto mode, and
+/// with `RINGO_LOCAL_COMMANDS=1` runs commands in auto mode (docs/reference/LOCAL-WORKER.md).
 pub fn local_worker_capability(ringo_home: &Path) -> Capability {
     let present = ringo_home.join("local_worker").join("runner.py").is_file();
     let readiness = if !present {

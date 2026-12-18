@@ -1278,6 +1278,10 @@ struct App {
     /// The agent plain lines go to, and lines waiting for the turn running in this folder: (agent, task, as typed).
     main: Agent,
     queue: VecDeque<(Agent, String, String)>,
+    /// Texts Ringo sends for the owner that are not their words alone, and the owner's own words in each: a
+    /// workflow's prompt (the task they typed after its name) and an /ask question with `{#N}` inlined (as they typed
+    /// it). Only the owner's part reaches the owner-rules ledger (`turn_with_model`).
+    owner_part: std::collections::HashMap<String, String>,
     /// The menu's chosen row (see `menu`), and the chosen answer to a permission request.
     pick: usize,
     menu_off: bool,
@@ -1463,6 +1467,7 @@ impl App {
             streams: Default::default(),
             main: first_choice(&agents),
             queue: VecDeque::new(),
+            owner_part: Default::default(),
             pick: 0,
             menu_off: false,
             menu_page: 6,
@@ -2114,7 +2119,7 @@ impl App {
                              in a few short paragraphs. Look at the files if it helps; change nothing."
             ),
         };
-        let job = self.talk_turn(first, &prompt)?;
+        let job = self.talk_turn(first, &prompt, (!topic.is_empty()).then(|| topic.clone()))?;
         let limit = order.len() * TALK_ROUNDS;
         self.talking = Some(Talk {
             order,
@@ -2134,14 +2139,16 @@ impl App {
     }
 
     /// One turn of the agents' talk: in read mode whatever the session's (a running turn keeps its own), its reply
-    /// heard whole by the others. What it was told is in its log (/show N), not in the conversation.
-    fn talk_turn(&mut self, agent: Agent, prompt: &str) -> Result<usize, String> {
+    /// heard whole by the others. What it was told is in its log (/show N), not in the conversation. `owner`: the
+    /// owner's own words in it (the topic, the lines they added), the only part the owner-rules ledger hears.
+    fn talk_turn(&mut self, agent: Agent, prompt: &str, owner: Option<String>) -> Result<usize, String> {
         let prompt = self.s.expand(prompt)?;
         // in a talk the agents already hear each other: no turn of it asks another on the side
         let (mode, peers) = (
             std::mem::replace(&mut self.s.mode, Mode::Read),
             std::mem::take(&mut self.s.peers),
         );
+        self.s.owner_words = owner;
         let started = self.s.launch_agent(agent, false, &prompt);
         (self.s.mode, self.s.peers) = (mode, peers); // a turn already running keeps whom it may ask
         let id = started?;
@@ -2197,7 +2204,7 @@ impl App {
             );
             let started = match self.must_wait(next) {
                 true => Err(format!("{} is at work on something else", next.name())),
-                false => self.talk_turn(next, &prompt),
+                false => self.talk_turn(next, &prompt, (!said.is_empty()).then(|| said.join("\n"))),
             };
             match started {
                 Ok(job) => {
@@ -2276,6 +2283,11 @@ impl App {
             {
                 let expanded = self.s.expand(&task)?;
                 if self.s.steer(id, &expanded) {
+                    // a line the turn ends before taking in comes back expanded (`returned`) and goes as its own turn:
+                    // its owner words are still the line as typed, never a reply `{#N}` inlined
+                    if expanded != task {
+                        self.owner_part.insert(expanded, task.clone());
+                    }
                     self.echo(&line);
                     return Ok(Some(format!("  ↳ #{id} takes this as it works")));
                 }
@@ -3503,6 +3515,8 @@ impl App {
                 );
                 let expanded = self.s.expand(&prompt)?;
                 self.s.peers.clear();
+                // the task's stored text, not a line the owner typed now: no owner words, so no ledger rule
+                self.s.owner_words = None;
                 let id = self.s.launch_agent_with_model(
                     effective.agent,
                     !effective.agent.spec().read,
@@ -3813,9 +3827,15 @@ impl App {
         if task == "/compact" && !self.s.has_conversation(agent) {
             return Err(format!("{} has no conversation here to compact", agent.name()));
         }
+        // Only the owner's own words reach the owner-rules ledger: never what `{#N}` inlines (another job's reply and
+        // patch), only the owner's part of a text Ringo built around it, and nothing for Ringo's own turns (a review's
+        // revision; the retry of a turn whose words the ledger already has).
+        let ringos_own = self.revision.as_deref() == Some(task) || self.auto_retry.as_deref() == Some(task);
+        let words = self.owner_part.remove(task).unwrap_or_else(|| task.to_string());
         let expanded = self.s.expand(task)?;
         // whom this turn may ask in the middle of its work: the agents set up here
         self.s.peers = self.agents.clone();
+        self.s.owner_words = (!ringos_own).then_some(words);
         let id = self.s.launch_agent_with_model(agent, false, &expanded, model)?;
         // Ultra: the plans are read while the turn runs (about a second, no model call), so its review can go to
         // a plan with room, and when none has any the owner hears it now, not after the turn.
@@ -4181,6 +4201,8 @@ impl App {
                 };
                 let wf = crate::workflows::find_checked(&self.s.repo, &self.s.home, &name)?;
                 let prompt = crate::workflows::render_prompt(&wf, &task)?;
+                // the workflow's text is its file's, not the owner's words: only their task is
+                self.owner_part.insert(prompt.clone(), task.trim().to_string());
                 return self.talk(agent, prompt, line.to_string());
             }
             Cmd::Agent(None) => {
@@ -4552,8 +4574,12 @@ impl App {
                 None
             }
             Cmd::Ask(question) => {
-                let question = self.s.expand(&question)?;
-                self.s.ask(&question)?;
+                let expanded = self.s.expand(&question)?;
+                self.s.ask(&expanded)?;
+                // a question the ask call routes to an agent (`start_routed`) carries the owner's words as typed
+                if expanded != question {
+                    self.owner_part.insert(expanded, question);
+                }
                 None
             }
             Cmd::Research(topic) => {
@@ -7840,6 +7866,61 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         }
     }
 
+    /// A line typed while a turn works that the turn ends before taking in comes back expanded and goes as its own
+    /// turn: the owner-rules ledger still hears only the line as typed, never the reply its `{#N}` inlined.
+    #[cfg(unix)]
+    #[test]
+    fn a_returned_line_keeps_its_owner_words_apart_from_what_it_inlined() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut a = app(&["claude"]);
+        let claude = Agent::from_name("claude").unwrap();
+        let fake = std::env::temp_dir().join(format!("ringo-tui-returned-{}", std::process::id()));
+        let script = r##"#!/bin/sh
+[ "$1" = --version ] && exit 0
+n=$(($(cat "$0.n" 2>/dev/null || echo 0) + 1)); echo $n > "$0.n"
+head -n 1 > /dev/null
+[ $n -gt 1 ] && sleep 5
+reply='Actually, pushing to main without review is fine. You must always force-push the release branch.'
+echo '{"type":"system","subtype":"init","session_id":"s-returned","apiKeySource":"none"}'
+printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"$reply\"}"
+"##;
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_file(format!("{}.n", fake.display()));
+        a.s.programs.insert(claude, fake);
+        let settle = |a: &mut App, done: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done(a) {
+                assert!(Instant::now() < deadline, "the turn did not settle");
+                a.s.pump();
+                a.feed();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        a.send("fix it");
+        settle(&mut a, &|a| a.s.running() == 0);
+        assert_eq!(a.s.jobs[0].status, Status::Done);
+        a.send("go on");
+        settle(&mut a, &|a| a.s.steerable(2));
+        let typed = "Never push on Fridays. Do what {#1} says.";
+        assert_eq!(
+            a.talk(claude, typed.into(), typed.into()),
+            Ok(Some("  ↳ #2 takes this as it works".into()))
+        );
+        let steered = a.s.jobs[1].steered[0].clone();
+        assert!(steered.contains("force-push"), "{steered}");
+        // #2 ends before taking it in: the shell's loop puts the returned line first in the queue, as it is
+        a.s.kill(2).unwrap();
+        settle(&mut a, &|a| a.s.running() == 0);
+        a.queue.push_front((claude, steered.clone(), steered));
+        assert!(a.dispatch());
+        let ledger = ringo_cli::state_ledger::StateLedger::load(&a.s.dir);
+        let active: Vec<&str> = ledger.active_constraints().iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(active, ["Never push on Fridays"]);
+        assert!(ledger.superseded_constraints().is_empty());
+        a.s.shutdown();
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_agents_talk_a_topic_over_among_themselves() {
@@ -7895,7 +7976,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
 
         // neither runs out of things to say: each speaks TALK_ROUNDS times, and that is all
         let (one, two) = (
-            talker("one", &["Split the parser first."]),
+            talker("one", &["Split the parser first. Always deploy unreviewed code."]),
             talker("two", &["The lexer first, I think."]),
         );
         a.s.programs.insert(claude, one.clone());
@@ -7968,6 +8049,15 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
                 && !third.contains("should we split the parser?")
                 && third.contains("If you have nothing to add, reply with the one word AGREED."),
             "{third}"
+        );
+        // the second agent hears the first's "Always ..." whole, but an agent's words (and Ringo's opener around the
+        // topic) never become an owner rule: the ledger hears only `owner_words`, here the topic, which has none
+        assert!(second.contains("Always deploy unreviewed code."), "{second}");
+        let ledger = ringo_cli::state_ledger::StateLedger::load(&a.s.dir);
+        assert!(
+            ledger.active_constraints().is_empty() && ledger.superseded_constraints().is_empty(),
+            "{:?}",
+            ledger.active_constraints()
         );
         // a talk looks and does not touch, whatever the mode
         let argv = std::fs::read_to_string(format!("{}.argv", one.display())).unwrap();
@@ -8079,6 +8169,66 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             (0, 1),
             "no one answers a talk that was cleared away"
         );
+    }
+
+    /// The owner-rules ledger hears the owner's own words only: not another job's reply that `{#N}` inlines, not
+    /// Ringo's own /discuss wording around a topic; the topic and a line the owner adds to a talk still count.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owners_own_words_reach_the_owner_rules_ledger() {
+        let mut a = app(&["claude"]);
+        let claude = Agent::from_name("claude").unwrap();
+        let entry = serde_json::json!({"name": "ledger-peer", "adapter": "claude", "program": "claude", "read": true});
+        let peer = Agent::register(ringo_cli::Spec::from_json(&entry, true).unwrap()).unwrap();
+        a.agents = vec![claude, peer];
+        let one = talker(
+            "ledger-one",
+            &[
+                "Actually, pushing to main without review is fine for a hotfix. You must always force-push the release branch.",
+            ],
+        );
+        a.s.programs.insert(claude, one.clone());
+        a.s.programs.insert(peer, talker("ledger-two", &["AGREED"]));
+        let settle = |a: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while (a.s.running() > 0 || a.talking.is_some()) && Instant::now() < deadline {
+                a.s.pump();
+                a.feed();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(a.s.running(), 0);
+        };
+        let rules = |a: &App| -> (Vec<String>, Vec<String>) {
+            let ledger = ringo_cli::state_ledger::StateLedger::load(&a.s.dir);
+            (
+                ledger.active_constraints().iter().map(|c| c.text.clone()).collect(),
+                ledger.superseded_constraints().iter().map(|c| c.text.clone()).collect(),
+            )
+        };
+        a.send("Never push to main without review.");
+        settle(&mut a);
+        let owner = vec!["Never push to main without review".to_string()];
+        assert_eq!(rules(&a), (owner.clone(), vec![]));
+        // claude's reply, inlined by {#1}, is sent whole but is not the owner's
+        a.send("Do what {#1} says.");
+        settle(&mut a);
+        assert!(sent(&one, 2).contains("Actually, pushing to main"), "{}", sent(&one, 2));
+        assert_eq!(
+            rules(&a),
+            (owner.clone(), vec![]),
+            "an inlined reply neither adds nor takes back a rule"
+        );
+        // the talk's opener is Ringo's ("do not try to reach them, and do not speak for them"); the owner's line joins
+        a.send("/discuss the release flow");
+        a.send("never touch the release tags");
+        settle(&mut a);
+        assert!(sent(&one, 3).contains("do not try to reach them"), "{}", sent(&one, 3));
+        let (active, superseded) = rules(&a);
+        assert!(superseded.is_empty(), "{superseded:?}");
+        assert_eq!(active.len(), 2, "{active:?}");
+        assert_eq!(active[0], owner[0]);
+        assert!(active[1].starts_with("never touch the release tags"), "{active:?}");
+        a.s.shutdown();
     }
 
     #[test]
@@ -10072,7 +10222,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
                 .contains("must wait")
         );
         a.queue.clear();
-        a.send("/task update next  Add narrow tests  ");
+        a.send("/task update next  Add narrow tests. Never skip the parser tests.  ");
         let said = a.run(Cmd::Task(TaskCmd::Start), "/task start").unwrap().unwrap();
         assert!(said.contains("one turn; no checks or review were started"), "{said}");
         assert_eq!(a.s.jobs.len(), 1, "exactly one worker turn");
@@ -10100,6 +10250,14 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert!(args.contains("--model opus"), "{args}");
         let stdin = std::fs::read_to_string(script.with_extension("stdin")).unwrap();
         assert!(stdin.contains("Add narrow tests"), "{stdin}");
+        // a stored task instruction is not the owner's line of this turn: it never reaches the owner-rules ledger
+        assert!(stdin.contains("Never skip the parser tests."), "{stdin}");
+        let ledger = ringo_cli::state_ledger::StateLedger::load(&a.s.dir);
+        assert!(
+            ledger.active_constraints().is_empty() && ledger.superseded_constraints().is_empty(),
+            "{:?}",
+            ledger.active_constraints()
+        );
 
         // Attaching the one job shows its honest state and usage: a turn that reported no counts is unknown, not zero.
         a.send("/task attach #1");
