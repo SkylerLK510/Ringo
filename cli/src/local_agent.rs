@@ -3035,6 +3035,8 @@ mod tests {
             allow_commands: true,
             command_timeout_s: DEFAULT_COMMAND_TIMEOUT_S,
             compact_handoff: false,
+            answer_only: false,
+            raw_user_prompt: false,
             turn_number: 1,
             epoch: 1,
             prompt: "x".into(),
@@ -3155,6 +3157,7 @@ mod tests {
             turn_number: 1,
             epoch: 1,
             prompt: prompt.into(),
+            ask_rules: Vec::new(),
         }
     }
 
