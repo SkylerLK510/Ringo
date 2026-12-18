@@ -951,6 +951,27 @@ mod tests {
         let deferred = decide_with_edit_tx(&s, 160_000, 200_000, true);
         assert_eq!(deferred.action, Action::Resume);
         assert!(deferred.reason.contains("open edit transaction"));
+        // Expired cache: retaining the full edit history would pay uncached rates.
+        let cold = Signals {
+            idle_s: Some(s.ttl_s + 1),
+            ..s
+        };
+        let fresh = decide_with_edit_tx(&cold, 160_000, 200_000, true);
+        assert_eq!(fresh.action, Action::Fresh);
+        assert_eq!(fresh.saving, decide(&cold, 160_000).saving);
+        assert_eq!(
+            decide_with_edit_tx(
+                &Signals {
+                    previous_ended_badly: true,
+                    ..cold
+                },
+                160_000,
+                200_000,
+                true
+            )
+            .action,
+            Action::Resume
+        );
         // Above 85% safety ceiling (175k >= 170k), yields to Fresh.
         let over = Signals { fills: 175_000, ..s };
         assert_eq!(decide_with_edit_tx(&over, 160_000, 200_000, true).action, Action::Fresh);
