@@ -204,5 +204,48 @@ cp "$FIXTURE_RELEASE/$7" "$9"
         self.assertIn(str(shadow_bin), result.stderr)
 
 
+@unittest.skipUnless(TARGET and shutil.which("sh") and shutil.which("git"), "install_local.sh is for macOS and Linux")
+class InstallLocalScriptTest(unittest.TestCase):
+    def test_builds_inside_the_clean_checkout_and_never_runs_the_repos_fsmonitor(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        repo, tools, bin_dir = root / "repo", root / "tools", root / "bin"
+        for rel in ("ringo.py", "src/backend.py", "prompts/p.md", "plans/p.json", "local_worker/w.py",
+                    "cli/Cargo.toml"):
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(f"# {rel}\n")
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+               "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "fixture"], check=True)
+        fsmonitor = root / "fsmonitor"
+        fsmonitor.write_text(f"#!/bin/sh\ntouch '{root / 'fsmonitor-ran'}'\nexit 1\n")
+        fsmonitor.chmod(0o755)
+        subprocess.run([*git, "config", "core.fsmonitor", str(fsmonitor)], check=True)
+        # cargo reads .cargo/config.toml and rust-toolchain.toml where it runs: that must be the clean checkout
+        tools.mkdir()
+        (tools / "cargo").write_text(
+            '#!/bin/sh\n'
+            '{ pwd; test -f ../ringo.py && echo checkout; } > "$CARGO_LOG"\n'
+            'mkdir -p "$CARGO_TARGET_DIR/release"\n'
+            'printf "#!/bin/sh\\necho built ringo\\n" > "$CARGO_TARGET_DIR/release/ringo"\n'
+        )
+        (tools / "cargo").chmod(0o755)
+        env = dict(os.environ, PATH=f"{tools}:{os.environ.get('PATH', '')}", HOME=str(root / "home"),
+                   RINGO_RELEASE_HOME=str(root / "state"), RINGO_INSTALL_DIR=str(bin_dir),
+                   CARGO_LOG=str(root / "cargo.log"))
+        env.pop("CARGO_TARGET_DIR", None)
+        result = subprocess.run(["sh", str(ROOT / "scripts" / "install_local.sh")], cwd=repo, env=env,
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cwd, *where = (root / "cargo.log").read_text().split()
+        self.assertEqual((Path(cwd).name, where), ("cli", ["checkout"]), f"cargo ran in {cwd}")
+        self.assertNotEqual(Path(cwd).parent.resolve(), repo.resolve())
+        self.assertFalse((root / "fsmonitor-ran").exists(), "the repository's fsmonitor ran")
+        self.assertEqual((bin_dir / "ringo").read_text(), "#!/bin/sh\necho built ringo\n")
+
+
 if __name__ == "__main__":
     unittest.main()

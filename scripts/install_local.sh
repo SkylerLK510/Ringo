@@ -92,7 +92,7 @@ SCRATCH="$(mktemp -d)"
 WORKTREE=""
 cleanup() {
   if [ -n "$WORKTREE" ]; then
-    git -C "$REPO_ROOT" worktree remove --force "$WORKTREE" >/dev/null 2>&1 || true
+    git -C "$REPO_ROOT" -c core.fsmonitor=false worktree remove --force "$WORKTREE" >/dev/null 2>&1 || true
   fi
   rm -rf "$SCRATCH"
 }
@@ -100,14 +100,20 @@ trap cleanup EXIT
 
 WORKTREE="$SCRATCH/src"
 echo "Checking out clean commit ${SHORT} into temporary worktree..."
-git -C "$REPO_ROOT" -c core.hooksPath=/dev/null worktree add --detach --quiet "$WORKTREE" "$COMMIT"
+git -C "$REPO_ROOT" -c core.hooksPath=/dev/null -c core.fsmonitor=false worktree add --detach --quiet "$WORKTREE" "$COMMIT"
 
 echo "Building Ringo ${SHORT} in @release mode..."
 TARGET_DIR="${CARGO_TARGET_DIR:-${STATE}/install/target}"
-RINGO_COMMIT="$COMMIT" \
-RINGO_BUILD_HOME="@release" \
-CARGO_TARGET_DIR="$TARGET_DIR" \
-  cargo build --release --locked --manifest-path "${WORKTREE}/cli/Cargo.toml"
+case "$TARGET_DIR" in /*) ;; *) TARGET_DIR="$(pwd)/$TARGET_DIR" ;; esac
+# From inside the clean checkout: cargo and rustup read .cargo/config.toml and rust-toolchain.toml from the
+# directory they run in and its parents, so the caller's (possibly dirty) working tree must not be that directory.
+(
+  cd "${WORKTREE}/cli"
+  RINGO_COMMIT="$COMMIT" \
+  RINGO_BUILD_HOME="@release" \
+  CARGO_TARGET_DIR="$TARGET_DIR" \
+    cargo build --release --locked
+)
 
 BUILT_BIN="${TARGET_DIR}/release/ringo"
 if [ ! -f "$BUILT_BIN" ]; then
@@ -128,7 +134,7 @@ src, built_bin, install_root, commit, install_dir = sys.argv[1:]
 src, built_bin, install_root, install_dir = map(Path, (src, built_bin, install_root, install_dir))
 
 tracked = subprocess.check_output(
-    ["git", "-C", str(src), "ls-files", "-z", "--",
+    ["git", "-c", "core.fsmonitor=false", "-C", str(src), "ls-files", "-z", "--",
      "ringo.py", "src/", "prompts/", "plans/", "local_worker/", "scripts/bench_latency.py"]
 )
 runtime = [Path(os.fsdecode(name)) for name in tracked.split(b"\0") if name]
