@@ -105,6 +105,46 @@ class BenchIdleAccountingTests(unittest.TestCase):
         self.assertEqual(deltas["idle_wkups_delta"], 11)
         self.assertEqual(deltas["int_wkups_delta"], 32)
 
+    @staticmethod
+    def _tree(rows: dict[str, tuple]) -> dict:
+        """A snapshot from rows of key: (pid, ppid, own CPU s, reaped CPU s, own idle wakeups, reaped ones)."""
+        procs = {
+            key: {"pid": pid, "ppid": ppid, "cputime_s": cpu, "reaped_s": reaped, "idle_wkups": idle,
+                  "reaped_idle_wkups": reaped_idle, "int_wkups": None}
+            for key, (pid, ppid, cpu, reaped, idle, reaped_idle) in rows.items()
+        }
+        return {
+            "pid": 100,
+            "tree_cputime_incl_reaped_s": sum(row["cputime_s"] + row["reaped_s"] for row in procs.values()),
+            "tree_idle_wkups_incl_reaped": sum(row["idle_wkups"] + row["reaped_idle_wkups"] for row in procs.values()),
+            "procs": procs,
+        }
+
+    def test_a_process_leaving_the_tree_unreaped_does_not_erase_reaped_childrens_cpu(self) -> None:
+        # The middle process exits and the root reaps it, but its busy child (0.60 s, 50 wakeups) is orphaned out of
+        # the tree; the root then reaps a child that used 0.40 s and 30 wakeups between two samples. Differencing
+        # the inclusive totals alone gives 0.57 - 0.75 < 0, which used to clamp to 0 and drop the reaped child.
+        start = self._tree({
+            "100:1": (100, None, 0.10, 0.00, 10, 0),
+            "200:2": (200, 100, 0.05, 0.00, 5, 0),
+            "300:3": (300, 200, 0.60, 0.00, 50, 0),
+        })
+        mid = self._tree({"100:1": (100, None, 0.11, 0.05, 11, 5)})
+        end = self._tree({"100:1": (100, None, 0.12, 0.45, 12, 35)})
+        deltas = bench_idle.accumulate_tree_deltas(start, [mid, end])
+        self.assertAlmostEqual(deltas["cpu_delta_s"], 0.42, places=6)  # the root's 0.02 + the reaped child's 0.40
+        self.assertEqual(deltas["idle_wkups_delta"], 32)
+        self.assertEqual(deltas["exited_children_observed"], 2)
+
+        # Reaped inside the tree instead (the middle process reaps its child, then the root reaps it, within one
+        # interval): counted once, through the root's counter.
+        end = self._tree({"100:1": (100, None, 0.11, 0.46, 11, 60)})
+        start["procs"]["300:3"]["cputime_s"] = 0.30
+        start["tree_cputime_incl_reaped_s"] -= 0.30
+        deltas = bench_idle.accumulate_tree_deltas(start, [end])
+        self.assertAlmostEqual(deltas["cpu_delta_s"], 0.12, places=6)  # root 0.01 + middle 0.01 + its child 0.10
+        self.assertEqual(deltas["idle_wkups_delta"], 1 + 0 + 5)  # 60 reaped: the middle's 5 + its child's 50 + 5
+
     def test_linux_resamples_discovered_processes_parent_first(self) -> None:
         proc_dir = Path("fake-proc")
         # Simulated procfs rows are ordered to discover the grandchild before its parent.
@@ -199,6 +239,30 @@ time.sleep(5.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=3.0)
+
+    @unittest.skipUnless(os.name == "posix", "requires the Unix process sampler")
+    def test_live_orphaned_grandchild_does_not_erase_a_reaped_childs_cpu(self) -> None:
+        """End-to-end: a grandchild leaves the tree unreaped while the root reaps a busy child in the window."""
+        burn = "import time\nwhile time.process_time() < {}:\n    pass\n"
+        # The grandchild burns 600 ms of CPU inside the tree, then its parent exits without reaping it: orphaned, it
+        # takes that CPU out of the tree's inclusive total. The root then reaps a child that burns 400 ms.
+        grandchild = burn.format(0.6) + "time.sleep(3.0)\n"
+        middle = f"import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', {grandchild!r}])\ntime.sleep(1.2)\n"
+        root_code = (
+            "import subprocess, sys, time\n"
+            f"subprocess.run([sys.executable, '-c', {middle!r}])\n"
+            f"subprocess.run([sys.executable, '-c', {burn.format(0.4)!r}])\n"
+            "time.sleep(30.0)\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", root_code])
+        try:
+            time.sleep(0.9)  # the grandchild has burnt its CPU; the middle process exits after the window opens
+            result = bench_idle.run_benchmark(pid=proc.pid, warmup=0.0, duration=2.5, interval=0.5, measure_gpu=False)
+            # Losing the orphan's 600 ms used to clamp the inclusive delta to 0 and keep only what the samples saw.
+            self.assertGreaterEqual(result["cpu_time_ms"], 250.0, result)
+        finally:
+            proc.kill()
+            proc.wait(timeout=3.0)
 
 
 if __name__ == "__main__":
