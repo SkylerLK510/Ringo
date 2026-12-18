@@ -47,7 +47,7 @@ python3 SKILL_DIR/scripts/ringo_skill.py check --test "python3 -m pytest -q"
    python3 SKILL_DIR/scripts/ringo_skill.py review --description "What changed, what must not break, open risks"
    ```
 
-   Includes committed branch work (from merge-base with default branch) plus uncommitted/untracked files via a non-destructive snapshot commit. Defaults to a reviewer from another vendor than you (`codex-chatgpt` for Claude, `claude` for Codex; a missing one is refused up front, naming what is installed), 180 s soft timeout, and `windowed` context above 48 KB of changed files. Pass `--base`/`--head`, `--context-mode`, or extra `ringo` flags after `--`.
+   Includes committed branch work (from merge-base with default branch) plus uncommitted/untracked files via a non-destructive snapshot commit. Defaults to a reviewer from another vendor than you (`codex-chatgpt` for Claude, `claude` for Codex; a missing one is refused up front, naming what is installed), 180 s soft timeout, and `windowed` context above 48 KB of changed files (`--context-mode` or `RINGO_REVIEW_CONTEXT_MODE` picks another, such as `compact`). Pass `--base`/`--head`, `--context-mode`, or extra `ringo` flags after `--`.
 3. Read the `result` file once. Hand the review over as written, then verify every finding against the code separately: fix confirmed defects, explain rejected ones, and settle open questions (promoting confirmed ones, dropping refuted ones, reporting the rest as open).
 4. Do not run a second review after fixes unless asked. Do not run `verdict` automatically (it adds an extra outer turn); use the opt-in learning loop only when the owner asks ([learning.md](references/learning.md)).
 
