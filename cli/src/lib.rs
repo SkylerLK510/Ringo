@@ -834,6 +834,30 @@ pub fn rule_covers(rule: &str, p: &Permission) -> bool {
     field == content
 }
 
+/// Whether one of the always-ask `rules` (ALWAYS_ASK and the owner's own) covers this action, as
+/// `Session::always_asks` decides it: a command named by its path (`/usr/bin/sudo`) counts as its name, and any push
+/// that can overwrite or delete what is on the remote asks however it is spelled.
+pub fn always_asks(rules: &[String], p: &Permission) -> bool {
+    let bare = (p.tool == "Bash")
+        .then(|| p.input.get("command").and_then(|c| c.as_str()))
+        .flatten()
+        .map(|c| (c, without_command_paths(c)))
+        .filter(|(c, bare)| c != bare)
+        .map(|(_, bare)| {
+            let mut q = p.clone();
+            q.input["command"] = serde_json::Value::String(bare);
+            q
+        });
+    rules
+        .iter()
+        .any(|rule| rule_covers(rule, p) || bare.as_ref().is_some_and(|q| rule_covers(rule, q)))
+        || (p.tool == "Bash"
+            && p.input
+                .get("command")
+                .and_then(|c| c.as_str())
+                .is_some_and(rewrites_remote))
+}
+
 /// Added to a Claude turn that reaches a connector. One ClickUp question (Claude Code 2.1.316) loaded 30 ClickUp tools
 /// to use 3, and read the whole workspace's week (a 42,839-character answer) before asking for the owner's own (1,308):
 /// every call after re-read both, 254k tokens in 7 calls.
@@ -6062,24 +6086,7 @@ impl Session {
     /// by its path (`/usr/bin/sudo`) counts as its name, and any push that can overwrite or delete what is on the
     /// remote asks however it is spelled (`git push origin main -f`, `+main`, `--force-with-lease`, `--delete`).
     pub fn always_asks(&self, p: &Permission) -> bool {
-        let bare = (p.tool == "Bash")
-            .then(|| p.input.get("command").and_then(|c| c.as_str()))
-            .flatten()
-            .map(|c| (c, without_command_paths(c)))
-            .filter(|(c, bare)| c != bare)
-            .map(|(_, bare)| {
-                let mut q = p.clone();
-                q.input["command"] = serde_json::Value::String(bare);
-                q
-            });
-        self.always_ask
-            .iter()
-            .any(|rule| rule_covers(rule, p) || bare.as_ref().is_some_and(|q| rule_covers(rule, q)))
-            || (p.tool == "Bash"
-                && p.input
-                    .get("command")
-                    .and_then(|c| c.as_str())
-                    .is_some_and(rewrites_remote))
+        always_asks(&self.always_ask, p)
     }
 
     /// Writes an answer to the agent, logs it in the job, and keeps it in the session's action log.
@@ -8396,6 +8403,60 @@ sleep 10 & wait $!"#;
             !ollama.spec().install.contains(" -f scripts/"),
             "{}",
             ollama.spec().install
+        );
+    }
+
+    #[test]
+    fn the_local_worker_hears_the_sessions_real_mode_and_the_owners_ask_rules() {
+        let mut s = record_session();
+        let ollama = Agent::from_name("ollama").unwrap();
+        s.always_ask.push("Bash(make deploy:*)".into());
+        let own = s
+            .always_ask
+            .iter()
+            .filter(|r| !ALWAYS_ASK.contains(&r.as_str()))
+            .count();
+        let dir = s.dir.clone();
+        let mut args = |mode: Mode, edits: bool| -> Vec<String> {
+            s.mode = mode;
+            let prepared = s
+                .prepare_agent_command(agent_command::CommandRequest {
+                    agent: ollama,
+                    id: 1,
+                    write: false,
+                    edits,
+                    connectors: false,
+                    prompt: "x",
+                    cwd: &dir,
+                    dir: &dir,
+                    resume: None,
+                    chosen_model: None,
+                    sent: "x".into(),
+                    content: serde_json::Value::Null,
+                    own: None,
+                    own_model: None,
+                    own_tools: None,
+                    ws_ctx: None,
+                    ws_in_prefix: false,
+                })
+                .unwrap();
+            prepared
+                .cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let mode_of = |args: &[String]| args[args.iter().position(|a| a == "--mode").unwrap() + 1].clone();
+        assert_eq!(mode_of(&args(Mode::Read, false)), "read");
+        // ask mode is no longer sent as auto: the worker runs no command there (local_agent::parse_args)
+        assert_eq!(mode_of(&args(Mode::Ask, true)), "ask");
+        let auto = args(Mode::Auto, true);
+        assert_eq!(mode_of(&auto), "auto");
+        // the owner's own rule goes along; ALWAYS_ASK the worker knows itself
+        assert_eq!(auto.iter().filter(|a| *a == "--ask-rule").count(), own, "{auto:?}");
+        assert!(
+            auto.windows(2).any(|w| w == ["--ask-rule", "Bash(make deploy:*)"]),
+            "{auto:?}"
         );
     }
 

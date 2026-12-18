@@ -658,7 +658,14 @@ impl Session {
                 Style::Agy
             }
             Adapter::Local => {
-                // Native local small-model worker (`ringo local-worker`) with Tier-0 ingress folding.
+                // Native local small-model worker (`ringo local-worker`) with Tier-0 ingress folding. It has no way to
+                // ask the owner, so it gets the session's real mode: in ask mode a command waits for the owner's yes,
+                // which the worker cannot get, so it runs none (`local_agent::parse_args`).
+                let mode = match (edits, self.mode) {
+                    (false, _) => "read",
+                    (true, Mode::Auto) => "auto",
+                    (true, _) => "ask",
+                };
                 cmd = Command::new(&self.asker);
                 cmd.args([
                     "local-worker",
@@ -667,12 +674,16 @@ impl Session {
                     "--cwd",
                     &cwd.to_string_lossy(),
                     "--mode",
-                    if edits { "auto" } else { "read" },
+                    mode,
                     "--turn",
                     &id.to_string(),
                     "--epoch",
                     &self.trace.epoch.max(1).to_string(),
                 ]);
+                // the owner's own always-ask rules (ALWAYS_ASK the worker knows): a command one names is not run
+                for rule in self.always_ask.iter().filter(|r| !ALWAYS_ASK.contains(&r.as_str())) {
+                    cmd.args(["--ask-rule", rule]);
+                }
                 if let Some(model) = chosen_model {
                     cmd.args(["--model", model]);
                 }
