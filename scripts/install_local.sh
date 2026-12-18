@@ -91,7 +91,7 @@ echo "Checking out clean commit ${SHORT} into temporary worktree..."
 git -C "$REPO_ROOT" -c core.hooksPath=/dev/null worktree add --detach --quiet "$WORKTREE" "$COMMIT"
 
 echo "Building Ringo ${SHORT} in @release mode..."
-TARGET_DIR="${CARGO_TARGET_DIR:-${STATE}/install/target}"
+TARGET_DIR="${CARGO_TARGET_DIR:-${STATE}/install/target/${COMMIT}}"
 RINGO_COMMIT="$COMMIT" \
 RINGO_BUILD_HOME="@release" \
 CARGO_TARGET_DIR="$TARGET_DIR" \
@@ -136,6 +136,10 @@ with tempfile.TemporaryDirectory(prefix="local-stage-", dir=install_root) as tmp
         shutil.copy2(src / rel, dst)
     shutil.copy2(built_bin, bundle / "ringo")
     (bundle / "ringo").chmod(0o755)
+    # Use this build's private binary copy even if another installer replaces
+    # the runtime directory after we publish it.
+    install_binary = Path(tmp) / "ringo"
+    os.link(bundle / "ringo", install_binary)
     (bundle / ".ringo-commit").write_text(commit + "\n")
     (bundle / ".used").write_text("")
 
@@ -159,7 +163,7 @@ with tempfile.TemporaryDirectory(prefix="local-stage-", dir=install_root) as tmp
     fd, staged = tempfile.mkstemp(prefix=".ringo-", dir=install_dir)
     os.close(fd)
     try:
-        shutil.copyfile(dest / "ringo", staged)
+        shutil.copyfile(install_binary, staged)
         os.chmod(staged, 0o755)
         os.replace(staged, install_dir / "ringo")
     finally:

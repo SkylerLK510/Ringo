@@ -628,6 +628,7 @@ def run_benchmark(
     start_snap = snapshot_process_tree(pid)
     if start_snap is None:
         raise RuntimeError(f"Process {pid} exited before measurement started.")
+    root_instance = next(iter(start_snap["procs"]))
     t_start = time.monotonic()
 
     samples: list[dict] = []
@@ -641,7 +642,7 @@ def run_benchmark(
             break
         time.sleep(min(interval, max(0.05, deadline - now)))
         snap = snapshot_process_tree(pid)
-        if snap is None:
+        if snap is None or root_instance not in snap["procs"]:
             raise RuntimeError(f"Process {pid} exited during measurement.")
         samples.append(snap)
         if measure_gpu:
