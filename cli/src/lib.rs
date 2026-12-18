@@ -3791,105 +3791,74 @@ impl Session {
             let prepared = task_assignment::AssignmentStore::new(&self.root, &task.repository).and_then(|store| {
                 store
                     .stage(&task, name, baseline, task_assignment::ContextPolicy::bounded())
-                    .map(|draft| draft.map(|draft| (store, draft)))
+                    .map(|draft| (store, draft))
             });
             match prepared {
-                Ok(Some((store, draft))) => {
-                    let prepared = draft.prepared().clone();
-                    staged_assignment = Some((store, draft));
-                    let kind = match prepared.manifest.kind {
-                        task_assignment::AssignmentKind::Full => "full assignment",
-                        task_assignment::AssignmentKind::Delta => "assignment delta",
+                Ok((store, draft)) => {
+                    let scope = match &draft {
+                        Some(draft) => Ok(Some((
+                            draft.prepared().manifest.assignment_id.clone(),
+                            draft.evidence_grant(),
+                        ))),
+                        None => store
+                            .acknowledged(&task, name, baseline.unwrap_or_default())
+                            .and_then(|id| {
+                                let Some(id) = id else { return Ok(None) };
+                                Ok(store.allowed_evidence(&task, &id)?.map(|grant| (id, grant)))
+                            }),
                     };
-                    self.jobs[id - 1].push_log(format!(
-                        "prepared {} {} for task {} at revision {}",
-                        kind, prepared.manifest.assignment_id, task.id, task.revision
-                    ));
-                    let binding = task::RepositoryBinding {
-                        path: self.repo.clone(),
-                        git: self.git,
-                    };
-                    let prior_val = self.eligible_task_validator(agent, &task, resume.as_deref(), prompt);
-                    let orch = gateway::orchestrator::orchestrate_task_turn(
-                        &self.root,
-                        &binding,
-                        &task,
-                        name,
-                        self.mode.name(),
-                        prompt,
-                        prior_val.as_deref(),
-                    );
-                    let mut delivered_refs: BTreeSet<String> = orch
-                        .telemetry
-                        .delivered_evidence
-                        .iter()
-                        .map(|e| e.path.clone())
-                        .collect();
-                    if orch.telemetry.validator_reused
-                        && let Some(prev) = self.task_validators.get(&(agent, task.id.clone()))
-                    {
-                        delivered_refs.extend(prev.delivered_refs.iter().cloned());
+                    if let Ok(Some((assignment_id, grant))) = scope {
+                        let prior_val = draft
+                            .is_none()
+                            .then(|| self.eligible_task_validator(agent, &task, resume.as_deref(), prompt))
+                            .flatten();
+                        let orch = gateway::orchestrator::orchestrate_task_turn(
+                            &self.root,
+                            &task,
+                            name,
+                            self.mode.name(),
+                            prompt,
+                            prior_val.as_deref(),
+                            &grant,
+                        );
+                        let mut delivered_refs: BTreeSet<String> = orch
+                            .telemetry
+                            .delivered_evidence
+                            .iter()
+                            .map(|e| e.path.clone())
+                            .collect();
+                        if orch.telemetry.validator_reused
+                            && let Some(prev) = self.task_validators.get(&(agent, task.id.clone()))
+                        {
+                            delivered_refs.extend(prev.delivered_refs.iter().cloned());
+                        }
+                        if let Some(v) = orch.updated_validator {
+                            self.jobs[id - 1].pending_task_validator = Some(PendingTaskValidator {
+                                task_id: task.id.clone(),
+                                validator: v,
+                                delivered_refs,
+                            });
+                        }
+                        if let Some(ev_block) = orch.evidence_block {
+                            sent = format!("{ev_block}\n\n{sent}");
+                        }
+                        let mut telemetry = orch.telemetry;
+                        telemetry.assignment_id = Some(assignment_id);
+                        self.jobs[id - 1].optimization_telemetry = Some(telemetry);
                     }
-                    if let Some(v) = orch.updated_validator {
-                        self.jobs[id - 1].pending_task_validator = Some(PendingTaskValidator {
-                            task_id: task.id.clone(),
-                            validator: v,
-                            delivered_refs,
-                        });
-                    }
-                    if let Some(ev_block) = orch.evidence_block {
-                        sent = format!("{}\n\n{ev_block}\n\n{sent}", prepared.text);
-                    } else {
+                    if let Some(draft) = draft {
+                        let prepared = draft.prepared().clone();
+                        self.jobs[id - 1].push_log(format!(
+                            "prepared {:?} assignment {} for task {} at revision {}",
+                            prepared.manifest.kind, prepared.manifest.assignment_id, task.id, task.revision
+                        ));
                         sent = format!("{}\n\n{sent}", prepared.text);
+                        self.jobs[id - 1].task_assignment = Some(prepared);
+                        staged_assignment = Some((store, draft));
                     }
-                    self.jobs[id - 1].optimization_telemetry = Some(orch.telemetry);
-                    self.jobs[id - 1].task_assignment = Some(prepared);
-                    // Only the thread this turn resumed may later stand in for an unobserved thread id.
-                    self.jobs[id - 1].task_resume = resume.clone();
-                }
-                Ok(None) => {
-                    let binding = task::RepositoryBinding {
-                        path: self.repo.clone(),
-                        git: self.git,
-                    };
-                    let prior_val = self.eligible_task_validator(agent, &task, resume.as_deref(), prompt);
-                    let orch = gateway::orchestrator::orchestrate_task_turn(
-                        &self.root,
-                        &binding,
-                        &task,
-                        name,
-                        self.mode.name(),
-                        prompt,
-                        prior_val.as_deref(),
-                    );
-                    let mut delivered_refs: BTreeSet<String> = orch
-                        .telemetry
-                        .delivered_evidence
-                        .iter()
-                        .map(|e| e.path.clone())
-                        .collect();
-                    if orch.telemetry.validator_reused
-                        && let Some(prev) = self.task_validators.get(&(agent, task.id.clone()))
-                    {
-                        delivered_refs.extend(prev.delivered_refs.iter().cloned());
-                    }
-                    if let Some(v) = orch.updated_validator {
-                        self.jobs[id - 1].pending_task_validator = Some(PendingTaskValidator {
-                            task_id: task.id.clone(),
-                            validator: v,
-                            delivered_refs,
-                        });
-                    }
-                    if let Some(ev_block) = orch.evidence_block {
-                        sent = format!("{ev_block}\n\n{sent}");
-                    }
-                    self.jobs[id - 1].optimization_telemetry = Some(orch.telemetry);
-                    self.jobs[id - 1].task_resume = resume.clone();
                 }
                 Err(why) => {
                     let why = why.to_string();
-                    // Assignment state is required once a task is selected. Fail before dispatch and roll back the
-                    // optimistic generic-handoff markers too; no cursor has advanced and no model call was made.
                     self.roll_back_turn(id, agent, heard.clone(), untold.clone());
                     self.end(id, Status::Failed(why.clone()));
                     return Err(why);
@@ -4031,9 +4000,11 @@ impl Session {
         let broker_active = false;
         // A turn that can ask another agent stays cold: its ask server writes into its own job's folder, which a
         // process kept for the next turn would go on using (`take_asks` reads only running jobs' folders).
+        // A warmed process keeps its original MCP configuration. Task grants and usage logs are turn-specific.
         let warm_eligible = !write
             && !broker_active
             && !self.jobs[id - 1].can_ask
+            && self.jobs[id - 1].optimization_telemetry.is_none()
             && warm::enabled()
             && matches!(spec.adapter, Adapter::Codex | Adapter::Claude);
         if let Some(seen) = self.jobs[id - 1].decision.as_mut() {
@@ -4794,6 +4765,29 @@ impl Session {
         if matches!(job.kind, Kind::Agent { .. }) && job.live.total() > 0 {
             job.uncounted += 1;
         }
+        // On an unchanged-task follow-up (`task_assignment` was None because no new assignment delta was needed),
+        // promote the pending validator once the turn completes with observed provider activity on a non-compacted thread.
+        if status == Status::Done
+            && job.task_assignment.is_none()
+            && (job.calls > 0 || used.total() > 0 || !job.steps.is_empty() || !reply.trim().is_empty())
+            && let Kind::Agent { agent, .. } = job.kind
+            && let Some(thread) = job.task_thread.clone().or_else(|| job.task_resume.clone())
+            && job.task_resume.as_deref() == Some(thread.as_str())
+            && !self.compacted_threads.contains(&(agent, thread.clone()))
+            && let Some(pending) = job.pending_task_validator.take()
+        {
+            if let Some(t) = job.optimization_telemetry.as_mut() {
+                t.confirm_context_delivery("resumed_assignment_continuity");
+            }
+            self.task_validators.insert(
+                (agent, pending.task_id),
+                ConfirmedTaskValidator {
+                    validator: pending.validator,
+                    native_thread: thread,
+                    delivered_refs: pending.delivered_refs,
+                },
+            );
+        }
         // A turn that ran into a limit is a row too, with nothing used: /usage says which limit was hit and when it ends.
         let mut usage_row = None;
         if job.counted || used.total() > 0 || unknown || job.limit.is_some() {
@@ -4950,25 +4944,6 @@ impl Session {
                 cli_version: job.cli_version.as_deref(),
                 compactions: job.compactions,
             });
-        }
-        // On an unchanged-task follow-up (`task_assignment` was None because no new assignment delta was needed),
-        // promote the pending validator once the turn completes with observed provider activity on a non-compacted thread.
-        if status == Status::Done
-            && job.task_assignment.is_none()
-            && (job.calls > 0 || used.total() > 0 || !job.steps.is_empty() || !reply.trim().is_empty())
-            && let Kind::Agent { agent, .. } = job.kind
-            && let Some(thread) = job.task_thread.clone().or_else(|| job.task_resume.clone())
-            && !self.compacted_threads.contains(&(agent, thread.clone()))
-            && let Some(pending) = job.pending_task_validator.take()
-        {
-            self.task_validators.insert(
-                (agent, pending.task_id),
-                ConfirmedTaskValidator {
-                    validator: pending.validator,
-                    native_thread: thread,
-                    delivered_refs: pending.delivered_refs,
-                },
-            );
         }
         // A turn that failed before its agent counted a token, took a step or said a word never took its message
         // in: what its start marked as told goes back, so the agent's next turn is told it again. Before, only a

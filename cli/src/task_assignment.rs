@@ -201,6 +201,10 @@ impl StagedAssignment {
     pub fn prepared(&self) -> &PreparedAssignment {
         &self.prepared
     }
+
+    pub(crate) fn evidence_grant(&self) -> BTreeSet<String> {
+        self.record.grant.iter().flatten().cloned().collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

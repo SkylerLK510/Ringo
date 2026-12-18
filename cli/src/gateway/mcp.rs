@@ -184,10 +184,10 @@ fn enforce_binding(op: &str, arguments: &mut Value, binding: &McpBinding) -> Res
     }
     match op {
         "select_read" => {
-            if !arguments.is_object() {
-                *arguments = json!({});
-            }
-            bind_params_object(op, arguments.as_object_mut().unwrap(), binding)
+            let obj = arguments
+                .as_object_mut()
+                .ok_or_else(|| ("invalid_request", "select_read arguments must be an object".into()))?;
+            bind_params_object(op, obj, binding)
         }
         "batch_read" => {
             if let Some(steps) = arguments.get_mut("steps").and_then(Value::as_array_mut) {
@@ -195,10 +195,10 @@ fn enforce_binding(op: &str, arguments: &mut Value, binding: &McpBinding) -> Res
                     if let Some(step_obj) = step.as_object_mut() {
                         let step_op = step_obj.get("tool").and_then(Value::as_str).unwrap_or("").to_string();
                         let params = step_obj.entry("params").or_insert_with(|| json!({}));
-                        if !params.is_object() {
-                            *params = json!({});
-                        }
-                        bind_params_object(&step_op, params.as_object_mut().unwrap(), binding)?;
+                        let params = params
+                            .as_object_mut()
+                            .ok_or_else(|| ("invalid_request", "batch read step params must be an object".into()))?;
+                        bind_params_object(&step_op, params, binding)?;
                     }
                 }
             }
@@ -303,6 +303,30 @@ mod tests {
         let task2 = store.create("req-mcp-2", "Separate unauthorized task").unwrap();
         let gateway = Gateway::new(&state, &binding).unwrap();
         (dir, gateway, task1.id, task2.id)
+    }
+
+    #[test]
+    fn scope_binding_preserves_rejection_of_malformed_arguments() {
+        let binding = McpBinding {
+            task_id: Some("task".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            enforce_binding("select_read", &mut json!(null), &binding)
+                .unwrap_err()
+                .0,
+            "invalid_request"
+        );
+        assert_eq!(
+            enforce_binding(
+                "batch_read",
+                &mut json!({"steps": [{"tool": "task_read", "params": null}]}),
+                &binding,
+            )
+            .unwrap_err()
+            .0,
+            "invalid_request"
+        );
     }
 
     #[test]

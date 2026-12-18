@@ -169,6 +169,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-claude-1
     assert!(usage.contains("\"mcp_mounted\":true"));
 
     // 3. Second turn on the same unchanged task must reuse the validator.
+    let assignment_id = t1.assignment_id.clone();
     let j2 = session.launch_agent(claude, false, "follow-up check").unwrap();
     wait_for_job(&mut session, j2);
     assert_eq!(session.job(j2).unwrap().status, Status::Done);
@@ -179,6 +180,9 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-claude-1
         .as_ref()
         .expect("telemetry on j2");
     assert!(t2.validator_reused, "unchanged task on turn 2 must reuse validator");
+    assert!(t2.context_delivery_confirmed);
+    assert_eq!(t2.assignment_id, assignment_id);
+    assert!(t2.mcp_mounted);
 }
 
 #[test]

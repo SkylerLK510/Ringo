@@ -607,8 +607,9 @@ fn selected_reads_require_unambiguous_intent_and_opt_in_discovery() {
     ] }),
     );
     let batch = result(&batch);
-    assert_eq!(batch["results"][0]["status"], json!("error"));
-    assert_eq!(batch["results"][0]["error"]["code"], json!("invalid_request"));
+    assert_eq!(batch["results"][0]["status"], json!("ok"));
+    assert_eq!(batch["results"][0]["tool"], json!("select_read"));
     assert_eq!(batch["results"][1]["status"], json!("ok"));
-    assert_eq!(batch["complete"], json!(false));
+    assert_eq!(batch["results"][0]["result"], batch["results"][1]["result"]);
+    assert_eq!(batch["complete"], json!(true));
 }
