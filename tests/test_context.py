@@ -880,6 +880,22 @@ class CompactDependencyTest(unittest.TestCase):
         self.assertIn('return rates.get(tier, 0) / TAX_PRECISION', compact_body)
         self.assertIn('rate = compute_tax_rate(tier) / TAX_PRECISION', compact_body)
 
+    def test_compact_follows_local_values_and_marks_unfinished_expressions_cut(self):
+        rows = [''] * 200
+        rows[1] = '    rate: float = 0.25 if premium else 0.05'
+        rows[-1] = '    return price * (1 - rate / 100)'
+        body, _, cut = context._changed_windows_resolved('price.py', rows, {200}, 5, True)
+        self.assertIn('0.25 if premium', body)
+        self.assertFalse(cut)
+        rows[1] = '    rate = "("  # ['
+        self.assertFalse(context._changed_windows_resolved('price.py', rows, {200}, 5, True)[2])
+        # A continued expression is reported as cut; the file is still windowed, never sent whole.
+        rows[1] = '    rate = ('
+        body, spans, cut = context._changed_windows_resolved('price.py', rows, {200}, 5, True)
+        self.assertTrue(cut)
+        self.assertIn('rate = (', body)
+        self.assertNotIn('1-200', spans)
+
     def test_compact_retains_multi_hop_dependencies_and_lists_definitions_cut_at_caps(self):
         repo = Path(self.tmp.name) / 'hop-repo'
         repo.mkdir()

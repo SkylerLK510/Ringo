@@ -1690,6 +1690,29 @@ fn changed_windows_resolved(
     (text, spans.iter().map(|(a, b)| format!("{a}-{b}")).collect(), deps_cut)
 }
 
+// Match compact dependencies without adding every local to the global symbol index or outline.
+static LOCAL_BINDING: LazyLock<Fancy> = LazyLock::new(|| {
+    fancy(&format!(
+        r"^\s*(?:(?:let(?:\s+mut)?|var|const)\s+)?({IDENT})\s*(?::[^=]*)?=(?!=|>)"
+    ))
+});
+
+fn binding_continues(row: &str, python: bool) -> bool {
+    static LITERAL_OR_COMMENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|#.*|//.*"#).expect("valid literal pattern"));
+    let code = LITERAL_OR_COMMENT.replace_all(row, |m: &regex::Captures<'_>| {
+        if m[0].starts_with(if python { "//" } else { "#" }) {
+            m[0].to_string()
+        } else {
+            String::new()
+        }
+    });
+    code.trim_end().ends_with('\\')
+        || [('(', ')'), ('[', ']'), ('{', '}')]
+            .iter()
+            .any(|&(a, b)| code.matches(a).count() > code.matches(b).count())
+}
+
 fn ident_tokens(line: &str) -> BTreeSet<String> {
     IDENT_RE
         .find_iter(line)
@@ -1835,8 +1858,15 @@ pub fn resolve_intra_file_dependencies(
             if visited_defs.contains(&i) {
                 continue;
             }
-            let defined = text_symbols(&[], std::slice::from_ref(&rows[(i - 1) as usize]));
-            if defined.iter().any(|name| frontier.contains(name)) {
+            let row = &rows[(i - 1) as usize];
+            let local_ref = found_all(&LOCAL_BINDING, row)
+                .iter()
+                .any(|name| frontier.contains(name));
+            if local_ref
+                || text_symbols(&[], std::slice::from_ref(row))
+                    .iter()
+                    .any(|name| frontier.contains(name))
+            {
                 visited_defs.insert(i);
                 let ((a, b), truncated) = definition_span(rows, i, python, DEP_EXPAND_MAX_LINES);
                 let already_displayed = (a..=b).all(|k| displayed.get(k as usize).copied().unwrap_or(false));
@@ -1851,7 +1881,8 @@ pub fn resolve_intra_file_dependencies(
                         }
                     }
                 }
-                cut |= truncated;
+                // Indentation alone cannot establish the end of a continued expression: such a binding counts as cut.
+                cut |= truncated || (local_ref && binding_continues(row, python));
                 for k in a..=b {
                     next_refs.extend(ident_tokens(&rows[(k - 1) as usize]));
                 }
@@ -2781,4 +2812,25 @@ fn _build(
         return Ok((out, change_bytes));
     }
     Ok((result, change_bytes))
+}
+
+#[cfg(test)]
+mod compact_binding_tests {
+    use super::*;
+    #[test]
+    fn compact_follows_local_values_and_marks_unfinished_expressions_cut() {
+        let mut rows = vec![String::new(); 200];
+        rows[1] = "    rate: float = 0.25 if premium else 0.05".into();
+        rows[199] = "    return price * (1 - rate / 100)".into();
+        let points = BTreeSet::from([200]);
+        let (body, _, cut) = changed_windows_resolved("price.py", &rows, &points, 5, true);
+        assert!(body.contains("0.25 if premium") && !cut);
+        rows[1] = r#"    rate = "("  # ["#.into();
+        assert!(!changed_windows_resolved("price.py", &rows, &points, 5, true).2);
+        // A continued expression is reported as cut; the file is still windowed, never sent whole.
+        rows[1] = "    rate = (".into();
+        let (body, spans, cut) = changed_windows_resolved("price.py", &rows, &points, 5, true);
+        assert!(cut && body.contains("rate = ("));
+        assert!(!spans.contains(&"1-200".to_string()), "{spans:?}");
+    }
 }

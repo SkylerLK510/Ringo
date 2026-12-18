@@ -1990,11 +1990,39 @@ fn deps_files() -> Vec<(&'static str, String, String, &'static str)> {
             if head { "oversized_helper(v)" } else { "v" }
         )
     };
+    // Local bindings a change reads: typed, plain and `let`/`const`/`var` ones, delimiters inside literals and comments
+    // (not a continuation), and a binding whose expression goes on past its line (kept bounded, reported as cut).
+    let locals_py = |head: bool| {
+        format!(
+            "def entry(v, premium):\n    rate: float = 0.25 if premium else 0.05\n    label = \"(\" + '['  # ( [\n    \
+             pending = (\n        v * 2\n    )\n{}    return {}\n",
+            "    v += 0\n".repeat(2000),
+            if head {
+                "v * (1 - rate / 100) + len(label) + pending"
+            } else {
+                "v"
+            }
+        )
+    };
+    let locals_js = |head: bool| {
+        format!(
+            "function entry(v) {{\n  let mut_rate = 5;\n  const label = \"{{\" + '(';  // {{ (\n  var pending = [\n    v, 2,\n  \
+             ];\n  const ok_hash = '#' + 1;\n{}  return {};\n}}\n",
+            "  v += 0;\n".repeat(2000),
+            if head {
+                "v * mut_rate + label.length + pending.length + ok_hash"
+            } else {
+                "v"
+            }
+        )
+    };
     vec![
         ("app.js", js(false), js(true), "LIMIT_9;"),
         ("capped.py", capped(false), capped(true), "many_13(v)"),
         ("chain.py", chain(false), chain(true), "/ SCALE_FACTOR"),
         ("lib.rs", rust(false), rust(true), "r_13()"),
+        ("locals.js", locals_js(false), locals_js(true), "mut_rate +"),
+        ("locals.py", locals_py(false), locals_py(true), "len(label)"),
         ("oversized.py", oversized(false), oversized(true), "oversized_helper(v)"),
     ]
 }
@@ -2020,8 +2048,16 @@ fn compact_dependency_windows_match_python() {
         );
     }
     assert!(compact.contains(
-        "Changed files whose referenced definitions were cut (120-line or 12-definition cap):\n- capped.py\n- lib.rs\n- oversized.py\n"
+        "Changed files whose referenced definitions were cut (120-line or 12-definition cap):\n- capped.py\n- lib.rs\n- \
+         locals.js\n- locals.py\n- oversized.py\n"
     ));
+    let locals = compact.split_once("=== locals.py (after the change) ===\n").unwrap().1;
+    for line in [
+        "2:     rate: float = 0.25 if premium else 0.05\n",
+        "4:     pending = (\n",
+    ] {
+        assert!(locals.contains(line), "{line}");
+    }
     let chain = compact.split_once("=== chain.py (after the change) ===\n").unwrap().1;
     for line in ["1: SCALE_FACTOR = 100\n", "3: @cached\n", "7: def apply_tier(tier):\n"] {
         assert!(chain.contains(line), "{line}");

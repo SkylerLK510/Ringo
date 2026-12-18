@@ -8,7 +8,7 @@
 
 use crate::gateway::telemetry::{DeliveredEvidence, OptimizationTelemetry};
 use crate::gateway::{GATEWAY_PROTOCOL, Gateway};
-use crate::task::{RepositoryBinding, Task};
+use crate::task::Task;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -109,8 +109,8 @@ fn relevance_score(
     score
 }
 
-/// Collect and rank the ready task artifacts and attached-job replies of a production `task_read` result.
-/// Left out: items with no relevance to the prompt or objective (score 0), items already delivered on this thread
+/// Collect and rank the ready task artifacts and attached-job replies of a production `task_read` result that the
+/// turn's assignment grants. Left out: evidence outside `grant`, items with no relevance to the prompt or objective (score 0), items already delivered on this thread
 /// (same evidence ID and digest), and attached jobs' raw `events.jsonl` (an agent's event stream is not reference
 /// material, and must not cross into another provider's prompt).
 fn collect_ranked_candidates(
@@ -118,6 +118,7 @@ fn collect_ranked_candidates(
     prompt_toks: &BTreeSet<String>,
     objective_toks: &BTreeSet<String>,
     already_delivered: &BTreeSet<(String, String)>,
+    grant: &BTreeSet<String>,
 ) -> Vec<Candidate> {
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut consider = |item: &Value, extra_context: &str, job_agent: Option<&str>| {
@@ -125,7 +126,7 @@ fn collect_ranked_candidates(
         let Some(ev_id) = item.get("evidence_id").and_then(Value::as_str) else {
             return;
         };
-        if !ready || candidates.iter().any(|c| c.evidence_id == ev_id) {
+        if !ready || !grant.contains(ev_id) || candidates.iter().any(|c| c.evidence_id == ev_id) {
             return;
         }
         let reference = item
@@ -188,32 +189,32 @@ fn collect_ranked_candidates(
 ///
 /// - Never mutates workspace or task state.
 /// - Reuses `prior_validator` via `select_read` (`if_none_match` + `include_validator`) when eligible.
-/// - Ranks ready task artifacts AND attached-job replies against production `task_read` metadata
+/// - Ranks ready task artifacts and attached-job replies in the assignment `grant` against production `task_read` metadata
 ///   (`reference`, job `id`/`agent`/`status_at_attach`) by relevance to `user_prompt` and `task.objective`,
 ///   skips what `already_delivered` (evidence ID, digest) says this thread was given, then batches bounded
 ///   `evidence_read` calls.
 #[allow(clippy::too_many_arguments)]
 pub fn orchestrate_task_turn(
     state_root: &Path,
-    binding: &RepositoryBinding,
     task: &Task,
     adapter_name: &str,
     mode_name: &str,
     user_prompt: &str,
     prior_validator: Option<&str>,
     already_delivered: &BTreeSet<(String, String)>,
+    grant: &BTreeSet<String>,
 ) -> OrchestrationOutcome {
     let mut telemetry = OptimizationTelemetry::new(adapter_name, mode_name, Some(task.id.clone()));
     telemetry.eligible_operations.push("select_read".into());
     telemetry.eligible_operations.push("validator_reuse".into());
 
-    let gateway = match Gateway::new(state_root, binding) {
+    let gateway = match Gateway::new(state_root, &task.repository) {
         Ok(gw) => gw,
         Err(why) => {
             telemetry.fallbacks.push(format!("gateway_unavailable:{why}"));
             return OrchestrationOutcome {
                 telemetry,
-                updated_validator: prior_validator.map(str::to_string),
+                updated_validator: None,
                 evidence_block: None,
             };
         }
@@ -222,7 +223,8 @@ pub fn orchestrate_task_turn(
     // 1. Deterministic select_read + validator reuse on task state.
     let mut select_params = json!({
         "task_id": task.id,
-        "include_validator": true
+        "include_validator": true,
+        "task_revision": task.revision
     });
     if let Some(val) = prior_validator {
         select_params["if_none_match"] = json!(val);
@@ -234,7 +236,7 @@ pub fn orchestrate_task_turn(
         "op": "select_read",
         "params": select_params
     }));
-    let mut updated_validator = prior_validator.map(str::to_string);
+    let mut updated_validator = None;
     let mut candidates: Vec<Candidate> = Vec::new();
     let prompt_toks = tokenize(user_prompt);
     let objective_toks = tokenize(&task.objective.text);
@@ -249,7 +251,7 @@ pub fn orchestrate_task_turn(
                 updated_validator = Some(v.to_string());
                 telemetry.validator_digest = Some(v.to_string());
             }
-            candidates = collect_ranked_candidates(res, &prompt_toks, &objective_toks, already_delivered);
+            candidates = collect_ranked_candidates(res, &prompt_toks, &objective_toks, already_delivered, grant);
         }
     } else {
         let code = task_resp["error"]["code"].as_str().unwrap_or("unknown");
@@ -272,6 +274,7 @@ pub fn orchestrate_task_turn(
                     "params": {
                         "task_id": task.id,
                         "evidence_id": c.evidence_id,
+                        "task_revision": task.revision,
                         "max_bytes": MAX_ITEM_BYTES
                     }
                 })
@@ -372,7 +375,8 @@ pub fn orchestrate_task_turn(
 mod tests {
     use super::*;
     use crate::evidence::EvidenceStore;
-    use crate::task::{ArtifactRef, JobRef, TaskStore, TaskUpdate};
+    use crate::task::{ArtifactRef, JobRef, RepositoryBinding, TaskStore, TaskUpdate};
+    use crate::task_assignment::{AssignmentStore, ContextPolicy};
     use sha2::{Digest, Sha256};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -408,8 +412,8 @@ mod tests {
         let task = store.create("req-orch-1", "Reuse validator across turns").unwrap();
 
         // Turn 1: no prior validator -> executes select_read, returns validator.
-        let none = BTreeSet::new();
-        let out1 = orchestrate_task_turn(&state, &binding, &task, "agy", "read", "inspect billing", None, &none);
+        let (none, no_grant) = (BTreeSet::new(), BTreeSet::new());
+        let out1 = orchestrate_task_turn(&state, &task, "agy", "read", "inspect billing", None, &none, &no_grant);
         assert!(out1.telemetry.eligible_operations.contains(&"select_read".to_string()));
         assert!(
             out1.telemetry
@@ -422,13 +426,13 @@ mod tests {
         // Turn 2: passes prior validator -> validator_reused = true.
         let out2 = orchestrate_task_turn(
             &state,
-            &binding,
             &task,
             "agy",
             "read",
             "inspect billing",
             Some(&v1),
             &none,
+            &no_grant,
         );
         assert!(out2.telemetry.validator_reused);
         assert_eq!(out2.updated_validator.as_deref(), Some(v1.as_str()));
@@ -459,7 +463,10 @@ mod tests {
         let prompt_toks = tokenize("debug z_pricing.py and inspect claude reply.md events");
         let obj_toks = tokenize("Fix billing defects");
         let none = BTreeSet::new();
-        let ranked = collect_ranked_candidates(&payload, &prompt_toks, &obj_toks, &none);
+        let grant: BTreeSet<String> = ["ev-a", "ev-b", "ev-c", "ev-z", "ev-job-reply", "ev-job-events"]
+            .map(str::to_string)
+            .into();
+        let ranked = collect_ranked_candidates(&payload, &prompt_toks, &obj_toks, &none, &grant);
         let ids: Vec<&str> = ranked.iter().map(|c| c.evidence_id.as_str()).collect();
         // Items that match nothing (score 0) are not padding; a job's raw event stream is never a candidate.
         assert_eq!(ids, ["ev-job-reply", "ev-z"], "{ranked:?}");
@@ -469,14 +476,20 @@ mod tests {
 
         // Already delivered on this thread with the same digest: not offered again; a changed digest is.
         let delivered = BTreeSet::from([("ev-job-reply".to_string(), "sha256:r".to_string())]);
-        let ranked = collect_ranked_candidates(&payload, &prompt_toks, &obj_toks, &delivered);
+        let ranked = collect_ranked_candidates(&payload, &prompt_toks, &obj_toks, &delivered, &grant);
         let ids: Vec<&str> = ranked.iter().map(|c| c.evidence_id.as_str()).collect();
         assert_eq!(ids, ["ev-z"]);
         let stale = BTreeSet::from([("ev-job-reply".to_string(), "sha256:old".to_string())]);
         assert_eq!(
-            collect_ranked_candidates(&payload, &prompt_toks, &obj_toks, &stale).len(),
+            collect_ranked_candidates(&payload, &prompt_toks, &obj_toks, &stale, &grant).len(),
             2
         );
+
+        // Evidence outside the assignment grant is never a candidate, however relevant.
+        let narrow_grant = BTreeSet::from(["ev-a".to_string(), "ev-z".to_string()]);
+        let ranked = collect_ranked_candidates(&payload, &prompt_toks, &obj_toks, &none, &narrow_grant);
+        let ids: Vec<&str> = ranked.iter().map(|c| c.evidence_id.as_str()).collect();
+        assert_eq!(ids, ["ev-z"]);
     }
 
     #[test]
@@ -553,10 +566,21 @@ mod tests {
             .register_task(&task)
             .unwrap();
 
+        let assignments = AssignmentStore::new(&state, &binding).unwrap();
+        let draft = assignments
+            .stage(&task, "codex", None, ContextPolicy::bounded())
+            .unwrap()
+            .unwrap();
+        let grant = draft.evidence_grant();
+        assert!(
+            !draft.prepared().manifest.claims.is_empty(),
+            "{:?}",
+            draft.prepared().manifest
+        );
         // Real production Gateway dispatch: z_pricing.py (4th artifact) and claude reply.md must beat a_readme/b_auth/c_ui!
         let prompt = "debug z_pricing.py and inspect claude reply.md and its events";
         let none = BTreeSet::new();
-        let out = orchestrate_task_turn(&state, &binding, &task, "codex", "read", prompt, None, &none);
+        let out = orchestrate_task_turn(&state, &task, "codex", "read", prompt, None, &none, &grant);
         // The three artifacts that match nothing are not sent as padding, nor is the job's raw events.jsonl.
         assert_eq!(out.telemetry.delivered_evidence.len(), 2, "{:?}", out.telemetry);
         let paths: Vec<&str> = out
@@ -571,7 +595,8 @@ mod tests {
         );
         assert!(
             paths.iter().any(|p| p.ends_with("/reply.md")),
-            "attached job reply.md must be included and ranked: {paths:?}"
+            "attached job reply.md must be included and ranked: {paths:?}, {:?}",
+            out.telemetry
         );
         let pricing_ev = out
             .telemetry
@@ -601,8 +626,13 @@ mod tests {
             .iter()
             .map(|e| (e.evidence_id.clone(), e.digest.clone()))
             .collect();
-        let again = orchestrate_task_turn(&state, &binding, &task, "codex", "read", prompt, None, &delivered);
+        let again = orchestrate_task_turn(&state, &task, "codex", "read", prompt, None, &delivered, &grant);
         assert!(again.telemetry.delivered_evidence.is_empty());
         assert!(again.evidence_block.is_none());
+
+        // Outside the grant nothing is read, however relevant.
+        let narrow = orchestrate_task_turn(&state, &task, "codex", "read", prompt, None, &none, &BTreeSet::new());
+        assert!(narrow.telemetry.delivered_evidence.is_empty());
+        assert!(narrow.evidence_block.is_none());
     }
 }

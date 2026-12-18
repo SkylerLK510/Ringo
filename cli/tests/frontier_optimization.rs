@@ -7,12 +7,8 @@
 //! - Host-side deterministic `select_read` + validator reuse across turns for all three providers
 //! - Activation telemetry persistence (`optimization-telemetry.json` and `usage.jsonl`)
 
-// The fake agents are POSIX shell scripts, so these tests run on unix only.
-#![cfg(unix)]
-
 use ringo_cli::{Agent, Mode, Session, Status};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -37,10 +33,17 @@ impl Drop for TestDir {
     }
 }
 
-fn write_fake_agent(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = dir.join(name);
-    fs::write(&path, body).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+// Build a native fixture so the same provider assertions run on Windows and Unix.
+fn write_fake_agent(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let status = std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg("--edition=2024")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/frontier_provider.rs"))
+        .arg("-o")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not compile provider fixture");
     path
 }
 
@@ -68,19 +71,7 @@ fn claude_read_only_staged_task_mounts_ringo_tools_mcp_preserves_read_only_and_l
     fs::create_dir_all(&bin).unwrap();
 
     let args_log = tmp.path().join("claude_args.txt");
-    let fake_claude = write_fake_agent(
-        &bin,
-        "claude",
-        &format!(
-            r#"#!/bin/sh
-printf '%s\n' "$@" > "{}"
-read -r _line
-printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-claude-1","model":"claude-sonnet"}}'
-printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-claude-1","result":"ok","usage":{{"input_tokens":120,"cache_read_input_tokens":400,"cache_creation_input_tokens":50,"output_tokens":30}}}}'
-"#,
-            args_log.display()
-        ),
-    );
+    let fake_claude = write_fake_agent(&bin, "claude");
 
     let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
     session.mode = Mode::Read;
@@ -179,6 +170,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-claude-1
     assert!(usage.contains("\"mcp_mounted\":true"));
 
     // 3. Second turn on the same unchanged task must reuse the validator.
+    let assignment_id = t1.assignment_id.clone();
     let j2 = session.launch_agent(claude, false, "follow-up check").unwrap();
     wait_for_job(&mut session, j2);
     assert_eq!(session.job(j2).unwrap().status, Status::Done);
@@ -189,6 +181,9 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-claude-1
         .as_ref()
         .expect("telemetry on j2");
     assert!(t2.validator_reused, "unchanged task on turn 2 must reuse validator");
+    assert!(t2.context_delivery_confirmed);
+    assert_eq!(t2.assignment_id, assignment_id);
+    assert!(t2.mcp_mounted);
 }
 
 #[test]
@@ -203,34 +198,7 @@ fn codex_read_only_staged_task_mounts_ringo_tools_mcp_and_preserves_sandbox() {
     fs::create_dir_all(&bin).unwrap();
 
     let args_log = tmp.path().join("codex_args.txt");
-    let fake_codex = write_fake_agent(
-        &bin,
-        "codex",
-        &format!(
-            r#"#!/bin/sh
-printf '%s\n' "$@" > "{}"
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '%s\n' '{{"id":1,"result":{{"userAgent":"codex-cli 0.177.1"}}}}'
-      ;;
-    *'"method":"thread/start"'*)
-      printf '%s\n' '{{"id":2,"result":{{"thread":{{"id":"thr-1"}},"model":"gpt-5.4"}}}}'
-      ;;
-    *'"method":"turn/start"'*)
-      printf '%s\n' '{{"id":3,"result":{{"turn":{{"id":"turn-1"}}}}}}'
-      printf '%s\n' '{{"method":"item/agentMessage/delta","params":{{"delta":"ok"}}}}'
-      printf '%s\n' '{{"method":"item/completed","params":{{"threadId":"thr-1","item":{{"type":"agentMessage","text":"ok"}}}}}}'
-      printf '%s\n' '{{"method":"thread/tokenUsage/updated","params":{{"tokenUsage":{{"total":{{"inputTokens":200,"cachedInputTokens":100,"outputTokens":20}}}}}}}}'
-      printf '%s\n' '{{"method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed"}}}}}}'
-      exit 0
-      ;;
-  esac
-done
-"#,
-            args_log.display()
-        ),
-    );
+    let fake_codex = write_fake_agent(&bin, "codex");
 
     let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
     session.mode = Mode::Read;
@@ -279,19 +247,7 @@ fn agy_read_only_staged_task_keeps_mcp_denied_and_uses_host_orchestrator() {
     fs::create_dir_all(&bin).unwrap();
 
     let args_log = tmp.path().join("agy_args.txt");
-    let fake_agy = write_fake_agent(
-        &bin,
-        "agy",
-        &format!(
-            r#"#!/bin/sh
-printf '%s\n' "$@" > "{}"
-read -r _line
-printf '%s\n' '{{"event":"init","conversation_id":"agy-1"}}'
-printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"ok","usage":{{"input_tokens":80,"cache_read_tokens":20,"output_tokens":15}}}}}}'
-"#,
-            args_log.display()
-        ),
-    );
+    let fake_agy = write_fake_agent(&bin, "agy");
 
     let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
     session.mode = Mode::Read;
@@ -345,7 +301,7 @@ fn failed_turn_leaves_context_delivery_unconfirmed_and_marks_tokens_incomplete()
     fs::create_dir_all(&bin).unwrap();
 
     // Fake claude exits immediately with error before reading input or reporting tokens.
-    let fake_claude = write_fake_agent(&bin, "claude", "#!/bin/sh\necho 'auth error' >&2\nexit 1\n");
+    let fake_claude = write_fake_agent(&bin, "failure");
     let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
     session.mode = Mode::Read;
     // Track B is opt-in (`RINGO_GATEWAY_ORCHESTRATOR=1`, `RINGO_TOOLS_MCP=1`): this test turns both parts on.
@@ -621,24 +577,7 @@ fn validator_requires_confirmed_delivery_and_thread_continuity_and_scoped_gatewa
     fs::create_dir_all(&bin).unwrap();
 
     // Fake claude that fails on turn 1 (marker absent) and succeeds on turns 2+.
-    let marker = tmp.path().join("turn_counter");
-    let fake_claude = write_fake_agent(
-        &bin,
-        "claude",
-        &format!(
-            r#"#!/bin/sh
-if [ ! -f "{0}" ]; then
-  touch "{0}"
-  echo 'transient error' >&2
-  exit 1
-fi
-read -r _line
-printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-cont-1","model":"claude-sonnet"}}'
-printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-cont-1","result":"ok","usage":{{"input_tokens":100,"cache_read_input_tokens":50,"cache_creation_input_tokens":0,"output_tokens":20}}}}'
-"#,
-            marker.display()
-        ),
-    );
+    let fake_claude = write_fake_agent(&bin, "retry");
 
     let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
     session.mode = Mode::Read;
@@ -746,24 +685,10 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-cont-1",
     assert_eq!(steps[1]["error"]["code"], json!("unauthorized_task_scope"));
 }
 
-/// A persistent fake Claude: each launch's arguments, then each stdin line, appended to `log`; one result per line.
-fn logging_claude(bin: &Path, log: &Path) -> PathBuf {
-    write_fake_agent(
-        bin,
-        "claude",
-        &format!(
-            r#"#!/bin/sh
-printf '=== launch\n' >> "{l}"
-printf 'ARG %s\n' "$@" >> "{l}"
-while IFS= read -r line; do
-  printf 'STDIN %s\n' "$line" >> "{l}"
-  printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-b","model":"claude-sonnet"}}'
-  printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-b","result":"ok","usage":{{"input_tokens":100,"cache_read_input_tokens":50,"cache_creation_input_tokens":0,"output_tokens":20}}}}'
-done
-"#,
-            l = log.display()
-        ),
-    )
+/// A persistent fake Claude (`tests/support/frontier_provider.rs`, `logging`): each launch's arguments, then each
+/// stdin line, appended to `claude.log` beside `bin`; one result per line.
+fn logging_claude(bin: &Path) -> PathBuf {
+    write_fake_agent(bin, "logging")
 }
 
 /// The arguments of every turn process the fake was launched as (the `--version` probe left out), in order.
@@ -824,7 +749,7 @@ fn track_b_fixture(tag: &str) -> TrackBFixture {
     fs::write(repo.join("notes.md"), "NOTES_MARKER the billing notes\n").unwrap();
     fs::write(repo.join("other.md"), "OTHER_MARKER a second file\n").unwrap();
     let log = tmp.path().join("claude.log");
-    let fake = logging_claude(&bin, &log);
+    let fake = logging_claude(&bin);
     let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
     session.mode = Mode::Read;
     let claude = Agent::from_name("claude").unwrap();
@@ -935,33 +860,7 @@ fn track_b_default_off_codex_task_turn_mounts_no_ringo_tools() {
         fs::create_dir_all(dir).unwrap();
     }
     let args_log = tmp.path().join("codex_args.txt");
-    let fake_codex = write_fake_agent(
-        &bin,
-        "codex",
-        &format!(
-            r#"#!/bin/sh
-printf '%s\n' "$@" > "{}"
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '%s\n' '{{"id":1,"result":{{"userAgent":"codex-cli 0.177.1"}}}}'
-      ;;
-    *'"method":"thread/start"'*)
-      printf '%s\n' '{{"id":2,"result":{{"thread":{{"id":"thr-1"}},"model":"gpt-5.4"}}}}'
-      ;;
-    *'"method":"turn/start"'*)
-      printf '%s\n' '{{"id":3,"result":{{"turn":{{"id":"turn-1"}}}}}}'
-      printf '%s\n' '{{"method":"item/completed","params":{{"threadId":"thr-1","item":{{"type":"agentMessage","text":"ok"}}}}}}'
-      printf '%s\n' '{{"method":"thread/tokenUsage/updated","params":{{"tokenUsage":{{"total":{{"inputTokens":200,"cachedInputTokens":100,"outputTokens":20}}}}}}}}'
-      printf '%s\n' '{{"method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed"}}}}}}'
-      exit 0
-      ;;
-  esac
-done
-"#,
-            args_log.display()
-        ),
-    );
+    let fake_codex = write_fake_agent(&bin, "codex");
     let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
     session.mode = Mode::Read;
     session.gateway_orchestrator = false;
