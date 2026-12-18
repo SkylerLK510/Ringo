@@ -1206,34 +1206,22 @@ impl Gateway {
             }
             let tool = step.get("tool").and_then(Value::as_str).unwrap_or_default();
             let mut step_params = step.get("params").cloned().unwrap_or_else(|| json!({}));
-            let mut compact_excerpts = false;
-            let resolved_tool = match self.apply_scope(tool, &mut step_params) {
-                Err(err) => Err(err),
-                Ok(()) if tool == selection::OP => match selection::route(&mut step_params) {
-                    Ok((selected, share)) => {
-                        compact_excerpts = share;
-                        Ok(selected)
-                    }
+            // select_read is a direct, opt-in operation only (gate_tool_lookup): a batch runs the three plain reads.
+            let outcome = match tool {
+                "task_read" | "evidence_read" | "evidence_search" => match self.apply_scope(tool, &mut step_params) {
                     Err(err) => Err(err),
+                    Ok(()) if tool == "task_read" => self.task_read(&step_params, request_id),
+                    Ok(()) if tool == "evidence_read" => self.evidence_read(&step_params, start),
+                    Ok(()) => self.evidence_search(&step_params, start),
                 },
-                Ok(()) => Ok(tool),
-            };
-            let mut outcome = match resolved_tool {
-                Ok("task_read") => self.task_read(&step_params, request_id),
-                Ok("evidence_read") => self.evidence_read(&step_params, start),
-                Ok("evidence_search") => self.evidence_search(&step_params, start),
-                Ok("batch_read") => Err(GatewayError::invalid("nested batches are not allowed")),
-                Ok("") => Err(GatewayError::invalid(
-                    "each step names a tool: task_read, evidence_read, evidence_search or select_read",
+                "batch_read" => Err(GatewayError::invalid("nested batches are not allowed")),
+                "" => Err(GatewayError::invalid(
+                    "each step names a tool: task_read, evidence_read or evidence_search",
                 )),
-                Ok(other) => Err(GatewayError::invalid(format!(
-                    "unknown step tool {other:?}; batch steps are task_read, evidence_read, evidence_search or select_read only"
+                other => Err(GatewayError::invalid(format!(
+                    "unknown step tool {other:?}; batch steps are task_read, evidence_read or evidence_search only"
                 ))),
-                Err(err) => Err(err),
             };
-            if compact_excerpts && let Ok((result, _)) = &mut outcome {
-                selection::share_excerpts(result);
-            }
             let mut step_value = match outcome {
                 Ok((result, step_revision)) => {
                     if revision.is_none() {

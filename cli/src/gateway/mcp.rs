@@ -96,7 +96,7 @@ pub fn tools_list() -> Value {
             },
             {
                 "name": "batch_read",
-                "description": "Execute multiple read-only task_read, evidence_read, evidence_search, or select_read steps in one round-trip with deduplicated excerpts.",
+                "description": "Execute up to 8 read-only task_read, evidence_read or evidence_search steps in one round-trip.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["steps"],
@@ -107,7 +107,7 @@ pub fn tools_list() -> Value {
                                 "type": "object",
                                 "required": ["tool"],
                                 "properties": {
-                                    "tool": {"type": "string", "enum": ["task_read", "evidence_read", "evidence_search", "select_read"]},
+                                    "tool": {"type": "string", "enum": ["task_read", "evidence_read", "evidence_search"]},
                                     "params": {"type": "object"}
                                 }
                             }
@@ -337,10 +337,10 @@ mod tests {
         assert_eq!(payload["ok"], true);
         let validator = payload["result"]["validator"].as_str().expect("validator returned");
 
-        // Second call via batch_read + select_read with if_none_match hits unchanged validator reuse.
+        // Second call via batch_read + task_read with if_none_match hits unchanged validator reuse.
         let req2 = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
             "name": "batch_read",
-            "arguments": {"steps": [{"tool": "select_read", "params": {"task_id": task_id, "if_none_match": validator}}]}
+            "arguments": {"steps": [{"tool": "task_read", "params": {"task_id": task_id, "if_none_match": validator}}]}
         }});
         let mut out2 = Vec::new();
         serve_mcp(&gateway, Cursor::new(format!("{req2}\n")), &mut out2).unwrap();
