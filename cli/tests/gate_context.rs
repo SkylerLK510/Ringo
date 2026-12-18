@@ -68,7 +68,8 @@ FUNCS = {
     'change_counts_each': lambda texts: [context.change_counts(t) for t in texts],
     'replace_generated': lambda diff, pairs, stats: (lambda r: [r[0], sorted(r[1])])(context.replace_generated(diff, [tuple(p) for p in pairs], {i: tuple(s) for i, s in stats})),
     'line_rows': context.line_rows,
-    'changed_windows': lambda path, rows, points, width: context.changed_windows(path, rows, set(points), width),
+    'changed_windows': lambda path, rows, points, width, include_deps=False: context.changed_windows(path, rows, set(points), width, include_deps),
+    'resolve_deps': lambda path, rows, points, base: context.resolve_intra_file_dependencies(path, rows, set(points), base),
     'diff_texts': lambda repo, mb, head, pairs: context.diff_texts(repo, mb, head, [tuple(p) for p in pairs]),
     'describe': lambda why: context.describe({tuple(w) for w in why}),
     'listing': context.listing,
@@ -1907,6 +1908,167 @@ fn compact_does_not_refill_removed_bytes_with_unchanged_context() {
         ],
         Some(("compact", 25)),
     );
+}
+
+/// Large modified files whose changes reference definitions elsewhere in the same file, for compact mode's
+/// dependency windows: (path, base text, head text, a changed line's marker) for multi-hop helper chains, more than
+/// DEP_MAX_DEFS referenced definitions, and definitions over DEP_EXPAND_MAX_LINES lines (an indented Python class, a
+/// braced Rust struct, braces in a string literal), with decorators, attributes and a brace on the next line.
+fn deps_files() -> Vec<(&'static str, String, String, &'static str)> {
+    let chain = |head: bool| {
+        format!(
+            "SCALE_FACTOR = 100\n\n@cached\ndef base_multiplier():\n    return SCALE_FACTOR * 2\n\n\
+             def apply_tier(tier):\n    return base_multiplier() + 1\n\n{}def calculate(x, tier):\n    \
+             return x * apply_tier(tier){}\n",
+            funcs(600, "c"),
+            if head { " / SCALE_FACTOR" } else { "" }
+        )
+    };
+    let capped = |head: bool| {
+        let methods: String = (0..70)
+            .map(|i| {
+                format!(
+                    "    def m_{i}(self):\n        return {}\n",
+                    if head && i == 35 { -35 } else { i }
+                )
+            })
+            .collect();
+        let many: String = (0..14)
+            .map(|i| {
+                format!(
+                    "def many_{i}(x):\n    return x + {i}\n\n{}",
+                    format!("GAP_{i} = 0\n").repeat(30)
+                )
+            })
+            .collect();
+        let call = if head {
+            let calls: Vec<String> = (0..14).map(|i| format!("many_{i}(v)")).collect();
+            format!("Oversized().m_0() + {}", calls.join(" + "))
+        } else {
+            "v".to_string()
+        };
+        format!(
+            "class Oversized:\n{methods}\n{many}{}def entry(v):\n    return {call}\n",
+            funcs(500, "p")
+        )
+    };
+    let rust = |head: bool| {
+        let fields: String = (0..130).map(|i| format!("    f_{i}: u32,\n")).collect();
+        let small: String = (0..14)
+            .map(|i| format!("fn r_{i}() -> u32 {{ {i} }}\n{}", format!("// gap {i}\n").repeat(20)))
+            .collect();
+        let pads: String = (0..500)
+            .map(|i| format!("fn pad_{i}() -> u32 {{\n    {i}\n}}\n\n"))
+            .collect();
+        let body = if head {
+            let calls: Vec<String> = (0..14).map(|i| format!("r_{i}()")).collect();
+            format!("hop_a() + Big::default().f_0 + braces() as u32 + {}", calls.join(" + "))
+        } else {
+            "0".to_string()
+        };
+        format!(
+            "const LIMIT: u32 = 3;\n\n#[derive(Debug, Default)]\n#[allow(dead_code)]\npub struct Big {{\n{fields}}}\n\n\
+             fn hop_c() -> u32 {{\n    LIMIT + 1\n}}\n\nfn hop_b() -> u32\n{{\n    hop_c() * 2\n}}\n\n\
+             fn hop_a() -> u32 {{\n    hop_b() - 1\n}}\n\nfn braces() -> usize {{ \"{{{{{{\".len() }}\n\n\
+             {small}{pads}fn entry() -> u32 {{\n    {body}\n}}\n"
+        )
+    };
+    let js = |head: bool| {
+        format!(
+            "const LIMIT_TOP = 5;\n\nfunction hop_c(a) {{\n  return a + LIMIT_TOP;\n}}\n\nfunction hop_b(a) {{\n  \
+             return hop_c(a) * 2;\n}}\n\nfunction hop_a(a) {{\n  return hop_b(a) - 1;\n}}\n\n{}function entry(a) {{\n  \
+             return {};\n}}\n",
+            js_funcs(700, "j"),
+            if head { "hop_a(a) + name_3(a) + LIMIT_9" } else { "a" }
+        )
+    };
+    let oversized = |head: bool| {
+        let body: String = (0..135).map(|i| format!("    x += {i}\n")).collect();
+        format!(
+            "def oversized_helper(x):\n{body}    return x\n\n{}def entry(v):\n    return {}\n",
+            funcs(600, "o"),
+            if head { "oversized_helper(v)" } else { "v" }
+        )
+    };
+    vec![
+        ("app.js", js(false), js(true), "LIMIT_9;"),
+        ("capped.py", capped(false), capped(true), "many_13(v)"),
+        ("chain.py", chain(false), chain(true), "/ SCALE_FACTOR"),
+        ("lib.rs", rust(false), rust(true), "r_13()"),
+        ("oversized.py", oversized(false), oversized(true), "oversized_helper(v)"),
+    ]
+}
+
+#[test]
+fn compact_dependency_windows_match_python() {
+    let files = deps_files();
+    let repo = init("deps");
+    let base_files: Vec<File> = files.iter().map(|(p, b, _, _)| f(p, b)).collect();
+    let head_files: Vec<File> = files.iter().map(|(p, _, h, _)| f(p, h)).collect();
+    let base = commit(&repo, &base_files, &[]);
+    let head = commit(&repo, &head_files, &[&base]);
+    let cases: Vec<_> = [1, 30_000, context::BUDGET]
+        .into_iter()
+        .map(|budget| (repo.clone(), base.clone(), head.clone(), None, budget))
+        .collect();
+    same_builds_mode(&cases, Some(("compact", context::CHANGED_WINDOW)));
+    let compact = context::build_mode(&repo, &base, &head, None, context::BUDGET, "compact", 25).unwrap();
+    for (path, ..) in &files {
+        assert!(
+            compact.contains(&format!("=== {path} (after the change) ===\n(windowed: ")),
+            "{path} went in whole"
+        );
+    }
+    assert!(compact.contains(
+        "Changed files whose referenced definitions were cut (120-line or 12-definition cap):\n- capped.py\n- lib.rs\n- oversized.py\n"
+    ));
+    let chain = compact.split_once("=== chain.py (after the change) ===\n").unwrap().1;
+    for line in ["1: SCALE_FACTOR = 100\n", "3: @cached\n", "7: def apply_tier(tier):\n"] {
+        assert!(chain.contains(line), "{line}");
+    }
+
+    // The windowing helpers themselves, over changed lines, the file's ends, out-of-range lines and several widths.
+    let mut calls = Vec::new();
+    let mut got = Vec::new();
+    for (path, _, text, marker) in &files {
+        let rows: Vec<String> = context::line_rows(text).into_iter().map(context::cut_line).collect();
+        let count = rows.len() as u64;
+        let changed = rows.iter().position(|r| r.contains(marker)).unwrap() as u64 + 1;
+        let middle = rows
+            .iter()
+            .position(|r| r.contains("return -35"))
+            .map_or(count / 2, |i| i as u64 + 1);
+        for points in [
+            vec![changed],
+            vec![1],
+            vec![middle],
+            vec![1, changed],
+            vec![middle, changed],
+            vec![count],
+            vec![0, 10_000],
+        ] {
+            let points: BTreeSet<u64> = points.into_iter().collect();
+            let clamped: BTreeSet<u64> = points.iter().map(|&n| n.clamp(1, count)).collect();
+            for width in [0_i64, 3, 25] {
+                calls.push(("changed_windows", json!([path, rows, points, width, true])));
+                got.push(json!({"ok": context::changed_windows_with_deps(path, &rows, &points, width, true)}));
+                let spans = context::spans_around(count as i64, &clamped, width);
+                calls.push(("resolve_deps", json!([path, rows, clamped, spans])));
+                got.push(json!({"ok": context::resolve_intra_file_dependencies(path, &rows, &clamped, &spans)}));
+            }
+        }
+    }
+    let want = oracle(&calls);
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        assert_eq!(g, w, "call {i}: {} {}", calls[i].0, calls[i].1[0]);
+    }
+    let cut: BTreeSet<bool> = got
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|g| g["ok"][1] == json!(true))
+        .collect();
+    assert_eq!(cut.len(), 2, "both cut and uncut dependency sets are compared");
 }
 
 fn funcs(n: usize, tag: &str) -> String {
