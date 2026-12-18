@@ -395,12 +395,39 @@ fn registry() -> std::sync::RwLockReadGuard<'static, Vec<&'static Spec>> {
     BUILT_IN.call_once(|| {
         let list: Vec<serde_json::Value> = serde_json::from_str(include_str!("agents.json")).expect("agents.json");
         let mut r = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
-        r.extend(
-            list.iter()
-                .map(|v| &*Box::leak(Box::new(Spec::from_json(v, false).expect("built-in agent")))),
-        );
+        let home = ringo_home();
+        r.extend(list.iter().map(|v| {
+            let mut spec = Spec::from_json(v, false).expect("built-in agent");
+            spec.install = with_modelfile(&spec.install, &home);
+            &*Box::leak(Box::new(spec))
+        }));
     });
     REGISTRY.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The `ollama` agent's install hint names Ringo's own copy of the ringo-coder Modelfile: a path read from the folder
+/// the owner happens to be in would not find it. An install without that copy (a release's) is told where it is.
+fn with_modelfile(install: &str, home: &Path) -> String {
+    const AT: &str = "{ringo_coder_modelfile}";
+    if !install.contains(AT) {
+        return install.to_string();
+    }
+    let file = home.join("scripts").join("ringo_coder").join("Modelfile.ringo-coder");
+    let at = match file.is_file() {
+        true => format!("'{}'", file.display()),
+        false => "Modelfile.ringo-coder (from scripts/ringo_coder/ in Ringo's repository, \
+                  github.com/SkylerLK510/Ringo)"
+            .to_string(),
+    };
+    install.replace(AT, &at)
+}
+
+/// Whether first-run setup connects this installed agent on Enter, and `ringo doctor` probes it before the owner
+/// has set it up. The experimental local agent (`ollama`) is neither: the `ollama` program on PATH says nothing of
+/// the model it needs or of the owner wanting it. It is listed, and set up when the owner names it.
+pub fn set_up_by_default(agent: Agent) -> bool {
+    let spec = agent.spec();
+    !spec.custom && spec.adapter != Adapter::Local
 }
 
 /// An agent: a handle on its entry, cheap to copy and compare.
@@ -8337,6 +8364,39 @@ sleep 10 & wait $!"#;
         let report = s.trace_report(&[claude]);
         assert!(report.contains("Causal SHA-256 Chain: CHECK FAILED"), "{report}");
         assert!(report.contains("merkle=a\u{e9}"), "{report}");
+    }
+
+    #[test]
+    fn the_experimental_local_agent_is_set_up_only_when_named_and_its_hint_is_not_folder_relative() {
+        let ollama = Agent::from_name("ollama").unwrap();
+        assert!(!set_up_by_default(ollama));
+        for name in ["claude", "codex", "agy", "grok"] {
+            assert!(set_up_by_default(Agent::from_name(name).unwrap()), "{name}");
+        }
+        // a checkout has Ringo's own copy of the Modelfile: the hint names it whole, wherever the owner is
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let hint = with_modelfile("ollama create ringo-coder -f {ringo_coder_modelfile}", checkout);
+        let file = checkout.join("scripts/ringo_coder/Modelfile.ringo-coder");
+        assert_eq!(hint, format!("ollama create ringo-coder -f '{}'", file.display()));
+        // a release install has none: the hint says where it comes from
+        let release = with_modelfile(
+            "ollama create ringo-coder -f {ringo_coder_modelfile}",
+            Path::new("/nonexistent"),
+        );
+        assert!(
+            release.contains("scripts/ringo_coder/ in Ringo's repository"),
+            "{release}"
+        );
+        assert!(
+            !ollama.spec().install.contains("{ringo_coder_modelfile}"),
+            "{}",
+            ollama.spec().install
+        );
+        assert!(
+            !ollama.spec().install.contains(" -f scripts/"),
+            "{}",
+            ollama.spec().install
+        );
     }
 
     #[test]
