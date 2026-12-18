@@ -4992,7 +4992,7 @@ impl Session {
             view.push_str(&format!(
                 "\n  Causal SHA-256 Chain: {badge} ({} spans · merkle={} · {} uncached in / {} cached / {} out · ringo trace-audit {})",
                 audit.total_spans,
-                &audit.merkle_root[..12.min(audit.merkle_root.len())],
+                trace::head(&audit.merkle_root, 12),
                 audit.total_input_tokens,
                 audit.total_cache_read_tokens,
                 audit.total_output_tokens,
@@ -8275,6 +8275,68 @@ sleep 10 & wait $!"#;
                 .chain(&superseded)
                 .any(|r| r.contains("force-push") || r.contains("reach them"))
         );
+    }
+
+    #[test]
+    fn an_owner_model_switch_leaves_the_trace_chain_intact() {
+        let mut s = record_session();
+        let codex = Agent::from_name("codex").unwrap();
+        // the default model (no model named: the tag is the agent's name), then `/model gpt-5.5` for two turns
+        for model in [None, Some("gpt-5.5"), Some("gpt-5.5")] {
+            let id = s
+                .new_job(
+                    Kind::Agent {
+                        agent: codex,
+                        write: false,
+                    },
+                    "fix it",
+                )
+                .unwrap();
+            s.jobs[id - 1].model = model.map(str::to_string);
+            s.jobs[id - 1].status = Status::Done;
+            s.record_turn_trace(id);
+        }
+        let (audit, _) = trace::TraceChain::audit(&s.dir);
+        assert_eq!(audit.provenance_manifests, 3);
+        assert!(
+            audit.chain_intact && !audit.provenance_drift_detected,
+            "{:?}",
+            audit.drift_reasons
+        );
+        let report = s.trace_report(&[codex]);
+        assert!(report.contains("Causal SHA-256 Chain: INTACT"), "{report}");
+    }
+
+    #[test]
+    fn the_trace_view_survives_a_one_span_chain_with_a_non_ascii_hash() {
+        let s = record_session();
+        let claude = Agent::from_name("claude").unwrap();
+        let span = trace::TraceChain::open(&s.dir)
+            .record(
+                None,
+                "e1-#1",
+                0,
+                trace::SpanKind::TurnStart,
+                "claude",
+                None,
+                "x",
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let path = s.dir.join(trace::SPANS_FILE);
+        let raw = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            raw.replace(&span.span_hash, "a\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"),
+        )
+        .unwrap();
+        let report = s.trace_report(&[claude]);
+        assert!(report.contains("Causal SHA-256 Chain: CHECK FAILED"), "{report}");
+        assert!(report.contains("merkle=a\u{e9}"), "{report}");
     }
 
     #[test]

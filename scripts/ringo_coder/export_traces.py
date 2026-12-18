@@ -50,7 +50,9 @@ def check_session_trace_gate(
     spans = load_jsonl(session_dir / "spans.jsonl")
     if spans:
         adjudication_passed = 0
-        baseline_prov: dict | None = None
+        # Pinned per agent and declared model, as `ringo trace-audit` pins them: a model the owner switched to is a
+        # new runtime, not drift; the same agent and model tag with other weights, adapter or prompt is.
+        baseline_prov: dict[tuple, dict] = {}
         for sp in spans:
             kind = sp.get("kind")
             if kind == "constraint_violation":
@@ -63,13 +65,12 @@ def check_session_trace_gate(
                     adjudication_passed += 1
             prov = sp.get("provenance")
             if isinstance(prov, dict):
-                if baseline_prov is None:
-                    baseline_prov = prov
-                else:
-                    for key in ("model_tag", "model_digest", "adapter_sha256", "system_prompt_sha256"):
-                        bval, pval = baseline_prov.get(key), prov.get(key)
-                        if bval is not None and pval is not None and bval != pval:
-                            return False, f"quarantined:provenance_drift_{key}"
+                pin = (sp.get("agent"), prov.get("model_tag"))
+                base = baseline_prov.setdefault(pin, prov)
+                for key in ("model_digest", "adapter_sha256", "system_prompt_sha256"):
+                    bval, pval = base.get(key), prov.get(key)
+                    if bval is not None and pval is not None and bval != pval:
+                        return False, f"quarantined:provenance_drift_{key}"
         if require_adjudicated and adjudication_passed == 0:
             return False, "unverified:no_passed_adjudication"
     elif require_adjudicated:

@@ -872,7 +872,10 @@ impl TraceChain {
         };
         let mut expected_prev = Self::GENESIS.to_string();
         let mut seen_ids: HashSet<&str> = HashSet::new();
-        let mut baseline_prov: HashMap<&str, &RuntimeProvenance> = HashMap::new();
+        // Pinned per agent and declared model: a model the owner chose (`/model`, which starts the agent's
+        // conversation over) is a new runtime, not drift. Drift is the same agent and model tag with other weights,
+        // adapter or system prompt underneath.
+        let mut baseline_prov: HashMap<(&str, &str), &RuntimeProvenance> = HashMap::new();
         let mut atomic_by_turn: HashMap<&str, (u64, u64, u64)> = HashMap::new();
         let mut rollups_by_turn: Vec<(&str, u64, u64, u64)> = Vec::new();
 
@@ -900,14 +903,8 @@ impl TraceChain {
                 if span.kind == SpanKind::SessionManifest {
                     summary.provenance_manifests += 1;
                 }
-                if let Some(base) = baseline_prov.get(span.agent.as_str()).copied() {
-                    if base.model_tag != prov.model_tag {
-                        summary.provenance_drift_detected = true;
-                        summary.drift_reasons.push(format!(
-                            "{} ({}): model_tag {} -> {}",
-                            span.span_id, span.agent, base.model_tag, prov.model_tag
-                        ));
-                    }
+                let key = (span.agent.as_str(), prov.model_tag.as_str());
+                if let Some(base) = baseline_prov.get(&key).copied() {
                     if base.model_digest.is_some()
                         && prov.model_digest.is_some()
                         && base.model_digest != prov.model_digest
@@ -931,7 +928,7 @@ impl TraceChain {
                         ));
                     }
                 } else {
-                    baseline_prov.insert(span.agent.as_str(), prov);
+                    baseline_prov.insert(key, prov);
                 }
             }
 
@@ -1045,7 +1042,7 @@ impl TraceChain {
         out.push_str(&format!("  Hash Chain     : {chain_badge} ({} spans)\n", s.total_spans));
         out.push_str(&format!(
             "  Merkle Root    : {} · Causal DAG: {dag_badge}\n",
-            &s.merkle_root[..16.min(s.merkle_root.len())]
+            head(&s.merkle_root, 16)
         ));
         out.push_str(&format!("  Provenance     : {prov_badge}\n"));
         out.push_str(&format!(
@@ -1177,7 +1174,7 @@ impl TraceChain {
 }
 
 /// The first `n` characters of `s`: a hand-edited span may hold a short or non-ASCII hash.
-fn head(s: &str, n: usize) -> &str {
+pub(crate) fn head(s: &str, n: usize) -> &str {
     s.char_indices().nth(n).map_or(s, |(i, _)| &s[..i])
 }
 
@@ -1394,6 +1391,91 @@ mod tests {
         assert!(!bad.chain_intact);
         assert_eq!(bad.broken_at, Some(1));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A subscription turn's manifest as `Session::record_turn_trace` writes it.
+    fn subscription_manifest(chain: &mut TraceChain, uid: &str, model_tag: &str, system_prompt: &str) {
+        chain
+            .record_with_extras(
+                None,
+                uid,
+                0,
+                SpanKind::SessionManifest,
+                "codex",
+                Some(model_tag),
+                &format!("subscription manifest (codex:{model_tag})"),
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                SpanExtras {
+                    provenance: Some(RuntimeProvenance {
+                        model_tag: model_tag.into(),
+                        system_prompt_sha256: sha256_hex(system_prompt.as_bytes()),
+                        endpoint: Some("subscription:codex".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_model_the_owner_switches_to_is_a_new_pin_not_drift() {
+        let dir = std::env::temp_dir().join(format!("ringo-chain-model-switch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut chain = TraceChain::open(&dir);
+        subscription_manifest(&mut chain, "e1-#1", "codex", "subscription:codex:codex");
+        subscription_manifest(&mut chain, "e1-#2", "gpt-5.5", "subscription:codex:gpt-5.5");
+        subscription_manifest(&mut chain, "e1-#3", "codex", "subscription:codex:codex");
+        let (s, _) = TraceChain::audit(&dir);
+        assert!(s.chain_intact && !s.provenance_drift_detected, "{:?}", s.drift_reasons);
+        assert_eq!(s.provenance_manifests, 3);
+        // the same model with another system prompt underneath is still drift
+        subscription_manifest(&mut chain, "e1-#4", "gpt-5.5", "something else");
+        let (s, _) = TraceChain::audit(&dir);
+        assert!(s.provenance_drift_detected);
+        assert_eq!(s.drift_reasons.len(), 1, "{:?}", s.drift_reasons);
+        assert!(s.drift_reasons[0].contains("system_prompt_sha256 changed"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_audit_report_survives_a_one_span_chain_with_a_non_ascii_hash() {
+        let dir = std::env::temp_dir().join(format!("ringo-chain-non-ascii-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let span = TraceChain::open(&dir)
+            .record(
+                None,
+                "e1-#1",
+                0,
+                SpanKind::TurnStart,
+                "claude",
+                None,
+                "x",
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let path = dir.join(SPANS_FILE);
+        let raw = fs::read_to_string(&path).unwrap();
+        // with one span the Merkle root is that span's hash verbatim
+        fs::write(
+            &path,
+            raw.replace(&span.span_hash, "a\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"),
+        )
+        .unwrap();
+        let report = TraceChain::format_audit_report(&dir);
+        assert!(report.contains("BROKEN"), "{report}");
+        assert!(report.contains("Merkle Root    : a\u{e9}\u{e9}"), "{report}");
         let _ = fs::remove_dir_all(&dir);
     }
 
