@@ -10302,6 +10302,14 @@ sleep 10 & wait $!"#;
         let v = s.adaptive_preview(codex).unwrap();
         assert_eq!(v.action, context_policy::Action::Resume, "{}", v.reason);
         assert!(v.reason.contains("open edit transaction"), "{}", v.reason);
+        // switched on, a cold cache (two hours away) still keeps the priced fresh start
+        if let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(2 * 3600)) {
+            s.jobs[id - 1].started = long_ago;
+            s.jobs[id - 1].elapsed = Some(Duration::from_secs(1));
+            let v = s.adaptive_preview(codex).unwrap();
+            assert_eq!(v.action, context_policy::Action::Fresh, "{}", v.reason);
+            assert!(!v.reason.contains("open edit transaction"), "{}", v.reason);
+        }
     }
 
     #[test]
