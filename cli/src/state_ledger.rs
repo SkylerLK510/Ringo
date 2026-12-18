@@ -668,7 +668,7 @@ fn git_blob_sha(repo: &Path, rel_or_abs: &str) -> Option<String> {
     (!sha.is_empty()).then_some(sha)
 }
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
