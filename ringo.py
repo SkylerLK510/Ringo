@@ -101,6 +101,9 @@ def main(argv=None):
         signal.signal(signal.SIGTERM, stopped)
     if argv[:1] == ['wait']:
         return wait(argv[1:])
+    if argv[:1] == ['login']:
+        import siwc
+        return siwc.login_cli(argv[1:])
     if argv[:1] == ['check']:
         import check
         return check.main(argv[1:])
