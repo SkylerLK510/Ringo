@@ -305,6 +305,13 @@ pub fn orchestrate_task_turn_with_projection(
                     if full_resp.get("ok").and_then(Value::as_bool) == Some(true)
                         && let Some(full_res) = full_resp.get("result")
                     {
+                        telemetry.executed_operations.push("select_read(task_read_full)".into());
+                        // Keep the validator and the projection from the same read, so a cached pair never mixes
+                        // two snapshots; the extra read shows in executed_operations.
+                        if let Some(v) = full_res.get("validator").and_then(Value::as_str) {
+                            updated_validator = Some(v.to_string());
+                            telemetry.validator_digest = Some(v.to_string());
+                        }
                         updated_projection = Some(full_res.clone());
                         candidates = collect_ranked_candidates(
                             full_res,

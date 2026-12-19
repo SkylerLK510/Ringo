@@ -633,7 +633,10 @@ def _changed_windows_resolved(path, rows, points, width, include_deps=False):
 LOCAL_BINDING = re.compile(rf'^\s*(?:(?:let(?:\s+mut)?|var|const)\s+)?({IDENT})\s*(?::[^=]*)?=(?!=|>)')
 
 
-_LITERAL_OR_COMMENT = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|#.*|//.*""")
+# Triple-quoted strings come first, and one left open runs to the end of the row: otherwise `HELP = """Usage (see`
+# leaves an open bracket behind and the signature scan swallows the whole string as a definition.
+_LITERAL_OR_COMMENT = re.compile("'''.*?'''|\"\"\".*?\"\"\"|'''.*|\"\"\".*|"
+                                 r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|#.*|//.*""")
 
 
 def _strip_literals_and_comments(row, python):
@@ -643,6 +646,19 @@ def _strip_literals_and_comments(row, python):
 def _sig_delta(row, python):
     code = _strip_literals_and_comments(row, python)
     return (code.count('(') + code.count('[')) - (code.count(')') + code.count(']'))
+
+
+def _semi_outside_brackets(code, depth):
+    """Whether `code` has a `;` outside () and [] when it starts `depth` brackets deep: `key: [u8; 32],` is still
+    a signature, `fn f(x: u8);` ends one."""
+    for ch in code:
+        if ch in '([':
+            depth += 1
+        elif ch in ')]':
+            depth = max(0, depth - 1)
+        elif ch == ';' and depth == 0:
+            return True
+    return False
 
 
 def _binding_continues(row, python):
@@ -708,7 +724,7 @@ def _definition_span(rows, line_no, python, max_lines=DEP_EXPAND_MAX_LINES):
                     break
             if depth > 0:
                 truncated = True
-    elif line_no < limit and ';' not in row:
+    elif line_no < limit and not _semi_outside_brackets(_strip_literals_and_comments(row, False), 0):
         sig_depth = max(0, _sig_delta(row, False))
         prev_code = _strip_literals_and_comments(row, False).rstrip()
         in_sig = sig_depth > 0 or prev_code.endswith((',', '->', 'where'))
@@ -734,7 +750,7 @@ def _definition_span(rows, line_no, python, max_lines=DEP_EXPAND_MAX_LINES):
             if '{' in r_code:
                 open_line = k
                 break
-            if ';' in r_code:
+            if _semi_outside_brackets(r_code, sig_depth):
                 semi_line = k
                 break
             sig_depth = max(0, sig_depth + _sig_delta(r, False))

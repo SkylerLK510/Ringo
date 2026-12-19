@@ -146,11 +146,13 @@ pub(crate) fn read_usage_rows(path: &Path) -> Arc<(Vec<serde_json::Value>, usize
         Ok(file) => file,
         Err(_) => return Arc::new((Vec::new(), 0)),
     };
+    // Stamp the cache with the metadata from before the read: a rewrite that lands during the read then leaves a
+    // newer mtime than the cached one and forces a re-read, instead of a cache hit on stale rows.
+    let meta = file.metadata().ok().or(meta);
     let mut bytes = Vec::new();
     if file.read_to_end(&mut bytes).is_err() {
         return Arc::new((Vec::new(), 0));
     }
-    let meta = file.metadata().ok().or(meta);
     let (mtime, file_id) = match &meta {
         Some(m) => (m.modified().ok(), file_identity(m)),
         None => (None, None),
@@ -563,12 +565,15 @@ mod tests {
 
         // Revoke read permission so metadata() still succeeds while open()/read() fails.
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
-        let unreadable = fs::File::open(&path).is_err();
-        if unreadable {
-            let r1 = read_usage_rows(&path);
-            assert!(r1.0.is_empty());
-            assert_eq!(r1.1, 0);
+        if fs::File::open(&path).is_ok() {
+            // Root ignores the mode, so this run cannot make the read fail; the check below would prove nothing.
+            eprintln!("skipped: the file stays readable to this user (running as root?)");
+            let _ = fs::remove_dir_all(&dir);
+            return;
         }
+        let r1 = read_usage_rows(&path);
+        assert!(r1.0.is_empty());
+        assert_eq!(r1.1, 0);
 
         // Restore read permission without changing file contents, length, or mtime.
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();

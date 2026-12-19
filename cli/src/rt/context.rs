@@ -1699,7 +1699,11 @@ static LOCAL_BINDING: LazyLock<Fancy> = LazyLock::new(|| {
 
 fn strip_literals_and_comments(row: &str, python: bool) -> String {
     static LITERAL_OR_COMMENT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|#.*|//.*"#).expect("valid literal pattern"));
+        // Triple-quoted strings first, and one left open runs to the end of the row (mirrors context.py).
+        LazyLock::new(|| {
+            Regex::new(r#"'''.*?'''|""".*?"""|'''.*|""".*|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|#.*|//.*"#)
+                .expect("valid literal pattern")
+        });
     LITERAL_OR_COMMENT
         .replace_all(row, |m: &regex::Captures<'_>| {
             if m[0].starts_with(if python { "//" } else { "#" }) {
@@ -1716,6 +1720,20 @@ fn sig_delta(row: &str, python: bool) -> i64 {
     let opens = code.bytes().filter(|&b| b == b'(' || b == b'[').count() as i64;
     let closes = code.bytes().filter(|&b| b == b')' || b == b']').count() as i64;
     opens - closes
+}
+
+/// Whether `code` has a `;` outside () and [] when it starts `depth` brackets deep: `key: [u8; 32],` is still a
+/// signature, `fn f(x: u8);` ends one (mirrors context.py `_semi_outside_brackets`).
+fn semi_outside_brackets(code: &str, mut depth: i64) -> bool {
+    for ch in code.chars() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = (depth - 1).max(0),
+            ';' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn binding_continues(row: &str, python: bool) -> bool {
@@ -1811,7 +1829,7 @@ fn definition_span(rows: &[String], line_no: i64, python: bool, max_lines: i64) 
             }
         }
         end
-    } else if line_no < limit && !row.contains(';') {
+    } else if line_no < limit && !semi_outside_brackets(&strip_literals_and_comments(row, false), 0) {
         let mut sig_depth = sig_delta(row, false).max(0);
         let prev_code = strip_literals_and_comments(row, false);
         let prev_trim = prev_code.trim_end();
@@ -1845,7 +1863,7 @@ fn definition_span(rows: &[String], line_no: i64, python: bool, max_lines: i64) 
                 open_line = Some(k);
                 break;
             }
-            if r_code.contains(';') {
+            if semi_outside_brackets(&r_code, sig_depth) {
                 semi_line = Some(k);
                 break;
             }
@@ -2905,6 +2923,37 @@ mod compact_binding_tests {
         let (body, spans, cut) = changed_windows_resolved("price.py", &rows, &points, 5, true);
         assert!(cut && body.contains("rate = ("));
         assert!(!spans.contains(&"1-200".to_string()), "{spans:?}");
+    }
+
+    #[test]
+    fn definition_span_ignores_brackets_in_triple_quoted_strings_and_array_types() {
+        let mut help_rows = vec![r#"HELP = """Usage (see docs"#.to_string()];
+        help_rows.extend((0..200).map(|i| format!("line {i} (x")));
+        help_rows.push(r#"""""#.to_string());
+        assert_eq!(
+            definition_span(&help_rows, 1, true, DEP_EXPAND_MAX_LINES),
+            ((1, 1), false)
+        );
+        assert_eq!(strip_literals_and_comments("x = '''a(b''' + f(", true), "x =  + f(");
+        let rs_rows: Vec<String> = [
+            "pub fn new(",
+            "    key: [u8; 32],",
+            "    n: usize,",
+            ") -> Self {",
+            "    Self { key, n }",
+            "}",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            definition_span(&rs_rows, 1, false, DEP_EXPAND_MAX_LINES),
+            ((1, 6), false)
+        );
+        let decl_rows: Vec<String> = ["fn f(a: u8,", "   b: u8);", "fn g() {}"].map(String::from).to_vec();
+        assert_eq!(
+            definition_span(&decl_rows, 1, false, DEP_EXPAND_MAX_LINES),
+            ((1, 2), false)
+        );
     }
 
     #[test]
