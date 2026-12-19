@@ -45,6 +45,15 @@ pub(crate) fn git_path_text(path: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Borrowed(path)
 }
 
+/// A path given to git as `--git-dir` or `--work-tree`. On Windows the store and the folder come from `resolved`, which
+/// gives verbatim (`\\?\`) paths, and Git for Windows takes `--git-dir \\?\C:\...` for "not a git repository".
+fn git_path_arg(path: &Path) -> std::ffi::OsString {
+    match path.to_str() {
+        Some(text) if cfg!(windows) => git_path_text(text).into_owned().into(),
+        _ => path.as_os_str().to_owned(),
+    }
+}
+
 /// The git command's stdout exactly as written (a patch must stay byte-for-byte intact).
 pub(crate) fn run_git(mut cmd: Command, args: &[&str]) -> Result<Vec<u8>, String> {
     for (index, arg) in args.iter().enumerate() {
@@ -294,9 +303,9 @@ impl SnapshotStore for BareUndoSnapshotStore {
     fn git_command(&self) -> Command {
         let mut cmd = Command::new("git");
         cmd.arg("--git-dir")
-            .arg(&self.store)
+            .arg(git_path_arg(&self.store))
             .arg("--work-tree")
-            .arg(&self.repo)
+            .arg(git_path_arg(&self.repo))
             .current_dir(&self.repo);
         cmd
     }
