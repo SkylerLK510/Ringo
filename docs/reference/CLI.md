@@ -326,7 +326,7 @@ run finishes and prints it, so an agent can wait with one command instead of pol
 | `codex` | Codex CLI with its shell, and with your configured authentication |
 | `codex-search` | `codex-chatgpt` with live web search, used by `research` |
 | `codex:<command>` | Your own Codex command line, which must pass `--json`. It may use web search only if it passes `--search` |
-| `openai-plan` | Sign in with ChatGPT (OAuth PKCE via `ringo login openai`) calling OpenAI's Responses API (`store: false`, `stream: true`) for `--reviewer openai-plan` |
+| `openai-plan` | Sign in with ChatGPT (OAuth PKCE via `ringo login openai`) calling OpenAI's Responses API (`store: false`, `stream: true`) for `--reviewer openai-plan`. The model is `gpt-5` unless `openai-plan:MODEL` or `RINGO_OPENAI_PLAN_MODEL` names one your ChatGPT plan offers. A second ChatGPT account needs `ringo login openai --new-client` |
 | `ollama:MODEL` | A local Ollama model |
 
 Commands that read stdin also work as backends.

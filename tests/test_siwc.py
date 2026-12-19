@@ -1,4 +1,5 @@
 """Offline unit tests for Sign in with ChatGPT (SIWC) OAuth and openai-plan Responses API backend."""
+import hashlib
 import io
 import json
 import os
@@ -35,10 +36,41 @@ class _FakeResponse:
         return False
 
 
-def _fake_id_token(claims: dict, header: dict | None = None) -> str:
-    h = siwc._b64url(json.dumps(header or {'alg': 'RS256', 'typ': 'JWT'}).encode('utf-8'))
+# A throwaway 2048-bit RSA test key: ID tokens in these tests are really RS256-signed, so the signature check runs.
+_TEST_N = int(
+    'b41d0aaa278a3db0385473fc6c89012c0b5f9308884b6526754e401f5bfabe57e9a6554264f1e472e03bb001ec4471b7e5a86ab0bcb443e99646ed5ba3ec3ea6e31d8190382fb3d7447b869b60405e811d77e7f010a32b3e7aab03b91d5b98cd55ddd21af9c898aa9b36d668f613ca9f93c89040b6d1b6375bc6631d470c9bb78476c873876d6783e378b5a6f1378b46371839c8108a4639115d6e3a644b08477bf147110186da8bfb6f0adef3149746df56a9526eaa6c02fc6e90fa4cd23519f80b42cb83cff521955bf7961687ce1f6484d9b8eaf1dd1e2cc7a5e07d71b655efed156efaf07327befe3e5ac6bc680a02aafa51c932739c6ec90e0b9ce86997', 16)
+_TEST_D = int(
+    '3276047be17208906b67b5cb1db9509bbf5ffa78a47ec30b0048790c901f72de7c767e628897809272a22650939a25660930a31b7af2e227fa534ac2a6ed542c3b6b13d68cf74862622c5d6d008d682cb24ddaac566cf07ba3b06fed97fd0695589e39f416d10d7c96d9c93e44db0ca4a2a9c948682fdee6298f2e4b909146baaca03d590de88631f163e7f38da50c198b291ee23b6056dc99d792cfc1fa6a7178a3c5cb13aec004a7ff7cf1e9c77c658a49bda4771ae8a9a56af7e73b9daab82464e8e41ff7af5a8a16a677640afbc87e843483771b6e7a235938651944bb9132a8277cbec2085f2a1207f67b0ebec430aa51e056bfa3983d846c0e3f3bc6d1', 16)
+_TEST_KID = 'test-kid'
+
+
+def _int_b64url(value: int) -> str:
+    return siwc._b64url(value.to_bytes((value.bit_length() + 7) // 8, 'big'))
+
+
+TEST_JWKS = [{'kty': 'RSA', 'kid': _TEST_KID, 'use': 'sig', 'alg': 'RS256',
+              'n': _int_b64url(_TEST_N), 'e': _int_b64url(65537)}]
+
+
+def _fake_id_token(claims: dict, header: dict | None = None, *, sign: bool = True) -> str:
+    h = siwc._b64url(json.dumps(header or {'alg': 'RS256', 'typ': 'JWT', 'kid': _TEST_KID}).encode('utf-8'))
     p = siwc._b64url(json.dumps(claims).encode('utf-8'))
-    return f'{h}.{p}.fakesig'
+    if not sign:
+        return f'{h}.{p}.' + siwc._b64url(b'forged' * 43)
+    size = (_TEST_N.bit_length() + 7) // 8
+    tail = siwc._SHA256_DIGEST_INFO + hashlib.sha256(f'{h}.{p}'.encode('ascii')).digest()
+    em = b'\x00\x01' + b'\xff' * (size - len(tail) - 3) + b'\x00' + tail
+    sig = pow(int.from_bytes(em, 'big'), _TEST_D, _TEST_N).to_bytes(size, 'big')
+    return f'{h}.{p}.{siwc._b64url(sig)}'
+
+
+def _jwks_or(response_for_token_url):
+    """An opener that serves TEST_JWKS at JWKS_URL and defers every other request."""
+    def opener(req, timeout=30):
+        if req.full_url == siwc.JWKS_URL:
+            return _FakeResponse(json.dumps({'keys': TEST_JWKS}).encode('utf-8'))
+        return response_for_token_url(req, timeout)
+    return opener
 
 
 class SiwcOAuthTest(unittest.TestCase):
@@ -85,6 +117,23 @@ class SiwcOAuthTest(unittest.TestCase):
             siwc.parse_callback_query('code=a&code=b&state=s1&client_id=oaiapp_123', 's1')
         with self.assertRaises(siwc.SiwcError):
             siwc.parse_callback_query('code=abc&state=s1', 's1')
+        # Reauthorization: the saved registration is used, and a different one in the callback is refused.
+        self.assertEqual(siwc.parse_callback_query('code=abc&state=s1', 's1', fallback_client_id='oaiapp_saved'),
+                         ('abc', 'oaiapp_saved'))
+        self.assertEqual(siwc.parse_callback_query('code=abc&state=s1&client_id=oaiapp_saved', 's1',
+                                                   fallback_client_id='oaiapp_saved'), ('abc', 'oaiapp_saved'))
+        with self.assertRaises(siwc.SiwcError) as ctx:
+            siwc.parse_callback_query('code=abc&state=s1&client_id=oaiapp_other', 's1', fallback_client_id='oaiapp_saved')
+        self.assertIn('different client_id', str(ctx.exception))
+
+    def test_reauthorization_url_uses_issued_client_id_and_omits_agent_name_hint(self):
+        common = dict(port=43210, host_id='urn:x', code_challenge='c', state='s', nonce='n')
+        first = urllib.parse.parse_qs(urllib.parse.urlsplit(siwc.build_authorize_url(**common)).query)
+        self.assertEqual((first['client_id'], first['agent_name_hint']), (['dynamic_agent_client'], ['Ringo']))
+        again = urllib.parse.parse_qs(urllib.parse.urlsplit(
+            siwc.build_authorize_url(**common, client_id='oaiapp_saved')).query)
+        self.assertEqual(again['client_id'], ['oaiapp_saved'])
+        self.assertNotIn('agent_name_hint', again)
 
     def test_exchange_preserves_existing_client_id_on_failure_and_validates_id_token(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -126,7 +175,7 @@ class SiwcOAuthTest(unittest.TestCase):
                 redirect_uri=siwc.loopback_redirect_uri(43210),
                 expected_nonce='nonce-abc',
                 state_dir=tmp,
-                opener=fake_opener,
+                opener=_jwks_or(fake_opener),
             )
             self.assertEqual(seen_before_exchange['pending_client_id'], 'oaiapp_issued_1')
             self.assertEqual(seen_before_exchange['client_id'], 'oaiapp_existing')
@@ -141,19 +190,28 @@ class SiwcOAuthTest(unittest.TestCase):
 
     def test_id_token_validation_rejects_bad_nonce_issuer_aud_expiry_and_sub_switch(self):
         base = {'iss': siwc.ISSUER, 'aud': 'cid1', 'exp': 9999999999, 'sub': 'u1', 'nonce': 'n1'}
-        siwc.validate_id_token(_fake_id_token(base), client_id='cid1', expected_nonce='n1', expected_sub='u1')
+        siwc.validate_id_token(_fake_id_token(base), client_id='cid1', jwks=TEST_JWKS, expected_nonce='n1', expected_sub='u1')
         with self.assertRaises(siwc.SiwcError):
-            siwc.validate_id_token(_fake_id_token(base), client_id='cid1', expected_nonce='wrong')
+            siwc.validate_id_token(_fake_id_token(base), client_id='cid1', jwks=TEST_JWKS, expected_nonce='wrong')
         with self.assertRaises(siwc.SiwcError):
-            siwc.validate_id_token(_fake_id_token({**base, 'iss': 'https://evil.example'}), client_id='cid1')
+            siwc.validate_id_token(_fake_id_token({**base, 'iss': 'https://evil.example'}), client_id='cid1', jwks=TEST_JWKS)
         with self.assertRaises(siwc.SiwcError):
-            siwc.validate_id_token(_fake_id_token({**base, 'aud': 'other'}), client_id='cid1')
+            siwc.validate_id_token(_fake_id_token({**base, 'aud': 'other'}), client_id='cid1', jwks=TEST_JWKS)
         with self.assertRaises(siwc.SiwcError):
-            siwc.validate_id_token(_fake_id_token({**base, 'exp': 100}), client_id='cid1', now=1000)
+            siwc.validate_id_token(_fake_id_token({**base, 'exp': 100}), client_id='cid1', jwks=TEST_JWKS, now=1000)
         with self.assertRaises(siwc.SiwcError):
-            siwc.validate_id_token(_fake_id_token(base), client_id='cid1', expected_sub='u2')
+            siwc.validate_id_token(_fake_id_token(base), client_id='cid1', jwks=TEST_JWKS, expected_sub='u2')
         with self.assertRaises(siwc.SiwcError):
-            siwc.validate_id_token(_fake_id_token(base, header={'alg': 'none'}), client_id='cid1')
+            siwc.validate_id_token(_fake_id_token(base, header={'alg': 'none'}), client_id='cid1', jwks=TEST_JWKS)
+        for forged in (_fake_id_token(base, sign=False),
+                       _fake_id_token(base, header={'alg': 'HS256', 'kid': _TEST_KID}),
+                       _fake_id_token(base, header={'alg': 'RS256', 'kid': 'unknown-kid'})):
+            with self.assertRaises(siwc.SiwcError):
+                siwc.validate_id_token(forged, client_id='cid1', jwks=TEST_JWKS, expected_nonce='n1')
+        tampered = _fake_id_token(base).split('.')
+        tampered[1] = siwc._b64url(json.dumps({**base, 'sub': 'attacker'}).encode('utf-8'))
+        with self.assertRaises(siwc.SiwcError):
+            siwc.validate_id_token('.'.join(tampered), client_id='cid1', jwks=TEST_JWKS)
 
     def test_refresh_omits_scope_passes_resource_and_rotates_refresh_token(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -176,7 +234,7 @@ class SiwcOAuthTest(unittest.TestCase):
                 'sharing': True,
                 'sub': 'user_1',
             }
-            new_rec = siwc.refresh_tokens(old, state_dir=tmp, opener=fake_opener)
+            new_rec = siwc.refresh_tokens(old, state_dir=tmp, opener=_jwks_or(fake_opener))
             self.assertNotIn('scope', captured['body'])
             self.assertEqual(captured['body']['resource'], [siwc.RESOURCE])
             self.assertEqual(captured['body']['client_id'], ['oaiapp_issued_1'])
