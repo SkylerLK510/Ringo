@@ -419,7 +419,19 @@ impl Parser {
                     rule,
                 }));
             }
-            _ => {}
+            (
+                "system",
+                "hook_started" | "hook_progress" | "hook_response" | "task_notification" | "status" | "thinking_tokens",
+            ) => {}
+            ("stream_event", _) => {}
+            (ty, sub) => {
+                let raw = if sub.is_empty() {
+                    ty.to_string()
+                } else {
+                    format!("{ty}:{sub}")
+                };
+                notes.push(Note::UnknownEvent(super::sanitize_event_type(&raw)));
+            }
         }
         notes
     }

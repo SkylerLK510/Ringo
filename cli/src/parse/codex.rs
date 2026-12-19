@@ -411,6 +411,31 @@ impl Parser {
                     .unwrap_or("");
                 notes.push(Note::Log(format!("warning: {}", short(text, 200))));
             }
+            (
+                "thread/started"
+                | "turn/started"
+                | "turn/diff/updated"
+                | "item/commandExecution/outputDelta"
+                | "item/fileChange/outputDelta"
+                | "item/mcpToolCall/progress"
+                | "item/reasoning/textDelta"
+                | "item/reasoning/summaryPartAdded"
+                | "account/updated"
+                | "codex/event/exec_command_output_delta",
+                _,
+            ) => {}
+            (
+                "item/started" | "item/completed",
+                "userMessage" | "enteredReviewMode" | "exitedReviewMode" | "agentMessage" | "collabAgentToolCall",
+            ) => {}
+            (other, item_ty) if !other.is_empty() => {
+                let raw = if item_ty.is_empty() {
+                    other.to_string()
+                } else {
+                    format!("{other}:{item_ty}")
+                };
+                notes.push(Note::UnknownEvent(super::sanitize_event_type(&raw)));
+            }
             _ => {}
         }
         notes

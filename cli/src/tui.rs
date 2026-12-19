@@ -4330,8 +4330,9 @@ impl App {
                     ));
                 }
                 let (agents, repo, git) = (self.agents.clone(), self.s.repo.clone(), self.s.git);
+                let unknown_events = self.s.trace.unknown_event_summary();
                 self.doctor_job = Some(std::thread::spawn(move || {
-                    crate::doctor::shell_report(&agents, &repo, git)
+                    crate::doctor::shell_report(&agents, &repo, git, &unknown_events)
                 }));
                 Some("  checking subscriptions, billing hygiene, and environment...".into())
             }
@@ -11363,6 +11364,8 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             steps_failed: 0,
             tokens: 4_200,
             compacted_by_provider: false,
+            unknown_events: 0,
+            first_unknown_event: None,
         };
         let sdir = s.dir.clone();
         s.trace.record_turn(trace_turn.clone(), &sdir).unwrap();

@@ -15,7 +15,7 @@ mod types;
 
 pub use types::{
     FAILED, Note, Permission, RESUME_GONE, STARTED, STEER_ID, StepKind, StepMeta, StepStatus, Style, Thought, Tokens,
-    UNFINISHED,
+    UNFINISHED, sanitize_event_type,
 };
 
 use crate::limits::{self, Clock, Limit};

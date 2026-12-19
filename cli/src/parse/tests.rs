@@ -2108,3 +2108,50 @@ fn completed_reasoning_replaces_a_blank_stream_even_after_the_cap() {
     let (_, notes) = run_at(Style::Codex, &[(0, start), (1, &delta), (2, completed)]);
     assert_eq!(thoughts(&notes)[0].summary, "Planning the fix");
 }
+
+#[test]
+fn unknown_vendor_events_emit_sanitized_type_without_leaking_payload() {
+    let mut claude = Parser::new(Style::Claude);
+    let notes = claude
+        .line(r#"{"type":"future_event! secret payload","subtype":"v2?token=sk-123","content":"SENSITIVE_BODY"}"#);
+    assert_eq!(
+        notes,
+        vec![Note::UnknownEvent(
+            "future_eventsecretpayload:v2token=sk-123".replace('=', "")
+        )]
+    );
+    // Verify sanitizer enforces ^[a-zA-Z0-9._:/-]{1,64}$ and never passes whitespace or payload
+    let sanitized = super::sanitize_event_type("weird event!@#\n\t with spaces / extra:v1.2-beta_3");
+    assert!(!sanitized.contains(' '));
+    assert!(sanitized.len() <= 64);
+    assert!(
+        sanitized
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+    );
+    assert_eq!(super::sanitize_event_type("   !!!   "), "unknown");
+
+    let mut codex = Parser::new(Style::Codex);
+    let codex_notes = codex.line(r#"{"method":"future/experimental_notice","params":{"secret":"do_not_log"}}"#);
+    assert_eq!(
+        codex_notes,
+        vec![Note::UnknownEvent("future/experimental_notice".into())]
+    );
+
+    let mut agy = Parser::new(Style::Agy);
+    let agy_notes = agy.line(r#"{"event":"plugin_lifecycle","payload":{"secret":"do_not_log"}}"#);
+    assert_eq!(agy_notes, vec![Note::UnknownEvent("plugin_lifecycle".into())]);
+}
+
+#[test]
+fn claude_2_1_353_result_with_earlier_results_parses_cleanly() {
+    let mut p = Parser::new(Style::Claude);
+    let init = r#"{"type":"system","subtype":"init","session_id":"s-353","claude_code_version":"2.1.353","model":"claude-sonnet-4-6","apiKeySource":"none"}"#;
+    let res = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","earlier_results":[{"result":"step1"}],"usage":{"input_tokens":10,"output_tokens":5}}"#;
+    let n1 = p.line(init);
+    assert!(n1.contains(&Note::CliVersion("2.1.353".into())));
+    let n2 = p.line(res);
+    assert!(!n2.iter().any(|n| matches!(n, Note::UnknownEvent(_))));
+    assert!(p.finish().is_ok());
+    assert_eq!(p.reply(), "done");
+}

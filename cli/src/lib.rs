@@ -1003,6 +1003,10 @@ pub struct Job {
     record_bytes: Option<(u64, Option<u64>)>,
     /// How many times the provider compacted this turn's root conversation in place (`Note::Compacted`).
     pub compactions: u32,
+    /// Count of unrecognized vendor stream event types observed in this turn (`Note::UnknownEvent`).
+    pub unknown_events: u32,
+    /// First sanitized unrecognized event type observed in this turn (never event content).
+    pub first_unknown_event: Option<String>,
     /// Whether the provider may compact this turn under the policy it started with.
     native_compaction_expected: bool,
     /// Exact byte accounting of assembled text (`Assembly::report`), including a failed admission: the usage row's `assembly`.
@@ -3311,6 +3315,8 @@ impl Session {
             retry_fresh: false,
             retry: Arc::default(),
             compactions: 0,
+            unknown_events: 0,
+            first_unknown_event: None,
             native_compaction_expected: self.context_mode == context_policy::Mode::Off
                 || self.compaction_window.is_some()
                 || title.trim() == "/compact",
@@ -4978,6 +4984,8 @@ impl Session {
             steps_failed,
             tokens: job.tokens_so_far(),
             compacted_by_provider,
+            unknown_events: job.unknown_events,
+            first_unknown_event: job.first_unknown_event.clone(),
         };
         let turn_saved = self.trace.record_turn(trace_entry.clone(), &self.dir);
         // Emit unified Traceability v2 SHA-256 spans for all subscription-backed adapters
@@ -5806,6 +5814,12 @@ impl Session {
                             job.resume_lost = true;
                         }
                         Note::Compacted => job.compactions += 1,
+                        Note::UnknownEvent(kind) => {
+                            job.unknown_events = job.unknown_events.saturating_add(1);
+                            if job.first_unknown_event.is_none() {
+                                job.first_unknown_event = Some(kind);
+                            }
+                        }
                         Note::Permission(_) | Note::Unserved(_) => {} // handled above
                     }
                     if (acted || used || compacted)
@@ -10292,6 +10306,8 @@ sleep 10 & wait $!"#;
                         steps_failed: usize::from(i == 2),
                         tokens: 5_000,
                         compacted_by_provider: false,
+                        unknown_events: 0,
+                        first_unknown_event: None,
                     },
                     &sdir,
                 )

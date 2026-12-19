@@ -137,7 +137,9 @@ impl Parser {
                     None => self.fail(format!("agy: {}", short(&e.to_string(), 200))),
                 };
             }
-            _ => {}
+            other => {
+                notes.push(Note::UnknownEvent(super::sanitize_event_type(other)));
+            }
         }
         notes
     }

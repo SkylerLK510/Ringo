@@ -332,7 +332,12 @@ fn compatibility_line(check: &SubscriptionCheck) -> String {
 }
 
 /// Concise multi-line report for `/doctor` and `/status` inside the TUI shell (zero model calls).
-pub fn shell_report(configured: &[Agent], repo: &Path, git: bool) -> String {
+pub fn shell_report(
+    configured: &[Agent],
+    repo: &Path,
+    git: bool,
+    unknown_events: &[(String, u32, Option<String>)],
+) -> String {
     let checks = probe_subscriptions(configured, false);
     let (home, source) = ringo_cli::runtime_home();
     let env_keys: Vec<String> = std::env::vars_os()
@@ -380,6 +385,21 @@ pub fn shell_report(configured: &[Agent], repo: &Path, git: bool) -> String {
         out.push(format!(
             "  Billing   ✓ subscription-only (Ringo strips {} from agent turns)",
             overrides.join(", ")
+        ));
+    }
+    if unknown_events.is_empty() {
+        out.push("  Canary    ✓ 0 unknown vendor events in this session".into());
+    } else {
+        let parts: Vec<String> = unknown_events
+            .iter()
+            .map(|(agent, count, first)| match first {
+                Some(kind) => format!("{agent}: {count} (first: {kind})"),
+                None => format!("{agent}: {count}"),
+            })
+            .collect();
+        out.push(format!(
+            "  Canary    ⚠ unknown vendor stream events — {}",
+            parts.join(", ")
         ));
     }
     out.push("  Subscriptions:".into());

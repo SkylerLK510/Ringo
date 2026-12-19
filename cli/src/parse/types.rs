@@ -233,6 +233,20 @@ pub enum Note {
     /// The provider finished compacting the root conversation in place (Claude's `compact_boundary` with no parent
     /// tool use; Codex's completed `contextCompaction` item on this turn's own thread).
     Compacted,
+    /// An unrecognized vendor stream event type/method. Carries only a sanitized identifier
+    /// (`^[a-zA-Z0-9._:/-]{1,64}$`), never event content or payloads.
+    UnknownEvent(String),
+}
+
+/// Sanitizes an unrecognized vendor event type or method name so only safe identifier characters
+/// (`^[a-zA-Z0-9._:/-]{1,64}$`) ever reach trace logs or `/doctor`. Never includes event payloads.
+pub fn sanitize_event_type(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() { "unknown".into() } else { cleaned }
 }
 
 /// A stretch of reasoning, as its agent shows it: how long it took, about how many tokens it spent (0: not told), and
