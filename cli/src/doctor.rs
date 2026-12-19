@@ -411,17 +411,226 @@ Inspect connected subscriptions, subscription-only billing hygiene, Python/git r
 
 Options:
   --limits      Also query live subscription plan windows (no model calls)
+  --compliance  Report factual vendor invocation, credential mechanisms, pooling checks, and policy doc links
   --json        Emit machine-readable JSON on stdout
   -h, --help    Show this help message
 ";
 
+/// Factual access & credential summary for one agent (no legal verdicts; links to vendor docs).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ComplianceEntry {
+    pub agent: String,
+    pub vendor: String,
+    pub configured: bool,
+    pub installed: bool,
+    pub invocation_mode: String,
+    pub credential_mechanism: String,
+    pub stripped_env_vars: Vec<String>,
+    pub official_docs: Vec<String>,
+}
+
+/// Factual summary for one Ringo runtime surface.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ComplianceSurface {
+    pub surface: String,
+    pub entry_point: String,
+    pub credential_handling: String,
+}
+
+/// Factual compliance & hygiene snapshot emitted by `ringo doctor --compliance`.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ComplianceReport {
+    pub entries: Vec<ComplianceEntry>,
+    pub runtime_surfaces: Vec<ComplianceSurface>,
+    pub same_vendor_pooling_warnings: Vec<String>,
+    pub undocumented_usage_endpoints_used: bool,
+    pub usage_probes: Vec<String>,
+    pub billing_stripped_env_vars: Vec<String>,
+    pub reference_doc: String,
+}
+
+fn runtime_surfaces() -> Vec<ComplianceSurface> {
+    vec![
+        ComplianceSurface {
+            surface: "ask_agent".into(),
+            entry_point: "ringo ask-server".into(),
+            credential_handling: "read-only MCP peer ask; invokes peer official CLI subprocess with API keys stripped".into(),
+        },
+        ComplianceSurface {
+            surface: "gateway".into(),
+            entry_point: "ringo tools [--mcp]".into(),
+            credential_handling: "local read-only task/evidence JSON-RPC; zero vendor calls or credentials".into(),
+        },
+        ComplianceSurface {
+            surface: "review_pipeline".into(),
+            entry_point: "ringo review|design|work|check".into(),
+            credential_handling: "cross-vendor CLI subprocesses via native/Python harness; API keys stripped".into(),
+        },
+        ComplianceSurface {
+            surface: "eval_harness".into(),
+            entry_point: "src/turnrun_native.py / src/turnrun_codex.py".into(),
+            credential_handling: "containerized eval broker; Claude accepts ANTHROPIC_API_KEY or 0600 OAuth token and records payer; Codex copies user auth.json into disposable container /tmp".into(),
+        },
+        ComplianceSurface {
+            surface: "local_worker".into(),
+            entry_point: "ringo local-worker".into(),
+            credential_handling: "local HTTP to user-run Ollama server (127.0.0.1); no vendor account or billing".into(),
+        },
+    ]
+}
+
+fn vendor_docs_for(agent_name: &str) -> (&'static str, &'static str, Vec<String>) {
+    match agent_name {
+        "claude" => (
+            "official vendor CLI subprocess (`claude`)",
+            "vendor CLI interactive subscription login (API keys stripped from shell turns; eval harness may use ANTHROPIC_API_KEY)",
+            vec![
+                "https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan".into(),
+                "https://code.claude.com/docs/en/legal-and-compliance".into(),
+            ],
+        ),
+        "codex" => (
+            "official vendor CLI subprocess (`codex`)",
+            "vendor CLI interactive ChatGPT login (API keys stripped from shell turns)",
+            vec![
+                "https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan".into(),
+                "https://openai.com/policies/row-terms-of-use/".into(),
+                "https://openai.com/policies/service-terms/".into(),
+            ],
+        ),
+        "agy" => (
+            "official vendor CLI subprocess (`agy`)",
+            "vendor CLI interactive Google login",
+            vec![
+                "https://antigravity.google/terms/".into(),
+                "https://antigravity.google/docs/cli/headless/".into(),
+                "https://antigravity.google/docs/cli/acp/".into(),
+            ],
+        ),
+        "ollama" => (
+            "local HTTP to user-run Ollama server (127.0.0.1)",
+            "local model (no vendor cloud account or external billing)",
+            vec![],
+        ),
+        _ => ("configured CLI subprocess", "vendor CLI login", vec![]),
+    }
+}
+
+fn sanitize_terminal_text(s: &str) -> String {
+    s.chars().filter(|&c| !c.is_control()).collect()
+}
+
+fn adapter_vendor_bucket(adapter: ringo_cli::Adapter) -> Option<&'static str> {
+    match adapter {
+        ringo_cli::Adapter::Claude => Some("Anthropic (Claude adapter)"),
+        ringo_cli::Adapter::Codex => Some("OpenAI (Codex adapter)"),
+        ringo_cli::Adapter::Agy => Some("Google (Agy adapter)"),
+        ringo_cli::Adapter::Local => None, // Local models are exempt from cloud-vendor pooling checks
+        ringo_cli::Adapter::Plain => Some("Plain CLI adapter"),
+    }
+}
+
+/// Detects configurations or environment overrides that suggest pooling multiple accounts for the same vendor.
+/// Normalizes by `Adapter` (exempting `Adapter::Local`) and checks multi-home & pooling environment variables.
+pub fn detect_same_vendor_pooling<'a>(
+    configured_adapters: &[(&'a str, ringo_cli::Adapter)],
+    env_vars: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut by_vendor: std::collections::BTreeMap<&'static str, Vec<&str>> = std::collections::BTreeMap::new();
+    for &(agent, adapter) in configured_adapters {
+        if let Some(bucket) = adapter_vendor_bucket(adapter) {
+            by_vendor.entry(bucket).or_default().push(agent);
+        }
+    }
+    for (vendor, agents) in &by_vendor {
+        if agents.len() > 1 {
+            warnings.push(format!(
+                "multiple agents configured for {vendor} ({}) — verify you are not pooling separate personal accounts for the same vendor",
+                agents.iter().map(|a| sanitize_terminal_text(a)).collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    for (key, val) in env_vars {
+        if val.trim().is_empty() {
+            continue;
+        }
+        let upper = key.to_ascii_uppercase();
+        if upper == "CODEX_HOME" || upper == "CLAUDE_CONFIG_DIR" {
+            let clean_key = sanitize_terminal_text(key);
+            warnings.push(format!(
+                "environment variable `{clean_key}` overrides the vendor CLI credential home — verify it is not used to rotate or pool multiple personal accounts"
+            ));
+        } else if upper.contains("ACCOUNT_POOL")
+            || upper.contains("TOKEN_POOL")
+            || upper.contains("ROTATE_ACCOUNTS")
+            || upper.contains("MULTI_ACCOUNT")
+        {
+            let clean_key = sanitize_terminal_text(key);
+            warnings.push(format!(
+                "environment variable `{clean_key}` suggests account pooling/rotation — Ringo does not support multi-account pooling for a single vendor"
+            ));
+        }
+    }
+    warnings
+}
+
+/// Builds the factual compliance report for `ringo doctor --compliance` (zero model calls).
+pub fn build_compliance_report(checks: &[SubscriptionCheck], overrides: &[String]) -> ComplianceReport {
+    let clean_overrides: Vec<String> = overrides.iter().map(|k| sanitize_terminal_text(k)).collect();
+    let entries: Vec<ComplianceEntry> = checks
+        .iter()
+        .map(|c| {
+            let (invocation, cred, docs) = vendor_docs_for(&c.name);
+            ComplianceEntry {
+                agent: sanitize_terminal_text(&c.name),
+                vendor: sanitize_terminal_text(&c.company),
+                configured: c.configured,
+                installed: c.installed,
+                invocation_mode: invocation.into(),
+                credential_mechanism: format!("{cred} (detected: {})", sanitize_terminal_text(&c.sign_in_detail)),
+                stripped_env_vars: clean_overrides.clone(),
+                official_docs: docs,
+            }
+        })
+        .collect();
+
+    let configured_adapters: Vec<(&str, ringo_cli::Adapter)> = checks
+        .iter()
+        .filter(|c| c.configured)
+        .map(|c| {
+            let adapter = Agent::from_name(&c.name)
+                .map(|a| a.spec().adapter)
+                .unwrap_or(ringo_cli::Adapter::Plain);
+            (c.name.as_str(), adapter)
+        })
+        .collect();
+    let env_owned: Vec<(String, String)> = std::env::vars().collect();
+    let env_refs: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let warnings = detect_same_vendor_pooling(&configured_adapters, env_refs);
+
+    ComplianceReport {
+        entries,
+        runtime_surfaces: runtime_surfaces(),
+        same_vendor_pooling_warnings: warnings,
+        undocumented_usage_endpoints_used: false,
+        usage_probes: vec![
+            "claude headless stdio RPC `get_usage` (used only by `ringo doctor --limits` / `/usage`, 0 model calls)".into(),
+            "codex app-server stdio RPC `account/rateLimits/read` (used only by `ringo doctor --limits` / `/usage`, 0 model calls)".into(),
+        ],
+        billing_stripped_env_vars: clean_overrides,
+        reference_doc: "docs/reference/VENDOR-ACCESS.md".into(),
+    }
+}
+
 /// Standalone `ringo doctor` / `ringo status` CLI subcommand.
 pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
-    let (mut json_out, mut include_limits) = (false, false);
+    let (mut json_out, mut include_limits, mut compliance) = (false, false, false);
     for arg in args {
         match arg.to_str() {
             Some("--json") => json_out = true,
             Some("--limits") => include_limits = true,
+            Some("--compliance") => compliance = true,
             Some("-h" | "--help") => {
                 print!("{DOCTOR_USAGE}");
                 return ExitCode::SUCCESS;
@@ -440,6 +649,66 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
         .map(|(k, _)| k.to_string_lossy().into_owned())
         .collect();
     let overrides = overridden_env_vars(env_keys.iter().map(String::as_str));
+
+    if compliance {
+        let report = build_compliance_report(&checks, &overrides);
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+            return if report.same_vendor_pooling_warnings.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        let t = Theme::load();
+        println!(
+            "{}",
+            t.paint(t.title, "Ringo — Vendor Access & Credential Mechanisms (Factual)")
+        );
+        println!("  Reference: {}", report.reference_doc);
+        println!(
+            "  Undocumented vendor usage endpoints: {}",
+            if report.undocumented_usage_endpoints_used {
+                "yes"
+            } else {
+                "none"
+            }
+        );
+        if report.billing_stripped_env_vars.is_empty() {
+            println!("  Env hygiene: no API-key or endpoint overrides in parent environment");
+        } else {
+            println!(
+                "  Env hygiene: stripping {} from interactive agent turns",
+                report.billing_stripped_env_vars.join(", ")
+            );
+        }
+        for e in &report.entries {
+            let status = if e.installed { "installed" } else { "not installed" };
+            let cfg = if e.configured { "configured" } else { "detected" };
+            println!("\n  {} ({}, {status}, {cfg})", e.agent, e.vendor);
+            println!("    invocation:  {}", e.invocation_mode);
+            println!("    credentials: {}", e.credential_mechanism);
+            for url in &e.official_docs {
+                println!("    vendor doc:  {url}");
+            }
+        }
+        println!("\nRuntime Surfaces:");
+        for s in &report.runtime_surfaces {
+            println!("  {} ({}): {}", s.surface, s.entry_point, s.credential_handling);
+        }
+        println!("\nUsage Probes (on-demand only):");
+        for p in &report.usage_probes {
+            println!("  - {p}");
+        }
+        if !report.same_vendor_pooling_warnings.is_empty() {
+            println!("\nWarnings:");
+            for w in &report.same_vendor_pooling_warnings {
+                println!("  {} {w}", t.paint(t.warn, "⚠"));
+            }
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     let (py_bin, py_ver) = python_info();
     let py_ok = py_ver.is_some_and(|(maj, min, _)| (maj, min) >= (3, 11));
     let commit = &ringo_cli::COMMIT[..ringo_cli::COMMIT.len().min(7)];
@@ -670,5 +939,75 @@ mod tests {
         assert!(found.contains(&claude) && !found.contains(&ollama), "{found:?}");
         assert!(!unconfigured(&[claude], |_| true).contains(&claude));
         assert!(unconfigured(&[], |a| a != claude).iter().all(|&a| a != claude));
+    }
+
+    #[test]
+    fn compliance_detects_same_vendor_pooling_by_adapter_and_multi_home_env() {
+        let ok = detect_same_vendor_pooling(
+            &[
+                ("claude", ringo_cli::Adapter::Claude),
+                ("codex", ringo_cli::Adapter::Codex),
+                ("local-a", ringo_cli::Adapter::Local),
+                ("local-b", ringo_cli::Adapter::Local),
+            ],
+            [],
+        );
+        assert!(ok.is_empty(), "local adapters must be exempt: {ok:?}");
+
+        let dup = detect_same_vendor_pooling(
+            &[
+                ("claude-a", ringo_cli::Adapter::Claude),
+                ("claude-b", ringo_cli::Adapter::Claude),
+            ],
+            [
+                ("RINGO_ACCOUNT_POOL", "a,b"),
+                ("CODEX_HOME", "/tmp/codex2"),
+                ("CLAUDE_CONFIG_DIR", "/tmp/claude2"),
+            ],
+        );
+        assert_eq!(dup.len(), 4, "{dup:?}");
+        assert!(dup[0].contains("Anthropic"));
+        assert!(dup.iter().any(|w| w.contains("RINGO_ACCOUNT_POOL")));
+        assert!(dup.iter().any(|w| w.contains("CODEX_HOME")));
+        assert!(dup.iter().any(|w| w.contains("CLAUDE_CONFIG_DIR")));
+    }
+
+    #[test]
+    fn compliance_report_includes_all_runtime_surfaces_and_usage_probes() {
+        let check = SubscriptionCheck {
+            name: "claude".into(),
+            company: "Anthropic".into(),
+            configured: true,
+            installed: true,
+            version: Some("2.1.353".into()),
+            compatibility: crate::updates::compatibility(Agent::from_name("claude").unwrap(), Some("2.1.353")),
+            signed_in: Some(true),
+            sign_in_detail: "subscription (oauth)".into(),
+            fix: None,
+            plan_summary: None,
+        };
+        let report = build_compliance_report(&[check], &["ANTHROPIC_API_KEY".into()]);
+        assert!(!report.undocumented_usage_endpoints_used);
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].agent, "claude");
+        assert!(!report.entries[0].official_docs.is_empty());
+        assert_eq!(report.billing_stripped_env_vars, vec!["ANTHROPIC_API_KEY"]);
+        let surfaces: Vec<&str> = report.runtime_surfaces.iter().map(|s| s.surface.as_str()).collect();
+        for required in [
+            "ask_agent",
+            "gateway",
+            "review_pipeline",
+            "eval_harness",
+            "local_worker",
+        ] {
+            assert!(surfaces.contains(&required), "missing surface {required}: {surfaces:?}");
+        }
+        assert!(report.usage_probes.iter().any(|p| p.contains("get_usage")));
+        assert!(
+            report
+                .usage_probes
+                .iter()
+                .any(|p| p.contains("account/rateLimits/read"))
+        );
     }
 }

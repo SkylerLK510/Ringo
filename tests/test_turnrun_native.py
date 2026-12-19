@@ -302,11 +302,11 @@ class NativeProfileTest(unittest.TestCase):
 
     def test_live_child_guard_precedes_any_token_read_or_launch(self):
         broker = object.__new__(NativeBroker)
-        with patch.dict(os.environ, {'RINGO_CHILD': '1'}), patch('turnrun_native.oauth_token') as token:
+        with patch.dict(os.environ, {'RINGO_CHILD': '1'}), patch('turnrun_native.eval_credential') as token:
             with self.assertRaisesRegex(ValueError, 'standalone'):
                 broker.run(prompt='x', instruction='', model=MODEL, token_file='/missing', endpoint=None, token_cap=100)
             token.assert_not_called()
-        with patch.dict(os.environ, {'RINGO_CHILD': '1'}), patch('turnrun_native.oauth_token') as token:
+        with patch.dict(os.environ, {'RINGO_CHILD': '1'}), patch('turnrun_native.eval_credential') as token:
             with self.assertRaisesRegex(ValueError, 'outside'):
                 certify(image='x', worker_image='x', model=MODEL, token_file='/missing',
                         budget_tokens=100, seconds=30, work='/missing')
@@ -349,7 +349,7 @@ class CertificationFinalizationTest(unittest.TestCase):
             with self.subTest(boundary=failing_boundary, kind=kind), tempfile.TemporaryDirectory() as folder:
                 work = Path(folder) / 'proof'
                 with patch('turnrun_native.os', SimpleNamespace(environ={})), \
-                     patch('turnrun_native.oauth_token'), \
+                     patch('turnrun_native.eval_credential', return_value='sk-ant-oat01-mock'), \
                      patch('turnrun_native.DockerSandbox') as sandbox, \
                      patch('turnrun_native.NativeBroker') as native, \
                      patch('turnrun_broker.WorkerEndpoint') as endpoint, \

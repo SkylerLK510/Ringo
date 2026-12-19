@@ -162,6 +162,52 @@ def oauth_token(path):
     return token
 
 
+def credential_payer(credential, *, offline=False):
+    """Classify who pays for a run based on the credential shape (never logs the credential)."""
+    if offline:
+        return 'local'
+    if not isinstance(credential, str) or not credential:
+        return 'unknown'
+    if credential.startswith('sk-ant-api'):
+        return 'api_key'
+    if credential.startswith('sk-ant-oat'):
+        return 'oauth'
+    return 'unknown'
+
+
+def eval_credential(path=None, *, env=None):
+    """Load an eval credential: accepts ANTHROPIC_API_KEY (env or 0600 file) or sk-ant-oat OAuth file."""
+    source_env = os.environ if env is None else env
+    if path is None:
+        api_key = source_env.get('ANTHROPIC_API_KEY', '').strip()
+        if api_key.startswith('sk-ant-api') and not any(c.isspace() for c in api_key):
+            return api_key
+        raise ValueError('eval_credential requires a 0600 credential file or ANTHROPIC_API_KEY')
+    if Path(path).is_symlink():
+        raise ValueError('credential must be a private ordinary file, not a symlink')
+    resolved = outside_repo(path, 'eval credential')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(resolved, flags)
+    except OSError as exc:
+        raise ValueError(f'credential must be a private ordinary file: {exc}') from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4096 or (info.st_mode & 0o077):
+            raise ValueError('credential must be a private ordinary file (mode 0600)')
+        if hasattr(os, 'getuid') and info.st_uid != os.getuid():
+            raise ValueError('credential must be owned by the current user')
+        with os.fdopen(fd, 'r', encoding='utf-8') as f:
+            fd = -1
+            token = f.read(4097).strip()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if (token.startswith('sk-ant-api') or token.startswith('sk-ant-oat')) and not any(c.isspace() for c in token):
+        return token
+    raise ValueError('credential must be an Anthropic API key (sk-ant-api...) or OAuth token (sk-ant-oat...)')
+
+
 def provider_socket(authority):
     if authority != AUTHORITY:
         raise ValueError('only the pinned provider authority is permitted')
@@ -224,7 +270,7 @@ class NativeBroker(DockerSandbox):
     """One disposable, network-disabled provider process, separate from worker and checker."""
     BRIDGE = 'turnrun_native_bridge.py'
     REPLAY_MODEL = 'claude-sonnet-4-6'
-    credential = staticmethod(oauth_token)
+    credential = staticmethod(eval_credential)
     parse_result = staticmethod(native_result)
     attempt_error = staticmethod(NativeAttemptError)
     connect_provider = staticmethod(provider_socket)
@@ -492,6 +538,7 @@ class NativeBroker(DockerSandbox):
                     retain_error(result)
                 if sum(result['usage'][k] for k in ('input', 'cache_write', 'cache_read', 'output')) > token_cap:
                     result['outcome'] = 'budget'
+                result['payer'] = credential_payer(credential, offline=offline)
                 succeeded = result['outcome'] == 'done'
                 return result
             except Exception as exc:
@@ -542,8 +589,10 @@ def certify(*, image, worker_image, model, token_file, budget_tokens, seconds, w
             raise ValueError('Codex process proof model differs from the pinned profile')
         broker_class, source_files = CodexBroker, PROCESS_SOURCES
         subscription_auth(token_file)
+        payer = 'oauth'
     elif profile == 'claude':
-        oauth_token(token_file)
+        cred = eval_credential(token_file)
+        payer = credential_payer(cred)
     else:
         raise ValueError('unknown process proof profile')
     work.mkdir(parents=True, exist_ok=False, mode=0o700)
@@ -561,6 +610,7 @@ def certify(*, image, worker_image, model, token_file, budget_tokens, seconds, w
     nonce = secrets.token_hex(24)
     report = {'process_profile_certified': False, 'live_campaign_certified': False,
               'provider_requests': None, 'known_tokens': None, 'reserved_tokens': budget_tokens,
+              'payer': payer,
               'image': image, 'worker_image': worker_image, 'model': model, 'sources': sources}
     if profile != 'claude':
         report['profile'] = profile
@@ -622,8 +672,9 @@ def main():
     probe.add_argument('--image', required=True)
     probe.add_argument('--report', required=True)
     live = sub.add_parser('certify', help='one explicitly budgeted native proof in a standalone session')
-    for key in ('image', 'worker-image', 'model', 'token-file', 'work'):
+    for key in ('image', 'worker-image', 'model', 'work'):
         live.add_argument('--'+key, required=True)
+    live.add_argument('--token-file', default=None)
     live.add_argument('--budget-tokens', type=int, required=True)
     live.add_argument('--seconds', type=int, default=120)
     args = parser.parse_args()
