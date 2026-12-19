@@ -383,7 +383,7 @@ after every turn, so a crash loses at most the turn it cut short.
 | `/update check` | re-check Ringo, connected agents, and pipelines for updates right now |
 | `/update status` | show current Ringo and connected agent versions and update status |
 | `/update approve` | move the pipelines to the release `/update` checked |
-| `/restart` | start the updated Ringo: it updates itself in the background and says when this applies it (quitting applies it too); the conversations go on |
+| `/restart` | start the updated Ringo: it updates itself in the background and says when this applies it (quitting applies it too); the conversations go on. While the pipelines' speed check runs it waits, since a restart would lose the check; `/restart --force` restarts anyway |
 | `/tier NAME` | how hard agents think: quick, standard, deep or ultra (above) |
 | `/compaction [CHOICE]` | when a long conversation starts fresh from Ringo's record: `adaptive` (the default), a window as Claude offers one (`200k`, `400k`, `600k`, `800k`, `1m`, or any size between), or `off`. Alone, it shows the rule in use. Saved for next time |
 | `/usage` | what you have used, and how much of your plans is left |

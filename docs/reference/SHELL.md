@@ -440,7 +440,7 @@ renamed `resumed.json`, so one conversation is listed once. /restart goes throug
 | `@codex @claude TASK`, `@all TASK` | the same task to several agents at once, each in its own copy, to compare |
 | `{#N}` inside a task | hands job N's reply (and its change) to the agent; the shell shows exactly what was added |
 | `/diff N`, `/apply N`, `/drop N` | see a copy's change, apply it to your files (uncommitted, onto what is there now), remove the copy |
-| `/restart` | start the installed Ringo in this terminal, the conversations going on (applies an update; see Ringo's own updates) |
+| `/restart` | start the installed Ringo in this terminal, the conversations going on (applies an update; see Ringo's own updates). Refused while the pipelines' speed check runs, whose result is kept only once it ends; `/restart --force` restarts anyway |
 | `/update`, `/update approve` | update the agents found out of date; when a release runs the pipelines, check this Ringo's against it offline, then move them on your approval (see The pipelines' release) |
 | `/show N`, `/kill N`, `/copy`, `/backend SPEC`, `/theme NAME`, `/setup`, `/quit` | print a job's log (its last 2,000 lines; the whole stream is in its folder), stop it with everything it started, copy the last answer, set the backend for `/ask` and pipelines, change colours, add an agent, quit |
 

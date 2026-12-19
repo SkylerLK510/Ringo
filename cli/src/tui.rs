@@ -4372,11 +4372,17 @@ impl App {
                 self.quit = true;
                 None
             }
-            Cmd::Restart if self.has_active_work() => Some(
+            Cmd::Restart(_) if self.has_active_work() => Some(
                 "  a job or task check is running: restart once it ends; /task check cancel CHECK_ID stops a check"
                     .into(),
             ),
-            Cmd::Restart => {
+            // its result is kept only once it ends, so a restart would lose it and the next /update start it over
+            Cmd::Restart(false) if self.s.hold.as_deref() == Some(CHECKING) => Some(
+                "  the pipelines' speed check is still running (up to 3 minutes), and a restart would lose it: it \
+                 reports here when done, restart then; /restart --force restarts now and the next /update starts it over"
+                    .into(),
+            ),
+            Cmd::Restart(_) => {
                 (self.restart, self.quit) = (true, true);
                 None
             }
@@ -9912,6 +9918,38 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert!(a.s.jobs.is_empty(), "checks never start a model job");
     }
 
+    #[test]
+    fn a_restart_does_not_lose_a_running_speed_check_unless_forced() {
+        let restart = |a: &mut App, line: &str| a.run(parse(line, &[]).unwrap(), line).unwrap();
+        let mut a = app(&["claude"]);
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        a.s.hold = Some(CHECKING.into());
+        a.releasing = Some(std::thread::spawn(move || {
+            let _ = ended.recv();
+            (String::new(), None, None)
+        }));
+        for _ in 0..2 {
+            let said = restart(&mut a, "/restart").unwrap();
+            assert!(said.contains("speed check is still running") && said.contains("/restart --force"));
+            assert!(!a.restart && !a.quit, "asking twice is no confirmation");
+        }
+        end.send(()).unwrap();
+        while !a.release_done() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(restart(&mut a, "/restart").is_none() && a.restart && a.quit);
+
+        let mut a = app(&["claude"]);
+        a.s.hold = Some(CHECKING.into());
+        assert!(restart(&mut a, "/restart --force").is_none() && a.restart && a.quit);
+
+        // the shell's opening check holds no jobs and takes no time worth keeping: a restart goes ahead
+        let mut a = app(&["claude"]);
+        a.releasing = Some(std::thread::spawn(|| (String::new(), None, None)));
+        assert!(restart(&mut a, "/restart").is_none() && a.restart);
+        assert!(parse("/restart now", &[]).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn task_check_result_survives_conversation_restart_without_model_jobs() {
@@ -9949,7 +9987,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         })
         .unwrap();
         assert!(
-            a.run(Cmd::Restart, "/restart")
+            a.run(Cmd::Restart(false), "/restart")
                 .unwrap()
                 .unwrap()
                 .contains("check is running")

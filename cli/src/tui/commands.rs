@@ -351,7 +351,7 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
         usage: "/restart",
         description: "start Ringo again (an update applies), the conversations going on",
         aliases: &[],
-        takes_args: false,
+        takes_args: true,
     },
     CommandHelp {
         name: "theme",
@@ -553,8 +553,9 @@ pub enum Cmd {
     /// topic over (none: the last turn).
     Discuss(Vec<Agent>, String),
     Usage,
-    /// `/restart`: this shell ends and the installed `ringo` takes over the conversations.
-    Restart,
+    /// `/restart`: this shell ends and the installed `ringo` takes over the conversations. True (`--force`): even
+    /// while the pipelines' speed check runs, which a restart loses.
+    Restart(bool),
     Quit(bool),
 }
 
@@ -733,7 +734,11 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
                 "--force" => Ok(Cmd::Quit(true)),
                 _ => Err("/quit [--force]".into()),
             },
-            "restart" => Ok(Cmd::Restart),
+            "restart" => match tail {
+                "" => Ok(Cmd::Restart(false)),
+                "--force" => Ok(Cmd::Restart(true)),
+                _ => Err("/restart [--force]".into()),
+            },
             "setup" => Ok(Cmd::Setup),
             "connect" => Ok(Cmd::Connect(tail.into())),
             "env" => Ok(Cmd::Env(tail.into())),
