@@ -175,14 +175,23 @@ def credential_payer(credential, *, offline=False):
     return 'unknown'
 
 
-def eval_credential(path=None, *, env=None):
-    """Load an eval credential: accepts ANTHROPIC_API_KEY (env or 0600 file) or sk-ant-oat OAuth file."""
-    source_env = os.environ if env is None else env
-    if path is None:
-        api_key = source_env.get('ANTHROPIC_API_KEY', '').strip()
+# Passed in place of a token file (`certify --api-key-from-env`): the owner chose to bill this run to the API key in
+# ANTHROPIC_API_KEY. A key in the environment is never picked up without it, so a run that forgot its token file
+# fails instead of quietly moving from the subscription to API billing.
+API_KEY_FROM_ENV = 'env:ANTHROPIC_API_KEY'
+
+
+def eval_credential(path, *, env=None):
+    """Load an eval credential: an sk-ant-oat OAuth token or sk-ant-api key from a 0600 file, or the API key in
+    ANTHROPIC_API_KEY when `path` is API_KEY_FROM_ENV."""
+    if path == API_KEY_FROM_ENV:
+        api_key = (os.environ if env is None else env).get('ANTHROPIC_API_KEY', '').strip()
         if api_key.startswith('sk-ant-api') and not any(c.isspace() for c in api_key):
             return api_key
-        raise ValueError('eval_credential requires a 0600 credential file or ANTHROPIC_API_KEY')
+        raise ValueError('--api-key-from-env needs an Anthropic API key (sk-ant-api...) in ANTHROPIC_API_KEY')
+    if path is None:
+        raise ValueError('pass --token-file (subscription token or API key file), or --api-key-from-env to bill '
+                         'ANTHROPIC_API_KEY')
     if Path(path).is_symlink():
         raise ValueError('credential must be a private ordinary file, not a symlink')
     resolved = outside_repo(path, 'eval credential')
@@ -674,13 +683,18 @@ def main():
     live = sub.add_parser('certify', help='one explicitly budgeted native proof in a standalone session')
     for key in ('image', 'worker-image', 'model', 'work'):
         live.add_argument('--'+key, required=True)
-    live.add_argument('--token-file', default=None)
+    credential = live.add_mutually_exclusive_group(required=True)
+    credential.add_argument('--token-file', help='0600 file holding the subscription token or an API key')
+    credential.add_argument('--api-key-from-env', action='store_true',
+                            help='bill this run to the API key in ANTHROPIC_API_KEY (recorded as payer api_key)')
     live.add_argument('--budget-tokens', type=int, required=True)
     live.add_argument('--seconds', type=int, default=120)
     args = parser.parse_args()
     if args.command == 'certify':
         kwargs = vars(args)
         kwargs.pop('command')
+        if kwargs.pop('api_key_from_env'):
+            kwargs['token_file'] = API_KEY_FROM_ENV
         result = certify(**kwargs)
         print(json.dumps({k: v for k, v in result.items() if k != 'result'}))
         return 0 if result['process_profile_certified'] else 2

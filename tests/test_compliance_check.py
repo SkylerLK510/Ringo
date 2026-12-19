@@ -74,14 +74,18 @@ class CredentialPayerTest(unittest.TestCase):
         self.assertEqual(oat_env.get('CLAUDE_CODE_OAUTH_TOKEN'), 'sk-ant-oat01-example')
         self.assertNotIn('ANTHROPIC_API_KEY', oat_env)
 
-    def test_eval_credential_accepts_api_key_from_env(self):
+    def test_eval_credential_uses_the_env_api_key_only_when_asked(self):
         key = 'sk-ant-api03-examplekey12345'
         self.assertEqual(
-            turnrun_native.eval_credential(None, env={'ANTHROPIC_API_KEY': key}),
+            turnrun_native.eval_credential(turnrun_native.API_KEY_FROM_ENV, env={'ANTHROPIC_API_KEY': key}),
             key,
         )
         with self.assertRaises(ValueError):
-            turnrun_native.eval_credential(None, env={})
+            turnrun_native.eval_credential(turnrun_native.API_KEY_FROM_ENV, env={})
+        # No token file and no opt-in: refused, even with a key in the environment (no silent API billing).
+        with self.assertRaises(ValueError) as ctx:
+            turnrun_native.eval_credential(None, env={'ANTHROPIC_API_KEY': key})
+        self.assertIn('--api-key-from-env', str(ctx.exception))
 
     @unittest.skipIf(os.name == 'nt', 'POSIX 0600 file modes are not enforced on Windows')
     def test_eval_credential_file_validation_and_mode(self):
