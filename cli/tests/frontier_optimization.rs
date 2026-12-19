@@ -1036,3 +1036,55 @@ fn track_b_env_flags_are_opt_in() {
     );
     assert_eq!(probe(&[("RINGO_TOOLS_MCP", "on")]), "orchestrator=false tools=true");
 }
+
+#[test]
+fn track_b_validator_reuse_delivers_second_artifact_on_unchanged_task() {
+    use ringo_cli::task::{ArtifactRef, TaskUpdate};
+    let mut f = track_b_fixture("validator-reuse-second-artifact");
+    f.session.gateway_orchestrator = true;
+    f.session.tools_mcp = false;
+    let claude = f.claude;
+    let task = select_task_with_notes(&mut f.session);
+    // Register a second artifact BEFORE Turn 1 so the task is unchanged between Turn 1 and Turn 2.
+    let store = f.session.task_store().unwrap();
+    let task = store.load(&task.id).unwrap();
+    store
+        .update(
+            &task.id,
+            task.revision,
+            "add-other-before-turn1",
+            TaskUpdate::AddArtifact(ArtifactRef {
+                reference: "other.md".into(),
+                identity: None,
+            }),
+        )
+        .unwrap();
+
+    // Turn 1 asks only about notes.md -> delivers notes.md, caches validator + projection.
+    let first = run_turn(&mut f.session, claude, "inspect notes.md");
+    let t1 = f.session.job(first).unwrap().optimization_telemetry.clone().unwrap();
+    assert!(!t1.validator_reused);
+    assert_eq!(t1.delivered_evidence.len(), 1);
+    assert_eq!(t1.delivered_evidence[0].path, "notes.md");
+
+    // Turn 2 on the unchanged task asks about other.md -> reuses validator AND pre-delivers other.md.
+    let second = run_turn(&mut f.session, claude, "now inspect other.md");
+    let sent = sent_texts(&f.log);
+    assert!(
+        sent[1].contains("OTHER_MARKER"),
+        "validator reuse must still pre-deliver newly relevant granted evidence: {}",
+        sent[1]
+    );
+    assert!(
+        !sent[1].contains("NOTES_MARKER"),
+        "already delivered on this thread: {}",
+        sent[1]
+    );
+    let t2 = f.session.job(second).unwrap().optimization_telemetry.clone().unwrap();
+    assert!(
+        t2.validator_reused,
+        "expected validator reuse on unchanged task: {t2:?}"
+    );
+    assert_eq!(t2.delivered_evidence.len(), 1);
+    assert_eq!(t2.delivered_evidence[0].path, "other.md");
+}

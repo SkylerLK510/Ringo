@@ -636,8 +636,17 @@ LOCAL_BINDING = re.compile(rf'^\s*(?:(?:let(?:\s+mut)?|var|const)\s+)?({IDENT})\
 _LITERAL_OR_COMMENT = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|#.*|//.*""")
 
 
+def _strip_literals_and_comments(row, python):
+    return _LITERAL_OR_COMMENT.sub(lambda m: m[0] if m[0].startswith('//' if python else '#') else '', row)
+
+
+def _sig_delta(row, python):
+    code = _strip_literals_and_comments(row, python)
+    return (code.count('(') + code.count('[')) - (code.count(')') + code.count(']'))
+
+
 def _binding_continues(row, python):
-    code = _LITERAL_OR_COMMENT.sub(lambda m: m[0] if m[0].startswith('//' if python else '#') else '', row)
+    code = _strip_literals_and_comments(row, python)
     return code.rstrip().endswith('\\') or any(code.count(a) > code.count(b) for a, b in ('()', '[]', '{}'))
 
 
@@ -661,24 +670,32 @@ def _definition_span(rows, line_no, python, max_lines=DEP_EXPAND_MAX_LINES):
     truncated = False
     if python:
         base_indent = len(row) - len(row.lstrip(' \t'))
+        sig_depth = max(0, _sig_delta(row, True))
         last_nonblank = line_no
         closed = False
         for j in range(line_no + 1, limit + 1):
             r = rows[j - 1]
             if r.strip(' \t') == '':
                 continue
+            if sig_depth > 0:
+                sig_depth = max(0, sig_depth + _sig_delta(r, True))
+                last_nonblank = j
+                continue
             if len(r) - len(r.lstrip(' \t')) <= base_indent:
                 closed = True
                 break
             last_nonblank = j
         if not closed and limit < count:
-            for j in range(limit + 1, count + 1):
-                r = rows[j - 1]
-                if r.strip(' \t') == '':
-                    continue
-                if len(r) - len(r.lstrip(' \t')) > base_indent:
-                    truncated = True
-                break
+            if sig_depth > 0:
+                truncated = True
+            else:
+                for j in range(limit + 1, count + 1):
+                    r = rows[j - 1]
+                    if r.strip(' \t') == '':
+                        continue
+                    if len(r) - len(r.lstrip(' \t')) > base_indent:
+                        truncated = True
+                    break
         end = last_nonblank
     elif '{' in row:
         depth = row.count('{') - row.count('}')
@@ -691,17 +708,57 @@ def _definition_span(rows, line_no, python, max_lines=DEP_EXPAND_MAX_LINES):
                     break
             if depth > 0:
                 truncated = True
-    elif line_no < limit and ';' not in row and '{' in rows[line_no]:
-        depth = rows[line_no].count('{') - rows[line_no].count('}')
-        end = line_no + 1
-        if depth > 0:
-            for j in range(line_no + 2, limit + 1):
-                depth += rows[j - 1].count('{') - rows[j - 1].count('}')
-                end = j
-                if depth <= 0:
+    elif line_no < limit and ';' not in row:
+        sig_depth = max(0, _sig_delta(row, False))
+        prev_code = _strip_literals_and_comments(row, False).rstrip()
+        in_sig = sig_depth > 0 or prev_code.endswith((',', '->', 'where'))
+        saw_sig_line = in_sig
+        open_line = None
+        semi_line = None
+        for k in range(line_no + 1, limit + 1):
+            r = rows[k - 1]
+            r_code = _strip_literals_and_comments(r, False)
+            r_trim = r_code.strip()
+            if not r_trim:
+                if not in_sig:
                     break
+                continue
+            if not in_sig:
+                if (k == line_no + 1 and '{' in r_code) or (saw_sig_line and r_trim.startswith('{')):
+                    open_line = k
+                    break
+                if r_trim.startswith(('where', '->')):
+                    in_sig = True
+                else:
+                    break
+            if '{' in r_code:
+                open_line = k
+                break
+            if ';' in r_code:
+                semi_line = k
+                break
+            sig_depth = max(0, sig_depth + _sig_delta(r, False))
+            saw_sig_line = True
+            in_sig = sig_depth > 0 or r_trim.endswith((',', '->', 'where'))
+        if open_line is not None:
+            r0 = rows[open_line - 1]
+            depth = r0.count('{') - r0.count('}')
+            end = open_line
             if depth > 0:
-                truncated = True
+                for j in range(open_line + 1, limit + 1):
+                    depth += rows[j - 1].count('{') - rows[j - 1].count('}')
+                    end = j
+                    if depth <= 0:
+                        break
+                if depth > 0:
+                    truncated = True
+        elif semi_line is not None:
+            end = semi_line
+        elif in_sig and limit < count:
+            end = limit
+            truncated = True
+        else:
+            end = line_no
     else:
         end = line_no
     return [start, end], truncated
