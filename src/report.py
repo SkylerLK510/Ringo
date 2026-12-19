@@ -63,25 +63,49 @@ _SECRET_PATTERNS = [
     (re.compile(r'\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b'), '<redacted-jwt>'),
     # Authorization headers
     (re.compile(r'(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]{8,}'), r'\1 <redacted-token>'),
-    # Key=value / env vars / JSON pairs / space-separated key names (e.g. AWS_SECRET_ACCESS_KEY=...,
-    # "password": "...", api key: ..., DB_PASSWORD="...").
-    (re.compile(
-        r'(?i)(?<![A-Za-z0-9_])(["\']?)([A-Za-z0-9_]*(?:api[\s_-]?key|access[\s_-]?key|'
-        r'secret[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|auth[\s_-]?token|'
-        r'client[\s_-]?secret|private[\s_-]?key|token|secret|password|passwd|cookie|'
-        r'credential)[A-Za-z0-9_-]*)\1\s*([:=])\s*(?:"[^"\n]+"|\'[^\'\n]+\'|[^\s"\';,]{4,})'
-    ), r'\1\2\1\3<redacted>'),
 ]
 
-_EMAIL_RE = re.compile(r'\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b')
+# Key=value / env vars / JSON pairs / space-separated key names (e.g. AWS_SECRET_ACCESS_KEY=...,
+# "password": "...", api key: ..., DB_PASSWORD="..."). The name is matched possessively and the keyword is
+# checked in Python, so a long run like token-token-token... costs linear time, not quadratic.
+_KV_RE = re.compile(
+    r'(?<![A-Za-z0-9_-])(["\']?)([A-Za-z][A-Za-z0-9_-]*+(?: [A-Za-z][A-Za-z0-9_-]*+)?)\1[ \t]*([:=])[ \t]*'
+    r'("[^"\n]+"|\'[^\'\n]+\'|[^\s"\';,]{4,})'
+)
+_KV_SECRET_NAME_RE = re.compile(
+    r'(?i)(?:api[ _-]?key|access[ _-]?key|secret[ _-]?key|private[ _-]?key|client[ _-]?secret|token|secret|'
+    r'password|passwd|cookie|credential)'
+)
+# Names that carry the keyword but hold counts or settings, not secrets: input_tokens, max_tokens, tokenizer.
+_KV_COUNTER_NAME_RE = re.compile(r'(?i)(?:tokens|tokenizer|token_count|token_limit|tokens_used)$')
+
+
+def _redact_key_values(text: str) -> tuple[str, int]:
+    count = 0
+
+    def repl(m):
+        nonlocal count
+        quote, name, sep, value = m.groups()
+        if not _KV_SECRET_NAME_RE.search(name) or _KV_COUNTER_NAME_RE.search(name):
+            return m.group(0)
+        bare = value.strip('"\'')
+        if value[0] not in '"\'' and (bare.isdigit() or (bare.isalpha() and bare.islower() and len(bare) < 12)):
+            return m.group(0)  # token: expired, credentials: missing, max_token=4096 are diagnostics, not secrets
+        count += 1
+        return f'{quote}{name}{quote}{sep}<redacted>'
+
+    return _KV_RE.sub(repl, text), count
+
+
+_EMAIL_RE = re.compile(r'(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]++@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b')
 _POSIX_HOME_RE = re.compile(
-    r'/(?:Users|home)/(?:[A-Za-z0-9._\-]+(?:\s+[A-Za-z0-9._\-]+)*(?=/)|[A-Za-z0-9._\-]+)'
+    r'/(?:Users|home)/(?:[A-Za-z0-9._\-]+(?: +[A-Za-z0-9._\-]+)*(?=/)|[A-Za-z0-9._\-]+)'
 )
 _WSL_HOME_RE = re.compile(
-    r'/mnt/[a-zA-Z]/Users/(?:[A-Za-z0-9._\-]+(?:\s+[A-Za-z0-9._\-]+)*(?=/)|[A-Za-z0-9._\-]+)'
+    r'/mnt/[a-zA-Z]/Users/(?:[A-Za-z0-9._\-]+(?: +[A-Za-z0-9._\-]+)*(?=/)|[A-Za-z0-9._\-]+)'
 )
 _WIN_HOME_RE = re.compile(
-    r'[A-Za-z]:\\{1,2}Users\\{1,2}(?:[A-Za-z0-9._\-]+(?:\s+[A-Za-z0-9._\-]+)*(?=\\|/)|[A-Za-z0-9._\-]+)'
+    r'[A-Za-z]:\\{1,2}Users\\{1,2}(?:[A-Za-z0-9._\-]+(?: +[A-Za-z0-9._\-]+)*(?=\\|/)|[A-Za-z0-9._\-]+)'
 )
 _MAC_TMP_RE = re.compile(r'/(?:private/)?var/folders/[A-Za-z0-9/_.\-]+')
 _ROOT_HOME_RE = re.compile(r'/root(?=/|$)')
@@ -128,6 +152,8 @@ def redact_text(text: str, *, repo: str | None = None, extra_terms: list[str] | 
     for pattern, repl in _SECRET_PATTERNS:
         out, n = pattern.subn(repl, out)
         count += n
+    out, n = _redact_key_values(out)
+    count += n
 
     # Pass 3: email addresses.
     out, n = _EMAIL_RE.subn('<redacted-email>', out)

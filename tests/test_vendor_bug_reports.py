@@ -63,6 +63,26 @@ class TestVendorBugReports(unittest.TestCase):
         self.assertIn('<home>/x', redacted)
         self.assertIn('<path>', redacted)
 
+    def test_home_paths_never_swallow_the_next_line(self):
+        redacted, _ = report.redact_text('cwd /home/jane\nFAILED tests/test_api.py::test_x\n/Users/Jane Doe/proj/a.py')
+        self.assertIn('FAILED tests/test_api.py::test_x', redacted)
+        self.assertIn('<home>/proj/a.py', redacted)
+        self.assertNotIn('jane', redacted.lower())
+
+    def test_diagnostics_named_like_secrets_are_kept(self):
+        raw = 'input_tokens: 12345 max_tokens=4096 token: expired credentials: missing Tokenizer: loaded'
+        redacted, count = report.redact_text(raw)
+        self.assertEqual((redacted, count), (raw, 0))
+        redacted, _ = report.redact_text('token=abcd1234efgh "password": "x"')
+        self.assertNotIn('abcd1234efgh', redacted)
+        self.assertNotIn('"x"', redacted)
+
+    def test_redaction_is_linear_on_long_keyword_runs(self):
+        import time
+        start = time.monotonic()
+        report.redact_text('token-' * (report.MAX_PRE_REDACT_CHARS // 6))
+        self.assertLess(time.monotonic() - start, 2.0)
+
     def test_redaction_runs_before_truncation_boundary(self):
         # Place a secret right across the MAX_TAIL_CHARS boundary from the end.
         secret = 'OPENAI_API_KEY=verysecretboundaryvalue12345'
