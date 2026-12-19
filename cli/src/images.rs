@@ -134,7 +134,7 @@ pub fn content(adapter: Adapter, text: &str, message: &str) -> Result<Value, Str
             _ => json!([{"type": "text", "text": text}]),
         });
     }
-    if !matches!(adapter, Adapter::Claude | Adapter::Codex) {
+    if !adapter.capabilities().supports_images {
         return Err("image attachments are supported by @claude and @codex; choose one of them".into());
     }
     if paths.len() > MAX_IMAGES {

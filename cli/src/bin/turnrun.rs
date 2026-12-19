@@ -26,7 +26,7 @@
 //! 2 bad usage or refused setup; 3 stopped at a budget; 4 the record could not be written (the
 //! record is the run's evidence; without it the run did not happen).
 
-use ringo_cli::{Adapter, Agent, COMMIT, Mode, Session, Tier};
+use ringo_cli::{Agent, COMMIT, Mode, Session, Tier};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -179,11 +179,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// agy only at a turn's end; a plain agent never. The record carries this, so no one reads a
 /// post-turn cap as an exact stop.
 fn cap_detection(agent: Agent) -> &'static str {
-    match agent.spec().adapter {
-        Adapter::Claude => "live",
-        Adapter::Codex | Adapter::Agy | Adapter::Local => "post_turn",
-        Adapter::Plain => "none",
-    }
+    agent.spec().adapter.protocol().observation_mode()
 }
 
 fn main() -> ExitCode {

@@ -276,6 +276,9 @@ impl WarmPool {
     /// freeing RAM without waiting for the next turn. Busy slots running a turn are never touched. Returns each agent
     /// retired with why, for the diagnostics log.
     pub fn reap_idle(&mut self) -> Vec<(Agent, String)> {
+        if self.slots.is_empty() {
+            return Vec::new();
+        }
         self.reap_idle_at(SystemTime::now(), Instant::now(), idle_limit())
     }
 
@@ -326,6 +329,9 @@ impl WarmPool {
     /// Earliest monotonic instant at which an idle warm subprocess will reach its idle TTL,
     /// so the event loop can wake up to reap it instead of polling.
     pub fn next_idle_expiry(&self) -> Option<Instant> {
+        if self.slots.is_empty() {
+            return None;
+        }
         self.next_idle_expiry_with(idle_limit())
     }
 

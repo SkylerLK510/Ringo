@@ -179,12 +179,7 @@ pub fn agent_capability(
         (true, false) => "the owner's folder with /undo; no worktree copy outside a git project".to_string(),
         (false, _) => "its own git worktree copy only".to_string(),
     };
-    let usage = match spec.adapter {
-        // These report token counts on every call; the subscription or local server has no per-call dollar amount.
-        Adapter::Claude | Adapter::Codex | Adapter::Agy | Adapter::Local => UsageCoverage::Partial,
-        // No token accounting in the protocol Ringo reads.
-        Adapter::Plain => UsageCoverage::Unknown,
-    };
+    let usage = spec.adapter.protocol().usage_coverage();
     Capability {
         name: spec.name.clone(),
         adapter: adapter_name(spec.adapter).into(),
@@ -319,21 +314,15 @@ pub fn model_problem(agent: Agent, model: &str) -> Option<String> {
 }
 
 fn sign_in_action(spec: &Spec) -> String {
-    match spec.adapter {
-        Adapter::Codex => "run `codex login` with your ChatGPT account".into(),
-        Adapter::Claude => "run `claude auth login` with your claude.ai account".into(),
-        _ => format!("sign in to {} and run /setup", spec.name),
-    }
+    spec.adapter
+        .protocol()
+        .routing_login_hint()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("sign in to {} and run /setup", spec.name))
 }
 
 fn adapter_name(adapter: Adapter) -> &'static str {
-    match adapter {
-        Adapter::Codex => "codex",
-        Adapter::Claude => "claude",
-        Adapter::Agy => "agy",
-        Adapter::Local => "local",
-        Adapter::Plain => "plain",
-    }
+    adapter.protocol().id()
 }
 
 #[cfg(test)]
