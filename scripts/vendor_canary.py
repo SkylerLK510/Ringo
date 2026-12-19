@@ -2,8 +2,8 @@
 """Uncredentialed vendor CLI release canary.
 
 Checks installed vendor CLIs against Ringo's tested_versions table in cli/src/updates.rs
-and verifies required CLI flags (matching cli/src/agent_command.rs), Codex `-c` config
-overrides, and Codex app-server JSON schemas without making any model calls or using
+and verifies required CLI flags (matching cli/src/agent_command.rs), that Codex still loads every
+`-c` config override Ringo passes, and Codex app-server JSON schemas without making any model calls or using
 credentials.
 
 Exit codes:
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -39,6 +40,20 @@ REQUIRED_CLI_FLAGS: dict[str, tuple[list[str], list[str]]] = {
             "--resume",
             "--permission-prompt-tool",
             "--disallowed-tools",
+            "--safe-mode",
+            "--permission-prompts",
+            "--permission-mode",
+            "--settings",
+            "--strict-mcp-config",
+            "--mcp-config",
+            "--allowedTools",
+            "--model",
+            "--tools",
+            "--effort",
+            "--agent",
+            "--disable-slash-commands",
+            "--system-prompt-snapshot",
+            # `--append-system-prompt-file` is used too, but Claude Code's --help does not list it (2.1.353).
         ],
     ),
     "codex": (
@@ -84,10 +99,12 @@ def extract_semver(text: str) -> str | None:
     return m.group(0) if m else None
 
 
-def run_cmd(cmd: list[str], timeout: int = 15) -> tuple[int, str, str]:
+def run_cmd(cmd: list[str], timeout: int = 15, env: dict[str, str] | None = None) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
+            env=env,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -102,12 +119,69 @@ _MAX_SCHEMA_FILE_BYTES = 2 * 1024 * 1024
 _MAX_SCHEMA_CORPUS_BYTES = 16 * 1024 * 1024
 
 
-def check_codex_config_flag(codex_bin: str) -> tuple[bool, str | None]:
-    """Verifies `codex app-server -c analytics.enabled=false --help` is accepted (0.175+ -c recheck)."""
-    rc, _out, err = run_cmd([codex_bin, "app-server", "-c", "analytics.enabled=false", "--help"], timeout=15)
-    if rc != 0:
-        return False, f"`codex app-server -c analytics.enabled=false --help` exited {rc}: {err.strip()[:160]}"
-    return True, None
+# Every `-c` key Ringo passes to `codex app-server` (cli/src/agent_command.rs), each with a value of the type it
+# sends. Codex 0.175 deprecated `-c` except for legacy keys, so a release that drops one of these breaks Ringo's turns.
+CODEX_CONFIG_OVERRIDES = (
+    "sandbox_workspace_write.network_access=false",
+    'web_search="disabled"',
+    'forced_login_method="chatgpt"',
+    'model_provider="openai"',
+    "features.default_mode_request_user_input=false",
+    "include_collaboration_mode_instructions=false",
+    "analytics.enabled=false",
+    "features.plugins=false",
+    "features.apps=false",
+    "features.image_generation=false",
+    "features.goals=false",
+    "skills.include_instructions=false",
+    "tools.experimental_request_user_input.enabled=false",
+    'model_reasoning_effort="low"',
+    "model_auto_compact_token_limit=1000000",
+    'mcp_servers.ringo.command="ringo"',
+    'mcp_servers.ringo.args=["ask-server"]',
+    'mcp_servers.ringo.default_tools_approval_mode="approve"',
+)
+
+# A key no Codex release has: it must be refused, or Codex no longer checks `-c` keys and the check above proves nothing.
+_CODEX_UNKNOWN_KEY = "ringo_canary_unknown_key=1"
+
+
+def _codex_config_error(out: str, err: str) -> str:
+    for line in out.splitlines():
+        try:
+            message = json.loads(line).get("error", {}).get("message")
+        except (json.JSONDecodeError, AttributeError):
+            continue
+        if message:
+            return str(message).strip()[:200]
+    return err.strip()[:200]
+
+
+def check_codex_config_flag(codex_bin: str) -> tuple[list[str], list[str]]:
+    """Checks that Codex still loads every `-c` key Ringo passes, without starting a server or calling a model.
+
+    `codex app-server --print-startup-config` validates the configuration and exits (0.179.0), so it reads the
+    overrides; `--help` exits before any configuration is read and would only catch `-c` being removed outright.
+    Returns (hard failures, warnings).
+    """
+    _rc, help_out, help_err = run_cmd([codex_bin, "app-server", "--help"])
+    with tempfile.TemporaryDirectory(prefix="ringo-codex-home-") as home:
+        env = {**os.environ, "CODEX_HOME": home}
+        if "--print-startup-config" not in f"{help_out}\n{help_err}":
+            rc, _out, err = run_cmd([codex_bin, "app-server", "-c", "analytics.enabled=false", "--help"], env=env)
+            if rc != 0:
+                return [f"`codex app-server -c analytics.enabled=false --help` exited {rc}: {err.strip()[:160]}"], []
+            return [], ["codex app-server has no --print-startup-config: Ringo's -c keys were not checked"]
+        overrides = [arg for pair in CODEX_CONFIG_OVERRIDES for arg in ("-c", pair)]
+        rc, out, err = run_cmd([codex_bin, "app-server", *overrides, "--print-startup-config"], env=env)
+        if rc != 0:
+            return [f"codex refused Ringo's -c overrides (rc={rc}): {_codex_config_error(out, err)}"], []
+        rc, _out, _err = run_cmd(
+            [codex_bin, "app-server", "-c", _CODEX_UNKNOWN_KEY, "--print-startup-config"], env=env
+        )
+        if rc == 0:
+            return [], ["codex accepted an unknown -c key, so it may ignore a renamed one: -c keys not proven"]
+    return [], []
 
 
 def check_codex_schema(codex_bin: str) -> tuple[bool, list[str]]:
@@ -182,13 +256,14 @@ def check_agent(
         hard_failures.append(f"`{agent} {' '.join(help_args)}` exited {rc_help}")
     else:
         for flag in required_flags:
-            if flag not in help_text:
+            # a whole flag, so `--agents` or `--model-x` does not stand in for a removed `--agent` or `--model`
+            if not re.search(rf"(?<![\w-]){re.escape(flag)}(?![\w-])", help_text):
                 hard_failures.append(f"missing required flag `{flag}` in `{agent} {' '.join(help_args)}`")
 
     if agent == "codex":
-        ok_c, err_c = check_codex_config_flag(binary)
-        if not ok_c and err_c:
-            hard_failures.append(err_c)
+        c_failures, c_warnings = check_codex_config_flag(binary)
+        hard_failures.extend(c_failures)
+        warnings.extend(c_warnings)
         if check_schema:
             ok_schema, missing_markers = check_codex_schema(binary)
             if not ok_schema:

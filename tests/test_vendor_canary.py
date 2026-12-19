@@ -50,7 +50,7 @@ class VendorCanaryTests(unittest.TestCase):
 if len(sys.argv) > 1 and sys.argv[1] == "--version":
     print("2.1.999 (Claude Code)")
     sys.exit(0)
-print("--output-format --input-format --verbose --include-partial-messages --replay-user-messages --resume --permission-prompt-tool --disallowed-tools")
+print("--output-format --input-format --verbose --include-partial-messages --replay-user-messages --resume --permission-prompt-tool --disallowed-tools --safe-mode --permission-prompts --permission-mode --settings --strict-mcp-config --mcp-config --allowedTools --model --tools --effort --agent --disable-slash-commands --system-prompt-snapshot")
 """,
             )
             report = vendor_canary.run_canary(
@@ -89,6 +89,21 @@ print("--output-format --verbose")
             self.assertFalse(broken_report["ok"], "Missing required CLI flag must hard-fail")
             self.assertTrue(any("--permission-prompt-tool" in f for f in broken_report["hard_failures"]))
 
+            # `--agents` in the help text does not stand in for a removed `--agent`
+            claude_renamed = _make_fake_cli(
+                tmp_path,
+                "claude-renamed",
+                """import sys
+if len(sys.argv) > 1 and sys.argv[1] == "--version":
+    print("2.1.353 (Claude Code)")
+    sys.exit(0)
+print("%s".replace("--agent ", "--agents "))
+"""
+                % "--output-format --input-format --verbose --include-partial-messages --replay-user-messages --resume --permission-prompt-tool --disallowed-tools --safe-mode --permission-prompts --permission-mode --settings --strict-mcp-config --mcp-config --allowedTools --model --tools --effort --agent --disable-slash-commands --system-prompt-snapshot",
+            )
+            renamed = vendor_canary.run_canary(["claude"], binaries={"claude": str(claude_renamed)}, check_schema=False)
+            self.assertEqual(renamed["hard_failures"], ["claude: missing required flag `--agent` in `claude --help`"])
+
     def test_codex_schema_and_config_flag_checks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -101,7 +116,14 @@ if args == ["--version"]:
     print("codex-cli 0.179.0")
     sys.exit(0)
 if args[:1] == ["app-server"] and "--help" in args:
-    print("Usage: codex app-server [-c KEY=VALUE] --help")
+    print("Usage: codex app-server [-c KEY=VALUE] [--print-startup-config] --help")
+    sys.exit(0)
+if args[:1] == ["app-server"] and "--print-startup-config" in args:
+    keys = [args[i + 1].split("=")[0] for i, a in enumerate(args) if a == "-c"]
+    if any(k.startswith("ringo_canary_unknown_key") for k in keys):
+        print('{"error":{"message":"unknown configuration field `ringo_canary_unknown_key`"}}')
+        sys.exit(1)
+    print('{"appServerVersion":"0.179.0"}')
     sys.exit(0)
 if args[:2] == ["app-server", "generate-json-schema"]:
     out = pathlib.Path(args[args.index("--out") + 1])
@@ -140,6 +162,48 @@ sys.exit(0)
             self.assertFalse(bad_c_report["ok"])
             self.assertTrue(any("-c analytics.enabled=false" in f for f in bad_c_report["hard_failures"]))
 
+            # A release that drops one of the -c keys Ringo passes: `--help` still exits 0, the loaded config does not.
+            dropped_key_codex = _make_fake_cli(
+                tmp_path,
+                "codex-dropped-key",
+                """import sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("codex-cli 0.180.0")
+    sys.exit(0)
+if args[:1] == ["app-server"] and "--help" in args:
+    print("Usage: codex app-server [-c KEY=VALUE] [--print-startup-config] --help")
+    sys.exit(0)
+if "--print-startup-config" in args:
+    if any(a.startswith("features.goals") for a in args):
+        print('{"error":{"message":"unknown configuration field `features.goals` for -c/--config"}}')
+    print('{"error":{"message":"unknown configuration field"}}') if "ringo_canary_unknown_key=1" in args else None
+    sys.exit(1 if any(a.startswith(("features.goals", "ringo_canary")) for a in args) else 0)
+sys.exit(0)
+""",
+            )
+            dropped = vendor_canary.run_canary(["codex"], binaries={"codex": str(dropped_key_codex)}, check_schema=False)
+            self.assertFalse(dropped["ok"])
+            self.assertTrue(any("features.goals" in f for f in dropped["hard_failures"]), dropped)
+
+            # A release that stops checking -c keys at all cannot prove them: a warning, not a silent pass.
+            lax_codex = _make_fake_cli(
+                tmp_path,
+                "codex-lax",
+                """import sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("codex-cli 0.179.0")
+    sys.exit(0)
+if args[:1] == ["app-server"] and "--help" in args:
+    print("Usage: codex app-server [-c KEY=VALUE] [--print-startup-config] --help")
+sys.exit(0)
+""",
+            )
+            lax = vendor_canary.run_canary(["codex"], binaries={"codex": str(lax_codex)}, check_schema=False)
+            self.assertTrue(lax["ok"], lax)
+            self.assertTrue(any("unknown -c key" in w for w in lax["warnings"]), lax)
+
             bad_schema_codex = _make_fake_cli(
                 tmp_path,
                 "codex-bad-schema",
@@ -176,9 +240,60 @@ sys.exit(2)
         self.assertEqual(data["mode"], "dry_run")
         self.assertEqual(data["model_calls"], 0)
         self.assertEqual(len(vendor_canary_local.probe_plan(["claude"])), 1)
-        cmd, _stdin = vendor_canary_local.probe_command("claude", "/usr/bin/claude")
+        cmd, stdin = vendor_canary_local.probe_command("claude", "/usr/bin/claude")
         self.assertNotIn("run", cmd)
         self.assertIn("--output-format", cmd)
+        self.assertEqual(json.loads(stdin)["message"]["content"], vendor_canary_local.PROMPT)
+        codex_cmd, _ = vendor_canary_local.probe_command("codex", "/usr/bin/codex")
+        self.assertEqual(codex_cmd[1], "app-server", "the probe drives the same app-server Ringo's turns use")
+
+    def test_local_live_probe_drives_codex_app_server_and_fails_on_unknown_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # A fake `codex app-server`: answers the handshake, the thread and the turn like codex-cli 0.179.0,
+            # then sends an event type Ringo's parser does not know before the turn completes.
+            fake_codex = _make_fake_cli(
+                tmp_path,
+                "codex",
+                """import json, sys
+assert sys.argv[1] == "app-server", sys.argv
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("id") == 1:
+        print(json.dumps({"id": 1, "result": {"userAgent": "codex/0.179.0"}}), flush=True)
+    elif m.get("id") == 2:
+        print(json.dumps({"id": 2, "result": {"thread": {"id": "t1"}}}), flush=True)
+    elif m.get("id") == 3:
+        assert m["params"]["threadId"] == "t1", m
+        assert m["params"]["input"][0]["text"] == "Reply with exactly: ok", m
+        print(json.dumps({"id": 3, "result": {"turn": {"id": "u1", "status": "inProgress"}}}), flush=True)
+        print(json.dumps({"method": "future/notice", "params": {}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "completed"}}}), flush=True)
+""",
+            )
+            # A fake `ringo canary-parse`: reports what Ringo's parser would for the stream on stdin.
+            fake_ringo = _make_fake_cli(
+                tmp_path,
+                "ringo",
+                """import json, sys
+assert sys.argv[1:] == ["canary-parse", "codex"], sys.argv
+events = [json.loads(l) for l in sys.stdin if l.strip()]
+unknown = {}
+for e in events:
+    if e.get("method", "").startswith("future/"):
+        unknown[e["method"]] = unknown.get(e["method"], 0) + 1
+done = any(e.get("method") == "turn/completed" for e in events)
+print(json.dumps({"finished": done, "unknown_events": unknown}))
+""",
+            )
+            result = vendor_canary_local.run_live_probe("codex", str(fake_codex), str(fake_ringo))
+            self.assertEqual(result["json_events"], 5, result)
+            self.assertTrue(result["finished"], result)
+            self.assertEqual(result["unknown_events"], {"future/notice": 1})
+            self.assertFalse(result["ok"], "an event type Ringo does not know fails the canary")
+
+            skipped = vendor_canary_local.run_live_probe("codex", str(fake_codex), None)
+            self.assertEqual(skipped["parse"], "skipped")
 
 
 if __name__ == "__main__":
