@@ -1379,6 +1379,8 @@ struct App {
     /// Ultra: the plan read a turn here started (the turn, the read), then its answer (see `reviewer`).
     quota: Option<(usize, std::thread::JoinHandle<Pick>)>,
     reviewer: Option<(usize, Pick)>,
+    /// Keypress-gated limit-hit handoff offer: (limited_agent, next_agent, task). Never auto-starts.
+    limit_offer: Option<(Agent, Agent, String)>,
 }
 
 /// What the bottom of the screen holds in one frame: the queued lines, the permission request, the input's rows
@@ -1539,7 +1541,16 @@ impl App {
             task_turns: Default::default(),
             quota: None,
             reviewer: None,
+            limit_offer: None,
         }
+    }
+
+    fn exhausted_agents(&self) -> Vec<Agent> {
+        self.limits
+            .iter()
+            .filter(|(_, plan)| plan.windows.iter().any(|w| w.percent >= 100.0))
+            .map(|(agent, _)| *agent)
+            .collect()
     }
 
     /// What the shell opens with: only what this session needs said. An empty conversation shows where to start
@@ -2346,6 +2357,36 @@ impl App {
             ));
             self.auto_retry = Some(task.clone());
             self.queue.push_front((agent, task.clone(), task));
+            return;
+        }
+        if matches!(job.status, Status::Failed(_))
+            && job.limit.as_ref().is_some_and(|l| {
+                matches!(
+                    l.kind,
+                    ringo_cli::limits::LimitKind::Usage | ringo_cli::limits::LimitKind::Rate
+                )
+            })
+            && let Kind::Agent { agent, write: false } = job.kind
+            && job.asked_by.is_none()
+        {
+            let receipts = ringo_cli::receipt_routing::load_receipts(&self.s.state().join("checks"));
+            let exhausted = self.exhausted_agents();
+            let repo = self.s.repo.to_string_lossy().into_owned();
+            let task = job.title_full.clone();
+            if let Some((next, why)) = ringo_cli::receipt_routing::next_best_after_limit(
+                &receipts,
+                &self.agents,
+                agent,
+                &exhausted,
+                Some(&repo),
+            ) {
+                self.limit_offer = Some((agent, next, task));
+                self.say(format!(
+                    "  {} hit its limit. Hand off to @{} ({why})? Press y to hand off, n/Esc (or any other key) to dismiss.",
+                    agent.name(),
+                    next.name()
+                ));
+            }
             return;
         }
         let (Kind::Agent { agent, write: false }, Status::Done) = (&job.kind, &job.status) else {
@@ -3932,6 +3973,22 @@ impl App {
         Ok(match cmd {
             Cmd::Talk(text) if self.talking.is_some() => Some(self.join_talk(text)),
             Cmd::Talk(text) => return self.talk(self.main, text, line.to_string()),
+            Cmd::AutoRoute(text) => {
+                let receipts = ringo_cli::receipt_routing::load_receipts(&self.s.state().join("checks"));
+                let exhausted = self.exhausted_agents();
+                let repo = self.s.repo.to_string_lossy().into_owned();
+                let kind = ringo_cli::receipt_routing::infer_prompt_task_kind(&text);
+                let decision = ringo_cli::receipt_routing::choose_auto_agent(
+                    &receipts,
+                    &self.agents,
+                    &exhausted,
+                    self.main,
+                    Some(&repo),
+                    kind,
+                );
+                self.say(format!("  {}", decision.reason));
+                return self.talk(decision.agent, text, line.to_string());
+            }
             Cmd::Discuss(agents, topic) => return self.discuss(agents, topic),
             Cmd::Attach(source) => {
                 let marker = if source.is_empty() || source == "clipboard" {
@@ -4103,6 +4160,15 @@ impl App {
             )),
             Cmd::Tier(Some(tier)) => Some(self.set_tier(tier)),
             Cmd::Usage => self.usage(),
+            Cmd::Stats => {
+                let receipts = ringo_cli::receipt_routing::load_receipts(&self.s.state().join("checks"));
+                let repo = self.s.repo.to_string_lossy().into_owned();
+                Some(ringo_cli::receipt_routing::format_stats(
+                    &receipts,
+                    Some(&repo),
+                    ringo_cli::receipt_routing::MIN_RECEIPTS_FOR_STATS,
+                ))
+            }
             Cmd::Workflow(None) => {
                 let found = crate::workflows::discover(&self.s.repo, &self.s.home);
                 Some(crate::workflows::format_list(&found))
@@ -4720,6 +4786,43 @@ impl App {
     /// Keys while an agent waits for an answer and the input is empty. True when the key was the dialog's.
     fn answer_key(&mut self, k: &KeyEvent) -> bool {
         let Some((id, p)) = self.s.pending().filter(|_| self.input.is_empty()) else {
+            if let Some((from, to, task)) = self.limit_offer.clone() {
+                let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+                if ctrl && matches!(k.code, KeyCode::Char('c' | 'd')) {
+                    self.limit_offer = None;
+                    return false;
+                }
+                if self.input.is_empty() {
+                    match k.code {
+                        KeyCode::Char('y' | 'Y') if !ctrl => {
+                            self.limit_offer = None;
+                            match self.s.handoff_to(from, to) {
+                                Ok(msg) => self.say(format!("  {msg}")),
+                                Err(err) => {
+                                    self.say(format!("  handoff failed: {err}"));
+                                    return true;
+                                }
+                            }
+                            match self.talk(to, task.clone(), task) {
+                                Ok(_) => self.main = to,
+                                Err(err) => self.say(format!("  {err}")),
+                            }
+                            return true;
+                        }
+                        KeyCode::Char('n' | 'N') | KeyCode::Esc if !ctrl => {
+                            self.limit_offer = None;
+                            self.say("  limit handoff dismissed.");
+                            return true;
+                        }
+                        _ => {
+                            // Disarm on any other key so the offer never stays armed across unrelated input.
+                            self.limit_offer = None;
+                        }
+                    }
+                } else {
+                    self.limit_offer = None;
+                }
+            }
             return false;
         };
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -10469,7 +10572,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         );
         assert_eq!(
             to("@"),
-            ["@claude ", "@claude! ", "@grok! ", "@all "],
+            ["@claude ", "@claude! ", "@grok! ", "@auto ", "@all "],
             "grok works only in its own copy"
         );
         assert_eq!(to("fix it @cl"), ["@claude ", "@claude! "]);

@@ -193,6 +193,13 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
         takes_args: false,
     },
     CommandHelp {
+        name: "stats",
+        usage: "/stats",
+        description: "verified pass rate and priced cost per agent from past `ringo check` receipts",
+        aliases: &[],
+        takes_args: false,
+    },
+    CommandHelp {
         name: "auto",
         usage: "/auto",
         description: "auto mode on",
@@ -413,6 +420,13 @@ pub(super) fn menu(before: &str, agents: &[(&str, bool)]) -> Vec<(String, String
             }
         }
     }
+    if "@auto".starts_with(word) {
+        entries.push((
+            "@auto ".into(),
+            "@auto".into(),
+            "pick the best agent from verified `ringo check` receipts".into(),
+        ));
+    }
     if "@all".starts_with(word) {
         entries.push((
             "@all ".into(),
@@ -485,6 +499,8 @@ pub enum DevCmd {
 pub enum Cmd {
     /// A plain line: for the agent the owner is talking to.
     Talk(String),
+    /// `@auto TEXT`: pick the agent from verified `ringo check` receipts (or default below 20).
+    AutoRoute(String),
     Agents(Vec<(Agent, bool)>, String),
     /// `@codex` alone: plain lines go to that agent.
     Switch(Agent),
@@ -553,6 +569,8 @@ pub enum Cmd {
     /// topic over (none: the last turn).
     Discuss(Vec<Agent>, String),
     Usage,
+    /// `/stats`: verified pass rate and priced cost per agent from past `ringo check` receipts.
+    Stats,
     /// `/restart`: this shell ends and the installed `ringo` takes over the conversations.
     Restart,
     Quit(bool),
@@ -774,6 +792,7 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "ask" if !tail.is_empty() => Ok(Cmd::Ask(tail.into())),
             "auto" => Ok(Cmd::Auto),
             "usage" => Ok(Cmd::Usage),
+            "stats" => Ok(Cmd::Stats),
             "tier" => match words.next() {
                 None => Ok(Cmd::Tier(None)),
                 Some(t) => Tier::from_name(t).map(|t| Cmd::Tier(Some(t)))
@@ -886,6 +905,15 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             },
         };
     }
+    if let Some(after) = line.strip_prefix("@auto")
+        && (after.is_empty() || after.starts_with(char::is_whitespace))
+    {
+        let prompt = after.trim();
+        if prompt.is_empty() {
+            return Err("@auto needs a task after it, e.g. @auto fix the flaky test".into());
+        }
+        return Ok(Cmd::AutoRoute(prompt.to_string()));
+    }
     let mut agents = Vec::new();
     let mut rest = line;
     while let Some(word) = rest.split_whitespace().next().filter(|w| w.starts_with('@')) {
@@ -898,7 +926,7 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             _ => agents.push((
                 Agent::from_name(name).ok_or_else(|| {
                     let known: Vec<&str> = Agent::all().into_iter().map(|a| a.name()).collect();
-                    format!("no agent {name}: {} or all (/setup adds one)", known.join(", "))
+                    format!("no agent {name}: {}, auto, or all (/setup adds one)", known.join(", "))
                 })?,
                 write,
             )),
