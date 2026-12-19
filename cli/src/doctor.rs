@@ -120,28 +120,28 @@ fn probe_one(agent: Agent, configured: bool, include_limits: bool) -> Subscripti
         SignIn::Unknown => (None, "status probe unsupported".into()),
     };
     let fix = fix_for(agent, true, &sign_in);
-    let plan_summary =
-        if include_limits && signed_in == Some(true) && spec.adapter.capabilities().supports_plan_limits {
-            match ringo_cli::plan(agent, &program) {
-                Ok(plan) if !plan.windows.is_empty() => {
-                    let parts: Vec<String> = plan
-                        .windows
-                        .iter()
-                        .map(|w| format!("{} {:.0}%", w.name, w.percent))
-                        .collect();
-                    let prefix = if plan.name.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{} · ", plan.name)
-                    };
-                    Some(format!("{prefix}{}", parts.join(", ")))
-                }
-                Ok(_) => None,
-                Err(e) => Some(format!("limits unavailable: {e}")),
+    let plan_summary = if include_limits && signed_in == Some(true) && spec.adapter.capabilities().supports_plan_limits
+    {
+        match ringo_cli::plan(agent, &program) {
+            Ok(plan) if !plan.windows.is_empty() => {
+                let parts: Vec<String> = plan
+                    .windows
+                    .iter()
+                    .map(|w| format!("{} {:.0}%", w.name, w.percent))
+                    .collect();
+                let prefix = if plan.name.is_empty() {
+                    String::new()
+                } else {
+                    format!("{} · ", plan.name)
+                };
+                Some(format!("{prefix}{}", parts.join(", ")))
             }
-        } else {
-            None
-        };
+            Ok(_) => None,
+            Err(e) => Some(format!("limits unavailable: {e}")),
+        }
+    } else {
+        None
+    };
     SubscriptionCheck {
         name: spec.name.clone(),
         company: spec.company.clone(),

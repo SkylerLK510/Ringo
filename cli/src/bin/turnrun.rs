@@ -26,7 +26,7 @@
 //! 2 bad usage or refused setup; 3 stopped at a budget; 4 the record could not be written (the
 //! record is the run's evidence; without it the run did not happen).
 
-use ringo_cli::{Adapter, Agent, COMMIT, Mode, Session, Tier};
+use ringo_cli::{Agent, COMMIT, Mode, Session, Tier};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;

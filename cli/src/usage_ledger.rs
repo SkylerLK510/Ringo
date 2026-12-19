@@ -127,9 +127,7 @@ fn verify_prefix(file: &mut fs::File, parsed_end: u64, head_fp: &[u8], tail_fp: 
     }
     let tail_start = parsed_end.saturating_sub(tail_fp.len() as u64);
     let mut tail_buf = vec![0u8; tail_fp.len()];
-    if file.seek(SeekFrom::Start(tail_start)).is_err()
-        || file.read_exact(&mut tail_buf).is_err()
-        || tail_buf != tail_fp
+    if file.seek(SeekFrom::Start(tail_start)).is_err() || file.read_exact(&mut tail_buf).is_err() || tail_buf != tail_fp
     {
         return false;
     }
@@ -523,7 +521,11 @@ mod tests {
         let path = dir.join("usage.jsonl");
 
         // 1. Initial write with one complete line + one partial trailing line (no newline yet).
-        fs::write(&path, "{\"agent\":\"claude\",\"input\":10}\n{\"agent\":\"codex\",\"input\":").unwrap();
+        fs::write(
+            &path,
+            "{\"agent\":\"claude\",\"input\":10}\n{\"agent\":\"codex\",\"input\":",
+        )
+        .unwrap();
         let r1 = read_usage_rows(&path);
         assert_eq!(r1.0.len(), 1);
         assert_eq!(r1.1, 1, "partial trailing line counts as unreadable until completed");
