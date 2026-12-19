@@ -15,7 +15,7 @@ use crate::limits;
 use crate::parse::Tokens;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -69,8 +69,6 @@ pub(crate) fn append_row(path: &Path, record: &serde_json::Value) -> bool {
     written
 }
 
-const FINGERPRINT_BYTES: usize = 64;
-
 #[derive(Clone, PartialEq, Eq)]
 struct UsageCacheEntry {
     path: PathBuf,
@@ -79,8 +77,9 @@ struct UsageCacheEntry {
     file_id: Option<(u64, u64)>,
     /// Byte offset immediately after the last `\n` that was completely parsed into `committed_rows`/`committed_bad`.
     parsed_end: u64,
-    head_fp: Vec<u8>,
-    tail_fp: Vec<u8>,
+    /// SHA-256 of the file's first `parsed_end` bytes, so any change to what was already parsed (a hand edit of the
+    /// same length included) sends the next read back through a full parse.
+    prefix_hash: [u8; 32],
     committed_rows: usize,
     committed_bad: usize,
     parsed: Arc<(Vec<serde_json::Value>, usize)>,
@@ -110,38 +109,18 @@ fn parse_usage_lines(bytes: &[u8], rows: &mut Vec<serde_json::Value>, bad: &mut 
     }
 }
 
-fn prefix_fingerprints(bytes: &[u8], end: usize) -> (Vec<u8>, Vec<u8>) {
-    let head = bytes[..end.min(FINGERPRINT_BYTES)].to_vec();
-    let tail_start = end.saturating_sub(FINGERPRINT_BYTES);
-    let tail = bytes[tail_start..end].to_vec();
-    (head, tail)
-}
-
-fn verify_prefix(file: &mut fs::File, parsed_end: u64, head_fp: &[u8], tail_fp: &[u8]) -> bool {
-    if parsed_end == 0 {
-        return head_fp.is_empty() && tail_fp.is_empty();
-    }
-    let mut buf = vec![0u8; head_fp.len()];
-    if file.seek(SeekFrom::Start(0)).is_err() || file.read_exact(&mut buf).is_err() || buf != head_fp {
-        return false;
-    }
-    let tail_start = parsed_end.saturating_sub(tail_fp.len() as u64);
-    let mut tail_buf = vec![0u8; tail_fp.len()];
-    if file.seek(SeekFrom::Start(tail_start)).is_err() || file.read_exact(&mut tail_buf).is_err() || tail_buf != tail_fp
-    {
-        return false;
-    }
-    true
-}
-
 /// Every row of a usage file, each line read on its own: the bytes are split on `\n` and a line that is not UTF-8
 /// is read lossily, so one bad byte costs that line alone and never the whole record (`read_to_string` failed the
 /// whole file). The rows that are JSON objects, and how many non-blank lines were not. One reader for the totals,
 /// the limits, a job's row and the unreadable-row count.
 ///
-/// Cached by `(path, len, mtime)` with incremental O(1) tail parsing on append: when a file grows in place with
-/// matching identity and prefix fingerprints, only the newly appended bytes past the last newline are read and parsed.
+/// Cached by `(path, len, mtime)`. When the file has changed, it is read again, but the rows already parsed are kept
+/// when the bytes they came from are unchanged (same file, and the same SHA-256 of everything up to the last newline
+/// parsed): only what was appended after them is parsed. Hashing is far cheaper than parsing JSON, and checking every
+/// byte rather than a sample means an edit anywhere in the parsed part, even one that keeps the file's length, is
+/// always seen and the whole file parsed again.
 pub(crate) fn read_usage_rows(path: &Path) -> Arc<(Vec<serde_json::Value>, usize)> {
+    use sha2::{Digest, Sha256};
     static CACHE: OnceLock<Mutex<Vec<UsageCacheEntry>>> = OnceLock::new();
 
     let meta = fs::metadata(path).ok();
@@ -150,92 +129,51 @@ pub(crate) fn read_usage_rows(path: &Path) -> Arc<(Vec<serde_json::Value>, usize
         None => (None, None, None),
     };
 
-    let prev: Option<UsageCacheEntry> = if let Some(new_len) = len {
+    let prev: Option<UsageCacheEntry> = len.and_then(|_| {
         let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-        if let Ok(guard) = cache.lock() {
-            if let Some(entry) = guard.iter().rev().find(|e| e.path == path) {
-                if entry.len == new_len && entry.mtime == mtime && entry.file_id == file_id {
-                    return Arc::clone(&entry.parsed);
-                }
-                Some(entry.clone())
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    // Fast path: incremental O(1) tail read when the file grew via append and prefix fingerprints still match.
-    if let (Some(new_len), Some(prev)) = (len, prev)
-        && new_len >= prev.parsed_end
-        && prev.parsed_end > 0
-        && prev.file_id == file_id
-        && let Ok(mut file) = fs::File::open(path)
-        && verify_prefix(&mut file, prev.parsed_end, &prev.head_fp, &prev.tail_fp)
-        && file.seek(SeekFrom::Start(prev.parsed_end)).is_ok()
+        let guard = cache.lock().ok()?;
+        guard.iter().rev().find(|e| e.path == path).cloned()
+    });
+    if let (Some(entry), Some(new_len)) = (&prev, len)
+        && entry.len == new_len
+        && entry.mtime == mtime
+        && entry.file_id == file_id
     {
-        let mut tail_bytes = Vec::with_capacity((new_len - prev.parsed_end) as usize);
-        if file.read_to_end(&mut tail_bytes).is_ok() {
-            let mut rows = prev.parsed.0[..prev.committed_rows].to_vec();
-            let mut bad = prev.committed_bad;
-            let complete_rel = tail_bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-            parse_usage_lines(&tail_bytes[..complete_rel], &mut rows, &mut bad);
-            let committed_rows = rows.len();
-            let committed_bad = bad;
-            if complete_rel < tail_bytes.len() {
-                parse_usage_lines(&tail_bytes[complete_rel..], &mut rows, &mut bad);
-            }
-            let new_parsed_end = prev.parsed_end + complete_rel as u64;
-            let new_tail_fp = if complete_rel >= FINGERPRINT_BYTES {
-                tail_bytes[complete_rel - FINGERPRINT_BYTES..complete_rel].to_vec()
-            } else if complete_rel > 0 {
-                let keep = (FINGERPRINT_BYTES - complete_rel).min(prev.tail_fp.len());
-                let mut combined = prev.tail_fp[prev.tail_fp.len() - keep..].to_vec();
-                combined.extend_from_slice(&tail_bytes[..complete_rel]);
-                combined
-            } else {
-                prev.tail_fp
-            };
-            let parsed = Arc::new((rows, bad));
-            let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-            if let Ok(mut guard) = cache.lock() {
-                guard.retain(|e| e.path != path);
-                if guard.len() >= 8 {
-                    guard.remove(0);
-                }
-                guard.push(UsageCacheEntry {
-                    path: path.to_path_buf(),
-                    len: new_len,
-                    mtime,
-                    file_id,
-                    parsed_end: new_parsed_end,
-                    head_fp: prev.head_fp,
-                    tail_fp: new_tail_fp,
-                    committed_rows,
-                    committed_bad,
-                    parsed: Arc::clone(&parsed),
-                });
-            }
-            return parsed;
-        }
+        return Arc::clone(&entry.parsed);
     }
 
-    // Full read fallback (first read, truncation, replacement, or in-place edit).
     let bytes = fs::read(path).unwrap_or_default();
     let complete_end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let (mut rows, mut bad) = (Vec::new(), 0);
-    parse_usage_lines(&bytes[..complete_end], &mut rows, &mut bad);
-    let committed_rows = rows.len();
-    let committed_bad = bad;
+    // Rows already parsed are reused only when every byte they came from is unchanged.
+    let mut hasher = Sha256::new();
+    let reuse = prev.filter(|p| {
+        let end = p.parsed_end as usize;
+        p.file_id == file_id && end > 0 && end <= complete_end && {
+            hasher.update(&bytes[..end]);
+            <[u8; 32]>::from(hasher.clone().finalize()) == p.prefix_hash
+        }
+    });
+    let (mut rows, mut bad, start) = match &reuse {
+        Some(p) => (
+            p.parsed.0[..p.committed_rows].to_vec(),
+            p.committed_bad,
+            p.parsed_end as usize,
+        ),
+        None => {
+            hasher = Sha256::new();
+            (Vec::new(), 0, 0)
+        }
+    };
+    parse_usage_lines(&bytes[start..complete_end], &mut rows, &mut bad);
+    hasher.update(&bytes[start..complete_end]);
+    let prefix_hash: [u8; 32] = hasher.finalize().into();
+    let (committed_rows, committed_bad) = (rows.len(), bad);
+    // A last line still being written counts as unreadable until its newline comes, and is parsed again then.
     if complete_end < bytes.len() {
         parse_usage_lines(&bytes[complete_end..], &mut rows, &mut bad);
     }
     let parsed = Arc::new((rows, bad));
     if let Some(new_len) = len {
-        let (head_fp, tail_fp) = prefix_fingerprints(&bytes, complete_end);
         let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
         if let Ok(mut guard) = cache.lock() {
             guard.retain(|e| e.path != path);
@@ -248,8 +186,7 @@ pub(crate) fn read_usage_rows(path: &Path) -> Arc<(Vec<serde_json::Value>, usize
                 mtime,
                 file_id,
                 parsed_end: complete_end as u64,
-                head_fp,
-                tail_fp,
+                prefix_hash,
                 committed_rows,
                 committed_bad,
                 parsed: Arc::clone(&parsed),
@@ -510,6 +447,52 @@ mod tests {
         let _ = fs::remove_file(&path);
         let disk = JsonlUsageLedger::new(path);
         assert_usage_ledger_lsp_contract(&disk);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_same_length_edit_in_already_read_rows_is_seen() {
+        let dir = std::env::temp_dir().join(format!("ringo-usage-same-len-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usage.jsonl");
+        // Long enough that the edited row is neither in the first nor in the last 64 bytes.
+        let row = |agent: &str, input: u64| {
+            format!(
+                "{{\"agent\":\"{agent}\",\"input\":{input},\"pad\":\"{}\"}}\n",
+                "x".repeat(80)
+            )
+        };
+        let text = [row("claude", 10), row("codex", 20), row("agy", 30)].concat();
+        fs::write(&path, &text).unwrap();
+        assert_eq!(read_usage_rows(&path).0[1]["input"], 20);
+
+        // A hand edit of the middle row that keeps the file's length (20 -> 99), with a new modification time.
+        let edited = text.replacen("\"input\":20", "\"input\":99", 1);
+        assert_eq!(edited.len(), text.len());
+        fs::write(&path, &edited).unwrap();
+        let later = SystemTime::now() + std::time::Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let rows = read_usage_rows(&path);
+        assert_eq!(rows.0.len(), 3);
+        assert_eq!(
+            rows.0[1]["input"], 99,
+            "the edited row is read again, not served from the cache"
+        );
+
+        // An append after the edit still parses only the new row and keeps the edited one.
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(row("local", 40).as_bytes()).unwrap();
+        drop(f);
+        let rows = read_usage_rows(&path);
+        assert_eq!(rows.0.len(), 4);
+        assert_eq!(rows.0[1]["input"], 99);
+        assert_eq!(rows.0[3]["input"], 40);
         let _ = fs::remove_dir_all(&dir);
     }
 
