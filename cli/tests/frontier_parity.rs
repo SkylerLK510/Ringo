@@ -146,9 +146,8 @@ fn frontier_codex_and_agy_argv_contain_no_local_injections() {
         let agent = Agent::from_name(name).unwrap();
         session.programs.insert(agent, fake);
 
-        let id = session
-            .launch_agent(agent, false, "Inspect calc.py and tell me what f(2) returns.")
-            .unwrap();
+        let prompt = "Inspect calc.py and tell me what f(2) returns.";
+        let id = session.launch_agent(agent, false, prompt).unwrap();
         wait_for_job(&mut session, id);
         assert_eq!(session.job(id).unwrap().status, Status::Done);
 
@@ -156,5 +155,38 @@ fn frontier_codex_and_agy_argv_contain_no_local_injections() {
         assert!(!args.contains("local-worker"), "{name}: {args}");
         assert!(!args.contains("preloaded_file_"), "{name}: {args}");
         assert!(!args.contains("[ringo:reminder]"), "{name}: {args}");
+        assert!(!args.contains("--raw-user-prompt"), "{name}: {args}");
+
+        // The prompt the agent got is the owner's message, byte for byte: Codex's turn/start text input, agy's one
+        // stream-json stdin message.
+        let stdin = fs::read_to_string(tmp.path().join(format!("{name}_stdin.txt"))).unwrap();
+        let mut texts = Vec::new();
+        for line in stdin.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            if name == "codex" && v["method"] != "turn/start" {
+                continue;
+            }
+            collect_strings(&v, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|t| t == prompt),
+            "{name}: the prompt was not sent as is: {stdin}"
+        );
+        for t in &texts {
+            assert!(
+                !t.contains("[ringo:preloaded]") && !t.contains("[ringo:reminder]"),
+                "{name}: {t}"
+            );
+        }
+    }
+}
+
+/// Every string in a JSON value, depth first.
+fn collect_strings(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(a) => a.iter().for_each(|x| collect_strings(x, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|x| collect_strings(x, out)),
+        _ => {}
     }
 }

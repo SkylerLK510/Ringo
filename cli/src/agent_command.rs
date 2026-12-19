@@ -22,6 +22,9 @@ pub(super) struct CommandRequest<'a> {
     pub ws_ctx: Option<&'a str>,
     /// Whether that context goes in the agent's cached system/developer prefix rather than the message.
     pub ws_in_prefix: bool,
+    /// `sent` is the owner's message exactly as they typed it, with nothing of Ringo's around it: the local worker
+    /// may then read the files it names (`--raw-user-prompt`), which it must not do for records or other agents' text.
+    pub raw_owner_turn: bool,
 }
 
 pub(super) struct PreparedCommand {
@@ -52,6 +55,7 @@ impl Session {
             own_tools,
             ws_ctx,
             ws_in_prefix,
+            raw_owner_turn,
         } = request;
         let spec = agent.spec();
         let mut cmd = Command::new(self.program(agent));
@@ -801,6 +805,9 @@ impl Session {
                 }
                 if let Some(sid) = resume {
                     cmd.args(["--resume", sid]);
+                }
+                if raw_owner_turn {
+                    cmd.arg("--raw-user-prompt");
                 }
                 input = Some(sent.clone());
                 Style::Local

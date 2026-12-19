@@ -47,9 +47,16 @@ fn main() {
         }
         return;
     }
+    // What a provider read on stdin, line by line, for tests that pin the exact bytes a turn sends.
+    let stdin_log = root.join(format!("{provider}_stdin.txt"));
+    let record = |line: &str| {
+        let mut f = OpenOptions::new().create(true).append(true).open(&stdin_log).unwrap();
+        f.write_all(format!("{line}\n").as_bytes()).unwrap();
+    };
     if provider == "codex" {
         for line in input {
             let line = line.unwrap();
+            record(&line);
             if line.contains(r#""method":"initialize""#) {
                 println!("{}", r#"{"id":1,"result":{"userAgent":"codex-cli 0.177.1"}}"#);
             } else if line.contains(r#""method":"thread/start""#) {
@@ -75,7 +82,9 @@ fn main() {
         }
         return;
     }
-    let _ = input.next();
+    if let Some(Ok(line)) = input.next() {
+        record(&line);
+    }
     match provider {
         "agy" => {
             println!("{}", r#"{"event":"init","conversation_id":"agy-1"}"#);
