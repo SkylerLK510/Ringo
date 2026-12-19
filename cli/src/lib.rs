@@ -31,6 +31,7 @@ pub mod snapshot;
 pub mod trace;
 pub mod turn_policy;
 pub mod usage_ledger;
+pub mod verify_gate;
 #[cfg(test)]
 use snapshot::{fits_store, git_path_text, undo_store};
 use snapshot::{git, git_raw, run_git};
@@ -1296,6 +1297,8 @@ pub struct Session {
     pub compactions: u32,
     /// Cumulative context tokens shed across Ringo handoff compactions in this session.
     pub context_saved: u64,
+    /// Ringo-owned post-turn verification gate (`/check auto on|off`, `/check last`).
+    pub verify_gate: verify_gate::VerificationGate,
     /// A line for the first read turn's log: the variable's value was not a mode.
     context_note: Option<String>,
     /// The context mode came from the turn policy (an evaluation arm), not from RINGO_CONTEXT.
@@ -2039,6 +2042,7 @@ impl Session {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".codex"));
         let configured_mcps = base_prompt::discover_configured_mcps(&home, &codex_home, &repo);
+        let verify_gate = verify_gate::VerificationGate::load(&repo);
         Ok(Session {
             repo,
             git: project.is_some(),
@@ -2080,6 +2084,7 @@ impl Session {
             edit_tx_guard: env_flag("RINGO_EDIT_TX_GUARD"),
             compactions: 0,
             context_saved: 0,
+            verify_gate,
             context_note,
             context_from_policy: false,
             bases: HashMap::new(),

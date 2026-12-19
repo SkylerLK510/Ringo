@@ -375,6 +375,8 @@ after every turn, so a crash loses at most the turn it cut short.
 |---|---|
 | `/setup` | connect, re-sign in, or remove an agent |
 | `/connect [NAME\|web yes\|no]` | manage connected services (GitHub, Git, ClickUp...) and web access yes/no |
+| `/check auto on\|off` | toggle Ringo's post-turn verification gate for this project (off by default) |
+| `/check last` | inspect the last verification gate verdict, check output, and review summary |
 | `/doctor` | check connected subscriptions, subscription-only billing hygiene, and Python/git readiness |
 | `/status` | alias for `/doctor` |
 | `/env [COMMAND]` | manage workspace targets and select prompt context. Agent processes run in the local project or job worktree |

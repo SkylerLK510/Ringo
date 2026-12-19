@@ -1348,6 +1348,19 @@ struct App {
     release: Option<crate::updates::Release>,
     /// Background `/status` / `/doctor` probe so subscription/environment checks never block the UI thread.
     doctor_job: Option<std::thread::JoinHandle<String>>,
+    /// Background post-turn verification gate so local checks and cross-vendor review never block the UI thread.
+    #[allow(clippy::type_complexity)]
+    verify_job: Option<(
+        usize,
+        usize,
+        Agent,
+        std::thread::JoinHandle<(
+            ringo_cli::verify_gate::VerificationGate,
+            ringo_cli::verify_gate::GateRecord,
+        )>,
+    )>,
+    /// Tracks `(retry_job_id, root_turn_id)` so auto-retry turns share the original root turn's block cap.
+    verify_retry_root: Option<(usize, usize)>,
     /// Plan reads under way, one thread an agent, each with whether its answer goes into the conversation (/usage)
     /// or only into `limits` (the side panel's gauges).
     plans: Vec<(Agent, bool, std::thread::JoinHandle<PlanRead>)>,
@@ -1522,6 +1535,8 @@ impl App {
             releasing: None,
             release: None,
             doctor_job: None,
+            verify_job: None,
+            verify_retry_root: None,
             plans: Vec::new(),
             listing: None,
             offered: Vec::new(),
@@ -2352,7 +2367,37 @@ impl App {
             return;
         };
         let agent = *agent;
-        if job.tier != Tier::Ultra || job.changed.is_empty() || self.revision_id == Some(id) {
+        let is_ultra = job.tier == Tier::Ultra;
+        let changed = job.changed.clone();
+        let asked_by_none = job.asked_by.is_none();
+        if self.s.verify_gate.enabled && !changed.is_empty() && asked_by_none && self.verify_job.is_none() {
+            let root_turn_id = match self.verify_retry_root.take() {
+                Some((retry_id, root)) if retry_id == id => root,
+                _ => id,
+            };
+            let mut gate = self.s.verify_gate.clone();
+            let repo = self.s.repo.clone();
+            let changed_for_gate = changed.clone();
+            let configured = self.agents.clone();
+            self.s.jobs[id - 1].activity = "check: running...".into();
+            let handle = std::thread::spawn(move || {
+                let rec = gate.evaluate(
+                    ringo_cli::verify_gate::GateRequest {
+                        root_turn_id,
+                        author: agent,
+                        configured_agents: &configured,
+                        repo: &repo,
+                        files_changed: &changed_for_gate,
+                        is_check_turn: false,
+                    },
+                    ringo_cli::verify_gate::run_local_check,
+                    |reviewer, _| ringo_cli::verify_gate::run_cross_vendor_review(&repo, agent, reviewer),
+                );
+                (gate, rec)
+            });
+            self.verify_job = Some((id, root_turn_id, agent, handle));
+        }
+        if !is_ultra || changed.is_empty() || self.revision_id == Some(id) {
             return;
         }
         if let Some((review, ..)) = self.checking {
@@ -3009,6 +3054,48 @@ impl App {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Background post-turn verification gate completion; sends bounded retry feedback when `Blocked`.
+    fn verify_done(&mut self) -> bool {
+        if !self.verify_job.as_ref().is_some_and(|(_, _, _, h)| h.is_finished()) {
+            return false;
+        }
+        let Some((job_id, root_turn_id, author, handle)) = self.verify_job.take() else {
+            return false;
+        };
+        match handle.join() {
+            Ok((gate_state, record)) => {
+                self.s.verify_gate.merge_from(gate_state);
+                let line = record.last_line();
+                if let Some(job) = self.s.jobs.get_mut(job_id.saturating_sub(1)) {
+                    job.activity = line.clone();
+                }
+                self.say(format!("  {line}"));
+                if record.verdict == ringo_cli::verify_gate::GateVerdict::Blocked {
+                    let prompt = record.retry_prompt();
+                    let label = format!(
+                        "auto-check retry ({}/{})",
+                        record.block_count,
+                        ringo_cli::verify_gate::MAX_BLOCKS_PER_ROOT
+                    );
+                    match self.talk(author, prompt, label) {
+                        Ok(_) => {
+                            let retry_job_id = self.s.jobs.len();
+                            self.verify_retry_root = Some((retry_job_id, root_turn_id));
+                        }
+                        Err(err) => self.say(format!("  check retry failed: {err}")),
+                    }
+                }
+                true
+            }
+            Err(payload) => {
+                let msg = panic_message(payload.as_ref());
+                self.record_failure("check", format!("background verification gate panicked: {msg}"));
+                self.say(format!("  verification gate failed unexpectedly: {msg}"));
+                true
+            }
         }
     }
 
@@ -4323,6 +4410,14 @@ impl App {
                     .flatten()
                     .reduce(|a, b| format!("{a}\n{b}"))
             }
+            Cmd::Check(check_cmd) => match check_cmd {
+                commands::CheckCmd::Status => Some(self.s.verify_gate.status_line(&self.s.repo)),
+                commands::CheckCmd::Auto(on) => match self.s.verify_gate.set_enabled(&self.s.repo, on) {
+                    Ok(()) => Some(self.s.verify_gate.status_line(&self.s.repo)),
+                    Err(e) => Some(format!("  could not save auto-check setting: {e}")),
+                },
+                commands::CheckCmd::Last => Some(self.s.verify_gate.last_report()),
+            },
             Cmd::Doctor => {
                 if self.doctor_job.is_some() {
                     return Ok(Some(
@@ -6362,6 +6457,7 @@ pub fn run(start: Start) -> ExitCode {
             || !app.plans.is_empty()
             || app.listing.is_some()
             || app.doctor_job.is_some()
+            || app.verify_job.is_some()
             || app.releasing.is_some()
             || app.quota.is_some()
             || updating;
@@ -6460,6 +6556,7 @@ pub fn run(start: Start) -> ExitCode {
         dirty |= app.release_done();
         dirty |= app.models_done();
         dirty |= app.doctor_done();
+        dirty |= app.verify_done();
         let asking = app.s.pending().map(|(_, p)| p.id.clone());
         if asking != app.asked.as_ref().map(|(id, _)| id.clone()) {
             app.asked = asking.map(|id| (id, Instant::now()));
