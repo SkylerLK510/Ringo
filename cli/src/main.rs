@@ -64,6 +64,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "design",
     "work",
     "check",
+    "report",
     "research",
     "wait",
     "release",
@@ -286,7 +287,7 @@ fn main() -> ExitCode {
         }
         Some("review" | "design" | "work") => pipeline(args),
         Some("tools") => tools(&args[1..]),
-        Some("research" | "release" | "check") => harness(args),
+        Some("research" | "release" | "check" | "report") => harness(args),
         // A word Ringo does not know is answered here, not by ringo.py's parser, which names a file the owner never
         // ran and lists two of the commands.
         Some(other) => {

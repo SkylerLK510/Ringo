@@ -45,6 +45,8 @@ has a model from another vendor than the one that wrote the change review it, an
 ringo check --test "python3 -m pytest -q"     # or declare the checks once, below
 ringo check --last                            # print the newest receipt again
 ringo check --demo                            # no sign-in: a built-in change and a bundled example review
+ringo report last                             # redacted vendor bug-report draft from the newest receipt
+ringo report last --open                      # open the prefilled vendor issue form in your browser (never submits)
 ```
 
 `--demo` checks a small built-in repository where an agent's change passes its visible test but is wrong for
