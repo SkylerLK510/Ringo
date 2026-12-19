@@ -435,7 +435,7 @@ def main(argv=None):
     author_model = (
         args.author_model
         or os.environ.get('RINGO_AUTHOR_MODEL')
-        or os.environ.get('CLAUDE_MODEL' if author == 'claude' else 'CODEX_MODEL')
+        or {'claude': os.environ.get('CLAUDE_MODEL'), 'codex': os.environ.get('CODEX_MODEL')}.get(author)
         or ''
     ).strip() or None
     author_cost_raw = args.author_cost_usd if args.author_cost_usd is not None else os.environ.get('RINGO_AUTHOR_COST_USD')
