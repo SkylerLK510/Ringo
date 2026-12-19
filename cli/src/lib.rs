@@ -31,14 +31,11 @@ pub mod snapshot;
 pub mod trace;
 pub mod turn_policy;
 pub mod usage_ledger;
-use snapshot::{git, git_raw, run_git};
 #[cfg(test)]
 use snapshot::{fits_store, git_path_text, undo_store};
+use snapshot::{git, git_raw, run_git};
 pub mod warm;
 pub mod workspace;
-pub use usage_ledger::JobUsage;
-#[cfg(test)]
-use usage_ledger::{append_row, read_usage_rows};
 use parse::{Note, Parser, Permission, Style, Tokens};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -51,6 +48,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+pub use usage_ledger::JobUsage;
+#[cfg(test)]
+use usage_ledger::{append_row, read_usage_rows};
 
 const LOG_LINES: usize = 2000; // per job in memory; the full stream is on disk
 /// Fallback between-turn handoff ceiling when an agent's fixed base is not yet measured (see `Session::handoff`).
@@ -340,9 +340,8 @@ impl Spec {
             ));
         }
         let adapter_name = text("adapter").unwrap_or_else(|| "plain".to_string());
-        let adapter = Adapter::from_name(&adapter_name).ok_or_else(|| {
-            format!("{name}: no adapter `{adapter_name}` (codex, claude, agy, local or plain)")
-        })?;
+        let adapter = Adapter::from_name(&adapter_name)
+            .ok_or_else(|| format!("{name}: no adapter `{adapter_name}` (codex, claude, agy, local or plain)"))?;
         let read = v.get("read").and_then(|b| b.as_bool()).unwrap_or(false);
         let instructions = text("instructions").filter(|p| !p.trim().is_empty());
         let skills = v.get("skills").and_then(|b| b.as_bool()).unwrap_or(false);
@@ -843,7 +842,6 @@ pub fn always_asks(rules: &[String], p: &Permission) -> bool {
                 .is_some_and(rewrites_remote))
 }
 
-
 /// Whether a task names a service only the owner's connectors reach. An identifier (`email_parser`) is one word.
 pub fn names_connector(task: &str) -> bool {
     names_connector_allowed(task, &[])
@@ -1152,7 +1150,6 @@ fn step_poll_key(step: &str) -> Option<String> {
         _ => None,
     }
 }
-
 
 /// Codex's retries as the output thread sees them (since when, the last error), shared with the runner so a turn
 /// that keeps retrying and then goes quiet is still stopped (`Session::check_retry_stalls`); `stalled` is the message
@@ -1710,7 +1707,6 @@ fn record_cap(fills: u64, base: Option<u64>) -> usize {
     4 * (fills.saturating_sub(base.unwrap_or(fills / 2)) * 3 / 8) as usize
 }
 
-
 const RECORD_CUT: &str = "… (cut; the whole is in the record)";
 
 /// A prefix within a byte budget, with the notice inside that budget and no split UTF-8 codepoint.
@@ -2105,9 +2101,7 @@ impl Session {
             diagnostics_dropped: 0,
             pending_dev_diagnostics: VecDeque::new(),
             started_at: Instant::now(),
-            usage_ledger: std::sync::Arc::new(usage_ledger::JsonlUsageLedger::new(
-                resolved(root).join("usage.jsonl"),
-            )),
+            usage_ledger: std::sync::Arc::new(usage_ledger::JsonlUsageLedger::new(resolved(root).join("usage.jsonl"))),
             root: resolved(root),
             claude_limits: None,
             codex_limits: None,
@@ -3363,7 +3357,10 @@ impl Session {
             ));
         }
         let (name, spec) = (agent.name(), agent.spec());
+        // Only a built-in agent that cannot ask (grok, which runs with --always-approve) is refused here: an agent the
+        // owner added runs with the arguments they gave it, as it did before the adapter protocol.
         if self.mode == Mode::Ask
+            && !spec.custom
             && let Some(err) = spec.adapter.protocol().ask_mode_error(name)
         {
             return Err(err);

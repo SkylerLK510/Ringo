@@ -534,12 +534,18 @@ mod tests {
 
             let caps = proto.capabilities();
             // Capability-consistent spec validation (LSP: no hidden special cases).
-            assert_eq!(proto.validate_spec("test", true, false, false).is_ok(), caps.supports_read_only);
+            assert_eq!(
+                proto.validate_spec("test", true, false, false).is_ok(),
+                caps.supports_read_only
+            );
             assert_eq!(
                 proto.validate_spec("test", false, true, false).is_ok(),
                 caps.supports_instructions
             );
-            assert_eq!(proto.validate_spec("test", false, false, true).is_ok(), caps.supports_skills);
+            assert_eq!(
+                proto.validate_spec("test", false, false, true).is_ok(),
+                caps.supports_skills
+            );
             assert!(proto.validate_spec("test", false, false, false).is_ok());
 
             // Capability-consistent Ask-mode gating.

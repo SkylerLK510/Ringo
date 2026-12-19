@@ -510,7 +510,8 @@ impl Session {
                     .len();
                 if !state_ledger.is_empty() || ev_count > 0 {
                     // The local worker has the lookup tools built in; Claude and Codex only when they are mounted.
-                    let tools = agent.spec().adapter.capabilities().native_tools_without_mcp || self.context_mcp_enabled();
+                    let tools =
+                        agent.spec().adapter.capabilities().native_tools_without_mcp || self.context_mcp_enabled();
                     let mut brief = state_ledger.render_epoch_brief(id as u32, ev_count, Some(&self.repo), tools);
                     let receipt = state_ledger.verify_and_sign(&mut brief, ev_count, Some(&self.repo));
                     let mut chain = crate::trace::TraceChain::open(&self.dir);

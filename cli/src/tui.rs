@@ -278,7 +278,6 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-
 /// The names Claude Code takes for its models whatever the plan (its `--model` aliases); it has no list to read.
 const CLAUDE_MODELS: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
 
