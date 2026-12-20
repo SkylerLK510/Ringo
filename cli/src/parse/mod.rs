@@ -15,7 +15,7 @@ mod types;
 
 pub use types::{
     FAILED, Note, Permission, RESUME_GONE, STARTED, STEER_ID, StepKind, StepMeta, StepStatus, Style, Thought, Tokens,
-    UNFINISHED,
+    UNFINISHED, sanitize_event_type,
 };
 
 use crate::limits::{self, Clock, Limit};
@@ -769,6 +769,43 @@ impl Parser {
             .dialect()
             .validate_finish(self.completed, self.reply.trim().is_empty())
     }
+}
+
+/// `ringo canary-parse claude|codex|agy`: runs a vendor CLI's raw stdout through the same parser a real turn uses
+/// and reports what the vendor canary needs: how many lines it read, each unrecognized event type
+/// ([`Note::UnknownEvent`], sanitized, never payloads) with its count, the reply, and whether the turn
+/// counted as finished ([`Parser::finish`]). `None` for a style the canary does not probe.
+pub fn canary_report(style_name: &str, input: impl std::io::BufRead) -> Option<Value> {
+    let style = match style_name {
+        "claude" => Style::Claude,
+        "codex" => Style::Codex,
+        "agy" => Style::Agy,
+        _ => return None,
+    };
+    let mut parser = Parser::new(style);
+    let mut lines = 0u64;
+    let mut unknown: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for line in input.lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        lines += 1;
+        for note in parser.line(&line) {
+            if let Note::UnknownEvent(kind) = note {
+                *unknown.entry(kind).or_default() += 1;
+            }
+        }
+    }
+    let finished = parser.finish();
+    Some(serde_json::json!({
+        "agent": style_name,
+        "lines": lines,
+        "unknown_events": unknown,
+        "finished": finished.is_ok(),
+        "error": finished.err(),
+        "reply": parser.reply().chars().take(200).collect::<String>(),
+    }))
 }
 
 /// Whether text says a resumed Claude conversation is gone from its store.

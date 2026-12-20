@@ -1,0 +1,94 @@
+name: Vendor Release Canary
+
+on:
+  schedule:
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  uncredentialed-canary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install latest public vendor CLIs (uncredentialed)
+        run: |
+          npm install --ignore-scripts -g @anthropic-ai/claude-code@latest @openai/codex@latest
+          # Claude Code's npm package is a launcher; its native binary comes from the install script that
+          # --ignore-scripts skipped. Without it `claude --version` exits 126 and every check fails.
+          node "$(npm root -g)/@anthropic-ai/claude-code/install.cjs"
+          claude --version
+          codex --version
+
+      - name: Run uncredentialed CLI flag and schema canary
+        id: canary
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/vendor_canary.py --agent claude --agent codex --fail-on-untested --json | tee canary-report.json
+
+      - name: Report untested vendor versions or contract breaks via deduped issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 - << 'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+
+          report_path = Path("canary-report.json")
+          if not report_path.exists():
+              sys.exit(0)
+          report = json.loads(report_path.read_text(encoding="utf-8"))
+          hard_failures = report.get("hard_failures", [])
+          warnings = report.get("warnings", [])
+          if not hard_failures and not warnings:
+              sys.exit(0)
+
+          title = "Vendor CLI canary: untested release or contract drift detected"
+          lines = ["Uncredentialed daily canary detected vendor CLI drift:"]
+          if hard_failures:
+              lines.append("\n### Failures")
+              lines.extend(f"- {f}" for f in hard_failures)
+          if warnings:
+              lines.append("\n### Warnings")
+              lines.extend(f"- {w}" for w in warnings)
+          body = "\n".join(lines) + "\n"
+
+          # `gh issue create --label` fails when the label does not exist yet; --force makes this idempotent.
+          subprocess.run(
+              ["gh", "label", "create", "vendor-canary", "--force", "--color", "d93f0b",
+               "--description", "Vendor CLI release canary"],
+              check=True,
+          )
+          existing = subprocess.run(
+              ["gh", "issue", "list", "--state", "open", "--label", "vendor-canary", "--json", "number,title"],
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          issues = json.loads(existing.stdout) if existing.stdout.strip() else []
+          if issues:
+              num = str(issues[0]["number"])
+              subprocess.run(["gh", "issue", "edit", num, "--body", body], check=True)
+          else:
+              subprocess.run(
+                  ["gh", "issue", "create", "--title", title, "--label", "vendor-canary", "--body", body],
+                  check=True,
+              )
+          PY

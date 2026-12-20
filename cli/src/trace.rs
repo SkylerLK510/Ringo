@@ -60,6 +60,14 @@ pub struct TurnTrace {
     pub tokens: u64,
     #[serde(default)]
     pub compacted_by_provider: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub unknown_events: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_unknown_event: Option<String>,
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +308,29 @@ impl TraceLog {
     }
 
     /// Human-readable `/trace` output showing thread lineage, compaction splits, and per-agent coverage.
+    /// Summarizes unrecognized vendor stream events observed across turns in this session, grouped by agent.
+    /// Returns `(agent, total_unknown_events, first_unknown_event)` sorted by agent name.
+    pub fn unknown_event_summary(&self) -> Vec<(String, u32, Option<String>)> {
+        let mut by_agent: BTreeMap<String, (u32, Option<String>)> = BTreeMap::new();
+        for turn in &self.turns {
+            if turn.unknown_events == 0 {
+                continue;
+            }
+            let entry = by_agent.entry(turn.agent.clone()).or_insert((0, None));
+            entry.0 = entry.0.saturating_add(turn.unknown_events);
+            if entry.1.is_none() {
+                entry.1 = turn
+                    .first_unknown_event
+                    .as_deref()
+                    .map(crate::parse::sanitize_event_type);
+            }
+        }
+        by_agent
+            .into_iter()
+            .map(|(agent, (count, first))| (agent, count, first))
+            .collect()
+    }
+
     pub fn format_trace_view(
         &self,
         agents: &[&str],
@@ -1218,6 +1249,8 @@ mod tests {
             steps_failed: 0,
             tokens: 12_000,
             compacted_by_provider: false,
+            unknown_events: 0,
+            first_unknown_event: None,
         }
     }
 

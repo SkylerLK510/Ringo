@@ -113,8 +113,8 @@ pub fn compatibility(agent: Agent, installed: Option<&str>) -> Compatibility {
     // Exact versions exercised in docs/reference/SHELL.md and the pinned containment workflow. Versions
     // between these points may work, but the project has no test evidence for all of them.
     let tested_versions: &[_] = match agent.name() {
-        "claude" => &["2.1.290", "2.1.316", "2.1.322"],
-        "codex" => &["0.165.0", "0.166.0", "0.167.0", "0.169.0", "0.170.0"],
+        "claude" => &["2.1.290", "2.1.316", "2.1.322", "2.1.353"],
+        "codex" => &["0.165.0", "0.166.0", "0.167.0", "0.169.0", "0.170.0", "0.179.0"],
         "agy" => &["1.4.12", "1.5.5", "1.5.8"],
         _ => &[],
     };
