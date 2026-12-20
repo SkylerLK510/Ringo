@@ -98,10 +98,15 @@ impl WorktreeManager {
             let Some(path) = current_path.as_ref() else {
                 continue;
             };
-            if path == &self.repo {
+            let listed = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if listed == self.repo {
                 continue;
             }
-            if path.starts_with(self.worktrees_dir()) {
+            let root = self
+                .worktrees_dir()
+                .canonicalize()
+                .unwrap_or_else(|_| self.worktrees_dir());
+            if listed.starts_with(&root) {
                 let _ = git(
                     &self.repo,
                     &["worktree", "remove", "--force", path.to_str().unwrap_or("")],

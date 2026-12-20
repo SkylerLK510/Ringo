@@ -68,7 +68,7 @@ fn init_repo(tag: &str) -> PathBuf {
     .unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-m", "init"]);
-    repo
+    repo.canonicalize().unwrap()
 }
 
 fn node(id: &str, allowed: &[&str], readonly: &[&str], depends: &[&str], setup: bool) -> HtnNode {
@@ -343,18 +343,21 @@ fn worktree_isolation_checks_tamper_and_orphan_prune() {
     let _ = fs::remove_file(task_dir.join("worktree.lock"));
     let _ = fs::remove_file(task_dir.join("htn").join("worktrees.json"));
     mgr.prune_orphans().unwrap();
-    let listed = mgr.list_worktrees().unwrap();
-    let extra: Vec<_> = listed
-        .lines()
-        .filter(|line| !line.contains(repo.to_str().unwrap()))
-        .collect();
-    assert!(extra.is_empty(), "orphans remain: {listed}");
     let porcelain = Command::new("git")
-        .args(["-C", repo.to_str().unwrap(), "worktree", "list"])
+        .args(["-C", repo.to_str().unwrap(), "worktree", "list", "--porcelain"])
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&porcelain.stdout);
-    assert_eq!(text.lines().count(), 1, "{text}");
+    let worktrees: Vec<PathBuf> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .map(|path| {
+            PathBuf::from(path)
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(path))
+        })
+        .collect();
+    assert_eq!(worktrees, vec![repo.clone()], "orphans remain: {text}");
 
     let _ = fs::remove_dir_all(&repo);
     let _ = fs::remove_dir_all(&task_dir);
