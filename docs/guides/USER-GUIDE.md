@@ -383,6 +383,8 @@ after every turn, so a crash loses at most the turn it cut short.
 |---|---|
 | `/setup` | connect, re-sign in, or remove an agent |
 | `/connect [NAME\|web yes\|no]` | manage connected services (GitHub, Git, ClickUp...) and web access yes/no |
+| `/check auto on\|review\|off` | run `ringo check` after each turn that edits files, for this project (off by default). `on` runs the project's checks only (0 model calls); `review` also has a model from another vendor review a passing change (paid, at most $0.50 and 300 s a review). A failed check or review defects go back to the agent, at most twice a turn; anything Ringo can't decide is reported to you, not the agent |
+| `/check last` | inspect the last verification gate verdict, its receipt, and the review summary |
 | `/doctor` | check connected subscriptions, subscription-only billing hygiene, unknown vendor event canary, and Python/git readiness |
 | `/status` | alias for `/doctor` |
 | `/env [COMMAND]` | manage workspace targets and select prompt context. Agent processes run in the local project or job worktree |

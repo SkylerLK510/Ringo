@@ -233,6 +233,9 @@ pub enum Note {
     /// The provider finished compacting the root conversation in place (Claude's `compact_boundary` with no parent
     /// tool use; Codex's completed `contextCompaction` item on this turn's own thread).
     Compacted,
+    /// What the turn cost in USD, as the agent's CLI reports it (Claude Code's `total_cost_usd`); agents on plan
+    /// credits report none.
+    CostUsd(f64),
     /// An unrecognized vendor stream event type/method. Carries only a sanitized identifier
     /// (`^[a-zA-Z0-9._:/-]{1,64}$`), never event content or payloads.
     UnknownEvent(String),

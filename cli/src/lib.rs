@@ -32,6 +32,7 @@ pub mod snapshot;
 pub mod trace;
 pub mod turn_policy;
 pub mod usage_ledger;
+pub mod verify_gate;
 #[cfg(test)]
 use snapshot::{fits_store, git_path_text, undo_store};
 use snapshot::{git, git_raw, run_git};
@@ -1008,6 +1009,8 @@ pub struct Job {
     pub unknown_events: u32,
     /// First sanitized unrecognized event type observed in this turn (never event content).
     pub first_unknown_event: Option<String>,
+    /// What the turn cost in USD as its CLI reported it (`Note::CostUsd`), summed over its results; None when unreported.
+    pub cost_usd: Option<f64>,
     /// Whether the provider may compact this turn under the policy it started with.
     native_compaction_expected: bool,
     /// Exact byte accounting of assembled text (`Assembly::report`), including a failed admission: the usage row's `assembly`.
@@ -1304,6 +1307,8 @@ pub struct Session {
     pub compactions: u32,
     /// Cumulative context tokens shed across Ringo handoff compactions in this session.
     pub context_saved: u64,
+    /// Ringo-owned post-turn verification gate (`/check auto on|off`, `/check last`).
+    pub verify_gate: verify_gate::VerificationGate,
     /// A line for the first read turn's log: the variable's value was not a mode.
     context_note: Option<String>,
     /// The context mode came from the turn policy (an evaluation arm), not from RINGO_CONTEXT.
@@ -2047,6 +2052,7 @@ impl Session {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".codex"));
         let configured_mcps = base_prompt::discover_configured_mcps(&home, &codex_home, &repo);
+        let verify_gate = verify_gate::VerificationGate::load(&repo);
         Ok(Session {
             repo,
             git: project.is_some(),
@@ -2088,6 +2094,7 @@ impl Session {
             edit_tx_guard: env_flag("RINGO_EDIT_TX_GUARD"),
             compactions: 0,
             context_saved: 0,
+            verify_gate,
             context_note,
             context_from_policy: false,
             bases: HashMap::new(),
@@ -3321,6 +3328,7 @@ impl Session {
             compactions: 0,
             unknown_events: 0,
             first_unknown_event: None,
+            cost_usd: None,
             native_compaction_expected: self.context_mode == context_policy::Mode::Off
                 || self.compaction_window.is_some()
                 || title.trim() == "/compact",
@@ -5832,6 +5840,7 @@ impl Session {
                                 job.first_unknown_event = Some(kind);
                             }
                         }
+                        Note::CostUsd(usd) => job.cost_usd = Some(job.cost_usd.unwrap_or(0.0) + usd),
                         Note::Permission(_) | Note::Unserved(_) => {} // handled above
                     }
                     if (acted || used || compacted)
