@@ -461,9 +461,47 @@ fn task_binding(cwd: &Path) -> (PathBuf, bool) {
     }
 }
 
+fn is_openai_plan_spec(spec: &str) -> bool {
+    spec == "openai-plan" || spec.starts_with("openai-plan:")
+}
+
+/// True when a pipeline invocation selects a Python-only backend (`openai-plan` / `openai-plan:*`)
+/// that the native Rust harness does not execute directly yet.
+fn uses_python_only_backend(args: &[OsString]) -> bool {
+    const BACKEND_FLAGS: &[&str] = &["--backend", "--checker-backend", "--builder", "--reviewer"];
+    let mut i = 1; // skip subcommand (`review`, `design`, `work`)
+    while i < args.len() {
+        if let Some(arg) = args[i].to_str() {
+            if arg == "--" {
+                break;
+            }
+            if BACKEND_FLAGS.contains(&arg) {
+                if let Some(val) = args.get(i + 1).and_then(|v| v.to_str())
+                    && is_openai_plan_spec(val)
+                {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            if let Some((flag, val)) = arg.split_once('=')
+                && BACKEND_FLAGS.contains(&flag)
+                && is_openai_plan_spec(val)
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// `ringo review|design|work ...`: the native runtime when the release gate selects it, else ringo.py.
 fn pipeline(args: Vec<OsString>) -> ExitCode {
     use ringo_cli::rt::Selection;
+    if uses_python_only_backend(&args) {
+        return harness(args);
+    }
     match ringo_cli::rt::select(&ringo_cli::ringo_home()) {
         Ok(Selection::Native(identity)) => {
             let argv: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -585,5 +623,32 @@ mod tests {
         assert_eq!(closest_match("updtae", &cmds, 2), Some("update"));
         assert_eq!(closest_match("doctr", &cmds, 2), Some("doctor"));
         assert_eq!(closest_match("frobnicate", &cmds, 2), None);
+    }
+
+    #[test]
+    fn uses_python_only_backend_detects_openai_plan_flags() {
+        let os = |items: &[&str]| -> Vec<OsString> { items.iter().map(OsString::from).collect() };
+        assert!(uses_python_only_backend(&os(&["review", "--backend", "openai-plan"])));
+        assert!(uses_python_only_backend(&os(&[
+            "review",
+            "--backend=openai-plan:gpt-5"
+        ])));
+        assert!(uses_python_only_backend(&os(&[
+            "design",
+            "--checker-backend",
+            "openai-plan:gpt-5.4"
+        ])));
+        assert!(!uses_python_only_backend(&os(&["review", "--backend", "claude"])));
+        assert!(!uses_python_only_backend(&os(&[
+            "review",
+            "--backend",
+            "codex-chatgpt"
+        ])));
+        assert!(!uses_python_only_backend(&os(&[
+            "review",
+            "--",
+            "--backend",
+            "openai-plan"
+        ])));
     }
 }

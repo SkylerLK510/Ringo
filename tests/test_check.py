@@ -259,5 +259,22 @@ class CheckTest(unittest.TestCase):
             self.assertIn('; changed files: compact', prompts[name].read_text())
             self.assertLess(len(prompts[name].read_text()), len(default_text))
 
+    def test_diverged_branch_uses_merge_base_for_diffstat_and_task_kind(self):
+        self.git('commit', '-qam', 'base-clean')
+        self.git('branch', '-M', 'main')
+        self.git('checkout', '-q', '-b', 'feature')
+        (self.repo / 'README.md').write_text('# Feature doc update\n')
+        self.git('add', 'README.md')
+        self.git('commit', '-qm', 'docs only on feature')
+        self.git('checkout', '-q', 'main')
+        (self.repo / 'unrelated.py').write_text('def unrelated():\n    return 1\n')
+        self.git('add', 'unrelated.py')
+        self.git('commit', '-qm', 'unrelated code on main')
+        code, r = self.run_check('--test', PASS, '--no-review', '--base', 'main', '--head', 'feature')
+        self.assertEqual((code, r['verdict']), (0, 'done'), r)
+        self.assertEqual(r['change']['files_count'], 1)
+        self.assertEqual(r['task_kind'], 'docs')
+
+
 if __name__ == '__main__':
     unittest.main()

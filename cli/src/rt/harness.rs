@@ -82,6 +82,8 @@ pub fn surface(backend: &str) -> &'static str {
         "cli:claude"
     } else if ["codex", "codex-chatgpt", "codex-search"].contains(&base) || backend.starts_with("codex:") {
         "cli:codex"
+    } else if backend == "openai-plan" || backend.starts_with("openai-plan:") {
+        "api:openai-plan"
     } else if backend.starts_with("ollama:") {
         "local:ollama"
     } else {
@@ -94,6 +96,8 @@ pub fn billing(backend: &str) -> &'static str {
     let base = preset(backend).0;
     if ["claude", "codex-chatgpt", "codex-search"].contains(&base) {
         "subscription"
+    } else if backend == "openai-plan" || backend.starts_with("openai-plan:") {
+        "subscription_sharing"
     } else if backend.starts_with("ollama:") {
         "local"
     } else {
@@ -1002,7 +1006,12 @@ pub fn total_tokens(usage: Option<&Value>) -> Result<Option<Num>> {
 /// why Codex children also get a private CODEX_HOME and HOME (backends.run_isolated).
 pub fn tool_access(name: &str) -> &'static str {
     let name = preset(name).0; // a model or an effort chosen after '@' changes neither
-    if name == "claude" || name == "codex-chatgpt" || name.starts_with("ollama:") {
+    if name == "claude"
+        || name == "codex-chatgpt"
+        || name == "openai-plan"
+        || name.starts_with("ollama:")
+        || name.starts_with("openai-plan:")
+    {
         "none"
     } else if name == "codex" {
         "disk"
@@ -2107,6 +2116,15 @@ pub fn backend(spec: &str) -> Result<Backend> {
             vec![]
         });
         (argv, "codex")
+    } else if spec == "openai-plan" || spec.starts_with("openai-plan:") {
+        let model = spec.split_once(':').map(|(_, m)| m.trim()).unwrap_or("");
+        let mut argv = vec!["openai-plan".to_string()];
+        if !model.is_empty() {
+            argv.push("--model".into());
+            argv.push(model.to_string());
+        }
+        subscription_auth = Some(true);
+        (argv, "openai-plan")
     } else if let Some(model) = spec.strip_prefix("ollama:") {
         (
             if model.is_empty() {
@@ -2268,6 +2286,11 @@ pub fn call(
             }
             Err(exc) => Err(exc),
         };
+    }
+    if backend.style == "openai-plan" {
+        return Err(Error::value(
+            "openai-plan backend requires the Python runtime (ringo.py)",
+        ));
     }
     if backend.style == "plain" {
         let kw = Isolated {
@@ -4024,5 +4047,25 @@ mod tests {
         assert_eq!(group_thousands("-1234567"), "-1,234,567");
         assert_eq!(round_int(2.5).unwrap(), "2");
         assert_eq!(round_int(-0.4).unwrap(), "0");
+    }
+
+    #[test]
+    fn openai_plan_backend_matches_python_metadata_and_refuses_native_call() {
+        for (spec, expected_argv) in [
+            ("openai-plan", vec!["openai-plan"]),
+            ("openai-plan:gpt-5", vec!["openai-plan", "--model", "gpt-5"]),
+        ] {
+            assert_eq!(surface(spec), "api:openai-plan");
+            assert_eq!(billing(spec), "subscription_sharing");
+            assert_eq!(tool_access(spec), "none");
+            assert!(check_backends(&[spec], false).is_ok());
+            let parsed = backend(spec).expect("valid openai-plan spec");
+            assert_eq!(parsed.style, "openai-plan");
+            assert_eq!(parsed.subscription_auth, Some(true));
+            assert_eq!(parsed.argv, expected_argv);
+            let err = call(&parsed, "sys", "msg", Num::Int(10), None, None).unwrap_err();
+            assert_eq!(err.exc, Exc::Value);
+            assert!(err.msg.contains("Python runtime"));
+        }
     }
 }
