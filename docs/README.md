@@ -88,11 +88,11 @@ These documents explain proposals or narrower studies. Their presence is not a c
 the full workflow has shipped:
 
 - [Audit-Gated Continual Learning](research/AGCL.md) and the [preregistered MBPP study](research/prereg/2026-10-29-v3-refine-mbpp.md).
+- [Token usage research](research/TOKEN-USAGE-RESEARCH.md) and [prompt caching and parallel calls](research/PROMPT-CACHING-PARALLEL.md).
 - [Research requirements](research/RESEARCH-REQUIREMENTS.md) and [research role](reference/RESEARCH-ROLE.md).
 - [Latency optimization](research/LATENCY-OPTIMIZATION.md), [results](research/LATENCY-RESULTS.md) and [verifier optimization](research/VERIFIER-OPTIMIZATION.md).
 - [Security and CI bot research](research/SECURITY-CI-BOT-RESEARCH.md).
 - [CLI usability, readability and ergonomics](research/RESEARCH-CLI-USABILITY.md).
-- [Token usage research](research/TOKEN-USAGE-RESEARCH.md) and [prompt caching and parallel calls](research/PROMPT-CACHING-PARALLEL.md).
 
 ## Adding a document
 

@@ -108,15 +108,16 @@ Judging rule (Skyler): improvements are judged by **net cheaper cost**, not raw 
 
 ---
 
-## 3. Step zero: measure before changing anything (no code change needed)
+## 3. Separate observed hits from the effect of warming
 
-The designs below depend on facts the repo does not establish. All of these can be read from existing records:
-1. **Pipeline cache-hit rate per backend.** From `trace/trace.jsonl`, compute `cache_read / (input + cache_read + cache_write)` per call, grouped by backend, model, and position (warm-up call vs later calls; overlapping vs sequential, from `started` and `seconds`). This shows whether the existing warm-up gate produces hits on Claude, on Codex, and on `openai-plan`.
-2. **Codex cross-call reuse.** Replay two identical lean `codex exec` calls back to back and after a gap, and read `cached_input_tokens`. This settles §1.5. It costs a few calls and needs Skyler's authorization for live inference.
-3. **Candidates and builders.** Compare `cache_read` across the parallel round-1 calls in any existing runs that used `candidates` or `builders`.
-4. **Shell fresh starts.** From `decisions.jsonl` joined to `usage.jsonl` by `decision_id`, compare `cache_read` on the first call after a fresh start vs after a resume, per agent.
+Existing traces can describe usage. They cannot establish which call populated a cache.
 
-Report W beside T for each, and keep unknown usage as unknown.
+1. Group pipeline calls by backend, model, effort, prefix, position and overlap using `started` and `seconds`. Report the share of input served from cache as `cache_read / (input + cache_read + cache_write)` only for complete, non-overlapping counts and a positive denominator. Report missing coverage separately.
+2. Break out first-round candidates and builders. In shell records join decisions to usage by `decision_id` and separate fresh starts from resumes and warm from idle cohorts.
+3. To test causality, pair tasks with the gate on and off in randomized order. Use a fresh, equally long prefix per arm, shared within the arm. Include a different-prefix control of matched length. Record the first request as a cold baseline only when supported by telemetry. Two identical calls may hit a common provider prefix or reuse tokens within a call.
+4. Hold model, effort, task content and concurrency limits fixed. Report paired differences in total W, raw tokens, latency and hidden-check pass rate with uncertainty over tasks. Include the first call and any prewarm. Do not combine Codex credits with Claude weighted tokens or compare Claude weights across models.
+
+Live trials require separate authorization. Where writes, billing units or cold starts cannot be identified, explicitly mark the corresponding comparison unknown.
 
 ---
 
@@ -127,7 +128,7 @@ Ranked by expected net-cost value and fit with what exists. No savings figures a
 ### D1 (recommended). Extend the existing warm-then-fan-out gate to every parallel group that shares a prefix, and measure it per backend
 - **Where:** `work` candidates (`src/workflow.py` around 1312, `cli/src/rt/workflow.rs` around 3687) and builders (around 1305 / 3652). Optionally the study runner's concurrent runs when they share material. Review waves and checker batches already have the gate (`src/harness.py` `one()`).
 - **Design:** reuse the review-plan pattern. Run the first call of a parallel group alone, wait for it to finish, then launch the rest. Key the gate by (backend, model), as reviews do. Keep the current behaviour of serializing under a cost or token cap. For builders, the shared prefix is only brief + source material, so the gate helps only if that prefix is long enough to be cached.
-- **Net cost:** lower W when the later calls read the shared prefix from cache, minus nothing extra if the first call had to run anyway. Anthropic documents that parallel requests miss the cache unless the first response has started. If Codex fresh calls really share no cache (§1.5), the gate does nothing for Codex and only adds waiting, so it should be enabled per backend based on step-zero data.
+- **Net cost:** lower W when the later calls read the shared prefix from cache, minus nothing extra if the first call had to run anyway. Anthropic documents that parallel requests miss the cache unless the first response has started. If Codex fresh calls really share no cache (§1.5), the gate does nothing for Codex and only adds waiting, so it should be enabled only after a controlled trial shows a net benefit.
 - **Wall-clock:** adds roughly the first call's duration before the rest start. For candidates, that is one writer call of added latency in exchange for cheaper siblings.
 - **Risks:** no gain where the provider does not share caches across fresh calls; wasted latency in that case; a prefix below the provider minimum is never cached (Anthropic 512–4,096 tokens by model; OpenAI 1,024 for GPT-5.6+). Quality should be unchanged because prompts are byte-identical.
 - **Evaluate:** paired runs, gate off vs on, same tasks, model and effort. Compare W per task, `cache_read` share of the later calls, wall-clock per task, and hidden-check pass rate. Use `src/ledger.py task-usage` with coverage flags, and bootstrap over tasks as in `docs/evaluation/HANDOFF-BENCH.md`.
@@ -154,7 +155,8 @@ Ranked by expected net-cost value and fit with what exists. No savings figures a
 - **Net cost:** more cache reads on repeated prefixes. Explicit-only mode avoids write charges for changing suffixes. A 12-hour lifetime costs 2.5× on writes, which pays only if the prefix is reused across long gaps.
 - **Wall-clock:** prewarming can cut time to first token on the following calls (OpenAI docs).
 - **Risks:** this backend is new (#189). Whether the Sign-in-with-ChatGPT endpoint accepts these parameters is unverified. Added parameters must not change outputs in ways that hurt review quality.
-- **Evaluate:** same review material, with and without the breakpoint, comparing `cache_read`, `cache_write`, W, and findings agreement.
+- **Measurement prerequisite.** At the reviewed commit, [the subscription parser](../../src/siwc.py) sets `cache_write` to zero and subtracts only cached reads. A synthetic response with 12,000 input, 4,000 reads and 7,000 writes therefore reports 8,000 ordinary input and zero writes. The [API accounting example](https://developers.openai.com/api/docs/guides/prompt-caching) separates 1,000 ordinary tokens, 4,000 reads and 7,000 writes. This example does not establish what the subscription endpoint reports.
+- **Evaluate** only after verifying endpoint support, capturing write counts by lifetime and validating the corresponding plan weights. Keep unsupported metrics unknown. Compare identical review material with and without breakpoints, including prewarm costs and findings agreement.
 
 ### D5. Re-test shared-primer session forking for Codex under the net-cost rule
 - **Where:** Codex pipeline calls (`src/backends.py`, `src/harness.py`).
@@ -186,12 +188,12 @@ Ranked by expected net-cost value and fit with what exists. No savings figures a
 
 ## 5. Recommended order
 1. Step zero measurement (§3), especially whether fresh Codex calls share cache at all.
-2. D1, warm-then-fan-out for candidates and builders, enabled per backend where step zero shows hits.
+2. D1, warm-then-fan-out for candidates and builders, only where the paired experiment shows savings without unacceptable quality or latency changes.
 3. D2, prefix-stability audit, as protection.
 4. D3, live check of revision 5 and ledger-estimated cache lifetimes.
 5. D4 and D5 as targeted experiments; D6 alongside D2; D7 only for offline studies.
 
-All adoption decisions should be made on W (net cost), with T, wall-clock and quality reported beside it.
+Report W alongside T, wall-clock and quality. A cost-only win remains a research result under the published adoption rule.
 
 ## Decision recorded (2026-12-20)
 
