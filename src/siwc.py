@@ -32,12 +32,12 @@ _HTTP = 'http://'
 ISSUER = _HTTPS + 'auth.openai.com'
 AUTH_URL = ISSUER + '/api/accounts/authorize'
 TOKEN_URL = ISSUER + '/api/accounts/oauth/token'
+JWKS_URL = ISSUER + '/.well-known/jwks.json'
 RESOURCE = _HTTPS + 'api.openai.com/v1'
 RESPONSES_URL = RESOURCE + '/responses'
 SCOPES = 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct'
 SHARING_SCOPE = 'chatgpt.tokens.use.direct'
 DYNAMIC_CLIENT_ID = 'dynamic_agent_client'
-DEFAULT_MODEL = 'gpt-5'
 LIMIT_EXCEEDED_CODE = 'subscription_sharing_usage_limit_exceeded'
 
 
@@ -154,10 +154,29 @@ def loopback_redirect_uri(port: int) -> str:
     return f'{_HTTP}127.0.0.1:{port}/auth/callback'
 
 
-def default_model() -> str:
-    """Return configured Responses API model for openai-plan (env override or default)."""
-    env = (os.environ.get('RINGO_OPENAI_PLAN_MODEL') or '').strip()
-    return env or DEFAULT_MODEL
+NO_MODEL = ('openai-plan has no model to use: name one with `--reviewer openai-plan:MODEL`, '
+            'set RINGO_OPENAI_PLAN_MODEL, or set `model` in your Codex config.toml')
+
+
+def codex_config_model(env=None) -> str | None:
+    """The `model` set at the top of the owner's Codex config.toml ($CODEX_HOME, else ~/.codex), or None."""
+    env = os.environ if env is None else env
+    home = Path(env.get('CODEX_HOME') or Path(env.get('HOME') or Path.home()) / '.codex')
+    try:
+        import tomllib
+        with open(home / 'config.toml', 'rb') as fh:
+            data = tomllib.load(fh)
+    except (OSError, ValueError, ImportError):
+        return None
+    model = data.get('model')
+    return model.strip() if isinstance(model, str) and model.strip() else None
+
+
+def default_model(env=None) -> str | None:
+    """The openai-plan model when none is named: RINGO_OPENAI_PLAN_MODEL, else the model in the owner's Codex
+    config. No model is forced: with neither, None, and the call stops with NO_MODEL before any request."""
+    env = os.environ if env is None else env
+    return (env.get('RINGO_OPENAI_PLAN_MODEL') or '').strip() or codex_config_model(env)
 
 
 def build_authorize_url(*, port: int, host_id: str, code_challenge: str, state: str, nonce: str,
@@ -172,9 +191,10 @@ def build_authorize_url(*, port: int, host_id: str, code_challenge: str, state: 
         'state': state,
         'nonce': nonce,
         'resource': RESOURCE,
-        'agent_name_hint': agent_name_hint,
         'ext_agent_host_id': host_id,
     }
+    if not client_id:  # only a first registration names the agent; reauthorization with an issued id omits it
+        params['agent_name_hint'] = agent_name_hint
     return f'{AUTH_URL}?{urllib.parse.urlencode(params)}'
 
 
@@ -192,7 +212,12 @@ def parse_callback_query(query: str, expected_state: str, *, fallback_client_id:
         desc = params.get('error_description', [''])[0]
         raise SiwcError(f'authorization denied: {err}' + (f' ({desc})' if desc else ''), fatal=True)
     code = params.get('code', [None])[0]
-    client_id = params.get('client_id', [None])[0] or fallback_client_id
+    issued = params.get('client_id', [None])[0]
+    if issued and fallback_client_id and not secrets.compare_digest(issued, fallback_client_id):
+        # Reauthorizing a saved registration must not swap it for another one (OpenAI's sign-in guide).
+        raise SiwcError('OAuth callback returned a different client_id than the saved registration; '
+                        'run `ringo login openai --new-client` to register again', fatal=True)
+    client_id = issued or fallback_client_id
     if not code or not client_id:
         raise SiwcError('OAuth callback missing code or issued client_id', fatal=True)
     return code, client_id
@@ -210,11 +235,74 @@ def _b64url_decode_json(segment: str, label: str) -> dict:
     return obj
 
 
-def validate_id_token(id_token: str, *, client_id: str, expected_nonce: str | None = None,
-                      expected_sub: str | None = None, now: float | None = None) -> dict:
-    """Validate OIDC ID token claims received directly over TLS from TOKEN_URL.
+_SHA256_DIGEST_INFO = bytes.fromhex('3031300d060960864801650304020105000420')
 
-    Checks compact JWS structure, non-`none` alg, issuer, audience, expiry (with 60s skew),
+
+def fetch_jwks(opener=urllib.request.urlopen) -> list:
+    """OpenAI's published signing keys for ID tokens."""
+    req = urllib.request.Request(JWKS_URL, method='GET', headers={'Accept': 'application/json'})
+    try:
+        with opener(req, timeout=30) as resp:
+            data = json.loads(resp.read(_MAX_HTTP_JSON_BYTES).decode('utf-8'))
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise SiwcError(f'could not fetch OpenAI signing keys (HTTP {exc.code})', fatal=True) from None
+    except (OSError, ValueError) as exc:
+        raise SiwcError(f'could not fetch OpenAI signing keys: {exc}', fatal=True) from None
+    keys = data.get('keys') if isinstance(data, dict) else None
+    if not isinstance(keys, list) or not keys:
+        raise SiwcError('OpenAI signing keys response has no keys', fatal=True)
+    return [k for k in keys if isinstance(k, dict)]
+
+
+def _b64url_int(value) -> int:
+    if not isinstance(value, str) or not value:
+        raise ValueError('missing key parameter')
+    return int.from_bytes(base64.urlsafe_b64decode(value + '=' * (-len(value) % 4)), 'big')
+
+
+def verify_id_token_signature(id_token: str, jwks: list) -> None:
+    """Verify an RS256 compact JWS against the JWKS (RSASSA-PKCS1-v1_5 with SHA-256, keys of 2048 bits or more).
+
+    Verification needs only the public key, so plain integer arithmetic is enough and no crypto package is needed.
+    """
+    parts = id_token.split('.')
+    if len(parts) != 3 or not all(parts):
+        raise SiwcError('id_token is not a valid compact JWS', fatal=True)
+    header = _b64url_decode_json(parts[0], 'header')
+    if header.get('alg') != 'RS256':
+        raise SiwcError(f"id_token alg {header.get('alg')!r} is not RS256", fatal=True)
+    kid = header.get('kid')
+    candidates = [k for k in jwks if k.get('kty') == 'RSA' and k.get('use', 'sig') == 'sig'
+                  and k.get('alg', 'RS256') == 'RS256' and (kid is None or k.get('kid') == kid)]
+    if not candidates:
+        raise SiwcError('no OpenAI signing key matches the id_token', fatal=True)
+    try:
+        sig = base64.urlsafe_b64decode(parts[2] + '=' * (-len(parts[2]) % 4))
+    except ValueError:
+        raise SiwcError('id_token signature is not base64url', fatal=True) from None
+    digest = hashlib.sha256(f'{parts[0]}.{parts[1]}'.encode('ascii')).digest()
+    for key in candidates:
+        try:
+            n, e = _b64url_int(key.get('n')), _b64url_int(key.get('e'))
+        except ValueError:
+            continue
+        size = (n.bit_length() + 7) // 8
+        if n.bit_length() < 2048 or e < 3 or len(sig) != size or int.from_bytes(sig, 'big') >= n:
+            continue
+        decoded = pow(int.from_bytes(sig, 'big'), e, n).to_bytes(size, 'big')
+        tail = _SHA256_DIGEST_INFO + digest
+        expected = b'\x00\x01' + b'\xff' * (size - len(tail) - 3) + b'\x00' + tail
+        if secrets.compare_digest(decoded, expected):
+            return
+    raise SiwcError('id_token signature does not verify against OpenAI signing keys', fatal=True)
+
+
+def validate_id_token(id_token: str, *, client_id: str, jwks: list, expected_nonce: str | None = None,
+                      expected_sub: str | None = None, now: float | None = None) -> dict:
+    """Validate an OIDC ID token from TOKEN_URL as OpenAI's sign-in guide requires.
+
+    Checks the RS256 signature against OpenAI's JWKS, then issuer, audience, expiry (with 60s skew),
     non-empty `sub`, `nonce` (when provided), and `sub` continuity (when provided).
     """
     if not isinstance(id_token, str):
@@ -222,10 +310,7 @@ def validate_id_token(id_token: str, *, client_id: str, expected_nonce: str | No
     parts = id_token.split('.')
     if len(parts) != 3 or not all(parts):
         raise SiwcError('id_token is not a valid compact JWS', fatal=True)
-    header = _b64url_decode_json(parts[0], 'header')
-    alg = str(header.get('alg') or '').strip()
-    if not alg or alg.lower() == 'none':
-        raise SiwcError('id_token uses disallowed alg', fatal=True)
+    verify_id_token_signature(id_token, jwks)
     claims = _b64url_decode_json(parts[1], 'payload')
 
     iss = str(claims.get('iss') or '').rstrip('/')
@@ -246,7 +331,8 @@ def validate_id_token(id_token: str, *, client_id: str, expected_nonce: str | No
     if not isinstance(sub, str) or not sub.strip():
         raise SiwcError('id_token missing subject (sub)', fatal=True)
     if expected_sub is not None and not secrets.compare_digest(sub, expected_sub):
-        raise SiwcError('id_token subject (sub) changed unexpectedly; re-run `ringo login openai`', fatal=True)
+        raise SiwcError('id_token is for a different ChatGPT account than the saved one; run '
+                        '`ringo login openai --new-client` to sign in with another account', fatal=True)
 
     if expected_nonce is not None:
         got_nonce = claims.get('nonce')
@@ -275,7 +361,8 @@ def save_pending_client(client_id: str, state_dir=None):
 
 
 def exchange_code(*, code: str, client_id: str, code_verifier: str, redirect_uri: str,
-                  expected_nonce: str | None = None, state_dir=None, opener=urllib.request.urlopen):
+                  expected_nonce: str | None = None, expected_sub: str | None = None, state_dir=None,
+                  opener=urllib.request.urlopen):
     """Record pending client_id, exchange authorization code for tokens, validate id_token, and persist."""
     save_pending_client(client_id, state_dir=state_dir)
     body = urllib.parse.urlencode({
@@ -296,7 +383,8 @@ def exchange_code(*, code: str, client_id: str, code_verifier: str, redirect_uri
         with opener(req, timeout=30) as resp:
             data = json.loads(resp.read(_MAX_HTTP_JSON_BYTES).decode('utf-8'))
     except urllib.error.HTTPError as exc:
-        detail = exc.read(_MAX_HTTP_ERR_BYTES).decode('utf-8', 'replace')[:300]
+        with exc:
+            detail = exc.read(_MAX_HTTP_ERR_BYTES).decode('utf-8', 'replace')[:300]
         raise SiwcError(f'token exchange failed (HTTP {exc.code}): {detail}', fatal=True) from None
     except (OSError, ValueError) as exc:
         raise SiwcError(f'token exchange failed: {exc}', fatal=True) from None
@@ -306,7 +394,8 @@ def exchange_code(*, code: str, client_id: str, code_verifier: str, redirect_uri
     if expected_nonce is not None and not id_token:
         raise SiwcError('token response missing id_token required to verify nonce', fatal=True)
     if id_token:
-        claims = validate_id_token(id_token, client_id=client_id, expected_nonce=expected_nonce)
+        claims = validate_id_token(id_token, client_id=client_id, jwks=fetch_jwks(opener),
+                                   expected_nonce=expected_nonce, expected_sub=expected_sub)
         sub = claims['sub']
     return _persist_token_response(client_id, data, sub=sub, state_dir=state_dir)
 
@@ -360,7 +449,8 @@ def refresh_tokens(record: dict, *, state_dir=None, opener=urllib.request.urlope
         with opener(req, timeout=30) as resp:
             data = json.loads(resp.read(_MAX_HTTP_JSON_BYTES).decode('utf-8'))
     except urllib.error.HTTPError as exc:
-        detail = exc.read(_MAX_HTTP_ERR_BYTES).decode('utf-8', 'replace')[:300]
+        with exc:
+            detail = exc.read(_MAX_HTTP_ERR_BYTES).decode('utf-8', 'replace')[:300]
         raise SiwcError(f'token refresh failed (HTTP {exc.code}): {detail}; run `ringo login openai`',
                         fatal=True) from None
     except (OSError, ValueError) as exc:
@@ -370,7 +460,8 @@ def refresh_tokens(record: dict, *, state_dir=None, opener=urllib.request.urlope
     prior_sub = record.get('sub') if isinstance(record.get('sub'), str) else None
     sub = prior_sub
     if data.get('id_token'):
-        claims = validate_id_token(data['id_token'], client_id=client_id, expected_sub=prior_sub)
+        claims = validate_id_token(data['id_token'], client_id=client_id, jwks=fetch_jwks(opener),
+                                   expected_sub=prior_sub)
         sub = claims['sub']
     return _persist_token_response(client_id, data, prior_refresh=refresh_token, sub=sub, state_dir=state_dir)
 
@@ -400,8 +491,11 @@ def is_signed_in(state_dir=None, *, require_sharing: bool = False) -> bool:
 
 def build_responses_payload(system: str, message: str, *, model: str | None = None) -> dict:
     """Build Responses API payload: `store: false`, `stream: true`, no `role: "system"` in `input`."""
+    model = model or default_model()
+    if not model:
+        raise SiwcError(NO_MODEL, fatal=True)
     payload = {
-        'model': model or default_model(),
+        'model': model,
         'store': False,
         'stream': True,
         'input': [
@@ -511,7 +605,8 @@ def call_responses(system: str, message: str, *, model: str | None = None, timeo
         with opener(req, timeout=timeout_s) as resp:
             return parse_responses_sse(resp)
     except urllib.error.HTTPError as exc:
-        body = exc.read(_MAX_HTTP_ERR_BYTES).decode('utf-8', 'replace')
+        with exc:
+            body = exc.read(_MAX_HTTP_ERR_BYTES).decode('utf-8', 'replace')
         if exc.code == 429 and LIMIT_EXCEEDED_CODE in body:
             raise SharingLimitExceeded(
                 f'HTTP 429 {LIMIT_EXCEEDED_CODE}: ChatGPT subscription sharing cap reached; stopping cleanly without fallback'
@@ -632,12 +727,16 @@ def login_cli(argv=None, *, state_dir=None):
         server.server_close()
 
     code, client_id = parse_callback_query(captured['query'], state, fallback_client_id=saved_client_id)
+    # Reauthorizing a saved registration must come back as the same ChatGPT account; another account needs
+    # `--new-client` (or `--logout` first), so one account's registration is never silently reused for another.
+    saved_sub = existing_rec.get('sub') if saved_client_id and isinstance(existing_rec, dict) else None
     rec = exchange_code(
         code=code,
         client_id=client_id,
         code_verifier=verifier,
         redirect_uri=redirect_uri,
         expected_nonce=nonce,
+        expected_sub=saved_sub if isinstance(saved_sub, str) and saved_sub else None,
         state_dir=state_dir,
     )
     print(json.dumps({'provider': 'openai', 'signed_in': True, 'sharing': rec['sharing']}))

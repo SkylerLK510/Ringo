@@ -437,6 +437,8 @@ def main(argv=None):
             if not siwc.is_signed_in(require_sharing=True):
                 return blocked('the reviewer openai-plan does not have ChatGPT subscription sharing granted',
                                're-run `ringo login openai` and approve sharing, or pass another --reviewer', folder)
+            if ':' not in reviewer.split('@', 1)[0] and not siwc.default_model():
+                return blocked('the reviewer openai-plan has no model to use', siwc.NO_MODEL, folder)
         elif not program or not shutil.which(program):
             return blocked(f'the reviewer {reviewer!r} needs {program!r}, which is not installed',
                            'install and sign in to it (`ringo setup`), or pass another --reviewer', folder)
