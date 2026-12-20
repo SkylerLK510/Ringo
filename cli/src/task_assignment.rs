@@ -124,6 +124,53 @@ pub struct RequiredState {
     /// assignment it is present only when there is at least one, so a task without rejections renders as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejected_decisions: Option<Section<Decision>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_contract: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrent_diff_digests: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_distillate: Option<String>,
+}
+
+/// Subscription-native remaining budget. `remaining_w` is cost-weighted usage, never API dollars.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetTracker {
+    pub turn: u32,
+    pub max_turns: u32,
+    pub remaining_w: Option<u64>,
+    pub checks_failing: u32,
+    pub worktree: Option<String>,
+}
+
+impl BudgetTracker {
+    pub fn footer(&self) -> String {
+        let remaining = self
+            .remaining_w
+            .map(|w| format!("{w}"))
+            .unwrap_or_else(|| "unknown".into());
+        let worktree = self.worktree.as_deref().unwrap_or("none");
+        format!(
+            "[ringo_budget turn={}/{} remaining_w={remaining} checks={}_failing worktree={worktree}]",
+            self.turn, self.max_turns, self.checks_failing
+        )
+    }
+}
+
+/// Appends digest and budget lines to an already-sent warm prefix. Never rewrites `prefix`.
+pub fn append_warm_tail(prefix: &str, digest: Option<&str>, budget: &BudgetTracker) -> String {
+    let mut out = prefix.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if let Some(digest) = digest {
+        out.push_str(digest);
+        if !digest.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str(&budget.footer());
+    out.push('\n');
+    out
 }
 
 /// A next action value on an assignment: the owner has none (`Cleared`) or set this one (`Set`).
@@ -977,6 +1024,9 @@ fn required(current: &TaskState, baseline: Option<&TaskState>, kind: AssignmentK
             unresolved_issues: Some(Section::Complete(current.unresolved_issues.clone())),
             rejected_decisions: (!current.rejected_decisions.is_empty())
                 .then(|| Section::Complete(current.rejected_decisions.clone())),
+            interface_contract: None,
+            concurrent_diff_digests: None,
+            rollout_distillate: None,
         };
     }
     fn changed<T: Clone + PartialEq>(old: &[T], current: &[T]) -> Option<Section<T>> {
@@ -1010,6 +1060,9 @@ fn required(current: &TaskState, baseline: Option<&TaskState>, kind: AssignmentK
         artifacts: changed(&old.artifacts, &current.artifacts),
         unresolved_issues: changed(&old.unresolved_issues, &current.unresolved_issues),
         rejected_decisions: changed(&old.rejected_decisions, &current.rejected_decisions),
+        interface_contract: None,
+        concurrent_diff_digests: None,
+        rollout_distillate: None,
     }
 }
 
@@ -1062,6 +1115,15 @@ fn render_parts(manifest: &AssignmentManifest) -> (String, String, String) {
                             and do not treat them as accepted decisions; `was` names a decision the owner superseded):\n{}\n",
             json(rejected)
         );
+    }
+    if let Some(contract) = &required.interface_contract {
+        prefix += &format!("\nINTERFACE CONTRACT (frozen):\n{contract}\n");
+    }
+    if let Some(digests) = &required.concurrent_diff_digests {
+        prefix += &format!("\nCONCURRENT DIFF DIGESTS:\n{}\n", json(digests));
+    }
+    if let Some(distillate) = &required.rollout_distillate {
+        prefix += &format!("\nROLLOUT DISTILLATE:\n{distillate}\n");
     }
     prefix += "\nALLOWED HOST OPERATIONS: read-only task and evidence tools through Ringo's host gateway (`ringo tools`: discover, task_read, evidence_read, evidence_search, batch_read). Evidence IDs name immutable snapshots, never file paths; a search covers one snapshot, and no match there means only that. A read-only batch makes no model calls. No mutation, shell, JavaScript, routes or nested-agent operation is available.\n";
     let mut suffix = String::from("\nINCLUSION MANIFEST / OMISSIONS:\n");

@@ -100,6 +100,20 @@ pub enum LedgerEvent {
         blob_sha: Option<String>,
         turn: u32,
     },
+    AddInterfaceContract {
+        id: String,
+        text: String,
+        turn: u32,
+    },
+    AddConcurrentDiffDigest {
+        digest: String,
+        turn: u32,
+    },
+    AddRolloutDistillate {
+        text: String,
+        witness_ref: String,
+        turn: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,28 +152,77 @@ pub struct StateLedger {
     refuted: Vec<RefutedHypothesis>,
     files: BTreeMap<String, TrackedFile>,
     next_turn: u32,
+    interface_contracts: Vec<(String, String, u32)>,
+    concurrent_digests: Vec<(String, u32)>,
+    rollout_distillates: Vec<(String, String, u32)>,
 }
 
 impl StateLedger {
     pub fn load(session_dir: &Path) -> Self {
         let path = session_dir.join("state_ledger.jsonl");
         let receipts_path = session_dir.join("compaction_receipts.jsonl");
-        let mut ledger = Self {
+        let mut ledger = Self::empty(path, receipts_path);
+        ledger.reload_from_disk();
+        ledger
+    }
+
+    /// Reloads the ledger under `blackboard.lock`, ignoring a truncated trailing JSONL line.
+    pub fn load_locked(dir: &Path) -> std::io::Result<(crate::blackboard_lock::LockGuard, Self)> {
+        fs::create_dir_all(dir)?;
+        let guard = crate::blackboard_lock::acquire_blackboard_lock(dir)?;
+        Ok((guard, Self::load(dir)))
+    }
+
+    fn empty(path: PathBuf, receipts_path: PathBuf) -> Self {
+        Self {
             path,
             receipts_path,
             constraints: Vec::new(),
             refuted: Vec::new(),
             files: BTreeMap::new(),
             next_turn: 0,
+            interface_contracts: Vec::new(),
+            concurrent_digests: Vec::new(),
+            rollout_distillates: Vec::new(),
+        }
+    }
+
+    fn reload_from_disk(&mut self) {
+        self.constraints.clear();
+        self.refuted.clear();
+        self.files.clear();
+        self.interface_contracts.clear();
+        self.concurrent_digests.clear();
+        self.rollout_distillates.clear();
+        self.next_turn = 0;
+        let _ = repair_truncated_tail(&self.path);
+        let Ok(raw) = fs::read_to_string(&self.path) else {
+            return;
         };
-        if let Ok(raw) = fs::read_to_string(&ledger.path) {
-            for line in raw.lines() {
-                if let Ok(ev) = serde_json::from_str::<LedgerEvent>(line) {
-                    ledger.apply_event(ev);
-                }
+        let lines: Vec<&str> = raw.lines().collect();
+        for line in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(ev) = serde_json::from_str::<LedgerEvent>(line) {
+                self.apply_event(ev);
             }
         }
-        ledger
+    }
+
+    pub fn event_count_on_disk(&self) -> usize {
+        let Ok(raw) = fs::read_to_string(&self.path) else {
+            return 0;
+        };
+        let lines: Vec<&str> = raw.lines().collect();
+        lines
+            .iter()
+            .filter(|line| serde_json::from_str::<LedgerEvent>(line).is_ok())
+            .count()
+    }
+
+    pub fn rollout_distillates(&self) -> &[(String, String, u32)] {
+        &self.rollout_distillates
     }
 
     pub fn is_empty(&self) -> bool {
@@ -231,18 +294,53 @@ impl StateLedger {
                     },
                 );
             }
+            LedgerEvent::AddInterfaceContract { id, text, turn } => {
+                self.next_turn = self.next_turn.max(turn);
+                if !self.interface_contracts.iter().any(|(old, _, _)| old == &id) {
+                    self.interface_contracts.push((id, text, turn));
+                }
+            }
+            LedgerEvent::AddConcurrentDiffDigest { digest, turn } => {
+                self.next_turn = self.next_turn.max(turn);
+                self.concurrent_digests.push((digest, turn));
+            }
+            LedgerEvent::AddRolloutDistillate {
+                text,
+                witness_ref,
+                turn,
+            } => {
+                self.next_turn = self.next_turn.max(turn);
+                self.rollout_distillates.push((text, witness_ref, turn));
+            }
         }
     }
 
-    fn append_event(&mut self, ev: LedgerEvent) -> io::Result<()> {
+    pub fn append_event(&mut self, ev: LedgerEvent) -> io::Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
         let line = serde_json::to_string(&ev).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut f = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = options.open(&self.path)?;
         writeln!(f, "{line}")?;
+        f.flush()?;
+        f.sync_all()?;
         self.apply_event(ev);
         Ok(())
+    }
+
+    /// Reloads under `blackboard.lock`, then appends one event so concurrent writers cannot lose a line.
+    pub fn append_event_locked(&mut self, dir: &Path, ev: LedgerEvent) -> io::Result<()> {
+        let _guard = crate::blackboard_lock::acquire_blackboard_lock(dir)?;
+        repair_truncated_tail(&self.path)?;
+        self.reload_from_disk();
+        self.append_event(ev)
     }
 
     /// Guardrails G1 & G2: deterministic extraction of user constraints and AGM supersession
@@ -673,6 +771,20 @@ pub(crate) fn xml_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+fn repair_truncated_tail(path: &Path) -> io::Result<()> {
+    let Ok(raw) = fs::read(path) else {
+        return Ok(());
+    };
+    if raw.is_empty() || raw.ends_with(b"\n") {
+        return Ok(());
+    }
+    let keep = raw.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+    let file = fs::OpenOptions::new().write(true).open(path)?;
+    file.set_len(keep as u64)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {

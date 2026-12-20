@@ -122,6 +122,15 @@ pub struct GateRecord {
     pub receipt: Option<String>,
     pub block_count: u32,
     pub verdict: GateVerdict,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hollow_findings: Vec<HollowTestFinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HollowTestFinding {
+    pub path: String,
+    pub kind: String,
+    pub detail: String,
 }
 
 impl GateRecord {
@@ -140,6 +149,7 @@ impl GateRecord {
             receipt: None,
             block_count,
             verdict,
+            hollow_findings: Vec::new(),
         }
     }
 
@@ -539,6 +549,148 @@ pub fn run_ringo_check(inv: &CheckInvocation) -> Result<Value, String> {
                 crate::parse::short(&said, 160)
             )
         })
+}
+
+/// Deterministic hollow-test scan over a unified diff of test files. Zero model calls.
+pub fn scan_hollow_tests(diff: &str) -> Vec<HollowTestFinding> {
+    let mut findings = Vec::new();
+    let mut path = String::new();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let flush = |path: &str, added: &[String], removed: &[String], findings: &mut Vec<HollowTestFinding>| {
+        if path.is_empty() || !is_test_path(path) {
+            return;
+        }
+        let added_text = added.join("\n");
+        let removed_text = removed.join("\n");
+        if trivial_assertion(&added_text) {
+            findings.push(HollowTestFinding {
+                path: path.into(),
+                kind: "trivial_assertion".into(),
+                detail: "added a trivial assertion that cannot fail".into(),
+            });
+        }
+        if presence_only(&added_text) {
+            findings.push(HollowTestFinding {
+                path: path.into(),
+                kind: "presence_only".into(),
+                detail: "test body only checks that a value is present".into(),
+            });
+        }
+        if added_skip(&added_text) {
+            findings.push(HollowTestFinding {
+                path: path.into(),
+                kind: "added_skip".into(),
+                detail: "newly added skip/ignore attribute".into(),
+            });
+        }
+        let removed_asserts = count_assertions(&removed_text);
+        let added_asserts = count_assertions(&added_text);
+        if removed_asserts > added_asserts && removed_asserts > 0 {
+            findings.push(HollowTestFinding {
+                path: path.into(),
+                kind: "deleted_assertions".into(),
+                detail: format!("net assertion deletion ({removed_asserts} removed, {added_asserts} added)"),
+            });
+        }
+    };
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            flush(&path, &added, &removed, &mut findings);
+            path = rest.trim().to_string();
+            added.clear();
+            removed.clear();
+            continue;
+        }
+        if line.starts_with("+++ ") || line.starts_with("--- ") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('+') {
+            added.push(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix('-') {
+            removed.push(rest.to_string());
+        }
+    }
+    flush(&path, &added, &removed, &mut findings);
+    findings
+}
+
+fn is_test_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("test") || lower.ends_with("_spec.rs") || lower.contains("/tests/")
+}
+
+fn trivial_assertion(text: &str) -> bool {
+    let compact: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    compact.contains("asserttrue")
+        || compact.contains("assert!(true)")
+        || compact.contains("assert_eq!(true,true)")
+        || compact.contains("expect(true).tobe(true)")
+        || compact.contains("assert(true)")
+}
+
+fn presence_only(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let has_presence = lower.contains("is not none") || lower.contains(".is_some()") || lower.contains("tobedefined()");
+    let asserts = count_assertions(text);
+    has_presence && asserts <= 1 && !lower.contains("assert_eq") && !lower.contains("assert_ne")
+}
+
+fn added_skip(text: &str) -> bool {
+    text.contains("#[ignore]")
+        || text.contains("@pytest.mark.skip")
+        || text.contains("pytest.skip(")
+        || text.contains("it.skip(")
+        || text.contains("describe.skip(")
+}
+
+fn count_assertions(text: &str) -> usize {
+    let lower = text.to_ascii_lowercase();
+    ["assert", "expect(", "should"]
+        .iter()
+        .map(|needle| lower.matches(needle).count())
+        .sum()
+}
+
+/// Applies hollow-test findings to a gate record. Findings never silently pass.
+pub fn apply_hollow_scan(record: &mut GateRecord, diff: &str) {
+    let findings = scan_hollow_tests(diff);
+    if findings.is_empty() {
+        return;
+    }
+    record.hollow_findings = findings.clone();
+    if record.verdict == GateVerdict::Passed || record.verdict == GateVerdict::Unverified {
+        record.verdict = GateVerdict::NeedsAttention;
+    }
+    let extra = findings
+        .iter()
+        .map(|f| format!("hollow test {}: {} ({})", f.path, f.kind, f.detail))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if record.feedback.is_empty() {
+        record.feedback = extra;
+    } else {
+        record.feedback = format!("{}\n{extra}", record.feedback);
+    }
+}
+
+/// Keeps a dissenting cross-vendor finding verbatim on the gate record.
+pub fn preserve_dissent(record: &mut GateRecord, finding: &str) {
+    if finding.is_empty() {
+        return;
+    }
+    if record.feedback.is_empty() {
+        record.feedback = finding.to_string();
+    } else if !record.feedback.contains(finding) {
+        record.feedback = format!("{}\n{finding}", record.feedback);
+    }
+    if record.verdict == GateVerdict::Passed {
+        record.verdict = GateVerdict::NeedsAttention;
+    }
 }
 
 /// The failing checks' commands, exit codes and output tails, for the agent.
