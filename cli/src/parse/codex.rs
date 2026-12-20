@@ -421,7 +421,10 @@ impl Parser {
                 | "item/reasoning/textDelta"
                 | "item/reasoning/summaryPartAdded"
                 | "account/updated"
-                | "codex/event/exec_command_output_delta",
+                | "codex/event/exec_command_output_delta"
+                // codex-cli 0.179.0 app-server, on every turn: the thread's state and the remote-control daemon's
+                | "thread/status/changed"
+                | "remoteControl/status/changed",
                 _,
             ) => {}
             (
