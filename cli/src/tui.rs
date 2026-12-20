@@ -7874,9 +7874,6 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         }
     }
 
-    /// A line typed while a turn works that the turn ends before taking in comes back expanded and goes as its own
-    /// turn: the owner-rules ledger still hears only the line as typed, never the reply its `{#N}` inlined.
-    #[cfg(unix)]
     #[test]
     fn a_limit_offer_waits_for_a_whole_y_line_and_any_other_line_drops_it() {
         let mut a = app(&["claude", "codex"]);
@@ -7894,6 +7891,9 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         assert_eq!(a.main, claude);
     }
 
+    /// A line typed while a turn works that the turn ends before taking in comes back expanded and goes as its own
+    /// turn: the owner-rules ledger still hears only the line as typed, never the reply its `{#N}` inlined.
+    #[cfg(unix)]
     #[test]
     fn a_returned_line_keeps_its_owner_words_apart_from_what_it_inlined() {
         use std::os::unix::fs::PermissionsExt;
