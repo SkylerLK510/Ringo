@@ -1,9 +1,9 @@
 # Ringo MO-3 (v3): Multi-Agent, Multi-Orchestrator Architecture, Unexplored Gain Sources & Live-Run Plan
 
-**Date:** December 20, 2026  
-**Target Repository:** `SkylerLK510/Ringo` (read-only audit; zero repo edits, zero paid live model calls)  
-**Companion Implementation Spec:** `/workspace/ringo-architecture/mo3-implementation-spec.md`  
-**Supersedes:** `/workspace/ringo-architecture/multi-orchestrator-architecture-v2.md`
+**Date:** December 20, 2026
+**Target Repository:** `SkylerLK510/Ringo` (read-only audit; zero repo edits, zero paid live model calls)
+**Companion Implementation Spec:** [MO3-IMPLEMENTATION-SPEC.md](MO3-IMPLEMENTATION-SPEC.md)
+**Supersedes:** [MULTI-ORCHESTRATOR-ARCHITECTURE-V2.md](MULTI-ORCHESTRATOR-ARCHITECTURE-V2.md)
 
 ---
 

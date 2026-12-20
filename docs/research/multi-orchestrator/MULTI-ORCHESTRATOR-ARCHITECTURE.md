@@ -1,7 +1,7 @@
 # Multi-Agent, Multi-Orchestrator Architecture for Ringo
 
-**Date:** December 20, 2026  
-**Target Repository:** `SkylerLK510/Ringo` (analyzed read-only)  
+**Date:** December 20, 2026
+**Target Repository:** `SkylerLK510/Ringo` (analyzed read-only)
 **Design Goal:** Combine the strengths of multiple coding agents and specialized orchestrators while controlling token cost, context loss, and multi-agent failure modes — usable by people without extreme technical ability, and paired with an honest evaluation plan rather than unverified claims.
 
 ---
@@ -118,7 +118,7 @@ A person with no knowledge of git worktrees, MCP, or agent topologies should exp
    > *"Done. 14/14 tests passed. Reviewed by Codex (separate from Claude, who wrote it): 0 defects found. Cost: $0.18. [Show changes] [Undo]"*
    If a check fails, Ringo automatically retries (up to 2×) or offers to hand off to the other vendor with one click.
 4. **One-click learning & safe rollback:**
-   > *"You asked to use `pytest` instead of `unittest` twice. Save this as a standing rule for this project? [Yes] [No]"*  
+   > *"You asked to use `pytest` instead of `unittest` twice. Save this as a standing rule for this project? [Yes] [No]"*
    > *"Ringo tested a small tweak to its review instructions on your last 20 receipts: caught 2 more real bugs at 12% fewer tokens. [Try it] [Dismiss]"* (Backed by `releases.py` instant rollback.)
 
 ---

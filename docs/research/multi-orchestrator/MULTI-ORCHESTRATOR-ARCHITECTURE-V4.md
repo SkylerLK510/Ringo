@@ -1,9 +1,9 @@
 # Ringo MO-3 (v4): Refined Multi-Agent, Multi-Orchestrator Architecture
 
-**Date:** December 20, 2026  
-**Target Repository:** `SkylerLK510/Ringo` (read-only audit; zero repo edits, zero API credits / paid model calls)  
-**Companion Buildable Spec:** `/workspace/ringo-architecture/mo3-implementation-spec-v2.md`  
-**Supersedes:** `/workspace/ringo-architecture/multi-orchestrator-architecture-v3.md`
+**Date:** December 20, 2026
+**Target Repository:** `SkylerLK510/Ringo` (read-only audit; zero repo edits, zero API credits / paid model calls)
+**Companion Buildable Spec:** [MO3-IMPLEMENTATION-SPEC-V2.md](MO3-IMPLEMENTATION-SPEC-V2.md)
+**Supersedes:** [MULTI-ORCHESTRATOR-ARCHITECTURE-V3.md](MULTI-ORCHESTRATOR-ARCHITECTURE-V3.md)
 
 ---
 
@@ -42,4 +42,4 @@ Direct inspection of `cli/Cargo.toml`, `cli/src/lib.rs`, `cli/src/task.rs`, `cli
 
 ## 4. Next Step: Building the Offline Acceptance Test Suite
 
-All 10 offline acceptance tests (**AT-1** through **AT-10**) are fully specified in `/workspace/ringo-architecture/mo3-implementation-spec-v2.md` with exact fixtures, expected behaviors, and module targets. They require **zero model calls, zero API credits, and zero network access**, and are ready to be built on a branch in `SkylerLK510/Ringo` under `cli/tests/` alongside the corresponding Rust modules.
+All 10 offline acceptance tests (**AT-1** through **AT-10**) are fully specified in [MO3-IMPLEMENTATION-SPEC-V2.md](MO3-IMPLEMENTATION-SPEC-V2.md) with exact fixtures, expected behaviors, and module targets. They require **zero model calls, zero API credits, and zero network access**, and are ready to be built on a branch in `SkylerLK510/Ringo` under `cli/tests/` alongside the corresponding Rust modules.

@@ -1,7 +1,7 @@
 # Ringo MO-3 Implementation Specification
 
-**Date:** December 20, 2026  
-**Target Repository:** `SkylerLK510/Ringo` (Rust CLI `cli/src/` + Python reference `src/`)  
+**Date:** December 20, 2026
+**Target Repository:** `SkylerLK510/Ringo` (Rust CLI `cli/src/` + Python reference `src/`)
 **Status:** Implementation-ready design specification (read-only round; not yet applied to any branch)
 
 ---

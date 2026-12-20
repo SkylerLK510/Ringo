@@ -1,8 +1,8 @@
 # Ringo MO-3: Revised Multi-Agent, Multi-Orchestrator Architecture
 
-**Date:** December 20, 2026  
-**Target Repository:** `SkylerLK510/Ringo` (read-only audit; no repo changes or paid live calls made)  
-**Supersedes:** `/workspace/ringo-architecture/multi-orchestrator-architecture.md` (Ringo MO-2)  
+**Date:** December 20, 2026
+**Target Repository:** `SkylerLK510/Ringo` (read-only audit; no repo changes or paid live calls made)
+**Supersedes:** [MULTI-ORCHESTRATOR-ARCHITECTURE.md](MULTI-ORCHESTRATOR-ARCHITECTURE.md) (Ringo MO-2)
 **Design Goal:** Define the strongest evidence-backed multi-agent, multi-orchestrator architecture for Ringo—grounded in Ringo's actual Rust/Python codebase, its own positive and negative experiment records, and late-2026 empirical multi-agent research—usable by non-technical users without flags or config files, and paired with a concrete prototype and benchmark plan.
 
 ---
