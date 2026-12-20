@@ -7,6 +7,8 @@ use std::cell::RefCell;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
+use std::thread::{self, ThreadId};
 
 /// Rank of each lock in the deadlock-free global order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,16 +32,77 @@ thread_local! {
     static HELD: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Unix `flock` is per-process, so threads in this process also take a reentrant mutex.
+static THREAD_LOCK: ThreadLock = ThreadLock::new();
+
+struct ThreadLock {
+    owner: Mutex<Option<(ThreadId, usize)>>,
+    ready: Condvar,
+}
+
+impl ThreadLock {
+    const fn new() -> Self {
+        Self {
+            owner: Mutex::new(None),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn lock(&'static self) -> ThreadGuard {
+        let id = thread::current().id();
+        let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match *owner {
+                None => {
+                    *owner = Some((id, 1));
+                    break;
+                }
+                Some((held, n)) if held == id => {
+                    *owner = Some((id, n + 1));
+                    break;
+                }
+                Some(_) => {
+                    owner = self.ready.wait(owner).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        ThreadGuard { lock: self }
+    }
+
+    fn unlock(&self) {
+        let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        match *owner {
+            Some((held, n)) if held == thread::current().id() && n > 1 => {
+                *owner = Some((held, n - 1));
+            }
+            _ => {
+                *owner = None;
+                self.ready.notify_one();
+            }
+        }
+    }
+}
+
+struct ThreadGuard {
+    lock: &'static ThreadLock,
+}
+
+impl Drop for ThreadGuard {
+    fn drop(&mut self) {
+        self.lock.unlock();
+    }
+}
+
 fn current_rank() -> u8 {
     HELD.with(|held| held.borrow().last().copied().unwrap_or(0))
 }
 
 /// Exclusive advisory lock. Dropping the guard releases it.
-#[derive(Debug)]
 pub struct LockGuard {
     file: File,
     rank: u8,
     path: PathBuf,
+    _thread_guard: ThreadGuard,
 }
 
 impl LockGuard {
@@ -63,7 +126,6 @@ impl Drop for LockGuard {
 }
 
 /// Holds `task.lock`, then `blackboard.lock`, then `worktree.lock`.
-#[derive(Debug)]
 pub struct OrderedLocks {
     // Dropped in declaration order, so the highest rank is released first.
     pub worktree: LockGuard,
@@ -122,12 +184,18 @@ pub fn acquire_lock(dir: &Path, name: &str) -> io::Result<LockGuard> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
+    let thread_guard = THREAD_LOCK.lock();
     let file = options.open(&path)?;
     file.lock()?;
     if rank != 0 {
         HELD.with(|held| held.borrow_mut().push(rank));
     }
-    Ok(LockGuard { file, rank, path })
+    Ok(LockGuard {
+        file,
+        rank,
+        path,
+        _thread_guard: thread_guard,
+    })
 }
 
 pub fn acquire_task_lock(dir: &Path) -> io::Result<LockGuard> {

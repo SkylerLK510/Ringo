@@ -170,6 +170,8 @@ impl StateLedger {
     pub fn load_locked(dir: &Path) -> std::io::Result<(crate::blackboard_lock::LockGuard, Self)> {
         fs::create_dir_all(dir)?;
         let guard = crate::blackboard_lock::acquire_blackboard_lock(dir)?;
+        let path = dir.join("state_ledger.jsonl");
+        repair_truncated_tail(&path)?;
         Ok((guard, Self::load(dir)))
     }
 
@@ -195,12 +197,10 @@ impl StateLedger {
         self.concurrent_digests.clear();
         self.rollout_distillates.clear();
         self.next_turn = 0;
-        let _ = repair_truncated_tail(&self.path);
         let Ok(raw) = fs::read_to_string(&self.path) else {
             return;
         };
-        let lines: Vec<&str> = raw.lines().collect();
-        for line in lines {
+        for line in complete_jsonl_lines(&raw) {
             if line.trim().is_empty() {
                 continue;
             }
@@ -214,9 +214,8 @@ impl StateLedger {
         let Ok(raw) = fs::read_to_string(&self.path) else {
             return 0;
         };
-        let lines: Vec<&str> = raw.lines().collect();
-        lines
-            .iter()
+        complete_jsonl_lines(&raw)
+            .into_iter()
             .filter(|line| serde_json::from_str::<LedgerEvent>(line).is_ok())
             .count()
     }
@@ -771,6 +770,14 @@ pub(crate) fn xml_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+fn complete_jsonl_lines(raw: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = raw.lines().collect();
+    if !raw.is_empty() && !raw.ends_with('\n') {
+        lines.pop();
+    }
+    lines
 }
 
 fn repair_truncated_tail(path: &Path) -> io::Result<()> {
