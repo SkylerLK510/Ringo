@@ -27,7 +27,7 @@ Subscriptions, access & updates:
   ringo setup               connect, re-sign in, or remove coding agents (claude, codex, agy, grok)
   ringo connect             manage connected services (GitHub, Git, ClickUp...) and web access (yes/no)
   ringo env                 manage workspace targets for prompt context (--json, add, probe)
-  ringo doctor | status     check connected subscriptions, billing hygiene, Python/git & limits (--json, --limits)
+  ringo doctor | status     check connected subscriptions, billing hygiene, Python/git & limits (--json, --limits, --compliance)
   ringo update              check and apply updates for Ringo, connected agents & pipelines (--check, --json, --auto on|off)
 
 Pipelines:

@@ -25,21 +25,29 @@ SETTINGS = {'disableAllHooks': True, 'enabledPlugins': {}, 'forceLoginMethod': '
 
 
 def environment(token, proxy):
-    # No inherited provider routing, API keys, project settings or owner home.
-    return {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/tmp/native/home',
-            'CLAUDE_CONFIG_DIR': '/tmp/native/config', 'TMPDIR': '/tmp',
-            'CLAUDE_CODE_OAUTH_TOKEN': token, 'HTTPS_PROXY': proxy, 'HTTP_PROXY': proxy,
-            'NO_PROXY': '127.0.0.1,localhost', 'RINGO_CHILD': '1',
-            'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1', 'DISABLE_AUTOUPDATER': '1',
-            'CLAUDE_CODE_SKIP_PROMPT_HISTORY': '1', 'ENABLE_TOOL_SEARCH': 'false',
-            'MCP_TIMEOUT': '10000', 'MCP_TOOL_TIMEOUT': '300000', 'CLAUDE_CODE_MAX_RETRIES': '0',
-            'MCP_CONNECTION_NONBLOCKING': '0', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '4096'}
+    # No inherited provider routing, project settings or owner home.
+    env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/tmp/native/home',
+           'CLAUDE_CONFIG_DIR': '/tmp/native/config', 'TMPDIR': '/tmp',
+           'HTTPS_PROXY': proxy, 'HTTP_PROXY': proxy,
+           'NO_PROXY': '127.0.0.1,localhost', 'RINGO_CHILD': '1',
+           'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1', 'DISABLE_AUTOUPDATER': '1',
+           'CLAUDE_CODE_SKIP_PROMPT_HISTORY': '1', 'ENABLE_TOOL_SEARCH': 'false',
+           'MCP_TIMEOUT': '10000', 'MCP_TOOL_TIMEOUT': '300000', 'CLAUDE_CODE_MAX_RETRIES': '0',
+           'MCP_CONNECTION_NONBLOCKING': '0', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '4096'}
+    if isinstance(token, str) and token.startswith('sk-ant-api'):
+        env['ANTHROPIC_API_KEY'] = token
+    else:
+        env['CLAUDE_CODE_OAUTH_TOKEN'] = token
+    return env
 
 
-def arguments(model, mcp, instruction, turns, *, persistent=False, resume=None, compact=False):
+def arguments(model, mcp, instruction, turns, *, persistent=False, resume=None, compact=False, api_key=False):
+    settings = dict(SETTINGS)
+    if api_key:
+        settings.pop('forceLoginMethod', None)
     args = [CLI, '--print', '--verbose', '--output-format', 'stream-json', '--model', model,
             '--tools', '', '--no-chrome',
-            '--setting-sources', '', '--settings', json.dumps(SETTINGS), '--strict-mcp-config',
+            '--setting-sources', '', '--settings', json.dumps(settings), '--strict-mcp-config',
             '--mcp-config', json.dumps(mcp), '--permission-mode', 'dontAsk',
             '--max-turns', str(turns), '--append-system-prompt', instruction]
     if not compact:
@@ -197,7 +205,8 @@ class Bridge:
         persistent = request.get('persistent', False)
         for folder in ('home', 'config', 'empty'):
             Path('/tmp/native', folder).mkdir(parents=True, exist_ok=persistent)
-        env = environment(request['oauth_token'], proxy_url)
+        token = request['oauth_token']
+        env = environment(token, proxy_url)
         if persistent:
             # This switch also suppresses the transcript needed by --resume. Scenario
             # transcripts stay in this broker's quota-backed, disposable private /tmp.
@@ -206,8 +215,10 @@ class Bridge:
         if offline:
             fake = fake_provider()
             env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{fake.server_port}'
+        is_api_key = isinstance(token, str) and token.startswith('sk-ant-api')
         args = arguments(request['model'], config, request['instruction'], request['max_turns'],
-                         persistent=persistent, resume=request.get('resume'), compact=request['prompt'] == '/compact')
+                         persistent=persistent, resume=request.get('resume'),
+                         compact=request['prompt'] == '/compact', api_key=is_api_key)
         # No session profile, hook, project instruction or credential file is copied in.
         with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, cwd='/tmp/native/empty', env=env) as proc:
