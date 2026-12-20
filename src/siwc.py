@@ -38,7 +38,6 @@ RESPONSES_URL = RESOURCE + '/responses'
 SCOPES = 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct'
 SHARING_SCOPE = 'chatgpt.tokens.use.direct'
 DYNAMIC_CLIENT_ID = 'dynamic_agent_client'
-DEFAULT_MODEL = 'gpt-5'
 LIMIT_EXCEEDED_CODE = 'subscription_sharing_usage_limit_exceeded'
 
 
@@ -155,10 +154,29 @@ def loopback_redirect_uri(port: int) -> str:
     return f'{_HTTP}127.0.0.1:{port}/auth/callback'
 
 
-def default_model() -> str:
-    """Return configured Responses API model for openai-plan (env override or default)."""
-    env = (os.environ.get('RINGO_OPENAI_PLAN_MODEL') or '').strip()
-    return env or DEFAULT_MODEL
+NO_MODEL = ('openai-plan has no model to use: name one with `--reviewer openai-plan:MODEL`, '
+            'set RINGO_OPENAI_PLAN_MODEL, or set `model` in your Codex config.toml')
+
+
+def codex_config_model(env=None) -> str | None:
+    """The `model` set at the top of the owner's Codex config.toml ($CODEX_HOME, else ~/.codex), or None."""
+    env = os.environ if env is None else env
+    home = Path(env.get('CODEX_HOME') or Path(env.get('HOME') or Path.home()) / '.codex')
+    try:
+        import tomllib
+        with open(home / 'config.toml', 'rb') as fh:
+            data = tomllib.load(fh)
+    except (OSError, ValueError, ImportError):
+        return None
+    model = data.get('model')
+    return model.strip() if isinstance(model, str) and model.strip() else None
+
+
+def default_model(env=None) -> str | None:
+    """The openai-plan model when none is named: RINGO_OPENAI_PLAN_MODEL, else the model in the owner's Codex
+    config. No model is forced: with neither, None, and the call stops with NO_MODEL before any request."""
+    env = os.environ if env is None else env
+    return (env.get('RINGO_OPENAI_PLAN_MODEL') or '').strip() or codex_config_model(env)
 
 
 def build_authorize_url(*, port: int, host_id: str, code_challenge: str, state: str, nonce: str,
@@ -473,8 +491,11 @@ def is_signed_in(state_dir=None, *, require_sharing: bool = False) -> bool:
 
 def build_responses_payload(system: str, message: str, *, model: str | None = None) -> dict:
     """Build Responses API payload: `store: false`, `stream: true`, no `role: "system"` in `input`."""
+    model = model or default_model()
+    if not model:
+        raise SiwcError(NO_MODEL, fatal=True)
     payload = {
-        'model': model or default_model(),
+        'model': model,
         'store': False,
         'stream': True,
         'input': [

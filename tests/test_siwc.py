@@ -8,6 +8,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.parse
 
@@ -314,7 +315,7 @@ class SiwcResponsesApiTest(unittest.TestCase):
                 )
 
             with self.assertRaises(siwc.SharingLimitExceeded) as ctx:
-                siwc.call_responses('sys', 'msg', state_dir=tmp, opener=fake_429)
+                siwc.call_responses('sys', 'msg', model='m', state_dir=tmp, opener=fake_429)
             self.assertTrue(ctx.exception.fatal)
 
     def test_harness_and_check_recognize_openai_plan_backend(self):
@@ -326,6 +327,22 @@ class SiwcResponsesApiTest(unittest.TestCase):
         self.assertEqual(check.vendor_of('openai-plan'), 'codex')
         self.assertEqual(check.program_of('openai-plan'), 'openai-plan')
 
+
+
+class DefaultModelTests(unittest.TestCase):
+    def test_no_model_is_forced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            env = {'CODEX_HOME': str(home)}
+            self.assertIsNone(siwc.default_model(env))
+            with mock.patch.dict(os.environ, env), mock.patch.dict(os.environ, {'RINGO_OPENAI_PLAN_MODEL': ''}):
+                with self.assertRaises(siwc.SiwcError) as caught:
+                    siwc.build_responses_payload('s', 'm')
+            self.assertIn('RINGO_OPENAI_PLAN_MODEL', str(caught.exception))
+            (home / 'config.toml').write_text('model = "gpt-6.2-sol"\n[profiles.x]\nmodel = "other"\n')
+            self.assertEqual(siwc.default_model(env), 'gpt-6.2-sol')
+            self.assertEqual(siwc.default_model({**env, 'RINGO_OPENAI_PLAN_MODEL': 'mine'}), 'mine')
+            self.assertEqual(siwc.build_responses_payload('s', 'm', model='named')['model'], 'named')
 
 if __name__ == '__main__':
     unittest.main()
