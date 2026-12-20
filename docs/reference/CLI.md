@@ -44,6 +44,8 @@ has a model from another vendor than the one that wrote the change review it, an
 ```sh
 ringo check --test "python3 -m pytest -q"     # or declare the checks once, below
 ringo check --last                            # print the newest receipt again
+ringo check --stats                           # verified pass rate and priced cost per agent and task kind
+ringo check --stats --json                    # machine-readable receipt stats (zero model calls)
 ringo check --demo                            # no sign-in: a built-in change and a bundled example review
 ringo report last                             # redacted vendor bug-report draft from the newest receipt
 ringo report last --open                      # open the prefilled vendor issue form in your browser (never submits)

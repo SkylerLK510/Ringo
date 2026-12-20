@@ -203,8 +203,16 @@ On a wide terminal the side panel keeps a small gauge for each limit too, so you
 work.
 
 When a turn runs into a limit it says so ("usage limit reached — resets at 15:38 (local)", "rate limited",
-"overloaded"), and `/usage` lists the latest limit each agent hit in the last day and when it starts over. Ringo does
-not send the work to another agent by itself. A Codex turn that only keeps retrying for 10 minutes is stopped with
+"overloaded"), and `/usage` lists the latest limit each agent hit in the last day and when it starts over. When
+another configured agent still has room after a failed usage/rate-limited turn, Ringo offers to hand off the turn to
+the next-best agent that can take it: send `y` to hand it off, or `n` (or any other message) to drop the offer. It
+never sends the work to another agent by itself, and a message that only starts with y or n is not taken as the
+answer.
+
+`/stats` shows each agent's verified pass rate and priced mean cost per task kind (`docs`, `tests`, `config`, `code`,
+`mixed`) from past `ringo check` receipts (groups with fewer than 5 receipts are hidden, and unpriced receipts are kept
+separate from priced mean cost). `@auto TASK` routes a turn to the available agent with the best verified pass rate
+per dollar (or pass rate when unpriced) once at least 20 receipts exist, falling back to your default agent below 20. A Codex turn that only keeps retrying for 10 minutes is stopped with
 the last error instead of waiting for ever. If your repository's `CLAUDE.md` is just `@AGENTS.md` (or imports other
 files inside the repository), Claude now gets those files' text: Ringo expands the imports itself, since Claude's own
 loading of `CLAUDE.md` is off in its turns. If Claude's saved conversation is gone, the next turn starts again from

@@ -17,6 +17,7 @@ pub mod imports;
 pub mod limits;
 pub mod local_agent;
 pub mod parse;
+pub mod receipt_routing;
 pub mod routing;
 pub mod rt;
 pub mod session_evidence;
