@@ -1031,7 +1031,8 @@ mod tests {
             prompt.contains("test b ... FAILED") && prompt.contains("right: 3"),
             "{prompt}"
         );
-        assert!(prompt.contains("/s/checks/run1/receipt.json"), "{prompt}");
+        let receipt = Path::new("/s/checks/run1").join("receipt.json");
+        assert!(prompt.contains(&*receipt.to_string_lossy()), "{prompt}");
 
         let r2 = gate.evaluate(req(7, agent("claude"), &repo, &changed), |_| Ok(not_done("still")));
         assert_eq!(r2.verdict, GateVerdict::NeedsAttention);
