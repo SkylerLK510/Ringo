@@ -2844,12 +2844,14 @@ fn history_cases(limit: usize, budgets: &[i64]) -> Vec<(PathBuf, String, String,
 
 #[test]
 fn history_subset_is_identical() {
-    // the first few small commits of HEAD's history (and a merge), so a debug build stays quick
+    // the first few small commits of HEAD's history (and a merge), so a debug build stays quick. Squash merges of
+    // large PRs push the nearest small merge further back (it was 62 commits back at #189), so the walk goes until it
+    // has them, not a fixed 60 commits.
     let repo = root();
     let out = Command::new("git")
         .arg("-C")
         .arg(&repo)
-        .args(["rev-list", "--parents", "--max-count=60", "HEAD"])
+        .args(["rev-list", "--parents", "--max-count=2000", "HEAD"])
         .output()
         .unwrap();
     let small = |b: &str, h: &str| {
@@ -2875,9 +2877,15 @@ fn history_subset_is_identical() {
     for line in String::from_utf8(out.stdout).unwrap().lines() {
         let ids: Vec<&str> = line.split(' ').collect();
         let (c, parents) = (ids[0], &ids[1..]);
+        if merges == 1 && plain == 3 {
+            break;
+        }
         let wanted = if parents.len() > 1 { merges < 1 } else { plain < 3 };
+        if !wanted {
+            continue;
+        }
         let sides: Vec<&&str> = parents.iter().filter(|p| small(p, c)).collect();
-        if !wanted || sides.is_empty() {
+        if sides.is_empty() {
             continue;
         }
         for (k, p) in sides.iter().enumerate() {
