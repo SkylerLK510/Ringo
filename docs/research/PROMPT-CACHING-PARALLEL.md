@@ -4,7 +4,7 @@
 
 Prepared for Skyler Kendrick by the Ringo token researcher. Date: 2026-12-20 (ET).
 Scope: read-only review of SkylerLK510/Ringo through the built-in GitHub connector. `main` is still at `25d786f4` (2026-12-20 02:13 ET), the same commit as the first pass. Nothing was written to GitHub.
-Builds on `/workspace/ringo-token-research/first-pass.md`.
+Builds on [docs/research/TOKEN-USAGE-RESEARCH.md](TOKEN-USAGE-RESEARCH.md).
 Judging rule (Skyler): improvements are judged by **net cheaper cost**, not raw token count. In Ringo's terms that is cost-weighted usage **W** (`docs/reference/TOKEN-USAGE.md`, "Cost-weighted usage (W) and the ledger"). W weighs cache reads far below uncached input: Codex GPT-6.1 Sol 2.5 vs 50 credits per million; Claude Opus/Sonnet 5.5 0.05× uncached input; cache writes are 2.0× on Claude (`src/harness.py` weight tables).
 
 ---

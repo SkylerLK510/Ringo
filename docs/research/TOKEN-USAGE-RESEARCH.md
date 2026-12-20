@@ -159,7 +159,7 @@ Ranking weighs expected value, how much the repo already supports it, and how ch
 Not recommended without new evidence: LLM summarizers for compaction (adds a call over the whole context; CONTEXT-COMPACTION.md), and default multi-judge councils.
 
 ## 7. Open questions for Skyler
-- Should adoption be gated on cost-weighted W as well as raw tokens? The current rule says "Cheaper credits do not justify more tokens."
+- Should adoption be gated on cost-weighted W as well as raw tokens? **Answered 2026-12-20:** yes, improvements should be judged by net cheaper cost. The current rule says "Cheaper credits do not justify more tokens."
 - Is the target a future multi-agent, multi-orchestrator design inside this repo? I found no multi-orchestrator design doc on main; `gateway/orchestrator.rs` is a host-side evidence pre-delivery helper, not an agent orchestrator.
 - Can live runs be authorized for revision 5 and the folding flags? Both are currently unmeasured live.
 
