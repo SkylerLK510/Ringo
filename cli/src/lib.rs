@@ -3346,6 +3346,7 @@ impl Session {
     ) -> Result<usize, String> {
         // the owner's words are this launch's alone: one refused below never hands them to a later launch
         let owner_words = self.owner_words.take();
+        let owner_typed = owner_words.as_deref() == Some(prompt);
         if let Some(model) = model
             && let Some(problem) = routing::model_problem(agent, model)
         {
@@ -3714,13 +3715,14 @@ impl Session {
             dir: &dir,
             resume: resume.as_deref(),
             chosen_model: chosen_model.as_deref(),
-            sent,
             content,
             own,
             own_model,
             own_tools,
             ws_ctx: ws_ctx.as_deref(),
             ws_in_prefix,
+            raw_owner_turn: raw_owner_turn(owner_typed, write, resume.as_deref(), &sent, prompt),
+            sent,
         }) {
             Ok(prepared) => prepared,
             Err(why) => {
@@ -6207,6 +6209,13 @@ fn note_acknowledges_delivery(note: &Note) -> bool {
     )
 }
 
+/// Whether a turn's `sent` is the owner's own message and nothing else: they typed it (`owner_typed`: no /discuss
+/// opener, revision or asking agent's question), it reads, it starts a fresh thread, and Ringo put no record, earlier
+/// turns or context around it. Only such a turn lets the local worker read the files it names (`--raw-user-prompt`).
+fn raw_owner_turn(owner_typed: bool, write: bool, resume: Option<&str>, sent: &str, prompt: &str) -> bool {
+    owner_typed && !write && resume.is_none() && sent == prompt
+}
+
 fn agents_file(root: &Path) -> PathBuf {
     root.join("agents.json")
 }
@@ -8298,6 +8307,7 @@ sleep 10 & wait $!"#;
                     own_tools: None,
                     ws_ctx: None,
                     ws_in_prefix: false,
+                    raw_owner_turn: edits,
                 })
                 .unwrap();
             prepared
@@ -8306,6 +8316,26 @@ sleep 10 & wait $!"#;
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect()
         };
+        // only a turn of the owner's own words lets the worker read the files it names
+        assert!(args(Mode::Auto, true).contains(&"--raw-user-prompt".to_string()));
+        assert!(!args(Mode::Read, false).contains(&"--raw-user-prompt".to_string()));
+        assert!(raw_owner_turn(true, false, None, "read a.py", "read a.py"));
+        assert!(
+            !raw_owner_turn(false, false, None, "read a.py", "read a.py"),
+            "not typed by the owner"
+        );
+        assert!(
+            !raw_owner_turn(true, true, None, "read a.py", "read a.py"),
+            "an edit turn"
+        );
+        assert!(
+            !raw_owner_turn(true, false, Some("s1"), "read a.py", "read a.py"),
+            "a resumed thread"
+        );
+        assert!(
+            !raw_owner_turn(true, false, None, "<record>…</record>\nread a.py", "read a.py"),
+            "wrapped"
+        );
         let mode_of = |args: &[String]| args[args.iter().position(|a| a == "--mode").unwrap() + 1].clone();
         assert_eq!(mode_of(&args(Mode::Read, false)), "read");
         // ask mode is no longer sent as auto: the worker runs no command there (local_agent::parse_args)
