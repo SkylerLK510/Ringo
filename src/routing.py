@@ -378,15 +378,15 @@ def choose_auto_agent(
     want_repo = _normalize_repo(repo)
     repo_pool = [r for r in global_pool if want_repo is not None and _normalize_repo(r.get('repo')) == want_repo]
 
-    # Scope selection: repo-first when repo has >= min_samples, else global fallback.
-    if len(repo_pool) >= min_samples:
+    # In a repo only its own receipts count; without one, all of them.
+    if want_repo is not None and len(repo_pool) >= min_samples:
         pool = repo_pool
         scope_label = 'repo'
-    elif len(global_pool) >= min_samples:
+    elif want_repo is None and len(global_pool) >= min_samples:
         pool = global_pool
         scope_label = 'global'
     else:
-        have = max(len(repo_pool), len(global_pool)) if want_repo is not None else len(global_pool)
+        have = len(repo_pool) if want_repo is not None else len(global_pool)
         return (
             fallback,
             f'@auto -> {fallback} (default; {have}/{min_samples} verified receipts so far)',
@@ -422,12 +422,25 @@ def choose_auto_agent(
         for agg in aggs.values()
     )
 
+    def raw(agent):  # unrounded, as the Rust side sorts: the rounded figures are for display
+        items = eligible[agent]
+        rate = sum(1 for r in items if r.get('passed')) / len(items)
+        costs = [r['cost_usd'] for r in items if r.get('cost_usd') is not None]
+        mean = sum(costs) / len(costs) if costs else None
+        return rate, (rate / mean if all_priced and mean else rate)
+
     def sort_key(item: tuple[str, dict]):
         agent, agg = item
-        primary = agg['pass_per_dollar'] if (all_priced and agg['pass_per_dollar'] is not None) else agg['pass_rate']
-        return (-primary, -agg['pass_rate'], -agg['samples'], agent)
+        rate, primary = raw(agent)
+        return (-primary, -rate, -agg['samples'], agent)
 
     best_agent, best_agg = sorted(aggs.items(), key=sort_key)[0]
+    if best_agent != fallback and fallback not in aggs:
+        return (
+            fallback,
+            f'@auto -> {fallback} (default; it has < {min_agent_samples} receipts in {scope_label} to compare with '
+            f'{best_agent})',
+        )
     if best_agg['pass_rate'] <= 0.0:
         return (
             fallback,

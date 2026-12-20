@@ -267,11 +267,13 @@ pub fn infer_prompt_task_kind(prompt: &str) -> &'static str {
 ///
 /// Rules (kept in exact parity with `src/routing.py`):
 /// - Excludes agents in `exhausted` and filters receipts to eligible `candidates`.
-/// - Repo-first; falls back to global receipts if the repo has fewer than `MIN_RECEIPTS_FOR_AUTO` eligible receipts.
+/// - With a repo, only that repo's receipts count (fewer than `MIN_RECEIPTS_FOR_AUTO`: the default); without one, all.
 /// - Within the chosen scope, stratifies by `task_kind` when `task_kind != "unknown"` and that slice has
 ///   `>= MIN_RECEIPTS_FOR_AUTO` receipts (and at least one candidate with `>= MIN_RECEIPTS_FOR_STATS`).
 /// - With `< MIN_RECEIPTS_FOR_AUTO` receipts, no candidate with `>= MIN_RECEIPTS_FOR_STATS`, or a best
 ///   historical pass rate of `0%`, returns `default_agent` (or first non-exhausted available agent).
+/// - It moves away from the default only when the default has its own `>= MIN_RECEIPTS_FOR_STATS` receipts to
+///   compare against: an agent with any history never beats a default that has none.
 /// - When every competing candidate has fully priced `author_cost_usd` receipts with positive mean cost,
 ///   ranks by verified pass rate per dollar (`pass_rate / mean_cost_usd`); otherwise ranks by verified pass rate.
 pub fn choose_auto_agent(
@@ -318,12 +320,17 @@ pub fn choose_auto_agent(
         })
         .unwrap_or_default();
 
-    let (pool, scope) = if repo_pool.len() >= MIN_RECEIPTS_FOR_AUTO {
+    // In a repo only its own receipts count: another project's results say little about this one.
+    let (pool, scope) = if target_repo.is_some() && repo_pool.len() >= MIN_RECEIPTS_FOR_AUTO {
         (repo_pool, "repo")
-    } else if global_pool.len() >= MIN_RECEIPTS_FOR_AUTO {
+    } else if target_repo.is_none() && global_pool.len() >= MIN_RECEIPTS_FOR_AUTO {
         (global_pool, "global")
     } else {
-        let have = repo.map_or(global_pool.len(), |_| repo_pool.len().max(global_pool.len()));
+        let have = if target_repo.is_some() {
+            repo_pool.len()
+        } else {
+            global_pool.len()
+        };
         return AutoDecision {
             agent: fallback,
             reason: format!(
@@ -419,6 +426,19 @@ pub fn choose_auto_agent(
     });
 
     let best = &scored[0];
+    if best.agent != fallback && !scored.iter().any(|s| s.agent == fallback) {
+        return AutoDecision {
+            agent: fallback,
+            reason: format!(
+                "@auto -> {} (default: it has < {MIN_RECEIPTS_FOR_STATS} receipts in {scope}/{used_kind} to compare with {})",
+                fallback.name(),
+                best.agent.name()
+            ),
+            used_default: true,
+            sample_size: best.n,
+            scope,
+        };
+    }
     if best.pass_rate <= 0.0 {
         return AutoDecision {
             agent: fallback,
@@ -468,7 +488,12 @@ pub fn next_best_after_limit(
     if !blocked.contains(&limited) {
         blocked.push(limited);
     }
-    let remaining: Vec<Agent> = available.iter().copied().filter(|a| !blocked.contains(a)).collect();
+    // Only agents that share the conversation can take a handoff (grok works in its own copy).
+    let remaining: Vec<Agent> = available
+        .iter()
+        .copied()
+        .filter(|a| !blocked.contains(a) && a.spec().read)
+        .collect();
     let default_next = *remaining.first()?;
     let decision = choose_auto_agent(receipts, &remaining, &[], default_next, repo, "unknown");
     Some((decision.agent, decision.reason))
@@ -539,11 +564,43 @@ mod tests {
     fn auto_keeps_default_when_best_agent_has_zero_pass_rate() {
         let claude = Agent::from_name("claude").unwrap();
         let codex = Agent::from_name("codex").unwrap();
-        let recs: Vec<_> = (0..20).map(|_| rec("/r", "codex", "code", false, Some(0.05))).collect();
+        let recs: Vec<_> = ["claude", "codex"]
+            .iter()
+            .flat_map(|a| (0..10).map(move |_| rec("/r", a, "code", false, Some(0.05))))
+            .collect();
         let decision = choose_auto_agent(&recs, &[claude, codex], &[], claude, Some("/r"), "code");
         assert_eq!(decision.agent, claude);
         assert!(decision.used_default);
         assert!(decision.reason.contains("0%"));
+    }
+
+    #[test]
+    fn auto_keeps_a_default_without_history_and_ignores_other_repos() {
+        let claude = Agent::from_name("claude").unwrap();
+        let codex = Agent::from_name("codex").unwrap();
+        // Same fixtures as tests/test_receipt_routing.py.
+        let only_codex: Vec<_> = (0..20).map(|i| rec("/r", "codex", "code", i < 19, None)).collect();
+        let d = choose_auto_agent(&only_codex, &[claude, codex], &[], claude, Some("/r"), "code");
+        assert_eq!(d.agent, claude);
+        assert!(d.reason.contains("to compare with codex"), "{}", d.reason);
+        let elsewhere: Vec<_> = ["claude", "codex"]
+            .iter()
+            .flat_map(|a| (0..15).map(move |_| rec("/other", a, "code", *a == "codex", None)))
+            .collect();
+        let d = choose_auto_agent(&elsewhere, &[claude, codex], &[], claude, Some("/r"), "code");
+        assert_eq!(d.agent, claude);
+        assert!(d.used_default, "{}", d.reason);
+    }
+
+    #[test]
+    fn limit_offer_never_names_an_agent_that_cannot_take_the_turn() {
+        let claude = Agent::from_name("claude").unwrap();
+        let grok = Agent::from_name("grok").unwrap();
+        assert!(!grok.spec().read);
+        assert_eq!(
+            next_best_after_limit(&[], &[claude, grok], claude, &[], Some("/r")),
+            None
+        );
     }
 
     #[test]

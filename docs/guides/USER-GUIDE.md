@@ -205,8 +205,9 @@ work.
 When a turn runs into a limit it says so ("usage limit reached — resets at 15:38 (local)", "rate limited",
 "overloaded"), and `/usage` lists the latest limit each agent hit in the last day and when it starts over. When
 another configured agent still has room after a failed usage/rate-limited turn, Ringo offers to hand off the turn to
-the next-best agent and waits for you to press `y` to confirm or `n`/`Esc` (or any other key) to dismiss — it never
-sends the work to another agent by itself.
+the next-best agent that can take it: send `y` to hand it off, or `n` (or any other message) to drop the offer. It
+never sends the work to another agent by itself, and a message that only starts with y or n is not taken as the
+answer.
 
 `/stats` shows each agent's verified pass rate and priced mean cost per task kind (`docs`, `tests`, `config`, `code`,
 `mixed`) from past `ringo check` receipts (groups with fewer than 5 receipts are hidden, and unpriced receipts are kept

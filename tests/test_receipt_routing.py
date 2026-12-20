@@ -104,13 +104,32 @@ class TestReceiptRouting(unittest.TestCase):
         self.assertEqual(agent, 'claude')
         self.assertIn('19/20', why)
 
-        zero_pass = [{'repo': '/r', 'author': 'codex', 'task_kind': 'code', 'passed': False, 'cost_usd': 0.05}
-                     for _ in range(20)]
+        zero_pass = [{'repo': '/r', 'author': a, 'task_kind': 'code', 'passed': False, 'cost_usd': 0.05}
+                     for a in ('claude', 'codex') for _ in range(10)]
         agent0, why0 = routing.choose_auto_agent(
             zero_pass, repo='/r', available=['claude', 'codex'], default_agent='claude', task_kind='code'
         )
         self.assertEqual(agent0, 'claude')
         self.assertIn('0%', why0)
+
+        # Only codex has history (even a strong one): the default has nothing to compare with, so it stays.
+        only_codex = [{'repo': '/r', 'author': 'codex', 'task_kind': 'code', 'passed': i < 19, 'cost_usd': None}
+                      for i in range(20)]
+        agent_d, why_d = routing.choose_auto_agent(
+            only_codex, repo='/r', available=['claude', 'codex'], default_agent='claude', task_kind='code'
+        )
+        self.assertEqual(agent_d, 'claude')
+        self.assertIn('compare with codex', why_d)
+
+        # Receipts from another repo never route this one.
+        elsewhere = [
+            {'repo': '/other', 'author': a, 'task_kind': 'code', 'passed': a == 'codex', 'cost_usd': None}
+            for a in ('claude', 'codex') for _ in range(15)]
+        agent_e, why_e = routing.choose_auto_agent(
+            elsewhere, repo='/r', available=['claude', 'codex'], default_agent='claude', task_kind='code'
+        )
+        self.assertEqual(agent_e, 'claude')
+        self.assertIn('0/20', why_e)
 
         priced = (
             [{'repo': '/r', 'author': 'claude', 'task_kind': 'code', 'passed': i < 9, 'cost_usd': 0.30} for i in range(10)]

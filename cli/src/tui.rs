@@ -2382,7 +2382,7 @@ impl App {
             ) {
                 self.limit_offer = Some((agent, next, task));
                 self.say(format!(
-                    "  {} hit its limit. Hand off to @{} ({why})? Press y to hand off, n/Esc (or any other key) to dismiss.",
+                    "  {} hit its limit. Hand this task to @{} ({why})? Send y to hand off, n (or any other message) to drop it.",
                     agent.name(),
                     next.name()
                 ));
@@ -3956,6 +3956,29 @@ impl App {
 
     /// One line from the input: a command, or a message for an agent.
     fn send(&mut self, line: &str) {
+        // A limit offer is answered by a whole line of `y` or `n`, so a message that merely starts with y or n
+        // ("yes, and also...") is never taken as the answer. Any other line drops the offer and runs as usual.
+        if let Some((from, to, task)) = self.limit_offer.take() {
+            match line.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => {
+                    self.echo(line);
+                    match self.s.handoff_to(from, to) {
+                        Ok(msg) => self.say(format!("  {msg}")),
+                        Err(err) => return self.say(format!("  handoff failed: {err}")),
+                    }
+                    match self.talk(to, task.clone(), task) {
+                        Ok(_) => self.main = to,
+                        Err(err) => self.say(format!("  {err}")),
+                    }
+                    return;
+                }
+                "n" | "no" => {
+                    self.echo(line);
+                    return self.say("  limit handoff dismissed.");
+                }
+                _ => {}
+            }
+        }
         let cmd = parse(line, &self.agents.clone());
         if !self.waits(&cmd) {
             self.echo(line); // a queued line shows when it starts
@@ -4786,43 +4809,6 @@ impl App {
     /// Keys while an agent waits for an answer and the input is empty. True when the key was the dialog's.
     fn answer_key(&mut self, k: &KeyEvent) -> bool {
         let Some((id, p)) = self.s.pending().filter(|_| self.input.is_empty()) else {
-            if let Some((from, to, task)) = self.limit_offer.clone() {
-                let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-                if ctrl && matches!(k.code, KeyCode::Char('c' | 'd')) {
-                    self.limit_offer = None;
-                    return false;
-                }
-                if self.input.is_empty() {
-                    match k.code {
-                        KeyCode::Char('y' | 'Y') if !ctrl => {
-                            self.limit_offer = None;
-                            match self.s.handoff_to(from, to) {
-                                Ok(msg) => self.say(format!("  {msg}")),
-                                Err(err) => {
-                                    self.say(format!("  handoff failed: {err}"));
-                                    return true;
-                                }
-                            }
-                            match self.talk(to, task.clone(), task) {
-                                Ok(_) => self.main = to,
-                                Err(err) => self.say(format!("  {err}")),
-                            }
-                            return true;
-                        }
-                        KeyCode::Char('n' | 'N') | KeyCode::Esc if !ctrl => {
-                            self.limit_offer = None;
-                            self.say("  limit handoff dismissed.");
-                            return true;
-                        }
-                        _ => {
-                            // Disarm on any other key so the offer never stays armed across unrelated input.
-                            self.limit_offer = None;
-                        }
-                    }
-                } else {
-                    self.limit_offer = None;
-                }
-            }
             return false;
         };
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -7886,6 +7872,23 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             each(a);
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn a_limit_offer_waits_for_a_whole_y_line_and_any_other_line_drops_it() {
+        let mut a = app(&["claude", "codex"]);
+        let (claude, codex) = (Agent::from_name("claude").unwrap(), Agent::from_name("codex").unwrap());
+        a.limit_offer = Some((claude, codex, "fix the parser".into()));
+        a.send("n");
+        assert!(a.limit_offer.is_none());
+        assert!(a.s.jobs.is_empty(), "dismissing starts nothing");
+        assert_eq!(a.main, claude);
+        // A line that is not just y or n (here a command) drops the offer and runs as itself: nothing is handed off.
+        a.limit_offer = Some((claude, codex, "fix the parser".into()));
+        a.send("/stats");
+        assert!(a.limit_offer.is_none());
+        assert!(a.s.jobs.is_empty());
+        assert_eq!(a.main, claude);
     }
 
     /// A line typed while a turn works that the turn ends before taking in comes back expanded and goes as its own
