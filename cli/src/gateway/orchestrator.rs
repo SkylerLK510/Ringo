@@ -31,6 +31,7 @@ const BLOCK_END: &str = "RINGO REFERENCE MATERIAL (end).";
 pub struct OrchestrationOutcome {
     pub telemetry: OptimizationTelemetry,
     pub updated_validator: Option<String>,
+    pub task_projection: Option<Value>,
     pub evidence_block: Option<String>,
 }
 
@@ -204,6 +205,34 @@ pub fn orchestrate_task_turn(
     already_delivered: &BTreeSet<(String, String)>,
     grant: &BTreeSet<String>,
 ) -> OrchestrationOutcome {
+    orchestrate_task_turn_with_projection(
+        state_root,
+        task,
+        adapter_name,
+        mode_name,
+        user_prompt,
+        prior_validator,
+        None,
+        already_delivered,
+        grant,
+    )
+}
+
+/// Same as [`orchestrate_task_turn`], accepting the cached `task_read` projection from the turn that confirmed
+/// `prior_validator` so an `unchanged: true` validator hit still ranks and pre-delivers newly relevant granted
+/// evidence without an extra `task_read`.
+#[allow(clippy::too_many_arguments)]
+pub fn orchestrate_task_turn_with_projection(
+    state_root: &Path,
+    task: &Task,
+    adapter_name: &str,
+    mode_name: &str,
+    user_prompt: &str,
+    prior_validator: Option<&str>,
+    prior_projection: Option<&Value>,
+    already_delivered: &BTreeSet<(String, String)>,
+    grant: &BTreeSet<String>,
+) -> OrchestrationOutcome {
     let mut telemetry = OptimizationTelemetry::new(adapter_name, mode_name, Some(task.id.clone()));
     telemetry.eligible_operations.push("select_read".into());
     telemetry.eligible_operations.push("validator_reuse".into());
@@ -215,6 +244,7 @@ pub fn orchestrate_task_turn(
             return OrchestrationOutcome {
                 telemetry,
                 updated_validator: None,
+                task_projection: None,
                 evidence_block: None,
             };
         }
@@ -237,6 +267,7 @@ pub fn orchestrate_task_turn(
         "params": select_params
     }));
     let mut updated_validator = None;
+    let mut updated_projection = None;
     let mut candidates: Vec<Candidate> = Vec::new();
     let prompt_toks = tokenize(user_prompt);
     let objective_toks = tokenize(&task.objective.text);
@@ -244,14 +275,57 @@ pub fn orchestrate_task_turn(
     if task_resp.get("ok").and_then(Value::as_bool) == Some(true) {
         telemetry.executed_operations.push("select_read(task_read)".into());
         if let Some(res) = task_resp.get("result") {
-            if res.get("unchanged").and_then(Value::as_bool) == Some(true) {
+            let unchanged = res.get("unchanged").and_then(Value::as_bool) == Some(true);
+            if unchanged {
                 telemetry.validator_reused = true;
             }
             if let Some(v) = res.get("validator").and_then(Value::as_str) {
                 updated_validator = Some(v.to_string());
                 telemetry.validator_digest = Some(v.to_string());
             }
-            candidates = collect_ranked_candidates(res, &prompt_toks, &objective_toks, already_delivered, grant);
+            if unchanged {
+                if let Some(proj) = prior_projection {
+                    updated_projection = Some(proj.clone());
+                    candidates =
+                        collect_ranked_candidates(proj, &prompt_toks, &objective_toks, already_delivered, grant);
+                } else if grant
+                    .iter()
+                    .any(|ev_id| !already_delivered.iter().any(|(delivered_id, _)| delivered_id == ev_id))
+                {
+                    let full_resp = gateway.dispatch(&json!({
+                        "protocol": GATEWAY_PROTOCOL,
+                        "request_id": format!("orch-task-full-{}", task.id),
+                        "op": "select_read",
+                        "params": {
+                            "task_id": task.id,
+                            "include_validator": true,
+                            "task_revision": task.revision
+                        }
+                    }));
+                    if full_resp.get("ok").and_then(Value::as_bool) == Some(true)
+                        && let Some(full_res) = full_resp.get("result")
+                    {
+                        telemetry.executed_operations.push("select_read(task_read_full)".into());
+                        // Keep the validator and the projection from the same read, so a cached pair never mixes
+                        // two snapshots; the extra read shows in executed_operations.
+                        if let Some(v) = full_res.get("validator").and_then(Value::as_str) {
+                            updated_validator = Some(v.to_string());
+                            telemetry.validator_digest = Some(v.to_string());
+                        }
+                        updated_projection = Some(full_res.clone());
+                        candidates = collect_ranked_candidates(
+                            full_res,
+                            &prompt_toks,
+                            &objective_toks,
+                            already_delivered,
+                            grant,
+                        );
+                    }
+                }
+            } else {
+                updated_projection = Some(res.clone());
+                candidates = collect_ranked_candidates(res, &prompt_toks, &objective_toks, already_delivered, grant);
+            }
         }
     } else {
         let code = task_resp["error"]["code"].as_str().unwrap_or("unknown");
@@ -367,6 +441,7 @@ pub fn orchestrate_task_turn(
     OrchestrationOutcome {
         telemetry,
         updated_validator,
+        task_projection: updated_projection,
         evidence_block,
     }
 }
@@ -634,5 +709,103 @@ mod tests {
         let narrow = orchestrate_task_turn(&state, &task, "codex", "read", prompt, None, &none, &BTreeSet::new());
         assert!(narrow.telemetry.delivered_evidence.is_empty());
         assert!(narrow.evidence_block.is_none());
+    }
+
+    #[test]
+    fn validator_reuse_still_pre_delivers_newly_relevant_evidence_on_unchanged_task() {
+        let dir = TestDir::new("val-reuse-delivery");
+        let repo = dir.0.join("repo");
+        let state = dir.0.join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("alpha.md"), "ALPHA_CONTENT\n").unwrap();
+        std::fs::write(repo.join("beta.md"), "BETA_CONTENT\n").unwrap();
+
+        let binding = RepositoryBinding {
+            path: std::fs::canonicalize(&repo).unwrap(),
+            git: false,
+        };
+        let store = TaskStore::new(&state, binding.path.clone(), binding.git).unwrap();
+        let mut task = store.create("req-val-reuse", "Inspect project docs").unwrap();
+        for (idx, name) in ["alpha.md", "beta.md"].iter().enumerate() {
+            task = store
+                .update(
+                    &task.id,
+                    task.revision,
+                    &format!("add-{idx}"),
+                    TaskUpdate::AddArtifact(ArtifactRef {
+                        reference: (*name).into(),
+                        identity: None,
+                    }),
+                )
+                .unwrap();
+        }
+        EvidenceStore::new(&state, &binding)
+            .unwrap()
+            .register_task(&task)
+            .unwrap();
+        let assignments = AssignmentStore::new(&state, &binding).unwrap();
+        let draft = assignments
+            .stage(&task, "claude", None, ContextPolicy::bounded())
+            .unwrap()
+            .unwrap();
+        let grant = draft.evidence_grant();
+
+        // Turn 1 asks about alpha.md -> delivers alpha.md and caches validator + projection.
+        let none = BTreeSet::new();
+        let out1 = orchestrate_task_turn_with_projection(
+            &state,
+            &task,
+            "claude",
+            "read",
+            "check alpha.md",
+            None,
+            None,
+            &none,
+            &grant,
+        );
+        assert!(!out1.telemetry.validator_reused);
+        assert_eq!(out1.telemetry.delivered_evidence.len(), 1);
+        assert_eq!(out1.telemetry.delivered_evidence[0].path, "alpha.md");
+        let v1 = out1.updated_validator.expect("validator from turn 1");
+        let proj1 = out1.task_projection.expect("projection from turn 1");
+        let delivered: BTreeSet<(String, String)> = out1
+            .telemetry
+            .delivered_evidence
+            .iter()
+            .map(|e| (e.evidence_id.clone(), e.digest.clone()))
+            .collect();
+
+        // Turn 2 on the unchanged task asks about beta.md -> reuses validator AND pre-delivers beta.md.
+        let out2 = orchestrate_task_turn_with_projection(
+            &state,
+            &task,
+            "claude",
+            "read",
+            "now inspect beta.md",
+            Some(&v1),
+            Some(&proj1),
+            &delivered,
+            &grant,
+        );
+        assert!(out2.telemetry.validator_reused);
+        assert_eq!(out2.telemetry.delivered_evidence.len(), 1);
+        assert_eq!(out2.telemetry.delivered_evidence[0].path, "beta.md");
+        assert!(out2.evidence_block.as_deref().unwrap_or("").contains("BETA_CONTENT"));
+        assert!(out2.task_projection.is_some());
+
+        // Even without a cached projection, passing prior_validator still falls back and delivers beta.md.
+        let out3 = orchestrate_task_turn(
+            &state,
+            &task,
+            "claude",
+            "read",
+            "now inspect beta.md",
+            Some(&v1),
+            &delivered,
+            &grant,
+        );
+        assert!(out3.telemetry.validator_reused);
+        assert_eq!(out3.telemetry.delivered_evidence.len(), 1);
+        assert_eq!(out3.telemetry.delivered_evidence[0].path, "beta.md");
     }
 }

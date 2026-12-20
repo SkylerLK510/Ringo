@@ -82,7 +82,7 @@ class CheckTest(unittest.TestCase):
         code, r = self.run_check('--test', f'{PY} -c "import m; assert m.add(1, 2) == 3"',
                                  '--author', 'claude')
         self.assertEqual((code, r['verdict']), (0, 'done'), r)
-        self.assertEqual(r['schema'], 'ringo.check/1')
+        self.assertEqual(r['schema'], 'ringo.check/2')
         self.assertEqual(r['change']['head_is'], 'working tree')
         self.assertEqual(r['change']['base'], head)
         self.assertTrue(r['checks'][0]['passed'])

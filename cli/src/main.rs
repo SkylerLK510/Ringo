@@ -27,7 +27,7 @@ Subscriptions, access & updates:
   ringo setup               connect, re-sign in, or remove coding agents (claude, codex, agy, grok)
   ringo connect             manage connected services (GitHub, Git, ClickUp...) and web access (yes/no)
   ringo env                 manage workspace targets for prompt context (--json, add, probe)
-  ringo doctor | status     check connected subscriptions, billing hygiene, Python/git & limits (--json, --limits)
+  ringo doctor | status     check connected subscriptions, billing hygiene, Python/git & limits (--json, --limits, --compliance)
   ringo update              check and apply updates for Ringo, connected agents & pipelines (--check, --json, --auto on|off)
 
 Pipelines:
@@ -64,6 +64,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "design",
     "work",
     "check",
+    "report",
     "research",
     "wait",
     "release",
@@ -209,6 +210,21 @@ fn main() -> ExitCode {
             let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
             ExitCode::from(ringo_cli::local_agent::run_cli(&rest) as u8)
         }
+        // `ringo canary-parse claude|codex|agy < STDOUT`: the vendor canary's check that a live probe's stream still
+        // parses as a finished turn with no event type Ringo does not know (scripts/vendor_canary_local.py).
+        Some("canary-parse") => {
+            let style = args.get(1).and_then(|a| a.to_str()).unwrap_or_default();
+            match ringo_cli::parse::canary_report(style, std::io::stdin().lock()) {
+                Some(report) => {
+                    println!("{report}");
+                    ExitCode::SUCCESS
+                }
+                None => {
+                    eprintln!("usage: ringo canary-parse claude|codex|agy < vendor-stdout.jsonl");
+                    ExitCode::from(2)
+                }
+            }
+        }
         // `ringo trace-audit SESSION_DIR [--json | --why SPAN_ID | --prove SPAN_ID]`:
         // verify SHA-256 hash chain, Merkle root, causal DAG, provenance drift, and token reconciliation.
         Some("trace-audit") => {
@@ -286,7 +302,7 @@ fn main() -> ExitCode {
         }
         Some("review" | "design" | "work") => pipeline(args),
         Some("tools") => tools(&args[1..]),
-        Some("research" | "release" | "check") => harness(args),
+        Some("research" | "release" | "check" | "report") => harness(args),
         // A word Ringo does not know is answered here, not by ringo.py's parser, which names a file the owner never
         // ran and lists two of the commands.
         Some(other) => {

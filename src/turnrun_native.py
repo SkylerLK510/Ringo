@@ -162,6 +162,61 @@ def oauth_token(path):
     return token
 
 
+def credential_payer(credential, *, offline=False):
+    """Classify who pays for a run based on the credential shape (never logs the credential)."""
+    if offline:
+        return 'local'
+    if not isinstance(credential, str) or not credential:
+        return 'unknown'
+    if credential.startswith('sk-ant-api'):
+        return 'api_key'
+    if credential.startswith('sk-ant-oat'):
+        return 'oauth'
+    return 'unknown'
+
+
+# Passed in place of a token file (`certify --api-key-from-env`): the owner chose to bill this run to the API key in
+# ANTHROPIC_API_KEY. A key in the environment is never picked up without it, so a run that forgot its token file
+# fails instead of quietly moving from the subscription to API billing.
+API_KEY_FROM_ENV = 'env:ANTHROPIC_API_KEY'
+
+
+def eval_credential(path, *, env=None):
+    """Load an eval credential: an sk-ant-oat OAuth token or sk-ant-api key from a 0600 file, or the API key in
+    ANTHROPIC_API_KEY when `path` is API_KEY_FROM_ENV."""
+    if path == API_KEY_FROM_ENV:
+        api_key = (os.environ if env is None else env).get('ANTHROPIC_API_KEY', '').strip()
+        if api_key.startswith('sk-ant-api') and not any(c.isspace() for c in api_key):
+            return api_key
+        raise ValueError('--api-key-from-env needs an Anthropic API key (sk-ant-api...) in ANTHROPIC_API_KEY')
+    if path is None:
+        raise ValueError('pass --token-file (subscription token or API key file), or --api-key-from-env to bill '
+                         'ANTHROPIC_API_KEY')
+    if Path(path).is_symlink():
+        raise ValueError('credential must be a private ordinary file, not a symlink')
+    resolved = outside_repo(path, 'eval credential')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(resolved, flags)
+    except OSError as exc:
+        raise ValueError(f'credential must be a private ordinary file: {exc}') from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4096 or (info.st_mode & 0o077):
+            raise ValueError('credential must be a private ordinary file (mode 0600)')
+        if hasattr(os, 'getuid') and info.st_uid != os.getuid():
+            raise ValueError('credential must be owned by the current user')
+        with os.fdopen(fd, 'r', encoding='utf-8') as f:
+            fd = -1
+            token = f.read(4097).strip()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if (token.startswith('sk-ant-api') or token.startswith('sk-ant-oat')) and not any(c.isspace() for c in token):
+        return token
+    raise ValueError('credential must be an Anthropic API key (sk-ant-api...) or OAuth token (sk-ant-oat...)')
+
+
 def provider_socket(authority):
     if authority != AUTHORITY:
         raise ValueError('only the pinned provider authority is permitted')
@@ -224,7 +279,7 @@ class NativeBroker(DockerSandbox):
     """One disposable, network-disabled provider process, separate from worker and checker."""
     BRIDGE = 'turnrun_native_bridge.py'
     REPLAY_MODEL = 'claude-sonnet-4-6'
-    credential = staticmethod(oauth_token)
+    credential = staticmethod(eval_credential)
     parse_result = staticmethod(native_result)
     attempt_error = staticmethod(NativeAttemptError)
     connect_provider = staticmethod(provider_socket)
@@ -492,6 +547,7 @@ class NativeBroker(DockerSandbox):
                     retain_error(result)
                 if sum(result['usage'][k] for k in ('input', 'cache_write', 'cache_read', 'output')) > token_cap:
                     result['outcome'] = 'budget'
+                result['payer'] = credential_payer(credential, offline=offline)
                 succeeded = result['outcome'] == 'done'
                 return result
             except Exception as exc:
@@ -542,8 +598,10 @@ def certify(*, image, worker_image, model, token_file, budget_tokens, seconds, w
             raise ValueError('Codex process proof model differs from the pinned profile')
         broker_class, source_files = CodexBroker, PROCESS_SOURCES
         subscription_auth(token_file)
+        payer = 'oauth'
     elif profile == 'claude':
-        oauth_token(token_file)
+        cred = eval_credential(token_file)
+        payer = credential_payer(cred)
     else:
         raise ValueError('unknown process proof profile')
     work.mkdir(parents=True, exist_ok=False, mode=0o700)
@@ -561,6 +619,7 @@ def certify(*, image, worker_image, model, token_file, budget_tokens, seconds, w
     nonce = secrets.token_hex(24)
     report = {'process_profile_certified': False, 'live_campaign_certified': False,
               'provider_requests': None, 'known_tokens': None, 'reserved_tokens': budget_tokens,
+              'payer': payer,
               'image': image, 'worker_image': worker_image, 'model': model, 'sources': sources}
     if profile != 'claude':
         report['profile'] = profile
@@ -622,14 +681,20 @@ def main():
     probe.add_argument('--image', required=True)
     probe.add_argument('--report', required=True)
     live = sub.add_parser('certify', help='one explicitly budgeted native proof in a standalone session')
-    for key in ('image', 'worker-image', 'model', 'token-file', 'work'):
+    for key in ('image', 'worker-image', 'model', 'work'):
         live.add_argument('--'+key, required=True)
+    credential = live.add_mutually_exclusive_group(required=True)
+    credential.add_argument('--token-file', help='0600 file holding the subscription token or an API key')
+    credential.add_argument('--api-key-from-env', action='store_true',
+                            help='bill this run to the API key in ANTHROPIC_API_KEY (recorded as payer api_key)')
     live.add_argument('--budget-tokens', type=int, required=True)
     live.add_argument('--seconds', type=int, default=120)
     args = parser.parse_args()
     if args.command == 'certify':
         kwargs = vars(args)
         kwargs.pop('command')
+        if kwargs.pop('api_key_from_env'):
+            kwargs['token_file'] = API_KEY_FROM_ENV
         result = certify(**kwargs)
         print(json.dumps({k: v for k, v in result.items() if k != 'result'}))
         return 0 if result['process_profile_certified'] else 2

@@ -1394,6 +1394,8 @@ struct App {
     /// Ultra: the plan read a turn here started (the turn, the read), then its answer (see `reviewer`).
     quota: Option<(usize, std::thread::JoinHandle<Pick>)>,
     reviewer: Option<(usize, Pick)>,
+    /// Keypress-gated limit-hit handoff offer: (limited_agent, next_agent, task). Never auto-starts.
+    limit_offer: Option<(Agent, Agent, String)>,
 }
 
 /// What the bottom of the screen holds in one frame: the queued lines, the permission request, the input's rows
@@ -1557,7 +1559,16 @@ impl App {
             task_turns: Default::default(),
             quota: None,
             reviewer: None,
+            limit_offer: None,
         }
+    }
+
+    fn exhausted_agents(&self) -> Vec<Agent> {
+        self.limits
+            .iter()
+            .filter(|(_, plan)| plan.windows.iter().any(|w| w.percent >= 100.0))
+            .map(|(agent, _)| *agent)
+            .collect()
     }
 
     /// What the shell opens with: only what this session needs said. An empty conversation shows where to start
@@ -2378,6 +2389,36 @@ impl App {
             ));
             self.auto_retry = Some(task.clone());
             self.queue.push_front((agent, task.clone(), task));
+            return;
+        }
+        if matches!(job.status, Status::Failed(_))
+            && job.limit.as_ref().is_some_and(|l| {
+                matches!(
+                    l.kind,
+                    ringo_cli::limits::LimitKind::Usage | ringo_cli::limits::LimitKind::Rate
+                )
+            })
+            && let Kind::Agent { agent, write: false } = job.kind
+            && job.asked_by.is_none()
+        {
+            let receipts = ringo_cli::receipt_routing::load_receipts(&self.s.state().join("checks"));
+            let exhausted = self.exhausted_agents();
+            let repo = self.s.repo.to_string_lossy().into_owned();
+            let task = job.title_full.clone();
+            if let Some((next, why)) = ringo_cli::receipt_routing::next_best_after_limit(
+                &receipts,
+                &self.agents,
+                agent,
+                &exhausted,
+                Some(&repo),
+            ) {
+                self.limit_offer = Some((agent, next, task));
+                self.say(format!(
+                    "  {} hit its limit. Hand this task to @{} ({why})? Send y to hand off, n (or any other message) to drop it.",
+                    agent.name(),
+                    next.name()
+                ));
+            }
             return;
         }
         let (Kind::Agent { agent, write: false }, Status::Done) = (&job.kind, &job.status) else {
@@ -4028,6 +4069,29 @@ impl App {
 
     /// One line from the input: a command, or a message for an agent.
     fn send(&mut self, line: &str) {
+        // A limit offer is answered by a whole line of `y` or `n`, so a message that merely starts with y or n
+        // ("yes, and also...") is never taken as the answer. Any other line drops the offer and runs as usual.
+        if let Some((from, to, task)) = self.limit_offer.take() {
+            match line.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => {
+                    self.echo(line);
+                    match self.s.handoff_to(from, to) {
+                        Ok(msg) => self.say(format!("  {msg}")),
+                        Err(err) => return self.say(format!("  handoff failed: {err}")),
+                    }
+                    match self.talk(to, task.clone(), task) {
+                        Ok(_) => self.main = to,
+                        Err(err) => self.say(format!("  {err}")),
+                    }
+                    return;
+                }
+                "n" | "no" => {
+                    self.echo(line);
+                    return self.say("  limit handoff dismissed.");
+                }
+                _ => {}
+            }
+        }
         let cmd = parse(line, &self.agents.clone());
         if !self.waits(&cmd) {
             self.echo(line); // a queued line shows when it starts
@@ -4045,6 +4109,22 @@ impl App {
         Ok(match cmd {
             Cmd::Talk(text) if self.talking.is_some() => Some(self.join_talk(text)),
             Cmd::Talk(text) => return self.talk(self.main, text, line.to_string()),
+            Cmd::AutoRoute(text) => {
+                let receipts = ringo_cli::receipt_routing::load_receipts(&self.s.state().join("checks"));
+                let exhausted = self.exhausted_agents();
+                let repo = self.s.repo.to_string_lossy().into_owned();
+                let kind = ringo_cli::receipt_routing::infer_prompt_task_kind(&text);
+                let decision = ringo_cli::receipt_routing::choose_auto_agent(
+                    &receipts,
+                    &self.agents,
+                    &exhausted,
+                    self.main,
+                    Some(&repo),
+                    kind,
+                );
+                self.say(format!("  {}", decision.reason));
+                return self.talk(decision.agent, text, line.to_string());
+            }
             Cmd::Discuss(agents, topic) => return self.discuss(agents, topic),
             Cmd::Attach(source) => {
                 let marker = if source.is_empty() || source == "clipboard" {
@@ -4216,6 +4296,15 @@ impl App {
             )),
             Cmd::Tier(Some(tier)) => Some(self.set_tier(tier)),
             Cmd::Usage => self.usage(),
+            Cmd::Stats => {
+                let receipts = ringo_cli::receipt_routing::load_receipts(&self.s.state().join("checks"));
+                let repo = self.s.repo.to_string_lossy().into_owned();
+                Some(ringo_cli::receipt_routing::format_stats(
+                    &receipts,
+                    Some(&repo),
+                    ringo_cli::receipt_routing::MIN_RECEIPTS_FOR_STATS,
+                ))
+            }
             Cmd::Workflow(None) => {
                 let found = crate::workflows::discover(&self.s.repo, &self.s.home);
                 Some(crate::workflows::format_list(&found))
@@ -4453,8 +4542,9 @@ impl App {
                     ));
                 }
                 let (agents, repo, git) = (self.agents.clone(), self.s.repo.clone(), self.s.git);
+                let unknown_events = self.s.trace.unknown_event_summary();
                 self.doctor_job = Some(std::thread::spawn(move || {
-                    crate::doctor::shell_report(&agents, &repo, git)
+                    crate::doctor::shell_report(&agents, &repo, git, &unknown_events)
                 }));
                 Some("  checking subscriptions, billing hygiene, and environment...".into())
             }
@@ -7910,6 +8000,23 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         }
     }
 
+    #[test]
+    fn a_limit_offer_waits_for_a_whole_y_line_and_any_other_line_drops_it() {
+        let mut a = app(&["claude", "codex"]);
+        let (claude, codex) = (Agent::from_name("claude").unwrap(), Agent::from_name("codex").unwrap());
+        a.limit_offer = Some((claude, codex, "fix the parser".into()));
+        a.send("n");
+        assert!(a.limit_offer.is_none());
+        assert!(a.s.jobs.is_empty(), "dismissing starts nothing");
+        assert_eq!(a.main, claude);
+        // A line that is not just y or n (here a command) drops the offer and runs as itself: nothing is handed off.
+        a.limit_offer = Some((claude, codex, "fix the parser".into()));
+        a.send("/stats");
+        assert!(a.limit_offer.is_none());
+        assert!(a.s.jobs.is_empty());
+        assert_eq!(a.main, claude);
+    }
+
     /// A line typed while a turn works that the turn ends before taking in comes back expanded and goes as its own
     /// turn: the owner-rules ledger still hears only the line as typed, never the reply its `{#N}` inlined.
     #[cfg(unix)]
@@ -10594,7 +10701,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         );
         assert_eq!(
             to("@"),
-            ["@claude ", "@claude! ", "@grok! ", "@all "],
+            ["@claude ", "@claude! ", "@grok! ", "@auto ", "@all "],
             "grok works only in its own copy"
         );
         assert_eq!(to("fix it @cl"), ["@claude ", "@claude! "]);
@@ -11586,6 +11693,8 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             steps_failed: 0,
             tokens: 4_200,
             compacted_by_provider: false,
+            unknown_events: 0,
+            first_unknown_event: None,
         };
         let sdir = s.dir.clone();
         s.trace.record_turn(trace_turn.clone(), &sdir).unwrap();

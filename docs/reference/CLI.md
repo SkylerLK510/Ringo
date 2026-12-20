@@ -18,6 +18,7 @@ backends, accounting and evaluation tools. For interactive use, start with the
 | `wait DIR` | Waits for a background run to finish and prints its state |
 | `release` | Manages approved, versioned releases of Ringo itself |
 | `tools` | Serves one read-only task/evidence JSON request on stdin (see [shared tasks and evidence](SHARED-TASK-TOOLS.md)) |
+| `doctor` | Inspects connected subscriptions, billing hygiene, Python/git readiness, and with `--compliance` reports factual vendor invocation, credential mechanisms, pooling checks, and policy links (see [Vendor access](VENDOR-ACCESS.md)) |
 | `ringo` (the shell) | A full-screen session for working with several agents and running Ringo's pipelines |
 
 Run the commands with `python3 ringo.py COMMAND`, or with the `ringo` binary (`cargo install --locked --path cli`), which
@@ -44,7 +45,11 @@ has a model from another vendor than the one that wrote the change review it, an
 ```sh
 ringo check --test "python3 -m pytest -q"     # or declare the checks once, below
 ringo check --last                            # print the newest receipt again
+ringo check --stats                           # verified pass rate and priced cost per agent and task kind
+ringo check --stats --json                    # machine-readable receipt stats (zero model calls)
 ringo check --demo                            # no sign-in: a built-in change and a bundled example review
+ringo report last                             # redacted vendor bug-report draft from the newest receipt
+ringo report last --open                      # open the prefilled vendor issue form in your browser (never submits)
 ```
 
 `--demo` checks a small built-in repository where an agent's change passes its visible test but is wrong for

@@ -426,7 +426,22 @@ impl Parser {
                     rule,
                 }));
             }
-            _ => {}
+            (
+                "system",
+                "hook_started" | "hook_progress" | "hook_response" | "task_notification" | "status" | "thinking_tokens",
+            ) => {}
+            ("stream_event", _) => {}
+            // Claude Code 2.1.353 sends both before `system/init` on every turn: the session's goal (null when none)
+            // and its own auto-compact settings. Neither changes the turn Ringo shows.
+            ("active_goal" | "autocompact_state", _) => {}
+            (ty, sub) => {
+                let raw = if sub.is_empty() {
+                    ty.to_string()
+                } else {
+                    format!("{ty}:{sub}")
+                };
+                notes.push(Note::UnknownEvent(super::sanitize_event_type(&raw)));
+            }
         }
         notes
     }
