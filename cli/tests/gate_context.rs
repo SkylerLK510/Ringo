@@ -2842,61 +2842,163 @@ fn history_cases(limit: usize, budgets: &[i64]) -> Vec<(PathBuf, String, String,
     cases
 }
 
-#[test]
-fn history_subset_is_identical() {
-    // the first few small commits of HEAD's history (and a merge), so a debug build stays quick
-    let repo = root();
+fn is_shallow_repo(repo: &Path) -> bool {
     let out = Command::new("git")
         .arg("-C")
-        .arg(&repo)
-        .args(["rev-list", "--parents", "--max-count=60", "HEAD"])
+        .arg(repo)
+        .args(["rev-parse", "--is-shallow-repository"])
         .output()
         .unwrap();
-    let small = |b: &str, h: &str| {
-        let stat = Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["diff", "--numstat", &format!("{b}...{h}")])
-            .output()
-            .unwrap();
-        let lines: i64 = String::from_utf8_lossy(&stat.stdout)
-            .lines()
-            .map(|l| {
-                l.split('\t')
-                    .take(2)
-                    .map(|n| n.parse::<i64>().unwrap_or(1000))
-                    .sum::<i64>()
-            })
-            .sum();
-        lines <= 150
-    };
-    let mut cases = Vec::new();
-    let (mut plain, mut merges) = (0, 0);
-    for line in String::from_utf8(out.stdout).unwrap().lines() {
-        let ids: Vec<&str> = line.split(' ').collect();
-        let (c, parents) = (ids[0], &ids[1..]);
-        let wanted = if parents.len() > 1 { merges < 1 } else { plain < 3 };
-        let sides: Vec<&&str> = parents.iter().filter(|p| small(p, c)).collect();
-        if !wanted || sides.is_empty() {
-            continue;
+    assert!(
+        out.status.success(),
+        "git rev-parse --is-shallow-repository failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim() == "true"
+}
+
+fn diff_line_count(repo: &Path, base: &str, head: &str) -> i64 {
+    let stat = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["diff", "--numstat", &format!("{base}...{head}")])
+        .output()
+        .unwrap();
+    assert!(
+        stat.status.success(),
+        "git diff --numstat {base}...{head} failed: {}",
+        String::from_utf8_lossy(&stat.stderr)
+    );
+    String::from_utf8_lossy(&stat.stdout)
+        .lines()
+        .map(|l| {
+            l.split('\t')
+                .take(2)
+                .map(|n| n.parse::<i64>().unwrap_or(1000))
+                .sum::<i64>()
+        })
+        .sum()
+}
+
+fn rev_list_parents(repo: &Path, extra_args: &[&str]) -> Vec<(String, Vec<String>)> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-list", "--parents"])
+        .args(extra_args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git rev-list --parents {extra_args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| {
+            let mut ids = l.split(' ').map(str::to_string);
+            (ids.next().unwrap(), ids.collect())
+        })
+        .collect()
+}
+
+/// Picks up to `want` recent non-merge commits with `<= max_lines` changed lines, exiting early once satisfied.
+/// If fewer than `want` commits meet `max_lines`, fills the remainder with the smallest available commits.
+fn select_plain_commits(repo: &Path, want: usize, max_lines: i64) -> Vec<(String, String)> {
+    let mut selected = Vec::with_capacity(want);
+    let mut overflow: Vec<(i64, String, String)> = Vec::new();
+    for (commit, parents) in rev_list_parents(repo, &["--no-merges", "HEAD"]) {
+        let Some(parent) = parents.first() else { continue };
+        let lines = diff_line_count(repo, parent, &commit);
+        if lines <= max_lines {
+            selected.push((parent.clone(), commit));
+            if selected.len() == want {
+                return selected;
+            }
+        } else {
+            overflow.push((lines, parent.clone(), commit));
         }
-        for (k, p) in sides.iter().enumerate() {
-            let pr = PRS[(plain + merges + k) % PRS.len()].map(str::to_string);
+    }
+    overflow.sort_by_key(|(lines, _, _)| *lines);
+    for (_, parent, commit) in overflow.into_iter().take(want - selected.len()) {
+        selected.push((parent, commit));
+    }
+    selected
+}
+
+/// Picks the most recent merge commit with at least one parent edge `<= max_lines` changed lines, exiting early.
+/// If every merge commit in history exceeds `max_lines`, falls back to the single smallest merge parent edge.
+fn select_merge_commit(repo: &Path, max_lines: i64) -> Option<(String, Vec<String>)> {
+    let mut smallest: Option<(i64, String, String)> = None;
+    for (commit, parents) in rev_list_parents(repo, &["--merges", "HEAD"]) {
+        let mut small_parents = Vec::new();
+        for parent in parents {
+            let lines = diff_line_count(repo, &parent, &commit);
+            if lines <= max_lines {
+                small_parents.push(parent);
+            } else if smallest.as_ref().is_none_or(|(best, _, _)| lines < *best) {
+                smallest = Some((lines, commit.clone(), parent));
+            }
+        }
+        if !small_parents.is_empty() {
+            return Some((commit, small_parents));
+        }
+    }
+    smallest.map(|(_, commit, parent)| (commit, vec![parent]))
+}
+
+#[test]
+fn history_subset_is_identical() {
+    // A few small non-merge commits plus a merge commit from HEAD's history, so a debug build stays quick.
+    let repo = root();
+    assert!(
+        !is_shallow_repo(&repo),
+        "shallow clone detected: this test needs the repository's history (a full clone, or fetch-depth: 0 in CI)"
+    );
+    const WANT_PLAIN: usize = 3;
+    const MAX_LINES: i64 = 150;
+
+    let plain = select_plain_commits(&repo, WANT_PLAIN, MAX_LINES);
+    assert_eq!(
+        plain.len(),
+        WANT_PLAIN,
+        "expected {WANT_PLAIN} non-merge commits in HEAD's history, found {}",
+        plain.len()
+    );
+
+    let mut cases = Vec::new();
+    for (i, (parent, commit)) in plain.into_iter().enumerate() {
+        let pr = PRS[i % PRS.len()].map(str::to_string);
+        cases.push((repo.clone(), parent, commit, pr, context::BUDGET));
+    }
+
+    if let Some((commit, parents)) = select_merge_commit(&repo, MAX_LINES) {
+        for (k, parent) in parents.into_iter().enumerate() {
+            let pr = PRS[(WANT_PLAIN + k) % PRS.len()].map(str::to_string);
             cases.push((
                 repo.clone(),
-                p.to_string(),
-                c.to_string(),
+                parent,
+                commit.clone(),
                 pr,
                 if k == 0 { context::BUDGET } else { 3000 },
             ));
         }
-        if parents.len() > 1 { merges += 1 } else { plain += 1 }
+    } else {
+        // A strictly squash-merged history has no merge commits; exercise a real two-parent merge from edge_repo().
+        let (edge, c) = edge_repo();
+        for (k, parent) in [&c[1], &c[4]].into_iter().enumerate() {
+            let pr = PRS[(WANT_PLAIN + k) % PRS.len()].map(str::to_string);
+            cases.push((
+                edge.clone(),
+                parent.clone(),
+                c[5].clone(),
+                pr,
+                if k == 0 { context::BUDGET } else { 3000 },
+            ));
+        }
     }
-    assert!(
-        merges == 1 && plain == 3,
-        "{merges} merge(s), {plain} commit(s): this test needs the repository's \
-             history (a full clone, or fetch-depth: 0 in CI)"
-    );
+
     same_builds(&cases);
     // the same commits in windowed and auto modes: this repository's changed files are mostly over 16 KB
     same_builds_mode(&cases, Some(("windowed", context::CHANGED_WINDOW)));
