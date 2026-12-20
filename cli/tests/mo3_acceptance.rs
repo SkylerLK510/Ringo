@@ -341,6 +341,12 @@ fn worktree_isolation_checks_tamper_and_orphan_prune() {
 
     assert_eq!(mgr.prune_orphans().unwrap(), 0);
     assert!(wt.path.exists());
+    let registry = task_dir.join("htn/worktrees.json");
+    let saved = fs::read(&registry).unwrap();
+    fs::remove_file(&registry).unwrap();
+    assert_eq!(mgr.prune_orphans().unwrap(), 0);
+    assert!(wt.path.join("src/lib.rs").exists());
+    fs::write(&registry, saved).unwrap();
     mgr.retire("node-a").unwrap();
     assert_eq!(mgr.prune_orphans().unwrap(), 0);
     git(&wt.path, &["restore", "."]);
@@ -852,6 +858,9 @@ fn merge_preserves_feature_branch_and_refuses_dirty_or_stale_undo() {
     git(&repo, &["diff", "--exit-code", "main", &receipt.pre_merge_head_sha]);
     git(&repo, &["diff", "--exit-code", "feature", &receipt.merge_commit_sha]);
     assert!(task.join("htn/merge.json").exists());
+    git(&repo, &["checkout", "-b", "different-branch"]);
+    assert!(mgr.undo_last_merge(&receipt).is_err());
+    git(&repo, &["checkout", "feature"]);
     fs::write(repo.join("notes"), "later").unwrap();
     fs::write(repo.join("src/lib.rs"), "edit").unwrap();
     assert!(mgr.undo_last_merge(&receipt).is_err());
