@@ -1021,6 +1021,8 @@ struct ConfirmedTaskValidator {
     native_thread: String,
     /// The `(evidence_id, digest)` pairs the gateway orchestrator delivered on `native_thread`: not sent again there.
     delivered: BTreeSet<(String, String)>,
+    /// Cached `task_read` projection matching `validator`, so an `unchanged` validator hit still ranks evidence.
+    projection: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -1028,6 +1030,7 @@ struct PendingTaskValidator {
     task_id: String,
     validator: String,
     delivered: BTreeSet<(String, String)>,
+    projection: Option<serde_json::Value>,
 }
 
 /// Per-call contexts split against the agent's fixed base `b` (decompose.py's definitions): fixed = min(c, b),
@@ -4530,6 +4533,7 @@ impl Session {
                     validator: pending.validator,
                     native_thread: thread,
                     delivered: pending.delivered,
+                    projection: pending.projection,
                 },
             );
         }
@@ -5250,6 +5254,7 @@ impl Session {
                             validator: pending.validator,
                             native_thread: thread,
                             delivered: pending.delivered,
+                            projection: pending.projection,
                         },
                     );
                 }
@@ -5265,6 +5270,7 @@ impl Session {
                             validator: pending.validator,
                             native_thread: thread,
                             delivered: pending.delivered,
+                            projection: pending.projection,
                         },
                     );
                 }
@@ -5324,14 +5330,16 @@ impl Session {
                     .filter(|confirmed| confirmed.native_thread == thread)
             });
         let prior_validator = prior.map(|confirmed| confirmed.validator.clone());
+        let prior_projection = prior.and_then(|confirmed| confirmed.projection.clone());
         let mut delivered = prior.map(|confirmed| confirmed.delivered.clone()).unwrap_or_default();
-        let mut orch = gateway::orchestrator::orchestrate_task_turn(
+        let mut orch = gateway::orchestrator::orchestrate_task_turn_with_projection(
             &self.root,
             task,
             name,
             self.mode.name(),
             prompt,
             prior_validator.as_deref(),
+            prior_projection.as_ref(),
             &delivered,
             &grant,
         );
@@ -5360,6 +5368,7 @@ impl Session {
                 task_id: task.id.clone(),
                 validator,
                 delivered,
+                projection: orch.task_projection,
             });
         }
         self.jobs[id - 1].optimization_telemetry = Some(orch.telemetry);

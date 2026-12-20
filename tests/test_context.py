@@ -996,6 +996,48 @@ class CompactDependencyTest(unittest.TestCase):
         self.assertTrue(c_cut)
         self.assertEqual(c_deps, [[1, context.DEP_EXPAND_MAX_LINES]], 'the bounded excerpt is kept when cut')
 
+    def test_compact_multiline_signatures_include_function_bodies(self):
+        py_rows = [
+            'def compute_price(',
+            '    base: float,',
+            '    discount: float,',
+            ') -> float:',
+            '    return base * (1.0 - discount)',
+            'def unrelated():',
+            '    return 0',
+            *[f'pad_{i} = {i}' for i in range(110)],
+            'total = compute_price(100.0, 0.2)',
+        ]
+        py_body, _, py_cut = context._changed_windows_resolved('pricing.py', py_rows, {len(py_rows)}, 5, True)
+        self.assertIn('return base * (1.0 - discount)', py_body)
+        self.assertFalse(py_cut)
+
+        rs_rows = [
+            'pub fn compute_total<T>(',
+            '    subtotal: T,',
+            '    tax_rate: T,',
+            ') -> T',
+            'where',
+            '    T: Copy + std::ops::Add<Output = T>',
+            '{',
+            '    subtotal + tax_rate',
+            '}',
+            *[f'const PAD_{i}: usize = {i};' for i in range(110)],
+            'let total = compute_total(10, 2);',
+        ]
+        rs_body, _, rs_cut = context._changed_windows_resolved('pricing.rs', rs_rows, {len(rs_rows)}, 5, True)
+        self.assertIn('subtotal + tax_rate', rs_body)
+        self.assertFalse(rs_cut)
+
+    def test_definition_span_ignores_brackets_in_triple_quoted_strings_and_array_types(self):
+        help_rows = ['HELP = """Usage (see docs', *[f'line {i} (x' for i in range(200)], '"""']
+        self.assertEqual(context._definition_span(help_rows, 1, True), ([1, 1], False))
+        self.assertEqual(context._strip_literals_and_comments("x = '''a(b''' + f(", True), 'x =  + f(')
+        rs_rows = ['pub fn new(', '    key: [u8; 32],', '    n: usize,', ') -> Self {', '    Self { key, n }', '}']
+        self.assertEqual(context._definition_span(rs_rows, 1, False), ([1, 6], False))
+        decl_rows = ['fn f(a: u8,', '   b: u8);', 'fn g() {}']
+        self.assertEqual(context._definition_span(decl_rows, 1, False), ([1, 2], False))
+
 
 if __name__ == '__main__':
     unittest.main()

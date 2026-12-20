@@ -1697,16 +1697,47 @@ static LOCAL_BINDING: LazyLock<Fancy> = LazyLock::new(|| {
     ))
 });
 
-fn binding_continues(row: &str, python: bool) -> bool {
+fn strip_literals_and_comments(row: &str, python: bool) -> String {
     static LITERAL_OR_COMMENT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|#.*|//.*"#).expect("valid literal pattern"));
-    let code = LITERAL_OR_COMMENT.replace_all(row, |m: &regex::Captures<'_>| {
-        if m[0].starts_with(if python { "//" } else { "#" }) {
-            m[0].to_string()
-        } else {
-            String::new()
+        // Triple-quoted strings first, and one left open runs to the end of the row (mirrors context.py).
+        LazyLock::new(|| {
+            Regex::new(r#"'''.*?'''|""".*?"""|'''.*|""".*|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|#.*|//.*"#)
+                .expect("valid literal pattern")
+        });
+    LITERAL_OR_COMMENT
+        .replace_all(row, |m: &regex::Captures<'_>| {
+            if m[0].starts_with(if python { "//" } else { "#" }) {
+                m[0].to_string()
+            } else {
+                String::new()
+            }
+        })
+        .into_owned()
+}
+
+fn sig_delta(row: &str, python: bool) -> i64 {
+    let code = strip_literals_and_comments(row, python);
+    let opens = code.bytes().filter(|&b| b == b'(' || b == b'[').count() as i64;
+    let closes = code.bytes().filter(|&b| b == b')' || b == b']').count() as i64;
+    opens - closes
+}
+
+/// Whether `code` has a `;` outside () and [] when it starts `depth` brackets deep: `key: [u8; 32],` is still a
+/// signature, `fn f(x: u8);` ends one (mirrors context.py `_semi_outside_brackets`).
+fn semi_outside_brackets(code: &str, mut depth: i64) -> bool {
+    for ch in code.chars() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = (depth - 1).max(0),
+            ';' if depth == 0 => return true,
+            _ => {}
         }
-    });
+    }
+    false
+}
+
+fn binding_continues(row: &str, python: bool) -> bool {
+    let code = strip_literals_and_comments(row, python);
     code.trim_end().ends_with('\\')
         || [('(', ')'), ('[', ']'), ('{', '}')]
             .iter()
@@ -1741,11 +1772,17 @@ fn definition_span(rows: &[String], line_no: i64, python: bool, max_lines: i64) 
     let mut truncated = false;
     let end = if python {
         let base_indent = row.len() - row.trim_start_matches([' ', '\t']).len();
+        let mut sig_depth = sig_delta(row, true).max(0);
         let mut last_nonblank = line_no;
         let mut closed = false;
         for j in (line_no + 1)..=limit {
             let r = &rows[(j - 1) as usize];
             if r.trim_matches([' ', '\t']).is_empty() {
+                continue;
+            }
+            if sig_depth > 0 {
+                sig_depth = (sig_depth + sig_delta(r, true)).max(0);
+                last_nonblank = j;
                 continue;
             }
             let indent = r.len() - r.trim_start_matches([' ', '\t']).len();
@@ -1756,16 +1793,20 @@ fn definition_span(rows: &[String], line_no: i64, python: bool, max_lines: i64) 
             last_nonblank = j;
         }
         if !closed && limit < count {
-            for j in (limit + 1)..=count {
-                let r = &rows[(j - 1) as usize];
-                if r.trim_matches([' ', '\t']).is_empty() {
-                    continue;
+            if sig_depth > 0 {
+                truncated = true;
+            } else {
+                for j in (limit + 1)..=count {
+                    let r = &rows[(j - 1) as usize];
+                    if r.trim_matches([' ', '\t']).is_empty() {
+                        continue;
+                    }
+                    let indent = r.len() - r.trim_start_matches([' ', '\t']).len();
+                    if indent > base_indent {
+                        truncated = true;
+                    }
+                    break;
                 }
-                let indent = r.len() - r.trim_start_matches([' ', '\t']).len();
-                if indent > base_indent {
-                    truncated = true;
-                }
-                break;
             }
         }
         last_nonblank
@@ -1788,26 +1829,76 @@ fn definition_span(rows: &[String], line_no: i64, python: bool, max_lines: i64) 
             }
         }
         end
-    } else if line_no < limit && !row.contains(';') && rows[line_no as usize].contains('{') {
-        let next_row = &rows[line_no as usize];
-        let mut depth = next_row.bytes().filter(|&b| b == b'{').count() as i64
-            - next_row.bytes().filter(|&b| b == b'}').count() as i64;
-        let mut end = line_no + 1;
-        if depth > 0 {
-            for j in (line_no + 2)..=limit {
-                let r = &rows[(j - 1) as usize];
-                depth +=
-                    r.bytes().filter(|&b| b == b'{').count() as i64 - r.bytes().filter(|&b| b == b'}').count() as i64;
-                end = j;
-                if depth <= 0 {
+    } else if line_no < limit && !semi_outside_brackets(&strip_literals_and_comments(row, false), 0) {
+        let mut sig_depth = sig_delta(row, false).max(0);
+        let prev_code = strip_literals_and_comments(row, false);
+        let prev_trim = prev_code.trim_end();
+        let mut in_sig =
+            sig_depth > 0 || prev_trim.ends_with(',') || prev_trim.ends_with("->") || prev_trim.ends_with("where");
+        let mut saw_sig_line = in_sig;
+        let mut open_line = None;
+        let mut semi_line = None;
+        for k in (line_no + 1)..=limit {
+            let r = &rows[(k - 1) as usize];
+            let r_code = strip_literals_and_comments(r, false);
+            let r_trim = r_code.trim();
+            if r_trim.is_empty() {
+                if !in_sig {
+                    break;
+                }
+                continue;
+            }
+            if !in_sig {
+                if (k == line_no + 1 && r_code.contains('{')) || (saw_sig_line && r_trim.starts_with('{')) {
+                    open_line = Some(k);
+                    break;
+                }
+                if r_trim.starts_with("where") || r_trim.starts_with("->") {
+                    in_sig = true;
+                } else {
                     break;
                 }
             }
-            if depth > 0 {
-                truncated = true;
+            if r_code.contains('{') {
+                open_line = Some(k);
+                break;
             }
+            if semi_outside_brackets(&r_code, sig_depth) {
+                semi_line = Some(k);
+                break;
+            }
+            sig_depth = (sig_depth + sig_delta(r, false)).max(0);
+            saw_sig_line = true;
+            in_sig = sig_depth > 0 || r_trim.ends_with(',') || r_trim.ends_with("->") || r_trim.ends_with("where");
         }
-        end
+        if let Some(open) = open_line {
+            let r0 = &rows[(open - 1) as usize];
+            let mut depth =
+                r0.bytes().filter(|&b| b == b'{').count() as i64 - r0.bytes().filter(|&b| b == b'}').count() as i64;
+            let mut end = open;
+            if depth > 0 {
+                for j in (open + 1)..=limit {
+                    let r = &rows[(j - 1) as usize];
+                    depth += r.bytes().filter(|&b| b == b'{').count() as i64
+                        - r.bytes().filter(|&b| b == b'}').count() as i64;
+                    end = j;
+                    if depth <= 0 {
+                        break;
+                    }
+                }
+                if depth > 0 {
+                    truncated = true;
+                }
+            }
+            end
+        } else if let Some(semi) = semi_line {
+            semi
+        } else if in_sig && limit < count {
+            truncated = true;
+            limit
+        } else {
+            line_no
+        }
     } else {
         line_no
     };
@@ -2832,5 +2923,67 @@ mod compact_binding_tests {
         let (body, spans, cut) = changed_windows_resolved("price.py", &rows, &points, 5, true);
         assert!(cut && body.contains("rate = ("));
         assert!(!spans.contains(&"1-200".to_string()), "{spans:?}");
+    }
+
+    #[test]
+    fn definition_span_ignores_brackets_in_triple_quoted_strings_and_array_types() {
+        let mut help_rows = vec![r#"HELP = """Usage (see docs"#.to_string()];
+        help_rows.extend((0..200).map(|i| format!("line {i} (x")));
+        help_rows.push(r#"""""#.to_string());
+        assert_eq!(
+            definition_span(&help_rows, 1, true, DEP_EXPAND_MAX_LINES),
+            ((1, 1), false)
+        );
+        assert_eq!(strip_literals_and_comments("x = '''a(b''' + f(", true), "x =  + f(");
+        let rs_rows: Vec<String> = [
+            "pub fn new(",
+            "    key: [u8; 32],",
+            "    n: usize,",
+            ") -> Self {",
+            "    Self { key, n }",
+            "}",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            definition_span(&rs_rows, 1, false, DEP_EXPAND_MAX_LINES),
+            ((1, 6), false)
+        );
+        let decl_rows: Vec<String> = ["fn f(a: u8,", "   b: u8);", "fn g() {}"].map(String::from).to_vec();
+        assert_eq!(
+            definition_span(&decl_rows, 1, false, DEP_EXPAND_MAX_LINES),
+            ((1, 2), false)
+        );
+    }
+
+    #[test]
+    fn compact_multiline_signatures_include_function_bodies() {
+        let mut py_rows = vec![String::new(); 120];
+        py_rows[0] = "def compute_price(".into();
+        py_rows[1] = "    base: float,".into();
+        py_rows[2] = "    discount: float,".into();
+        py_rows[3] = ") -> float:".into();
+        py_rows[4] = "    return base * (1.0 - discount)".into();
+        py_rows[5] = "def unrelated():".into();
+        py_rows[6] = "    return 0".into();
+        py_rows[119] = "total = compute_price(100.0, 0.2)".into();
+        let (py_body, _, py_cut) = changed_windows_resolved("pricing.py", &py_rows, &BTreeSet::from([120]), 5, true);
+        assert!(py_body.contains("return base * (1.0 - discount)"), "{py_body}");
+        assert!(!py_cut);
+
+        let mut rs_rows = vec![String::new(); 120];
+        rs_rows[0] = "pub fn compute_total<T>(".into();
+        rs_rows[1] = "    subtotal: T,".into();
+        rs_rows[2] = "    tax_rate: T,".into();
+        rs_rows[3] = ") -> T".into();
+        rs_rows[4] = "where".into();
+        rs_rows[5] = "    T: Copy + std::ops::Add<Output = T>".into();
+        rs_rows[6] = "{".into();
+        rs_rows[7] = "    subtotal + tax_rate".into();
+        rs_rows[8] = "}".into();
+        rs_rows[119] = "let total = compute_total(10, 2);".into();
+        let (rs_body, _, rs_cut) = changed_windows_resolved("pricing.rs", &rs_rows, &BTreeSet::from([120]), 5, true);
+        assert!(rs_body.contains("subtotal + tax_rate"), "{rs_body}");
+        assert!(!rs_cut);
     }
 }
