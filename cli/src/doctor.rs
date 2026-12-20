@@ -443,7 +443,11 @@ pub struct ComplianceReport {
     pub entries: Vec<ComplianceEntry>,
     pub runtime_surfaces: Vec<ComplianceSurface>,
     pub same_vendor_pooling_warnings: Vec<String>,
-    pub undocumented_usage_endpoints_used: bool,
+    /// Direct HTTP calls to vendors' private usage endpoints, or agy's usage command: none, pinned by a static test.
+    pub undocumented_http_usage_endpoints_used: bool,
+    /// The plan-window probes below go through the vendor CLIs' own stdio RPCs, which the vendors do not document as
+    /// public interfaces; they run only on `ringo doctor --limits` and `/usage`.
+    pub cli_usage_rpcs_used_on_demand: bool,
     pub usage_probes: Vec<String>,
     pub billing_stripped_env_vars: Vec<String>,
     pub reference_doc: String,
@@ -520,35 +524,21 @@ fn sanitize_terminal_text(s: &str) -> String {
     s.chars().filter(|&c| !c.is_control()).collect()
 }
 
-fn adapter_vendor_bucket(adapter: ringo_cli::Adapter) -> Option<&'static str> {
-    match adapter {
-        ringo_cli::Adapter::Claude => Some("Anthropic (Claude adapter)"),
-        ringo_cli::Adapter::Codex => Some("OpenAI (Codex adapter)"),
-        ringo_cli::Adapter::Agy => Some("Google (Agy adapter)"),
-        ringo_cli::Adapter::Local => None, // Local models are exempt from cloud-vendor pooling checks
-        ringo_cli::Adapter::Plain => Some("Plain CLI adapter"),
-    }
-}
-
-/// Detects configurations or environment overrides that suggest pooling multiple accounts for the same vendor.
-/// Normalizes by `Adapter` (exempting `Adapter::Local`) and checks multi-home & pooling environment variables.
+/// Pooling checks: agents of one vendor that sign in from different account folders (`ringo_cli::pooling_conflict`,
+/// which also refuses adding such an agent), and environment variables named for account pools or rotation. A single
+/// `CODEX_HOME` or `CLAUDE_CONFIG_DIR` is just where the owner keeps their one login, so it is not flagged.
 pub fn detect_same_vendor_pooling<'a>(
-    configured_adapters: &[(&'a str, ringo_cli::Adapter)],
+    specs: &[&ringo_cli::Spec],
     env_vars: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
-    let mut by_vendor: std::collections::BTreeMap<&'static str, Vec<&str>> = std::collections::BTreeMap::new();
-    for &(agent, adapter) in configured_adapters {
-        if let Some(bucket) = adapter_vendor_bucket(adapter) {
-            by_vendor.entry(bucket).or_default().push(agent);
-        }
-    }
-    for (vendor, agents) in &by_vendor {
-        if agents.len() > 1 {
-            warnings.push(format!(
-                "multiple agents configured for {vendor} ({}) — verify you are not pooling separate personal accounts for the same vendor",
-                agents.iter().map(|a| sanitize_terminal_text(a)).collect::<Vec<_>>().join(", ")
-            ));
+    let mut vendors_flagged = std::collections::BTreeSet::new();
+    for spec in specs {
+        if let Some(why) = ringo_cli::pooling_conflict(spec, specs.iter().copied())
+            && let Some((vendor, _)) = ringo_cli::credential_home(spec)
+            && vendors_flagged.insert(vendor)
+        {
+            warnings.push(sanitize_terminal_text(&why));
         }
     }
     for (key, val) in env_vars {
@@ -556,12 +546,7 @@ pub fn detect_same_vendor_pooling<'a>(
             continue;
         }
         let upper = key.to_ascii_uppercase();
-        if upper == "CODEX_HOME" || upper == "CLAUDE_CONFIG_DIR" {
-            let clean_key = sanitize_terminal_text(key);
-            warnings.push(format!(
-                "environment variable `{clean_key}` overrides the vendor CLI credential home — verify it is not used to rotate or pool multiple personal accounts"
-            ));
-        } else if upper.contains("ACCOUNT_POOL")
+        if upper.contains("ACCOUNT_POOL")
             || upper.contains("TOKEN_POOL")
             || upper.contains("ROTATE_ACCOUNTS")
             || upper.contains("MULTI_ACCOUNT")
@@ -595,25 +580,21 @@ pub fn build_compliance_report(checks: &[SubscriptionCheck], overrides: &[String
         })
         .collect();
 
-    let configured_adapters: Vec<(&str, ringo_cli::Adapter)> = checks
+    let configured_specs: Vec<&ringo_cli::Spec> = checks
         .iter()
         .filter(|c| c.configured)
-        .map(|c| {
-            let adapter = Agent::from_name(&c.name)
-                .map(|a| a.spec().adapter)
-                .unwrap_or(ringo_cli::Adapter::Plain);
-            (c.name.as_str(), adapter)
-        })
+        .filter_map(|c| Agent::from_name(&c.name).map(|a| a.spec()))
         .collect();
     let env_owned: Vec<(String, String)> = std::env::vars().collect();
     let env_refs: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let warnings = detect_same_vendor_pooling(&configured_adapters, env_refs);
+    let warnings = detect_same_vendor_pooling(&configured_specs, env_refs);
 
     ComplianceReport {
         entries,
         runtime_surfaces: runtime_surfaces(),
         same_vendor_pooling_warnings: warnings,
-        undocumented_usage_endpoints_used: false,
+        undocumented_http_usage_endpoints_used: false,
+        cli_usage_rpcs_used_on_demand: true,
         usage_probes: vec![
             "claude headless stdio RPC `get_usage` (used only by `ringo doctor --limits` / `/usage`, 0 model calls)".into(),
             "codex app-server stdio RPC `account/rateLimits/read` (used only by `ringo doctor --limits` / `/usage`, 0 model calls)".into(),
@@ -667,13 +648,18 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
         );
         println!("  Reference: {}", report.reference_doc);
         println!(
-            "  Undocumented vendor usage endpoints: {}",
-            if report.undocumented_usage_endpoints_used {
+            "  Private vendor HTTP usage endpoints: {}",
+            if report.undocumented_http_usage_endpoints_used {
                 "yes"
             } else {
                 "none"
             }
         );
+        if report.cli_usage_rpcs_used_on_demand {
+            println!(
+                "  Vendor CLI usage RPCs: on demand only (`ringo doctor --limits`, `/usage`); not documented by the vendors as public APIs"
+            );
+        }
         if report.billing_stripped_env_vars.is_empty() {
             println!("  Env hygiene: no API-key or endpoint overrides in parent environment");
         } else {
@@ -941,35 +927,47 @@ mod tests {
         assert!(unconfigured(&[], |a| a != claude).iter().all(|&a| a != claude));
     }
 
-    #[test]
-    fn compliance_detects_same_vendor_pooling_by_adapter_and_multi_home_env() {
-        let ok = detect_same_vendor_pooling(
-            &[
-                ("claude", ringo_cli::Adapter::Claude),
-                ("codex", ringo_cli::Adapter::Codex),
-                ("local-a", ringo_cli::Adapter::Local),
-                ("local-b", ringo_cli::Adapter::Local),
-            ],
-            [],
-        );
-        assert!(ok.is_empty(), "local adapters must be exempt: {ok:?}");
+    fn plain_spec(name: &str, program: &str, args: &[&str]) -> ringo_cli::Spec {
+        let mut spec = Agent::from_name("claude").unwrap().spec().clone();
+        spec.name = name.into();
+        spec.adapter = ringo_cli::Adapter::Plain;
+        spec.program = program.into();
+        spec.args = args.iter().map(|a| a.to_string()).collect();
+        spec.custom = true;
+        spec
+    }
 
-        let dup = detect_same_vendor_pooling(
-            &[
-                ("claude-a", ringo_cli::Adapter::Claude),
-                ("claude-b", ringo_cli::Adapter::Claude),
-            ],
-            [
-                ("RINGO_ACCOUNT_POOL", "a,b"),
-                ("CODEX_HOME", "/tmp/codex2"),
-                ("CLAUDE_CONFIG_DIR", "/tmp/claude2"),
-            ],
+    #[test]
+    fn compliance_flags_two_codex_homes_but_not_specialists_or_one_home() {
+        let builtin = |n: &str| Agent::from_name(n).unwrap().spec();
+        let mut specialist = builtin("codex").clone();
+        specialist.name = "billing".into();
+        specialist.custom = true;
+        specialist.instructions = Some("notes.md".into());
+        let ok = detect_same_vendor_pooling(
+            &[builtin("claude"), builtin("codex"), &specialist, builtin("ollama")],
+            [("CODEX_HOME", "/home/me/.codex-work")],
         );
-        assert_eq!(dup.len(), 4, "{dup:?}");
-        assert!(dup[0].contains("Anthropic"));
-        assert!(dup.iter().any(|w| w.contains("RINGO_ACCOUNT_POOL")));
-        assert!(dup.iter().any(|w| w.contains("CODEX_HOME")));
-        assert!(dup.iter().any(|w| w.contains("CLAUDE_CONFIG_DIR")));
+        assert!(
+            ok.is_empty(),
+            "a specialist on the same login and one CODEX_HOME are fine: {ok:?}"
+        );
+
+        let second_home = plain_spec(
+            "codex-2",
+            "env",
+            &["CODEX_HOME=/tmp/codex2", "codex", "exec", "{prompt}"],
+        );
+        let pooled = detect_same_vendor_pooling(&[builtin("codex"), &second_home], [("RINGO_ACCOUNT_POOL", "a,b")]);
+        assert_eq!(pooled.len(), 2, "{pooled:?}");
+        assert!(
+            pooled[0].contains("OpenAI") && pooled[0].contains("/tmp/codex2"),
+            "{pooled:?}"
+        );
+        assert!(pooled[1].contains("RINGO_ACCOUNT_POOL"));
+        assert!(ringo_cli::pooling_conflict(&second_home, [builtin("codex")]).is_some());
+        let same_home = plain_spec("codex-3", "codex", &["exec", "{prompt}"]);
+        assert!(ringo_cli::pooling_conflict(&same_home, [builtin("codex")]).is_none());
     }
 
     #[test]
@@ -987,7 +985,8 @@ mod tests {
             plan_summary: None,
         };
         let report = build_compliance_report(&[check], &["ANTHROPIC_API_KEY".into()]);
-        assert!(!report.undocumented_usage_endpoints_used);
+        assert!(!report.undocumented_http_usage_endpoints_used);
+        assert!(report.cli_usage_rpcs_used_on_demand);
         assert_eq!(report.entries.len(), 1);
         assert_eq!(report.entries[0].agent, "claude");
         assert!(!report.entries[0].official_docs.is_empty());

@@ -6260,11 +6260,67 @@ fn register_custom(file: &serde_json::Value) -> Vec<String> {
     problems
 }
 
+/// The vendor account folder an agent's turns sign in from, as (vendor, folder): `CODEX_HOME=` or
+/// `CLAUDE_CONFIG_DIR=` in its command when the owner set one, else the vendor CLI's usual folder. None for agents
+/// whose credentials Ringo cannot see (agy, local models, other programs).
+pub fn credential_home(spec: &Spec) -> Option<(&'static str, String)> {
+    let words = std::iter::once(spec.program.as_str()).chain(spec.args.iter().map(String::as_str));
+    for word in words.clone() {
+        if let Some(dir) = word.strip_prefix("CODEX_HOME=") {
+            return Some(("OpenAI", dir.to_string()));
+        }
+        if let Some(dir) = word.strip_prefix("CLAUDE_CONFIG_DIR=") {
+            return Some(("Anthropic", dir.to_string()));
+        }
+    }
+    let runs = |name: &str| {
+        words
+            .clone()
+            .any(|w| Path::new(w).file_stem().and_then(|s| s.to_str()) == Some(name))
+    };
+    let from_env = |var: &str, default: &str| {
+        std::env::var(var)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or(default.into())
+    };
+    if spec.adapter == Adapter::Codex || (spec.adapter == Adapter::Plain && runs("codex")) {
+        return Some(("OpenAI", from_env("CODEX_HOME", "~/.codex")));
+    }
+    if spec.adapter == Adapter::Claude || (spec.adapter == Adapter::Plain && runs("claude")) {
+        return Some(("Anthropic", from_env("CLAUDE_CONFIG_DIR", "~/.claude")));
+    }
+    None
+}
+
+/// Why `candidate` would pool vendor accounts with one of `others`: two agents of one vendor signing in from
+/// different account folders. Ringo runs each vendor on one account of the owner's, so such an agent is refused.
+pub fn pooling_conflict<'a>(candidate: &Spec, others: impl IntoIterator<Item = &'a Spec>) -> Option<String> {
+    let (vendor, home) = credential_home(candidate)?;
+    others
+        .into_iter()
+        .filter(|o| o.name != candidate.name)
+        .find_map(|other| {
+            let (other_vendor, other_home) = credential_home(other)?;
+            (other_vendor == vendor && other_home != home).then(|| {
+                format!(
+                    "{} signs in to {vendor} from {home}, but {} uses {other_home}: Ringo runs each vendor on one \
+                 account of yours and does not pool accounts",
+                    candidate.name, other.name
+                )
+            })
+        })
+}
+
 /// Adds the owner's entry for an agent Ringo does not ship, kept in `root`/agents.json for next time.
 pub fn add_custom_agent(root: &Path, entry: serde_json::Value) -> Result<Agent, String> {
     let spec = Spec::from_json(&entry, true)?;
     if Agent::from_name(&spec.name).is_some() {
         return Err(format!("Ringo already has an agent called {}", spec.name));
+    }
+    let known: Vec<Agent> = Agent::all();
+    if let Some(why) = pooling_conflict(&spec, known.iter().map(|a| a.spec())) {
+        return Err(why);
     }
     with_agents_lock(root, || {
         let mut file = read_agents_file(root);
