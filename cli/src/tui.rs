@@ -1359,8 +1359,10 @@ struct App {
             ringo_cli::verify_gate::GateRecord,
         )>,
     )>,
-    /// Tracks `(retry_job_id, root_turn_id)` so auto-retry turns share the original root turn's block cap.
+    /// Tracks `(retry_job_id, root_turn_id)` so the gate's retry turns share the original root turn's block cap.
     verify_retry_root: Option<(usize, usize)>,
+    /// The gate's retry while it waits in the queue: its task (Ringo's words, not the owner's) and its root turn.
+    check_retry: Option<(String, usize)>,
     /// Plan reads under way, one thread an agent, each with whether its answer goes into the conversation (/usage)
     /// or only into `limits` (the side panel's gauges).
     plans: Vec<(Agent, bool, std::thread::JoinHandle<PlanRead>)>,
@@ -1537,6 +1539,7 @@ impl App {
             doctor_job: None,
             verify_job: None,
             verify_retry_root: None,
+            check_retry: None,
             plans: Vec::new(),
             listing: None,
             offered: Vec::new(),
@@ -2262,10 +2265,24 @@ impl App {
         };
         let revision = self.revision.as_deref() == Some(task.as_str());
         let auto_retry = self.auto_retry.as_deref() == Some(task.as_str());
-        if !revision && !auto_retry {
-            self.echo(&line); // the revision and auto-retry are Ringo's, said by after_end, not the owner's
+        let check_root = self
+            .check_retry
+            .as_ref()
+            .filter(|(retry, _)| *retry == task)
+            .map(|(_, root)| *root);
+        if !revision && !auto_retry && check_root.is_none() {
+            self.echo(&line); // the revision and the retries are Ringo's, said by after_end, not the owner's
         }
-        match self.turn(agent, &task) {
+        let before = self.s.jobs.len();
+        let started = self.turn(agent, &task);
+        if let Some(root) = check_root {
+            self.check_retry = None;
+            // the retry's own job carries the root turn's block count, so the cap holds across retries
+            if started.is_ok() && self.s.jobs.len() > before {
+                self.verify_retry_root = Some((self.s.jobs.len(), root));
+            }
+        }
+        match started {
             Ok(_) if revision => self.revision_id = Some(self.s.jobs.len()), // its handoff is the review shown above
             Ok(Some(text)) => self.say(text),
             Ok(None) => {}
@@ -2370,34 +2387,41 @@ impl App {
         let is_ultra = job.tier == Tier::Ultra;
         let changed = job.changed.clone();
         let asked_by_none = job.asked_by.is_none();
-        if self.s.verify_gate.enabled && !changed.is_empty() && asked_by_none && self.verify_job.is_none() {
+        let changed_any = !changed.is_empty();
+        if self.s.verify_gate.enabled && !changed.is_empty() && asked_by_none {
             let root_turn_id = match self.verify_retry_root.take() {
                 Some((retry_id, root)) if retry_id == id => root,
                 _ => id,
             };
-            let mut gate = self.s.verify_gate.clone();
-            let repo = self.s.repo.clone();
-            let changed_for_gate = changed.clone();
-            let configured = self.agents.clone();
-            self.s.jobs[id - 1].activity = "check: running...".into();
-            let handle = std::thread::spawn(move || {
-                let rec = gate.evaluate(
-                    ringo_cli::verify_gate::GateRequest {
-                        root_turn_id,
-                        author: agent,
-                        configured_agents: &configured,
-                        repo: &repo,
-                        files_changed: &changed_for_gate,
-                        is_check_turn: false,
-                    },
-                    ringo_cli::verify_gate::run_local_check,
-                    |reviewer, _| ringo_cli::verify_gate::run_cross_vendor_review(&repo, agent, reviewer),
-                );
-                (gate, rec)
-            });
-            self.verify_job = Some((id, root_turn_id, agent, handle));
+            if let Some((running, ..)) = &self.verify_job {
+                self.say(format!(
+                    "  check: #{id} not checked: the check of #{running} still runs"
+                ));
+            } else {
+                let mut gate = self.s.verify_gate.clone();
+                let repo = self.s.repo.clone();
+                let (author_model, author_cost_usd) = (job.model.clone(), job.cost_usd);
+                self.s.jobs[id - 1].activity = "check: running ringo check...".into();
+                let handle = std::thread::spawn(move || {
+                    let rec = gate.evaluate(
+                        ringo_cli::verify_gate::GateRequest {
+                            root_turn_id,
+                            author: agent,
+                            author_model,
+                            author_cost_usd,
+                            repo: &repo,
+                            files_changed: &changed,
+                            // Ultra reviews this turn itself, so the gate runs the checks alone
+                            review_allowed: !is_ultra,
+                        },
+                        ringo_cli::verify_gate::run_ringo_check,
+                    );
+                    (gate, rec)
+                });
+                self.verify_job = Some((id, root_turn_id, agent, handle));
+            }
         }
-        if !is_ultra || changed.is_empty() || self.revision_id == Some(id) {
+        if !is_ultra || !changed_any || self.revision_id == Some(id) {
             return;
         }
         if let Some((review, ..)) = self.checking {
@@ -3074,19 +3098,12 @@ impl App {
                 }
                 self.say(format!("  {line}"));
                 if record.verdict == ringo_cli::verify_gate::GateVerdict::Blocked {
+                    // Ringo's own turn, queued like a review's revision: never steered into a running turn (its job
+                    // would carry no root), never echoed or recorded as the owner's words, and its own job keeps the
+                    // root turn's block count (`dispatch`)
                     let prompt = record.retry_prompt();
-                    let label = format!(
-                        "auto-check retry ({}/{})",
-                        record.block_count,
-                        ringo_cli::verify_gate::MAX_BLOCKS_PER_ROOT
-                    );
-                    match self.talk(author, prompt, label) {
-                        Ok(_) => {
-                            let retry_job_id = self.s.jobs.len();
-                            self.verify_retry_root = Some((retry_job_id, root_turn_id));
-                        }
-                        Err(err) => self.say(format!("  check retry failed: {err}")),
-                    }
+                    self.check_retry = Some((prompt.clone(), root_turn_id));
+                    self.queue.push_front((author, prompt.clone(), prompt));
                 }
                 true
             }
@@ -3827,6 +3844,14 @@ impl App {
         self.turn_with_model(agent, None, task)
     }
 
+    /// Whether `task` is Ringo's own words (a review's revision, a fresh retry, the verification gate's retry), which
+    /// never reach the owner-rules ledger.
+    fn ringos_own(&self, task: &str) -> bool {
+        self.revision.as_deref() == Some(task)
+            || self.auto_retry.as_deref() == Some(task)
+            || self.check_retry.as_ref().is_some_and(|(retry, _)| retry == task)
+    }
+
     /// `model`: the explicit model of the turn's assignment, or None for the shell's ordinary /model precedence.
     fn turn_with_model(&mut self, agent: Agent, model: Option<&str>, task: &str) -> Result<Option<String>, String> {
         // checked again here: a queued /compact can come up after /clear took its conversation away
@@ -3836,7 +3861,7 @@ impl App {
         // Only the owner's own words reach the owner-rules ledger: never what `{#N}` inlines (another job's reply and
         // patch), only the owner's part of a text Ringo built around it, and nothing for Ringo's own turns (a review's
         // revision; the retry of a turn whose words the ledger already has).
-        let ringos_own = self.revision.as_deref() == Some(task) || self.auto_retry.as_deref() == Some(task);
+        let ringos_own = self.ringos_own(task);
         let words = self.owner_part.remove(task).unwrap_or_else(|| task.to_string());
         let expanded = self.s.expand(task)?;
         // whom this turn may ask in the middle of its work: the agents set up here
@@ -3850,6 +3875,7 @@ impl App {
             && self.s.undoable()
             && task != "/compact"
             && self.revision.as_deref() != Some(task)
+            && !self.check_retry.as_ref().is_some_and(|(retry, _)| retry == task)
         {
             let set_up: Vec<(Agent, PathBuf)> = self
                 .agents
@@ -4412,10 +4438,12 @@ impl App {
             }
             Cmd::Check(check_cmd) => match check_cmd {
                 commands::CheckCmd::Status => Some(self.s.verify_gate.status_line(&self.s.repo)),
-                commands::CheckCmd::Auto(on) => match self.s.verify_gate.set_enabled(&self.s.repo, on) {
-                    Ok(()) => Some(self.s.verify_gate.status_line(&self.s.repo)),
-                    Err(e) => Some(format!("  could not save auto-check setting: {e}")),
-                },
+                commands::CheckCmd::Auto { on, review } => {
+                    match self.s.verify_gate.set_mode(&self.s.repo, on, review) {
+                        Ok(()) => Some(self.s.verify_gate.status_line(&self.s.repo)),
+                        Err(e) => Some(format!("  could not save auto-check setting: {e}")),
+                    }
+                }
                 commands::CheckCmd::Last => Some(self.s.verify_gate.last_report()),
             },
             Cmd::Doctor => {
@@ -11156,6 +11184,104 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             out_text2.contains("plan check failed unexpectedly"),
             "expected plan panic report in output: {out_text2}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_blocked_check_queues_ringos_own_retry_which_keeps_the_root_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ringo-gate-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (repo, state, bin) = (dir.join("repo"), dir.join("state"), dir.join("bin"));
+        for d in [&repo, &state, &bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let fake_claude = bin.join("claude");
+        std::fs::write(
+            &fake_claude,
+            "#!/bin/sh\nhead -n 1 > /dev/null\n\
+             echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\",\"apiKeySource\":\"none\"}'\n\
+             echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\",\"total_cost_usd\":0.02}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = Agent::from_name("claude").unwrap();
+        let mut a = App::new(
+            Session::with_state(&repo, &state).unwrap(),
+            vec![claude],
+            "repo".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
+        a.s.programs.insert(claude, fake_claude);
+        let settle = |a: &mut App, jobs: usize| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while a.s.jobs.len() < jobs || a.s.running() > 0 {
+                assert!(Instant::now() < deadline, "turn did not finish");
+                a.s.pump();
+                a.feed();
+                a.dispatch();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        assert_eq!(
+            a.talk(claude, "fix the parser".into(), "fix the parser".into()),
+            Ok(None)
+        );
+        settle(&mut a, 1);
+        assert_eq!(
+            a.s.jobs[0].cost_usd,
+            Some(0.02),
+            "Claude's reported cost goes to the receipt"
+        );
+
+        // the gate found a failing check on turn #1
+        let mut gate = ringo_cli::verify_gate::VerificationGate::default();
+        (gate.enabled, gate.custom_command) = (true, Some("cargo test".into()));
+        let changed = vec!["src/parse.rs".to_string()];
+        let handle = std::thread::spawn(move || {
+            let rec = gate.evaluate(
+                ringo_cli::verify_gate::GateRequest {
+                    root_turn_id: 1,
+                    author: claude,
+                    author_model: None,
+                    author_cost_usd: Some(0.02),
+                    repo: Path::new("/r"),
+                    files_changed: &changed,
+                    review_allowed: true,
+                },
+                |_| {
+                    Ok(
+                        serde_json::json!({"verdict": "not_done", "reason": "check failed: test",
+                        "checks": [{"run": "cargo test", "exit_code": 101, "passed": false,
+                                    "output_tail": "test parse ... FAILED"}]}),
+                    )
+                },
+            );
+            (gate, rec)
+        });
+        while !handle.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        a.verify_job = Some((1, 1, claude, handle));
+        assert!(a.verify_done());
+        let (retry, root) = a.check_retry.clone().expect("the retry waits in the queue");
+        assert_eq!(root, 1);
+        assert!(retry.contains("test parse ... FAILED"), "{retry}");
+        assert!(a.ringos_own(&retry), "the retry is Ringo's words, not the owner's");
+        assert_eq!(
+            a.queue.front().map(|(ag, t, _)| (*ag, t.clone())),
+            Some((claude, retry.clone()))
+        );
+
+        // it runs as its own turn, which carries turn #1's block count
+        a.dispatch();
+        assert_eq!(a.s.jobs.len(), 2);
+        assert_eq!(a.verify_retry_root, Some((2, 1)));
+        assert!(a.check_retry.is_none());
+        assert!(!a.ringos_own("fix the parser"));
+        settle(&mut a, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

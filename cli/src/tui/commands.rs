@@ -292,8 +292,8 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
     },
     CommandHelp {
         name: "check",
-        usage: "/check [auto on|off|last]",
-        description: "post-turn verification gate: toggle auto-check per project or show last verdict",
+        usage: "/check [auto on|review|off|last]",
+        description: "run `ringo check` after each turn that edits: on (checks only), review (adds a paid review), off; last",
         aliases: &[],
         takes_args: true,
     },
@@ -484,7 +484,7 @@ const TASK_USAGE: &str = "/task lists tasks; /task create OBJECTIVE; /task inspe
 #[derive(Debug, PartialEq)]
 pub enum CheckCmd {
     Status,
-    Auto(bool),
+    Auto { on: bool, review: bool },
     Last,
 }
 
@@ -761,9 +761,10 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "check" => match (words.next(), words.next(), words.next()) {
                 (None, _, _) => Ok(Cmd::Check(CheckCmd::Status)),
                 (Some("last"), None, _) => Ok(Cmd::Check(CheckCmd::Last)),
-                (Some("auto"), Some("on"), None) => Ok(Cmd::Check(CheckCmd::Auto(true))),
-                (Some("auto"), Some("off"), None) => Ok(Cmd::Check(CheckCmd::Auto(false))),
-                _ => Err("/check, /check auto on|off, or /check last".into()),
+                (Some("auto"), Some("on"), None) => Ok(Cmd::Check(CheckCmd::Auto { on: true, review: false })),
+                (Some("auto"), Some("review"), None) => Ok(Cmd::Check(CheckCmd::Auto { on: true, review: true })),
+                (Some("auto"), Some("off"), None) => Ok(Cmd::Check(CheckCmd::Auto { on: false, review: false })),
+                _ => Err("/check, /check auto on|review|off, or /check last".into()),
             },
             "doctor" => Ok(Cmd::Doctor),
             "undo" => Ok(Cmd::Undo),
@@ -962,8 +963,24 @@ mod tests {
     fn check_commands_parse_cleanly() {
         let agents = vec![Agent::from_name("claude").unwrap()];
         assert_eq!(parse("/check", &agents), Ok(Cmd::Check(CheckCmd::Status)));
-        assert_eq!(parse("/check auto on", &agents), Ok(Cmd::Check(CheckCmd::Auto(true))));
-        assert_eq!(parse("/check auto off", &agents), Ok(Cmd::Check(CheckCmd::Auto(false))));
+        assert_eq!(
+            parse("/check auto on", &agents),
+            Ok(Cmd::Check(CheckCmd::Auto {
+                on: true,
+                review: false
+            }))
+        );
+        assert_eq!(
+            parse("/check auto review", &agents),
+            Ok(Cmd::Check(CheckCmd::Auto { on: true, review: true }))
+        );
+        assert_eq!(
+            parse("/check auto off", &agents),
+            Ok(Cmd::Check(CheckCmd::Auto {
+                on: false,
+                review: false
+            }))
+        );
         assert_eq!(parse("/check last", &agents), Ok(Cmd::Check(CheckCmd::Last)));
         assert!(parse("/check auto maybe", &agents).is_err());
     }
