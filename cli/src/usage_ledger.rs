@@ -15,7 +15,7 @@ use crate::limits;
 use crate::parse::Tokens;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -142,7 +142,21 @@ pub(crate) fn read_usage_rows(path: &Path) -> Arc<(Vec<serde_json::Value>, usize
         return Arc::clone(&entry.parsed);
     }
 
-    let bytes = fs::read(path).unwrap_or_default();
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return Arc::new((Vec::new(), 0)),
+    };
+    // Stamp the cache with the metadata from before the read: a rewrite that lands during the read then leaves a
+    // newer mtime than the cached one and forces a re-read, instead of a cache hit on stale rows.
+    let meta = file.metadata().ok().or(meta);
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return Arc::new((Vec::new(), 0));
+    }
+    let (mtime, file_id) = match &meta {
+        Some(m) => (m.modified().ok(), file_identity(m)),
+        None => (None, None),
+    };
     let complete_end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     // Rows already parsed are reused only when every byte they came from is unchanged.
     let mut hasher = Sha256::new();
@@ -173,7 +187,7 @@ pub(crate) fn read_usage_rows(path: &Path) -> Arc<(Vec<serde_json::Value>, usize
         parse_usage_lines(&bytes[complete_end..], &mut rows, &mut bad);
     }
     let parsed = Arc::new((rows, bad));
-    if let Some(new_len) = len {
+    if meta.is_some() {
         let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
         if let Ok(mut guard) = cache.lock() {
             guard.retain(|e| e.path != path);
@@ -182,7 +196,7 @@ pub(crate) fn read_usage_rows(path: &Path) -> Arc<(Vec<serde_json::Value>, usize
             }
             guard.push(UsageCacheEntry {
                 path: path.to_path_buf(),
-                len: new_len,
+                len: bytes.len() as u64,
                 mtime,
                 file_id,
                 parsed_end: complete_end as u64,
@@ -535,6 +549,37 @@ mod tests {
         assert_eq!(r3.0.len(), 3);
         assert_eq!(r3.0[0]["agent"], "local");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_file_does_not_poison_usage_cache() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("ringo-usage-unreadable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usage.jsonl");
+        fs::write(&path, "{\"agent\":\"claude\",\"input\":42}\n").unwrap();
+
+        // Revoke read permission so metadata() still succeeds while open()/read() fails.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&path).is_ok() {
+            // Root ignores the mode, so this run cannot make the read fail; the check below would prove nothing.
+            eprintln!("skipped: the file stays readable to this user (running as root?)");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let r1 = read_usage_rows(&path);
+        assert!(r1.0.is_empty());
+        assert_eq!(r1.1, 0);
+
+        // Restore read permission without changing file contents, length, or mtime.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let r2 = read_usage_rows(&path);
+        assert_eq!(r2.0.len(), 1, "read error must not poison the process-wide cache");
+        assert_eq!(r2.0[0]["input"], 42);
         let _ = fs::remove_dir_all(&dir);
     }
 }

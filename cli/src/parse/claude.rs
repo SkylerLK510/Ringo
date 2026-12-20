@@ -305,6 +305,13 @@ impl Parser {
                         .map(|(_, _, text, _)| Note::Step(format!("{UNFINISHED}{text}"))),
                 );
                 notes.extend(claude_tokens(e));
+                if let Some(usd) = e
+                    .get("total_cost_usd")
+                    .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0)
+                {
+                    notes.push(Note::CostUsd(usd));
+                }
                 // the session model's window (Claude Code 2.1.339: claude-opus-5-5 reports 1,000,000), not a
                 // subagent model's that may sit beside it
                 if let Some(window) = e
@@ -419,7 +426,22 @@ impl Parser {
                     rule,
                 }));
             }
-            _ => {}
+            (
+                "system",
+                "hook_started" | "hook_progress" | "hook_response" | "task_notification" | "status" | "thinking_tokens",
+            ) => {}
+            ("stream_event", _) => {}
+            // Claude Code 2.1.353 sends both before `system/init` on every turn: the session's goal (null when none)
+            // and its own auto-compact settings. Neither changes the turn Ringo shows.
+            ("active_goal" | "autocompact_state", _) => {}
+            (ty, sub) => {
+                let raw = if sub.is_empty() {
+                    ty.to_string()
+                } else {
+                    format!("{ty}:{sub}")
+                };
+                notes.push(Note::UnknownEvent(super::sanitize_event_type(&raw)));
+            }
         }
         notes
     }

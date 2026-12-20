@@ -30,9 +30,10 @@ import findings as findings_mod
 import harness
 import ledger
 import pipelines
+import routing
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA = 'ringo.check/1'
+SCHEMA = 'ringo.check/2'
 CHECKS_FILE = Path('.ringo') / 'checks.json'
 CHECK_TIMEOUT_S = 900
 TAIL = 4000  # characters of each check's output kept in the receipt; the whole output stays in the run folder
@@ -351,6 +352,9 @@ def main(argv=None):
                         help='a check command, run in the repository; repeatable, added to .ringo/checks.json')
     parser.add_argument('--author', choices=VENDORS,
                         help='who wrote the change (default: detected from the environment, else unknown)')
+    parser.add_argument('--author-model', help='optional model id used by the author agent (or RINGO_AUTHOR_MODEL)')
+    parser.add_argument('--author-cost-usd', type=float,
+                        help='optional author turn cost in USD (or RINGO_AUTHOR_COST_USD); distinct from reviewer cost')
     parser.add_argument('--reviewer', help='the review backend (default: an installed one from another vendor than '
                                            'the author); any `ringo review --backend` form')
     parser.add_argument('--no-review', action='store_true', help='run the checks only: no model call')
@@ -365,9 +369,24 @@ def main(argv=None):
     parser.add_argument('--receipt', help='also write the receipt here')
     parser.add_argument('--folder', help='the run folder (default: a new one under ~/.local/share/ringo/checks)')
     parser.add_argument('--last', action='store_true', help='print the newest receipt and exit with its code')
+    parser.add_argument('--stats', action='store_true', help='show verified pass rate and priced cost from past receipts (zero model calls)')
+    parser.add_argument('--json', action='store_true', help='machine-readable JSON output for --stats')
     parser.add_argument('--demo', action='store_true',
                         help='no sign-in needed: check a small built-in change with a bundled example review')
     args = parser.parse_args(argv)
+
+    if args.stats:
+        try:
+            repo_str = git(Path(args.repo).resolve(), 'rev-parse', '--show-toplevel')
+        except (RuntimeError, OSError):
+            repo_str = None
+        receipts = routing.load_receipts(runs_root())
+        summary = routing.compute_stats(receipts, repo=repo_str)
+        if args.json:
+            print(json.dumps(summary, indent=2))
+        else:
+            print(routing.format_stats(summary))
+        return 0
 
     if args.demo:
         import tempfile
@@ -415,11 +434,30 @@ def main(argv=None):
         return blocked(f'the checks cannot be read: {exc}', f'fix {CHECKS_FILE}', folder)
 
     author = args.author or detect_author()
+    author_model = (
+        args.author_model
+        or os.environ.get('RINGO_AUTHOR_MODEL')
+        or {'claude': os.environ.get('CLAUDE_MODEL'), 'codex': os.environ.get('CODEX_MODEL')}.get(author)
+        or ''
+    ).strip() or None
+    author_cost_raw = args.author_cost_usd if args.author_cost_usd is not None else os.environ.get('RINGO_AUTHOR_COST_USD')
+    author_cost_usd = None
+    if author_cost_raw is not None and str(author_cost_raw).strip() != '':
+        try:
+            parsed_cost = float(author_cost_raw)
+            if parsed_cost >= 0 and parsed_cost == parsed_cost and parsed_cost != float('inf'):
+                author_cost_usd = parsed_cost
+        except ValueError:
+            pass
     review_wanted = not args.no_review
     reviewer, why = (args.reviewer, 'chosen with --reviewer') if args.reviewer else (None, None)
     if review_wanted and not reviewer:
         reviewer, why = pick_reviewer(author)
     receipt['author'] = author
+    if author_model:
+        receipt['author_model'] = author_model
+    if author_cost_usd is not None:
+        receipt['author_cost_usd'] = author_cost_usd
     if review_wanted:
         receipt['reviewer'] = {'backend': reviewer, 'vendor': vendor_of(reviewer) if reviewer else None, 'why': why}
         if reviewer:
@@ -459,7 +497,11 @@ def main(argv=None):
     if not base:
         return blocked('there is no base to compare with (a single commit and a clean tree)', 'pass --base', folder)
     stat = git(repo, 'diff', '--shortstat', base, head, check=False)
-    receipt['change'] = {'base': base, 'head': head, 'head_is': tree, 'diffstat': stat or 'no changes'}
+    touched_raw = git(repo, 'diff', '--name-only', base, head, check=False)
+    touched_files = [p.strip() for p in touched_raw.splitlines() if p.strip()]
+    receipt['task_kind'] = routing.classify_task_kind(touched_files)
+    receipt['change'] = {'base': base, 'head': head, 'head_is': tree, 'diffstat': stat or 'no changes',
+                         'files_count': len(touched_files)}
     if args.head and not args.base and tree == 'commit':
         receipt['change']['note'] = 'base defaulted to head~1'
 

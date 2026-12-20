@@ -17,6 +17,7 @@ pub mod imports;
 pub mod limits;
 pub mod local_agent;
 pub mod parse;
+pub mod receipt_routing;
 pub mod routing;
 pub mod rt;
 pub mod session_evidence;
@@ -31,6 +32,7 @@ pub mod snapshot;
 pub mod trace;
 pub mod turn_policy;
 pub mod usage_ledger;
+pub mod verify_gate;
 #[cfg(test)]
 use snapshot::{fits_store, git_path_text, undo_store};
 use snapshot::{git, git_raw, run_git};
@@ -1003,6 +1005,12 @@ pub struct Job {
     record_bytes: Option<(u64, Option<u64>)>,
     /// How many times the provider compacted this turn's root conversation in place (`Note::Compacted`).
     pub compactions: u32,
+    /// Count of unrecognized vendor stream event types observed in this turn (`Note::UnknownEvent`).
+    pub unknown_events: u32,
+    /// First sanitized unrecognized event type observed in this turn (never event content).
+    pub first_unknown_event: Option<String>,
+    /// What the turn cost in USD as its CLI reported it (`Note::CostUsd`), summed over its results; None when unreported.
+    pub cost_usd: Option<f64>,
     /// Whether the provider may compact this turn under the policy it started with.
     native_compaction_expected: bool,
     /// Exact byte accounting of assembled text (`Assembly::report`), including a failed admission: the usage row's `assembly`.
@@ -1021,6 +1029,8 @@ struct ConfirmedTaskValidator {
     native_thread: String,
     /// The `(evidence_id, digest)` pairs the gateway orchestrator delivered on `native_thread`: not sent again there.
     delivered: BTreeSet<(String, String)>,
+    /// Cached `task_read` projection matching `validator`, so an `unchanged` validator hit still ranks evidence.
+    projection: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -1028,6 +1038,7 @@ struct PendingTaskValidator {
     task_id: String,
     validator: String,
     delivered: BTreeSet<(String, String)>,
+    projection: Option<serde_json::Value>,
 }
 
 /// Per-call contexts split against the agent's fixed base `b` (decompose.py's definitions): fixed = min(c, b),
@@ -1296,6 +1307,8 @@ pub struct Session {
     pub compactions: u32,
     /// Cumulative context tokens shed across Ringo handoff compactions in this session.
     pub context_saved: u64,
+    /// Ringo-owned post-turn verification gate (`/check auto on|off`, `/check last`).
+    pub verify_gate: verify_gate::VerificationGate,
     /// A line for the first read turn's log: the variable's value was not a mode.
     context_note: Option<String>,
     /// The context mode came from the turn policy (an evaluation arm), not from RINGO_CONTEXT.
@@ -2039,6 +2052,7 @@ impl Session {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".codex"));
         let configured_mcps = base_prompt::discover_configured_mcps(&home, &codex_home, &repo);
+        let verify_gate = verify_gate::VerificationGate::load(&repo);
         Ok(Session {
             repo,
             git: project.is_some(),
@@ -2080,6 +2094,7 @@ impl Session {
             edit_tx_guard: env_flag("RINGO_EDIT_TX_GUARD"),
             compactions: 0,
             context_saved: 0,
+            verify_gate,
             context_note,
             context_from_policy: false,
             bases: HashMap::new(),
@@ -3311,6 +3326,9 @@ impl Session {
             retry_fresh: false,
             retry: Arc::default(),
             compactions: 0,
+            unknown_events: 0,
+            first_unknown_event: None,
+            cost_usd: None,
             native_compaction_expected: self.context_mode == context_policy::Mode::Off
                 || self.compaction_window.is_some()
                 || title.trim() == "/compact",
@@ -3343,6 +3361,7 @@ impl Session {
     ) -> Result<usize, String> {
         // the owner's words are this launch's alone: one refused below never hands them to a later launch
         let owner_words = self.owner_words.take();
+        let owner_typed = owner_words.as_deref() == Some(prompt);
         if let Some(model) = model
             && let Some(problem) = routing::model_problem(agent, model)
         {
@@ -3711,13 +3730,14 @@ impl Session {
             dir: &dir,
             resume: resume.as_deref(),
             chosen_model: chosen_model.as_deref(),
-            sent,
             content,
             own,
             own_model,
             own_tools,
             ws_ctx: ws_ctx.as_deref(),
             ws_in_prefix,
+            raw_owner_turn: raw_owner_turn(owner_typed, write, resume.as_deref(), &sent, prompt),
+            sent,
         }) {
             Ok(prepared) => prepared,
             Err(why) => {
@@ -4530,6 +4550,7 @@ impl Session {
                     validator: pending.validator,
                     native_thread: thread,
                     delivered: pending.delivered,
+                    projection: pending.projection,
                 },
             );
         }
@@ -4978,6 +4999,8 @@ impl Session {
             steps_failed,
             tokens: job.tokens_so_far(),
             compacted_by_provider,
+            unknown_events: job.unknown_events,
+            first_unknown_event: job.first_unknown_event.clone(),
         };
         let turn_saved = self.trace.record_turn(trace_entry.clone(), &self.dir);
         // Emit unified Traceability v2 SHA-256 spans for all subscription-backed adapters
@@ -5250,6 +5273,7 @@ impl Session {
                             validator: pending.validator,
                             native_thread: thread,
                             delivered: pending.delivered,
+                            projection: pending.projection,
                         },
                     );
                 }
@@ -5265,6 +5289,7 @@ impl Session {
                             validator: pending.validator,
                             native_thread: thread,
                             delivered: pending.delivered,
+                            projection: pending.projection,
                         },
                     );
                 }
@@ -5324,14 +5349,16 @@ impl Session {
                     .filter(|confirmed| confirmed.native_thread == thread)
             });
         let prior_validator = prior.map(|confirmed| confirmed.validator.clone());
+        let prior_projection = prior.and_then(|confirmed| confirmed.projection.clone());
         let mut delivered = prior.map(|confirmed| confirmed.delivered.clone()).unwrap_or_default();
-        let mut orch = gateway::orchestrator::orchestrate_task_turn(
+        let mut orch = gateway::orchestrator::orchestrate_task_turn_with_projection(
             &self.root,
             task,
             name,
             self.mode.name(),
             prompt,
             prior_validator.as_deref(),
+            prior_projection.as_ref(),
             &delivered,
             &grant,
         );
@@ -5360,6 +5387,7 @@ impl Session {
                 task_id: task.id.clone(),
                 validator,
                 delivered,
+                projection: orch.task_projection,
             });
         }
         self.jobs[id - 1].optimization_telemetry = Some(orch.telemetry);
@@ -5806,6 +5834,13 @@ impl Session {
                             job.resume_lost = true;
                         }
                         Note::Compacted => job.compactions += 1,
+                        Note::UnknownEvent(kind) => {
+                            job.unknown_events = job.unknown_events.saturating_add(1);
+                            if job.first_unknown_event.is_none() {
+                                job.first_unknown_event = Some(kind);
+                            }
+                        }
+                        Note::CostUsd(usd) => job.cost_usd = Some(job.cost_usd.unwrap_or(0.0) + usd),
                         Note::Permission(_) | Note::Unserved(_) => {} // handled above
                     }
                     if (acted || used || compacted)
@@ -6198,6 +6233,13 @@ fn note_acknowledges_delivery(note: &Note) -> bool {
     )
 }
 
+/// Whether a turn's `sent` is the owner's own message and nothing else: they typed it (`owner_typed`: no /discuss
+/// opener, revision or asking agent's question), it reads, it starts a fresh thread, and Ringo put no record, earlier
+/// turns or context around it. Only such a turn lets the local worker read the files it names (`--raw-user-prompt`).
+fn raw_owner_turn(owner_typed: bool, write: bool, resume: Option<&str>, sent: &str, prompt: &str) -> bool {
+    owner_typed && !write && resume.is_none() && sent == prompt
+}
+
 fn agents_file(root: &Path) -> PathBuf {
     root.join("agents.json")
 }
@@ -6260,11 +6302,67 @@ fn register_custom(file: &serde_json::Value) -> Vec<String> {
     problems
 }
 
+/// The vendor account folder an agent's turns sign in from, as (vendor, folder): `CODEX_HOME=` or
+/// `CLAUDE_CONFIG_DIR=` in its command when the owner set one, else the vendor CLI's usual folder. None for agents
+/// whose credentials Ringo cannot see (agy, local models, other programs).
+pub fn credential_home(spec: &Spec) -> Option<(&'static str, String)> {
+    let words = std::iter::once(spec.program.as_str()).chain(spec.args.iter().map(String::as_str));
+    for word in words.clone() {
+        if let Some(dir) = word.strip_prefix("CODEX_HOME=") {
+            return Some(("OpenAI", dir.to_string()));
+        }
+        if let Some(dir) = word.strip_prefix("CLAUDE_CONFIG_DIR=") {
+            return Some(("Anthropic", dir.to_string()));
+        }
+    }
+    let runs = |name: &str| {
+        words
+            .clone()
+            .any(|w| Path::new(w).file_stem().and_then(|s| s.to_str()) == Some(name))
+    };
+    let from_env = |var: &str, default: &str| {
+        std::env::var(var)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or(default.into())
+    };
+    if spec.adapter == Adapter::Codex || (spec.adapter == Adapter::Plain && runs("codex")) {
+        return Some(("OpenAI", from_env("CODEX_HOME", "~/.codex")));
+    }
+    if spec.adapter == Adapter::Claude || (spec.adapter == Adapter::Plain && runs("claude")) {
+        return Some(("Anthropic", from_env("CLAUDE_CONFIG_DIR", "~/.claude")));
+    }
+    None
+}
+
+/// Why `candidate` would pool vendor accounts with one of `others`: two agents of one vendor signing in from
+/// different account folders. Ringo runs each vendor on one account of the owner's, so such an agent is refused.
+pub fn pooling_conflict<'a>(candidate: &Spec, others: impl IntoIterator<Item = &'a Spec>) -> Option<String> {
+    let (vendor, home) = credential_home(candidate)?;
+    others
+        .into_iter()
+        .filter(|o| o.name != candidate.name)
+        .find_map(|other| {
+            let (other_vendor, other_home) = credential_home(other)?;
+            (other_vendor == vendor && other_home != home).then(|| {
+                format!(
+                    "{} signs in to {vendor} from {home}, but {} uses {other_home}: Ringo runs each vendor on one \
+                 account of yours and does not pool accounts",
+                    candidate.name, other.name
+                )
+            })
+        })
+}
+
 /// Adds the owner's entry for an agent Ringo does not ship, kept in `root`/agents.json for next time.
 pub fn add_custom_agent(root: &Path, entry: serde_json::Value) -> Result<Agent, String> {
     let spec = Spec::from_json(&entry, true)?;
     if Agent::from_name(&spec.name).is_some() {
         return Err(format!("Ringo already has an agent called {}", spec.name));
+    }
+    let known: Vec<Agent> = Agent::all();
+    if let Some(why) = pooling_conflict(&spec, known.iter().map(|a| a.spec())) {
+        return Err(why);
     }
     with_agents_lock(root, || {
         let mut file = read_agents_file(root);
@@ -8289,6 +8387,7 @@ sleep 10 & wait $!"#;
                     own_tools: None,
                     ws_ctx: None,
                     ws_in_prefix: false,
+                    raw_owner_turn: edits,
                 })
                 .unwrap();
             prepared
@@ -8297,6 +8396,26 @@ sleep 10 & wait $!"#;
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect()
         };
+        // only a turn of the owner's own words lets the worker read the files it names
+        assert!(args(Mode::Auto, true).contains(&"--raw-user-prompt".to_string()));
+        assert!(!args(Mode::Read, false).contains(&"--raw-user-prompt".to_string()));
+        assert!(raw_owner_turn(true, false, None, "read a.py", "read a.py"));
+        assert!(
+            !raw_owner_turn(false, false, None, "read a.py", "read a.py"),
+            "not typed by the owner"
+        );
+        assert!(
+            !raw_owner_turn(true, true, None, "read a.py", "read a.py"),
+            "an edit turn"
+        );
+        assert!(
+            !raw_owner_turn(true, false, Some("s1"), "read a.py", "read a.py"),
+            "a resumed thread"
+        );
+        assert!(
+            !raw_owner_turn(true, false, None, "<record>…</record>\nread a.py", "read a.py"),
+            "wrapped"
+        );
         let mode_of = |args: &[String]| args[args.iter().position(|a| a == "--mode").unwrap() + 1].clone();
         assert_eq!(mode_of(&args(Mode::Read, false)), "read");
         // ask mode is no longer sent as auto: the worker runs no command there (local_agent::parse_args)
@@ -10292,6 +10411,8 @@ sleep 10 & wait $!"#;
                         steps_failed: usize::from(i == 2),
                         tokens: 5_000,
                         compacted_by_provider: false,
+                        unknown_events: 0,
+                        first_unknown_event: None,
                     },
                     &sdir,
                 )

@@ -2108,3 +2108,107 @@ fn completed_reasoning_replaces_a_blank_stream_even_after_the_cap() {
     let (_, notes) = run_at(Style::Codex, &[(0, start), (1, &delta), (2, completed)]);
     assert_eq!(thoughts(&notes)[0].summary, "Planning the fix");
 }
+
+#[test]
+fn unknown_vendor_events_emit_sanitized_type_without_leaking_payload() {
+    let mut claude = Parser::new(Style::Claude);
+    let notes = claude
+        .line(r#"{"type":"future_event! secret payload","subtype":"v2?token=sk-123","content":"SENSITIVE_BODY"}"#);
+    assert_eq!(
+        notes,
+        vec![Note::UnknownEvent(
+            "future_eventsecretpayload:v2token=sk-123".replace('=', "")
+        )]
+    );
+    // Verify sanitizer enforces ^[a-zA-Z0-9._:/-]{1,64}$ and never passes whitespace or payload
+    let sanitized = super::sanitize_event_type("weird event!@#\n\t with spaces / extra:v1.2-beta_3");
+    assert!(!sanitized.contains(' '));
+    assert!(sanitized.len() <= 64);
+    assert!(
+        sanitized
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+    );
+    assert_eq!(super::sanitize_event_type("   !!!   "), "unknown");
+
+    let mut codex = Parser::new(Style::Codex);
+    let codex_notes = codex.line(r#"{"method":"future/experimental_notice","params":{"secret":"do_not_log"}}"#);
+    assert_eq!(
+        codex_notes,
+        vec![Note::UnknownEvent("future/experimental_notice".into())]
+    );
+
+    let mut agy = Parser::new(Style::Agy);
+    let agy_notes = agy.line(r#"{"event":"plugin_lifecycle","payload":{"secret":"do_not_log"}}"#);
+    assert_eq!(agy_notes, vec![Note::UnknownEvent("plugin_lifecycle".into())]);
+}
+
+#[test]
+fn claude_2_1_353_result_with_earlier_results_parses_cleanly() {
+    let mut p = Parser::new(Style::Claude);
+    let init = r#"{"type":"system","subtype":"init","session_id":"s-353","claude_code_version":"2.1.353","model":"claude-sonnet-4-6","apiKeySource":"none"}"#;
+    let res = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","earlier_results":[{"result":"step1"}],"usage":{"input_tokens":10,"output_tokens":5}}"#;
+    let n1 = p.line(init);
+    assert!(n1.contains(&Note::CliVersion("2.1.353".into())));
+    let n2 = p.line(res);
+    assert!(!n2.iter().any(|n| matches!(n, Note::UnknownEvent(_))));
+    assert!(p.finish().is_ok());
+    assert_eq!(p.reply(), "done");
+}
+
+#[test]
+fn canary_report_counts_unknown_event_types_and_says_whether_the_turn_finished() {
+    let stream = concat!(
+        r#"{"type":"system","subtype":"init","session_id":"s","claude_code_version":"2.1.353","model":"m"}"#,
+        "\n",
+        r#"{"type":"future_event","content":"SECRET"}"#,
+        "\n\n",
+        r#"{"type":"future_event","content":"SECRET"}"#,
+        "\n",
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        "\n",
+    );
+    let report = super::canary_report("claude", stream.as_bytes()).unwrap();
+    assert_eq!(report["lines"], 4);
+    assert_eq!(report["unknown_events"]["future_event"], 2);
+    assert_eq!(report["finished"], true);
+    assert_eq!(report["reply"], "ok");
+    assert!(!report.to_string().contains("SECRET"));
+
+    // a stream cut off before its result is not a finished turn
+    let cut = super::canary_report("claude", stream.lines().next().unwrap().as_bytes()).unwrap();
+    assert_eq!(cut["finished"], false);
+    assert!(cut["error"].is_string());
+    assert!(super::canary_report("plain", "".as_bytes()).is_none());
+
+    // real codex-cli app-server shapes parse as a finished turn with no unknown event
+    let codex = super::canary_report("codex", CODEX.join("\n").as_bytes()).unwrap();
+    assert_eq!(codex["finished"], true, "{codex}");
+    assert_eq!(codex["unknown_events"], serde_json::json!({}), "{codex}");
+}
+
+#[test]
+fn events_every_current_vendor_turn_sends_are_not_unknown() {
+    // first lines of a real Claude Code 2.1.353 stream-json turn (ids shortened)
+    let mut claude = Parser::new(Style::Claude);
+    for line in [
+        r#"{"type":"active_goal","value":null,"uuid":"u1","session_id":"s1"}"#,
+        r#"{"type":"autocompact_state","value":{"enabled":true,"effective_window":480000,"threshold":384000},"uuid":"u2","session_id":"s1"}"#,
+    ] {
+        assert!(
+            !claude.line(line).iter().any(|n| matches!(n, Note::UnknownEvent(_))),
+            "{line}"
+        );
+    }
+    // codex-cli 0.179.0 app-server notifications seen on a live turn
+    let mut codex = Parser::new(Style::Codex);
+    for line in [
+        r#"{"method":"thread/status/changed","params":{"threadId":"t1","status":{"type":"active"}}}"#,
+        r#"{"method":"remoteControl/status/changed","params":{"status":"disabled"}}"#,
+    ] {
+        assert!(
+            !codex.line(line).iter().any(|n| matches!(n, Note::UnknownEvent(_))),
+            "{line}"
+        );
+    }
+}

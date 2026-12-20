@@ -193,6 +193,13 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
         takes_args: false,
     },
     CommandHelp {
+        name: "stats",
+        usage: "/stats",
+        description: "verified pass rate and priced cost per agent from past `ringo check` receipts",
+        aliases: &[],
+        takes_args: false,
+    },
+    CommandHelp {
         name: "auto",
         usage: "/auto",
         description: "auto mode on",
@@ -287,6 +294,13 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
         name: "connect",
         usage: "/connect [NAME|web yes|no]",
         description: "manage connected services (GitHub, Git, ClickUp...) and web access yes/no",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "check",
+        usage: "/check [auto on|review|off|last]",
+        description: "run `ringo check` after each turn that edits: on (checks only), review (adds a paid review), off; last",
         aliases: &[],
         takes_args: true,
     },
@@ -413,6 +427,13 @@ pub(super) fn menu(before: &str, agents: &[(&str, bool)]) -> Vec<(String, String
             }
         }
     }
+    if "@auto".starts_with(word) {
+        entries.push((
+            "@auto ".into(),
+            "@auto".into(),
+            "pick the best agent from verified `ringo check` receipts".into(),
+        ));
+    }
     if "@all".starts_with(word) {
         entries.push((
             "@all ".into(),
@@ -475,6 +496,13 @@ const TASK_USAGE: &str = "/task lists tasks; /task create OBJECTIVE; /task inspe
                           /task update artifact add|remove ...";
 
 #[derive(Debug, PartialEq)]
+pub enum CheckCmd {
+    Status,
+    Auto { on: bool, review: bool },
+    Last,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum DevCmd {
     Toggle,
     Log,
@@ -485,6 +513,8 @@ pub enum DevCmd {
 pub enum Cmd {
     /// A plain line: for the agent the owner is talking to.
     Talk(String),
+    /// `@auto TEXT`: pick the agent from verified `ringo check` receipts (or default below 20).
+    AutoRoute(String),
     Agents(Vec<(Agent, bool)>, String),
     /// `@codex` alone: plain lines go to that agent.
     Switch(Agent),
@@ -525,6 +555,7 @@ pub enum Cmd {
     Setup,
     Connect(String),
     Env(String),
+    Check(CheckCmd),
     Dev(DevCmd),
     Doctor,
     Theme(Option<String>),
@@ -553,6 +584,8 @@ pub enum Cmd {
     /// topic over (none: the last turn).
     Discuss(Vec<Agent>, String),
     Usage,
+    /// `/stats`: verified pass rate and priced cost per agent from past `ringo check` receipts.
+    Stats,
     /// `/restart`: this shell ends and the installed `ringo` takes over the conversations.
     Restart,
     Quit(bool),
@@ -743,6 +776,14 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
                 "clear" => Ok(Cmd::Dev(DevCmd::Clear)),
                 _ => Err("/dev toggles live diagnostics; /dev log shows recorded failures; /dev clear resets them".into()),
             },
+            "check" => match (words.next(), words.next(), words.next()) {
+                (None, _, _) => Ok(Cmd::Check(CheckCmd::Status)),
+                (Some("last"), None, _) => Ok(Cmd::Check(CheckCmd::Last)),
+                (Some("auto"), Some("on"), None) => Ok(Cmd::Check(CheckCmd::Auto { on: true, review: false })),
+                (Some("auto"), Some("review"), None) => Ok(Cmd::Check(CheckCmd::Auto { on: true, review: true })),
+                (Some("auto"), Some("off"), None) => Ok(Cmd::Check(CheckCmd::Auto { on: false, review: false })),
+                _ => Err("/check, /check auto on|review|off, or /check last".into()),
+            },
             "doctor" => Ok(Cmd::Doctor),
             "undo" => Ok(Cmd::Undo),
             "copy" => Ok(Cmd::Copy),
@@ -774,6 +815,7 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "ask" if !tail.is_empty() => Ok(Cmd::Ask(tail.into())),
             "auto" => Ok(Cmd::Auto),
             "usage" => Ok(Cmd::Usage),
+            "stats" => Ok(Cmd::Stats),
             "tier" => match words.next() {
                 None => Ok(Cmd::Tier(None)),
                 Some(t) => Tier::from_name(t).map(|t| Cmd::Tier(Some(t)))
@@ -886,6 +928,15 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             },
         };
     }
+    if let Some(after) = line.strip_prefix("@auto")
+        && (after.is_empty() || after.starts_with(char::is_whitespace))
+    {
+        let prompt = after.trim();
+        if prompt.is_empty() {
+            return Err("@auto needs a task after it, e.g. @auto fix the flaky test".into());
+        }
+        return Ok(Cmd::AutoRoute(prompt.to_string()));
+    }
     let mut agents = Vec::new();
     let mut rest = line;
     while let Some(word) = rest.split_whitespace().next().filter(|w| w.starts_with('@')) {
@@ -898,7 +949,7 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             _ => agents.push((
                 Agent::from_name(name).ok_or_else(|| {
                     let known: Vec<&str> = Agent::all().into_iter().map(|a| a.name()).collect();
-                    format!("no agent {name}: {} or all (/setup adds one)", known.join(", "))
+                    format!("no agent {name}: {}, auto, or all (/setup adds one)", known.join(", "))
                 })?,
                 write,
             )),
@@ -934,5 +985,31 @@ mod tests {
         assert!(parse("/trace extra", &agents).is_err());
         let items = menu("/tr", &[("claude", true)]);
         assert!(items.iter().any(|(to, usage, _)| to == "/trace" && usage == "/trace"));
+    }
+
+    #[test]
+    fn check_commands_parse_cleanly() {
+        let agents = vec![Agent::from_name("claude").unwrap()];
+        assert_eq!(parse("/check", &agents), Ok(Cmd::Check(CheckCmd::Status)));
+        assert_eq!(
+            parse("/check auto on", &agents),
+            Ok(Cmd::Check(CheckCmd::Auto {
+                on: true,
+                review: false
+            }))
+        );
+        assert_eq!(
+            parse("/check auto review", &agents),
+            Ok(Cmd::Check(CheckCmd::Auto { on: true, review: true }))
+        );
+        assert_eq!(
+            parse("/check auto off", &agents),
+            Ok(Cmd::Check(CheckCmd::Auto {
+                on: false,
+                review: false
+            }))
+        );
+        assert_eq!(parse("/check last", &agents), Ok(Cmd::Check(CheckCmd::Last)));
+        assert!(parse("/check auto maybe", &agents).is_err());
     }
 }

@@ -1348,6 +1348,21 @@ struct App {
     release: Option<crate::updates::Release>,
     /// Background `/status` / `/doctor` probe so subscription/environment checks never block the UI thread.
     doctor_job: Option<std::thread::JoinHandle<String>>,
+    /// Background post-turn verification gate so local checks and cross-vendor review never block the UI thread.
+    #[allow(clippy::type_complexity)]
+    verify_job: Option<(
+        usize,
+        usize,
+        Agent,
+        std::thread::JoinHandle<(
+            ringo_cli::verify_gate::VerificationGate,
+            ringo_cli::verify_gate::GateRecord,
+        )>,
+    )>,
+    /// Tracks `(retry_job_id, root_turn_id)` so the gate's retry turns share the original root turn's block cap.
+    verify_retry_root: Option<(usize, usize)>,
+    /// The gate's retry while it waits in the queue: its task (Ringo's words, not the owner's) and its root turn.
+    check_retry: Option<(String, usize)>,
     /// Plan reads under way, one thread an agent, each with whether its answer goes into the conversation (/usage)
     /// or only into `limits` (the side panel's gauges).
     plans: Vec<(Agent, bool, std::thread::JoinHandle<PlanRead>)>,
@@ -1379,6 +1394,8 @@ struct App {
     /// Ultra: the plan read a turn here started (the turn, the read), then its answer (see `reviewer`).
     quota: Option<(usize, std::thread::JoinHandle<Pick>)>,
     reviewer: Option<(usize, Pick)>,
+    /// Keypress-gated limit-hit handoff offer: (limited_agent, next_agent, task). Never auto-starts.
+    limit_offer: Option<(Agent, Agent, String)>,
 }
 
 /// What the bottom of the screen holds in one frame: the queued lines, the permission request, the input's rows
@@ -1522,6 +1539,9 @@ impl App {
             releasing: None,
             release: None,
             doctor_job: None,
+            verify_job: None,
+            verify_retry_root: None,
+            check_retry: None,
             plans: Vec::new(),
             listing: None,
             offered: Vec::new(),
@@ -1539,7 +1559,16 @@ impl App {
             task_turns: Default::default(),
             quota: None,
             reviewer: None,
+            limit_offer: None,
         }
+    }
+
+    fn exhausted_agents(&self) -> Vec<Agent> {
+        self.limits
+            .iter()
+            .filter(|(_, plan)| plan.windows.iter().any(|w| w.percent >= 100.0))
+            .map(|(agent, _)| *agent)
+            .collect()
     }
 
     /// What the shell opens with: only what this session needs said. An empty conversation shows where to start
@@ -2247,10 +2276,24 @@ impl App {
         };
         let revision = self.revision.as_deref() == Some(task.as_str());
         let auto_retry = self.auto_retry.as_deref() == Some(task.as_str());
-        if !revision && !auto_retry {
-            self.echo(&line); // the revision and auto-retry are Ringo's, said by after_end, not the owner's
+        let check_root = self
+            .check_retry
+            .as_ref()
+            .filter(|(retry, _)| *retry == task)
+            .map(|(_, root)| *root);
+        if !revision && !auto_retry && check_root.is_none() {
+            self.echo(&line); // the revision and the retries are Ringo's, said by after_end, not the owner's
         }
-        match self.turn(agent, &task) {
+        let before = self.s.jobs.len();
+        let started = self.turn(agent, &task);
+        if let Some(root) = check_root {
+            self.check_retry = None;
+            // the retry's own job carries the root turn's block count, so the cap holds across retries
+            if started.is_ok() && self.s.jobs.len() > before {
+                self.verify_retry_root = Some((self.s.jobs.len(), root));
+            }
+        }
+        match started {
             Ok(_) if revision => self.revision_id = Some(self.s.jobs.len()), // its handoff is the review shown above
             Ok(Some(text)) => self.say(text),
             Ok(None) => {}
@@ -2348,11 +2391,78 @@ impl App {
             self.queue.push_front((agent, task.clone(), task));
             return;
         }
+        if matches!(job.status, Status::Failed(_))
+            && job.limit.as_ref().is_some_and(|l| {
+                matches!(
+                    l.kind,
+                    ringo_cli::limits::LimitKind::Usage | ringo_cli::limits::LimitKind::Rate
+                )
+            })
+            && let Kind::Agent { agent, write: false } = job.kind
+            && job.asked_by.is_none()
+        {
+            let receipts = ringo_cli::receipt_routing::load_receipts(&self.s.state().join("checks"));
+            let exhausted = self.exhausted_agents();
+            let repo = self.s.repo.to_string_lossy().into_owned();
+            let task = job.title_full.clone();
+            if let Some((next, why)) = ringo_cli::receipt_routing::next_best_after_limit(
+                &receipts,
+                &self.agents,
+                agent,
+                &exhausted,
+                Some(&repo),
+            ) {
+                self.limit_offer = Some((agent, next, task));
+                self.say(format!(
+                    "  {} hit its limit. Hand this task to @{} ({why})? Send y to hand off, n (or any other message) to drop it.",
+                    agent.name(),
+                    next.name()
+                ));
+            }
+            return;
+        }
         let (Kind::Agent { agent, write: false }, Status::Done) = (&job.kind, &job.status) else {
             return;
         };
         let agent = *agent;
-        if job.tier != Tier::Ultra || job.changed.is_empty() || self.revision_id == Some(id) {
+        let is_ultra = job.tier == Tier::Ultra;
+        let changed = job.changed.clone();
+        let asked_by_none = job.asked_by.is_none();
+        let changed_any = !changed.is_empty();
+        if self.s.verify_gate.enabled && !changed.is_empty() && asked_by_none {
+            let root_turn_id = match self.verify_retry_root.take() {
+                Some((retry_id, root)) if retry_id == id => root,
+                _ => id,
+            };
+            if let Some((running, ..)) = &self.verify_job {
+                self.say(format!(
+                    "  check: #{id} not checked: the check of #{running} still runs"
+                ));
+            } else {
+                let mut gate = self.s.verify_gate.clone();
+                let repo = self.s.repo.clone();
+                let (author_model, author_cost_usd) = (job.model.clone(), job.cost_usd);
+                self.s.jobs[id - 1].activity = "check: running ringo check...".into();
+                let handle = std::thread::spawn(move || {
+                    let rec = gate.evaluate(
+                        ringo_cli::verify_gate::GateRequest {
+                            root_turn_id,
+                            author: agent,
+                            author_model,
+                            author_cost_usd,
+                            repo: &repo,
+                            files_changed: &changed,
+                            // Ultra reviews this turn itself, so the gate runs the checks alone
+                            review_allowed: !is_ultra,
+                        },
+                        ringo_cli::verify_gate::run_ringo_check,
+                    );
+                    (gate, rec)
+                });
+                self.verify_job = Some((id, root_turn_id, agent, handle));
+            }
+        }
+        if !is_ultra || !changed_any || self.revision_id == Some(id) {
             return;
         }
         if let Some((review, ..)) = self.checking {
@@ -3009,6 +3119,41 @@ impl App {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Background post-turn verification gate completion; sends bounded retry feedback when `Blocked`.
+    fn verify_done(&mut self) -> bool {
+        if !self.verify_job.as_ref().is_some_and(|(_, _, _, h)| h.is_finished()) {
+            return false;
+        }
+        let Some((job_id, root_turn_id, author, handle)) = self.verify_job.take() else {
+            return false;
+        };
+        match handle.join() {
+            Ok((gate_state, record)) => {
+                self.s.verify_gate.merge_from(gate_state);
+                let line = record.last_line();
+                if let Some(job) = self.s.jobs.get_mut(job_id.saturating_sub(1)) {
+                    job.activity = line.clone();
+                }
+                self.say(format!("  {line}"));
+                if record.verdict == ringo_cli::verify_gate::GateVerdict::Blocked {
+                    // Ringo's own turn, queued like a review's revision: never steered into a running turn (its job
+                    // would carry no root), never echoed or recorded as the owner's words, and its own job keeps the
+                    // root turn's block count (`dispatch`)
+                    let prompt = record.retry_prompt();
+                    self.check_retry = Some((prompt.clone(), root_turn_id));
+                    self.queue.push_front((author, prompt.clone(), prompt));
+                }
+                true
+            }
+            Err(payload) => {
+                let msg = panic_message(payload.as_ref());
+                self.record_failure("check", format!("background verification gate panicked: {msg}"));
+                self.say(format!("  verification gate failed unexpectedly: {msg}"));
+                true
+            }
         }
     }
 
@@ -3740,6 +3885,14 @@ impl App {
         self.turn_with_model(agent, None, task)
     }
 
+    /// Whether `task` is Ringo's own words (a review's revision, a fresh retry, the verification gate's retry), which
+    /// never reach the owner-rules ledger.
+    fn ringos_own(&self, task: &str) -> bool {
+        self.revision.as_deref() == Some(task)
+            || self.auto_retry.as_deref() == Some(task)
+            || self.check_retry.as_ref().is_some_and(|(retry, _)| retry == task)
+    }
+
     /// `model`: the explicit model of the turn's assignment, or None for the shell's ordinary /model precedence.
     fn turn_with_model(&mut self, agent: Agent, model: Option<&str>, task: &str) -> Result<Option<String>, String> {
         // checked again here: a queued /compact can come up after /clear took its conversation away
@@ -3749,7 +3902,7 @@ impl App {
         // Only the owner's own words reach the owner-rules ledger: never what `{#N}` inlines (another job's reply and
         // patch), only the owner's part of a text Ringo built around it, and nothing for Ringo's own turns (a review's
         // revision; the retry of a turn whose words the ledger already has).
-        let ringos_own = self.revision.as_deref() == Some(task) || self.auto_retry.as_deref() == Some(task);
+        let ringos_own = self.ringos_own(task);
         let words = self.owner_part.remove(task).unwrap_or_else(|| task.to_string());
         let expanded = self.s.expand(task)?;
         // whom this turn may ask in the middle of its work: the agents set up here
@@ -3763,6 +3916,7 @@ impl App {
             && self.s.undoable()
             && task != "/compact"
             && self.revision.as_deref() != Some(task)
+            && !self.check_retry.as_ref().is_some_and(|(retry, _)| retry == task)
         {
             let set_up: Vec<(Agent, PathBuf)> = self
                 .agents
@@ -3915,6 +4069,29 @@ impl App {
 
     /// One line from the input: a command, or a message for an agent.
     fn send(&mut self, line: &str) {
+        // A limit offer is answered by a whole line of `y` or `n`, so a message that merely starts with y or n
+        // ("yes, and also...") is never taken as the answer. Any other line drops the offer and runs as usual.
+        if let Some((from, to, task)) = self.limit_offer.take() {
+            match line.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => {
+                    self.echo(line);
+                    match self.s.handoff_to(from, to) {
+                        Ok(msg) => self.say(format!("  {msg}")),
+                        Err(err) => return self.say(format!("  handoff failed: {err}")),
+                    }
+                    match self.talk(to, task.clone(), task) {
+                        Ok(_) => self.main = to,
+                        Err(err) => self.say(format!("  {err}")),
+                    }
+                    return;
+                }
+                "n" | "no" => {
+                    self.echo(line);
+                    return self.say("  limit handoff dismissed.");
+                }
+                _ => {}
+            }
+        }
         let cmd = parse(line, &self.agents.clone());
         if !self.waits(&cmd) {
             self.echo(line); // a queued line shows when it starts
@@ -3932,6 +4109,22 @@ impl App {
         Ok(match cmd {
             Cmd::Talk(text) if self.talking.is_some() => Some(self.join_talk(text)),
             Cmd::Talk(text) => return self.talk(self.main, text, line.to_string()),
+            Cmd::AutoRoute(text) => {
+                let receipts = ringo_cli::receipt_routing::load_receipts(&self.s.state().join("checks"));
+                let exhausted = self.exhausted_agents();
+                let repo = self.s.repo.to_string_lossy().into_owned();
+                let kind = ringo_cli::receipt_routing::infer_prompt_task_kind(&text);
+                let decision = ringo_cli::receipt_routing::choose_auto_agent(
+                    &receipts,
+                    &self.agents,
+                    &exhausted,
+                    self.main,
+                    Some(&repo),
+                    kind,
+                );
+                self.say(format!("  {}", decision.reason));
+                return self.talk(decision.agent, text, line.to_string());
+            }
             Cmd::Discuss(agents, topic) => return self.discuss(agents, topic),
             Cmd::Attach(source) => {
                 let marker = if source.is_empty() || source == "clipboard" {
@@ -4103,6 +4296,15 @@ impl App {
             )),
             Cmd::Tier(Some(tier)) => Some(self.set_tier(tier)),
             Cmd::Usage => self.usage(),
+            Cmd::Stats => {
+                let receipts = ringo_cli::receipt_routing::load_receipts(&self.s.state().join("checks"));
+                let repo = self.s.repo.to_string_lossy().into_owned();
+                Some(ringo_cli::receipt_routing::format_stats(
+                    &receipts,
+                    Some(&repo),
+                    ringo_cli::receipt_routing::MIN_RECEIPTS_FOR_STATS,
+                ))
+            }
             Cmd::Workflow(None) => {
                 let found = crate::workflows::discover(&self.s.repo, &self.s.home);
                 Some(crate::workflows::format_list(&found))
@@ -4323,6 +4525,16 @@ impl App {
                     .flatten()
                     .reduce(|a, b| format!("{a}\n{b}"))
             }
+            Cmd::Check(check_cmd) => match check_cmd {
+                commands::CheckCmd::Status => Some(self.s.verify_gate.status_line(&self.s.repo)),
+                commands::CheckCmd::Auto { on, review } => {
+                    match self.s.verify_gate.set_mode(&self.s.repo, on, review) {
+                        Ok(()) => Some(self.s.verify_gate.status_line(&self.s.repo)),
+                        Err(e) => Some(format!("  could not save auto-check setting: {e}")),
+                    }
+                }
+                commands::CheckCmd::Last => Some(self.s.verify_gate.last_report()),
+            },
             Cmd::Doctor => {
                 if self.doctor_job.is_some() {
                     return Ok(Some(
@@ -4330,8 +4542,9 @@ impl App {
                     ));
                 }
                 let (agents, repo, git) = (self.agents.clone(), self.s.repo.clone(), self.s.git);
+                let unknown_events = self.s.trace.unknown_event_summary();
                 self.doctor_job = Some(std::thread::spawn(move || {
-                    crate::doctor::shell_report(&agents, &repo, git)
+                    crate::doctor::shell_report(&agents, &repo, git, &unknown_events)
                 }));
                 Some("  checking subscriptions, billing hygiene, and environment...".into())
             }
@@ -6362,6 +6575,7 @@ pub fn run(start: Start) -> ExitCode {
             || !app.plans.is_empty()
             || app.listing.is_some()
             || app.doctor_job.is_some()
+            || app.verify_job.is_some()
             || app.releasing.is_some()
             || app.quota.is_some()
             || updating;
@@ -6460,6 +6674,7 @@ pub fn run(start: Start) -> ExitCode {
         dirty |= app.release_done();
         dirty |= app.models_done();
         dirty |= app.doctor_done();
+        dirty |= app.verify_done();
         let asking = app.s.pending().map(|(_, p)| p.id.clone());
         if asking != app.asked.as_ref().map(|(id, _)| id.clone()) {
             app.asked = asking.map(|id| (id, Instant::now()));
@@ -7783,6 +7998,23 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             each(a);
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn a_limit_offer_waits_for_a_whole_y_line_and_any_other_line_drops_it() {
+        let mut a = app(&["claude", "codex"]);
+        let (claude, codex) = (Agent::from_name("claude").unwrap(), Agent::from_name("codex").unwrap());
+        a.limit_offer = Some((claude, codex, "fix the parser".into()));
+        a.send("n");
+        assert!(a.limit_offer.is_none());
+        assert!(a.s.jobs.is_empty(), "dismissing starts nothing");
+        assert_eq!(a.main, claude);
+        // A line that is not just y or n (here a command) drops the offer and runs as itself: nothing is handed off.
+        a.limit_offer = Some((claude, codex, "fix the parser".into()));
+        a.send("/stats");
+        assert!(a.limit_offer.is_none());
+        assert!(a.s.jobs.is_empty());
+        assert_eq!(a.main, claude);
     }
 
     /// A line typed while a turn works that the turn ends before taking in comes back expanded and goes as its own
@@ -10469,7 +10701,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         );
         assert_eq!(
             to("@"),
-            ["@claude ", "@claude! ", "@grok! ", "@all "],
+            ["@claude ", "@claude! ", "@grok! ", "@auto ", "@all "],
             "grok works only in its own copy"
         );
         assert_eq!(to("fix it @cl"), ["@claude ", "@claude! "]);
@@ -11064,6 +11296,104 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
 
     #[cfg(unix)]
     #[test]
+    fn a_blocked_check_queues_ringos_own_retry_which_keeps_the_root_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ringo-gate-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (repo, state, bin) = (dir.join("repo"), dir.join("state"), dir.join("bin"));
+        for d in [&repo, &state, &bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let fake_claude = bin.join("claude");
+        std::fs::write(
+            &fake_claude,
+            "#!/bin/sh\nhead -n 1 > /dev/null\n\
+             echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\",\"apiKeySource\":\"none\"}'\n\
+             echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\",\"total_cost_usd\":0.02}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = Agent::from_name("claude").unwrap();
+        let mut a = App::new(
+            Session::with_state(&repo, &state).unwrap(),
+            vec![claude],
+            "repo".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
+        a.s.programs.insert(claude, fake_claude);
+        let settle = |a: &mut App, jobs: usize| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while a.s.jobs.len() < jobs || a.s.running() > 0 {
+                assert!(Instant::now() < deadline, "turn did not finish");
+                a.s.pump();
+                a.feed();
+                a.dispatch();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        assert_eq!(
+            a.talk(claude, "fix the parser".into(), "fix the parser".into()),
+            Ok(None)
+        );
+        settle(&mut a, 1);
+        assert_eq!(
+            a.s.jobs[0].cost_usd,
+            Some(0.02),
+            "Claude's reported cost goes to the receipt"
+        );
+
+        // the gate found a failing check on turn #1
+        let mut gate = ringo_cli::verify_gate::VerificationGate::default();
+        (gate.enabled, gate.custom_command) = (true, Some("cargo test".into()));
+        let changed = vec!["src/parse.rs".to_string()];
+        let handle = std::thread::spawn(move || {
+            let rec = gate.evaluate(
+                ringo_cli::verify_gate::GateRequest {
+                    root_turn_id: 1,
+                    author: claude,
+                    author_model: None,
+                    author_cost_usd: Some(0.02),
+                    repo: Path::new("/r"),
+                    files_changed: &changed,
+                    review_allowed: true,
+                },
+                |_| {
+                    Ok(
+                        serde_json::json!({"verdict": "not_done", "reason": "check failed: test",
+                        "checks": [{"run": "cargo test", "exit_code": 101, "passed": false,
+                                    "output_tail": "test parse ... FAILED"}]}),
+                    )
+                },
+            );
+            (gate, rec)
+        });
+        while !handle.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        a.verify_job = Some((1, 1, claude, handle));
+        assert!(a.verify_done());
+        let (retry, root) = a.check_retry.clone().expect("the retry waits in the queue");
+        assert_eq!(root, 1);
+        assert!(retry.contains("test parse ... FAILED"), "{retry}");
+        assert!(a.ringos_own(&retry), "the retry is Ringo's words, not the owner's");
+        assert_eq!(
+            a.queue.front().map(|(ag, t, _)| (*ag, t.clone())),
+            Some((claude, retry.clone()))
+        );
+
+        // it runs as its own turn, which carries turn #1's block count
+        a.dispatch();
+        assert_eq!(a.s.jobs.len(), 2);
+        assert_eq!(a.verify_retry_root, Some((2, 1)));
+        assert!(a.check_retry.is_none());
+        assert!(!a.ringos_own("fix the parser"));
+        settle(&mut a, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn auto_retry_fresh_opt_out_skips_replaying_failed_turn() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("ringo-retry-optout-{}", std::process::id()));
@@ -11363,6 +11693,8 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             steps_failed: 0,
             tokens: 4_200,
             compacted_by_provider: false,
+            unknown_events: 0,
+            first_unknown_event: None,
         };
         let sdir = s.dir.clone();
         s.trace.record_turn(trace_turn.clone(), &sdir).unwrap();

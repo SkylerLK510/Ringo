@@ -511,7 +511,7 @@ class Helper(unittest.TestCase):
         code, out, proc = helper('check', '--repo', str(self.repo), '--test', 'true', '--backend', str(self.model),
                                  env=self.env)
         self.assertEqual(code, 0, proc.stdout + proc.stderr)
-        self.assertEqual((out['kind'], out['verdict'], out['schema']), ('check', 'done', 'ringo.check/1'))
+        self.assertEqual((out['kind'], out['verdict'], out['schema']), ('check', 'done', 'ringo.check/2'))
         code, again, _ = helper('last', '--kind', 'check', env=self.env)
         self.assertEqual((code, again['run']), (0, out['run']))
         code, refused, _ = helper('check', '--repo', str(self.repo), '--', '--folder', '/tmp/x', env=self.env)
