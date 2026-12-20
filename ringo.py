@@ -104,6 +104,9 @@ def main(argv=None):
     if argv[:1] == ['check']:
         import check
         return check.main(argv[1:])
+    if argv[:1] == ['report']:
+        import report
+        return report.main(argv[1:])
     import releases
     if argv[:1] == ['release']:
         return releases.main(argv[1:])
