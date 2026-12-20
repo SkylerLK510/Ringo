@@ -58,13 +58,12 @@ pub fn extract_digest(diff: &str) -> InterfaceDigest {
             continue;
         };
         if let Some(rest) = line.strip_prefix('+') {
-            if let Some(sig) = public_signature(&file.path, rest) {
-                file.added.push(sig);
-            }
-        } else if let Some(rest) = line.strip_prefix('-')
-            && let Some(sig) = public_signature(&file.path, rest)
-        {
-            file.removed.push(sig);
+            declaration(&file.path, &mut file.added, rest);
+        } else if let Some(rest) = line.strip_prefix('-') {
+            declaration(&file.path, &mut file.removed, rest);
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            declaration(&file.path, &mut file.added, rest);
+            declaration(&file.path, &mut file.removed, rest);
         }
     }
     if let Some(done) = current.take() {
@@ -84,11 +83,15 @@ pub fn extract_digest(diff: &str) -> InterfaceDigest {
 
     let mut text = String::new();
     for (i, symbol) in symbols.iter().enumerate() {
-        if i >= MAX_DIGEST_LINES {
-            break;
-        }
+        const MORE: &str = "[additional symbols omitted]";
         let line = render_symbol(symbol);
-        if text.len() + line.len() + 1 > MAX_DIGEST_BYTES {
+        if (i + 1 == MAX_DIGEST_LINES && i + 1 < symbols.len())
+            || text.len() + line.len() + 2 + MORE.len() > MAX_DIGEST_BYTES
+        {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(MORE);
             break;
         }
         if !text.is_empty() {
@@ -150,6 +153,34 @@ fn pair_symbols(file: &FileDiff) -> Vec<SymbolChange> {
     out
 }
 
+// Reconstruct wrapped parameter lists on each side of a hunk, including unchanged context.
+fn declaration(path: &str, side: &mut Vec<String>, line: &str) {
+    if let Some(sig) = public_signature(path, line) {
+        side.push(sig);
+    } else if let Some(last) = side.last_mut()
+        && last.matches('(').count() > last.matches(')').count()
+    {
+        let part = strip_comment(line).trim();
+        if !part.is_empty() {
+            *last = truncate_sig(function_header(&format!("{last} {part}")));
+        }
+    }
+}
+
+// Object types in TypeScript parameters and return annotations are part of the interface.
+fn function_header(line: &str) -> &str {
+    let mut depth = 0usize;
+    for (i, c) in line.char_indices() {
+        match c {
+            '{' if depth == 0 && !line[..i].trim_end().ends_with([':', '|', '&', '=']) => return line[..i].trim_end(),
+            '(' | '{' | '[' | '<' => depth += 1,
+            ')' | '}' | ']' | '>' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    line
+}
+
 fn public_signature(path: &str, line: &str) -> Option<String> {
     let trimmed = strip_comment(line).trim();
     if trimmed.is_empty() {
@@ -179,7 +210,12 @@ fn public_signature(path: &str, line: &str) -> Option<String> {
     if !ok {
         return None;
     }
-    Some(truncate_sig(trimmed))
+    let signature = if trimmed.contains("fn ") || trimmed.contains("function ") {
+        function_header(trimmed)
+    } else {
+        trimmed
+    };
+    Some(truncate_sig(signature))
 }
 
 fn signature_name(sig: &str) -> String {
@@ -246,10 +282,11 @@ fn strip_comment(line: &str) -> &str {
     if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("/*") || trimmed.starts_with('*') {
         return "";
     }
-    if let Some(idx) = line.find("//") {
-        return &line[..idx];
-    }
-    line
+    ["//", "/*", "#"]
+        .iter()
+        .filter_map(|marker| line.find(marker))
+        .min()
+        .map_or(line, |i| &line[..i])
 }
 
 fn truncate_sig(sig: &str) -> String {
@@ -290,23 +327,6 @@ pub fn sanitize(input: &str) -> String {
             continue;
         }
         out.push(c);
-    }
-    cap_digest_text(&out)
-}
-
-fn cap_digest_text(text: &str) -> String {
-    let mut out = String::new();
-    for (i, line) in text.lines().enumerate() {
-        if i >= MAX_DIGEST_LINES * 4 {
-            break;
-        }
-        if out.len() + line.len() + 1 > MAX_DIGEST_BYTES * 4 {
-            break;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(line);
     }
     out
 }

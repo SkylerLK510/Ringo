@@ -125,10 +125,7 @@ pub fn plan_dispatch(graph: &HtnGraph) -> DispatchPlan {
     let mut rebase = Vec::new();
 
     for node in &graph.nodes {
-        if matches!(
-            node.state,
-            NodeState::Verified | NodeState::Failed | NodeState::Halted | NodeState::Running
-        ) {
+        if node.state != NodeState::Ready {
             continue;
         }
         if setup_pending && !node.setup {
@@ -142,7 +139,8 @@ pub fn plan_dispatch(graph: &HtnGraph) -> DispatchPlan {
         ready.push(node);
     }
 
-    let mut selected: Vec<&HtnNode> = Vec::new();
+    let mut selected: Vec<_> = graph.nodes.iter().filter(|n| n.state == NodeState::Running).collect();
+    let active = selected.len();
     for node in ready {
         if let Some(conflict) = selected.iter().find(|other| write_overlap(other, node)) {
             serialized.push(node.id.clone());
@@ -157,7 +155,7 @@ pub fn plan_dispatch(graph: &HtnGraph) -> DispatchPlan {
             serialized.push(node.id.clone());
             continue;
         }
-        if selected.len() >= graph.max_parallel_worktrees {
+        if selected.len() >= graph.max_parallel_worktrees.min(MAX_PARALLEL_CAP) {
             pending.push(node.id.clone());
             continue;
         }
@@ -165,7 +163,7 @@ pub fn plan_dispatch(graph: &HtnGraph) -> DispatchPlan {
     }
 
     DispatchPlan {
-        running: selected.iter().map(|n| n.id.clone()).collect(),
+        running: selected[active..].iter().map(|n| n.id.clone()).collect(),
         serialized,
         pending,
         rebase,
@@ -186,26 +184,15 @@ pub fn globs_overlap(a: &[String], b: &[String]) -> bool {
 }
 
 fn glob_pair_overlap(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    path_matches(a, b) || path_matches(b, a)
-}
-
-fn path_matches(glob: &str, path: &str) -> bool {
-    if glob == path {
-        return true;
-    }
-    if let Some(prefix) = glob.strip_suffix("/**") {
-        return path == prefix || path.starts_with(&format!("{prefix}/"));
-    }
-    if let Some(prefix) = glob.strip_suffix("/*") {
-        return path.starts_with(&format!("{prefix}/")) && !path[prefix.len() + 1..].contains('/');
-    }
-    if glob.ends_with('*') {
-        return path.starts_with(glob.trim_end_matches('*'));
-    }
-    path.starts_with(&format!("{glob}/"))
+    // Two wildcard sets may intersect even when neither pattern matches the other literally.
+    let wildcard = |s: &str| s.contains(['*', '?', '[']);
+    let prefix = |s: &str| s.find(['*', '?', '[']).unwrap_or(s.len());
+    let (left, right) = (&a[..prefix(a)], &b[..prefix(b)]);
+    (wildcard(a) && wildcard(b) && (left.starts_with(right) || right.starts_with(left)))
+        || crate::guardrails::path_matches(a, b)
+        || crate::guardrails::path_matches(b, a)
+        || a.starts_with(&format!("{b}/"))
+        || b.starts_with(&format!("{a}/"))
 }
 
 pub fn error_hash(output: &str) -> String {
@@ -229,7 +216,9 @@ impl StagnationDetector {
         }
         if self.consecutive >= 2 {
             self.pdr1_used = true;
-            let alternate = alternate_vendor(vendor);
+            let Some(alternate) = alternate_vendor(vendor) else {
+                return (StagnationAction::Halt, hash);
+            };
             return (StagnationAction::FreshContextPdr1 { vendor: alternate }, hash);
         }
         (StagnationAction::ContinueWarm, hash)
@@ -241,11 +230,11 @@ impl StagnationDetector {
     }
 }
 
-pub fn alternate_vendor(vendor: &str) -> String {
+pub fn alternate_vendor(vendor: &str) -> Option<String> {
     match vendor {
-        "claude" => "codex".into(),
-        "codex" => "claude".into(),
-        other => format!("alt-{other}"),
+        "claude" => Some("codex".into()),
+        "codex" => Some("claude".into()),
+        _ => None,
     }
 }
 
@@ -268,16 +257,14 @@ pub fn record_stagnation(
 }
 
 pub fn spillover_after_rate_limit(node: &HtnNode, capped: &BTreeSet<String>) -> Spillover {
-    let alt = alternate_vendor(&node.vendor);
-    if capped.contains(&node.vendor) && capped.contains(&alt) {
-        Spillover::Pause {
+    match alternate_vendor(&node.vendor).filter(|alt| !capped.contains(alt)) {
+        Some(vendor) => Spillover::Alternate {
+            vendor,
             worktree: node.worktree.clone(),
-        }
-    } else {
-        Spillover::Alternate {
-            vendor: alt,
+        },
+        None => Spillover::Pause {
             worktree: node.worktree.clone(),
-        }
+        },
     }
 }
 

@@ -195,7 +195,6 @@ impl StateLedger {
         self.concurrent_digests.clear();
         self.rollout_distillates.clear();
         self.next_turn = 0;
-        let _ = repair_truncated_tail(&self.path);
         let Ok(raw) = fs::read_to_string(&self.path) else {
             return;
         };
@@ -319,16 +318,26 @@ impl StateLedger {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing ledger directory"))?;
+        let _guard = crate::blackboard_lock::acquire_blackboard_lock(dir)?;
+        self.append_under_lock(ev)
+    }
+
+    fn append_under_lock(&mut self, ev: LedgerEvent) -> io::Result<()> {
         let line = serde_json::to_string(&ev).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let mut options = OpenOptions::new();
-        options.create(true).append(true);
+        options.create(true).read(true).append(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut f = options.open(&self.path)?;
-        writeln!(f, "{line}")?;
+        repair_truncated_tail(&mut f, &self.path)?;
+        f.write_all(format!("{line}\n").as_bytes())?;
         f.flush()?;
         f.sync_all()?;
         self.apply_event(ev);
@@ -338,9 +347,11 @@ impl StateLedger {
     /// Reloads under `blackboard.lock`, then appends one event so concurrent writers cannot lose a line.
     pub fn append_event_locked(&mut self, dir: &Path, ev: LedgerEvent) -> io::Result<()> {
         let _guard = crate::blackboard_lock::acquire_blackboard_lock(dir)?;
-        repair_truncated_tail(&self.path)?;
+        if self.path.parent() != Some(dir) {
+            return Err(io::Error::other("wrong ledger directory"));
+        }
         self.reload_from_disk();
-        self.append_event(ev)
+        self.append_under_lock(ev)
     }
 
     /// Guardrails G1 & G2: deterministic extraction of user constraints and AGM supersession
@@ -773,18 +784,36 @@ pub(crate) fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn repair_truncated_tail(path: &Path) -> io::Result<()> {
-    let Ok(raw) = fs::read(path) else {
-        return Ok(());
-    };
-    if raw.is_empty() || raw.ends_with(b"\n") {
+/// Only a writer holding blackboard.lock may repair an interrupted append.
+fn repair_truncated_tail(file: &mut fs::File, path: &Path) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    if file.metadata()?.len() == 0 {
         return Ok(());
     }
-    let keep = raw.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
-    let file = fs::OpenOptions::new().write(true).open(path)?;
-    file.set_len(keep as u64)?;
-    file.sync_all()?;
-    Ok(())
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+    file.rewind()?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
+    let start = raw.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    match serde_json::from_slice::<serde_json::Value>(&raw[start..]) {
+        Ok(_) => file.write_all(b"\n"),
+        Err(_) => {
+            // Preserve even non-UTF8 crash debris before repairing the append boundary.
+            let tail = &raw[start..];
+            let name = format!("ledger-tail-{:x}.json", Sha256::digest(tail));
+            let dir = path
+                .parent()
+                .ok_or_else(|| io::Error::other("missing ledger directory"))?;
+            crate::task::write_json_atomic(dir, &name, &serde_json::to_vec(tail)?)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            file.set_len(start as u64)
+        }
+    }
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {

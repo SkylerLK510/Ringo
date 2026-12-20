@@ -3,7 +3,20 @@
 use crate::blackboard_lock::{self, LockGuard};
 use crate::task::{MergeUndoReceipt, WorktreeRef};
 use crate::verify_gate::GateVerdict;
+use serde::{Deserialize, Serialize};
 use std::fs;
+
+#[derive(Default, Serialize, Deserialize)]
+struct Registry {
+    active: Vec<WorktreeRef>,
+    retired: Vec<WorktreeRef>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Recovery {
+    branch: String,
+    receipt: MergeUndoReceipt,
+}
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -22,7 +35,16 @@ pub struct WorktreeManager {
 impl WorktreeManager {
     pub fn new(repo: &Path, task_dir: &Path) -> Result<Self, String> {
         let repo = repo.canonicalize().map_err(|e| format!("{}: {e}", repo.display()))?;
-        fs::create_dir_all(task_dir.join("htn").join("worktrees")).map_err(|e| e.to_string())?;
+        for path in [
+            task_dir.to_path_buf(),
+            task_dir.join("htn"),
+            task_dir.join("htn/worktrees"),
+        ] {
+            if path.is_symlink() {
+                return Err("symlink in worktree root".into());
+            }
+            fs::create_dir_all(path).map_err(|e| e.to_string())?;
+        }
         Ok(Self {
             repo,
             task_dir: task_dir.to_path_buf(),
@@ -35,7 +57,11 @@ impl WorktreeManager {
 
     pub fn create(&self, node_id: &str) -> Result<WorktreeRef, String> {
         let _lock = self.lock()?;
-        let dest = self.worktrees_dir().join(node_id);
+        let dest = self.node_path(node_id)?;
+        let mut state = self.registry()?;
+        if state.active.iter().chain(&state.retired).any(|r| r.node_id == node_id) {
+            return Err("node already registered".into());
+        }
         if dest.exists() {
             return Err(format!("worktree {node_id} already exists"));
         }
@@ -47,7 +73,7 @@ impl WorktreeManager {
                 "add",
                 "--detach",
                 dest.to_str().ok_or("worktree path is not utf-8")?,
-                "HEAD",
+                &base,
             ],
         )?;
         let record = WorktreeRef {
@@ -55,23 +81,25 @@ impl WorktreeManager {
             path: dest,
             base_sha: base,
         };
-        self.write_state_unlocked(&record)?;
+        state.active.push(record.clone());
+        self.save("worktrees.json", &state)?;
         Ok(record)
     }
 
     pub fn owner_status_clean(&self) -> Result<bool, String> {
-        let out = git_stdout(&self.repo, &["status", "--porcelain"])?;
-        Ok(out.trim().is_empty())
+        clean(&self.repo)
     }
 
     /// A worktree that edits `.ringo/checks.json` without owner trust is blocked.
     pub fn check_tamper(&self, node_id: &str, trust_checks: bool) -> Result<WorktreeVerdict, String> {
-        let wt = self.worktrees_dir().join(node_id);
-        let current = wt.join(".ringo").join("checks.json");
-        let base = git_stdout(&self.repo, &["rev-parse", "HEAD"])?;
-        let original = git_bytes(&self.repo, &["show", &format!("{base}:.ringo/checks.json")]).unwrap_or_default();
-        let now = fs::read(&current).unwrap_or_default();
-        if now != original && !trust_checks {
+        let _lock = self.lock()?;
+        let record = self.active(node_id)?;
+        let changed = git_bytes(
+            &record.path,
+            &["diff", "--name-only", &record.base_sha, "--", ".ringo/checks.json"],
+        )?;
+        let added = git_bytes(&record.path, &["ls-files", "--others", "--", ".ringo/checks.json"])?;
+        if !trust_checks && (!changed.is_empty() || !added.is_empty()) {
             return Ok(WorktreeVerdict {
                 verdict: GateVerdict::Blocked,
                 reason: ".ringo/checks.json changed without --trust-checks".into(),
@@ -83,92 +111,129 @@ impl WorktreeManager {
         })
     }
 
+    /// Explicitly release a worker. Missing metadata alone never proves abandonment.
+    pub fn retire(&self, node_id: &str) -> Result<(), String> {
+        let _lock = self.lock()?;
+        let mut state = self.registry()?;
+        let index = state
+            .active
+            .iter()
+            .position(|r| r.node_id == node_id)
+            .ok_or("unknown node")?;
+        state.retired.push(state.active.remove(index));
+        self.save("worktrees.json", &state)
+    }
+
     pub fn prune_orphans(&self) -> Result<usize, String> {
-        let _lock = self.lock().ok();
-        let listed = git_stdout(&self.repo, &["worktree", "list", "--porcelain"])?;
+        let _lock = self.lock()?;
+        let mut state = self.registry()?;
         let mut removed = 0;
-        let mut current_path: Option<PathBuf> = None;
-        for line in listed.lines() {
-            if let Some(path) = line.strip_prefix("worktree ") {
-                current_path = Some(PathBuf::from(path));
-            }
-            if line.is_empty() {
-                current_path = None;
-            }
-            let Some(path) = current_path.as_ref() else {
-                continue;
-            };
-            let listed = path.canonicalize().unwrap_or_else(|_| path.clone());
-            if listed == self.repo {
+        for record in state.retired.clone() {
+            if self.validate(&record).is_err()
+                || !git_bytes(
+                    &record.path,
+                    &["status", "--porcelain", "--ignored", "--untracked-files=all"],
+                )?
+                .is_empty()
+                || git(&record.path, &["symbolic-ref", "-q", "HEAD"]).is_ok()
+            {
                 continue;
             }
-            let root = self
-                .worktrees_dir()
-                .canonicalize()
-                .unwrap_or_else(|_| self.worktrees_dir());
-            if listed.starts_with(&root) {
-                let _ = git(
-                    &self.repo,
-                    &["worktree", "remove", "--force", path.to_str().unwrap_or("")],
-                );
-                let _ = fs::remove_dir_all(path);
-                removed += 1;
-                current_path = None;
+            let head = git_stdout(&record.path, &["rev-parse", "HEAD"])?;
+            if git(&self.repo, &["merge-base", "--is-ancestor", &head, "HEAD"]).is_err() {
+                continue;
             }
-        }
-        let _ = git(&self.repo, &["worktree", "prune"]);
-        if self.worktrees_dir().is_dir() {
-            for entry in fs::read_dir(self.worktrees_dir()).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                let path = entry.path();
-                if path.is_dir() {
-                    let _ = git(
-                        &self.repo,
-                        &["worktree", "remove", "--force", path.to_str().unwrap_or("")],
-                    );
-                    let _ = fs::remove_dir_all(&path);
-                    removed += 1;
-                }
-            }
+            git(
+                &self.repo,
+                &["worktree", "remove", record.path.to_str().ok_or("invalid path")?],
+            )?;
+            state.retired.retain(|r| r.node_id != record.node_id);
+            self.save("worktrees.json", &state)?;
+            removed += 1;
         }
         Ok(removed)
     }
 
     pub fn commit_all(&self, node_id: &str, message: &str) -> Result<String, String> {
-        let wt = self.worktrees_dir().join(node_id);
+        let _lock = self.lock()?;
+        let wt = self.active(node_id)?.path;
         git(&wt, &["add", "-A"])?;
         git(&wt, &["commit", "-m", message, "--allow-empty"])?;
         git_stdout(&wt, &["rev-parse", "HEAD"])
     }
 
-    /// Merges verified worktrees onto a staging branch, then fast-forwards the owner checkout.
+    /// Build merge objects without checking out anything. Conflicts leave the owner untouched.
     pub fn merge_verified(&self, node_ids: &[&str]) -> Result<MergeUndoReceipt, String> {
         let _locks = blackboard_lock::acquire_ordered(&self.task_dir).map_err(|e| e.to_string())?;
-        let pre = git_stdout(&self.repo, &["rev-parse", "HEAD"])?;
-        let staging = format!("ringo-htn-staging-{}", std::process::id());
-        git(&self.repo, &["branch", "-f", &staging, "HEAD"])?;
-        git(&self.repo, &["checkout", "--detach", &staging])?;
-        for node_id in node_ids {
-            let sha = git_stdout(&self.worktrees_dir().join(node_id), &["rev-parse", "HEAD"])?;
-            git(
+        let (branch, pre) = self.owner()?;
+        if node_ids.is_empty() {
+            return Err("no nodes".into());
+        }
+        let mut tip = pre.clone();
+        for id in node_ids {
+            let record = self.active(id)?;
+            if record.base_sha != pre || !clean(&record.path)? {
+                return Err("stale or dirty worker".into());
+            }
+            let sha = git_stdout(&record.path, &["rev-parse", "HEAD"])?;
+            git(&self.repo, &["diff", "--quiet", &pre, &sha, "--", ".ringo/checks.json"])?;
+            git(&self.repo, &["merge-base", "--is-ancestor", &pre, &sha])?;
+            let tree = git_stdout(&self.repo, &["merge-tree", "--write-tree", &tip, &sha])?;
+            tip = git_stdout(
                 &self.repo,
-                &["merge", "--no-ff", "-m", &format!("merge {node_id}"), &sha],
+                &[
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    &tip,
+                    "-p",
+                    &sha,
+                    "-m",
+                    &format!("merge {id}"),
+                ],
             )?;
         }
-        let merge_commit = git_stdout(&self.repo, &["rev-parse", "HEAD"])?;
-        git(&self.repo, &["checkout", "-B", "main", &merge_commit])
-            .or_else(|_| git(&self.repo, &["checkout", "--detach", &merge_commit]))?;
-        Ok(MergeUndoReceipt {
+        if self.owner()? != (branch.clone(), pre.clone()) {
+            return Err("owner changed during merge".into());
+        }
+        let receipt = MergeUndoReceipt {
             pre_merge_head_sha: pre,
-            merge_commit_sha: merge_commit,
-        })
+            merge_commit_sha: tip,
+        };
+        self.save(
+            "merge.json",
+            &Recovery {
+                branch,
+                receipt: receipt.clone(),
+            },
+        )?;
+        git(
+            &self.repo,
+            &["merge", "--ff-only", "--no-overwrite-ignore", &receipt.merge_commit_sha],
+        )?;
+        Ok(receipt)
+    }
+
+    fn owner(&self) -> Result<(String, String), String> {
+        if !self.owner_status_clean()? {
+            return Err("owner has local changes".into());
+        }
+        Ok((
+            git_stdout(&self.repo, &["symbolic-ref", "HEAD"])?,
+            git_stdout(&self.repo, &["rev-parse", "HEAD"])?,
+        ))
     }
 
     pub fn undo_last_merge(&self, receipt: &MergeUndoReceipt) -> Result<(), String> {
         let _locks = blackboard_lock::acquire_ordered(&self.task_dir).map_err(|e| e.to_string())?;
-        git(&self.repo, &["reset", "--hard", &receipt.pre_merge_head_sha])?;
-        git(&self.repo, &["clean", "-fd"])?;
-        Ok(())
+        let path = self.task_dir.join("htn/merge.json");
+        let saved: Recovery =
+            serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        if saved.receipt != *receipt || self.owner()? != (saved.branch, receipt.merge_commit_sha.clone()) {
+            return Err("stale merge receipt".into());
+        }
+        git(&self.repo, &["reset", "--keep", &receipt.pre_merge_head_sha])?;
+        fs::remove_file(path).map_err(|e| e.to_string())
     }
 
     pub fn list_worktrees(&self) -> Result<String, String> {
@@ -179,16 +244,54 @@ impl WorktreeManager {
         blackboard_lock::acquire_worktree_lock(&self.task_dir).map_err(|e| e.to_string())
     }
 
-    fn write_state_unlocked(&self, record: &WorktreeRef) -> Result<(), String> {
-        let path = self.task_dir.join("htn").join("worktrees.json");
-        let mut rows: Vec<WorktreeRef> = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        rows.retain(|r| r.node_id != record.node_id);
-        rows.push(record.clone());
-        fs::write(&path, serde_json::to_vec_pretty(&rows).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    fn node_path(&self, id: &str) -> Result<PathBuf, String> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("invalid worker id".into());
+        }
+        Ok(self.worktrees_dir().join(id))
     }
+    fn validate(&self, record: &WorktreeRef) -> Result<(), String> {
+        if record.path != self.node_path(&record.node_id)?
+            || record.path.is_symlink()
+            || !record.path.join(".git").is_file()
+            || git_stdout(
+                &record.path,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )? != git_stdout(&self.repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+        {
+            return Err("worker outside registered repository".into());
+        }
+        Ok(())
+    }
+    fn active(&self, id: &str) -> Result<WorktreeRef, String> {
+        let record = self
+            .registry()?
+            .active
+            .into_iter()
+            .find(|r| r.node_id == id)
+            .ok_or("unknown worker")?;
+        self.validate(&record)?;
+        Ok(record)
+    }
+    fn registry(&self) -> Result<Registry, String> {
+        match fs::read(self.task_dir.join("htn/worktrees.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    fn save(&self, name: &str, value: &impl Serialize) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+        crate::task::write_json_atomic(&self.task_dir.join("htn"), name, &bytes).map_err(|e| e.to_string())
+    }
+}
+
+fn clean(repo: &Path) -> Result<bool, String> {
+    Ok(git_bytes(repo, &["status", "--porcelain", "--untracked-files=all"])?.is_empty())
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<(), String> {
