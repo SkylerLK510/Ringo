@@ -25,6 +25,7 @@ Interactive shell:
 
 Subscriptions, access & updates:
   ringo setup               connect, re-sign in, or remove coding agents (claude, codex, agy, grok)
+  ringo login openai        sign in with ChatGPT (OAuth PKCE) for the `openai-plan` review backend
   ringo connect             manage connected services (GitHub, Git, ClickUp...) and web access (yes/no)
   ringo env                 manage workspace targets for prompt context (--json, add, probe)
   ringo doctor | status     check connected subscriptions, billing hygiene, Python/git & limits (--json, --limits, --compliance)
@@ -54,6 +55,7 @@ Prompts and plans come from RINGO_HOME (default: the checkout ringo was built fr
 /// Known top-level subcommands, used for fuzzy "did you mean" suggestions on typos.
 const KNOWN_COMMANDS: &[&str] = &[
     "setup",
+    "login",
     "connect",
     "env",
     "workspace",
@@ -302,7 +304,7 @@ fn main() -> ExitCode {
         }
         Some("review" | "design" | "work") => pipeline(args),
         Some("tools") => tools(&args[1..]),
-        Some("research" | "release" | "check" | "report") => harness(args),
+        Some("research" | "release" | "check" | "login" | "report") => harness(args),
         // A word Ringo does not know is answered here, not by ringo.py's parser, which names a file the owner never
         // ran and lists two of the commands.
         Some(other) => {

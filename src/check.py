@@ -54,7 +54,7 @@ def vendor_of(backend):
     name = backend.split('@', 1)[0]
     if name == 'claude' or name.startswith('claude:'):
         return 'claude'
-    if name in ('codex', 'codex-chatgpt', 'codex-search') or name.startswith('codex:'):
+    if name in ('codex', 'codex-chatgpt', 'codex-search', 'openai-plan') or name.startswith(('codex:', 'openai-plan:')):
         return 'codex'
     if name.startswith('ollama:'):
         return 'local'
@@ -68,6 +68,8 @@ def program_of(backend):
         return 'claude'
     if name in ('codex', 'codex-chatgpt', 'codex-search'):
         return 'codex'
+    if name == 'openai-plan' or name.startswith('openai-plan:'):
+        return 'openai-plan'
     if name.startswith('ollama:'):
         return 'ollama'
     command = backend.split(':', 1)[1] if name.startswith(('claude:', 'codex:')) else backend
@@ -465,7 +467,17 @@ def main(argv=None):
             return blocked(why, 'install and sign in to claude or codex (`ringo setup`), pass --reviewer, '
                                 'or run the checks alone with --no-review', folder)
         program = program_of(reviewer)
-        if not program or not shutil.which(program):
+        if program == 'openai-plan':
+            import siwc
+            if not siwc.is_signed_in():
+                return blocked('the reviewer openai-plan is not signed in with ChatGPT',
+                               'run `ringo login openai` to sign in, or pass another --reviewer', folder)
+            if not siwc.is_signed_in(require_sharing=True):
+                return blocked('the reviewer openai-plan does not have ChatGPT subscription sharing granted',
+                               're-run `ringo login openai` and approve sharing, or pass another --reviewer', folder)
+            if ':' not in reviewer.split('@', 1)[0] and not siwc.default_model():
+                return blocked('the reviewer openai-plan has no model to use', siwc.NO_MODEL, folder)
+        elif not program or not shutil.which(program):
             return blocked(f'the reviewer {reviewer!r} needs {program!r}, which is not installed',
                            'install and sign in to it (`ringo setup`), or pass another --reviewer', folder)
 

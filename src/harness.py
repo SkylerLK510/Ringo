@@ -158,6 +158,10 @@ def backend(spec):
         extra = {'subscription_auth': False, 'tools': ['web_search'] if '--search' in argv else []}
     elif spec in backends.JUDGE_PRESETS:
         argv, style = split_command(backends.JUDGE_PRESETS[spec]), 'plain'
+    elif spec == 'openai-plan' or spec.startswith('openai-plan:'):
+        model = spec.split(':', 1)[1].strip() if ':' in spec else ''
+        argv, style = ['openai-plan', *(['--model', model] if model else [])], 'openai-plan'
+        extra = {'model': model or None, 'subscription_auth': True}
     elif spec.startswith('ollama:'):
         argv, style = (['ollama', 'run', spec[7:]] if spec[7:] else []), 'plain'
     else:
@@ -295,6 +299,8 @@ def surface(backend):
         return 'cli:claude'
     if base in ('codex', 'codex-chatgpt', 'codex-search') or backend.startswith('codex:'):
         return 'cli:codex'
+    if backend == 'openai-plan' or backend.startswith('openai-plan:'):
+        return 'api:openai-plan'
     if backend.startswith('ollama:'):
         return 'local:ollama'
     return 'plain'
@@ -305,6 +311,8 @@ def billing(backend):
     base = preset(backend)[0]
     if base in ('claude', 'codex-chatgpt', 'codex-search'):  # presets that strip API keys
         return 'subscription'
+    if backend == 'openai-plan' or backend.startswith('openai-plan:'):
+        return 'subscription_sharing'
     if backend.startswith('ollama:'):
         return 'local'
     return 'unknown'  # the `codex` preset keeps API keys if set; claude:/codex:/plain commands are the person's own
@@ -572,6 +580,10 @@ def call(backend, system, message, timeout_s, model=None, watch=None):
                 raise
             raise CallError(str(exc), usage, stdout) from None
         return codex_reply(output, backend['name'], tools)
+    if backend['style'] == 'openai-plan':
+        import siwc
+        return siwc.call_responses(system, message, model=backend.get('model') or siwc.default_model(),
+                                   timeout_s=timeout_s)
     if backend['style'] == 'plain':
         return backends.run_isolated(argv, f'{system}\n\n{message}', timeout_s, watch=watch), None
     with backends.private_tempdir(prefix='ringo-system-') as d:
@@ -1086,7 +1098,7 @@ def tool_access(name):
     installations. 'none' is about tools, not instructions: a CLI can still load instructions on its own, which is
     why Codex children also get a private CODEX_HOME and HOME (backends.run_isolated)."""
     name = preset(name)[0]  # a model or an effort chosen after '@' changes neither
-    if name in ('claude', 'codex-chatgpt') or name.startswith('ollama:'):
+    if name in ('claude', 'codex-chatgpt', 'openai-plan') or name.startswith(('ollama:', 'openai-plan:')):
         return 'none'
     return {'codex': 'disk', 'codex-search': 'web'}.get(name, 'unknown')
 
@@ -1217,6 +1229,7 @@ def run_plan(plan, material, backend_spec, run, call_fn=call, timeout_s=TIMEOUT_
                             **({'stopped': stopped} if stopped else {})},
                            raw=getattr(exc, 'raw', None) or getattr(exc, 'stdout', None))
                 if attempt == 2 or stopped == 'limit' or 'input_too_large' in str(exc) or \
+                        getattr(exc, 'fatal', False) or \
                         not isinstance(exc, (backends.JudgeError, ValueError, subprocess.TimeoutExpired)):
                     # a call stopped at its hard limit already had its whole window, and an input the provider refused
                     # as too large (Codex: input_too_large) fails the same way again: no retry

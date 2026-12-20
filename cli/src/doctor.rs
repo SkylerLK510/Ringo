@@ -318,6 +318,27 @@ fn runtime_commit(home: &Path) -> Option<String> {
     (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then(|| commit.to_string())
 }
 
+fn read_siwc_sharing_status(path: &Path) -> Option<bool> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > 262_144 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            return None;
+        }
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let has_token = val
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty());
+    has_token.then(|| val.get("sharing").and_then(|v| v.as_bool()).unwrap_or(false))
+}
+
 fn compatibility_line(check: &SubscriptionCheck) -> String {
     let tested = check.compatibility.tested_versions;
     let list = if tested.is_empty() {
@@ -814,6 +835,16 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
     }
 
     println!("\nConnected Subscriptions:");
+    let siwc_path = ringo_cli::state_root().join("siwc").join("tokens.json");
+    if let Some(sharing) = read_siwc_sharing_status(&siwc_path) {
+        if sharing {
+            let mark = t.paint(t.ok, "✓");
+            println!("  {mark} openai-plan  Sign in with ChatGPT (sharing: enabled)");
+        } else {
+            let mark = t.paint(t.warn, "!");
+            println!("  {mark} openai-plan  Sign in with ChatGPT (sharing: not granted — re-run `ringo login openai`)");
+        }
+    }
     if checks.is_empty() {
         println!(
             "  {} No agents configured yet. Run `ringo setup` to connect Claude Code or Codex.",
