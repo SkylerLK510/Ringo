@@ -1029,6 +1029,15 @@ class CompactDependencyTest(unittest.TestCase):
         self.assertIn('subtotal + tax_rate', rs_body)
         self.assertFalse(rs_cut)
 
+    def test_definition_span_ignores_brackets_in_triple_quoted_strings_and_array_types(self):
+        help_rows = ['HELP = """Usage (see docs', *[f'line {i} (x' for i in range(200)], '"""']
+        self.assertEqual(context._definition_span(help_rows, 1, True), ([1, 1], False))
+        self.assertEqual(context._strip_literals_and_comments("x = '''a(b''' + f(", True), 'x =  + f(')
+        rs_rows = ['pub fn new(', '    key: [u8; 32],', '    n: usize,', ') -> Self {', '    Self { key, n }', '}']
+        self.assertEqual(context._definition_span(rs_rows, 1, False), ([1, 6], False))
+        decl_rows = ['fn f(a: u8,', '   b: u8);', 'fn g() {}']
+        self.assertEqual(context._definition_span(decl_rows, 1, False), ([1, 2], False))
+
 
 if __name__ == '__main__':
     unittest.main()
