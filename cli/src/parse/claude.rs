@@ -305,6 +305,13 @@ impl Parser {
                         .map(|(_, _, text, _)| Note::Step(format!("{UNFINISHED}{text}"))),
                 );
                 notes.extend(claude_tokens(e));
+                if let Some(usd) = e
+                    .get("total_cost_usd")
+                    .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0)
+                {
+                    notes.push(Note::CostUsd(usd));
+                }
                 // the session model's window (Claude Code 2.1.339: claude-opus-5-5 reports 1,000,000), not a
                 // subagent model's that may sit beside it
                 if let Some(window) = e

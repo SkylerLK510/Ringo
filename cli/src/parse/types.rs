@@ -233,6 +233,9 @@ pub enum Note {
     /// The provider finished compacting the root conversation in place (Claude's `compact_boundary` with no parent
     /// tool use; Codex's completed `contextCompaction` item on this turn's own thread).
     Compacted,
+    /// What the turn cost in USD, as the agent's CLI reports it (Claude Code's `total_cost_usd`); agents on plan
+    /// credits report none.
+    CostUsd(f64),
 }
 
 /// A stretch of reasoning, as its agent shows it: how long it took, about how many tokens it spent (0: not told), and

@@ -1,31 +1,47 @@
 //! Ringo-owned post-turn verification gate ("done-by-default").
 //!
-//! Owned uniformly by Ringo's `Session` across all agents (Claude, Codex, `agy`, `@ollama`) rather
-//! than relying on vendor-specific Stop hooks. Off by default per project (`/check auto on|off`).
+//! After an agent's turn changes files, Ringo runs `ringo check` (src/check.py) on the change, off the UI thread,
+//! the same way for every agent (Claude, Codex, `agy`, `@ollama`, custom agents) rather than relying on
+//! vendor-specific Stop hooks. `ringo check` runs the project's checks, writes a receipt, and decides the verdict in
+//! code; the gate turns that verdict into what happens next. Off by default per project (`/check auto on|review|off`).
 //!
 //! Invariants:
-//! 1. Project checks run first off the UI thread with zero model calls and process-group timeout kills.
-//! 2. At most one cross-vendor review runs on a passing turn (1 model call max).
-//! 3. At most two blocks per root `turn_id` (carried across auto-retry turns); the second block
-//!    transitions to `NeedsAttention` so an agent can never loop indefinitely.
-//! 4. When no project check is configured or its tool is absent from `PATH`, the verdict is
-//!    `Unverified` rather than `Passed`.
+//! 1. `/check auto on` makes zero model calls (`--no-review`). The cross-vendor review is a separate, paid opt-in
+//!    (`/check auto review`), bounded by `--timeout` and `--max-cost`, and never runs on an Ultra turn, which Ringo
+//!    already reviews.
+//! 2. Only the change's own failures go back to the agent: a failed check (`not_done`) or review defects
+//!    (`needs_attention`). When Ringo cannot decide (`blocked`, a timeout, a crash), or nothing executed backs a
+//!    "done" (`unverified`), the owner hears it and the agent is not told to fix anything.
+//! 3. At most two blocks per root turn, carried across the retry turns; the second block becomes `NeedsAttention`, so
+//!    an agent can never loop.
+//! 4. When no project check is configured or detected, the verdict is `Unverified`, never `Passed`.
 
 use crate::Agent;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_BLOCKS_PER_ROOT: u32 = 2;
-pub const MAX_REVIEWS_PER_ROOT: u32 = 1;
-const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_CHECK_OUTPUT_BYTES: usize = 128 * 1024;
+/// `ringo check`'s own limit for one check it is given with `--test` (check.py `CHECK_TIMEOUT_S`).
+const CHECK_TIMEOUT: Duration = Duration::from_secs(900);
+/// The review's soft limit (`ringo check --timeout`) and the most it may spend (`--max-cost`), when it is opted in.
+pub const REVIEW_TIMEOUT_S: u64 = 300;
+pub const REVIEW_MAX_COST_USD: f64 = 0.50;
+/// Past the check's and the review's own limits: python's start, git snapshots, writing the receipt.
+const SLACK: Duration = Duration::from_secs(60);
+/// After `ringo check` exits, how long its output may take to close (a background child left holding the pipes).
+const PIPE_GRACE: Duration = Duration::from_secs(3);
+const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+/// How much of the failing output goes back to the agent.
+const FEEDBACK_CHARS: usize = 3_000;
 const MAX_CONFIG_BYTES: u64 = 65_536;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -55,97 +71,122 @@ impl GateVerdict {
 pub struct CheckAutoConfig {
     #[serde(default)]
     pub auto_check: bool,
+    /// Also have a model from another vendor review a change whose checks passed (paid: `/check auto review`).
+    #[serde(default)]
+    pub review: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckOutcome {
-    pub passed: bool,
-    pub exit_code: i32,
-    pub summary: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReviewOutcome {
-    pub passed: bool,
-    pub summary: String,
-}
-
+/// One finished turn to verify.
 #[derive(Clone, Debug)]
 pub struct GateRequest<'a> {
     pub root_turn_id: usize,
     pub author: Agent,
-    pub configured_agents: &'a [Agent],
+    /// The model the author said it ran, when it said (`RINGO_AUTHOR_MODEL` for the receipt).
+    pub author_model: Option<String>,
+    /// What the author's turn cost, as its CLI reported it (`RINGO_AUTHOR_COST_USD` for the receipt).
+    pub author_cost_usd: Option<f64>,
     pub repo: &'a Path,
     pub files_changed: &'a [String],
-    pub is_check_turn: bool,
+    /// False on a turn Ringo reviews anyway (Ultra): the gate then runs the checks alone.
+    pub review_allowed: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// How the gate runs `ringo check`: its arguments after `ringo.py`, extra environment, and the deadline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckInvocation {
+    pub repo: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GateRecord {
     pub root_turn_id: usize,
     pub agent: String,
     pub check_command: Option<String>,
     pub check_exit_code: Option<i32>,
+    /// `ringo check`'s reason for its verdict, or why the gate did not run it.
     pub check_summary: String,
+    /// What goes back to the agent when the change is blocked: the failing output or the review's findings.
+    #[serde(default)]
+    pub feedback: String,
     pub cross_vendor_reviewer: Option<String>,
     pub review_summary: Option<String>,
     pub review_model_calls: u32,
+    #[serde(default)]
+    pub review_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub receipt: Option<String>,
     pub block_count: u32,
     pub verdict: GateVerdict,
 }
 
 impl GateRecord {
-    /// Single-line verdict appended to the end of a turn's reply.
+    fn new(req: &GateRequest<'_>, block_count: u32, verdict: GateVerdict, summary: impl Into<String>) -> Self {
+        GateRecord {
+            root_turn_id: req.root_turn_id,
+            agent: req.author.name().to_string(),
+            check_command: None,
+            check_exit_code: None,
+            check_summary: summary.into(),
+            feedback: String::new(),
+            cross_vendor_reviewer: None,
+            review_summary: None,
+            review_model_calls: 0,
+            review_cost_usd: None,
+            receipt: None,
+            block_count,
+            verdict,
+        }
+    }
+
+    fn calls(&self) -> String {
+        let cost = self.review_cost_usd.map(|c| format!(", ${c:.2}")).unwrap_or_default();
+        match (&self.cross_vendor_reviewer, self.review_model_calls) {
+            (Some(rev), n) if n > 0 => {
+                format!("review by {rev}: {n} model call{}{cost}", if n == 1 { "" } else { "s" })
+            }
+            _ => "0 model calls".into(),
+        }
+    }
+
+    /// Single-line verdict shown after the turn.
     pub fn last_line(&self) -> String {
         match self.verdict {
-            GateVerdict::Passed => match &self.cross_vendor_reviewer {
-                Some(rev) if self.review_model_calls > 0 => format!(
-                    "check: passed (project checks ok · cross-vendor review by {rev}: {} model call)",
-                    self.review_model_calls
-                ),
-                _ => "check: passed (0 model calls)".into(),
-            },
+            GateVerdict::Passed => format!("check: passed — {} ({})", self.check_summary, self.calls()),
             GateVerdict::Blocked => format!(
-                "check: blocked ({}/{MAX_BLOCKS_PER_ROOT}) — {}",
+                "check: blocked ({}/{MAX_BLOCKS_PER_ROOT}) — {}; sent back to {} ({})",
                 self.block_count,
-                self.reason()
+                self.check_summary,
+                self.agent,
+                self.calls()
             ),
             GateVerdict::NeedsAttention => format!(
-                "check: needs_attention ({}/{MAX_BLOCKS_PER_ROOT} blocks) — {}",
-                self.block_count,
-                self.reason()
+                "check: needs_attention ({}/{MAX_BLOCKS_PER_ROOT} blocks) — {}; not retried again, /check last shows it",
+                self.block_count, self.check_summary
             ),
             GateVerdict::Unverified => format!("check: unverified — {}", self.check_summary),
             GateVerdict::Skipped => format!("check: skipped — {}", self.check_summary),
         }
     }
 
-    /// Concise feedback prompt sent back to the author agent when the gate returns `Blocked`.
+    /// The message sent back to the author agent when the gate returns `Blocked`.
     pub fn retry_prompt(&self) -> String {
-        if let Some(rev) = &self.cross_vendor_reviewer
-            && let Some(summary) = &self.review_summary
-            && !summary.is_empty()
-        {
-            return format!(
-                "Ringo's post-turn verification gate blocked this change ({}/{MAX_BLOCKS_PER_ROOT}) after cross-vendor review by {rev}: {summary}. Please fix the issue and re-verify.",
-                self.block_count
-            );
-        }
-        let cmd = self.check_command.as_deref().unwrap_or("project check");
-        let code = self.check_exit_code.map(|c| format!(" (exit {c})")).unwrap_or_default();
-        format!(
-            "Ringo's post-turn verification gate blocked this change ({}/{MAX_BLOCKS_PER_ROOT}): `{cmd}` failed{code}: {}. Please fix the failure and re-verify.",
-            self.block_count, self.check_summary
-        )
-    }
-
-    fn reason(&self) -> &str {
-        self.review_summary
+        let receipt = self
+            .receipt
             .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.check_summary)
+            .map(|r| format!("\n\nThe whole receipt (each check's full log is next to it): {r}"))
+            .unwrap_or_default();
+        format!(
+            "Ringo ran `ringo check` on your change and it is not done ({}/{MAX_BLOCKS_PER_ROOT}): {}.\n\n{}\n\n\
+             Fix it here in this folder and say what you changed. If a finding is wrong, say why and leave it.{receipt}",
+            self.block_count,
+            self.check_summary,
+            self.feedback.trim()
+        )
     }
 
     /// Multi-line summary for `/check last`.
@@ -158,8 +199,9 @@ impl GateRecord {
                 self.verdict.as_str()
             ),
             format!(
-                "    blocks: {}/{MAX_BLOCKS_PER_ROOT} · review model calls: {}",
-                self.block_count, self.review_model_calls
+                "    blocks: {}/{MAX_BLOCKS_PER_ROOT} · {}",
+                self.block_count,
+                self.calls()
             ),
         ];
         if let Some(cmd) = &self.check_command {
@@ -172,6 +214,9 @@ impl GateRecord {
             let detail = self.review_summary.as_deref().unwrap_or("ok");
             lines.push(format!("    review ({rev}): {detail}"));
         }
+        if let Some(receipt) = &self.receipt {
+            lines.push(format!("    receipt: {receipt}"));
+        }
         lines.join("\n")
     }
 }
@@ -179,9 +224,9 @@ impl GateRecord {
 #[derive(Clone, Debug, Default)]
 pub struct VerificationGate {
     pub enabled: bool,
+    pub review: bool,
     pub custom_command: Option<String>,
     blocks_by_root: HashMap<usize, u32>,
-    reviewed_roots: HashSet<usize>,
     pub last: Option<GateRecord>,
 }
 
@@ -283,15 +328,20 @@ where
     }
 }
 
-/// Selects a cross-vendor reviewer (different vendor/company than `author`), if one is configured.
-pub fn pick_cross_vendor_reviewer(author: Agent, configured: &[Agent]) -> Option<Agent> {
-    let author_company = author.spec().company.as_str();
-    configured
-        .iter()
-        .copied()
-        .find(|&candidate| candidate != author && candidate.spec().company != author_company)
+/// The author as `ringo check --author` takes it (check.py `VENDORS`); `unknown` for any other agent (`@ollama`,
+/// custom agents), which check.py still finds a reviewer from another vendor for.
+pub fn check_author(agent: Agent) -> &'static str {
+    match agent.name() {
+        "claude" => "claude",
+        "codex" => "codex",
+        "agy" => "agy",
+        "grok" => "grok",
+        _ => "unknown",
+    }
 }
 
+/// Credentials the checks must not inherit, and that must not quietly turn the review into metered API billing:
+/// the subscription CLIs keep their logins in their own config folders (`CLAUDE_CONFIG_DIR`, `CODEX_HOME` stay).
 fn is_sensitive_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     upper.ends_with("_API_KEY")
@@ -299,13 +349,7 @@ fn is_sensitive_env_key(key: &str) -> bool {
         || upper.ends_with("_SECRET")
         || upper.ends_with("_PASSWORD")
         || upper.ends_with("_COOKIE")
-        || upper.starts_with("OPENAI_")
-        || upper.starts_with("ANTHROPIC_")
-        || upper.starts_with("CLAUDE_")
-        || matches!(
-            upper.as_str(),
-            "AWS_SESSION_TOKEN" | "AWS_SECRET_ACCESS_KEY" | "GITHUB_TOKEN" | "GH_TOKEN"
-        )
+        || upper == "AWS_SECRET_ACCESS_KEY"
 }
 
 fn strip_ansi_and_controls(s: &str) -> String {
@@ -323,56 +367,92 @@ fn strip_ansi_and_controls(s: &str) -> String {
             }
             continue;
         }
-        if !c.is_control() || c == ' ' {
+        if !c.is_control() || c == ' ' || c == '\n' || c == '\t' {
             out.push(c);
         }
     }
     out
 }
 
-fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while let Ok(n) = reader.read(&mut chunk) {
-        if n == 0 {
-            break;
-        }
-        if buf.len() < cap {
-            let take = (cap - buf.len()).min(n);
-            buf.extend_from_slice(&chunk[..take]);
-        }
+/// The last `max` characters of `text`, cut at a line start when one is near.
+fn tail_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
     }
-    buf
+    let cut: String = text.chars().skip(count - max).collect();
+    match cut.find('\n') {
+        Some(i) if i < max / 4 => format!("…{}", &cut[i..]),
+        _ => format!("…{cut}"),
+    }
 }
 
+fn read_bounded<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if buf.len() < MAX_OUTPUT_BYTES {
+                let take = (MAX_OUTPUT_BYTES - buf.len()).min(n);
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+/// Kills the command and everything it started: its process group on Unix (it was started as a group leader), its
+/// process tree on Windows (`taskkill /T`), where killing the shell alone left the check running.
 fn kill_process_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let pid = child.id() as libc::pid_t;
         if pid > 0 {
-            // Child was spawned with process_group(0), so -pid signals the entire process group
-            // (including grandchildren holding stdout/stderr pipes open).
+            // SAFETY: plain signal to the process group this child leads (`process_group(0)` at spawn).
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
         }
     }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
 
-/// Executes a local project check command with zero model calls, stripped secrets, bounded output,
-/// and a 120s timeout that kills the entire process group on expiry.
-pub fn run_local_check(repo: &Path, command: &str) -> CheckOutcome {
-    run_local_check_with_timeout(repo, command, CHECK_TIMEOUT)
+/// What a bounded command left: its exit code (None when killed), stdout and stderr.
+#[derive(Debug)]
+pub struct Bounded {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
 }
 
-fn run_local_check_with_timeout(repo: &Path, command: &str, timeout: Duration) -> CheckOutcome {
-    let shell = if cfg!(windows) { "cmd" } else { "sh" };
-    let flag = if cfg!(windows) { "/C" } else { "-c" };
-    let mut cmd = Command::new(shell);
-    cmd.args([flag, command])
-        .current_dir(repo)
+/// Runs `program args` in `cwd` with credentials removed and `env` added, bounded output, and `timeout`: on expiry the
+/// whole process tree is killed and the result is an error. A command that exits but leaves a background child
+/// holding its output open returns once `PIPE_GRACE` has passed (on Unix that child is killed with its group).
+pub fn run_bounded(
+    program: &std::ffi::OsStr,
+    args: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+) -> Result<Bounded, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -382,197 +462,153 @@ fn run_local_check_with_timeout(repo: &Path, command: &str, timeout: Duration) -
         cmd.process_group(0);
     }
     for (k, _) in std::env::vars_os() {
-        if let Some(s) = k.to_str()
-            && is_sensitive_env_key(s)
-        {
+        if k.to_str().is_some_and(is_sensitive_env_key) {
             cmd.env_remove(&k);
         }
     }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return CheckOutcome {
-                passed: false,
-                exit_code: -1,
-                summary: format!("could not start check: {e}"),
-            };
-        }
-    };
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|out| std::thread::spawn(move || drain_bounded(out, MAX_CHECK_OUTPUT_BYTES)));
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|err| std::thread::spawn(move || drain_bounded(err, MAX_CHECK_OUTPUT_BYTES)));
-
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("could not start {}: {e}", program.to_string_lossy()))?;
+    let out = child.stdout.take().map(read_bounded);
+    let err = child.stderr.take().map(read_bounded);
     let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    kill_process_tree(&mut child);
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() >= deadline => {
                 kill_process_tree(&mut child);
-                break None;
+                return Err(format!("timed out after {}s", timeout.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => {
+                kill_process_tree(&mut child);
+                return Err(format!("could not wait for it: {e}"));
             }
         }
     };
-
-    let stdout_bytes = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr_bytes = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    if timed_out {
-        return CheckOutcome {
-            passed: false,
-            exit_code: -1,
-            summary: format!("check timed out after {}s", timeout.as_secs()),
-        };
+    // A check's background child (a server it started, `sleep 30 &`) keeps the pipes open after the command exits.
+    // While any member of the group lives, the group's id cannot be reused, so this reaches only what it left.
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
     }
-    let Some(status) = status else {
-        return CheckOutcome {
-            passed: false,
-            exit_code: -1,
-            summary: "check process failed to complete".into(),
-        };
+    let collect = |rx: Option<mpsc::Receiver<Vec<u8>>>| {
+        rx.and_then(|rx| rx.recv_timeout(PIPE_GRACE).ok())
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
     };
-    let code = status.code().unwrap_or(-1);
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&stdout_bytes),
-        String::from_utf8_lossy(&stderr_bytes)
-    );
-    let tail = combined
-        .lines()
-        .rev()
-        .map(|l| strip_ansi_and_controls(l.trim()))
-        .find(|l| !l.is_empty())
-        .unwrap_or_else(|| if status.success() { "ok" } else { "failed" }.into());
-    CheckOutcome {
-        passed: status.success(),
-        exit_code: code,
-        summary: crate::parse::short(&tail, 120),
-    }
+    Ok(Bounded {
+        code: status.code(),
+        stdout: collect(out),
+        stderr: collect(err),
+    })
 }
 
-/// Runs a real cross-vendor review via `ringo check --reviewer <reviewer>` (1 model call max,
-/// bounded by `CHECK_TIMEOUT` and process-group kill).
-pub fn run_cross_vendor_review(repo: &Path, author: Agent, reviewer: Agent) -> ReviewOutcome {
+/// Runs `ringo check` as the gate invokes it and returns its receipt, or why there is none.
+pub fn run_ringo_check(inv: &CheckInvocation) -> Result<Value, String> {
     let script = crate::ringo_home().join("ringo.py");
     if !script.is_file() {
-        return ReviewOutcome {
-            passed: true,
-            summary: "cross-vendor review skipped (ringo.py not found)".into(),
-        };
+        return Err(format!(
+            "ringo check is not installed ({} is missing)",
+            script.display()
+        ));
     }
-    let mut cmd = Command::new(crate::python());
-    cmd.arg(&script)
-        .args([
-            "check",
-            "--repo",
-            &repo.to_string_lossy(),
-            "--author",
-            author.name(),
-            "--reviewer",
-            reviewer.name(),
-        ])
-        .current_dir(repo)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return ReviewOutcome {
-                passed: false,
-                summary: format!("could not start cross-vendor review: {e}"),
-            };
-        }
-    };
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|out| std::thread::spawn(move || drain_bounded(out, MAX_CHECK_OUTPUT_BYTES)));
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|err| std::thread::spawn(move || drain_bounded(err, MAX_CHECK_OUTPUT_BYTES)));
-    let deadline = Instant::now() + CHECK_TIMEOUT;
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    kill_process_tree(&mut child);
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                kill_process_tree(&mut child);
-                break None;
-            }
-        }
-    };
-    let stdout_bytes = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr_bytes = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    if timed_out {
-        return ReviewOutcome {
-            passed: false,
-            summary: format!("cross-vendor review timed out after {}s", CHECK_TIMEOUT.as_secs()),
-        };
-    }
-    let stdout_text = String::from_utf8_lossy(&stdout_bytes);
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout_text.trim()) {
-        let verdict = val.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
-        if verdict == "done" {
-            return ReviewOutcome {
-                passed: true,
-                summary: "cross-vendor review passed".into(),
-            };
-        }
-        let reason = val
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                val.get("review")
-                    .and_then(|r| r.get("findings"))
-                    .and_then(|f| f.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|item| item.get("summary").or_else(|| item.get("title")))
-                    .and_then(|v| v.as_str())
-            })
-            .unwrap_or("review reported findings");
-        return ReviewOutcome {
-            passed: false,
-            summary: crate::parse::short(&strip_ansi_and_controls(reason), 120),
-        };
-    }
-    let passed = status.is_some_and(|s| s.success());
-    let stderr_tail = String::from_utf8_lossy(&stderr_bytes)
+    let mut args = vec![script.to_string_lossy().into_owned()];
+    args.extend(inv.args.iter().cloned());
+    let ran = run_bounded(&crate::python(), &args, &inv.repo, &inv.env, inv.timeout)?;
+    ran.stdout
         .lines()
         .rev()
-        .map(|l| strip_ansi_and_controls(l.trim()))
-        .find(|l| !l.is_empty())
-        .unwrap_or_else(|| if passed { "ok" } else { "cross-vendor review failed" }.into());
-    ReviewOutcome {
-        passed,
-        summary: crate::parse::short(&stderr_tail, 120),
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .filter(|v| v.get("verdict").is_some())
+        .ok_or_else(|| {
+            let said = ran
+                .stderr
+                .lines()
+                .rev()
+                .map(|l| strip_ansi_and_controls(l.trim()))
+                .find(|l| !l.is_empty())
+                .unwrap_or_else(|| "no output".into());
+            format!(
+                "ringo check exited {} without a receipt: {}",
+                ran.code.map_or("on a signal".into(), |c| c.to_string()),
+                crate::parse::short(&said, 160)
+            )
+        })
+}
+
+/// The failing checks' commands, exit codes and output tails, for the agent.
+fn check_feedback(receipt: &Value) -> (String, Option<String>, Option<i32>) {
+    let failed: Vec<&Value> = receipt
+        .get("checks")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter(|c| c.get("passed") != Some(&Value::Bool(true)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let each = FEEDBACK_CHARS / failed.len().max(1);
+    let mut parts = Vec::new();
+    for check in &failed {
+        let run = check.get("run").and_then(Value::as_str).unwrap_or("?");
+        let how = if check.get("timed_out") == Some(&Value::Bool(true)) {
+            "timed out".to_string()
+        } else {
+            check
+                .get("exit_code")
+                .and_then(Value::as_i64)
+                .map_or("failed".into(), |c| format!("exited {c}"))
+        };
+        let tail = strip_ansi_and_controls(check.get("output_tail").and_then(Value::as_str).unwrap_or(""));
+        parts.push(format!(
+            "`{run}` {how}. The end of its output:\n```\n{}\n```",
+            tail_chars(tail.trim(), each)
+        ));
     }
+    let first = failed.first();
+    (
+        parts.join("\n\n"),
+        first.and_then(|c| c.get("run").and_then(Value::as_str).map(str::to_string)),
+        first
+            .and_then(|c| c.get("exit_code").and_then(Value::as_i64))
+            .map(|c| c as i32),
+    )
+}
+
+/// The review's findings, for the agent.
+fn review_feedback(receipt: &Value) -> String {
+    let findings = receipt
+        .pointer("/review/findings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut lines = vec!["The review found:".to_string()];
+    for f in findings.iter().take(10) {
+        let title = strip_ansi_and_controls(f.get("title").and_then(Value::as_str).unwrap_or("a defect"));
+        let at: Vec<&str> = f
+            .get("locations")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let at = if at.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", at.join(", "))
+        };
+        lines.push(format!("- {}{at}", crate::parse::short(title.trim(), 200)));
+    }
+    if findings.len() > 10 {
+        lines.push(format!("- and {} more", findings.len() - 10));
+    }
+    if let Some(result) = receipt.pointer("/review/result").and_then(Value::as_str) {
+        lines.push(format!("The whole review: {result}"));
+    }
+    lines.join("\n")
 }
 
 impl VerificationGate {
@@ -584,35 +620,49 @@ impl VerificationGate {
         let cfg = load_config_at(state_root, repo);
         Self {
             enabled: cfg.auto_check,
+            review: cfg.review,
             custom_command: cfg.command,
             blocks_by_root: HashMap::new(),
-            reviewed_roots: HashSet::new(),
             last: None,
         }
     }
 
-    pub fn set_enabled(&mut self, repo: &Path, enabled: bool) -> Result<(), String> {
-        self.set_enabled_at(&crate::state_root(), repo, enabled)
+    /// `/check auto on` (checks only), `/check auto review` (checks and a paid review), `/check auto off`.
+    pub fn set_mode(&mut self, repo: &Path, enabled: bool, review: bool) -> Result<(), String> {
+        self.set_mode_at(&crate::state_root(), repo, enabled, review)
     }
 
-    pub fn set_enabled_at(&mut self, state_root: &Path, repo: &Path, enabled: bool) -> Result<(), String> {
+    pub fn set_mode_at(&mut self, state_root: &Path, repo: &Path, enabled: bool, review: bool) -> Result<(), String> {
         self.enabled = enabled;
+        self.review = enabled && review;
         let cfg = CheckAutoConfig {
             auto_check: self.enabled,
+            review: self.review,
             command: self.custom_command.clone(),
         };
         save_config_at(state_root, repo, &cfg)
     }
 
     pub fn status_line(&self, repo: &Path) -> String {
-        let state = if self.enabled { "on" } else { "off" };
-        let cmd = self
-            .custom_command
-            .clone()
-            .or_else(|| detect_project_check(repo))
-            .unwrap_or_else(|| "none detected".into());
+        let state = match (self.enabled, self.review) {
+            (false, _) => "off".to_string(),
+            (true, false) => "on (checks only, 0 model calls)".to_string(),
+            (true, true) => format!(
+                "on with a cross-vendor review (paid: at most ${REVIEW_MAX_COST_USD:.2} and {REVIEW_TIMEOUT_S}s a review)"
+            ),
+        };
+        let cmd = if repo.join(".ringo/checks.json").is_file() {
+            ".ringo/checks.json".to_string()
+        } else {
+            self.custom_command
+                .clone()
+                .or_else(|| detect_project_check(repo))
+                .map(|c| format!("`{c}`"))
+                .unwrap_or_else(|| "none detected (add .ringo/checks.json)".into())
+        };
         format!(
-            "  auto-check is {state} for this project (check: `{cmd}`; max {MAX_BLOCKS_PER_ROOT} blocks/turn, max {MAX_REVIEWS_PER_ROOT} cross-vendor review)"
+            "  auto-check is {state} for this project. Checks: {cmd}; at most {MAX_BLOCKS_PER_ROOT} retries a turn. \
+             /check auto on|review|off"
         )
     }
 
@@ -623,155 +673,192 @@ impl VerificationGate {
         }
     }
 
-    /// Merges state produced by a background evaluation without clobbering `enabled` / `custom_command`.
+    /// Merges state produced by a background evaluation without clobbering the owner's settings.
     pub fn merge_from(&mut self, other: VerificationGate) {
         for (root, blocks) in other.blocks_by_root {
             let entry = self.blocks_by_root.entry(root).or_insert(0);
             *entry = (*entry).max(blocks);
         }
-        self.reviewed_roots.extend(other.reviewed_roots);
         if other.last.is_some() {
             self.last = other.last;
         }
     }
 
-    /// Evaluates the post-turn verification gate uniformly across all agents.
-    ///
-    /// Runs project checks first (0 model calls). When no project check is configured or its tool
-    /// is missing from `PATH`, returns `Unverified` (not `Passed`). Only when checks pass and a
-    /// distinct cross-vendor reviewer is configured (and not yet invoked for `root_turn_id`) does
-    /// `run_review` execute.
-    pub fn evaluate<FC, FR>(&mut self, req: GateRequest<'_>, run_check: FC, run_review: FR) -> GateRecord
-    where
-        FC: FnOnce(&Path, &str) -> CheckOutcome,
-        FR: FnOnce(Agent, &str) -> ReviewOutcome,
-    {
-        let agent = req.author.name().to_string();
-        if !self.enabled {
-            let rec = GateRecord {
-                root_turn_id: req.root_turn_id,
-                agent,
-                check_command: None,
-                check_exit_code: None,
-                check_summary: "auto-check is off".into(),
-                cross_vendor_reviewer: None,
-                review_summary: None,
-                review_model_calls: 0,
-                block_count: self.blocks_by_root.get(&req.root_turn_id).copied().unwrap_or(0),
-                verdict: GateVerdict::Skipped,
-            };
-            self.last = Some(rec.clone());
-            return rec;
+    /// How the gate would run `ringo check` for `req`, or None when there is nothing to run: no declared or
+    /// detected check, and no review.
+    pub fn invocation(&self, req: &GateRequest<'_>) -> Option<(CheckInvocation, Option<String>)> {
+        let declared = req.repo.join(".ringo/checks.json").is_file();
+        // The owner's command always; a detected one only when the project declares none of its own.
+        let test = self
+            .custom_command
+            .clone()
+            .or_else(|| (!declared).then(|| detect_project_check(req.repo)).flatten());
+        let review = self.review && req.review_allowed;
+        if !declared && test.is_none() && !review {
+            return None;
         }
-        if req.is_check_turn || req.files_changed.is_empty() {
-            let rec = GateRecord {
-                root_turn_id: req.root_turn_id,
-                agent,
-                check_command: None,
-                check_exit_code: None,
-                check_summary: if req.is_check_turn {
-                    "check turn does not recurse".into()
-                } else {
-                    "no files changed".into()
-                },
-                cross_vendor_reviewer: None,
-                review_summary: None,
-                review_model_calls: 0,
-                block_count: self.blocks_by_root.get(&req.root_turn_id).copied().unwrap_or(0),
-                verdict: GateVerdict::Skipped,
-            };
-            self.last = Some(rec.clone());
-            return rec;
+        let mut args: Vec<String> = vec![
+            "check".into(),
+            "--repo".into(),
+            req.repo.to_string_lossy().into_owned(),
+            "--author".into(),
+            check_author(req.author).into(),
+        ];
+        if let Some(test) = &test {
+            args.extend(["--test".into(), test.clone()]);
         }
+        let mut timeout = CHECK_TIMEOUT + SLACK;
+        if review {
+            args.extend([
+                "--timeout".into(),
+                REVIEW_TIMEOUT_S.to_string(),
+                "--max-cost".into(),
+                format!("{REVIEW_MAX_COST_USD}"),
+            ]);
+            timeout += Duration::from_secs(REVIEW_TIMEOUT_S);
+        } else {
+            args.push("--no-review".into());
+        }
+        let mut env = Vec::new();
+        if let Some(model) = &req.author_model {
+            env.push(("RINGO_AUTHOR_MODEL".to_string(), model.clone()));
+        }
+        if let Some(cost) = req.author_cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
+            env.push(("RINGO_AUTHOR_COST_USD".to_string(), format!("{cost:.6}")));
+        }
+        let shown = test.or_else(|| declared.then(|| ".ringo/checks.json".to_string()));
+        Some((
+            CheckInvocation {
+                repo: req.repo.to_path_buf(),
+                args,
+                env,
+                timeout,
+            },
+            shown,
+        ))
+    }
 
-        let check_cmd = self.custom_command.clone().or_else(|| detect_project_check(req.repo));
-
-        let Some(cmd) = check_cmd else {
-            let rec = GateRecord {
-                root_turn_id: req.root_turn_id,
-                agent,
-                check_command: None,
-                check_exit_code: None,
-                check_summary: "no project check configured or check tool not on PATH".into(),
-                cross_vendor_reviewer: None,
-                review_summary: None,
-                review_model_calls: 0,
-                block_count: self.blocks_by_root.get(&req.root_turn_id).copied().unwrap_or(0),
-                verdict: GateVerdict::Unverified,
-            };
-            self.last = Some(rec.clone());
-            return rec;
+    fn block(&mut self, root: usize) -> (u32, GateVerdict) {
+        let count = self.blocks_by_root.entry(root).or_insert(0);
+        *count = count.saturating_add(1);
+        let verdict = if *count >= MAX_BLOCKS_PER_ROOT {
+            GateVerdict::NeedsAttention
+        } else {
+            GateVerdict::Blocked
         };
+        (*count, verdict)
+    }
 
-        let outcome = run_check(req.repo, &cmd);
-        let (check_exit, check_summary, check_passed) = (Some(outcome.exit_code), outcome.summary, outcome.passed);
-
-        if !check_passed {
-            let count = self.blocks_by_root.entry(req.root_turn_id).or_insert(0);
-            *count = count.saturating_add(1);
-            let blocks = *count;
-            let verdict = if blocks >= MAX_BLOCKS_PER_ROOT {
-                GateVerdict::NeedsAttention
-            } else {
-                GateVerdict::Blocked
-            };
-            let rec = GateRecord {
-                root_turn_id: req.root_turn_id,
-                agent,
-                check_command: Some(cmd),
-                check_exit_code: check_exit,
-                check_summary,
-                cross_vendor_reviewer: None,
-                review_summary: None,
-                review_model_calls: 0,
-                block_count: blocks,
-                verdict,
-            };
-            self.last = Some(rec.clone());
-            return rec;
-        }
-
-        // Project checks passed with 0 model calls. Run at most 1 cross-vendor review per root turn.
-        let mut reviewer_name = None;
-        let mut review_summary = None;
-        let mut review_calls = 0u32;
-        let mut verdict = GateVerdict::Passed;
-        let mut blocks = self.blocks_by_root.get(&req.root_turn_id).copied().unwrap_or(0);
-
-        if !self.reviewed_roots.contains(&req.root_turn_id)
-            && let Some(reviewer) = pick_cross_vendor_reviewer(req.author, req.configured_agents)
-        {
-            self.reviewed_roots.insert(req.root_turn_id);
-            reviewer_name = Some(reviewer.name().to_string());
-            review_calls = 1;
-            let changed_list = req.files_changed.join(", ");
-            let rev = run_review(reviewer, &changed_list);
-            review_summary = Some(rev.summary);
-            if !rev.passed {
-                let count = self.blocks_by_root.entry(req.root_turn_id).or_insert(0);
-                *count = count.saturating_add(1);
-                blocks = *count;
-                verdict = if blocks >= MAX_BLOCKS_PER_ROOT {
-                    GateVerdict::NeedsAttention
-                } else {
-                    GateVerdict::Blocked
-                };
+    /// Evaluates the post-turn verification gate uniformly across all agents: runs `ringo check` (through
+    /// `run_check`, `run_ringo_check` outside tests) and maps its receipt to a gate verdict.
+    pub fn evaluate<F>(&mut self, req: GateRequest<'_>, run_check: F) -> GateRecord
+    where
+        F: FnOnce(&CheckInvocation) -> Result<Value, String>,
+    {
+        let blocks = self.blocks_by_root.get(&req.root_turn_id).copied().unwrap_or(0);
+        let rec = if !self.enabled {
+            GateRecord::new(&req, blocks, GateVerdict::Skipped, "auto-check is off")
+        } else if req.files_changed.is_empty() {
+            GateRecord::new(&req, blocks, GateVerdict::Skipped, "no files changed")
+        } else {
+            match self.invocation(&req) {
+                None => GateRecord::new(
+                    &req,
+                    blocks,
+                    GateVerdict::Unverified,
+                    "no project check found (add .ringo/checks.json), so nothing executed backs \"done\"",
+                ),
+                Some((inv, shown)) => {
+                    let mut rec = match run_check(&inv) {
+                        Ok(receipt) => self.read_receipt(&req, &receipt),
+                        Err(why) => GateRecord::new(
+                            &req,
+                            blocks,
+                            GateVerdict::Unverified,
+                            format!("the check did not finish: {why}"),
+                        ),
+                    };
+                    rec.check_command = shown;
+                    rec
+                }
             }
-        }
-
-        let rec = GateRecord {
-            root_turn_id: req.root_turn_id,
-            agent,
-            check_command: Some(cmd),
-            check_exit_code: check_exit,
-            check_summary,
-            cross_vendor_reviewer: reviewer_name,
-            review_summary,
-            review_model_calls: review_calls,
-            block_count: blocks,
-            verdict,
         };
         self.last = Some(rec.clone());
+        rec
+    }
+
+    fn read_receipt(&mut self, req: &GateRequest<'_>, receipt: &Value) -> GateRecord {
+        let blocks = self.blocks_by_root.get(&req.root_turn_id).copied().unwrap_or(0);
+        let reason = strip_ansi_and_controls(
+            receipt
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("no reason given"),
+        );
+        let reason = crate::parse::short(reason.trim(), 200);
+        let mut rec = match receipt.get("verdict").and_then(Value::as_str) {
+            Some("done") => GateRecord::new(req, blocks, GateVerdict::Passed, reason),
+            Some("not_done") => {
+                let (count, verdict) = self.block(req.root_turn_id);
+                let (feedback, _cmd, code) = check_feedback(receipt);
+                let mut rec = GateRecord::new(req, count, verdict, reason);
+                rec.feedback = feedback;
+                rec.check_exit_code = code;
+                rec
+            }
+            Some("needs_attention") => {
+                let (count, verdict) = self.block(req.root_turn_id);
+                let mut rec = GateRecord::new(req, count, verdict, reason);
+                rec.feedback = review_feedback(receipt);
+                rec
+            }
+            Some("unverified") => GateRecord::new(req, blocks, GateVerdict::Unverified, reason),
+            // Ringo could not decide (no reviewer, the review failed, the change edited its own checks): the owner's
+            // to sort out, never the agent's to "fix".
+            Some("blocked") => {
+                let fix = receipt
+                    .get("fix")
+                    .and_then(Value::as_str)
+                    .map(|f| format!(" ({})", crate::parse::short(f, 160)))
+                    .unwrap_or_default();
+                GateRecord::new(
+                    req,
+                    blocks,
+                    GateVerdict::Unverified,
+                    format!("ringo check could not decide: {reason}{fix}"),
+                )
+            }
+            other => GateRecord::new(
+                req,
+                blocks,
+                GateVerdict::Unverified,
+                format!("ringo check gave no verdict Ringo knows ({other:?})"),
+            ),
+        };
+        rec.receipt = receipt
+            .get("folder")
+            .and_then(Value::as_str)
+            .map(|f| Path::new(f).join("receipt.json").to_string_lossy().into_owned());
+        if let Some(review) = receipt
+            .get("review")
+            .filter(|r| r.get("status").and_then(Value::as_str) != Some("skipped"))
+        {
+            rec.cross_vendor_reviewer = receipt
+                .pointer("/reviewer/backend")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let found = review.get("findings").and_then(Value::as_array).map_or(0, Vec::len);
+            rec.review_summary = Some(match review.get("error").and_then(Value::as_str) {
+                Some(err) => format!("failed: {}", crate::parse::short(err, 160)),
+                None if found == 0 => "no defects found".into(),
+                None => format!("{found} finding{}", if found == 1 { "" } else { "s" }),
+            });
+        }
+        rec.review_model_calls = receipt
+            .pointer("/cost/model_calls")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
+        rec.review_cost_usd = receipt.pointer("/cost/cost_usd").and_then(Value::as_f64);
         rec
     }
 }
@@ -779,7 +866,8 @@ impl VerificationGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use serde_json::json;
+    use std::cell::RefCell;
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ringo-gate-{label}-{}", std::process::id()));
@@ -788,16 +876,54 @@ mod tests {
         dir
     }
 
+    fn agent(name: &str) -> Agent {
+        Agent::from_name(name).unwrap()
+    }
+
+    fn req<'a>(root: usize, author: Agent, repo: &'a Path, changed: &'a [String]) -> GateRequest<'a> {
+        GateRequest {
+            root_turn_id: root,
+            author,
+            author_model: None,
+            author_cost_usd: None,
+            repo,
+            files_changed: changed,
+            review_allowed: true,
+        }
+    }
+
+    fn gate(command: Option<&str>, review: bool) -> VerificationGate {
+        VerificationGate {
+            enabled: true,
+            review,
+            custom_command: command.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn not_done(tail: &str) -> Value {
+        json!({"verdict": "not_done", "reason": "check failed: test", "folder": "/s/checks/run1",
+               "checks": [{"name": "test", "run": "cargo test", "exit_code": 101, "timed_out": false,
+                           "passed": false, "output_tail": tail}],
+               "review": {"status": "skipped", "reason": "--no-review", "findings": []},
+               "cost": {"model_calls": 0, "cost_usd": null}})
+    }
+
     #[test]
-    fn off_by_default_and_persists_per_project_outside_repo() {
+    fn off_by_default_and_review_is_a_separate_setting_kept_outside_the_repo() {
         let state = temp_dir("state");
         let repo = temp_dir("repo");
         let mut gate = VerificationGate::load_at(&state, &repo);
-        assert!(!gate.enabled, "auto-check must be off by default");
+        assert!(!gate.enabled && !gate.review, "auto-check must be off by default");
 
-        gate.set_enabled_at(&state, &repo, true).unwrap();
+        gate.set_mode_at(&state, &repo, true, false).unwrap();
         let reloaded = VerificationGate::load_at(&state, &repo);
-        assert!(reloaded.enabled);
+        assert!(reloaded.enabled && !reloaded.review, "on means checks only");
+        gate.set_mode_at(&state, &repo, true, true).unwrap();
+        assert!(VerificationGate::load_at(&state, &repo).review);
+        gate.set_mode_at(&state, &repo, false, true).unwrap();
+        let off = VerificationGate::load_at(&state, &repo);
+        assert!(!off.enabled && !off.review, "off turns the review off too");
         // Repo itself stays untouched (no dotfiles written inside repo)
         assert_eq!(fs::read_dir(&repo).unwrap().count(), 0);
 
@@ -806,28 +932,13 @@ mod tests {
     }
 
     #[test]
-    fn no_project_check_returns_unverified_not_passed_and_skips_missing_tools() {
+    fn no_project_check_and_no_review_is_unverified_without_running_anything() {
         let repo = temp_dir("unverified");
-        let claude = Agent::from_name("claude").unwrap();
-        let codex = Agent::from_name("codex").unwrap();
-        let configured = [claude, codex];
-        let mut gate = VerificationGate {
-            enabled: true,
-            ..Default::default()
-        };
-        let changed = vec!["notes.txt".into()];
-        let rec = gate.evaluate(
-            GateRequest {
-                root_turn_id: 1,
-                author: claude,
-                configured_agents: &configured,
-                repo: &repo,
-                files_changed: &changed,
-                is_check_turn: false,
-            },
-            |_, _| panic!("check runner must not be called when no check is detected"),
-            |_, _| panic!("reviewer must not be called when unverified"),
-        );
+        let changed = vec!["notes.txt".to_string()];
+        let mut gate = gate(None, false);
+        let rec = gate.evaluate(req(1, agent("claude"), &repo, &changed), |_| {
+            panic!("ringo check must not run when there is nothing to run")
+        });
         assert_eq!(rec.verdict, GateVerdict::Unverified);
         assert!(rec.last_line().contains("unverified"));
 
@@ -838,7 +949,172 @@ mod tests {
             detect_project_check_with(&repo, |t| t == "pytest"),
             Some("pytest -q".into())
         );
+        let _ = fs::remove_dir_all(&repo);
+    }
 
+    #[test]
+    fn checks_only_by_default_and_the_review_is_bounded_when_opted_in() {
+        let repo = temp_dir("args");
+        let changed = vec!["src/lib.rs".to_string()];
+        let ollama = agent("ollama");
+        let mut r = req(3, ollama, &repo, &changed);
+        r.author_model = Some("qwen3-coder:7b".into());
+        r.author_cost_usd = Some(0.0125);
+
+        let (inv, shown) = gate(Some("make test"), false).invocation(&r).unwrap();
+        assert_eq!(shown.as_deref(), Some("make test"));
+        assert_eq!(
+            inv.args,
+            [
+                "check",
+                "--repo",
+                &repo.to_string_lossy(),
+                "--author",
+                "unknown",
+                "--test",
+                "make test",
+                "--no-review"
+            ]
+        );
+        assert!(inv.env.contains(&("RINGO_AUTHOR_COST_USD".into(), "0.012500".into())));
+        assert!(
+            inv.env
+                .contains(&("RINGO_AUTHOR_MODEL".into(), "qwen3-coder:7b".into()))
+        );
+
+        let (paid, _) = gate(Some("make test"), true).invocation(&r).unwrap();
+        assert!(!paid.args.contains(&"--no-review".to_string()));
+        let at = |flag: &str| {
+            paid.args
+                .iter()
+                .position(|a| a == flag)
+                .map(|i| paid.args[i + 1].clone())
+        };
+        assert_eq!(at("--timeout").as_deref(), Some("300"));
+        assert_eq!(at("--max-cost").as_deref(), Some("0.5"));
+        assert!(paid.timeout > inv.timeout, "the review's time is added to the deadline");
+
+        // an Ultra turn is reviewed by Ultra already: checks only
+        r.review_allowed = false;
+        let (ultra, _) = gate(Some("make test"), true).invocation(&r).unwrap();
+        assert!(ultra.args.contains(&"--no-review".to_string()));
+
+        // a project that declares its checks runs those, not a detected command
+        fs::write(repo.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::create_dir_all(repo.join(".ringo")).unwrap();
+        fs::write(repo.join(".ringo/checks.json"), r#"{"checks":[{"run":"true"}]}"#).unwrap();
+        let (declared, shown) = gate(None, false).invocation(&r).unwrap();
+        assert!(!declared.args.contains(&"--test".to_string()), "{:?}", declared.args);
+        assert_eq!(shown.as_deref(), Some(".ringo/checks.json"));
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_failed_check_sends_its_output_back_and_stops_after_two_blocks() {
+        let repo = temp_dir("blocks");
+        let changed = vec!["src/lib.rs".to_string()];
+        let mut gate = gate(Some("cargo test"), false);
+        let tail = "running 3 tests\ntest a ... ok\ntest b ... FAILED\n\nfailures:\n  left: 2\n right: 3\n";
+        let r1 = gate.evaluate(req(7, agent("claude"), &repo, &changed), |inv| {
+            assert!(inv.args.contains(&"--no-review".to_string()));
+            Ok(not_done(tail))
+        });
+        assert_eq!(r1.verdict, GateVerdict::Blocked);
+        assert_eq!(
+            (r1.block_count, r1.review_model_calls, r1.check_exit_code),
+            (1, 0, Some(101))
+        );
+        assert!(r1.last_line().contains("blocked (1/2)"), "{}", r1.last_line());
+        assert!(r1.last_line().contains("0 model calls"), "{}", r1.last_line());
+        let prompt = r1.retry_prompt();
+        assert!(
+            prompt.contains("test b ... FAILED") && prompt.contains("right: 3"),
+            "{prompt}"
+        );
+        let receipt = Path::new("/s/checks/run1").join("receipt.json");
+        assert!(prompt.contains(&*receipt.to_string_lossy()), "{prompt}");
+
+        let r2 = gate.evaluate(req(7, agent("claude"), &repo, &changed), |_| Ok(not_done("still")));
+        assert_eq!(r2.verdict, GateVerdict::NeedsAttention);
+        assert_eq!(r2.block_count, 2);
+        assert!(r2.last_line().contains("needs_attention (2/2 blocks)"));
+
+        // another root turn starts its own count
+        let other = gate.evaluate(req(9, agent("claude"), &repo, &changed), |_| Ok(not_done("x")));
+        assert_eq!((other.verdict, other.block_count), (GateVerdict::Blocked, 1));
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn review_defects_block_with_the_findings_and_the_receipts_own_cost() {
+        let repo = temp_dir("review");
+        let changed = vec!["src/main.rs".to_string()];
+        let mut gate = gate(Some("cargo test"), true);
+        let receipt = json!({"verdict": "needs_attention", "reason": "the review reported 1 defect",
+            "folder": "/s/checks/run2", "reviewer": {"backend": "codex-chatgpt", "vendor": "codex"},
+            "checks": [{"name": "test", "run": "cargo test", "exit_code": 0, "passed": true, "output_tail": "ok"}],
+            "review": {"status": "done", "result": "/s/checks/run2/review.md",
+                       "findings": [{"n": 1, "title": "median() is wrong for even lengths", "locations": ["stats.py:2"]}]},
+            "cost": {"model_calls": 2, "cost_usd": 0.031}});
+        let rec = gate.evaluate(req(1, agent("claude"), &repo, &changed), |_| Ok(receipt));
+        assert_eq!(rec.verdict, GateVerdict::Blocked);
+        assert_eq!(rec.cross_vendor_reviewer.as_deref(), Some("codex-chatgpt"));
+        assert_eq!(rec.review_model_calls, 2);
+        assert!(rec.last_line().contains("2 model calls, $0.03"), "{}", rec.last_line());
+        let prompt = rec.retry_prompt();
+        assert!(
+            prompt.contains("median() is wrong for even lengths (stats.py:2)"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("/s/checks/run2/review.md"), "{prompt}");
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn ringos_own_failures_and_unverified_changes_never_go_back_to_the_agent() {
+        let repo = temp_dir("own");
+        let changed = vec!["a.py".to_string()];
+        let mut gate = gate(Some("pytest -q"), true);
+        let cases = [
+            Ok(
+                json!({"verdict": "blocked", "reason": "the review did not complete: rate limited",
+                      "fix": "pass another --reviewer", "cost": {"model_calls": 1}}),
+            ),
+            Ok(json!({"verdict": "unverified", "reason": "no check ran"})),
+            Ok(json!({"verdict": "maybe"})),
+            Err("timed out after 1260s".to_string()),
+        ];
+        for case in cases {
+            let rec = gate.evaluate(req(4, agent("codex"), &repo, &changed), |_| case);
+            assert_eq!(rec.verdict, GateVerdict::Unverified, "{rec:?}");
+            assert_eq!(rec.block_count, 0, "{rec:?}");
+        }
+        let done = json!({"verdict": "done", "reason": "1 check passed; review skipped (--no-review)",
+                          "review": {"status": "skipped", "findings": []}, "cost": {"model_calls": 0}});
+        let rec = gate.evaluate(req(4, agent("codex"), &repo, &changed), |_| Ok(done));
+        assert_eq!(rec.verdict, GateVerdict::Passed);
+        assert_eq!(
+            rec.last_line(),
+            "check: passed — 1 check passed; review skipped (--no-review) (0 model calls)"
+        );
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn every_agent_is_checked_the_same_way_with_an_author_check_py_accepts() {
+        let repo = temp_dir("uniform");
+        let changed = vec!["src/main.rs".to_string()];
+        let seen = RefCell::new(Vec::new());
+        for name in ["claude", "codex", "agy", "ollama"] {
+            let mut gate = gate(Some("true"), false);
+            let rec = gate.evaluate(req(1, agent(name), &repo, &changed), |inv| {
+                let at = inv.args.iter().position(|a| a == "--author").unwrap();
+                seen.borrow_mut().push(inv.args[at + 1].clone());
+                Ok(json!({"verdict": "done", "reason": "1 check passed"}))
+            });
+            assert_eq!(rec.verdict, GateVerdict::Passed);
+        }
+        assert_eq!(*seen.borrow(), ["claude", "codex", "agy", "unknown"]);
         let _ = fs::remove_dir_all(&repo);
     }
 
@@ -847,166 +1123,51 @@ mod tests {
     fn timeout_kills_process_group_grandchildren_promptly() {
         let repo = temp_dir("pgkill");
         let start = Instant::now();
-        // Spawns a background grandchild that inherits stdout/stderr; without process-group SIGKILL,
-        // stdout_handle.join() would block for 30s.
-        let out = run_local_check_with_timeout(&repo, "sleep 30 & wait", Duration::from_millis(200));
-        let elapsed = start.elapsed();
-        assert!(!out.passed);
-        assert!(out.summary.contains("timed out"), "summary: {}", out.summary);
-        assert!(
-            elapsed < Duration::from_secs(3),
-            "timed-out grandchild must be killed promptly, took {elapsed:?}"
+        // A background grandchild inherits stdout/stderr; without the group kill the reads would wait 30s.
+        let out = run_bounded(
+            std::ffi::OsStr::new("sh"),
+            &["-c".into(), "sleep 30 & wait".into()],
+            &repo,
+            &[],
+            Duration::from_millis(200),
         );
+        assert!(out.unwrap_err().contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(3), "took {:?}", start.elapsed());
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_exits_leaving_a_child_on_its_pipes_returns_promptly_with_its_output() {
+        let repo = temp_dir("leftover");
+        let start = Instant::now();
+        let out = run_bounded(
+            std::ffi::OsStr::new("sh"),
+            &["-c".into(), "sleep 30 & echo done; exit 3".into()],
+            &repo,
+            &[("RINGO_GATE_TEST".into(), "1".into())],
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        assert_eq!(out.code, Some(3));
+        assert_eq!(out.stdout.trim(), "done");
+        assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
         let _ = fs::remove_dir_all(&repo);
     }
 
     #[test]
-    fn failing_project_check_uses_zero_model_calls_and_caps_at_two_blocks() {
-        let repo = temp_dir("blocks");
-        fs::write(repo.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
-        let claude = Agent::from_name("claude").unwrap();
-        let codex = Agent::from_name("codex").unwrap();
-        let configured = [claude, codex];
-        let mut gate = VerificationGate {
-            enabled: true,
-            custom_command: Some("cargo test --offline".into()),
-            ..Default::default()
-        };
-        let model_calls = Cell::new(0u32);
-        let changed = vec!["src/lib.rs".into()];
-
-        let r1 = gate.evaluate(
-            GateRequest {
-                root_turn_id: 7,
-                author: claude,
-                configured_agents: &configured,
-                repo: &repo,
-                files_changed: &changed,
-                is_check_turn: false,
-            },
-            |_, _| CheckOutcome {
-                passed: false,
-                exit_code: 101,
-                summary: "1 test failed".into(),
-            },
-            |_, _| {
-                model_calls.set(model_calls.get() + 1);
-                ReviewOutcome {
-                    passed: true,
-                    summary: "ok".into(),
-                }
-            },
-        );
-        assert_eq!(r1.verdict, GateVerdict::Blocked);
-        assert_eq!(r1.block_count, 1);
-        assert_eq!(r1.review_model_calls, 0);
-        assert_eq!(model_calls.get(), 0, "failing check must make 0 model calls");
-        assert!(r1.last_line().contains("blocked (1/2)"));
-        assert!(r1.retry_prompt().contains("1 test failed"));
-
-        let r2 = gate.evaluate(
-            GateRequest {
-                root_turn_id: 7,
-                author: claude,
-                configured_agents: &configured,
-                repo: &repo,
-                files_changed: &changed,
-                is_check_turn: false,
-            },
-            |_, _| CheckOutcome {
-                passed: false,
-                exit_code: 101,
-                summary: "still failing".into(),
-            },
-            |_, _| {
-                model_calls.set(model_calls.get() + 1);
-                ReviewOutcome {
-                    passed: true,
-                    summary: "ok".into(),
-                }
-            },
-        );
-        assert_eq!(r2.verdict, GateVerdict::NeedsAttention);
-        assert_eq!(r2.block_count, 2);
-        assert_eq!(model_calls.get(), 0);
-        assert!(r2.last_line().contains("needs_attention (2/2 blocks)"));
-        let _ = fs::remove_dir_all(&repo);
-    }
-
-    #[test]
-    fn passing_turn_runs_at_most_one_cross_vendor_review_uniformly_across_agents() {
-        let repo = temp_dir("uniform");
-        fs::write(repo.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
-        let claude = Agent::from_name("claude").unwrap();
-        let codex = Agent::from_name("codex").unwrap();
-        let agy = Agent::from_name("agy").unwrap();
-        let ollama = Agent::from_name("ollama").unwrap();
-        let configured = [claude, codex, agy, ollama];
-        let changed = vec!["src/main.rs".into()];
-
-        for (idx, author) in configured.iter().enumerate() {
-            let mut gate = VerificationGate {
-                enabled: true,
-                custom_command: Some("cargo test --offline".into()),
-                ..Default::default()
-            };
-            let review_calls = Cell::new(0u32);
-            let root = idx + 1;
-
-            let first = gate.evaluate(
-                GateRequest {
-                    root_turn_id: root,
-                    author: *author,
-                    configured_agents: &configured,
-                    repo: &repo,
-                    files_changed: &changed,
-                    is_check_turn: false,
-                },
-                |_, _| CheckOutcome {
-                    passed: true,
-                    exit_code: 0,
-                    summary: "ok".into(),
-                },
-                |reviewer, _| {
-                    assert_ne!(reviewer.spec().company, author.spec().company);
-                    review_calls.set(review_calls.get() + 1);
-                    ReviewOutcome {
-                        passed: true,
-                        summary: "looks good".into(),
-                    }
-                },
-            );
-            assert_eq!(first.verdict, GateVerdict::Passed);
-            assert_eq!(first.review_model_calls, 1);
-            assert_eq!(review_calls.get(), 1);
-
-            // Second evaluation on the same root turn must NOT trigger a second review.
-            let second = gate.evaluate(
-                GateRequest {
-                    root_turn_id: root,
-                    author: *author,
-                    configured_agents: &configured,
-                    repo: &repo,
-                    files_changed: &changed,
-                    is_check_turn: false,
-                },
-                |_, _| CheckOutcome {
-                    passed: true,
-                    exit_code: 0,
-                    summary: "ok".into(),
-                },
-                |_, _| {
-                    review_calls.set(review_calls.get() + 1);
-                    ReviewOutcome {
-                        passed: true,
-                        summary: "should not run".into(),
-                    }
-                },
-            );
-            assert_eq!(second.verdict, GateVerdict::Passed);
-            assert_eq!(second.review_model_calls, 0);
-            assert_eq!(review_calls.get(), 1, "max 1 cross-vendor review per root turn");
+    fn credentials_are_kept_from_checks_but_subscription_config_folders_are_not() {
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "DB_PASSWORD",
+        ] {
+            assert!(is_sensitive_env_key(key), "{key}");
         }
-        let _ = fs::remove_dir_all(&repo);
+        for key in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PATH", "HOME"] {
+            assert!(!is_sensitive_env_key(key), "{key}");
+        }
     }
 }

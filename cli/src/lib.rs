@@ -1004,6 +1004,8 @@ pub struct Job {
     record_bytes: Option<(u64, Option<u64>)>,
     /// How many times the provider compacted this turn's root conversation in place (`Note::Compacted`).
     pub compactions: u32,
+    /// What the turn cost in USD as its CLI reported it (`Note::CostUsd`), summed over its results; None when unreported.
+    pub cost_usd: Option<f64>,
     /// Whether the provider may compact this turn under the policy it started with.
     native_compaction_expected: bool,
     /// Exact byte accounting of assembled text (`Assembly::report`), including a failed admission: the usage row's `assembly`.
@@ -3316,6 +3318,7 @@ impl Session {
             retry_fresh: false,
             retry: Arc::default(),
             compactions: 0,
+            cost_usd: None,
             native_compaction_expected: self.context_mode == context_policy::Mode::Off
                 || self.compaction_window.is_some()
                 || title.trim() == "/compact",
@@ -5811,6 +5814,7 @@ impl Session {
                             job.resume_lost = true;
                         }
                         Note::Compacted => job.compactions += 1,
+                        Note::CostUsd(usd) => job.cost_usd = Some(job.cost_usd.unwrap_or(0.0) + usd),
                         Note::Permission(_) | Note::Unserved(_) => {} // handled above
                     }
                     if (acted || used || compacted)
