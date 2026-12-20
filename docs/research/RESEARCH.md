@@ -65,6 +65,8 @@ The individual documents record their sources and benchmark versions.
 | [Research role](../reference/RESEARCH-ROLE.md) | `ringo.py research`: one search call, a deterministic quote verifier with a guarded fetcher, one tool-free write call | Implementation and offline tests; unmeasured, no quality or token claim |
 | [Audit-Gated Continual Learning](AGCL.md) | Learning when to stop spending tokens, with labels collected at no added token cost and changes only through releases | The first HumanEval+ stopping candidate was removed after its one-sided 95% upper harm bound reached 2.9%, above the 2% limit |
 | [CLI usability and readability](RESEARCH-CLI-USABILITY.md) | Command hierarchy, standard streams, error messages, terminal layout and safe non-interactive defaults | Design research |
+| [Token usage research](TOKEN-USAGE-RESEARCH.md) | Where Ringo spends tokens, what it already measures and saves, and ranked opportunities | First-pass read-only review; no new measurements |
+| [Prompt caching and parallel calls](PROMPT-CACHING-PARALLEL.md) | How Ringo uses prompt caching today, and designs for letting parallel calls share a warm cache | Design research; no measured savings claimed |
 
 ## Publication boundary
 
