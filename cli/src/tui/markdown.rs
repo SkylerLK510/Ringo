@@ -43,14 +43,23 @@ pub(super) fn fit(line: &Line<'static>, width: usize, indent: usize) -> Vec<Line
             cells.push((c, style));
         }
     }
-    let w = |c: char| c.width().unwrap_or(0);
-    let (mut rows, mut col): (Vec<Vec<(char, Style)>>, usize) = (vec![Vec::new()], 0);
+    let w = |c: char| {
+        if (' '..='~').contains(&c) {
+            1
+        } else {
+            c.width().unwrap_or(0)
+        }
+    };
+    let capacity = width.min(cells.len()).min(256);
+    let (mut rows, mut col): (Vec<Vec<(char, Style)>>, usize) = (vec![Vec::with_capacity(capacity)], 0);
     let fresh_row = |rows: &mut Vec<Vec<(char, Style)>>, col: &mut usize| {
         let row = rows.last_mut().expect("a row");
         while row.last().is_some_and(|(c, _)| *c == ' ') {
             row.pop(); // the spaces at a break
         }
-        rows.push(vec![(' ', Style::default()); indent]);
+        let mut next = Vec::with_capacity(capacity);
+        next.resize(indent, (' ', Style::default()));
+        rows.push(next);
         *col = indent;
     };
     let mut i = 0;
@@ -86,26 +95,27 @@ pub(super) fn fit(line: &Line<'static>, width: usize, indent: usize) -> Vec<Line
     }
     rows.into_iter()
         .map(|row| {
-            let mut spans: Vec<Span<'static>> = Vec::new();
-            for (c, style) in row {
-                match spans.last_mut() {
-                    Some(last) if last.style == style => last.content.to_mut().push(c),
-                    _ => spans.push(Span::styled(c.to_string(), style)),
-                }
+            let mut spans = Vec::new();
+            for run in row.chunk_by(|a, b| a.1 == b.1) {
+                let mut text = String::with_capacity(run.len());
+                text.extend(run.iter().map(|(c, _)| *c));
+                spans.push(Span::styled(text, run[0].1));
             }
             Line::from(spans)
         })
         .collect()
 }
 
+const CACHE_WINDOW: usize = 1024;
+
 /// The start of the last top-level block, as the Markdown parser itself sees the text, that follows a blank line
-/// at least 512 bytes in: everything before it is whole blocks the rest cannot change, so `markdown(prefix)` + a
+/// at least half a cache window in: everything before it is whole blocks the rest cannot change, so `markdown(prefix)` + a
 /// blank row + `markdown(tail)` is `markdown(text)`. None for short text, or text with a link reference definition
 /// (one defined anywhere changes links everywhere). Parsing is cheap next to laying the rows out, which the cache
 /// saves; a line scan instead missed `~~~` fences and HTML blocks that run across blank lines.
 pub(super) fn safe_markdown_split(text: &str) -> Option<usize> {
     use pulldown_cmark::{Event, Options, Parser};
-    if text.len() < 1024 || text.contains("]:") {
+    if text.len() < CACHE_WINDOW || text.contains("]:") {
         return None;
     }
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -113,7 +123,7 @@ pub(super) fn safe_markdown_split(text: &str) -> Option<usize> {
     for (event, range) in Parser::new_ext(text, opts).into_offset_iter() {
         match event {
             Event::Start(_) => {
-                if depth == 0 && range.start >= 512 && text[..range.start].ends_with("\n\n") {
+                if depth == 0 && range.start >= CACHE_WINDOW / 2 && text[..range.start].ends_with("\n\n") {
                     last = Some(range.start);
                 }
                 depth += 1;
@@ -204,7 +214,7 @@ pub(super) fn markdown_cached_parts(text: &str, width: usize, theme: &Theme, ind
             l.spans.is_empty()
         }
     };
-    if text.len() < 1024 {
+    if text.len() < CACHE_WINDOW {
         return FittedLines::from_vec(render(text));
     }
     // Fast path: extend an existing cached prefix without scanning `0..p.len()` for `]:` or cloning prefix rows.
@@ -222,7 +232,7 @@ pub(super) fn markdown_cached_parts(text: &str, width: usize, theme: &Theme, ind
         if rest_trimmed.is_empty() {
             return None;
         }
-        if rest.len() >= 1024
+        if rest.len() >= CACHE_WINDOW
             && rest.contains("\n\n")
             && let Some(sub_split) = safe_markdown_split(rest)
         {

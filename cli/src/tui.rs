@@ -1287,6 +1287,11 @@ type CapabilityProbe = (
     Option<ringo_cli::SignIn>,
 );
 
+struct SavedEntry {
+    text: String,
+    json: Option<Box<serde_json::value::RawValue>>,
+}
+
 struct App {
     capability_probes: std::cell::RefCell<std::collections::HashMap<Agent, CapabilityProbe>>,
     s: Session,
@@ -1309,8 +1314,8 @@ struct App {
     /// Streaming edits to already fitted entries, in the current (pre-trim) index space.
     refit: Vec<usize>,
     fitted_w: usize,
-    /// Incremental width-100 plain-text export cache for `App::save()`, so completed turns are never re-rendered.
-    saved_rows: Vec<Vec<String>>,
+    /// Width-100 text and serialized sidecar cache for `App::save()`, so completed turns are never re-rendered.
+    saved_rows: Vec<SavedEntry>,
     saved_theme: &'static str,
     /// Rows scrolled up from the end (0: following it), where the conversation showed in the last frame and its
     /// first row there, and the text selected with the mouse (from, to) and whether a drag is under way.
@@ -6501,18 +6506,32 @@ impl App {
     /// The conversation as plain text, saved in the session's folder when the shell ends.
     fn save(&mut self) -> Option<PathBuf> {
         use sha2::{Digest, Sha256};
-        let render_entry = |o: &Out, theme: &Theme| -> Vec<String> {
-            o.rows(100, theme)
-                .into_iter()
-                .map(|l| {
-                    l.spans
-                        .iter()
-                        .map(|s| s.content.as_ref())
-                        .collect::<String>()
-                        .trim_end()
-                        .to_string()
-                })
-                .collect()
+        // Borrow the shared Markdown prefix and keep one newline-delimited export per entry.
+        let render_text = |o: &Out| {
+            let rows = o.fitted_rows(100, &self.theme);
+            let mut text = String::with_capacity(match o {
+                Out::Reply(source) => source.len(),
+                _ => 80,
+            });
+            for line in rows.iter() {
+                let start = text.len();
+                for span in &line.spans {
+                    text.push_str(&span.content);
+                }
+                text.truncate(start + text[start..].trim_end().len());
+                text.push('\n');
+            }
+            text
+        };
+        let render_entry = |o: &Out| {
+            let text = render_text(o);
+            // Retain ordinary entries only. Large entries and serialization errors
+            // go through the normal snapshot serializer and its error handling.
+            let json = (text.len() <= 64 * 1024)
+                .then(|| serde_json::value::to_raw_value(o).ok())
+                .flatten()
+                .filter(|raw| raw.get().len() <= 64 * 1024);
+            SavedEntry { text, json }
         };
         if self.saved_theme != self.theme.name {
             self.saved_rows.clear();
@@ -6525,37 +6544,53 @@ impl App {
             .map(|s| (s.at, Out::Reply(closed(clean(&s.raw)))))
             .collect();
         let cache_limit = self.streams.values().map(|s| s.at).min().unwrap_or(self.out.len());
-        if self.saved_rows.len() > cache_limit {
-            self.saved_rows.truncate(cache_limit);
+        self.saved_rows.truncate(cache_limit);
+        let pending = &self.out[self.saved_rows.len()..cache_limit];
+        // Use bounded parallelism for large cold exports. Join in source order,
+        // falling back to the caller if a worker cannot be started.
+        let workers = if pending.len() >= 512 {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+        } else {
+            1
+        };
+        if workers == 1 {
+            self.saved_rows.extend(pending.iter().map(render_entry));
+        } else {
+            std::thread::scope(|scope| {
+                let mut chunks = pending.chunks(pending.len().div_ceil(workers));
+                let first = chunks.next().expect("nonempty export");
+                let jobs: Vec<_> = chunks
+                    .map(|chunk| {
+                        let job = std::thread::Builder::new()
+                            .spawn_scoped(scope, move || chunk.iter().map(render_entry).collect::<Vec<_>>());
+                        (chunk, job)
+                    })
+                    .collect();
+                self.saved_rows.extend(first.iter().map(render_entry));
+                for (chunk, job) in jobs {
+                    match job {
+                        Ok(handle) => self.saved_rows.extend(handle.join().expect("export worker")),
+                        Err(_) => self.saved_rows.extend(chunk.iter().map(render_entry)),
+                    }
+                }
+            });
         }
-        while self.saved_rows.len() < cache_limit {
-            let idx = self.saved_rows.len();
-            self.saved_rows.push(render_entry(&self.out[idx], &self.theme));
+        #[derive(serde::Serialize)]
+        #[serde(untagged)]
+        enum Entry<'a> {
+            Cached(&'a serde_json::value::RawValue),
+            Live(&'a Out),
         }
-        let entries: Vec<&Out> = self
-            .out
-            .iter()
-            .enumerate()
-            .map(|(i, o)| whole.get(&i).unwrap_or(o))
-            .collect();
-        let mut text = String::with_capacity(
-            self.saved_rows
-                .iter()
-                .flat_map(|rows| rows.iter())
-                .map(|r| r.len() + 1)
-                .sum::<usize>()
-                + 64,
-        );
-        for rows in &self.saved_rows {
-            for r in rows {
-                text.push_str(r);
-                text.push('\n');
-            }
-        }
-        for o in entries.iter().skip(cache_limit) {
-            for r in render_entry(o, &self.theme) {
-                text.push_str(&r);
-                text.push('\n');
+        let mut text = String::with_capacity(self.saved_rows.iter().map(|row| row.text.len()).sum());
+        let mut entries = Vec::with_capacity(self.out.len());
+        for (i, o) in self.out.iter().enumerate() {
+            if let Some(row) = self.saved_rows.get(i) {
+                text.push_str(&row.text);
+                entries.push(row.json.as_deref().map_or(Entry::Live(o), Entry::Cached));
+            } else {
+                let live = whole.get(&i).unwrap_or(o);
+                text.push_str(&render_text(live));
+                entries.push(Entry::Live(live));
             }
         }
         if text.is_empty() {
@@ -6572,7 +6607,7 @@ impl App {
         struct Snapshot<'a> {
             version: u8,
             text_sha256: &'a str,
-            entries: &'a [&'a Out],
+            entries: &'a [Entry<'a>],
         }
         let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
         let snapshot = Snapshot {
@@ -6582,9 +6617,10 @@ impl App {
         };
         let part = path.with_extension("json.part");
         let sidecar = path.with_extension("json");
-        let saved = serde_json::to_vec(&snapshot)
+        let mut bytes = Vec::with_capacity(text.len());
+        let saved = serde_json::to_writer(&mut bytes, &snapshot)
             .map_err(std::io::Error::other)
-            .and_then(|bytes| std::fs::write(&part, bytes))
+            .and_then(|_| std::fs::write(&part, bytes))
             .and_then(|_| std::fs::rename(&part, &sidecar));
         if let Err(e) = saved {
             self.record_failure(
@@ -11628,6 +11664,22 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             .collect();
         stats("a frame of it with nothing new", us, String::new());
         a.s.shutdown();
+
+        // Distinct prefixes keep this case independent of repeated Markdown cache hits.
+        let mut a = start(&fake);
+        for i in 0..300 {
+            a.echo(&format!("request {i}"));
+            a.out
+                .extend((0..10).map(|k| Out::Step(format!("Read src/file{i}_{k}.rs · 40 lines"))));
+            a.reply(&format!("Turn {i}\n\n{short}"));
+        }
+        terminal.draw(|f| a.draw(f)).unwrap();
+        for label in ["varied", "unchanged"] {
+            let at = Instant::now();
+            assert!(a.save().is_some());
+            println!("{label} save {} µs", at.elapsed().as_micros());
+        }
+        a.s.shutdown();
         let _ = std::fs::remove_file(&fake);
     }
 
@@ -12102,6 +12154,53 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         // Link reference definition appended later must still match full markdown render.
         let with_ref = format!("{doc}\nSee [home][h].\n\n[h]: https://example.com\n");
         assert_eq!(markdown_cached(&with_ref, 80, &theme), markdown(&with_ref, 80, &theme));
+    }
+
+    #[test]
+    fn bulk_save_preserves_row_order_whitespace_and_streams() {
+        let mut a = app(&["claude"]);
+        a.s.dir = std::env::temp_dir().join(format!("ringo-bulk-save-{}", std::process::id()));
+        std::fs::create_dir_all(&a.s.dir).unwrap();
+        for i in 0..180 {
+            a.echo(&format!("request {i}"));
+            a.out.push(Out::Step(format!("Edit {i}.rs\n+ text  \n- 日")));
+            a.reply(&format!("## Reply {i}\n\n{}\n\n**end**", "café 日 ".repeat(80)));
+        }
+        let mut expected = String::new();
+        for entry in &a.out {
+            for row in entry.rows(100, &a.theme) {
+                expected.push_str(row.to_string().trim_end());
+                expected.push('\n');
+            }
+        }
+        let at = a.out.len();
+        assert!(at > 512);
+        a.out.push(Out::Reply("partial".into()));
+        a.streams.insert(
+            1,
+            Stream {
+                at,
+                raw: "partial word".into(),
+                pending_cr: false,
+                last: Instant::now(),
+                floor: 0,
+                due: None,
+            },
+        );
+        expected.push_str("  partial word\n");
+        let path = a.save().unwrap();
+        assert_eq!(a.saved_rows.len(), at);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        let sidecar = std::fs::read(path.with_extension("json")).unwrap();
+        assert!(a.saved_rows.iter().all(|entry| entry.json.is_some()));
+        // Force the ordinary serializer for every entry and compare the full snapshot.
+        for entry in &mut a.saved_rows {
+            entry.json = None;
+        }
+        a.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(std::fs::read(path.with_extension("json")).unwrap(), sidecar);
+        std::fs::remove_dir_all(&a.s.dir).unwrap();
     }
 
     #[test]
