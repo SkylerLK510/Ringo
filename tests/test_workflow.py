@@ -335,6 +335,16 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotIn('samples', spec)
         self.assertNotIn('rubric', spec)
 
+    def test_warm_fanout_is_opt_in_and_must_be_boolean(self):
+        path = self.root / 'task.json'
+        path.write_text(json.dumps(self.spec))
+        self.assertNotIn('warm_fanout', workflow.load_spec(path))
+        path.write_text(json.dumps({**self.spec, 'warm_fanout': True}))
+        self.assertTrue(workflow.load_spec(path)['warm_fanout'])
+        path.write_text(json.dumps({**self.spec, 'warm_fanout': 'yes'}))
+        with self.assertRaisesRegex(ValueError, 'warm_fanout must be boolean'):
+            workflow.load_spec(path)
+
     def test_an_old_spec_with_max_calls_is_refused_clearly(self):
         path = self.root / 'task.json'
         path.write_text(json.dumps({**self.spec, 'max_calls': 9}))

@@ -56,6 +56,8 @@ The individual documents record their sources and benchmark versions.
 | [Verifier optimization results](VERIFIER-OPTIMIZATION.md) | Implemented local traversal change, reviewed source patch, 2,000 component pairs and 900 CLI pairs | Verifier component improved; whole-command tails remain uncertain; explicitly adopted locally on 2026-10-25 |
 | [Overfitting guardrails](../evaluation/OVERFITTING-GUARDRAILS.md) | Primary-source research, evaluation audit, evidence binding and adversarial regressions | Strengthened RRSI release claims; remaining generalization and isolation limits explicit |
 | [Optimization regression cases](../evaluation/OPTIMIZE-CASES.md) | Release rejection before inference, fresh-invocation rechecks and complete timing schedules | Implementation and offline regression tests included |
+| [Token usage research](TOKEN-USAGE-RESEARCH.md) | Where Ringo spends tokens, what it already measures and saves, and ranked opportunities | First-pass read-only review; no new measurements |
+| [Prompt caching and parallel calls](PROMPT-CACHING-PARALLEL.md) | How Ringo uses prompt caching today, and designs for letting parallel calls share a warm cache | Design research; no measured savings claimed |
 | [Latency optimization options](LATENCY-OPTIMIZATION.md) | Component profiling, possible optimizations and validation plan | Measured component costs; proposed improvements are not claimed speedups |
 | [Research requirements](RESEARCH-REQUIREMENTS.md) | Evidence, reproducibility and ML/finance validation goals | Requirements and future-work scope |
 | [Harness guide](../reference/HARNESS.md) | Runtime/evaluation architecture, provenance and guardrails | Implementation and tests included |
@@ -65,6 +67,7 @@ The individual documents record their sources and benchmark versions.
 | [Research role](../reference/RESEARCH-ROLE.md) | `ringo.py research`: one search call, a deterministic quote verifier with a guarded fetcher, one tool-free write call | Implementation and offline tests; unmeasured, no quality or token claim |
 | [Audit-Gated Continual Learning](AGCL.md) | Learning when to stop spending tokens, with labels collected at no added token cost and changes only through releases | The first HumanEval+ stopping candidate was removed after its one-sided 95% upper harm bound reached 2.9%, above the 2% limit |
 | [CLI usability and readability](RESEARCH-CLI-USABILITY.md) | Command hierarchy, standard streams, error messages, terminal layout and safe non-interactive defaults | Design research |
+| [Multi-orchestrator architecture](multi-orchestrator/README.md) | Versioned MO-2/MO-3 design notes and implementation specs for multi-agent orchestration | Proposal; no implementation or live measurement claimed |
 
 ## Publication boundary
 
