@@ -3840,6 +3840,89 @@ impl App {
                     task.id, task.revision
                 )
             }
+            TaskCmd::Graph { verb, arg } => {
+                let id = selected()?;
+                let task = store.load(&id).map_err(|e| e.to_string())?;
+                let task_dir = store.task_dir(&id).map_err(|e| e.to_string())?;
+                let orch = ringo_cli::orchestrate::Orchestrator::open(&self.s.repo, &task_dir)?;
+                match verb.as_str() {
+                    "load" => {
+                        let path = arg.ok_or("/task graph load PATH")?;
+                        let graph = orch.load_graph_file(std::path::Path::new(&path))?;
+                        store
+                            .bind_orchestration(
+                                &id,
+                                task.revision,
+                                &ringo_cli::task::request_id(),
+                                Some(ringo_cli::htn::graph_path(&task_dir).display().to_string()),
+                                task.active_worktrees.clone(),
+                                task.last_merge_receipt.clone(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        format!("  loaded {} graph nodes", graph.nodes.len())
+                    }
+                    "plan" | "status" => format!(
+                        "  {}",
+                        serde_json::to_string_pretty(&orch.status()?).map_err(|e| e.to_string())?
+                    ),
+                    "dispatch" => {
+                        let created = orch.dispatch()?;
+                        store
+                            .bind_orchestration(
+                                &id,
+                                task.revision,
+                                &ringo_cli::task::request_id(),
+                                task.htn_graph_path.clone(),
+                                orch.active_worktrees()?,
+                                task.last_merge_receipt.clone(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let mut out = format!("  dispatched {} workers (no model call)", created.len());
+                        for record in created {
+                            out.push_str(&format!("\n  {} {}", record.node_id, record.path.display()));
+                        }
+                        out
+                    }
+                    "complete" => {
+                        let node = arg.ok_or("/task graph complete NODE")?;
+                        let report = orch.complete(&node, false)?;
+                        format!(
+                            "  {} {:?}{}",
+                            report.node_id,
+                            report.verdict,
+                            if report.hollow.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {}", report.hollow.join(", "))
+                            }
+                        )
+                    }
+                    "merge" => {
+                        let receipt = orch.merge()?;
+                        store
+                            .bind_orchestration(
+                                &id,
+                                task.revision,
+                                &ringo_cli::task::request_id(),
+                                task.htn_graph_path.clone(),
+                                task.active_worktrees.clone(),
+                                Some(receipt.clone()),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        format!(
+                            "  merged {} -> {}",
+                            receipt.pre_merge_head_sha, receipt.merge_commit_sha
+                        )
+                    }
+                    "undo" => {
+                        let receipt = task.last_merge_receipt.clone().ok_or("no merge receipt on this task")?;
+                        orch.undo(&receipt)?;
+                        format!("  undid merge {}", receipt.merge_commit_sha)
+                    }
+                    "prune" => format!("  pruned {}", orch.prune()?),
+                    other => return Err(format!("unknown graph command {other}")),
+                }
+            }
             TaskCmd::Update(update) => {
                 let before = load_selected()?;
                 let task = store
@@ -10167,6 +10250,20 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             Ok(Cmd::Task(TaskCmd::Resume(Some("t-abc".into()))))
         );
         assert_eq!(parse("/task attach #2"), Ok(Cmd::Task(TaskCmd::Attach(2))));
+        assert_eq!(
+            parse("/task graph dispatch"),
+            Ok(Cmd::Task(TaskCmd::Graph {
+                verb: "dispatch".into(),
+                arg: None
+            }))
+        );
+        assert_eq!(
+            parse("/task graph complete api"),
+            Ok(Cmd::Task(TaskCmd::Graph {
+                verb: "complete".into(),
+                arg: Some("api".into())
+            }))
+        );
         assert_eq!(
             parse("/task update objective Keep the API stable"),
             Ok(Cmd::Task(TaskCmd::Update(TaskUpdate::Objective(

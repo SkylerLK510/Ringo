@@ -19,6 +19,7 @@ pub mod imports;
 pub mod interface_digest;
 pub mod limits;
 pub mod local_agent;
+pub mod orchestrate;
 pub mod parse;
 pub mod receipt_routing;
 pub mod routing;

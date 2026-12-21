@@ -276,6 +276,18 @@ pub fn graph_path(task_dir: &Path) -> std::path::PathBuf {
     task_dir.join("htn").join("graph.json")
 }
 
+pub fn load_graph(path: &Path) -> Result<HtnGraph, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn save_graph(task_dir: &Path, graph: &HtnGraph) -> Result<(), String> {
+    let dir = task_dir.join("htn");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(graph).map_err(|e| e.to_string())?;
+    crate::task::write_json_atomic(&dir, "graph.json", &bytes).map_err(|e| e.to_string())
+}
+
 pub fn index_nodes(graph: &HtnGraph) -> BTreeMap<String, HtnNode> {
     graph.nodes.iter().map(|n| (n.id.clone(), n.clone())).collect()
 }

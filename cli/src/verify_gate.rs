@@ -683,7 +683,10 @@ pub fn apply_hollow_scan(record: &mut GateRecord, diff: &str) {
         return;
     }
     record.hollow_findings = findings.clone();
-    if record.verdict == GateVerdict::Passed || record.verdict == GateVerdict::Unverified {
+    if matches!(
+        record.verdict,
+        GateVerdict::Passed | GateVerdict::Unverified | GateVerdict::Skipped
+    ) {
         record.verdict = GateVerdict::NeedsAttention;
     }
     let extra = findings
@@ -928,7 +931,7 @@ impl VerificationGate {
         F: FnOnce(&CheckInvocation) -> Result<Value, String>,
     {
         let blocks = self.blocks_by_root.get(&req.root_turn_id).copied().unwrap_or(0);
-        let rec = if !self.enabled {
+        let mut rec = if !self.enabled {
             GateRecord::new(&req, blocks, GateVerdict::Skipped, "auto-check is off")
         } else if req.files_changed.is_empty() {
             GateRecord::new(&req, blocks, GateVerdict::Skipped, "no files changed")
@@ -955,8 +958,23 @@ impl VerificationGate {
                 }
             }
         };
+        if self.enabled
+            && !req.files_changed.is_empty()
+            && let Some(diff) = Self::git_diff(req.repo, req.files_changed)
+        {
+            apply_hollow_scan(&mut rec, &diff);
+        }
         self.last = Some(rec.clone());
         rec
+    }
+
+    fn git_diff(repo: &Path, files: &[String]) -> Option<String> {
+        let mut args = vec!["diff", "--no-ext-diff", "HEAD", "--"];
+        args.extend(files.iter().map(String::as_str));
+        let out = Command::new("git").arg("-C").arg(repo).args(&args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     fn read_receipt(&mut self, req: &GateRequest<'_>, receipt: &Value) -> GateRecord {

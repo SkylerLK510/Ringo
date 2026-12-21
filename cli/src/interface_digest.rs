@@ -209,7 +209,11 @@ fn public_signature(path: &str, line: &str) -> Option<String> {
                 || trimmed.starts_with("pub async fn ")
         }
         Lang::Python => {
-            trimmed.starts_with("def ") || trimmed.starts_with("class ") || trimmed.starts_with("async def ")
+            (trimmed.starts_with("def ") || trimmed.starts_with("class ") || trimmed.starts_with("async def "))
+                && !trimmed
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .nth(1)
+                    .is_some_and(|name| name.starts_with('_'))
         }
         Lang::TsJs => {
             trimmed.starts_with("export function ")
@@ -223,8 +227,15 @@ fn public_signature(path: &str, line: &str) -> Option<String> {
     if !ok {
         return None;
     }
+    let owned;
     let signature = if trimmed.contains("fn ") || trimmed.contains("function ") {
         function_header(trimmed)
+    } else if lang == Lang::Python {
+        owned = trimmed
+            .split_once(':')
+            .map(|(head, _)| format!("{head}:"))
+            .unwrap_or_else(|| trimmed.to_string());
+        owned.as_str()
     } else {
         trimmed
     };
@@ -270,7 +281,7 @@ fn render_symbol(symbol: &SymbolChange) -> String {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Lang {
     Rust,
     Python,

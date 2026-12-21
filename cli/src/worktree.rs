@@ -34,9 +34,10 @@ pub struct WorktreeManager {
 
 impl WorktreeManager {
     pub fn new(repo: &Path, task_dir: &Path) -> Result<Self, String> {
-        let repo = repo.canonicalize().map_err(|e| format!("{}: {e}", repo.display()))?;
+        let repo = git_fs_path(&repo.canonicalize().map_err(|e| format!("{}: {e}", repo.display()))?);
         // Git runs with `-C repo`, so a relative task directory would resolve under the repository.
-        let task_dir = &std::path::absolute(task_dir).map_err(|e| format!("{}: {e}", task_dir.display()))?;
+        let task_dir = std::path::absolute(task_dir).map_err(|e| format!("{}: {e}", task_dir.display()))?;
+        let task_dir = task_dir.as_path();
         for path in [
             task_dir.to_path_buf(),
             task_dir.join("htn"),
@@ -47,14 +48,24 @@ impl WorktreeManager {
             }
             fs::create_dir_all(path).map_err(|e| e.to_string())?;
         }
-        Ok(Self {
-            repo,
-            task_dir: task_dir.to_path_buf(),
-        })
+        let task_dir = git_fs_path(
+            &task_dir
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", task_dir.display()))?,
+        );
+        Ok(Self { repo, task_dir })
+    }
+
+    pub fn task_dir(&self) -> &Path {
+        &self.task_dir
     }
 
     pub fn worktrees_dir(&self) -> PathBuf {
         self.task_dir.join("htn").join("worktrees")
+    }
+
+    pub fn list_active(&self) -> Result<Vec<WorktreeRef>, String> {
+        Ok(self.registry()?.active)
     }
 
     pub fn create(&self, node_id: &str) -> Result<WorktreeRef, String> {
@@ -166,6 +177,24 @@ impl WorktreeManager {
 
     /// Build merge objects without checking out anything. Conflicts leave the owner untouched.
     pub fn merge_verified(&self, node_ids: &[&str]) -> Result<MergeUndoReceipt, String> {
+        self.merge_verified_inner(node_ids, None)
+    }
+
+    /// Like [`Self::merge_verified`], but refuses a worker whose HEAD is not the commit that passed
+    /// verification. The check runs under the ordered locks, right before that commit is merged.
+    pub fn merge_verified_commits(
+        &self,
+        node_ids: &[&str],
+        expected: &std::collections::BTreeMap<String, String>,
+    ) -> Result<MergeUndoReceipt, String> {
+        self.merge_verified_inner(node_ids, Some(expected))
+    }
+
+    fn merge_verified_inner(
+        &self,
+        node_ids: &[&str],
+        expected: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<MergeUndoReceipt, String> {
         let _locks = blackboard_lock::acquire_ordered(&self.task_dir).map_err(|e| e.to_string())?;
         let (branch, pre) = self.owner()?;
         if node_ids.is_empty() {
@@ -178,7 +207,12 @@ impl WorktreeManager {
                 return Err("stale or dirty worker".into());
             }
             let sha = git_stdout(&record.path, &["rev-parse", "HEAD"])?;
-            git(&self.repo, &["diff", "--quiet", &pre, &sha, "--", ".ringo/checks.json"])?;
+            if expected.is_some_and(|commits| commits.get(*id) != Some(&sha)) {
+                return Err(format!("{id} changed after verification"));
+            }
+            if !self.trusted_checks(id)? {
+                git(&self.repo, &["diff", "--quiet", &pre, &sha, "--", ".ringo/checks.json"])?;
+            }
             git(&self.repo, &["merge-base", "--is-ancestor", &pre, &sha])?;
             let tree = git_stdout(&self.repo, &["merge-tree", "--write-tree", &tip, &sha])?;
             tip = git_stdout(
@@ -260,15 +294,22 @@ impl WorktreeManager {
         if record.path != self.node_path(&record.node_id)?
             || record.path.is_symlink()
             || !record.path.join(".git").is_file()
-            || git_stdout(
+            || git_fs_path(Path::new(&git_stdout(
                 &record.path,
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )? != git_stdout(&self.repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+            )?)) != git_fs_path(Path::new(&git_stdout(
+                &self.repo,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?))
         {
             return Err("worker outside registered repository".into());
         }
         Ok(())
     }
+    pub fn record(&self, id: &str) -> Result<WorktreeRef, String> {
+        self.active(id)
+    }
+
     fn active(&self, id: &str) -> Result<WorktreeRef, String> {
         let record = self
             .registry()?
@@ -279,6 +320,20 @@ impl WorktreeManager {
         self.validate(&record)?;
         Ok(record)
     }
+    fn trusted_checks(&self, id: &str) -> Result<bool, String> {
+        match fs::read(self.task_dir.join("htn/verified.json")) {
+            Ok(bytes) => {
+                let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                Ok(value
+                    .get("trusted_checks")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|ids| ids.iter().any(|item| item.as_str() == Some(id))))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     fn registry(&self) -> Result<Registry, String> {
         match fs::read(self.task_dir.join("htn/worktrees.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
@@ -305,12 +360,22 @@ fn git_stdout(repo: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
+fn git_fs_path(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(text) => PathBuf::from(crate::snapshot::git_path_text(text).as_ref()),
+        None => path.to_path_buf(),
+    }
+}
+
 fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["-c", "commit.gpgsign=false"])
-        .args(args)
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(git_fs_path(repo))
+        .args(["-c", "commit.gpgsign=false"]);
+    for arg in args {
+        cmd.arg(&*crate::snapshot::git_path_text(arg));
+    }
+    let out = cmd
         .env("GIT_AUTHOR_NAME", "ringo")
         .env("GIT_AUTHOR_EMAIL", "ringo@example.invalid")
         .env("GIT_COMMITTER_NAME", "ringo")

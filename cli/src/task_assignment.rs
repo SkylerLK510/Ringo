@@ -377,7 +377,33 @@ impl AssignmentStore {
         } else {
             AssignmentKind::Full
         };
-        let required = required(&state, baseline.as_ref().map(|(_, record)| &record.state), kind);
+        let mut required = required(&state, baseline.as_ref().map(|(_, record)| &record.state), kind);
+        let ledger_dir = self
+            .dir
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| {
+                root.join("tasks")
+                    .join(self.dir.file_name().unwrap_or_default())
+                    .join(&task.id)
+                    .join("blackboard")
+            })
+            .unwrap_or_else(|| self.dir.join(&task.id).join("blackboard"));
+        let ledger = crate::state_ledger::StateLedger::load(&ledger_dir);
+        if let Some((_, text, _)) = ledger.interface_contracts().last() {
+            required.interface_contract = Some(text.clone());
+        }
+        let digests: Vec<String> = ledger
+            .concurrent_digests()
+            .iter()
+            .map(|(text, _)| text.clone())
+            .collect();
+        if !digests.is_empty() {
+            required.concurrent_diff_digests = Some(digests);
+        }
+        if let Some((text, _, _)) = ledger.rollout_distillates().last() {
+            required.rollout_distillate = Some(text.clone());
+        }
         let base_id = baseline.as_ref().map(|(cursor, _)| cursor.assignment_id.clone());
         let base_revision = baseline.as_ref().map(|(_, record)| record.manifest.task_revision);
         let identity = serde_json::json!({
