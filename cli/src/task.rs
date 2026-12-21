@@ -898,10 +898,14 @@ fn read_task(dir: &Path, id: &str) -> Result<Task> {
 fn write_task(dir: &Path, task: &Task) -> Result<()> {
     task.validate()?;
     let bytes = serde_json::to_vec_pretty(task).map_err(|e| TaskError::Invalid(e.to_string()))?;
-    let path = task_json(dir);
+    write_json_atomic(dir, "task.json", &bytes)
+}
+
+pub(crate) fn write_json_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let path = dir.join(name);
     let mut last = None;
     for sequence in 0..100 {
-        let tmp = dir.join(format!("task.json.tmp-{}-{sequence}", std::process::id()));
+        let tmp = dir.join(format!("{name}.tmp-{}-{sequence}", std::process::id()));
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -919,7 +923,7 @@ fn write_task(dir: &Path, task: &Task) -> Result<()> {
         };
         let written = (|| -> std::io::Result<()> {
             let mut file = file;
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.write_all(b"\n")?;
             file.flush()?;
             file.sync_all()?;

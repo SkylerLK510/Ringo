@@ -563,7 +563,7 @@ pub fn scan_hollow_tests(diff: &str) -> Vec<HollowTestFinding> {
         }
         let added_text = added.join("\n");
         let removed_text = removed.join("\n");
-        if trivial_assertion(&added_text) {
+        if added_text.lines().any(trivial_assertion) {
             findings.push(HollowTestFinding {
                 path: path.into(),
                 kind: "trivial_assertion".into(),
@@ -622,11 +622,17 @@ fn is_test_path(path: &str) -> bool {
 
 fn trivial_assertion(text: &str) -> bool {
     let compact: String = text
+        .split('#')
+        .next()
+        .unwrap_or_default()
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .to_ascii_lowercase();
-    compact.contains("asserttrue")
+    matches!(
+        compact.trim_end_matches(';'),
+        "asserttrue" | "assert(true)" | "self.asserttrue(true)" | "asserttrue(true)"
+    ) || compact.starts_with("asserttrue,")
         || compact.contains("assert!(true)")
         || compact.contains("assert_eq!(true,true)")
         || compact.contains("expect(true).tobe(true)")

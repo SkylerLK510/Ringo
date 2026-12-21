@@ -45,6 +45,7 @@ pub struct ReceiptRecord {
     pub cost_usd: Option<f64>,
     /// Subscription-native cost-weighted usage (`W`). Missing stays `None`; never coerced to `0.0`.
     pub cost_w: Option<f64>,
+    pub cost_unit: Option<String>,
     pub created_unix: Option<u64>,
     pub dir_name: String,
 }
@@ -169,6 +170,7 @@ pub fn parse_receipt(val: &Value) -> Option<ReceiptRecord> {
         passed,
         cost_usd,
         cost_w,
+        cost_unit: val.get("author_cost_unit").and_then(Value::as_str).map(str::to_owned),
         created_unix,
         dir_name: String::new(),
     })
@@ -181,10 +183,7 @@ fn extract_author_cost(val: &Value) -> Option<f64> {
 }
 
 fn extract_author_w(val: &Value) -> Option<f64> {
-    let w = val
-        .get("author_cost_w")
-        .and_then(Value::as_f64)
-        .or_else(|| val.pointer("/weighted/value").and_then(Value::as_f64))?;
+    let w = val.get("author_cost_w").and_then(Value::as_f64)?;
     if w.is_finite() && w >= 0.0 { Some(w) } else { None }
 }
 
@@ -231,7 +230,6 @@ pub fn select_auto_ducb(
     let t = pool.len() - 1;
     let mut weight: BTreeMap<String, f64> = BTreeMap::new();
     let mut reward: BTreeMap<String, f64> = BTreeMap::new();
-    let mut priced: BTreeMap<String, bool> = BTreeMap::new();
     let mut cost_sum: BTreeMap<String, f64> = BTreeMap::new();
     let mut total = 0.0;
     for (i, rec) in pool.iter().enumerate() {
@@ -239,15 +237,18 @@ pub fn select_auto_ducb(
         total += w;
         *weight.entry(rec.author.clone()).or_insert(0.0) += w;
         *reward.entry(rec.author.clone()).or_insert(0.0) += w * if rec.passed { 1.0 } else { 0.0 };
-        priced
-            .entry(rec.author.clone())
-            .and_modify(|ok| *ok = *ok && rec.cost_w.is_some())
-            .or_insert(rec.cost_w.is_some());
         if let Some(cost) = rec.cost_w {
             *cost_sum.entry(rec.author.clone()).or_insert(0.0) += w * cost;
         }
     }
-    let all_priced = priced.values().all(|ok| *ok) && !priced.is_empty();
+    let unit = pool[0].cost_unit.as_deref();
+    let all_priced = matches!(unit, Some("codex_credits" | "claude_weighted_tokens"))
+        && pool.iter().all(|r| {
+            r.cost_unit.as_deref() == unit
+                && r.cost_w.is_some_and(|v| v.is_finite() && v > 0.0)
+                && (unit != Some("claude_weighted_tokens")
+                    || (r.author_model.is_some() && r.author_model == pool[0].author_model))
+        });
     let mut best: Option<(String, f64, f64)> = None;
     for (author, n_w) in &weight {
         if *n_w <= 0.0 {
@@ -669,6 +670,7 @@ mod tests {
             passed,
             cost_usd: cost,
             cost_w: None,
+            cost_unit: None,
             created_unix: None,
             dir_name: String::new(),
         }
