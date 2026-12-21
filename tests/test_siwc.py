@@ -274,6 +274,16 @@ class SiwcResponsesApiTest(unittest.TestCase):
         self.assertEqual(text, 'ok')
         self.assertEqual(usage, {'input': 1000, 'cache_read': 4000, 'cache_write': 7000, 'output': 10, 'cost_usd': None})
 
+    def test_sse_rejects_inconsistent_cache_write_counts(self):
+        events = [
+            b'data: {"type":"response.output_text.delta","delta":"ok"}\n',
+            b'data: {"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":10,'
+            b'"input_tokens_details":{"cached_tokens":80,"cache_write_tokens":30}}}}\n',
+        ]
+        text, usage = siwc.parse_responses_sse(events)
+        self.assertEqual(text, 'ok')
+        self.assertIsNone(usage)
+
     def test_sse_stops_cleanly_on_sharing_limit_exceeded(self):
         events = [
             b'data: {"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"cap hit"}}}\n',
