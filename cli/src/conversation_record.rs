@@ -947,9 +947,9 @@ impl Session {
         };
         // a question another agent put through Ringo is not the owner's words
         let asker = |j: &Job| {
-            j.asked_by
-                .as_ref()
-                .and_then(|(by, _)| match self.jobs.get(by.checked_sub(1)?)?.kind {
+            j.handoff_from
+                .or_else(|| j.asked_by.as_ref().map(|(by, _)| *by))
+                .and_then(|by| match self.jobs.get(by.checked_sub(1)?)?.kind {
                     Kind::Agent { agent, .. } => Some(agent.name()),
                     Kind::Ringo { .. } => None,
                 })
@@ -1102,7 +1102,7 @@ impl Session {
             }
             part
         };
-        let is_whole = |i: usize, j: &Job| i + 1 == turns.len() || j.talk || j.asked_by.is_some();
+        let is_whole = |i: usize, j: &Job| i + 1 == turns.len() || j.talk || asker(j).is_some();
         // Fill the inline record newest first within `limit`. With `pinned` the first turn is not a candidate (its
         // owner words are pinned by the caller), so the omission notice names #2 to #k and is followed by the owner's
         // words in those turns. Returns the pieces, the turn each renders (None: a notice), and any additional

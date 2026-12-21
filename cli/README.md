@@ -16,6 +16,7 @@ All paths below are relative to `cli/src/`.
 | --- | --- |
 | `main.rs` | CLI entry point dispatching interactive shell, pipelines, `check`, `doctor`, `env`, `connect` and updates |
 | `lib.rs` | `Session` conductor, agent registry, permission rules, job lifecycle and handoff framing |
+| `peer_handoff.rs` | Per-recipient queues, sign-in checks, read-only questions and editable handoffs |
 | `adapter.rs` | Unified adapter protocol and capability contract |
 | `agent_command.rs` | Per-adapter command-line construction and environment hygiene |
 | `agents.json` | Built-in agent definitions embedded into the binary |

@@ -256,6 +256,31 @@ For one question and not a whole talk, name the agent to consult in your message
 Codex's answer shows under its own name, and Claude goes on with it. The turn it asks for looks and does not
 touch, and one turn asks at most three times.
 
+## Hand work directly to a peer
+
+To pass work along, try `@claude diagnose the parser bug, then hand it to Codex to implement and test the fix`.
+Once Claude finishes successfully and Codex is free, the shell checks sign-in. Codex continues in this folder
+with its own conversation and Claude’s brief. Its changes use the ordinary review and undo workflow.
+
+To split the work, try `@claude implement the parser and use handoff_agent with parallel=true for Codex to write the tests`.
+Codex starts in a private Git worktree while Claude keeps editing. The copy includes uncommitted files at launch.
+Later changes stay separate. Review the result with `/diff N`, then use `/apply N` to bring it back or `/drop N`
+to discard the copy. A conflicting patch stops for your attention.
+
+- Name a peer to enable the tools on a Claude or Codex turn. Start with `RINGO_TEAM=1 ringo` to make them
+  available on ordinary shared-folder turns without naming anyone. This lets agents spend peer turns on
+  your configured plans. Private worktree turns and peer responses cannot delegate.
+- Use `ask_agent` for one question or `ask_agents` for independent questions to different peers in parallel.
+  Each peer gets a separate result, including busy or capacity errors. Only a handoff waits for a busy peer.
+- The three tools share a budget of three peer turns per sender, including at most one queued handoff.
+  Handoffs target signed-in Claude or Codex agents in this shell. The stricter shell mode at sender launch,
+  queueing and dispatch applies. Read mode keeps continuations read-only and blocks parallel editing.
+  The recipient uses its own command policy. In ask mode Claude asks before shell commands, while Codex
+  can run commands inside its workspace sandbox without a prompt. A handoff does not copy provider permissions.
+- Your runnable messages go first. Handoffs wait in order per recipient for up to 15 minutes. Stopping the
+  sender cancels a pending transfer. An already running private job continues independently. Stopping the busy recipient cancels its queue. Clearing the conversation
+  or exiting the shell drops pending transfers. Use `/handoff @AGENT` for a manual switch with no model call.
+
 ## Give each agent its own task
 
 Type `/separate`, then give each agent its task: `@claude fix the login bug`, then `@codex write the README`
