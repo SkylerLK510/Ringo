@@ -461,9 +461,71 @@ fn task_binding(cwd: &Path) -> (PathBuf, bool) {
     }
 }
 
+fn is_openai_plan_spec(spec: &str) -> bool {
+    spec == "openai-plan" || spec.starts_with("openai-plan:")
+}
+
+/// True when a pipeline invocation selects a Python-only backend (`openai-plan` / `openai-plan:*`)
+/// that the native Rust harness does not execute directly yet. A repeated flag counts only by its
+/// last value (argparse semantics), and `work` also checks the backends its `--spec` file names.
+fn uses_python_only_backend(args: &[OsString]) -> bool {
+    const BACKEND_FLAGS: &[&str] = &["--backend", "--checker-backend", "--builder", "--reviewer", "--planner"];
+    let mut last: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    let mut spec: Option<String> = None;
+    let mut i = 1; // skip subcommand (`review`, `design`, `work`)
+    while i < args.len() {
+        if let Some(arg) = args[i].to_str() {
+            if arg == "--" {
+                break;
+            }
+            if let Some(flag) = BACKEND_FLAGS.iter().find(|f| **f == arg) {
+                if let Some(val) = args.get(i + 1).and_then(|v| v.to_str()) {
+                    last.insert(flag, val.to_string());
+                }
+                i += 2;
+                continue;
+            }
+            if arg == "--spec" {
+                spec = args.get(i + 1).and_then(|v| v.to_str()).map(str::to_string);
+                i += 2;
+                continue;
+            }
+            if let Some((flag, val)) = arg.split_once('=') {
+                if let Some(flag) = BACKEND_FLAGS.iter().find(|f| **f == flag) {
+                    last.insert(flag, val.to_string());
+                } else if flag == "--spec" {
+                    spec = Some(val.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    if last.values().any(|v| is_openai_plan_spec(v)) {
+        return true;
+    }
+    let is_work = args.first().and_then(|a| a.to_str()) == Some("work");
+    is_work && spec.is_some_and(|path| spec_uses_openai_plan(std::path::Path::new(&path)))
+}
+
+/// True when a `work` spec file selects openai-plan for its writer, judge or planner.
+/// An unreadable or invalid spec returns false; the workflow reports that error itself.
+fn spec_uses_openai_plan(path: &std::path::Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else { return false };
+    let Ok(spec) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    ["writer", "judge", "planner"]
+        .iter()
+        .filter_map(|k| spec.get(*k).and_then(|v| v.as_str()))
+        .any(is_openai_plan_spec)
+}
+
 /// `ringo review|design|work ...`: the native runtime when the release gate selects it, else ringo.py.
 fn pipeline(args: Vec<OsString>) -> ExitCode {
     use ringo_cli::rt::Selection;
+    if uses_python_only_backend(&args) {
+        return harness(args);
+    }
     match ringo_cli::rt::select(&ringo_cli::ringo_home()) {
         Ok(Selection::Native(identity)) => {
             let argv: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -585,5 +647,66 @@ mod tests {
         assert_eq!(closest_match("updtae", &cmds, 2), Some("update"));
         assert_eq!(closest_match("doctr", &cmds, 2), Some("doctor"));
         assert_eq!(closest_match("frobnicate", &cmds, 2), None);
+    }
+
+    #[test]
+    fn uses_python_only_backend_uses_last_value_planner_and_spec() {
+        let os = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(!uses_python_only_backend(&os(&[
+            "review",
+            "--backend",
+            "openai-plan",
+            "--backend=claude"
+        ])));
+        assert!(uses_python_only_backend(&os(&[
+            "review",
+            "--backend=claude",
+            "--backend",
+            "openai-plan:gpt-5"
+        ])));
+        assert!(uses_python_only_backend(&os(&["work", "--planner", "openai-plan"])));
+        let dir = std::env::temp_dir().join(format!("ringo-spec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plan = dir.join("plan.json");
+        std::fs::write(&plan, r#"{"writer":"claude","judge":"openai-plan"}"#).unwrap();
+        let plain = dir.join("plain.json");
+        std::fs::write(&plain, r#"{"writer":"claude","judge":"codex"}"#).unwrap();
+        let p = plan.to_str().unwrap();
+        assert!(uses_python_only_backend(&os(&["work", "--spec", p, "--out", "o"])));
+        assert!(uses_python_only_backend(&os(&["work", &format!("--spec={p}")])));
+        assert!(!uses_python_only_backend(&os(&[
+            "work",
+            "--spec",
+            plain.to_str().unwrap()
+        ])));
+        assert!(!uses_python_only_backend(&os(&["review", "--spec", p])));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn uses_python_only_backend_detects_openai_plan_flags() {
+        let os = |items: &[&str]| -> Vec<OsString> { items.iter().map(OsString::from).collect() };
+        assert!(uses_python_only_backend(&os(&["review", "--backend", "openai-plan"])));
+        assert!(uses_python_only_backend(&os(&[
+            "review",
+            "--backend=openai-plan:gpt-5"
+        ])));
+        assert!(uses_python_only_backend(&os(&[
+            "design",
+            "--checker-backend",
+            "openai-plan:gpt-5.4"
+        ])));
+        assert!(!uses_python_only_backend(&os(&["review", "--backend", "claude"])));
+        assert!(!uses_python_only_backend(&os(&[
+            "review",
+            "--backend",
+            "codex-chatgpt"
+        ])));
+        assert!(!uses_python_only_backend(&os(&[
+            "review",
+            "--",
+            "--backend",
+            "openai-plan"
+        ])));
     }
 }

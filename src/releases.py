@@ -16,10 +16,12 @@ from latency import canonical, read_json, sha
 HERE = Path(__file__).resolve().parent.parent
 RUNTIME = ('ringo.py', 'src/harness.py', 'src/taskreport.py', 'src/backends.py', 'src/pipelines.py',
            'src/context.py', 'src/findings.py', 'src/workflow.py', 'src/spec_runner.py', 'src/evaluate.py',
-           'src/improve.py', 'src/releases.py', 'src/latency.py', 'src/research.py')
+           'src/improve.py', 'src/releases.py', 'src/latency.py', 'src/research.py',
+           'src/siwc.py', 'src/check.py', 'src/ledger.py', 'src/routing.py', 'src/report.py')
 # Files that joined the runtime after releases already existed. New bundles always include them; a bundle staged
 # before one joined still verifies without it, since that bundle has no feature that runs it.
-LATER_RUNTIME = {'src/spec_runner.py', 'src/research.py', 'src/taskreport.py'}
+LATER_RUNTIME = {'src/spec_runner.py', 'src/research.py', 'src/taskreport.py',
+                 'src/siwc.py', 'src/check.py', 'src/ledger.py', 'src/routing.py', 'src/report.py'}
 REQUIRED_RUNTIME = set(RUNTIME) - LATER_RUNTIME
 LEGACY_REQUIRED_RUNTIME = {Path(name).name for name in REQUIRED_RUNTIME}
 IDENT = re.compile(r'[0-9a-f]{64}')
@@ -547,6 +549,51 @@ def dispatch(argv):
                            **({'runtime': 'native'} if 'native' in manifest else {})}, argv)
 
 
+def _is_openai_plan_spec(spec):
+    return spec == 'openai-plan' or spec.startswith('openai-plan:')
+
+
+def _uses_python_only_backend(argv):
+    """True when a pipeline invocation selects a Python-only backend (openai-plan).
+
+    A repeated flag counts only by its last value (argparse semantics), and `work` also checks
+    the writer, judge and planner its --spec file names.
+    """
+    flags = {'--backend', '--checker-backend', '--builder', '--reviewer', '--planner'}
+    last, spec = {}, None
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg == '--':
+            break
+        if arg in flags or arg == '--spec':
+            if i + 1 < len(argv):
+                if arg == '--spec':
+                    spec = argv[i + 1]
+                else:
+                    last[arg] = argv[i + 1]
+            i += 2
+            continue
+        if '=' in arg:
+            flag, val = arg.split('=', 1)
+            if flag in flags:
+                last[flag] = val
+            elif flag == '--spec':
+                spec = val
+        i += 1
+    if any(_is_openai_plan_spec(v) for v in last.values()):
+        return True
+    if argv[:1] == ['work'] and spec is not None:
+        try:
+            data = json.loads(Path(spec).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return False  # the workflow reports an unreadable spec itself
+        if isinstance(data, dict):
+            return any(isinstance(data.get(k), str) and _is_openai_plan_spec(data[k])
+                       for k in ('writer', 'judge', 'planner'))
+    return False
+
+
 def execute(bundle, metadata, argv):
     """Stable bootstrap imports the selected runtime directly, avoiding a second CLI load.
 
@@ -558,7 +605,8 @@ def execute(bundle, metadata, argv):
         raise ValueError('runtime modules were imported before release selection; start a fresh CLI process')
     sys._ringo_release = {**metadata, 'checkout_root': str(HERE), 'bootstrap_sha256': sha({name: file_hash(HERE / name)
         for name in ('ringo.py', 'src/releases.py', 'src/latency.py')})}
-    if metadata.get('runtime') == 'native' and argv[:1] in (['review'], ['design'], ['work']):
+    if metadata.get('runtime') == 'native' and argv[:1] in (['review'], ['design'], ['work']) \
+            and not _uses_python_only_backend(argv):
         # The bundled binary runs the pipeline. It refuses RINGO_PINNED unless it is that bundle's own binary.
         binary = bundle / NATIVE['binary']
         sys.stdout.flush()

@@ -496,8 +496,9 @@ def main(argv=None):
         return blocked(f'the change cannot be resolved: {exc}', 'pass --base and --head commits', folder)
     if not base:
         return blocked('there is no base to compare with (a single commit and a clean tree)', 'pass --base', folder)
-    stat = git(repo, 'diff', '--shortstat', base, head, check=False)
-    touched_raw = git(repo, 'diff', '--name-only', base, head, check=False)
+    diff_base = git(repo, 'merge-base', base, head, check=False) or base
+    stat = git(repo, 'diff', '--shortstat', diff_base, head, check=False)
+    touched_raw = git(repo, 'diff', '--name-only', diff_base, head, check=False)
     touched_files = [p.strip() for p in touched_raw.splitlines() if p.strip()]
     receipt['task_kind'] = routing.classify_task_kind(touched_files)
     receipt['change'] = {'base': base, 'head': head, 'head_is': tree, 'diffstat': stat or 'no changes',
