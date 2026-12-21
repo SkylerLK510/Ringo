@@ -41,7 +41,7 @@ pub use commands::{Cmd, DevCmd, OwnAgent, TaskCmd, parse};
 use talk::{TALK_ROUNDS, agreed};
 use talk::{Talk, TalkStep};
 mod markdown;
-use markdown::{cols, fit, markdown_cached};
+use markdown::{FittedLines, cols, fit, markdown_cached, markdown_cached_parts};
 #[cfg(test)]
 use markdown::{markdown, safe_markdown_split};
 
@@ -609,9 +609,18 @@ const HELD_LINK: usize = 60;
 /// written changed in 85 of 1,060 frames before, and the row being written took text back in 18.
 fn steady(text: &str, age: Duration, floor: usize) -> (String, usize, Option<Duration>) {
     let has_fence = text.contains("```");
-    let fenced = has_fence && text.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1;
+    let fenced = has_fence && {
+        let mut fences = 0usize;
+        for (pos, _) in text.match_indices("```") {
+            let line_start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
+            if text[line_start..pos].bytes().all(|b| b == b' ' || b == b'\t') {
+                fences += 1;
+            }
+        }
+        fences % 2 == 1
+    };
     let (mut keep, mut again, mut note) = (text.len(), None, String::new());
-    // Fast-path: skip allocating `lines` unless the last non-empty line actually looks like a table row.
+    // Fast-path: walk backwards with rsplit('\n') (zero Vec allocation) only when the last non-empty line starts with '|'.
     let tail_is_table = text
         .strip_suffix('\n')
         .unwrap_or(text)
@@ -619,18 +628,23 @@ fn steady(text: &str, age: Duration, floor: usize) -> (String, usize, Option<Dur
         .next()
         .is_some_and(|l| l.trim_start().starts_with('|'));
     if !fenced && age < TABLE_HOLD && tail_is_table {
-        // the lines at the end that start a table's rows; an empty line being started is not yet a line
-        let mut lines: Vec<&str> = text.split('\n').collect();
-        let open = lines.last().is_some_and(|l| !l.is_empty());
-        if !open {
-            lines.pop();
+        let body = match text.strip_suffix('\n') {
+            Some(stripped) => stripped,
+            None => text,
+        };
+        let open = !text.ends_with('\n') && !text.is_empty();
+        let mut run = 0usize;
+        let mut pos = body.len();
+        let mut start = body.len();
+        for line in body.rsplit('\n') {
+            if line.trim_start().starts_with('|') {
+                run += 1;
+                start = pos - line.len();
+                pos = start.saturating_sub(1);
+            } else {
+                break;
+            }
         }
-        let run = lines
-            .iter()
-            .rev()
-            .take_while(|l| l.trim_start().starts_with('|'))
-            .count();
-        let start: usize = lines[..lines.len() - run].iter().map(|l| l.len() + 1).sum();
         if run > 0 && start >= floor {
             // its heading and the rule under it are not rows
             let rows = (run - open as usize).saturating_sub(2);
@@ -908,13 +922,23 @@ mod saved_line {
 }
 
 impl Out {
+    fn fitted_rows(&self, width: usize, theme: &Theme) -> FittedLines {
+        match self {
+            Out::Reply(text) => markdown_cached_parts(text, width.saturating_sub(2), theme, true),
+            _ => FittedLines::from_vec(self.rows(width, theme)),
+        }
+    }
+
     fn rows(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         match self {
             Out::Line(line, indent) => fit(line, width, *indent),
             Out::Reply(text) => markdown_cached(text, width.saturating_sub(2), theme)
                 .into_iter()
                 .map(|mut line| {
-                    line.spans.insert(0, Span::raw("  "));
+                    let mut spans = Vec::with_capacity(line.spans.len() + 1);
+                    spans.push(Span::raw("  "));
+                    spans.append(&mut line.spans);
+                    line.spans = spans;
                     line
                 })
                 .collect(),
@@ -1263,6 +1287,11 @@ type CapabilityProbe = (
     Option<ringo_cli::SignIn>,
 );
 
+struct SavedEntry {
+    text: String,
+    json: Option<Box<serde_json::value::RawValue>>,
+}
+
 struct App {
     capability_probes: std::cell::RefCell<std::collections::HashMap<Agent, CapabilityProbe>>,
     s: Session,
@@ -1281,10 +1310,12 @@ struct App {
     cleared: Option<(Vec<char>, usize)>,
     /// The conversation, and each entry fitted to `fitted_w` (fitted lazily; all again when the width changes).
     out: Vec<Out>,
-    fitted: Vec<Vec<Line<'static>>>,
+    fitted: Vec<FittedLines>,
+    /// Streaming edits to already fitted entries, in the current (pre-trim) index space.
+    refit: Vec<usize>,
     fitted_w: usize,
-    /// Incremental width-100 plain-text export cache for `App::save()`, so completed turns are never re-rendered.
-    saved_rows: Vec<Vec<String>>,
+    /// Width-100 text and serialized sidecar cache for `App::save()`, so completed turns are never re-rendered.
+    saved_rows: Vec<SavedEntry>,
     saved_theme: &'static str,
     /// Rows scrolled up from the end (0: following it), where the conversation showed in the last frame and its
     /// first row there, and the text selected with the mouse (from, to) and whether a drag is under way.
@@ -1631,6 +1662,32 @@ fn mascot(state: &str) -> &'static [Vec<&'static str>] {
         .unwrap_or(&[])
 }
 
+/// Printable ASCII is already one cell per byte. Keep Ratatui's paragraph
+/// semantics for graphemes, control characters and explicit alignment.
+fn paint_row(buf: &mut ratatui::buffer::Buffer, row: Rect, line: &Line<'_>) {
+    use ratatui::widgets::Widget;
+    if line.alignment.is_some()
+        || !line
+            .spans
+            .iter()
+            .all(|s| s.content.bytes().all(|b| (32..=126).contains(&b)))
+    {
+        Paragraph::new(line.clone()).render(row, buf);
+        return;
+    }
+    let mut x = row.x;
+    for span in &line.spans {
+        let style = line.style.patch(span.style);
+        for byte in span.content.bytes() {
+            if x >= row.right() {
+                return;
+            }
+            buf[(x, row.y)].set_char(char::from(byte)).set_style(style);
+            x += 1;
+        }
+    }
+}
+
 impl App {
     fn new(s: Session, agents: Vec<Agent>, label: String, theme: Theme, history: Vec<String>) -> App {
         App {
@@ -1649,6 +1706,7 @@ impl App {
             cleared: None,
             out: Vec::new(),
             fitted: Vec::new(),
+            refit: Vec::new(),
             fitted_w: 0,
             saved_rows: Vec::new(),
             saved_theme: theme.name,
@@ -2007,7 +2065,7 @@ impl App {
                     Said::Reply(text) => match self.streams.remove(&id) {
                         Some(s) if s.at < self.out.len() => {
                             self.out[s.at] = Out::Reply(clean(&text));
-                            self.fitted.truncate(s.at);
+                            self.refit.push(s.at);
                             self.saved_rows.truncate(s.at);
                             self.gap();
                         }
@@ -2086,7 +2144,7 @@ impl App {
             return false;
         }
         self.out[s.at] = Out::Reply(text);
-        self.fitted.truncate(s.at);
+        self.refit.push(s.at);
         self.saved_rows.truncate(s.at);
         true
     }
@@ -5480,7 +5538,7 @@ impl App {
     /// The row of the fitted conversation that a row of an entry is now; a row its entry no longer has (fitted
     /// again, it came out shorter) is its last.
     fn row_of(&self, (entry, row): (usize, usize)) -> usize {
-        let before: usize = self.fitted.iter().take(entry).map(Vec::len).sum();
+        let before: usize = self.fitted.iter().take(entry).map(FittedLines::len).sum();
         before
             + self
                 .fitted
@@ -5568,7 +5626,7 @@ impl App {
         };
         self.fitted
             .iter()
-            .flatten()
+            .flat_map(FittedLines::iter)
             .enumerate()
             .skip(a.0)
             .take(b.0 - a.0 + 1)
@@ -5584,6 +5642,15 @@ impl App {
 
     /// Fits the entries not yet fitted to `width` (every entry after the width changed); the conversation's rows.
     fn fit_to(&mut self, width: usize) -> usize {
+        // A stream can precede hundreds of unchanged entries from another job.
+        // Refit it alone, before trimming can shift indices. A resize rebuilds everything.
+        for at in self.refit.drain(..) {
+            if width == self.fitted_w
+                && let Some(rows) = self.fitted.get_mut(at)
+            {
+                *rows = self.out[at].fitted_rows(width, &self.theme);
+            }
+        }
         if self.out.len() > KEEP {
             let extra = self.out.len() - KEEP;
             self.out.drain(..extra);
@@ -5603,10 +5670,10 @@ impl App {
             self.fitted_w = width;
         }
         while self.fitted.len() < self.out.len() {
-            let rows = self.out[self.fitted.len()].rows(width, &self.theme);
+            let rows = self.out[self.fitted.len()].fitted_rows(width, &self.theme);
             self.fitted.push(rows);
         }
-        self.fitted.iter().map(Vec::len).sum()
+        self.fitted.iter().map(FittedLines::len).sum()
     }
 
     /// The conversation's rows that fit `area`, scrolled as set, with the selection shown. Scrolled up, the row at
@@ -5630,16 +5697,26 @@ impl App {
         let top = total.saturating_sub(h + self.scroll);
         self.scrolled = self.scroll;
         self.anchor = (self.scroll > 0).then(|| self.place(top));
-        let shown: Vec<Line<'static>> = self
-            .fitted
-            .iter()
-            .flatten()
-            .chain(live_rows.iter())
-            .skip(top)
-            .take(h)
-            .cloned()
-            .collect();
-        f.render_widget(Paragraph::new(shown), area);
+        // Borrow visible rows directly, walking from whichever end is closer.
+        let rows = self.fitted.iter().flat_map(FittedLines::iter).chain(live_rows.iter());
+        let visible = h.min(total);
+        let mut paint = |i: usize, line: &Line<'_>| {
+            let row = Rect {
+                y: area.y + i as u16,
+                height: 1,
+                ..area
+            };
+            paint_row(f.buffer_mut(), row, line);
+        };
+        if self.scroll < top {
+            for (i, line) in rows.rev().skip(self.scroll).take(visible).enumerate() {
+                paint(visible - 1 - i, line);
+            }
+        } else {
+            for (i, line) in rows.skip(top).take(visible).enumerate() {
+                paint(i, line);
+            }
+        }
         // until the owner says something: where to start, centred a third of the way down, under any notes
         let splash = if self.spoke {
             Vec::new()
@@ -6162,10 +6239,12 @@ impl App {
             let [view, bar, side] =
                 Layout::horizontal([Constraint::Min(1), Constraint::Length(1), Constraint::Length(PANEL_W)])
                     .areas(middle);
-            f.render_widget(
-                Paragraph::new(vec![Line::styled("│", t.border); bar.height as usize]),
-                bar,
-            );
+            if !bar.is_empty() {
+                let buf = f.buffer_mut();
+                for y in bar.top()..bar.bottom() {
+                    buf[(bar.x, y)].set_symbol("│").set_style(t.border);
+                }
+            }
             let side = Rect {
                 x: side.x + 1,
                 width: side.width.saturating_sub(1),
@@ -6175,19 +6254,20 @@ impl App {
                 Paragraph::new(self.panel(side.width as usize, side.height as usize)),
                 side,
             );
-            (view, Some((bar.x - area.x) as usize))
+            (view, Some(bar.x))
         } else {
             (middle, None)
         };
-        let ruled = |joint: &str| -> Line<'static> {
-            let mut text = "─".repeat(w);
-            if let Some(at) = split {
-                text = format!("{}{joint}{}", "─".repeat(at), "─".repeat(w.saturating_sub(at + 1)));
+        // These dividers consist entirely of known single-cell glyphs.
+        for (row, joint) in [(rule, "┬"), (base, "┴")] {
+            if !row.is_empty() {
+                let buf = f.buffer_mut();
+                for x in row.left()..row.right() {
+                    let glyph = if Some(x) == split { joint } else { "─" };
+                    buf[(x, row.y)].set_symbol(glyph).set_style(t.border);
+                }
             }
-            Line::styled(text, t.border)
-        };
-        f.render_widget(Paragraph::new(ruled("┬")), rule);
-        f.render_widget(Paragraph::new(ruled("┴")), base);
+        }
         self.conversation(f, view, live.panel);
         f.render_widget(Paragraph::new(live.queue.clone()), below);
         f.render_widget(Paragraph::new(live.menu.clone()), menu);
@@ -6426,18 +6506,32 @@ impl App {
     /// The conversation as plain text, saved in the session's folder when the shell ends.
     fn save(&mut self) -> Option<PathBuf> {
         use sha2::{Digest, Sha256};
-        let render_entry = |o: &Out, theme: &Theme| -> Vec<String> {
-            o.rows(100, theme)
-                .into_iter()
-                .map(|l| {
-                    l.spans
-                        .iter()
-                        .map(|s| s.content.as_ref())
-                        .collect::<String>()
-                        .trim_end()
-                        .to_string()
-                })
-                .collect()
+        // Borrow the shared Markdown prefix and keep one newline-delimited export per entry.
+        let render_text = |o: &Out| {
+            let rows = o.fitted_rows(100, &self.theme);
+            let mut text = String::with_capacity(match o {
+                Out::Reply(source) => source.len(),
+                _ => 80,
+            });
+            for line in rows.iter() {
+                let start = text.len();
+                for span in &line.spans {
+                    text.push_str(&span.content);
+                }
+                text.truncate(start + text[start..].trim_end().len());
+                text.push('\n');
+            }
+            text
+        };
+        let render_entry = |o: &Out| {
+            let text = render_text(o);
+            // Retain ordinary entries only. Large entries and serialization errors
+            // go through the normal snapshot serializer and its error handling.
+            let json = (text.len() <= 64 * 1024)
+                .then(|| serde_json::value::to_raw_value(o).ok())
+                .flatten()
+                .filter(|raw| raw.get().len() <= 64 * 1024);
+            SavedEntry { text, json }
         };
         if self.saved_theme != self.theme.name {
             self.saved_rows.clear();
@@ -6450,25 +6544,58 @@ impl App {
             .map(|s| (s.at, Out::Reply(closed(clean(&s.raw)))))
             .collect();
         let cache_limit = self.streams.values().map(|s| s.at).min().unwrap_or(self.out.len());
-        if self.saved_rows.len() > cache_limit {
-            self.saved_rows.truncate(cache_limit);
+        self.saved_rows.truncate(cache_limit);
+        let pending = &self.out[self.saved_rows.len()..cache_limit];
+        // Use bounded parallelism for large cold exports. Join in source order,
+        // falling back to the caller if a worker cannot be started.
+        let workers = if pending.len() >= 512 {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+        } else {
+            1
+        };
+        if workers == 1 {
+            self.saved_rows.extend(pending.iter().map(render_entry));
+        } else {
+            std::thread::scope(|scope| {
+                let mut chunks = pending.chunks(pending.len().div_ceil(workers));
+                let first = chunks.next().expect("nonempty export");
+                let jobs: Vec<_> = chunks
+                    .map(|chunk| {
+                        let job = std::thread::Builder::new()
+                            .spawn_scoped(scope, move || chunk.iter().map(render_entry).collect::<Vec<_>>());
+                        (chunk, job)
+                    })
+                    .collect();
+                self.saved_rows.extend(first.iter().map(render_entry));
+                for (chunk, job) in jobs {
+                    match job {
+                        Ok(handle) => self.saved_rows.extend(handle.join().expect("export worker")),
+                        Err(_) => self.saved_rows.extend(chunk.iter().map(render_entry)),
+                    }
+                }
+            });
         }
-        while self.saved_rows.len() < cache_limit {
-            let idx = self.saved_rows.len();
-            self.saved_rows.push(render_entry(&self.out[idx], &self.theme));
+        #[derive(serde::Serialize)]
+        #[serde(untagged)]
+        enum Entry<'a> {
+            Cached(&'a serde_json::value::RawValue),
+            Live(&'a Out),
         }
-        let entries: Vec<&Out> = self
-            .out
-            .iter()
-            .enumerate()
-            .map(|(i, o)| whole.get(&i).unwrap_or(o))
-            .collect();
-        let mut text: Vec<String> = self.saved_rows.iter().flat_map(|rows| rows.iter().cloned()).collect();
-        for (i, o) in entries.iter().enumerate().skip(cache_limit) {
-            text.extend(render_entry(o, &self.theme));
-            let _ = i;
+        let mut text = String::with_capacity(self.saved_rows.iter().map(|row| row.text.len()).sum());
+        let mut entries = Vec::with_capacity(self.out.len());
+        for (i, o) in self.out.iter().enumerate() {
+            if let Some(row) = self.saved_rows.get(i) {
+                text.push_str(&row.text);
+                entries.push(row.json.as_deref().map_or(Entry::Live(o), Entry::Cached));
+            } else {
+                let live = whole.get(&i).unwrap_or(o);
+                text.push_str(&render_text(live));
+                entries.push(Entry::Live(live));
+            }
         }
-        let text = text.join("\n") + "\n";
+        if text.is_empty() {
+            text.push('\n');
+        }
         let path = self.s.dir.join("conversation.txt");
         // Keep the readable export for older versions. The sidecar retains Markdown and layout, and is bound to
         // that exact export so a crash between the two writes cannot restore a stale display.
@@ -6476,11 +6603,25 @@ impl App {
             self.record_failure("save-conversation", format!("could not write {}: {e}", path.display()));
             return None;
         }
-        let snapshot = serde_json::json!({"version": 1, "text_sha256": format!("{:x}", Sha256::digest(text.as_bytes())),
-                                          "entries": entries});
+        #[derive(serde::Serialize)]
+        struct Snapshot<'a> {
+            version: u8,
+            text_sha256: &'a str,
+            entries: &'a [Entry<'a>],
+        }
+        let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let snapshot = Snapshot {
+            version: 1,
+            text_sha256: &digest,
+            entries: &entries,
+        };
         let part = path.with_extension("json.part");
         let sidecar = path.with_extension("json");
-        let saved = std::fs::write(&part, snapshot.to_string()).and_then(|_| std::fs::rename(&part, &sidecar));
+        let mut bytes = Vec::with_capacity(text.len());
+        let saved = serde_json::to_writer(&mut bytes, &snapshot)
+            .map_err(std::io::Error::other)
+            .and_then(|_| std::fs::write(&part, bytes))
+            .and_then(|_| std::fs::rename(&part, &sidecar));
         if let Err(e) = saved {
             self.record_failure(
                 "save-conversation",
@@ -6508,25 +6649,19 @@ impl App {
             }
         };
         let sidecar = path.with_extension("json");
+        #[derive(serde::Deserialize)]
+        struct SavedConversation {
+            version: u64,
+            text_sha256: String,
+            entries: Vec<Out>,
+        }
         let entries = match std::fs::read(&sidecar) {
-            Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                Ok(s) => {
-                    let expected_sha = format!("{:x}", Sha256::digest(text.as_bytes()));
-                    if s["version"] == 1 && s["text_sha256"].as_str() == Some(expected_sha.as_str()) {
-                        match serde_json::from_value::<Vec<Out>>(s["entries"].clone()) {
-                            Ok(entries) => Some(entries),
-                            Err(e) => {
-                                self.record_failure(
-                                    "restore-conversation",
-                                    format!(
-                                        "invalid entries in {} (using plain text fallback): {e}",
-                                        sidecar.display()
-                                    ),
-                                );
-                                None
-                            }
-                        }
-                    } else {
+            Ok(bytes) => {
+                let expected_sha = format!("{:x}", Sha256::digest(text.as_bytes()));
+                // Single-pass typed parse for valid sidecars (no intermediate Value DOM or entries clone).
+                match serde_json::from_slice::<SavedConversation>(&bytes) {
+                    Ok(s) if s.version == 1 && s.text_sha256 == expected_sha => Some(s.entries),
+                    Ok(_) => {
                         self.record_failure(
                             "restore-conversation",
                             format!(
@@ -6536,15 +6671,43 @@ impl App {
                         );
                         None
                     }
+                    Err(_) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        Ok(s) => {
+                            if s["version"] == 1 && s["text_sha256"].as_str() == Some(expected_sha.as_str()) {
+                                match serde_json::from_value::<Vec<Out>>(s["entries"].clone()) {
+                                    Ok(entries) => Some(entries),
+                                    Err(e) => {
+                                        self.record_failure(
+                                            "restore-conversation",
+                                            format!(
+                                                "invalid entries in {} (using plain text fallback): {e}",
+                                                sidecar.display()
+                                            ),
+                                        );
+                                        None
+                                    }
+                                }
+                            } else {
+                                self.record_failure(
+                                    "restore-conversation",
+                                    format!(
+                                        "{} checksum/version mismatch (using plain text fallback)",
+                                        sidecar.display()
+                                    ),
+                                );
+                                None
+                            }
+                        }
+                        Err(e) => {
+                            self.record_failure(
+                                "restore-conversation",
+                                format!("could not parse {} (using plain text fallback): {e}", sidecar.display()),
+                            );
+                            None
+                        }
+                    },
                 }
-                Err(e) => {
-                    self.record_failure(
-                        "restore-conversation",
-                        format!("could not parse {} (using plain text fallback): {e}", sidecar.display()),
-                    );
-                    None
-                }
-            },
+            }
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     self.record_failure(
@@ -7054,7 +7217,7 @@ pub fn run(start: Start) -> ExitCode {
         }
         app.feed();
         dirty |= app.settle();
-        dirty |= app.fitted.len() != app.out.len();
+        dirty |= !app.refit.is_empty() || app.fitted.len() != app.out.len();
         if app.toast.as_ref().is_some_and(|(_, at)| at.elapsed() >= TOAST) {
             app.toast = None;
             dirty = true;
@@ -11322,6 +11485,54 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         out
     }
 
+    #[test]
+    fn fitted_rows_paint_like_paragraphs() {
+        use ratatui::{buffer::Buffer, widgets::Widget};
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        for line in [
+            Line::from(vec![Span::raw(" ab"), Span::styled("c def", bold)])
+                .style(Style::new().fg(ratatui::style::Color::Red)),
+            Line::from("a日e\u{301}"),
+            Line::from("a\tb"),
+            Line::from("right").right_aligned(),
+            Line::default(),
+        ] {
+            for width in 0..12 {
+                let row = Rect::new(2, 1, width, 1);
+                let mut expected = Buffer::empty(Rect::new(0, 0, 16, 3));
+                let mut actual = expected.clone();
+                Paragraph::new(line.clone()).render(row, &mut expected);
+                paint_row(&mut actual, row, &line);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_edits_keep_later_entries_fitted() {
+        let mut a = app(&["claude"]);
+        a.out = vec![Out::Reply("old".into()), Out::Reply("unchanged".into())];
+        a.fit_to(80);
+        let later = a.fitted[1].iter().next().unwrap().spans.as_ptr();
+        a.streams.insert(
+            1,
+            Stream {
+                at: 0,
+                raw: "new reply".into(),
+                pending_cr: false,
+                last: Instant::now(),
+                floor: 0,
+                due: None,
+            },
+        );
+        assert!(a.show_stream(1, Duration::from_secs(5)));
+        assert!(!a.refit.is_empty());
+        a.fit_to(80);
+        assert_eq!(a.fitted[1].iter().next().unwrap().spans.as_ptr(), later);
+        assert!(a.fitted[0].iter().next().unwrap().to_string().contains("new reply"));
+        assert!(a.refit.is_empty());
+    }
+
     /// Not a check: prints what the path a reply is written through costs and how still its rows stay.
     /// cargo test --release measure_ -- --ignored --nocapture --test-threads 1
     #[cfg(unix)]
@@ -11372,7 +11583,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
                 a.feed();
                 terminal.draw(|f| a.draw(f)).unwrap();
                 us.push(at.elapsed().as_micros());
-                let cur = plain(&a.fitted[a.streams[&1].at]);
+                let cur = plain(&a.fitted[a.streams[&1].at].to_vec());
                 if let Some(last) = prev.len().checked_sub(1) {
                     let show = std::env::var_os("RINGO_MEASURE_SHOW").is_some();
                     if let Some(i) = (0..last).find(|&i| cur.get(i) != Some(&prev[i])) {
@@ -11452,6 +11663,22 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             })
             .collect();
         stats("a frame of it with nothing new", us, String::new());
+        a.s.shutdown();
+
+        // Distinct prefixes keep this case independent of repeated Markdown cache hits.
+        let mut a = start(&fake);
+        for i in 0..300 {
+            a.echo(&format!("request {i}"));
+            a.out
+                .extend((0..10).map(|k| Out::Step(format!("Read src/file{i}_{k}.rs · 40 lines"))));
+            a.reply(&format!("Turn {i}\n\n{short}"));
+        }
+        terminal.draw(|f| a.draw(f)).unwrap();
+        for label in ["varied", "unchanged"] {
+            let at = Instant::now();
+            assert!(a.save().is_some());
+            println!("{label} save {} µs", at.elapsed().as_micros());
+        }
         a.s.shutdown();
         let _ = std::fs::remove_file(&fake);
     }
@@ -11927,6 +12154,53 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         // Link reference definition appended later must still match full markdown render.
         let with_ref = format!("{doc}\nSee [home][h].\n\n[h]: https://example.com\n");
         assert_eq!(markdown_cached(&with_ref, 80, &theme), markdown(&with_ref, 80, &theme));
+    }
+
+    #[test]
+    fn bulk_save_preserves_row_order_whitespace_and_streams() {
+        let mut a = app(&["claude"]);
+        a.s.dir = std::env::temp_dir().join(format!("ringo-bulk-save-{}", std::process::id()));
+        std::fs::create_dir_all(&a.s.dir).unwrap();
+        for i in 0..180 {
+            a.echo(&format!("request {i}"));
+            a.out.push(Out::Step(format!("Edit {i}.rs\n+ text  \n- 日")));
+            a.reply(&format!("## Reply {i}\n\n{}\n\n**end**", "café 日 ".repeat(80)));
+        }
+        let mut expected = String::new();
+        for entry in &a.out {
+            for row in entry.rows(100, &a.theme) {
+                expected.push_str(row.to_string().trim_end());
+                expected.push('\n');
+            }
+        }
+        let at = a.out.len();
+        assert!(at > 512);
+        a.out.push(Out::Reply("partial".into()));
+        a.streams.insert(
+            1,
+            Stream {
+                at,
+                raw: "partial word".into(),
+                pending_cr: false,
+                last: Instant::now(),
+                floor: 0,
+                due: None,
+            },
+        );
+        expected.push_str("  partial word\n");
+        let path = a.save().unwrap();
+        assert_eq!(a.saved_rows.len(), at);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        let sidecar = std::fs::read(path.with_extension("json")).unwrap();
+        assert!(a.saved_rows.iter().all(|entry| entry.json.is_some()));
+        // Force the ordinary serializer for every entry and compare the full snapshot.
+        for entry in &mut a.saved_rows {
+            entry.json = None;
+        }
+        a.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(std::fs::read(path.with_extension("json")).unwrap(), sidecar);
+        std::fs::remove_dir_all(&a.s.dir).unwrap();
     }
 
     #[test]

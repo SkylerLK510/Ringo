@@ -13,7 +13,6 @@
 //! int()'s 4300 digits, Unicode decimal digits included).
 
 use crate::rt::{Error, Exc, Result, context, pipelines, py};
-use fancy_regex::Regex as Fancy;
 use regex::Regex;
 use serde_json::{Map, Number, Value};
 use std::collections::{HashMap, HashSet};
@@ -31,13 +30,14 @@ fn seg() -> String {
 /// A path ('/' or '\\' separated, cleaned later): segments with a final '.ext' (lower-case led, or one capital
 /// such as .R), or at least one '/', or a well-known bare file name. Not inside a longer token, and not followed by
 /// more path characters.
-pub static FILE: LazyLock<String> = LazyLock::new(|| file(""));
+pub static FILE: LazyLock<String> = LazyLock::new(|| file_core(""));
 
-/// FILE, with `more` added to its alternatives.
-fn file(more: &str) -> String {
+/// FILE, with `more` added to its alternatives (boundary lookarounds are checked in `locations` so matching stays
+/// linear-time in `regex` without `fancy-regex`).
+fn file_core(more: &str) -> String {
     let seg = seg();
     format!(
-        r"(?<![{W}./\\@+\-\[\]])(/?(?:{seg}+[/\\])*{seg}*\.(?:[a-z][A-Za-z0-9]{{0,9}}|[A-Z][A-Z0-9]{{0,9}})|/?(?:{seg}+[/\\])+{seg}+|Dockerfile|Makefile|Gemfile|Rakefile|Procfile{more})(?![{W}@+\-\[\]/]|\.[{W}])"
+        r"(/?(?:{seg}+[/\\])*{seg}*\.(?:[a-z][A-Za-z0-9]{{0,9}}|[A-Z][A-Z0-9]{{0,9}})|/?(?:{seg}+[/\\])+{seg}+|Dockerfile|Makefile|Gemfile|Rakefile|Procfile{more})"
     )
 }
 
@@ -45,14 +45,21 @@ fn file(more: &str) -> String {
 fn lines() -> String {
     format!(r"`?(?:(?::L?|#L|:[{S}]*lines?[{S}]+)~?(\d+)(?:[{S}]*[-–][{S}]*L?~?(\d+))?)?")
 }
-static LOC: LazyLock<Fancy> = LazyLock::new(|| Fancy::new(&format!("{}{}", *FILE, lines())).expect("a valid pattern"));
-/// Where a finding states its location (the `- Location:` line, the heading's trailing parentheses), a capitalised
-/// bare name with a line number is a file too: README:12, LICENSE:1, CODEOWNERS:4. Not in prose, where Note:2 is no
-/// file.
-static NAMED: LazyLock<Fancy> = LazyLock::new(|| {
-    let bare = format!(r"|[A-Z][{W}+\-]*(?=`?(?::L?|#L)~?\d)");
-    Fancy::new(&format!("{}{}", file(&bare), lines())).expect("a valid pattern")
-});
+// Check the right boundary inside the regex so a rejected extension or known
+// filename can fall through to another alternative at the same byte offset.
+// The delimiter is only inspected: parse line numbers from the captured path end.
+fn path_pattern(more: &str) -> Regex {
+    re(&format!(r"{}(?:\z|[^{W}.@+\-\[\]/]|\.(?:\z|[^{W}]))", file_core(more)))
+}
+static LOC: LazyLock<Regex> = LazyLock::new(|| path_pattern(""));
+static NAMED: LazyLock<Regex> = LazyLock::new(|| path_pattern(&format!(r"|([A-Z][{W}+\-]*)")));
+static LINE_SUFFIX: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"\A{}", lines())));
+static BARE_LINE_PREFIX: LazyLock<Regex> = LazyLock::new(|| re(r"\A`?(?::L?|#L)~?\d"));
+
+fn left_blocked(prev: Option<char>) -> bool {
+    prev.is_some_and(|c| py::is_word(c) || matches!(c, '.' | '/' | '\\' | '@' | '+' | '-' | '[' | ']'))
+}
+
 static FIELD_START: LazyLock<Regex> =
     LazyLock::new(|| re(&format!(r"\A([{S}]*)[-*][{S}]*\**[A-Z][{W} -]{{0,30}}\**[{S}]*:")));
 static TRAILING: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"\(([^()]*(?:\([^()]*\)[^()]*)*)\)[{S}*.]*\z")));
@@ -170,12 +177,32 @@ const BARE_NAMES: [&str; 5] = ["Dockerfile", "Makefile", "Gemfile", "Rakefile", 
 /// bare names count.
 pub fn locations(text: &str, need_line: bool, named: bool) -> Result<Vec<Anchor>> {
     let (mut out, mut seen) = (Vec::new(), HashSet::new());
-    let pattern: &Fancy = if named { &NAMED } else { &LOC };
-    for m in pattern.captures_iter(text) {
-        let m = m.map_err(|e| Error::value(e.to_string()))?;
-        let path = clean(m.get(1).map_or("", |g| g.as_str()));
+    let pattern: &Regex = if named { &NAMED } else { &LOC };
+    let mut pos = 0;
+    while pos <= text.len() {
+        let Some(m) = pattern.captures_at(text, pos) else {
+            break;
+        };
+        let path_m = m.get(1).expect("group 1");
+        let (p_start, p_end) = (path_m.start(), path_m.end());
+        let prev = text[..p_start].chars().next_back();
+        let after = &text[p_end..];
+        let is_bare = named && m.get(2).is_some();
+        if left_blocked(prev) {
+            let step = text[p_start..].chars().next().map_or(1, char::len_utf8);
+            pos = p_start + step;
+            continue;
+        }
+        if is_bare && !BARE_LINE_PREFIX.is_match(after) {
+            // No suffix of this bare token can acquire a line reference at `p_end`.
+            pos = p_end;
+            continue;
+        }
+        let suffix = LINE_SUFFIX.captures(after).expect("optional line suffix");
+        pos = p_end + suffix.get(0).unwrap().end();
+        let path = clean(path_m.as_str());
         let base = path.rsplit('/').next().unwrap_or("");
-        let (g2, g3) = (m.get(2).map(|g| g.as_str()), m.get(3).map(|g| g.as_str()));
+        let (g2, g3) = (suffix.get(1).map(|g| g.as_str()), suffix.get(2).map(|g| g.as_str()));
         if path.is_empty()
             || seen.contains(&path)
             || (need_line
@@ -465,4 +492,44 @@ pub fn reviewbench(found: &[Map<String, Value>], pr: &Map<String, Value>, agent:
     out.insert("agent".into(), Value::String(agent.into()));
     out.insert("findings".into(), Value::Array(entries));
     Ok(Value::Object(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_prefixes_do_not_hide_longer_alternatives() {
+        for (path, line) in [(".github/CODEOWNERS", 4), ("cli/.dockerignore", 2), ("MakefileX", 3)] {
+            let text = format!("{path}:{line}");
+            assert_eq!(
+                locations(&text, true, true).unwrap(),
+                vec![(path.into(), Line::new(line), Line::new(line))]
+            );
+        }
+    }
+
+    #[test]
+    fn locations_matches_boundaries_and_named_bare_files_without_fancy_regex() {
+        let got = locations("see README:12, Note: lines 4, and xfoo.py:3", false, true).unwrap();
+        let paths: Vec<_> = got
+            .iter()
+            .map(|(p, s, e)| (p.as_str(), s.0.as_str(), e.0.as_str()))
+            .collect();
+        assert_eq!(paths, vec![("README", "12", "12"), ("xfoo.py", "3", "3")]);
+
+        let named_md = locations("README.md and `README`:12", false, true).unwrap();
+        let paths: Vec<_> = named_md
+            .iter()
+            .map(|(p, s, e)| (p.as_str(), s.0.as_str(), e.0.as_str()))
+            .collect();
+        assert_eq!(paths, vec![("README.md", "1", "1"), ("README", "12", "12")]);
+
+        let loc_only = locations("Note:2 and café.py:7-9 and a.b12345678901", false, false).unwrap();
+        let paths: Vec<_> = loc_only
+            .iter()
+            .map(|(p, s, e)| (p.as_str(), s.0.as_str(), e.0.as_str()))
+            .collect();
+        assert_eq!(paths, vec![("café.py", "7", "9")]);
+    }
 }

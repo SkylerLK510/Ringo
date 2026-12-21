@@ -471,19 +471,61 @@ impl StateLedger {
 
     /// Computes live freshness (`LIVE` vs `STALE_REQUIRES_READ`) for tracked files against `repo`.
     pub fn file_freshness(&self, repo: Option<&Path>) -> Vec<(String, FreshnessState)> {
-        self.files
-            .values()
-            .map(|tf| {
-                let state = match (repo, &tf.blob_sha) {
-                    (Some(r), Some(recorded)) => match git_blob_sha(r, &tf.path) {
-                        Some(current) if &current == recorded => FreshnessState::Live,
+        let Some(r) = repo else {
+            return self
+                .files
+                .values()
+                .map(|tf| (tf.path.clone(), FreshnessState::Live))
+                .collect();
+        };
+        let mut batch_paths: Vec<(usize, PathBuf)> = Vec::new();
+        let mut results: Vec<(String, FreshnessState)> = Vec::with_capacity(self.files.len());
+        let mut expected: Vec<Option<&str>> = Vec::with_capacity(self.files.len());
+        for (idx, tf) in self.files.values().enumerate() {
+            results.push((tf.path.clone(), FreshnessState::Live));
+            let Some(recorded) = tf.blob_sha.as_deref() else {
+                expected.push(None);
+                continue;
+            };
+            expected.push(Some(recorded));
+            let target = Path::new(&tf.path);
+            let full = if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                r.join(target)
+            };
+            let s = full.to_str();
+            if full.is_file() {
+                if s.is_some_and(|p| !p.contains('\n') && !p.contains('\r')) {
+                    batch_paths.push((idx, full));
+                } else {
+                    results[idx].1 = match git_blob_sha(r, &tf.path) {
+                        Some(current) if current == recorded => FreshnessState::Live,
                         _ => FreshnessState::StaleRequiresRead,
-                    },
-                    _ => FreshnessState::Live,
+                    };
+                }
+            } else {
+                results[idx].1 = FreshnessState::StaleRequiresRead;
+            }
+        }
+        if batch_paths.len() == 1 {
+            let (idx, _) = &batch_paths[0];
+            let recorded = expected[*idx].expect("expected sha");
+            results[*idx].1 = match git_blob_sha(r, &results[*idx].0) {
+                Some(current) if current == recorded => FreshnessState::Live,
+                _ => FreshnessState::StaleRequiresRead,
+            };
+        } else if batch_paths.len() > 1 {
+            let shas = git_blob_shas_batch(r, &batch_paths);
+            for (pos, (idx, _)) in batch_paths.iter().enumerate() {
+                let recorded = expected[*idx].expect("expected sha");
+                results[*idx].1 = match shas.get(pos).and_then(Option::as_deref) {
+                    Some(current) if current == recorded => FreshnessState::Live,
+                    _ => FreshnessState::StaleRequiresRead,
                 };
-                (tf.path.clone(), state)
-            })
-            .collect()
+            }
+        }
+        results
     }
 
     /// Renders a deterministic, structured XML `<ringo_epoch_brief>` for fresh session handoffs.
@@ -799,11 +841,55 @@ fn git_blob_sha(repo: &Path, rel_or_abs: &str) -> Option<String> {
     (!sha.is_empty()).then_some(sha)
 }
 
+fn git_blob_shas_batch(repo: &Path, items: &[(usize, PathBuf)]) -> Vec<Option<String>> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo)
+        .args(["hash-object", "--stdin-paths"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let fallback = || items.iter().map(|(_, p)| git_blob_sha(repo, p.to_str()?)).collect();
+    let Ok(mut child) = cmd.spawn() else { return fallback() };
+    // Git writes hashes while reading paths. Drain stdout concurrently so
+    // neither pipe can fill and block the other on a large working set.
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let (written, output) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || items.iter().try_for_each(|(_, p)| writeln!(stdin, "{}", p.display())));
+        let output = child.wait_with_output();
+        (writer.join(), output)
+    });
+    let (Ok(Ok(())), Ok(out)) = (written, output) else {
+        return fallback();
+    };
+    if !out.status.success() {
+        return fallback();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let shas: Vec<_> = text.lines().map(|s| Some(s.trim().to_owned())).collect();
+    if shas.len() != items.len() {
+        return fallback();
+    }
+    shas
+}
+
 pub(crate) fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    if !s.bytes().any(|b| matches!(b, b'&' | b'<' | b'>' | b'"')) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Only a writer holding blackboard.lock may repair an interrupted append.
@@ -994,6 +1080,74 @@ mod tests {
         assert_eq!(superseded.len(), 2);
         assert_eq!(active.len(), 1);
         assert!(active[0].text.contains("SHA-256"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_batch_drains_stdout_and_isolates_a_missing_path() {
+        let dir = temp_dir("freshness-pipes");
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let file = dir.join("good");
+        fs::write(&file, "data").unwrap();
+        let sha = git_blob_sha(&dir, "good").unwrap();
+        let large = vec![(0, file.clone()); 6000];
+        let got = git_blob_shas_batch(&dir, &large);
+        assert_eq!(got.len(), large.len());
+        assert!(got.iter().all(|v| v.as_ref() == Some(&sha)));
+        let missing = dir.join("missing");
+        assert_eq!(
+            git_blob_shas_batch(&dir, &[(0, file), (1, missing)]),
+            vec![Some(sha), None]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn batched_file_freshness_detects_live_stale_and_missing_files() {
+        let dir = temp_dir("freshness-batch");
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        let c = dir.join("c.txt");
+        fs::write(&a, "one\n").unwrap();
+        fs::write(&b, "two\n").unwrap();
+        fs::write(&c, "three\n").unwrap();
+
+        let mut ledger = StateLedger::load(&dir);
+        ledger.track_file(1, "a.txt", Some(&dir)).unwrap();
+        ledger.track_file(1, "b.txt", Some(&dir)).unwrap();
+        ledger.track_file(1, "c.txt", Some(&dir)).unwrap();
+
+        fs::write(&b, "two-modified\n").unwrap();
+        fs::remove_file(&c).unwrap();
+
+        let got = ledger.file_freshness(Some(&dir));
+        assert_eq!(
+            got,
+            vec![
+                ("a.txt".to_string(), FreshnessState::Live),
+                ("b.txt".to_string(), FreshnessState::StaleRequiresRead),
+                ("c.txt".to_string(), FreshnessState::StaleRequiresRead),
+            ]
+        );
+        assert_eq!(xml_escape(r#"a&b<c>"d""#), "a&amp;b&lt;c&gt;&quot;d&quot;");
 
         let _ = fs::remove_dir_all(&dir);
     }

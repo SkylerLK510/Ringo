@@ -7,6 +7,9 @@ use unicode_width::UnicodeWidthChar;
 
 /// Columns a string takes (per character, as `fit` counts them).
 pub(super) fn cols(text: &str) -> usize {
+    if text.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return text.len();
+    }
     text.chars().map(|c| c.width().unwrap_or(0)).sum()
 }
 
@@ -15,12 +18,21 @@ pub(super) fn cols(text: &str) -> usize {
 /// terminals disagree on how wide they make a character, and a disagreement shifts the rest of the row.
 pub(super) fn fit(line: &Line<'static>, width: usize, indent: usize) -> Vec<Line<'static>> {
     let width = width.max(1);
-    // Fast path: lines that already fit within width and contain no emoji variation selector need no wrapping.
-    if !line.spans.iter().any(|s| s.content.contains('\u{FE0F}')) {
-        let total_w: usize = line.spans.iter().map(|s| cols(&s.content)).sum();
-        if total_w <= width {
-            return vec![line.clone()];
+    // Single-pass fast path: lines within width without U+FE0F need no wrapping.
+    let mut total_w = 0usize;
+    let mut has_fe0f = false;
+    for s in &line.spans {
+        if s.content.contains('\u{FE0F}') {
+            has_fe0f = true;
+            break;
         }
+        total_w += cols(&s.content);
+        if total_w > width {
+            break;
+        }
+    }
+    if !has_fe0f && total_w <= width {
+        return vec![line.clone()];
     }
     let indent = indent.min(width / 2);
     let mut cells: Vec<(char, Style)> =
@@ -31,14 +43,23 @@ pub(super) fn fit(line: &Line<'static>, width: usize, indent: usize) -> Vec<Line
             cells.push((c, style));
         }
     }
-    let w = |c: char| c.width().unwrap_or(0);
-    let (mut rows, mut col): (Vec<Vec<(char, Style)>>, usize) = (vec![Vec::new()], 0);
+    let w = |c: char| {
+        if (' '..='~').contains(&c) {
+            1
+        } else {
+            c.width().unwrap_or(0)
+        }
+    };
+    let capacity = width.min(cells.len()).min(256);
+    let (mut rows, mut col): (Vec<Vec<(char, Style)>>, usize) = (vec![Vec::with_capacity(capacity)], 0);
     let fresh_row = |rows: &mut Vec<Vec<(char, Style)>>, col: &mut usize| {
         let row = rows.last_mut().expect("a row");
         while row.last().is_some_and(|(c, _)| *c == ' ') {
             row.pop(); // the spaces at a break
         }
-        rows.push(vec![(' ', Style::default()); indent]);
+        let mut next = Vec::with_capacity(capacity);
+        next.resize(indent, (' ', Style::default()));
+        rows.push(next);
         *col = indent;
     };
     let mut i = 0;
@@ -74,26 +95,27 @@ pub(super) fn fit(line: &Line<'static>, width: usize, indent: usize) -> Vec<Line
     }
     rows.into_iter()
         .map(|row| {
-            let mut spans: Vec<Span<'static>> = Vec::new();
-            for (c, style) in row {
-                match spans.last_mut() {
-                    Some(last) if last.style == style => last.content.to_mut().push(c),
-                    _ => spans.push(Span::styled(c.to_string(), style)),
-                }
+            let mut spans = Vec::new();
+            for run in row.chunk_by(|a, b| a.1 == b.1) {
+                let mut text = String::with_capacity(run.len());
+                text.extend(run.iter().map(|(c, _)| *c));
+                spans.push(Span::styled(text, run[0].1));
             }
             Line::from(spans)
         })
         .collect()
 }
 
+const CACHE_WINDOW: usize = 1024;
+
 /// The start of the last top-level block, as the Markdown parser itself sees the text, that follows a blank line
-/// at least 512 bytes in: everything before it is whole blocks the rest cannot change, so `markdown(prefix)` + a
+/// at least half a cache window in: everything before it is whole blocks the rest cannot change, so `markdown(prefix)` + a
 /// blank row + `markdown(tail)` is `markdown(text)`. None for short text, or text with a link reference definition
 /// (one defined anywhere changes links everywhere). Parsing is cheap next to laying the rows out, which the cache
 /// saves; a line scan instead missed `~~~` fences and HTML blocks that run across blank lines.
 pub(super) fn safe_markdown_split(text: &str) -> Option<usize> {
     use pulldown_cmark::{Event, Options, Parser};
-    if text.len() < 1024 || text.contains("]:") {
+    if text.len() < CACHE_WINDOW || text.contains("]:") {
         return None;
     }
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -101,7 +123,7 @@ pub(super) fn safe_markdown_split(text: &str) -> Option<usize> {
     for (event, range) in Parser::new_ext(text, opts).into_offset_iter() {
         match event {
             Event::Start(_) => {
-                if depth == 0 && range.start >= 512 && text[..range.start].ends_with("\n\n") {
+                if depth == 0 && range.start >= CACHE_WINDOW / 2 && text[..range.start].ends_with("\n\n") {
                     last = Some(range.start);
                 }
                 depth += 1;
@@ -113,74 +135,177 @@ pub(super) fn safe_markdown_split(text: &str) -> Option<usize> {
     last
 }
 
-/// Cached wrapper around `markdown()` that incrementally memoizes completed top-level prefix blocks during
-/// streaming: when a cached prefix matches the start of `text` (and no link reference definition `]:` appears),
-/// only the newly appended suffix is parsed and laid out instead of re-parsing the entire document on every delta.
-pub(super) fn markdown_cached(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+use std::sync::Arc;
+
+/// Rendered rows for one transcript entry, sharing an immutable cached prefix across streaming deltas.
+#[derive(Clone, Debug)]
+pub(super) struct FittedLines {
+    prefix: Option<Arc<[Line<'static>]>>,
+    tail: Vec<Line<'static>>,
+}
+
+impl FittedLines {
+    pub(super) fn from_vec(tail: Vec<Line<'static>>) -> Self {
+        Self { prefix: None, tail }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.prefix.as_ref().map_or(0, |p| p.len()) + self.tail.len()
+    }
+
+    pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &Line<'static>> {
+        self.prefix.as_deref().unwrap_or(&[]).iter().chain(self.tail.iter())
+    }
+
+    pub(super) fn into_vec(self) -> Vec<Line<'static>> {
+        match self.prefix {
+            Some(p) => {
+                let mut out = Vec::with_capacity(p.len() + self.tail.len());
+                out.extend(p.iter().cloned());
+                out.extend(self.tail);
+                out
+            }
+            None => self.tail,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn to_vec(&self) -> Vec<Line<'static>> {
+        self.iter().cloned().collect()
+    }
+}
+
+fn indent_reply_lines(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .map(|mut line| {
+            let mut spans = Vec::with_capacity(line.spans.len() + 1);
+            spans.push(Span::raw("  "));
+            spans.append(&mut line.spans);
+            line.spans = spans;
+            line
+        })
+        .collect()
+}
+
+/// Incremental Markdown renderer that shares completed top-level prefix blocks via `Arc<[Line<'static>]>` so
+/// streaming deltas only parse and allocate the active trailing paragraph (no prefix re-parse, clone, or shift).
+pub(super) fn markdown_cached_parts(text: &str, width: usize, theme: &Theme, indent: bool) -> FittedLines {
     use std::cell::RefCell;
-    type CachedPrefix = (usize, &'static str, String, Vec<Line<'static>>);
+    type CachedPrefix = (usize, &'static str, bool, String, Arc<[Line<'static>]>);
     thread_local! {
         static PREFIX_CACHE: RefCell<Vec<CachedPrefix>> = const { RefCell::new(Vec::new()) };
     }
-    if text.len() < 1024 || text.contains("]:") {
-        return markdown(text, width, theme);
-    }
-    let append_rows = |dst: &mut Vec<Line<'static>>, more: Vec<Line<'static>>| {
-        if !dst.is_empty() && !more.is_empty() && !dst.last().is_some_and(|l| l.spans.is_empty()) {
-            dst.push(Line::default());
-        }
-        dst.extend(more);
+    let render = |src: &str| {
+        let rows = markdown(src, width, theme);
+        if indent { indent_reply_lines(rows) } else { rows }
     };
-    // Fast path: extend an existing cached prefix without re-parsing `0..p.len()`.
+    let blank_line = || {
+        if indent {
+            Line::from(Span::raw("  "))
+        } else {
+            Line::default()
+        }
+    };
+    let is_blank = |l: &Line<'static>| {
+        if indent {
+            l.spans.len() == 1 && l.spans[0].content.as_ref() == "  "
+        } else {
+            l.spans.is_empty()
+        }
+    };
+    if text.len() < CACHE_WINDOW {
+        return FittedLines::from_vec(render(text));
+    }
+    // Fast path: extend an existing cached prefix without scanning `0..p.len()` for `]:` or cloning prefix rows.
     let hit = PREFIX_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        let idx = cache
-            .iter()
-            .rposition(|(w, name, p, _)| *w == width && *name == theme.name && text.starts_with(p.as_str()))?;
-        let prefix_len = cache[idx].2.len();
+        let idx = cache.iter().rposition(|(w, name, ind, p, _)| {
+            *w == width && *name == theme.name && *ind == indent && text.starts_with(p.as_str())
+        })?;
+        let prefix_len = cache[idx].3.len();
         let rest = &text[prefix_len..];
-        if rest.trim_start_matches('\n').is_empty() {
+        if rest.contains("]:") || (cache[idx].3.ends_with(']') && rest.starts_with(':')) {
             return None;
         }
-        if let Some(sub_split) = safe_markdown_split(rest) {
+        let rest_trimmed = rest.trim_start_matches('\n');
+        if rest_trimmed.is_empty() {
+            return None;
+        }
+        if rest.len() >= CACHE_WINDOW
+            && rest.contains("\n\n")
+            && let Some(sub_split) = safe_markdown_split(rest)
+        {
             let middle = &rest[..sub_split];
-            let tail = rest[sub_split..].trim_start_matches('\n');
-            if !tail.is_empty() {
-                let middle_rows = markdown(middle, width, theme);
+            let tail_src = rest[sub_split..].trim_start_matches('\n');
+            if !tail_src.is_empty() {
+                let middle_rows = render(middle);
                 let entry = &mut cache[idx];
-                entry.2.push_str(middle);
-                append_rows(&mut entry.3, middle_rows);
-                let mut out = entry.3.clone();
-                append_rows(&mut out, markdown(tail, width, theme));
-                return Some(out);
+                entry.3.push_str(middle);
+                let need_sep = !entry.4.is_empty() && !middle_rows.is_empty() && !entry.4.last().is_some_and(is_blank);
+                let mut combined = Vec::with_capacity(entry.4.len() + usize::from(need_sep) + middle_rows.len());
+                combined.extend(entry.4.iter().cloned());
+                if need_sep {
+                    combined.push(blank_line());
+                }
+                combined.extend(middle_rows);
+                let shared: Arc<[Line<'static>]> = Arc::from(combined);
+                entry.4 = Arc::clone(&shared);
+                let mut tail = render(tail_src);
+                if !shared.is_empty() && !tail.is_empty() && !shared.last().is_some_and(is_blank) {
+                    tail.insert(0, blank_line());
+                }
+                return Some(FittedLines {
+                    prefix: Some(shared),
+                    tail,
+                });
             }
         }
-        let mut out = cache[idx].3.clone();
-        append_rows(&mut out, markdown(rest.trim_start_matches('\n'), width, theme));
-        Some(out)
+        let shared = Arc::clone(&cache[idx].4);
+        let mut tail = render(rest_trimmed);
+        if !shared.is_empty() && !tail.is_empty() && !shared.last().is_some_and(is_blank) {
+            tail.insert(0, blank_line());
+        }
+        Some(FittedLines {
+            prefix: Some(shared),
+            tail,
+        })
     });
     if let Some(out) = hit {
         return out;
     }
+    if text.contains("]:") {
+        return FittedLines::from_vec(render(text));
+    }
     let Some(split) = safe_markdown_split(text) else {
-        return markdown(text, width, theme);
+        return FittedLines::from_vec(render(text));
     };
     let prefix = &text[..split];
-    let tail = text[split..].trim_start_matches('\n');
-    if tail.is_empty() {
-        return markdown(text, width, theme);
+    let tail_src = text[split..].trim_start_matches('\n');
+    if tail_src.is_empty() {
+        return FittedLines::from_vec(render(text));
     }
-    let rendered = markdown(prefix, width, theme);
+    let shared: Arc<[Line<'static>]> = Arc::from(render(prefix));
     PREFIX_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         if cache.len() >= 16 {
             cache.remove(0);
         }
-        cache.push((width, theme.name, prefix.to_string(), rendered.clone()));
+        cache.push((width, theme.name, indent, prefix.to_string(), Arc::clone(&shared)));
     });
-    let mut out = rendered;
-    append_rows(&mut out, markdown(tail, width, theme));
-    out
+    let mut tail = render(tail_src);
+    if !shared.is_empty() && !tail.is_empty() && !shared.last().is_some_and(is_blank) {
+        tail.insert(0, blank_line());
+    }
+    FittedLines {
+        prefix: Some(shared),
+        tail,
+    }
+}
+
+/// Cached wrapper around `markdown()` returning an owned `Vec<Line<'static>>`.
+pub(super) fn markdown_cached(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    markdown_cached_parts(text, width, theme, false).into_vec()
 }
 
 /// An agent's markdown reply as rows of at most `width` columns: headings, emphasis and code styled, list items and
@@ -204,7 +329,12 @@ pub(super) fn markdown(text: &str, width: usize, theme: &Theme) -> Vec<Line<'sta
         links: Vec::new(),
     };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for event in Parser::new_ext(&text.replace('\u{FE0F}', ""), opts) {
+    let clean: std::borrow::Cow<'_, str> = if text.contains('\u{FE0F}') {
+        std::borrow::Cow::Owned(text.replace('\u{FE0F}', ""))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    for event in Parser::new_ext(&clean, opts) {
         md.event(event);
     }
     md.flush();

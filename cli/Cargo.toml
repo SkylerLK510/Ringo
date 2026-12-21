@@ -5,13 +5,12 @@ edition = "2024"
 
 [dependencies]
 base64 = "0.22.1"
-fancy-regex = { version = "0.11.0", default-features = false, features = ["perf"] }
 indexmap = "2.14.2"
 libc = "0.2.191"
 pulldown-cmark = { version = "0.13.6", default-features = false }
-ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info", "serde"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color", "unstable-rendered-line-info", "serde"] }
 regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-gencat", "unicode-perl"] }
-serde_json = { version = "1.0.157", features = ["preserve_order", "arbitrary_precision"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.10.9"
 unicode-width = "0.2.3"
@@ -49,6 +48,34 @@ path = "tests/gate_turnrun.rs"
 required-features = ["turnrun"]
 
 [profile.release]
+# Optimize most crates for size. Keep panic = "unwind"
+# so background update-thread catch_unwind recovery stays intact. Pin the hot
+# rendering/parsing/hashing crates at opt-level = 3 to favor interactive throughput.
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+[profile.release.package.pulldown-cmark]
+opt-level = 3
+
+[profile.release.package.ratatui-core]
+opt-level = 3
+
+[profile.release.package.ratatui-widgets]
+opt-level = 3
+
+[profile.release.package.unicode-width]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.unicode-segmentation]
+opt-level = 3
+
+[profile.release.package.compact_str]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
