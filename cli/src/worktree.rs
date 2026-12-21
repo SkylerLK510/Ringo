@@ -177,6 +177,24 @@ impl WorktreeManager {
 
     /// Build merge objects without checking out anything. Conflicts leave the owner untouched.
     pub fn merge_verified(&self, node_ids: &[&str]) -> Result<MergeUndoReceipt, String> {
+        self.merge_verified_inner(node_ids, None)
+    }
+
+    /// Like [`Self::merge_verified`], but refuses a worker whose HEAD is not the commit that passed
+    /// verification. The check runs under the ordered locks, right before that commit is merged.
+    pub fn merge_verified_commits(
+        &self,
+        node_ids: &[&str],
+        expected: &std::collections::BTreeMap<String, String>,
+    ) -> Result<MergeUndoReceipt, String> {
+        self.merge_verified_inner(node_ids, Some(expected))
+    }
+
+    fn merge_verified_inner(
+        &self,
+        node_ids: &[&str],
+        expected: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<MergeUndoReceipt, String> {
         let _locks = blackboard_lock::acquire_ordered(&self.task_dir).map_err(|e| e.to_string())?;
         let (branch, pre) = self.owner()?;
         if node_ids.is_empty() {
@@ -189,6 +207,9 @@ impl WorktreeManager {
                 return Err("stale or dirty worker".into());
             }
             let sha = git_stdout(&record.path, &["rev-parse", "HEAD"])?;
+            if expected.is_some_and(|commits| commits.get(*id) != Some(&sha)) {
+                return Err(format!("{id} changed after verification"));
+            }
             if !self.trusted_checks(id)? {
                 git(&self.repo, &["diff", "--quiet", &pre, &sha, "--", ".ringo/checks.json"])?;
             }

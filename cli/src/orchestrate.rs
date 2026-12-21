@@ -32,6 +32,9 @@ struct VerifiedState {
     commits: BTreeMap<String, String>,
     merged: BTreeSet<String>,
     trusted_checks: BTreeSet<String>,
+    /// Node ids merged by each merge commit, so undo forgets only that merge's nodes.
+    #[serde(default)]
+    merges: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -148,10 +151,12 @@ impl Orchestrator {
             if node.depends_on.iter().any(|dep| !verified.merged.contains(dep)) {
                 continue;
             }
-            if graph
-                .nodes
-                .iter()
-                .any(|n| n.setup && n.id != *id && !verified.merged.contains(&n.id))
+            // Setup nodes run first; only non-setup work waits for every setup node to merge.
+            if !node.setup
+                && graph
+                    .nodes
+                    .iter()
+                    .any(|n| n.setup && n.id != *id && !verified.merged.contains(&n.id))
             {
                 continue;
             }
@@ -278,12 +283,15 @@ impl Orchestrator {
                     return Err(format!("{id} changed after verification"));
                 }
             }
-            ids
+            (ids, verified.commits)
         };
+        let (ids, commits) = ids;
         let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let receipt = self.worktrees.merge_verified(&refs)?;
+        // Merge exactly the verified commits: a worker that moved since is refused under the merge locks.
+        let receipt = self.worktrees.merge_verified_commits(&refs, &commits)?;
         let _locks = self.lock()?;
         let mut verified = self.load_verified()?;
+        verified.merges.insert(receipt.merge_commit_sha.clone(), ids.clone());
         verified.merged.extend(ids);
         self.save_verified(&verified)?;
         Ok(receipt)
@@ -293,7 +301,15 @@ impl Orchestrator {
         self.worktrees.undo_last_merge(receipt)?;
         let _locks = self.lock()?;
         let mut verified = self.load_verified()?;
-        verified.merged.clear();
+        match verified.merges.remove(&receipt.merge_commit_sha) {
+            Some(ids) => {
+                for id in ids {
+                    verified.merged.remove(&id);
+                }
+            }
+            // State written before merges were recorded: fall back to forgetting every merge.
+            None => verified.merged.clear(),
+        }
         self.save_verified(&verified)
     }
 
@@ -378,7 +394,11 @@ impl Orchestrator {
 }
 
 fn changed_paths(worktree: &Path, base: &str) -> Result<Vec<String>, String> {
-    let mut paths = git_z(worktree, &["diff", "--name-only", "-z", "--no-ext-diff", base])?;
+    let mut paths = git_z(
+        worktree,
+        // --no-renames: a rename must also count its source path against the worker's scope.
+        &["diff", "--name-only", "-z", "--no-ext-diff", "--no-renames", base],
+    )?;
     paths.extend(git_z(worktree, &["ls-files", "-z", "--others", "--exclude-standard"])?);
     paths.sort();
     paths.dedup();

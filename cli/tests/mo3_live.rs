@@ -121,3 +121,79 @@ fn hollow_tests_fail_complete_and_keep_the_owner_clean() {
         .unwrap();
     assert!(status.stdout.is_empty());
 }
+
+fn setup_node(id: &str, allowed: &[&str]) -> HtnNode {
+    HtnNode {
+        setup: true,
+        ..node(id, allowed)
+    }
+}
+
+fn open_graph(tag: &str, nodes: Vec<HtnNode>, width: usize) -> (PathBuf, Orchestrator) {
+    let repo = init_repo(tag);
+    let task_dir = temp_dir(&format!("{tag}-task"));
+    let graph_path = task_dir.join("in.json");
+    fs::write(
+        &graph_path,
+        serde_json::to_vec_pretty(&HtnGraph::new(nodes, width)).unwrap(),
+    )
+    .unwrap();
+    let orch = Orchestrator::open(&repo, &task_dir).unwrap();
+    orch.load_graph_file(&graph_path).unwrap();
+    (repo, orch)
+}
+
+#[test]
+fn two_independent_setup_nodes_both_dispatch() {
+    let (_repo, orch) = open_graph(
+        "two-setup",
+        vec![
+            setup_node("deps", &["Cargo.toml"]),
+            setup_node("fixtures", &["fixtures/a.txt"]),
+        ],
+        2,
+    );
+    let created = orch.dispatch().unwrap();
+    let mut ids: Vec<_> = created.iter().map(|r| r.node_id.as_str()).collect();
+    ids.sort();
+    assert_eq!(ids, ["deps", "fixtures"]);
+}
+
+#[test]
+fn undo_forgets_only_the_undone_merge() {
+    let mut later = node("api", &["src/api.rs"]);
+    later.depends_on = vec!["setup".into()];
+    let (repo, orch) = open_graph("undo-one", vec![setup_node("setup", &["src/setup.rs"]), later], 2);
+
+    let first = orch.dispatch().unwrap();
+    assert_eq!(first.len(), 1);
+    fs::write(first[0].path.join("src/setup.rs"), "pub fn setup() {}\n").unwrap();
+    assert_eq!(orch.complete("setup", false).unwrap().verdict, GateVerdict::Passed);
+    orch.merge().unwrap();
+
+    let second = orch.dispatch().unwrap();
+    assert_eq!(second.len(), 1);
+    fs::write(second[0].path.join("src/api.rs"), "pub fn api() {}\n").unwrap();
+    assert_eq!(orch.complete("api", false).unwrap().verdict, GateVerdict::Passed);
+    let receipt = orch.merge().unwrap();
+    orch.undo(&receipt).unwrap();
+    assert!(repo.join("src/setup.rs").is_file(), "undo keeps the earlier merge");
+    assert!(!repo.join("src/api.rs").exists());
+    // The setup merge is still recorded, so only api is merged again.
+    orch.merge().expect("re-merge only the undone worker");
+    assert!(repo.join("src/api.rs").is_file());
+}
+
+#[test]
+fn a_staged_rename_counts_its_source_against_scope() {
+    let (_repo, orch) = open_graph("rename", vec![node("mover", &["src/new.rs"])], 1);
+    let created = orch.dispatch().unwrap();
+    git(&created[0].path, &["mv", "src/lib.rs", "src/new.rs"]);
+    let outcome = orch.complete("mover", false);
+    assert!(
+        outcome
+            .as_ref()
+            .map_or(true, |report| report.verdict != GateVerdict::Passed),
+        "moving an out-of-scope file must not pass: {outcome:?}"
+    );
+}

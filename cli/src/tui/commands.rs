@@ -689,7 +689,27 @@ fn task_command(tail: &str) -> Result<Cmd, String> {
                         arg: None,
                     }))
                 }
-                "load" | "complete" => arg
+                // A path may contain spaces (optionally quoted); a node id is one word.
+                "load" => arg
+                    .map(|value| {
+                        let quoted = value.len() >= 2
+                            && (value.starts_with('"') && value.ends_with('"')
+                                || value.starts_with('\'') && value.ends_with('\''));
+                        if quoted {
+                            value[1..value.len() - 1].to_string()
+                        } else {
+                            value
+                        }
+                    })
+                    .filter(|value| !value.is_empty())
+                    .map(|value| {
+                        Cmd::Task(TaskCmd::Graph {
+                            verb: verb.into(),
+                            arg: Some(value),
+                        })
+                    })
+                    .ok_or_else(|| TASK_USAGE.into()),
+                "complete" => arg
                     .filter(|value| !value.is_empty() && !value.contains(char::is_whitespace))
                     .map(|value| {
                         Cmd::Task(TaskCmd::Graph {
@@ -1007,6 +1027,30 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_graph_load_accepts_paths_with_spaces() {
+        let agents = vec![Agent::from_name("claude").unwrap()];
+        for (input, want) in [
+            (
+                "/task graph load C:\\Users\\Jane Doe\\graph.json",
+                "C:\\Users\\Jane Doe\\graph.json",
+            ),
+            (
+                "/task graph load \"/tmp/my plans/graph.json\"",
+                "/tmp/my plans/graph.json",
+            ),
+        ] {
+            match parse(input, &agents) {
+                Ok(Cmd::Task(TaskCmd::Graph { verb, arg })) => {
+                    assert_eq!(verb, "load");
+                    assert_eq!(arg.as_deref(), Some(want));
+                }
+                other => panic!("{input}: {other:?}"),
+            }
+        }
+        assert!(parse("/task graph complete two words", &agents).is_err());
+    }
 
     #[test]
     fn trace_and_coverage_aliases_parse_and_appear_in_menu() {
