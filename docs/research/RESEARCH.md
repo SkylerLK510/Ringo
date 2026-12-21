@@ -65,6 +65,7 @@ The individual documents record their sources and benchmark versions.
 | [Research role](../reference/RESEARCH-ROLE.md) | `ringo.py research`: one search call, a deterministic quote verifier with a guarded fetcher, one tool-free write call | Implementation and offline tests; unmeasured, no quality or token claim |
 | [Audit-Gated Continual Learning](AGCL.md) | Learning when to stop spending tokens, with labels collected at no added token cost and changes only through releases | The first HumanEval+ stopping candidate was removed after its one-sided 95% upper harm bound reached 2.9%, above the 2% limit |
 | [CLI usability and readability](RESEARCH-CLI-USABILITY.md) | Command hierarchy, standard streams, error messages, terminal layout and safe non-interactive defaults | Design research |
+| [Multi-orchestrator architecture](multi-orchestrator/README.md) | Versioned MO-2/MO-3 design notes and implementation specs for multi-agent orchestration | Proposal; no implementation or live measurement claimed |
 
 ## Publication boundary
 

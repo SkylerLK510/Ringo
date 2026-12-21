@@ -92,6 +92,7 @@ the full workflow has shipped:
 - [Latency optimization](research/LATENCY-OPTIMIZATION.md), [results](research/LATENCY-RESULTS.md) and [verifier optimization](research/VERIFIER-OPTIMIZATION.md).
 - [Security and CI bot research](research/SECURITY-CI-BOT-RESEARCH.md).
 - [CLI usability, readability and ergonomics](research/RESEARCH-CLI-USABILITY.md).
+- [Multi-orchestrator architecture research](research/multi-orchestrator/README.md).
 
 ## Adding a document
 
