@@ -574,7 +574,7 @@ def parse_responses_sse(lines):
         if written is None:
             # Older subscription payloads omit writes. Keep the historical zero rather than inventing a count.
             cache_write = 0
-        elif isinstance(written, int) and written >= 0:
+        elif type(written) is int and written >= 0:  # bool is an int subclass; reject JSON true/false
             cache_write = written
         else:
             return text, None
