@@ -1549,10 +1549,24 @@ fn goofy_pick(seed: u64, key: u64, step: u64) -> &'static str {
     GOOFY[i]
 }
 
-/// The row text for an activity: a random goofy phrase in place of a bare "starting" or "thinking", a new one every
-/// GOOFY_MS. `key` tells rows apart, so each job has its own sequence.
+/// Whether an activity only says the agent is busy, with nothing specific in it, for any connected agent: Ringo's own
+/// "starting"; Claude's and Codex's "thinking" (bare, or with only a token count: a reasoning headline is real
+/// news and stays); the local model's "thinking" and "continuing after tools"; a Codex subagent's "pendingInit" or
+/// "running". Gemini (agy) reports only tool calls and writing, so it waits at "starting".
+fn is_waiting(activity: &str) -> bool {
+    match activity {
+        "" | "starting" | "thinking" | "continuing after tools" | "pendingInit" | "running" => true,
+        _ => activity.strip_prefix("thinking · ~").is_some_and(|rest| {
+            rest.strip_suffix(" tokens")
+                .is_some_and(|n| !n.is_empty() && !n.contains(" · "))
+        }),
+    }
+}
+
+/// The row text for an activity: a random goofy phrase in place of one that only says the agent is busy (see
+/// is_waiting), a new one every GOOFY_MS. `key` tells rows apart, so each job has its own sequence.
 fn goofy_activity(activity: &str, key: u64, age: Duration) -> std::borrow::Cow<'_, str> {
-    if !matches!(activity, "" | "starting" | "thinking") {
+    if !is_waiting(activity) {
         return activity.into();
     }
     let step = (age.as_millis() / GOOFY_MS) as u64;
@@ -5897,7 +5911,10 @@ impl App {
                 out.push(Line::styled(fit(&format!("thread {thread}")), t.dim));
             }
             if job.running() {
-                out.push(Line::styled(fit(&job.activity), t.dim));
+                out.push(Line::styled(
+                    fit(&goofy_activity(&job.activity, job.id as u64, job.age())),
+                    t.dim,
+                ));
                 for sub in job.subs.iter().filter(|s| s.ended.is_none()) {
                     out.push(Line::styled(fit(&format!("└ {}", sub.label)), t.dim));
                 }
@@ -7040,6 +7057,28 @@ mod tests {
             );
         }
         assert_eq!(goofy_activity("Read a.rs · 2 lines", 1, zero), "Read a.rs · 2 lines");
+        // every connected agent's busy-only states, and only those
+        for waiting in [
+            "continuing after tools",
+            "pendingInit",
+            "running",
+            "thinking · ~120 tokens",
+            "thinking · ~1.2k tokens",
+        ] {
+            assert!(is_waiting(waiting), "{waiting:?} only says the agent is busy");
+        }
+        for real in [
+            "thinking · Planning the parser change",
+            "thinking · Planning the parser change · ~120 tokens",
+            "compacting the conversation",
+            "waiting for you: Bash(rm -rf build)",
+            "$ cargo test",
+            "editing src/tui.rs",
+            "review: calling codex",
+        ] {
+            assert!(!is_waiting(real), "{real:?} is real news and must show");
+            assert_eq!(goofy_activity(real, 1, zero), real);
+        }
         assert_eq!(goofy_activity("writing", 1, zero), "writing");
         let at = Duration::from_millis(GOOFY_MS as u64 * 3 + 10);
         assert_eq!(
