@@ -3720,7 +3720,7 @@ impl App {
                                 task.revision,
                                 &ringo_cli::task::request_id(),
                                 task.htn_graph_path.clone(),
-                                created.clone(),
+                                orch.active_worktrees()?,
                                 task.last_merge_receipt.clone(),
                             )
                             .map_err(|e| e.to_string())?;

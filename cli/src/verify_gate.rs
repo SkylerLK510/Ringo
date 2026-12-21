@@ -594,10 +594,22 @@ pub fn scan_hollow_tests(diff: &str) -> Vec<HollowTestFinding> {
             });
         }
     };
+    let mut old_path = String::new();
     for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("--- a/") {
+            old_path = rest.trim().to_string();
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("+++ b/") {
             flush(&path, &added, &removed, &mut findings);
             path = rest.trim().to_string();
+            added.clear();
+            removed.clear();
+            continue;
+        }
+        if line.starts_with("+++ /dev/null") {
+            flush(&path, &added, &removed, &mut findings);
+            path = old_path.clone();
             added.clear();
             removed.clear();
             continue;
@@ -944,8 +956,9 @@ impl VerificationGate {
                 }
             }
         };
-        if !req.files_changed.is_empty()
-            && let Some(diff) = Self::git_diff(req.repo)
+        if self.enabled
+            && !req.files_changed.is_empty()
+            && let Some(diff) = Self::git_diff(req.repo, req.files_changed)
         {
             apply_hollow_scan(&mut rec, &diff);
         }
@@ -953,13 +966,10 @@ impl VerificationGate {
         rec
     }
 
-    fn git_diff(repo: &Path) -> Option<String> {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(["diff", "--no-ext-diff", "HEAD"])
-            .output()
-            .ok()?;
+    fn git_diff(repo: &Path, files: &[String]) -> Option<String> {
+        let mut args = vec!["diff", "--no-ext-diff", "HEAD", "--"];
+        args.extend(files.iter().map(String::as_str));
+        let out = Command::new("git").arg("-C").arg(repo).args(&args).output().ok()?;
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())

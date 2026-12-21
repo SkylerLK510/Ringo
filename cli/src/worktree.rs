@@ -45,14 +45,22 @@ impl WorktreeManager {
             }
             fs::create_dir_all(path).map_err(|e| e.to_string())?;
         }
-        Ok(Self {
-            repo,
-            task_dir: task_dir.to_path_buf(),
-        })
+        let task_dir = task_dir
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", task_dir.display()))?;
+        Ok(Self { repo, task_dir })
+    }
+
+    pub fn task_dir(&self) -> &Path {
+        &self.task_dir
     }
 
     pub fn worktrees_dir(&self) -> PathBuf {
         self.task_dir.join("htn").join("worktrees")
+    }
+
+    pub fn list_active(&self) -> Result<Vec<WorktreeRef>, String> {
+        Ok(self.registry()?.active)
     }
 
     pub fn create(&self, node_id: &str) -> Result<WorktreeRef, String> {
@@ -176,7 +184,9 @@ impl WorktreeManager {
                 return Err("stale or dirty worker".into());
             }
             let sha = git_stdout(&record.path, &["rev-parse", "HEAD"])?;
-            git(&self.repo, &["diff", "--quiet", &pre, &sha, "--", ".ringo/checks.json"])?;
+            if !self.trusted_checks(id)? {
+                git(&self.repo, &["diff", "--quiet", &pre, &sha, "--", ".ringo/checks.json"])?;
+            }
             git(&self.repo, &["merge-base", "--is-ancestor", &pre, &sha])?;
             let tree = git_stdout(&self.repo, &["merge-tree", "--write-tree", &tip, &sha])?;
             tip = git_stdout(
@@ -281,6 +291,20 @@ impl WorktreeManager {
         self.validate(&record)?;
         Ok(record)
     }
+    fn trusted_checks(&self, id: &str) -> Result<bool, String> {
+        match fs::read(self.task_dir.join("htn/verified.json")) {
+            Ok(bytes) => {
+                let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                Ok(value
+                    .get("trusted_checks")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|ids| ids.iter().any(|item| item.as_str() == Some(id))))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     fn registry(&self) -> Result<Registry, String> {
         match fs::read(self.task_dir.join("htn/worktrees.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),

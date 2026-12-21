@@ -195,14 +195,20 @@ impl StateLedger {
         self.concurrent_digests.clear();
         self.rollout_distillates.clear();
         self.next_turn = 0;
-        let Ok(raw) = fs::read_to_string(&self.path) else {
+        let Ok(bytes) = fs::read(&self.path) else {
             return;
         };
-        for line in raw.lines() {
-            if line.trim().is_empty() {
+        for line in bytes.split(|b| *b == b'\n') {
+            if line.is_empty() {
                 continue;
             }
-            if let Ok(ev) = serde_json::from_str::<LedgerEvent>(line) {
+            let Ok(text) = std::str::from_utf8(line) else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            if let Ok(ev) = serde_json::from_str::<LedgerEvent>(text) {
                 self.apply_event(ev);
             }
         }
@@ -219,6 +225,14 @@ impl StateLedger {
 
     pub fn rollout_distillates(&self) -> &[(String, String, u32)] {
         &self.rollout_distillates
+    }
+
+    pub fn interface_contracts(&self) -> &[(String, String, u32)] {
+        &self.interface_contracts
+    }
+
+    pub fn concurrent_digests(&self) -> &[(String, u32)] {
+        &self.concurrent_digests
     }
 
     pub fn is_empty(&self) -> bool {
