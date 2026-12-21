@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 const MAX_TEXT: usize = 64 * 1024;
 const MAX_REQUEST_ID: usize = 128;
 
@@ -202,6 +202,21 @@ pub struct RequestReceipt {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct WorktreeRef {
+    pub node_id: String,
+    pub path: PathBuf,
+    pub base_sha: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeUndoReceipt {
+    pub pre_merge_head_sha: String,
+    pub merge_commit_sha: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Task {
     pub schema_version: u32,
     pub id: String,
@@ -220,6 +235,12 @@ pub struct Task {
     pub requests: Vec<RequestReceipt>,
     pub created_unix: u64,
     pub updated_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub htn_graph_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_worktrees: Vec<WorktreeRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_merge_receipt: Option<MergeUndoReceipt>,
 }
 
 impl Task {
@@ -535,6 +556,9 @@ impl TaskStore {
                     }],
                     created_unix: now,
                     updated_unix: now,
+                    htn_graph_path: None,
+                    active_worktrees: Vec::new(),
+                    last_merge_receipt: None,
                 };
                 task.validate()?;
                 write_task(&dir, &task)?;
@@ -546,6 +570,42 @@ impl TaskStore {
     /// The repository this store's tasks are bound to.
     pub fn repository(&self) -> &RepositoryBinding {
         &self.repository
+    }
+
+    /// Private folder for one task, including its HTN graph and worktrees.
+    pub fn task_dir(&self, id: &str) -> Result<PathBuf> {
+        valid_task_id(id)?;
+        Ok(self.dir.join(id))
+    }
+
+    /// Records orchestration paths after a graph load, dispatch, or merge. Uses the same revision lock as other updates.
+    pub fn bind_orchestration(
+        &self,
+        id: &str,
+        expected_revision: u64,
+        request_id: &str,
+        graph_path: Option<String>,
+        worktrees: Vec<WorktreeRef>,
+        receipt: Option<MergeUndoReceipt>,
+    ) -> Result<Task> {
+        valid_task_id(id)?;
+        valid_request_id(request_id)?;
+        let fingerprint = hex(&Sha256::digest(
+            serde_json::to_vec(&(&graph_path, &worktrees, &receipt)).expect("orchestration state serializes"),
+        ));
+        self.mutate(
+            id,
+            Some(expected_revision),
+            request_id,
+            fingerprint,
+            |mut task| {
+                task.htn_graph_path = graph_path;
+                task.active_worktrees = worktrees;
+                task.last_merge_receipt = receipt;
+                Ok(task)
+            },
+            || Err(TaskError::NotFound(id.into())),
+        )
     }
 
     pub fn load(&self, id: &str) -> Result<Task> {
@@ -815,6 +875,9 @@ fn apply_v0(old: TaskV0) -> Task {
         requests: Vec::new(),
         created_unix: old.created_unix,
         updated_unix: old.updated_unix,
+        htn_graph_path: None,
+        active_worktrees: Vec::new(),
+        last_merge_receipt: None,
     }
 }
 
@@ -828,9 +891,9 @@ fn decode(bytes: &[u8]) -> Result<Task> {
         version if version == SCHEMA_VERSION as u64 => {
             serde_json::from_slice(bytes).map_err(|e| TaskError::Corrupt(e.to_string()))
         }
-        // Version 1 has no assignments; the missing list defaults to empty and the record becomes version 2 in
-        // memory, persisted only by a later update.
-        1 => serde_json::from_slice::<Task>(bytes)
+        // Version 1 has no assignments; version 2 has no HTN/worktree fields. Missing fields default in memory
+        // and the record becomes the current schema only after a later update.
+        1 | 2 => serde_json::from_slice::<Task>(bytes)
             .map(|mut task| {
                 task.schema_version = SCHEMA_VERSION;
                 task
@@ -871,10 +934,14 @@ fn read_task(dir: &Path, id: &str) -> Result<Task> {
 fn write_task(dir: &Path, task: &Task) -> Result<()> {
     task.validate()?;
     let bytes = serde_json::to_vec_pretty(task).map_err(|e| TaskError::Invalid(e.to_string()))?;
-    let path = task_json(dir);
+    write_json_atomic(dir, "task.json", &bytes)
+}
+
+pub(crate) fn write_json_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let path = dir.join(name);
     let mut last = None;
     for sequence in 0..100 {
-        let tmp = dir.join(format!("task.json.tmp-{}-{sequence}", std::process::id()));
+        let tmp = dir.join(format!("{name}.tmp-{}-{sequence}", std::process::id()));
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -892,7 +959,7 @@ fn write_task(dir: &Path, task: &Task) -> Result<()> {
         };
         let written = (|| -> std::io::Result<()> {
             let mut file = file;
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.write_all(b"\n")?;
             file.flush()?;
             file.sync_all()?;
@@ -1082,7 +1149,7 @@ mod tests {
         let made = task(&temp);
         assert_eq!(
             (made.schema_version, made.revision, made.objective.text.as_str()),
-            (2, 1, "  Preserve the original objective.  ")
+            (SCHEMA_VERSION, 1, "  Preserve the original objective.  ")
         );
         let revised = store
             .update(
@@ -1372,11 +1439,11 @@ mod tests {
         let path = temp.store().dir.join(&made.id).join("task.json");
         for (contents, future) in [
             (b"{\"schema_version\":".as_slice(), false),
-            (br#"{"schema_version":3,"id":"future"}"#.as_slice(), true),
+            (br#"{"schema_version":4,"id":"future"}"#.as_slice(), true),
         ] {
             fs::write(&path, contents).unwrap();
             let error = temp.store().load(&made.id).unwrap_err();
-            assert_eq!(matches!(error, TaskError::UnsupportedVersion(3)), future, "{error}");
+            assert_eq!(matches!(error, TaskError::UnsupportedVersion(4)), future, "{error}");
             let update = temp.store().update(
                 &made.id,
                 made.revision,
@@ -1413,7 +1480,7 @@ mod tests {
         });
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let migrated = temp.store().load(&made.id).unwrap();
-        assert_eq!(migrated.schema_version, 2);
+        assert_eq!(migrated.schema_version, SCHEMA_VERSION);
         assert!(migrated.assignments.is_empty());
         assert_eq!(migrated.objective.provenance, "owner");
         assert_eq!(migrated.constraints[0].text, "keep undo");

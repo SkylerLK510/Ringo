@@ -100,6 +100,20 @@ pub enum LedgerEvent {
         blob_sha: Option<String>,
         turn: u32,
     },
+    AddInterfaceContract {
+        id: String,
+        text: String,
+        turn: u32,
+    },
+    AddConcurrentDiffDigest {
+        digest: String,
+        turn: u32,
+    },
+    AddRolloutDistillate {
+        text: String,
+        witness_ref: String,
+        turn: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,32 +152,98 @@ pub struct StateLedger {
     refuted: Vec<RefutedHypothesis>,
     files: BTreeMap<String, TrackedFile>,
     next_turn: u32,
+    interface_contracts: Vec<(String, String, u32)>,
+    concurrent_digests: Vec<(String, u32)>,
+    rollout_distillates: Vec<(String, String, u32)>,
 }
 
 impl StateLedger {
     pub fn load(session_dir: &Path) -> Self {
         let path = session_dir.join("state_ledger.jsonl");
         let receipts_path = session_dir.join("compaction_receipts.jsonl");
-        let mut ledger = Self {
+        let mut ledger = Self::empty(path, receipts_path);
+        ledger.reload_from_disk();
+        ledger
+    }
+
+    /// Reloads the ledger under `blackboard.lock`, ignoring a truncated trailing JSONL line.
+    pub fn load_locked(dir: &Path) -> std::io::Result<(crate::blackboard_lock::LockGuard, Self)> {
+        fs::create_dir_all(dir)?;
+        let guard = crate::blackboard_lock::acquire_blackboard_lock(dir)?;
+        Ok((guard, Self::load(dir)))
+    }
+
+    fn empty(path: PathBuf, receipts_path: PathBuf) -> Self {
+        Self {
             path,
             receipts_path,
             constraints: Vec::new(),
             refuted: Vec::new(),
             files: BTreeMap::new(),
             next_turn: 0,
+            interface_contracts: Vec::new(),
+            concurrent_digests: Vec::new(),
+            rollout_distillates: Vec::new(),
+        }
+    }
+
+    fn reload_from_disk(&mut self) {
+        self.constraints.clear();
+        self.refuted.clear();
+        self.files.clear();
+        self.interface_contracts.clear();
+        self.concurrent_digests.clear();
+        self.rollout_distillates.clear();
+        self.next_turn = 0;
+        // Read bytes: a torn multibyte character in the last record must not hide the valid prefix.
+        let Ok(bytes) = fs::read(&self.path) else {
+            return;
         };
-        if let Ok(raw) = fs::read_to_string(&ledger.path) {
-            for line in raw.lines() {
-                if let Ok(ev) = serde_json::from_str::<LedgerEvent>(line) {
-                    ledger.apply_event(ev);
-                }
+        for line in bytes.split(|b| *b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(line) else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            if let Ok(ev) = serde_json::from_str::<LedgerEvent>(text) {
+                self.apply_event(ev);
             }
         }
-        ledger
+    }
+
+    pub fn event_count_on_disk(&self) -> usize {
+        let Ok(bytes) = fs::read(&self.path) else {
+            return 0;
+        };
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|line| serde_json::from_str::<LedgerEvent>(line).is_ok())
+            .count()
+    }
+
+    pub fn rollout_distillates(&self) -> &[(String, String, u32)] {
+        &self.rollout_distillates
+    }
+
+    pub fn interface_contracts(&self) -> &[(String, String, u32)] {
+        &self.interface_contracts
+    }
+
+    pub fn concurrent_digests(&self) -> &[(String, u32)] {
+        &self.concurrent_digests
     }
 
     pub fn is_empty(&self) -> bool {
-        self.constraints.is_empty() && self.refuted.is_empty() && self.files.is_empty()
+        self.constraints.is_empty()
+            && self.refuted.is_empty()
+            && self.files.is_empty()
+            && self.interface_contracts.is_empty()
+            && self.concurrent_digests.is_empty()
+            && self.rollout_distillates.is_empty()
     }
 
     pub fn active_constraints(&self) -> Vec<&Constraint> {
@@ -231,18 +311,69 @@ impl StateLedger {
                     },
                 );
             }
+            LedgerEvent::AddInterfaceContract { id, text, turn } => {
+                self.next_turn = self.next_turn.max(turn);
+                if !self.interface_contracts.iter().any(|(old, _, _)| old == &id) {
+                    self.interface_contracts.push((id, text, turn));
+                }
+            }
+            LedgerEvent::AddConcurrentDiffDigest { digest, turn } => {
+                self.next_turn = self.next_turn.max(turn);
+                self.concurrent_digests.push((digest, turn));
+            }
+            LedgerEvent::AddRolloutDistillate {
+                text,
+                witness_ref,
+                turn,
+            } => {
+                self.next_turn = self.next_turn.max(turn);
+                self.rollout_distillates.push((text, witness_ref, turn));
+            }
         }
     }
 
-    fn append_event(&mut self, ev: LedgerEvent) -> io::Result<()> {
+    pub fn append_event(&mut self, ev: LedgerEvent) -> io::Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing ledger directory"))?;
+        let _guard = crate::blackboard_lock::acquire_blackboard_lock(dir)?;
+        self.append_under_lock(ev)
+    }
+
+    fn append_under_lock(&mut self, ev: LedgerEvent) -> io::Result<()> {
         let line = serde_json::to_string(&ev).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut f = OpenOptions::new().create(true).append(true).open(&self.path)?;
-        writeln!(f, "{line}")?;
+        let mut options = OpenOptions::new();
+        // On Windows an append-only handle cannot shorten a torn record.
+        // The writer lock covers repair, positioning and the entire write.
+        use std::io::{Seek, SeekFrom};
+        options.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = options.open(&self.path)?;
+        repair_truncated_tail(&mut f, &self.path)?;
+        f.seek(SeekFrom::End(0))?;
+        f.write_all(format!("{line}\n").as_bytes())?;
+        f.flush()?;
+        f.sync_all()?;
         self.apply_event(ev);
         Ok(())
+    }
+
+    /// Reloads under `blackboard.lock`, then appends one event so concurrent writers cannot lose a line.
+    pub fn append_event_locked(&mut self, dir: &Path, ev: LedgerEvent) -> io::Result<()> {
+        let _guard = crate::blackboard_lock::acquire_blackboard_lock(dir)?;
+        if self.path.parent() != Some(dir) {
+            return Err(io::Error::other("wrong ledger directory"));
+        }
+        self.reload_from_disk();
+        self.append_under_lock(ev)
     }
 
     /// Guardrails G1 & G2: deterministic extraction of user constraints and AGM supersession
@@ -769,6 +900,38 @@ pub(crate) fn xml_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// Only a writer holding blackboard.lock may repair an interrupted append.
+fn repair_truncated_tail(file: &mut fs::File, path: &Path) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    if file.metadata()?.len() == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+    file.rewind()?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
+    let start = raw.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    match serde_json::from_slice::<serde_json::Value>(&raw[start..]) {
+        Ok(_) => file.write_all(b"\n"),
+        Err(_) => {
+            // Preserve even non-UTF8 crash debris before repairing the append boundary.
+            let tail = &raw[start..];
+            let name = format!("ledger-tail-{:x}.json", Sha256::digest(tail));
+            let dir = path
+                .parent()
+                .ok_or_else(|| io::Error::other("missing ledger directory"))?;
+            crate::task::write_json_atomic(dir, &name, &serde_json::to_vec(tail)?)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            file.set_len(start as u64)
+        }
+    }
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {

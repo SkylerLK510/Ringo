@@ -1383,7 +1383,7 @@ pub fn releases_on() -> bool {
 }
 
 /// Runtime files covered by a pipeline release inventory (matches `src/releases.py::RUNTIME`).
-const RELEASE_RUNTIME: [&str; 14] = [
+const RELEASE_RUNTIME: [&str; 19] = [
     "ringo.py",
     "src/harness.py",
     "src/taskreport.py",
@@ -1398,6 +1398,11 @@ const RELEASE_RUNTIME: [&str; 14] = [
     "src/releases.py",
     "src/latency.py",
     "src/research.py",
+    "src/siwc.py",
+    "src/check.py",
+    "src/ledger.py",
+    "src/routing.py",
+    "src/report.py",
 ];
 
 /// Required runtime files for bundles staged before later modules joined (matches `REQUIRED_RUNTIME`).

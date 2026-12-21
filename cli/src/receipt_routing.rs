@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 pub const MIN_RECEIPTS_FOR_STATS: usize = 5;
 pub const MIN_RECEIPTS_FOR_AUTO: usize = 20;
@@ -42,6 +43,11 @@ pub struct ReceiptRecord {
     pub task_kind: String,
     pub passed: bool,
     pub cost_usd: Option<f64>,
+    /// Subscription-native cost-weighted usage (`W`). Missing stays `None`; never coerced to `0.0`.
+    pub cost_w: Option<f64>,
+    pub cost_unit: Option<String>,
+    pub created_unix: Option<u64>,
+    pub dir_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -97,10 +103,24 @@ pub fn load_receipts(checks_dir: &Path) -> Vec<ReceiptRecord> {
         let Ok(val) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        if let Some(rec) = parse_receipt(&val) {
+        if let Some(mut rec) = parse_receipt(&val) {
+            rec.dir_name = entry.file_name().to_string_lossy().into_owned();
+            if rec.created_unix.is_none() {
+                rec.created_unix = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs());
+            }
             out.push(rec);
         }
     }
+    out.sort_by(|a, b| {
+        a.created_unix
+            .unwrap_or(0)
+            .cmp(&b.created_unix.unwrap_or(0))
+            .then_with(|| a.dir_name.cmp(&b.dir_name))
+    });
     out
 }
 
@@ -137,6 +157,11 @@ pub fn parse_receipt(val: &Value) -> Option<ReceiptRecord> {
         .unwrap_or("unknown")
         .to_ascii_lowercase();
     let cost_usd = extract_author_cost(val);
+    let cost_w = extract_author_w(val);
+    let created_unix = val
+        .get("created_unix")
+        .and_then(Value::as_u64)
+        .or_else(|| val.get("created").and_then(Value::as_u64));
     Some(ReceiptRecord {
         repo,
         author,
@@ -144,6 +169,10 @@ pub fn parse_receipt(val: &Value) -> Option<ReceiptRecord> {
         task_kind,
         passed,
         cost_usd,
+        cost_w,
+        cost_unit: val.get("author_cost_unit").and_then(Value::as_str).map(str::to_owned),
+        created_unix,
+        dir_name: String::new(),
     })
 }
 
@@ -151,6 +180,134 @@ fn extract_author_cost(val: &Value) -> Option<f64> {
     // Only use explicit author turn cost, never reviewer cost (`cost.cost_usd` is the reviewer's cost).
     let usd = val.get("author_cost_usd").and_then(Value::as_f64)?;
     if usd.is_finite() && usd >= 0.0 { Some(usd) } else { None }
+}
+
+fn extract_author_w(val: &Value) -> Option<f64> {
+    let w = val.get("author_cost_w").and_then(Value::as_f64)?;
+    if w.is_finite() && w >= 0.0 { Some(w) } else { None }
+}
+
+/// Discounted UCB over chronologically sorted receipts. `gamma` is the per-receipt decay (default 0.95).
+/// Missing cost/`W` is never treated as zero: if any competing receipt is unpriced, ranking uses pass rate only.
+pub fn select_auto_ducb(
+    receipts: &[ReceiptRecord],
+    repo: Option<&str>,
+    task_kind: &str,
+    default_agent: Agent,
+    gamma: f64,
+) -> AutoDecision {
+    let mut ordered = receipts.to_vec();
+    ordered.sort_by(|a, b| {
+        a.created_unix
+            .unwrap_or(0)
+            .cmp(&b.created_unix.unwrap_or(0))
+            .then_with(|| a.dir_name.cmp(&b.dir_name))
+    });
+    let target = repo.map(normalize_repo);
+    let pool: Vec<&ReceiptRecord> = ordered
+        .iter()
+        .filter(|r| target.as_deref().is_none_or(|rp| normalize_repo(&r.repo) == rp))
+        .filter(|r| task_kind == "unknown" || r.task_kind == task_kind || r.task_kind == "unknown")
+        .collect();
+    if pool.len() < MIN_RECEIPTS_FOR_AUTO {
+        return AutoDecision {
+            agent: default_agent,
+            reason: format!(
+                "ducb -> {} (default: {} receipts < {MIN_RECEIPTS_FOR_AUTO} minimum)",
+                default_agent.name(),
+                pool.len()
+            ),
+            used_default: true,
+            sample_size: pool.len(),
+            scope: "default",
+        };
+    }
+    let gamma = if gamma.is_finite() && gamma > 0.0 && gamma <= 1.0 {
+        gamma
+    } else {
+        0.95
+    };
+    let t = pool.len() - 1;
+    let mut weight: BTreeMap<String, f64> = BTreeMap::new();
+    let mut reward: BTreeMap<String, f64> = BTreeMap::new();
+    let mut cost_sum: BTreeMap<String, f64> = BTreeMap::new();
+    let mut total = 0.0;
+    for (i, rec) in pool.iter().enumerate() {
+        let w = gamma.powi((t - i) as i32);
+        total += w;
+        *weight.entry(rec.author.clone()).or_insert(0.0) += w;
+        *reward.entry(rec.author.clone()).or_insert(0.0) += w * if rec.passed { 1.0 } else { 0.0 };
+        if let Some(cost) = rec.cost_w {
+            *cost_sum.entry(rec.author.clone()).or_insert(0.0) += w * cost;
+        }
+    }
+    let unit = pool[0].cost_unit.as_deref();
+    let all_priced = matches!(unit, Some("codex_credits" | "claude_weighted_tokens"))
+        && pool.iter().all(|r| {
+            r.cost_unit.as_deref() == unit
+                && r.cost_w.is_some_and(|v| v.is_finite() && v > 0.0)
+                && (unit != Some("claude_weighted_tokens")
+                    || (r.author_model.is_some() && r.author_model == pool[0].author_model))
+        });
+    let mut best: Option<(String, f64, f64)> = None;
+    for (author, n_w) in &weight {
+        if *n_w <= 0.0 {
+            continue;
+        }
+        let mean = reward.get(author).copied().unwrap_or(0.0) / n_w;
+        let bonus = if total > 1.0 {
+            (2.0 * total.ln() / n_w).sqrt()
+        } else {
+            1.0
+        };
+        let score = if all_priced {
+            let mean_w = cost_sum.get(author).copied().unwrap_or(0.0) / n_w;
+            // Never treat missing W as 0; this branch runs only when every receipt has W.
+            if mean_w > 0.0 {
+                mean / mean_w + bonus
+            } else {
+                mean + bonus
+            }
+        } else {
+            mean + bonus
+        };
+        let take = match &best {
+            None => true,
+            Some((best_author, best_score, best_mean)) => {
+                score > *best_score
+                    || ((score - *best_score).abs() < 1e-12 && mean > *best_mean)
+                    || ((score - *best_score).abs() < 1e-12
+                        && (mean - *best_mean).abs() < 1e-12
+                        && author < best_author)
+            }
+        };
+        if take {
+            best = Some((author.clone(), score, mean));
+        }
+    }
+    let Some((author, _, mean)) = best else {
+        return AutoDecision {
+            agent: default_agent,
+            reason: format!("ducb -> {} (default: no scored authors)", default_agent.name()),
+            used_default: true,
+            sample_size: pool.len(),
+            scope: "default",
+        };
+    };
+    let agent = Agent::from_name(&author).unwrap_or(default_agent);
+    AutoDecision {
+        agent,
+        reason: format!(
+            "ducb -> {} ({:.0}% discounted pass, n={}, gamma={gamma}; {})",
+            agent.name(),
+            mean * 100.0,
+            pool.len(),
+            if all_priced { "W priced" } else { "cost unpriced" }
+        ),
+        used_default: agent == default_agent,
+        sample_size: pool.len(),
+        scope: if repo.is_some() { "repo" } else { "global" },
+    }
 }
 
 /// Computes per-(author, task_kind) stats, hiding any group with fewer than `min_receipts` receipts.
@@ -512,6 +669,10 @@ mod tests {
             task_kind: kind.into(),
             passed,
             cost_usd: cost,
+            cost_w: None,
+            cost_unit: None,
+            created_unix: None,
+            dir_name: String::new(),
         }
     }
 

@@ -770,6 +770,38 @@ else:
             with rel.locked(self.state):
                 pass
 
+    def test_new_runtime_modules_are_staged_in_bundles(self):
+        for name in ('src/siwc.py', 'src/check.py', 'src/ledger.py', 'src/routing.py', 'src/report.py'):
+            self.assertIn(name, rel.RUNTIME)
+            self.assertIn(name, rel.LATER_RUNTIME)
+            self.assertIn(name, self.manifest['files'])
+
+    def test_python_only_backend_detection(self):
+        self.assertTrue(rel._uses_python_only_backend(['review', '--backend', 'openai-plan']))
+        self.assertTrue(rel._uses_python_only_backend(['review', '--backend=openai-plan:gpt-5']))
+        self.assertTrue(rel._uses_python_only_backend(['design', '--checker-backend', 'openai-plan:gpt-5.4']))
+        self.assertFalse(rel._uses_python_only_backend(['review', '--backend', 'claude']))
+        self.assertFalse(rel._uses_python_only_backend(['review', '--', '--backend', 'openai-plan']))
+        self.assertFalse(rel._uses_python_only_backend(['review', '--backend', 'openai-plan', '--backend=claude']))
+        self.assertTrue(rel._uses_python_only_backend(['review', '--backend=claude', '--backend', 'openai-plan']))
+        self.assertTrue(rel._uses_python_only_backend(['work', '--planner', 'openai-plan']))
+        with tempfile.TemporaryDirectory() as tmp:
+            plan, plain = Path(tmp, 'plan.json'), Path(tmp, 'plain.json')
+            plan.write_text('{"writer": "claude", "judge": "openai-plan"}')
+            plain.write_text('{"writer": "claude", "judge": "codex"}')
+            self.assertTrue(rel._uses_python_only_backend(['work', '--spec', str(plan), '--out', 'o']))
+            self.assertTrue(rel._uses_python_only_backend(['work', f'--spec={plan}']))
+            self.assertFalse(rel._uses_python_only_backend(['work', '--spec', str(plain)]))
+            self.assertFalse(rel._uses_python_only_backend(['review', '--spec', str(plan)]))
+
+    @unittest.skipIf(os.name == 'nt', 'the native runtime runs on macOS and Linux')
+    def test_native_release_keeps_openai_plan_in_python_runtime(self):
+        binary, gate = self.native_fixture()
+        rid = rel.stage(self.source, self.state, native=binary, gate=gate)
+        proc = self.cli(['release', 'preview', '--release', rid, '--', 'review', '--backend', 'openai-plan', '--help'])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((self.state / 'native-ran').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

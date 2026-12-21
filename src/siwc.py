@@ -570,10 +570,20 @@ def parse_responses_sse(lines):
         details = u.get('input_tokens_details') if isinstance(u.get('input_tokens_details'), dict) else {}
         cached = details.get('cached_tokens', 0)
         cached = cached if isinstance(cached, int) and cached >= 0 else 0
+        written = details.get('cache_write_tokens')
+        if written is None:
+            # Older subscription payloads omit writes. Keep the historical zero rather than inventing a count.
+            cache_write = 0
+        elif type(written) is int and written >= 0:  # bool is an int subclass; reject JSON true/false
+            cache_write = written
+        else:
+            return text, None
+        if cached + cache_write > u['input_tokens']:
+            return text, None
         usage = {
-            'input': max(0, u['input_tokens'] - cached),
+            'input': u['input_tokens'] - cached - cache_write,
             'cache_read': cached,
-            'cache_write': 0,
+            'cache_write': cache_write,
             'output': u['output_tokens'],
             'cost_usd': None,
         }

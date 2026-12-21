@@ -309,6 +309,11 @@ cannot stop a conversation.
 | `/task update decision accept TEXT`, `decision propose TEXT`, `decision remove N` | record an owner decision |
 | `/task update issue add TEXT`, `issue remove N` | record or clear an unresolved issue |
 | `/task update artifact add REF [IDENTITY]`, `artifact remove N` | store an artifact reference |
+| `/task graph load PATH` | load an HTN graph onto the selected task; no agent starts |
+| `/task graph plan` / `status` | show the next dispatch plan and node states |
+| `/task graph dispatch` | create isolated worktrees for the planned nodes; no model call |
+| `/task graph complete NODE` | scan that worker's diff, record the interface digest, and mark it verified or failed |
+| `/task graph merge` / `undo` / `prune` | merge verified workers, undo the last merge, or prune retired clean worktrees |
 
 Each update is read at one revision and written only if that revision is still current, so two shells cannot silently
 overwrite each other; repeating a request is safe. `/task resume` only prepares the input: Enter sends it through the
