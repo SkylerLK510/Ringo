@@ -570,10 +570,16 @@ def parse_responses_sse(lines):
         details = u.get('input_tokens_details') if isinstance(u.get('input_tokens_details'), dict) else {}
         cached = details.get('cached_tokens', 0)
         cached = cached if isinstance(cached, int) and cached >= 0 else 0
+        written = details.get('cache_write_tokens')
+        if isinstance(written, int) and written >= 0:
+            cache_write = written
+        else:
+            # Older subscription payloads omit writes. Keep the historical zero rather than inventing a count.
+            cache_write = 0
         usage = {
-            'input': max(0, u['input_tokens'] - cached),
+            'input': max(0, u['input_tokens'] - cached - cache_write),
             'cache_read': cached,
-            'cache_write': 0,
+            'cache_write': cache_write,
             'output': u['output_tokens'],
             'cost_usd': None,
         }
