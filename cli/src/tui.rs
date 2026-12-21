@@ -41,7 +41,7 @@ pub use commands::{Cmd, DevCmd, OwnAgent, TaskCmd, parse};
 use talk::{TALK_ROUNDS, agreed};
 use talk::{Talk, TalkStep};
 mod markdown;
-use markdown::{cols, fit, markdown_cached};
+use markdown::{FittedLines, cols, fit, markdown_cached, markdown_cached_parts};
 #[cfg(test)]
 use markdown::{markdown, safe_markdown_split};
 
@@ -609,9 +609,18 @@ const HELD_LINK: usize = 60;
 /// written changed in 85 of 1,060 frames before, and the row being written took text back in 18.
 fn steady(text: &str, age: Duration, floor: usize) -> (String, usize, Option<Duration>) {
     let has_fence = text.contains("```");
-    let fenced = has_fence && text.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1;
+    let fenced = has_fence && {
+        let mut fences = 0usize;
+        for (pos, _) in text.match_indices("```") {
+            let line_start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
+            if text[line_start..pos].bytes().all(|b| b == b' ' || b == b'\t') {
+                fences += 1;
+            }
+        }
+        fences % 2 == 1
+    };
     let (mut keep, mut again, mut note) = (text.len(), None, String::new());
-    // Fast-path: skip allocating `lines` unless the last non-empty line actually looks like a table row.
+    // Fast-path: walk backwards with rsplit('\n') (zero Vec allocation) only when the last non-empty line starts with '|'.
     let tail_is_table = text
         .strip_suffix('\n')
         .unwrap_or(text)
@@ -619,18 +628,23 @@ fn steady(text: &str, age: Duration, floor: usize) -> (String, usize, Option<Dur
         .next()
         .is_some_and(|l| l.trim_start().starts_with('|'));
     if !fenced && age < TABLE_HOLD && tail_is_table {
-        // the lines at the end that start a table's rows; an empty line being started is not yet a line
-        let mut lines: Vec<&str> = text.split('\n').collect();
-        let open = lines.last().is_some_and(|l| !l.is_empty());
-        if !open {
-            lines.pop();
+        let body = match text.strip_suffix('\n') {
+            Some(stripped) => stripped,
+            None => text,
+        };
+        let open = !text.ends_with('\n') && !text.is_empty();
+        let mut run = 0usize;
+        let mut pos = body.len();
+        let mut start = body.len();
+        for line in body.rsplit('\n') {
+            if line.trim_start().starts_with('|') {
+                run += 1;
+                start = pos - line.len();
+                pos = start.saturating_sub(1);
+            } else {
+                break;
+            }
         }
-        let run = lines
-            .iter()
-            .rev()
-            .take_while(|l| l.trim_start().starts_with('|'))
-            .count();
-        let start: usize = lines[..lines.len() - run].iter().map(|l| l.len() + 1).sum();
         if run > 0 && start >= floor {
             // its heading and the rule under it are not rows
             let rows = (run - open as usize).saturating_sub(2);
@@ -908,13 +922,23 @@ mod saved_line {
 }
 
 impl Out {
+    fn fitted_rows(&self, width: usize, theme: &Theme) -> FittedLines {
+        match self {
+            Out::Reply(text) => markdown_cached_parts(text, width.saturating_sub(2), theme, true),
+            _ => FittedLines::from_vec(self.rows(width, theme)),
+        }
+    }
+
     fn rows(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         match self {
             Out::Line(line, indent) => fit(line, width, *indent),
             Out::Reply(text) => markdown_cached(text, width.saturating_sub(2), theme)
                 .into_iter()
                 .map(|mut line| {
-                    line.spans.insert(0, Span::raw("  "));
+                    let mut spans = Vec::with_capacity(line.spans.len() + 1);
+                    spans.push(Span::raw("  "));
+                    spans.append(&mut line.spans);
+                    line.spans = spans;
                     line
                 })
                 .collect(),
@@ -1281,7 +1305,7 @@ struct App {
     cleared: Option<(Vec<char>, usize)>,
     /// The conversation, and each entry fitted to `fitted_w` (fitted lazily; all again when the width changes).
     out: Vec<Out>,
-    fitted: Vec<Vec<Line<'static>>>,
+    fitted: Vec<FittedLines>,
     fitted_w: usize,
     /// Incremental width-100 plain-text export cache for `App::save()`, so completed turns are never re-rendered.
     saved_rows: Vec<Vec<String>>,
@@ -5244,7 +5268,7 @@ impl App {
     /// The row of the fitted conversation that a row of an entry is now; a row its entry no longer has (fitted
     /// again, it came out shorter) is its last.
     fn row_of(&self, (entry, row): (usize, usize)) -> usize {
-        let before: usize = self.fitted.iter().take(entry).map(Vec::len).sum();
+        let before: usize = self.fitted.iter().take(entry).map(FittedLines::len).sum();
         before
             + self
                 .fitted
@@ -5332,7 +5356,7 @@ impl App {
         };
         self.fitted
             .iter()
-            .flatten()
+            .flat_map(FittedLines::iter)
             .enumerate()
             .skip(a.0)
             .take(b.0 - a.0 + 1)
@@ -5367,10 +5391,10 @@ impl App {
             self.fitted_w = width;
         }
         while self.fitted.len() < self.out.len() {
-            let rows = self.out[self.fitted.len()].rows(width, &self.theme);
+            let rows = self.out[self.fitted.len()].fitted_rows(width, &self.theme);
             self.fitted.push(rows);
         }
-        self.fitted.iter().map(Vec::len).sum()
+        self.fitted.iter().map(FittedLines::len).sum()
     }
 
     /// The conversation's rows that fit `area`, scrolled as set, with the selection shown. Scrolled up, the row at
@@ -5394,15 +5418,30 @@ impl App {
         let top = total.saturating_sub(h + self.scroll);
         self.scrolled = self.scroll;
         self.anchor = (self.scroll > 0).then(|| self.place(top));
-        let shown: Vec<Line<'static>> = self
-            .fitted
-            .iter()
-            .flatten()
-            .chain(live_rows.iter())
-            .skip(top)
-            .take(h)
-            .cloned()
-            .collect();
+        // Walk backwards from the end when near the bottom (covers scroll == 0, streaming, and idle in O(h) time).
+        let shown: Vec<Line<'static>> = if self.scroll < total / 2 {
+            let mut rows: Vec<Line<'static>> = self
+                .fitted
+                .iter()
+                .flat_map(FittedLines::iter)
+                .chain(live_rows.iter())
+                .rev()
+                .skip(self.scroll)
+                .take(h)
+                .cloned()
+                .collect();
+            rows.reverse();
+            rows
+        } else {
+            self.fitted
+                .iter()
+                .flat_map(FittedLines::iter)
+                .chain(live_rows.iter())
+                .skip(top)
+                .take(h)
+                .cloned()
+                .collect()
+        };
         f.render_widget(Paragraph::new(shown), area);
         // until the owner says something: where to start, centred a third of the way down, under any notes
         let splash = if self.spoke {
@@ -6224,12 +6263,29 @@ impl App {
             .enumerate()
             .map(|(i, o)| whole.get(&i).unwrap_or(o))
             .collect();
-        let mut text: Vec<String> = self.saved_rows.iter().flat_map(|rows| rows.iter().cloned()).collect();
-        for (i, o) in entries.iter().enumerate().skip(cache_limit) {
-            text.extend(render_entry(o, &self.theme));
-            let _ = i;
+        let mut text = String::with_capacity(
+            self.saved_rows
+                .iter()
+                .flat_map(|rows| rows.iter())
+                .map(|r| r.len() + 1)
+                .sum::<usize>()
+                + 64,
+        );
+        for rows in &self.saved_rows {
+            for r in rows {
+                text.push_str(r);
+                text.push('\n');
+            }
         }
-        let text = text.join("\n") + "\n";
+        for o in entries.iter().skip(cache_limit) {
+            for r in render_entry(o, &self.theme) {
+                text.push_str(&r);
+                text.push('\n');
+            }
+        }
+        if text.is_empty() {
+            text.push('\n');
+        }
         let path = self.s.dir.join("conversation.txt");
         // Keep the readable export for older versions. The sidecar retains Markdown and layout, and is bound to
         // that exact export so a crash between the two writes cannot restore a stale display.
@@ -6237,11 +6293,24 @@ impl App {
             self.record_failure("save-conversation", format!("could not write {}: {e}", path.display()));
             return None;
         }
-        let snapshot = serde_json::json!({"version": 1, "text_sha256": format!("{:x}", Sha256::digest(text.as_bytes())),
-                                          "entries": entries});
+        #[derive(serde::Serialize)]
+        struct Snapshot<'a> {
+            version: u8,
+            text_sha256: &'a str,
+            entries: &'a [&'a Out],
+        }
+        let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let snapshot = Snapshot {
+            version: 1,
+            text_sha256: &digest,
+            entries: &entries,
+        };
         let part = path.with_extension("json.part");
         let sidecar = path.with_extension("json");
-        let saved = std::fs::write(&part, snapshot.to_string()).and_then(|_| std::fs::rename(&part, &sidecar));
+        let saved = serde_json::to_vec(&snapshot)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| std::fs::write(&part, bytes))
+            .and_then(|_| std::fs::rename(&part, &sidecar));
         if let Err(e) = saved {
             self.record_failure(
                 "save-conversation",
@@ -6269,25 +6338,19 @@ impl App {
             }
         };
         let sidecar = path.with_extension("json");
+        #[derive(serde::Deserialize)]
+        struct SavedConversation {
+            version: u64,
+            text_sha256: String,
+            entries: Vec<Out>,
+        }
         let entries = match std::fs::read(&sidecar) {
-            Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                Ok(s) => {
-                    let expected_sha = format!("{:x}", Sha256::digest(text.as_bytes()));
-                    if s["version"] == 1 && s["text_sha256"].as_str() == Some(expected_sha.as_str()) {
-                        match serde_json::from_value::<Vec<Out>>(s["entries"].clone()) {
-                            Ok(entries) => Some(entries),
-                            Err(e) => {
-                                self.record_failure(
-                                    "restore-conversation",
-                                    format!(
-                                        "invalid entries in {} (using plain text fallback): {e}",
-                                        sidecar.display()
-                                    ),
-                                );
-                                None
-                            }
-                        }
-                    } else {
+            Ok(bytes) => {
+                let expected_sha = format!("{:x}", Sha256::digest(text.as_bytes()));
+                // Single-pass typed parse for valid sidecars (no intermediate Value DOM or entries clone).
+                match serde_json::from_slice::<SavedConversation>(&bytes) {
+                    Ok(s) if s.version == 1 && s.text_sha256 == expected_sha => Some(s.entries),
+                    Ok(_) => {
                         self.record_failure(
                             "restore-conversation",
                             format!(
@@ -6297,15 +6360,43 @@ impl App {
                         );
                         None
                     }
+                    Err(_) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        Ok(s) => {
+                            if s["version"] == 1 && s["text_sha256"].as_str() == Some(expected_sha.as_str()) {
+                                match serde_json::from_value::<Vec<Out>>(s["entries"].clone()) {
+                                    Ok(entries) => Some(entries),
+                                    Err(e) => {
+                                        self.record_failure(
+                                            "restore-conversation",
+                                            format!(
+                                                "invalid entries in {} (using plain text fallback): {e}",
+                                                sidecar.display()
+                                            ),
+                                        );
+                                        None
+                                    }
+                                }
+                            } else {
+                                self.record_failure(
+                                    "restore-conversation",
+                                    format!(
+                                        "{} checksum/version mismatch (using plain text fallback)",
+                                        sidecar.display()
+                                    ),
+                                );
+                                None
+                            }
+                        }
+                        Err(e) => {
+                            self.record_failure(
+                                "restore-conversation",
+                                format!("could not parse {} (using plain text fallback): {e}", sidecar.display()),
+                            );
+                            None
+                        }
+                    },
                 }
-                Err(e) => {
-                    self.record_failure(
-                        "restore-conversation",
-                        format!("could not parse {} (using plain text fallback): {e}", sidecar.display()),
-                    );
-                    None
-                }
-            },
+            }
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     self.record_failure(
@@ -11043,7 +11134,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
                 a.feed();
                 terminal.draw(|f| a.draw(f)).unwrap();
                 us.push(at.elapsed().as_micros());
-                let cur = plain(&a.fitted[a.streams[&1].at]);
+                let cur = plain(&a.fitted[a.streams[&1].at].to_vec());
                 if let Some(last) = prev.len().checked_sub(1) {
                     let show = std::env::var_os("RINGO_MEASURE_SHOW").is_some();
                     if let Some(i) = (0..last).find(|&i| cur.get(i) != Some(&prev[i])) {

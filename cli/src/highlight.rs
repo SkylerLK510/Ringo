@@ -25,15 +25,40 @@ enum Lang {
 }
 
 fn classify(lang: Option<&str>) -> Lang {
-    match lang.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("diff" | "patch") => Lang::Diff,
-        Some("rs" | "rust") => Lang::Rust,
-        Some("py" | "python" | "python3") => Lang::Python,
-        Some("js" | "jsx" | "ts" | "tsx" | "javascript" | "typescript") => Lang::JsTs,
-        Some("go" | "golang") => Lang::Go,
-        Some("sh" | "bash" | "zsh" | "shell") => Lang::Shell,
-        Some("json" | "toml" | "yaml" | "yml") => Lang::Data,
-        _ => Lang::Plain,
+    let Some(raw) = lang else {
+        return Lang::Plain;
+    };
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("diff") || s.eq_ignore_ascii_case("patch") {
+        Lang::Diff
+    } else if s.eq_ignore_ascii_case("rs") || s.eq_ignore_ascii_case("rust") {
+        Lang::Rust
+    } else if s.eq_ignore_ascii_case("py") || s.eq_ignore_ascii_case("python") || s.eq_ignore_ascii_case("python3") {
+        Lang::Python
+    } else if s.eq_ignore_ascii_case("js")
+        || s.eq_ignore_ascii_case("jsx")
+        || s.eq_ignore_ascii_case("ts")
+        || s.eq_ignore_ascii_case("tsx")
+        || s.eq_ignore_ascii_case("javascript")
+        || s.eq_ignore_ascii_case("typescript")
+    {
+        Lang::JsTs
+    } else if s.eq_ignore_ascii_case("go") || s.eq_ignore_ascii_case("golang") {
+        Lang::Go
+    } else if s.eq_ignore_ascii_case("sh")
+        || s.eq_ignore_ascii_case("bash")
+        || s.eq_ignore_ascii_case("zsh")
+        || s.eq_ignore_ascii_case("shell")
+    {
+        Lang::Shell
+    } else if s.eq_ignore_ascii_case("json")
+        || s.eq_ignore_ascii_case("toml")
+        || s.eq_ignore_ascii_case("yaml")
+        || s.eq_ignore_ascii_case("yml")
+    {
+        Lang::Data
+    } else {
+        Lang::Plain
     }
 }
 
@@ -201,10 +226,10 @@ fn line_comment_prefix(lang: Lang) -> Option<&'static str> {
     }
 }
 
-type HighlightedLines = HashMap<(&'static str, u8, String), Vec<Span<'static>>>;
+type HighlightedLines = HashMap<(&'static str, u8), HashMap<Box<str>, Vec<Span<'static>>>>;
 
 thread_local! {
-    static LINE_CACHE: RefCell<HighlightedLines> = RefCell::new(HashMap::new());
+    static LINE_CACHE: RefCell<(usize, HighlightedLines)> = RefCell::new((0, HashMap::new()));
 }
 
 /// Highlights one line of code or diff into styled ratatui spans (cached across streaming frames).
@@ -214,17 +239,21 @@ pub fn highlight_line(lang: Option<&str>, line: &str, theme: &Theme) -> Vec<Span
     if kind == Lang::Plain {
         return vec![Span::styled(line.to_string(), base)];
     }
-    let lang_id = kind as u8;
-    if let Some(hit) = LINE_CACHE.with(|c| c.borrow().get(&(theme.name, lang_id, line.to_string())).cloned()) {
+    let key = (theme.name, kind as u8);
+    if let Some(hit) = LINE_CACHE.with(|c| c.borrow().1.get(&key).and_then(|m| m.get(line)).cloned()) {
         return hit;
     }
     let spans = highlight_uncached(kind, line, theme);
     LINE_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() >= 1024 {
-            map.clear();
+        let mut guard = c.borrow_mut();
+        if guard.0 >= 1024 {
+            guard.1.clear();
+            guard.0 = 0;
         }
-        map.insert((theme.name, lang_id, line.to_string()), spans.clone());
+        let bucket = guard.1.entry(key).or_default();
+        if bucket.insert(line.into(), spans.clone()).is_none() {
+            guard.0 += 1;
+        }
     });
     spans
 }
@@ -321,9 +350,16 @@ fn highlight_uncached(kind: Lang, line: &str, theme: &Theme) -> Vec<Span<'static
             plain_start = i;
             continue;
         }
-        // Advance to next UTF-8 char boundary
-        let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
-        i += ch_len;
+        // Advance to next UTF-8 char boundary directly from the leading byte.
+        i += if b < 0x80 {
+            1
+        } else if b < 0xE0 {
+            2
+        } else if b < 0xF0 {
+            3
+        } else {
+            4
+        };
     }
 
     flush_plain(&mut out, plain_start, bytes.len());

@@ -5,11 +5,10 @@ edition = "2024"
 
 [dependencies]
 base64 = "0.22.1"
-fancy-regex = { version = "0.11.0", default-features = false, features = ["perf"] }
 indexmap = "2.14.2"
 libc = "0.2.191"
 pulldown-cmark = { version = "0.13.6", default-features = false }
-ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info", "serde"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color", "unstable-rendered-line-info", "serde"] }
 regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-gencat", "unicode-perl"] }
 serde_json = { version = "1.0.157", features = ["preserve_order", "arbitrary_precision"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -49,6 +48,25 @@ path = "tests/gate_turnrun.rs"
 required-features = ["turnrun"]
 
 [profile.release]
+# Size-optimize the bulk of the binary (-38.5% vs opt-level = 3 while keeping panic = "unwind"
+# so background update-thread catch_unwind recovery stays intact). Pin the five small, hot
+# rendering/parsing/hashing crates at opt-level = 3 to avoid the ~3x opt-level = "z" slowdown.
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+[profile.release.package.pulldown-cmark]
+opt-level = 3
+
+[profile.release.package.ratatui-core]
+opt-level = 3
+
+[profile.release.package.ratatui-widgets]
+opt-level = 3
+
+[profile.release.package.unicode-width]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3

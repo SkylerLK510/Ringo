@@ -13,7 +13,6 @@
 
 use crate::rt::{Error, Exc, Result, py};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use fancy_regex::Regex as Fancy;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -182,26 +181,40 @@ fn py_re(pattern: &str) -> String {
     out
 }
 
-fn fancy(pattern: &str) -> Fancy {
-    // Python's re has no backtracking limit; neither does this.
-    fancy_regex::RegexBuilder::new(&py_re(pattern))
-        .backtrack_limit(usize::MAX)
-        .build()
-        .expect("a valid pattern")
-}
-
 fn plain(pattern: &str) -> Regex {
     Regex::new(&py_re(pattern)).expect("a valid pattern")
 }
 
+#[inline]
+fn is_py_word_boundary(text: &str, byte_idx: usize) -> bool {
+    let left = text[..byte_idx].chars().next_back().is_some_and(py::is_word);
+    let right = text[byte_idx..].chars().next().is_some_and(py::is_word);
+    left != right
+}
+
+fn word_contains_in(line: &str, start: usize, end: usize, sym: &str) -> bool {
+    if sym.is_empty() {
+        return false;
+    }
+    line[start..end].match_indices(sym).any(|(rel, _)| {
+        let abs = start + rel;
+        is_py_word_boundary(line, abs) && is_py_word_boundary(line, abs + sym.len())
+    })
+}
+
+fn ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
 /// A name being defined: def/class/fn/func (with an optional Go receiver)/struct/... NAME, or UPPER_CASE = ...
-pub static DEFINES: LazyLock<Fancy> = LazyLock::new(|| {
-    fancy(&format!(
-        r"\b(?:def|class|function|fn|func|struct|enum|trait|interface|type|module|record|object|protocol|const|static)\s+(?:\([^)]*\)\s*)?({IDENT})"
+/// Boundary lookarounds are verified in Rust (`py::is_word`) so matching stays linear-time without `fancy-regex`.
+pub static DEFINES: LazyLock<Regex> = LazyLock::new(|| {
+    plain(&format!(
+        r"(?:def|class|function|fn|func|struct|enum|trait|interface|type|module|record|object|protocol|const|static)\s+(?:\([^)]*\)\s*)?({IDENT})"
     ))
 });
-pub static CONSTANT: LazyLock<Fancy> =
-    LazyLock::new(|| fancy(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]{2,})\s*(?::[^=]*)?=(?!=)"));
+pub static CONSTANT: LazyLock<Regex> =
+    LazyLock::new(|| plain(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]{2,})\s*(?::[^=]*)?="));
 /// A C-family signature line: type tokens, then NAME(, ending in '{' (a definition, not a call statement).
 /// Python's `$` (no MULTILINE) also matches before a final '\n', which `\s*` consumes here.
 pub static SIGNATURE: LazyLock<Regex> =
@@ -210,22 +223,51 @@ static HUNK: LazyLock<Regex> = LazyLock::new(|| plain(r"^@@ -(\d+)(?:,(\d+))? \+
 /// Names git prints unquoted.
 static PLAIN: LazyLock<Regex> = LazyLock::new(|| plain(r#"^[^"\\\s\x00-\x1f\x7f]+\z"#));
 /// A Python definition line, for the outline.
-static PY_DEF: LazyLock<Fancy> = LazyLock::new(|| fancy(r"^\s*(?:async\s+)?(?:def|class)\b"));
+static PY_DEF: LazyLock<Regex> = LazyLock::new(|| plain(r"^\s*(?:async\s+)?(?:def|class)"));
 static IDENT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(IDENT).expect("a valid pattern"));
 static TEST_NAME: LazyLock<Regex> = LazyLock::new(|| plain(r"(_test|_spec|\.test|\.spec|Tests?)\.\w+\n?\z"));
 
-fn found_all(re: &Fancy, text: &str) -> Vec<String> {
-    re.captures_iter(text)
-        .map(|c| {
-            c.expect("no backtracking limit")
-                .get(1)
-                .map_or(String::new(), |m| m.as_str().to_string())
-        })
-        .collect()
+fn visit_defines<'a>(text: &'a str, mut f: impl FnMut(&'a str) -> bool) {
+    let mut pos = 0;
+    while pos <= text.len() {
+        let Some(c) = DEFINES.captures_at(text, pos) else {
+            break;
+        };
+        let whole = c.get(0).expect("group 0");
+        if is_py_word_boundary(text, whole.start()) {
+            if let Some(name) = c.get(1)
+                && f(name.as_str())
+            {
+                return;
+            }
+            pos = whole.end().max(whole.start() + 1);
+        } else {
+            let step = text[whole.start()..].chars().next().map_or(1, char::len_utf8);
+            pos = whole.start() + step;
+        }
+    }
 }
 
-fn found_any(re: &Fancy, text: &str) -> bool {
-    re.is_match(text).expect("no backtracking limit")
+fn match_constant(text: &str) -> Option<&str> {
+    let c = CONSTANT.captures(text)?;
+    let whole = c.get(0)?;
+    if text.as_bytes().get(whole.end()) == Some(&b'=') {
+        return None;
+    }
+    c.get(1).map(|m| m.as_str())
+}
+
+fn match_local_binding(text: &str) -> Option<&str> {
+    let c = LOCAL_BINDING.captures(text)?;
+    let whole = c.get(0)?;
+    if matches!(text.as_bytes().get(whole.end()), Some(b'=' | b'>')) {
+        return None;
+    }
+    c.get(1).map(|m| m.as_str())
+}
+
+fn is_py_def(text: &str) -> bool {
+    PY_DEF.find(text).is_some_and(|m| is_py_word_boundary(text, m.end()))
 }
 
 fn ctx(msg: impl Into<String>) -> Error {
@@ -1036,8 +1078,13 @@ pub fn python_units(source: &str, points: &BTreeSet<u64>) -> Result<Units> {
 pub fn text_symbols(headers: &[String], changed: &[String]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     for line in headers.iter().chain(changed) {
-        found.extend(found_all(&DEFINES, line));
-        found.extend(found_all(&CONSTANT, line));
+        visit_defines(line, |name| {
+            found.insert(name.to_string());
+            false
+        });
+        if let Some(name) = match_constant(line) {
+            found.insert(name.to_string());
+        }
         if let Some(m) = SIGNATURE.captures(line)
             && !KEYWORDS.contains(&py::split(line)[0])
         {
@@ -1045,6 +1092,40 @@ pub fn text_symbols(headers: &[String], changed: &[String]) -> BTreeSet<String> 
         }
     }
     found
+}
+
+fn has_text_symbol_in(line: &str, wanted: &BTreeSet<String>) -> bool {
+    let mut hit = false;
+    visit_defines(line, |name| {
+        if wanted.contains(name) {
+            hit = true;
+            return true;
+        }
+        false
+    });
+    if hit {
+        return true;
+    }
+    if let Some(name) = match_constant(line)
+        && wanted.contains(name)
+    {
+        return true;
+    }
+    SIGNATURE
+        .captures(line)
+        .is_some_and(|m| !KEYWORDS.contains(&py::split(line)[0]) && wanted.contains(&m[1]))
+}
+
+fn has_any_text_symbol(line: &str) -> bool {
+    let mut hit = false;
+    visit_defines(line, |_| {
+        hit = true;
+        true
+    });
+    hit || match_constant(line).is_some()
+        || SIGNATURE
+            .captures(line)
+            .is_some_and(|_| !KEYWORDS.contains(&py::split(line)[0]))
 }
 
 /// PurePosixPath(path).parts for a relative path, as git prints them.
@@ -1159,11 +1240,10 @@ pub fn is_test(path: &str) -> bool {
         || TEST_NAME.is_match(name)
 }
 
-/// The six kind() patterns of one symbol, each compiled when a line first needs it (a subclass pattern costs about
-/// 2 ms to compile; most symbols never need one).
+/// The six kind() patterns of one symbol, each compiled when a line first needs it (most symbols never need one).
 struct KindRes {
     sym: String,
-    res: [std::cell::OnceCell<Fancy>; 6],
+    res: [std::cell::OnceCell<Regex>; 6],
 }
 
 /// Literals every definition pattern needs (one of them).
@@ -1192,16 +1272,16 @@ impl KindRes {
     }
 
     fn pattern(&self, i: usize) -> String {
-        let s = fancy_regex::escape(&self.sym);
+        let s = regex::escape(&self.sym);
         match i {
             0 => format!(
-                r"\b(?:def|class|function|fn|func|struct|enum|trait|interface|type|const|static|protocol)\s+(?:\([^)]*\)\s*)?{s}\b"
+                r"(?:def|class|function|fn|func|struct|enum|trait|interface|type|const|static|protocol)\s+(?:\([^)]*\)\s*)?{s}"
             ),
-            1 => format!(r"^\s*(?:export\s+)?{s}\s*(?::[^=]*)?=(?!=)"),
-            2 => format!(r"\bclass\s+{IDENT}\s*(?:\[[^\]]*\])?\s*\([^)]*\b{s}\b"),
-            3 => format!(r"\b(?:extends|implements)\b[^{{]*\b{s}\b"),
-            4 => format!(r"\b(?:class|struct|object)\s+{IDENT}[^{{(]*:\s*[^{{]*\b{s}\b"),
-            _ => format!(r"\bimpl\b(?:<[^>]*>)?\s+(?:[\w:]+::)?{s}\b[^{{]*\bfor\b"),
+            1 => format!(r"^\s*(?:export\s+)?{s}\s*(?::[^=]*)?="),
+            2 => format!(r"class\s+{IDENT}\s*(?:\[[^\]]*\])?\s*\(([^)]*)"),
+            3 => r"(?:extends|implements)([^{]*)".to_string(),
+            4 => format!(r"(?:class|struct|object)\s+{IDENT}[^{{(]*:\s*([^{{]*)"),
+            _ => format!(r"(impl)(?:<[^>]*>)?\s+(?:[\w:]+::)?({s})([^{{]*)"),
         }
     }
 
@@ -1221,7 +1301,79 @@ impl KindRes {
             4 => (has("class") || has("struct") || has("object")) && has(":"),
             _ => has("impl") && has("for"),
         };
-        possible && found_any(self.res[i].get_or_init(|| fancy(&self.pattern(i))), line)
+        if !possible {
+            return false;
+        }
+        let re = self.res[i].get_or_init(|| plain(&self.pattern(i)));
+        let sym = self.sym.as_str();
+        let mut pos = 0;
+        while pos <= line.len() {
+            match i {
+                0 => {
+                    let Some(m) = re.find_at(line, pos) else {
+                        return false;
+                    };
+                    if is_py_word_boundary(line, m.start()) && is_py_word_boundary(line, m.end()) {
+                        return true;
+                    }
+                    let step = line[m.start()..].chars().next().map_or(1, char::len_utf8);
+                    pos = m.start() + step;
+                }
+                1 => {
+                    return re
+                        .find(line)
+                        .is_some_and(|m| line.as_bytes().get(m.end()) != Some(&b'='));
+                }
+                2 | 4 => {
+                    let Some(c) = re.captures_at(line, pos) else {
+                        return false;
+                    };
+                    let whole = c.get(0).expect("group 0");
+                    if is_py_word_boundary(line, whole.start())
+                        && c.get(1)
+                            .is_some_and(|tail| word_contains_in(line, tail.start(), tail.end(), sym))
+                    {
+                        return true;
+                    }
+                    let step = line[whole.start()..].chars().next().map_or(1, char::len_utf8);
+                    pos = whole.start() + step;
+                }
+                3 => {
+                    let Some(c) = re.captures_at(line, pos) else {
+                        return false;
+                    };
+                    let whole = c.get(0).expect("group 0");
+                    let tail = c.get(1).expect("group 1");
+                    if is_py_word_boundary(line, whole.start())
+                        && is_py_word_boundary(line, tail.start())
+                        && word_contains_in(line, tail.start(), tail.end(), sym)
+                    {
+                        return true;
+                    }
+                    let step = line[whole.start()..].chars().next().map_or(1, char::len_utf8);
+                    pos = whole.start() + step;
+                }
+                _ => {
+                    let Some(c) = re.captures_at(line, pos) else {
+                        return false;
+                    };
+                    let whole = c.get(0).expect("group 0");
+                    let kw = c.get(1).expect("group 1");
+                    let s_m = c.get(2).expect("group 2");
+                    let tail = c.get(3).expect("group 3");
+                    if is_py_word_boundary(line, kw.start())
+                        && is_py_word_boundary(line, kw.end())
+                        && is_py_word_boundary(line, s_m.end())
+                        && word_contains_in(line, tail.start(), tail.end(), "for")
+                    {
+                        return true;
+                    }
+                    let step = line[whole.start()..].chars().next().map_or(1, char::len_utf8);
+                    pos = whole.start() + step;
+                }
+            }
+        }
+        false
     }
 
     fn kind(&self, line: &str) -> &'static str {
@@ -1290,15 +1442,36 @@ pub fn grep(repo: &Path, head: &str, names: &[String]) -> Result<String> {
 }
 
 enum Word {
-    Plain(Regex),
-    Fancy(Fancy),
+    Ascii(Regex),
+    Bounded(Regex),
 }
 
 impl Word {
-    fn all(&self, text: &str) -> Vec<String> {
+    fn visit<'a>(&self, text: &'a str, mut f: impl FnMut(&'a str)) {
         match self {
-            Word::Plain(re) => re.captures_iter(text).map(|c| c[1].to_string()).collect(),
-            Word::Fancy(re) => found_all(re, text),
+            Word::Ascii(re) => {
+                for m in re.find_iter(text) {
+                    f(m.as_str());
+                }
+            }
+            Word::Bounded(re) => {
+                let bytes = text.as_bytes();
+                let mut pos = 0;
+                while pos <= text.len() {
+                    let Some(m) = re.find_at(text, pos) else {
+                        break;
+                    };
+                    let left_ok = m.start() == 0 || !ascii_word_byte(bytes[m.start() - 1]);
+                    let right_ok = m.end() == bytes.len() || !ascii_word_byte(bytes[m.end()]);
+                    if left_ok && right_ok {
+                        f(m.as_str());
+                        pos = m.end().max(m.start() + 1);
+                    } else {
+                        let step = text[m.start()..].chars().next().map_or(1, char::len_utf8);
+                        pos = m.start() + step;
+                    }
+                }
+            }
         }
     }
 }
@@ -1328,19 +1501,14 @@ pub fn matches(
     }
     let names: Vec<String> = syms.iter().chain(owners).cloned().collect();
     let out = grep(repo, head, &names)?;
-    let alternation: Vec<String> = names.iter().map(|n| fancy_regex::escape(n).into_owned()).collect();
+    let alternation: Vec<String> = names.iter().map(|n| regex::escape(n)).collect();
     // Names of ASCII word characters only (the PCRE case): an ASCII word boundary is the same test as the
-    // lookarounds, and the regex crate finds the same leftmost-first matches without a backtracking VM.
-    let ascii = names
-        .iter()
-        .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
+    // lookarounds; non-ASCII names check ASCII word-byte boundaries around each linear-time `regex` match.
+    let ascii = names.iter().all(|n| !n.is_empty() && n.bytes().all(ascii_word_byte));
     let word = if ascii {
-        Word::Plain(Regex::new(&format!(r"(?-u:\b)({})(?-u:\b)", alternation.join("|"))).expect("a valid pattern"))
+        Word::Ascii(Regex::new(&format!(r"(?-u:\b)(?:{})(?-u:\b)", alternation.join("|"))).expect("a valid pattern"))
     } else {
-        Word::Fancy(fancy(&format!(
-            "(?<![A-Za-z0-9_])({})(?![A-Za-z0-9_])",
-            alternation.join("|")
-        )))
+        Word::Bounded(Regex::new(&format!("(?:{})", alternation.join("|"))).expect("a valid pattern"))
     };
     let only_subclass: BTreeSet<&str> = owners.iter().map(String::as_str).collect();
     let prefix = format!("{head}:");
@@ -1353,18 +1521,22 @@ pub fn matches(
         let lineno: u64 = py::strip(bits[1])
             .parse()
             .map_err(|_| Error::value(format!("invalid literal for int() with base 10: {}", py::repr(bits[1]))))?;
-        let text = bits[2..].join("\0");
+        let text: std::borrow::Cow<'_, str> = if bits.len() == 3 {
+            std::borrow::Cow::Borrowed(bits[2])
+        } else {
+            std::borrow::Cow::Owned(bits[2..].join("\0"))
+        };
         if exclude.contains(path) || is_noise(path) {
             continue;
         }
         let test = is_test(path);
         let mut why = BTreeSet::new();
-        for sym in word.all(&text) {
-            let k = kind(&text, &sym);
-            if !only_subclass.contains(sym.as_str()) || k == "subclass" {
-                why.insert((if test { "test" } else { k }, sym));
+        word.visit(&text, |sym| {
+            let k = kind(&text, sym);
+            if !only_subclass.contains(sym) || k == "subclass" {
+                why.insert((if test { "test" } else { k }, sym.to_string()));
             }
-        }
+        });
         if !why.is_empty() {
             let entry = found.entry(path.to_string()).or_default();
             entry.lines.insert(lineno);
@@ -1618,8 +1790,7 @@ pub fn outline(rows: &[String], spans: &[(i64, i64)], python: bool) -> String {
     let found: Vec<usize> = (1..=rows.len())
         .filter(|&i| {
             let row = &rows[i - 1];
-            !inside[i]
-                && (!text_symbols(&[], std::slice::from_ref(row)).is_empty() || (python && found_any(&PY_DEF, row)))
+            !inside[i] && (has_any_text_symbol(row) || (python && is_py_def(row)))
         })
         .collect();
     let mut lines = vec!["--- outline ---".to_string()];
@@ -1691,35 +1862,112 @@ fn changed_windows_resolved(
 }
 
 // Match compact dependencies without adding every local to the global symbol index or outline.
-static LOCAL_BINDING: LazyLock<Fancy> = LazyLock::new(|| {
-    fancy(&format!(
-        r"^\s*(?:(?:let(?:\s+mut)?|var|const)\s+)?({IDENT})\s*(?::[^=]*)?=(?!=|>)"
+static LOCAL_BINDING: LazyLock<Regex> = LazyLock::new(|| {
+    plain(&format!(
+        r"^\s*(?:(?:let(?:\s+mut)?|var|const)\s+)?({IDENT})\s*(?::[^=]*)?="
     ))
 });
 
 fn strip_literals_and_comments(row: &str, python: bool) -> String {
-    static LITERAL_OR_COMMENT: LazyLock<Regex> =
-        // Triple-quoted strings first, and one left open runs to the end of the row (mirrors context.py).
-        LazyLock::new(|| {
-            Regex::new(r#"'''.*?'''|""".*?"""|'''.*|""".*|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|#.*|//.*"#)
-                .expect("valid literal pattern")
-        });
-    LITERAL_OR_COMMENT
-        .replace_all(row, |m: &regex::Captures<'_>| {
-            if m[0].starts_with(if python { "//" } else { "#" }) {
-                m[0].to_string()
-            } else {
-                String::new()
+    let bytes = row.as_bytes();
+    let mut out = String::with_capacity(row.len());
+    let mut i = 0;
+    let mut plain_start = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (b == b'\'' || b == b'"') && i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+            out.push_str(&row[plain_start..i]);
+            let mut j = i + 3;
+            let mut closed = false;
+            while j + 2 < bytes.len() {
+                if bytes[j] == b && bytes[j + 1] == b && bytes[j + 2] == b {
+                    i = j + 3;
+                    closed = true;
+                    break;
+                }
+                j += 1;
             }
-        })
-        .into_owned()
+            if !closed {
+                i = bytes.len();
+            }
+            plain_start = i;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    let next = bytes[j + 1];
+                    j += if next < 0x80 {
+                        2
+                    } else if next < 0xE0 {
+                        3
+                    } else if next < 0xF0 {
+                        4
+                    } else {
+                        5
+                    };
+                    continue;
+                }
+                if bytes[j] == b {
+                    closed = true;
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            if closed {
+                out.push_str(&row[plain_start..i]);
+                i = j;
+                plain_start = i;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            if !python {
+                return if plain_start == 0 {
+                    row.to_string()
+                } else {
+                    out.push_str(&row[plain_start..]);
+                    out
+                };
+            }
+            out.push_str(&row[plain_start..i]);
+            return out;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            if python {
+                return if plain_start == 0 {
+                    row.to_string()
+                } else {
+                    out.push_str(&row[plain_start..]);
+                    out
+                };
+            }
+            out.push_str(&row[plain_start..i]);
+            return out;
+        }
+        i += 1;
+    }
+    if plain_start == 0 {
+        row.to_string()
+    } else {
+        out.push_str(&row[plain_start..]);
+        out
+    }
 }
 
-fn sig_delta(row: &str, python: bool) -> i64 {
-    let code = strip_literals_and_comments(row, python);
+fn sig_delta_code(code: &str) -> i64 {
     let opens = code.bytes().filter(|&b| b == b'(' || b == b'[').count() as i64;
     let closes = code.bytes().filter(|&b| b == b')' || b == b']').count() as i64;
     opens - closes
+}
+
+fn sig_delta(row: &str, python: bool) -> i64 {
+    sig_delta_code(&strip_literals_and_comments(row, python))
 }
 
 /// Whether `code` has a `;` outside () and [] when it starts `depth` brackets deep: `key: [u8; 32],` is still a
@@ -1829,9 +2077,12 @@ fn definition_span(rows: &[String], line_no: i64, python: bool, max_lines: i64) 
             }
         }
         end
-    } else if line_no < limit && !semi_outside_brackets(&strip_literals_and_comments(row, false), 0) {
-        let mut sig_depth = sig_delta(row, false).max(0);
+    } else if line_no < limit {
         let prev_code = strip_literals_and_comments(row, false);
+        if semi_outside_brackets(&prev_code, 0) {
+            return ((start, line_no), false);
+        }
+        let mut sig_depth = sig_delta_code(&prev_code).max(0);
         let prev_trim = prev_code.trim_end();
         let mut in_sig =
             sig_depth > 0 || prev_trim.ends_with(',') || prev_trim.ends_with("->") || prev_trim.ends_with("where");
@@ -1867,7 +2118,7 @@ fn definition_span(rows: &[String], line_no: i64, python: bool, max_lines: i64) 
                 semi_line = Some(k);
                 break;
             }
-            sig_depth = (sig_depth + sig_delta(r, false)).max(0);
+            sig_depth = (sig_depth + sig_delta_code(&r_code)).max(0);
             saw_sig_line = true;
             in_sig = sig_depth > 0 || r_trim.ends_with(',') || r_trim.ends_with("->") || r_trim.ends_with("where");
         }
@@ -1950,14 +2201,8 @@ pub fn resolve_intra_file_dependencies(
                 continue;
             }
             let row = &rows[(i - 1) as usize];
-            let local_ref = found_all(&LOCAL_BINDING, row)
-                .iter()
-                .any(|name| frontier.contains(name));
-            if local_ref
-                || text_symbols(&[], std::slice::from_ref(row))
-                    .iter()
-                    .any(|name| frontier.contains(name))
-            {
+            let local_ref = match_local_binding(row).is_some_and(|name| frontier.contains(name));
+            if local_ref || has_text_symbol_in(row, &frontier) {
                 visited_defs.insert(i);
                 let ((a, b), truncated) = definition_span(rows, i, python, DEP_EXPAND_MAX_LINES);
                 let already_displayed = (a..=b).all(|k| displayed.get(k as usize).copied().unwrap_or(false));
@@ -2985,5 +3230,32 @@ mod compact_binding_tests {
         let (rs_body, _, rs_cut) = changed_windows_resolved("pricing.rs", &rs_rows, &BTreeSet::from([120]), 5, true);
         assert!(rs_body.contains("subtotal + tax_rate"), "{rs_body}");
         assert!(!rs_cut);
+    }
+
+    #[test]
+    fn word_boundaries_and_literal_scanner_match_edge_cases() {
+        assert_eq!(kind("def x\u{301} ", "x\u{301}"), "reference");
+        assert_eq!(kind("def x\u{301}a", "x\u{301}"), "definition");
+        assert_eq!(kind("class Sub(Base):", "Base"), "subclass");
+        assert_eq!(kind("class C extends FooBar Baz {", "Foo"), "reference");
+        assert_eq!(kind("impl<T> mod::MyTrait for Item {", "MyTrait"), "subclass");
+        assert_eq!(match_constant("LIMIT = 10"), Some("LIMIT"));
+        assert_eq!(match_constant("LIMIT == 10"), None);
+        assert_eq!(match_local_binding("let val = 1"), Some("val"));
+        assert_eq!(match_local_binding("val => 1"), None);
+        assert_eq!(match_local_binding("val == 1"), None);
+        assert_eq!(
+            strip_literals_and_comments("a = 'unclosed + (x)", true),
+            "a = 'unclosed + (x)"
+        );
+        assert_eq!(
+            strip_literals_and_comments(r#"s = "a\"b" + f() # drop"#, true),
+            "s =  + f() "
+        );
+        assert_eq!(
+            strip_literals_and_comments("x = 1 # keep // drop", false),
+            "x = 1 # keep // drop"
+        );
+        assert_eq!(strip_literals_and_comments("x = 1 // drop", false), "x = 1 ");
     }
 }

@@ -2520,15 +2520,30 @@ impl Session {
     /// Goes on from a kept conversation's file (`keep`, or what /restart handed on): each agent's conversation, what
     /// it had yet to hear and Ringo's record of it. The file's contents, for the text it names; None if unreadable.
     pub fn go_on(&mut self, path: &Path) -> Option<serde_json::Value> {
-        let kept: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-        let list = |key: &str| serde_json::from_value::<Vec<(String, String)>>(kept[key].clone()).unwrap_or_default();
+        let mut kept: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        fn take_list(kept: &mut serde_json::Value, key: &str) -> Vec<(String, String)> {
+            kept.get_mut(key)
+                .map(serde_json::Value::take)
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default()
+        }
         // a shell before records were handed on has none: its conversations go on as they did
-        let records: Vec<(String, u64, String)> = serde_json::from_value(kept["records"].clone()).unwrap_or_default();
-        self.resume(&list("threads"), &list("told"), &records);
+        let records: Vec<(String, u64, String)> = kept
+            .get_mut("records")
+            .map(serde_json::Value::take)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let threads = take_list(&mut kept, "threads");
+        let told = take_list(&mut kept, "told");
+        self.resume(&threads, &told, &records);
         // The running total each conversation had reported, so its next turn here counts only what it adds: without
         // it a resumed Codex or agy turn was counted with all of its conversation's usage again. A shell before these
         // were kept has none, and its first resumed turn is counted as before.
-        let totals: Vec<(String, String, [u64; 4])> = serde_json::from_value(kept["usage"].clone()).unwrap_or_default();
+        let totals: Vec<(String, String, [u64; 4])> = kept
+            .get_mut("usage")
+            .map(serde_json::Value::take)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
         for (name, thread, [input, cache_write, cache_read, output]) in totals {
             if let Some(agent) = Agent::from_name(&name).filter(|a| self.threads.get(a) == Some(&thread)) {
                 self.usage_so_far.insert(
@@ -2546,7 +2561,7 @@ impl Session {
         // pending refresh goes on with it (same thread, same usage), and every acknowledgement cursor of that agent on
         // it is removed again, so a cursor that survived (a failed removal, or one written back) is never resumed at
         // an unchanged task revision. A shell before this was kept has none.
-        for (name, thread) in list("refresh") {
+        for (name, thread) in take_list(&mut kept, "refresh") {
             let Some(agent) = Agent::from_name(&name).filter(|a| self.threads.get(a) == Some(&thread)) else {
                 continue;
             };
@@ -2570,8 +2585,11 @@ impl Session {
             }
             self.compacted_threads.insert((agent, thread));
         }
-        let mut prior =
-            serde_json::from_value::<trace::TraceLog>(kept["trace"].clone()).unwrap_or_else(|_| trace::TraceLog::new());
+        let mut prior = kept
+            .get_mut("trace")
+            .map(serde_json::Value::take)
+            .and_then(|v| serde_json::from_value::<trace::TraceLog>(v).ok())
+            .unwrap_or_default();
         if let Some(dir) = path.parent() {
             prior.replay(dir);
         }
@@ -2581,7 +2599,11 @@ impl Session {
         self.separate = kept["separate"].as_bool().unwrap_or(false);
         self.reached_before = list_names(&kept["reached"]).filter_map(Agent::from_name).collect();
         self.windows.clear();
-        let windows: Vec<(String, u64)> = serde_json::from_value(kept["windows"].clone()).unwrap_or_default();
+        let windows: Vec<(String, u64)> = kept
+            .get_mut("windows")
+            .map(serde_json::Value::take)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
         for (name, window) in windows {
             if window > 0
                 && let Some(agent) = Agent::from_name(&name)

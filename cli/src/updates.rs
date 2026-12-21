@@ -542,13 +542,60 @@ pub fn current_target() -> Option<&'static str> {
 
 /// Lowercase hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
+    sha256_digest_hex(Sha256::digest(bytes).as_slice())
+}
+
+fn sha256_digest_hex(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+/// Streaming lowercase hex SHA-256 digest of a file (constant 64 KiB buffer).
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(sha256_digest_hex(hasher.finalize().as_slice()))
+}
+
+/// Byte-for-byte equality of two files using length pre-check and constant 64 KiB streaming reads.
+fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (mut fa, mut fb) = (fs::File::open(a)?, fs::File::open(b)?);
+    if fa.metadata()?.len() != fb.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut ba, mut bb) = ([0u8; 64 * 1024], [0u8; 64 * 1024]);
+    loop {
+        let na = fa.read(&mut ba)?;
+        if na == 0 {
+            return Ok(true);
+        }
+        let mut off = 0;
+        while off < na {
+            let nb = fb.read(&mut bb[off..na])?;
+            if nb == 0 {
+                return Ok(false);
+            }
+            off += nb;
+        }
+        if ba[..na] != bb[..na] {
+            return Ok(false);
+        }
+    }
 }
 
 /// Cryptographic verification of downloaded release bytes against an expected 64-char hex SHA-256.
@@ -557,6 +604,13 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> bool {
     expected.len() == 64
         && expected.bytes().all(|b| b.is_ascii_hexdigit())
         && sha256_hex(bytes).eq_ignore_ascii_case(expected)
+}
+
+fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {
+    let expected = expected_hex.trim();
+    expected.len() == 64
+        && expected.bytes().all(|b| b.is_ascii_hexdigit())
+        && sha256_file(path).is_ok_and(|digest| digest.eq_ignore_ascii_case(expected))
 }
 
 fn release_repo() -> String {
@@ -797,9 +851,7 @@ fn cached_prebuilt(dir: &Path, asset: &ReleaseAsset) -> bool {
         && dir.join("prompts").is_dir()
         && dir.join("plans").is_dir()
         && dir.join("local_worker").is_dir()
-        && fs::read(dir.join(bin_name()))
-            .ok()
-            .is_some_and(|b| verify_sha256(&b, meta["binary_sha256"].as_str().unwrap_or("")))
+        && verify_file_sha256(&dir.join(bin_name()), meta["binary_sha256"].as_str().unwrap_or(""))
 }
 
 /// The names in an archive, refused when one would land outside the folder it is unpacked into.
@@ -927,7 +979,7 @@ fn stage_prebuilt(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&unpacked_bin, fs::Permissions::from_mode(0o755));
     }
-    let binary_sha256 = fs::read(&unpacked_bin).map(|b| sha256_hex(&b)).unwrap_or_default();
+    let binary_sha256 = sha256_file(&unpacked_bin).unwrap_or_default();
     let meta = serde_json::json!({"commit": manifest.commit, "asset": asset.name, "archive_sha256": asset.sha256,
                                   "binary_sha256": binary_sha256});
     if fs::write(unpack.join(PREBUILT), meta.to_string()).is_err() {
@@ -1258,11 +1310,9 @@ pub fn install(exe: &Path, new: &Path) -> Result<(), String> {
             new.display()
         )
     };
-    let staged = fs::read(new).map_err(say)?;
-    if fs::read(exe).is_ok_and(|installed| installed == staged) {
+    if files_equal(new, exe).unwrap_or(false) {
         return Ok(());
     }
-    drop(staged);
     let tmp = exe.with_extension(format!("new-{}", ringo_cli::task::request_id()));
     fs::copy(new, &tmp).map_err(say)?; // the permissions come with it
     // Asked onto disk before it takes the old one's place: a rename can outlive a power cut that the copied bytes do
@@ -1536,7 +1586,7 @@ fn verify_release_bundle(root: &Path, rid: &str) -> Result<HashMap<String, Strin
                 if !remaining.remove(name.as_str()) {
                     return Err("bundle file inventory changed".into());
                 }
-                let digest = sha256_hex(&fs::read(entry.path()).map_err(|e| e.to_string())?);
+                let digest = sha256_file(&entry.path()).map_err(|e| e.to_string())?;
                 if digest != files[&name] {
                     return Err("bundle content integrity failure".into());
                 }
@@ -1591,7 +1641,7 @@ fn source_release_inventory(source: &Path) -> Result<HashMap<String, String>, St
         if !is_regular_no_symlink(&full) {
             return Err("source needs every runtime file, with no symlinks".into());
         }
-        let digest = sha256_hex(&fs::read(&full).map_err(|e| e.to_string())?);
+        let digest = sha256_file(&full).map_err(|e| e.to_string())?;
         inv.insert(rel, digest);
     }
     Ok(inv)

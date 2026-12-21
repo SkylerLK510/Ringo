@@ -98,11 +98,26 @@ fn file_identity(_meta: &fs::Metadata) -> Option<(u64, u64)> {
 
 fn parse_usage_lines(bytes: &[u8], rows: &mut Vec<serde_json::Value>, bad: &mut usize) {
     for line in bytes.split(|b| *b == b'\n') {
-        let text = String::from_utf8_lossy(line);
-        if text.trim().is_empty() {
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() {
             continue;
         }
-        match serde_json::from_str::<serde_json::Value>(&text) {
+        let parsed = match std::str::from_utf8(trimmed) {
+            Ok(text) => {
+                if !trimmed.is_ascii() && text.trim().is_empty() {
+                    continue;
+                }
+                serde_json::from_str::<serde_json::Value>(text)
+            }
+            Err(_) => {
+                let text = String::from_utf8_lossy(trimmed);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                serde_json::from_str::<serde_json::Value>(&text)
+            }
+        };
+        match parsed {
             Ok(v) if v.is_object() => rows.push(v),
             _ => *bad += 1,
         }

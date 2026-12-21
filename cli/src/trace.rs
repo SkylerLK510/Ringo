@@ -638,11 +638,14 @@ impl TraceChain {
     }
 
     pub fn read_spans(path: &Path) -> Vec<TraceSpan> {
-        let Ok(raw) = fs::read_to_string(path) else {
+        use std::io::{BufRead, BufReader};
+        let Ok(file) = fs::File::open(path) else {
             return Vec::new();
         };
-        raw.lines()
-            .filter_map(|l| serde_json::from_str::<TraceSpan>(l).ok())
+        BufReader::new(file)
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|l| serde_json::from_str::<TraceSpan>(&l).ok())
             .collect()
     }
 
@@ -654,8 +657,19 @@ impl TraceChain {
     }
 
     fn hash_pair(left: &str, right: &str) -> String {
-        let combined = format!("{left}:{right}");
-        sha256_hex(combined.as_bytes())
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(left.as_bytes());
+        hasher.update(b":");
+        hasher.update(right.as_bytes());
+        let digest = hasher.finalize();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
     }
 
     /// Computes the binary SHA-256 Merkle root over all span hashes in the session.
@@ -663,7 +677,15 @@ impl TraceChain {
         if spans.is_empty() {
             return Self::GENESIS.to_string();
         }
-        let mut level: Vec<String> = spans.iter().map(|s| s.span_hash.clone()).collect();
+        if spans.len() == 1 {
+            return spans[0].span_hash.clone();
+        }
+        let mut level: Vec<String> = Vec::with_capacity(spans.len().div_ceil(2));
+        for pair in spans.chunks(2) {
+            let left = pair[0].span_hash.as_str();
+            let right = pair.get(1).map_or(left, |s| s.span_hash.as_str());
+            level.push(Self::hash_pair(left, right));
+        }
         while level.len() > 1 {
             let mut next = Vec::with_capacity(level.len().div_ceil(2));
             for pair in level.chunks(2) {

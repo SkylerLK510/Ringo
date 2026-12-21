@@ -177,6 +177,9 @@ pub fn upper(s: &str) -> String {
 
 /// re's `\w` for str patterns: `str.isalnum()` or `_`.
 pub fn is_word(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric() || c == '_';
+    }
     find(&WORD_T, c).is_some()
 }
 
