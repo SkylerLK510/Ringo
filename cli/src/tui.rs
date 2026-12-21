@@ -1427,6 +1427,47 @@ impl Live {
 /// The running mark: a braille spinner, one frame per SPIN_MS while anything runs (the only redraws then).
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPIN_MS: u128 = 120;
+/// What a running job's row says while its agent has nothing more specific to report ("starting", "thinking"): a
+/// little fun while the user waits. Real activity (a tool call, an edit, streamed text) always shows as it is.
+const GOOFY: [&str; 24] = [
+    "herding electrons",
+    "consulting the rubber duck",
+    "reticulating splines",
+    "bribing the compiler",
+    "untangling spaghetti",
+    "asking the cat for a second opinion",
+    "polishing semicolons",
+    "counting to infinity (twice)",
+    "feeding the hamsters",
+    "warming up the flux capacitor",
+    "negotiating with the borrow checker",
+    "summoning the tests",
+    "shaking the magic 8-ball",
+    "rearranging the bits",
+    "brewing more coffee",
+    "pondering the orb",
+    "untying the knots",
+    "doing a little dance",
+    "sharpening pencils",
+    "reading the manual (finally)",
+    "staring thoughtfully into the void",
+    "chasing a laser pointer",
+    "tuning the vibes",
+    "hatching a plan",
+];
+/// How long each goofy phrase stays before the next one.
+const GOOFY_MS: u128 = 3_500;
+
+/// The row text for an activity: a goofy phrase in place of a bare "starting" or "thinking", cycling every GOOFY_MS
+/// from a start picked by the job's number, so two jobs side by side say different things.
+fn goofy_activity(activity: &str, id: usize, age: Duration) -> std::borrow::Cow<'_, str> {
+    if !matches!(activity, "" | "starting" | "thinking") {
+        return activity.into();
+    }
+    let step = (age.as_millis() / GOOFY_MS) as usize;
+    let phrase = GOOFY[(id.wrapping_mul(7) + step) % GOOFY.len()];
+    format!("{phrase}…").into()
+}
 /// An Enter this soon after the key before it came with it, as a paste's keys do in a terminal without bracketed
 /// paste (a person's keystrokes are tens of milliseconds apart): it starts a new line instead of sending.
 const BURST: Duration = Duration::from_millis(15);
@@ -5478,7 +5519,10 @@ impl App {
                     short(&format!("⚠ same files as {}", overlaps.join("; ")), room / 2)
                 )
             };
-            let detail = short(&job.activity, room.saturating_sub(warning.chars().count()));
+            let detail = short(
+                &goofy_activity(&job.activity, job.id, job.age()),
+                room.saturating_sub(warning.chars().count()),
+            );
             lines.push(Line::from(vec![
                 Span::styled(head, t.running),
                 Span::styled(id, t.dim),
@@ -5497,8 +5541,12 @@ impl App {
                 }
             }
             for sub in job.subs.iter().filter(|s| s.ended.is_none()) {
-                let text = if sub.activity.is_empty() {
-                    sub.label.clone()
+                let text = if matches!(sub.activity.as_str(), "" | "starting" | "thinking") {
+                    format!(
+                        "{}: {}",
+                        sub.label,
+                        goofy_activity(&sub.activity, job.id + sub.label.len(), job.age())
+                    )
                 } else {
                     format!("{}: {}", sub.label, sub.activity)
                 };
@@ -6897,6 +6945,31 @@ mod tests {
     use super::commands::COMMANDS;
     use super::*;
     use ringo_cli::task::{ArtifactRef, DecisionStatus};
+
+    #[test]
+    fn waiting_rows_get_goofy_but_real_activity_stays() {
+        let zero = Duration::ZERO;
+        for bland in ["", "starting", "thinking"] {
+            let text = goofy_activity(bland, 1, zero);
+            assert!(
+                text.ends_with('…') && GOOFY.iter().any(|g| text.starts_with(g)),
+                "{bland:?} -> {text}"
+            );
+        }
+        assert_eq!(goofy_activity("Read a.rs · 2 lines", 1, zero), "Read a.rs · 2 lines");
+        assert_eq!(goofy_activity("writing", 1, zero), "writing");
+        let later = Duration::from_millis(GOOFY_MS as u64);
+        assert_ne!(
+            goofy_activity("thinking", 1, zero),
+            goofy_activity("thinking", 1, later),
+            "the phrase moves on"
+        );
+        assert_ne!(
+            goofy_activity("thinking", 1, zero),
+            goofy_activity("thinking", 2, zero),
+            "jobs differ"
+        );
+    }
 
     #[test]
     fn clip_takes_only_ascii_and_wsl_adds_windows_clip() {
