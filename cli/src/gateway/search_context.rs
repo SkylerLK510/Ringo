@@ -1,3 +1,5 @@
+//! Bounded line-context excerpts for read-only gateway search hits.
+
 use super::b64url_encode;
 use serde_json::{Value, json};
 use std::ops::Range;

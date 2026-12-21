@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://github.com/SkylerLK510/Ringo/blob/main/docs/README.md
+    about: Guides, reference pages, architecture notes and research summaries.
+  - name: Report a security vulnerability
+    url: https://github.com/SkylerLK510/Ringo/security/advisories/new
+    about: Report vulnerabilities privately instead of opening a public issue.

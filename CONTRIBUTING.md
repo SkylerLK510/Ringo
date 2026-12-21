@@ -20,14 +20,14 @@ public issue.
 
 | Location | Responsibility |
 | --- | --- |
-| `cli/src/` | Rust terminal UI, agent sessions and native pipeline runtime |
+| `cli/src/` | Rust terminal UI, agent sessions and native pipeline runtime ([module map](cli/README.md)) |
 | `cli/tests/` | Engine, shell, runtime parity and scenario integration tests |
 | `ringo.py` | Python entry point for pipelines, `wait` and release commands |
-| `src/` | Python runtime, release tooling and experimental turn runners |
+| `src/` | Python runtime, release tooling and experimental turn runners ([module map](src/README.md)) |
 | `local_worker/` | Standalone local inference worker ([reference](docs/reference/LOCAL-WORKER.md)) |
 | `plans/`, `prompts/` | Pipeline configuration and instructions |
 | `install.sh` | Prebuilt-release installer |
-| `scripts/` | Standalone benchmarks and research utilities |
+| `scripts/` | Standalone benchmarks, canaries and research utilities ([inventory](scripts/README.md)) |
 | `examples/` | Starter task specs |
 | `tests/` | Python tests, including the documentation link check |
 | `docs/` | Guides, reference, architecture, evaluation and research ([index](docs/README.md)) |

@@ -1,7 +1,8 @@
-//! Ringo's pipeline runtime in Rust: review, design and work, ported from the Python modules of the same names
-//! (`context.py`, `pipelines.py`, `findings.py`, `backends.py`, `harness.py`, `workflow.py`). Each module mirrors
-//! its Python original's functions and messages, so every model call receives the same bytes; the differential
-//! gate (`tests/gate.rs` with `tests/gate/`) checks that against the Python modules with a replaying backend.
+//! Ringo's pipeline runtime in Rust: review, design, work, task reports and `wait`, ported from the Python modules
+//! of the same names (`context.py`, `pipelines.py`, `findings.py`, `backends.py`, `harness.py`, `workflow.py`,
+//! `taskreport.py`, and `ringo.py wait`). Each module mirrors its Python original's functions and messages so every
+//! model call receives the same bytes; the differential gates (`cli/tests/gate_*.rs`) check that against the Python
+//! modules with a replaying backend.
 
 pub mod backends;
 pub mod context;
