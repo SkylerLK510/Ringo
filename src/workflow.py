@@ -624,7 +624,7 @@ def load_spec(path, overrides=None):
                'writer', 'judge', 'samples', 'first_judges', 'max_rounds', 'max_seconds', 'timeout_s',
                'max_cost', 'max_tokens', 'unpriced_call_usd', 'allow_tool_backends', 'allow_execution',
                'roles', 'protocol', 'spec_tests', 'candidates', 'scripts', 'protocol_repair', 'no_regression',
-               'planner', 'builders'}
+               'planner', 'builders', 'warm_fanout'}
     if isinstance(spec, dict) and 'max_calls' in spec:
         raise ValueError('max_calls was removed: calls are set by max_rounds and samples')
     if not isinstance(spec, dict) or set(spec) - allowed or spec.get('version') != 1:
@@ -691,6 +691,8 @@ def load_spec(path, overrides=None):
     for key in ('protocol_repair', 'no_regression'):
         if type(spec.setdefault(key, False)) is not bool:
             raise ValueError(f'{key} must be boolean')
+    if 'warm_fanout' in spec and type(spec['warm_fanout']) is not bool:
+        raise ValueError('warm_fanout must be boolean')
     if not 1 <= positive(spec.setdefault('candidates', 1), 'candidates', integer=True) <= 4:
         raise ValueError('candidates must be from 1 to 4')
     if spec['candidates'] > 1 and council:
@@ -1303,8 +1305,13 @@ def run(spec_path, out, call_fn=harness.call, *, progress='auto',
                     return call(f'writer-{n}.p{i}', spec['writer'], writer_prompt, part_messages[i - 1], role=role)
                 if spec.get('max_cost') is None and spec.get('max_tokens') is None:
                     import concurrent.futures
-                    with concurrent.futures.ThreadPoolExecutor(len(split)) as pool:
-                        texts = list(pool.map(ask_part, range(1, len(split) + 1)))
+                    if spec.get('warm_fanout') and len(split) > 1:
+                        first = ask_part(1)
+                        with concurrent.futures.ThreadPoolExecutor(len(split) - 1) as pool:
+                            texts = [first] + list(pool.map(ask_part, range(2, len(split) + 1)))
+                    else:
+                        with concurrent.futures.ThreadPoolExecutor(len(split)) as pool:
+                            texts = list(pool.map(ask_part, range(1, len(split) + 1)))
                 else:  # under a cost or token cap, calls run one at a time
                     texts = [ask_part(i) for i in range(1, len(split) + 1)]
             elif k == 1:
@@ -1314,8 +1321,13 @@ def run(spec_path, out, call_fn=harness.call, *, progress='auto',
                     return call(f'writer-{n}.{i}', spec['writer'], writer_prompt, message, role=role)
                 if spec.get('max_cost') is None and spec.get('max_tokens') is None:
                     import concurrent.futures  # deferred: only candidates > 1 uses it (about 10 ms of imports)
-                    with concurrent.futures.ThreadPoolExecutor(k) as pool:
-                        texts = list(pool.map(ask, range(1, k + 1)))
+                    if spec.get('warm_fanout') and k > 1:
+                        first = ask(1)
+                        with concurrent.futures.ThreadPoolExecutor(k - 1) as pool:
+                            texts = [first] + list(pool.map(ask, range(2, k + 1)))
+                    else:
+                        with concurrent.futures.ThreadPoolExecutor(k) as pool:
+                            texts = list(pool.map(ask, range(1, k + 1)))
                 else:  # under a cost cap, calls run one at a time
                     texts = [ask(i) for i in range(1, k + 1)]
             parsed, errors = [], []

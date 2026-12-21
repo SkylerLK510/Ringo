@@ -18,6 +18,7 @@ The reported total is `input + cache_read + cache_write + output`;
 Ringo's normalized fields: native Codex usage includes cached tokens within raw
 input, so Ringo subtracts that subset from `input` and records it in `cache_read`.
 Do not add raw input to normalized cached input and count the cache twice.
+The `openai-plan` backend reads `input_tokens_details.cache_write_tokens` when the subscription payload includes it, and subtracts those writes from ordinary input. Older payloads that omit the field still record `cache_write` as 0.
 
 Include every attempt that reports usage, including retries, malformed replies
 and failed calls. Report call count and elapsed time alongside tokens. If

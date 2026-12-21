@@ -1474,7 +1474,7 @@ pub fn load_spec_with(path: &Path, overrides: &[(&str, Value)]) -> Result<Value>
 
 #[cfg(unix)]
 fn check_spec(spec: &mut Value, path: &str) -> Result<()> {
-    const ALLOWED: [&str; 29] = [
+    const ALLOWED: [&str; 30] = [
         "version",
         "brief",
         "material",
@@ -1504,6 +1504,7 @@ fn check_spec(spec: &mut Value, path: &str) -> Result<()> {
         "no_regression",
         "planner",
         "builders",
+        "warm_fanout",
     ];
     if spec.as_object().is_some_and(|m| m.contains_key("max_calls")) {
         return Err(Error::value(
@@ -1668,6 +1669,11 @@ fn check_spec(spec: &mut Value, path: &str) -> Result<()> {
         if !m.entry(key).or_insert(Value::Bool(false)).is_boolean() {
             return Err(Error::value(format!("{key} must be boolean")));
         }
+    }
+    if let Some(flag) = m.get("warm_fanout")
+        && !flag.is_boolean()
+    {
+        return Err(Error::value("warm_fanout must be boolean"));
     }
     let candidates = positive(m.entry("candidates").or_insert(Value::from(1)), "candidates", true)?;
     let candidates = py::int_of(candidates)
@@ -3649,14 +3655,29 @@ impl Work<'_> {
             if this.spec_get("max_cost").is_none_or(Value::is_null)
                 && this.spec_get("max_tokens").is_none_or(Value::is_null)
             {
-                let results: Vec<Result<String>> = std::thread::scope(|s| {
-                    let handles: Vec<_> = (1..=split.len()).map(|i| s.spawn(move || ask(i))).collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("a writer call does not panic"))
-                        .collect()
-                });
-                results.into_iter().collect::<Result<_>>()?
+                let warm = this.spec_get("warm_fanout") == Some(&Value::Bool(true)) && split.len() > 1;
+                if warm {
+                    let first = ask(1)?;
+                    let results: Vec<Result<String>> = std::thread::scope(|s| {
+                        let handles: Vec<_> = (2..=split.len()).map(|i| s.spawn(move || ask(i))).collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("a writer call does not panic"))
+                            .collect()
+                    });
+                    let mut texts = vec![first];
+                    texts.extend(results.into_iter().collect::<Result<Vec<_>>>()?);
+                    texts
+                } else {
+                    let results: Vec<Result<String>> = std::thread::scope(|s| {
+                        let handles: Vec<_> = (1..=split.len()).map(|i| s.spawn(move || ask(i))).collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("a writer call does not panic"))
+                            .collect()
+                    });
+                    results.into_iter().collect::<Result<_>>()?
+                }
             } else {
                 // under a cost cap, calls run one at a time
                 (1..=split.len()).map(ask).collect::<Result<_>>()?
@@ -3684,14 +3705,29 @@ impl Work<'_> {
             if this.spec_get("max_cost").is_none_or(Value::is_null)
                 && this.spec_get("max_tokens").is_none_or(Value::is_null)
             {
-                let results: Vec<Result<String>> = std::thread::scope(|s| {
-                    let handles: Vec<_> = (1..=k).map(|i| s.spawn(move || ask(i))).collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("a writer call does not panic"))
-                        .collect()
-                });
-                results.into_iter().collect::<Result<_>>()?
+                let warm = this.spec_get("warm_fanout") == Some(&Value::Bool(true)) && k > 1;
+                if warm {
+                    let first = ask(1)?;
+                    let results: Vec<Result<String>> = std::thread::scope(|s| {
+                        let handles: Vec<_> = (2..=k).map(|i| s.spawn(move || ask(i))).collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("a writer call does not panic"))
+                            .collect()
+                    });
+                    let mut texts = vec![first];
+                    texts.extend(results.into_iter().collect::<Result<Vec<_>>>()?);
+                    texts
+                } else {
+                    let results: Vec<Result<String>> = std::thread::scope(|s| {
+                        let handles: Vec<_> = (1..=k).map(|i| s.spawn(move || ask(i))).collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("a writer call does not panic"))
+                            .collect()
+                    });
+                    results.into_iter().collect::<Result<_>>()?
+                }
             } else {
                 // under a cost cap, calls run one at a time
                 (1..=k).map(ask).collect::<Result<_>>()?
