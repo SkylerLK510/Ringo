@@ -195,6 +195,7 @@ impl StateLedger {
         self.concurrent_digests.clear();
         self.rollout_distillates.clear();
         self.next_turn = 0;
+        // Read bytes: a torn multibyte character in the last record must not hide the valid prefix.
         let Ok(bytes) = fs::read(&self.path) else {
             return;
         };
@@ -215,10 +216,11 @@ impl StateLedger {
     }
 
     pub fn event_count_on_disk(&self) -> usize {
-        let Ok(raw) = fs::read_to_string(&self.path) else {
+        let Ok(bytes) = fs::read(&self.path) else {
             return 0;
         };
-        raw.lines()
+        String::from_utf8_lossy(&bytes)
+            .lines()
             .filter(|line| serde_json::from_str::<LedgerEvent>(line).is_ok())
             .count()
     }
@@ -236,7 +238,12 @@ impl StateLedger {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.constraints.is_empty() && self.refuted.is_empty() && self.files.is_empty()
+        self.constraints.is_empty()
+            && self.refuted.is_empty()
+            && self.files.is_empty()
+            && self.interface_contracts.is_empty()
+            && self.concurrent_digests.is_empty()
+            && self.rollout_distillates.is_empty()
     }
 
     pub fn active_constraints(&self) -> Vec<&Constraint> {

@@ -926,3 +926,80 @@ fn digest_reads_late_wrapped_changes_and_scanner_respects_assertion_boundaries()
     );
     assert!(!scan_hollow_tests("+++ b/tests/test_x.py\n+def test_x():\n+    assert True").is_empty());
 }
+
+#[test]
+fn review_deleted_files_keep_their_path_in_both_diff_parsers() {
+    let diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-// old\n+// new\n\
+diff --git a/tests/test_api.py b/tests/test_api.py\ndeleted file mode 100644\n--- a/tests/test_api.py\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-def test_x():\n-    assert f() == 1\n\
+diff --git a/src/api.rs b/src/api.rs\ndeleted file mode 100644\n--- a/src/api.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-pub fn fetch(key: &str) -> Vec<u8> {\n";
+    let findings = scan_hollow_tests(diff);
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.path == "tests/test_api.py" && f.kind == "deleted_assertions"),
+        "{findings:?}"
+    );
+    let digest = extract_digest(diff);
+    assert!(
+        digest
+            .symbols
+            .iter()
+            .any(|s| s.file == "src/api.rs" && s.change_kind == ChangeKind::Removed),
+        "{:?}",
+        digest.symbols
+    );
+}
+
+#[test]
+fn review_locks_dropped_out_of_order_release_their_ranks() {
+    let dir = temp_dir("lock-order");
+    let task = blackboard_lock::acquire_task_lock(&dir).unwrap();
+    let board = blackboard_lock::acquire_blackboard_lock(&dir).unwrap();
+    drop(task);
+    drop(board);
+    let again = blackboard_lock::acquire_task_lock(&dir).expect("task rank must not stay held");
+    drop(again);
+    assert!(blackboard_lock::acquire_lock(&dir, "c:task.lock").is_err());
+    let _task = blackboard_lock::acquire_task_lock(&dir).unwrap();
+    assert!(
+        blackboard_lock::acquire_lock(&dir, "TASK.LOCK").is_err(),
+        "a case alias of a ranked lock must keep its rank"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn review_ledger_keeps_valid_prefix_after_torn_utf8_and_counts_new_events() {
+    let dir = temp_dir("ledger-utf8");
+    {
+        let (_guard, mut ledger) = StateLedger::load_locked(&dir).unwrap();
+        drop(_guard);
+        ledger
+            .append_event_locked(
+                &dir,
+                LedgerEvent::AddInterfaceContract {
+                    id: "I1".into(),
+                    text: "fn a()".into(),
+                    turn: 1,
+                },
+            )
+            .unwrap();
+        assert!(!ledger.is_empty(), "an interface contract alone is not an empty ledger");
+    }
+    let path = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .expect("ledger file");
+    // Half of "é" (0xC3 0xA9) at the end: a torn multibyte character in the last record.
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"{\"x\":\"\xC3")
+        .unwrap();
+    let reloaded = StateLedger::load(&dir);
+    assert!(!reloaded.is_empty(), "the valid prefix must survive a torn UTF-8 tail");
+    assert_eq!(reloaded.event_count_on_disk(), 1);
+    fs::remove_dir_all(&dir).ok();
+}

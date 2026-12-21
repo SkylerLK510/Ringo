@@ -594,27 +594,29 @@ pub fn scan_hollow_tests(diff: &str) -> Vec<HollowTestFinding> {
             });
         }
     };
+    // A deleted file is `--- a/<path>` then `+++ /dev/null`, so remember the old path.
     let mut old_path = String::new();
     for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("--- a/") {
-            old_path = rest.trim().to_string();
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("+++ b/") {
+        if line.starts_with("diff ") {
             flush(&path, &added, &removed, &mut findings);
-            path = rest.trim().to_string();
+            path.clear();
+            old_path.clear();
             added.clear();
             removed.clear();
             continue;
         }
-        if line.starts_with("+++ /dev/null") {
-            flush(&path, &added, &removed, &mut findings);
-            path = old_path.clone();
-            added.clear();
-            removed.clear();
+        if let Some(rest) = line.strip_prefix("--- ") {
+            old_path = rest.trim().strip_prefix("a/").unwrap_or_default().to_string();
             continue;
         }
-        if line.starts_with("+++ ") || line.starts_with("--- ") {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            flush(&path, &added, &removed, &mut findings);
+            path = match rest.trim().strip_prefix("b/") {
+                Some(new) => new.to_string(),
+                None => old_path.clone(),
+            };
+            added.clear();
+            removed.clear();
             continue;
         }
         if let Some(rest) = line.strip_prefix('+') {
