@@ -66,7 +66,10 @@ impl ThreadLock {
                 }
             }
         }
-        ThreadGuard { lock: self }
+        ThreadGuard {
+            lock: self,
+            _not_send: std::marker::PhantomData,
+        }
     }
 
     fn unlock(&self) {
@@ -85,6 +88,8 @@ impl ThreadLock {
 
 struct ThreadGuard {
     lock: &'static ThreadLock,
+    // Ownership is tracked per thread, so a guard must be dropped on the thread that took it.
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for ThreadGuard {
@@ -94,7 +99,7 @@ impl Drop for ThreadGuard {
 }
 
 fn current_rank() -> u8 {
-    HELD.with(|held| held.borrow().last().copied().unwrap_or(0))
+    HELD.with(|held| held.borrow().iter().copied().max().unwrap_or(0))
 }
 
 /// Exclusive advisory lock. Dropping the guard releases it.
@@ -117,8 +122,9 @@ impl Drop for LockGuard {
         if self.rank != 0 {
             HELD.with(|held| {
                 let mut stack = held.borrow_mut();
-                if stack.last().copied() == Some(self.rank) {
-                    stack.pop();
+                // Guards may be dropped out of order; remove this guard's rank wherever it is.
+                if let Some(at) = stack.iter().rposition(|r| *r == self.rank) {
+                    stack.remove(at);
                 }
             });
         }
@@ -152,10 +158,12 @@ fn reject_symlink_dir(dir: &Path) -> io::Result<()> {
 /// Opens `dir/name` with the private lock-file flags and takes an exclusive `File::lock()`.
 pub fn acquire_lock(dir: &Path, name: &str) -> io::Result<LockGuard> {
     reject_symlink_dir(dir)?;
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+    // ':' would make a drive-relative or stream path on Windows.
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains(':') || name.contains("..") {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid lock name"));
     }
-    let rank = match name {
+    // Rank by the case-folded name: on case-insensitive filesystems TASK.LOCK is task.lock.
+    let rank = match name.to_ascii_lowercase().as_str() {
         "task.lock" => LockRank::Task as u8,
         "blackboard.lock" => LockRank::Blackboard as u8,
         "worktree.lock" => LockRank::Worktree as u8,

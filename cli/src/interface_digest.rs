@@ -35,23 +35,36 @@ pub fn extract_digest(diff: &str) -> InterfaceDigest {
     let sanitized = sanitize(diff);
     let mut files: Vec<FileDiff> = Vec::new();
     let mut current: Option<FileDiff> = None;
+    // A deleted file is `--- a/<path>` then `+++ /dev/null`, so remember the old path.
+    let mut old_path = String::new();
     for line in sanitized.lines() {
-        if let Some(path) = line.strip_prefix("+++ b/") {
+        if line.starts_with("diff ") {
             if let Some(done) = current.take() {
                 files.push(done);
             }
-            current = Some(FileDiff {
-                path: path.trim().to_string(),
+            old_path.clear();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            old_path = rest.trim().strip_prefix("a/").unwrap_or_default().to_string();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            if let Some(done) = current.take() {
+                files.push(done);
+            }
+            let path = match rest.trim().strip_prefix("b/") {
+                Some(new) => new.to_string(),
+                None => old_path.clone(),
+            };
+            current = (!path.is_empty()).then(|| FileDiff {
+                path,
                 removed: Vec::new(),
                 added: Vec::new(),
             });
             continue;
         }
-        if line.starts_with("+++ ")
-            || line.starts_with("--- ")
-            || line.starts_with("diff ")
-            || line.starts_with("index ")
-        {
+        if line.starts_with("index ") {
             continue;
         }
         let Some(file) = current.as_mut() else {

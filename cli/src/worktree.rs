@@ -35,6 +35,8 @@ pub struct WorktreeManager {
 impl WorktreeManager {
     pub fn new(repo: &Path, task_dir: &Path) -> Result<Self, String> {
         let repo = repo.canonicalize().map_err(|e| format!("{}: {e}", repo.display()))?;
+        // Git runs with `-C repo`, so a relative task directory would resolve under the repository.
+        let task_dir = &std::path::absolute(task_dir).map_err(|e| format!("{}: {e}", task_dir.display()))?;
         for path in [
             task_dir.to_path_buf(),
             task_dir.join("htn"),
