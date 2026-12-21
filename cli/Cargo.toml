@@ -2,6 +2,11 @@
 name = "ringo-cli"
 version = "0.1.0"
 edition = "2024"
+description = "Terminal workspace, conductor, and native pipeline runtime for coding agents"
+license = "Apache-2.0"
+repository = "https://github.com/SkylerLK510/Ringo"
+readme = "../README.md"
+publish = false
 
 [dependencies]
 base64 = "0.22.1"

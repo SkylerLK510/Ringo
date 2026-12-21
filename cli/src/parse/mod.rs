@@ -1,4 +1,4 @@
-//! Agent output parsers, modularized by adapter (`codex`, `claude`, `agy`, `trace`).
+//! Agent output parsers, modularized by adapter (`codex`, `claude`, `agy`, `local`, `trace`).
 //!
 //! Each adapter turns one stdout line into notes for the panel and decides, at the end, whether the
 //! turn succeeded. They fail closed: a line that is not JSON, a failed turn, a missing completion record or an

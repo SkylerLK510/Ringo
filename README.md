@@ -84,6 +84,31 @@ run. Look in `report.json` for checks and usage and in `final/` for files that p
 the checks. The [first-run guide](docs/guides/GETTING-STARTED.md#first-run) also has a Claude
 Code example.
 
+## Architecture
+
+Ringo pairs a Rust terminal workspace and conductor (`cli/`) with a zero-dependency Python 3.11+
+reference runtime (`ringo.py`, `src/`). Differential tests (`cli/tests/gate_*.rs`) verify that
+ported Rust pipeline modules produce the same bytes and exit behavior as their Python originals.
+
+```mermaid
+flowchart LR
+    U["Terminal user"] --> TUI["ringo shell (cli/)"]
+    TUI --> S["Session conductor & git worktrees"]
+    S --> A["Official CLIs (claude, codex, agy)"]
+    S --> L["Local worker (local_worker/ & local_agent.rs)"]
+    S --> C["ringo check (checks + cross-vendor review)"]
+    S --> RT["Native runtime (cli/src/rt/)"]
+    PY["Python reference runtime (ringo.py, src/)"] -. "parity gates" .-> RT
+    S --> E["Evidence, usage & state ledgers"]
+```
+
+- **Isolated worktrees:** agent edits stay in private git worktrees until you apply them.
+- **Deterministic verdicts:** `ringo check` runs project checks and a separate-vendor review, then decides the receipt verdict in code.
+- **Release contract:** `ringo.py`, `src/`, `prompts/`, `plans/`, `local_worker/` and `cli/Cargo.toml` remain at the repository root because installed binaries verify that layout on update.
+
+Browse module maps for [`cli/`](cli/README.md), [`src/`](src/README.md), [`scripts/`](scripts/README.md),
+and the [architecture notes](docs/README.md#architecture-and-design).
+
 ## Experiments
 
 See the [research and experiments guide](docs/research/RESEARCH.md#experiments) for results,
