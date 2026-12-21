@@ -1280,7 +1280,7 @@ impl KindRes {
             1 => format!(r"^\s*(?:export\s+)?{s}\s*(?::[^=]*)?="),
             2 => format!(r"class\s+{IDENT}\s*(?:\[[^\]]*\])?\s*\(([^)]*)"),
             3 => r"(?:extends|implements)([^{]*)".to_string(),
-            4 => format!(r"(?:class|struct|object)\s+{IDENT}[^{{(]*:\s*([^{{]*)"),
+            4 => format!(r"(?:class|struct|object)\s+{IDENT}[^{{(]*?:\s*([^{{]*)"),
             _ => format!(r"(impl)(?:<[^>]*>)?\s+(?:[\w:]+::)?({s})([^{{]*)"),
         }
     }
@@ -1447,6 +1447,24 @@ enum Word {
 }
 
 impl Word {
+    fn new(names: &[String]) -> Self {
+        // Check the terminator inside the pattern so a failed ASCII boundary can
+        // retry a longer name. Like Python, the first valid alternative wins.
+        let alternation: Vec<String> = names.iter().map(|n| regex::escape(n)).collect();
+        // Names of ASCII word characters only (the PCRE case): an ASCII word boundary is the same test as the
+        // lookarounds; non-ASCII names check ASCII word-byte boundaries around each linear-time `regex` match.
+        let ascii = names.iter().all(|n| !n.is_empty() && n.bytes().all(ascii_word_byte));
+        if ascii {
+            Word::Ascii(
+                Regex::new(&format!(r"(?-u:\b)(?:{})(?-u:\b)", alternation.join("|"))).expect("a valid pattern"),
+            )
+        } else {
+            Word::Bounded(
+                Regex::new(&format!(r"({})(?:[^a-zA-Z0-9_]|\z)", alternation.join("|"))).expect("a valid pattern"),
+            )
+        }
+    }
+
     fn visit<'a>(&self, text: &'a str, mut f: impl FnMut(&'a str)) {
         match self {
             Word::Ascii(re) => {
@@ -1458,12 +1476,12 @@ impl Word {
                 let bytes = text.as_bytes();
                 let mut pos = 0;
                 while pos <= text.len() {
-                    let Some(m) = re.find_at(text, pos) else {
+                    let Some(captures) = re.captures_at(text, pos) else {
                         break;
                     };
+                    let m = captures.get(1).unwrap();
                     let left_ok = m.start() == 0 || !ascii_word_byte(bytes[m.start() - 1]);
-                    let right_ok = m.end() == bytes.len() || !ascii_word_byte(bytes[m.end()]);
-                    if left_ok && right_ok {
+                    if left_ok && !m.is_empty() {
                         f(m.as_str());
                         pos = m.end().max(m.start() + 1);
                     } else {
@@ -1501,15 +1519,7 @@ pub fn matches(
     }
     let names: Vec<String> = syms.iter().chain(owners).cloned().collect();
     let out = grep(repo, head, &names)?;
-    let alternation: Vec<String> = names.iter().map(|n| regex::escape(n)).collect();
-    // Names of ASCII word characters only (the PCRE case): an ASCII word boundary is the same test as the
-    // lookarounds; non-ASCII names check ASCII word-byte boundaries around each linear-time `regex` match.
-    let ascii = names.iter().all(|n| !n.is_empty() && n.bytes().all(ascii_word_byte));
-    let word = if ascii {
-        Word::Ascii(Regex::new(&format!(r"(?-u:\b)(?:{})(?-u:\b)", alternation.join("|"))).expect("a valid pattern"))
-    } else {
-        Word::Bounded(Regex::new(&format!("(?:{})", alternation.join("|"))).expect("a valid pattern"))
-    };
+    let word = Word::new(&names);
     let only_subclass: BTreeSet<&str> = owners.iter().map(String::as_str).collect();
     let prefix = format!("{head}:");
     for rec in out.split('\n') {
@@ -3237,6 +3247,15 @@ mod compact_binding_tests {
         assert_eq!(kind("def x\u{301} ", "x\u{301}"), "reference");
         assert_eq!(kind("def x\u{301}a", "x\u{301}"), "definition");
         assert_eq!(kind("class Sub(Base):", "Base"), "subclass");
+        assert_eq!(kind("class Foo : public Base, public ns::Other {", "Base"), "subclass");
+        let words = Word::new(&["load".into(), "load_config".into(), "café".into()]);
+        let mut seen = Vec::new();
+        words.visit("x = load_config(); café(load)", |s| seen.push(s));
+        assert_eq!(seen, ["load_config", "café", "load"]);
+        let words = Word::new(&["caf".into(), "café".into()]);
+        seen.clear();
+        words.visit("café()", |s| seen.push(s));
+        assert_eq!(seen, ["caf"]);
         assert_eq!(kind("class C extends FooBar Baz {", "Foo"), "reference");
         assert_eq!(kind("impl<T> mod::MyTrait for Item {", "MyTrait"), "subclass");
         assert_eq!(match_constant("LIMIT = 10"), Some("LIMIT"));

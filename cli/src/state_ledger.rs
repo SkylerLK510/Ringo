@@ -851,37 +851,27 @@ fn git_blob_shas_batch(repo: &Path, items: &[(usize, PathBuf)]) -> Vec<Option<St
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let Ok(mut child) = cmd.spawn() else {
-        return vec![None; items.len()];
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        for (_, full) in items {
-            if let Some(p) = full.to_str() {
-                let _ = writeln!(stdin, "{p}");
-            }
-        }
-    }
-    let Ok(out) = child.wait_with_output() else {
-        return vec![None; items.len()];
+    let fallback = || items.iter().map(|(_, p)| git_blob_sha(repo, p.to_str()?)).collect();
+    let Ok(mut child) = cmd.spawn() else { return fallback() };
+    // Git writes hashes while reading paths. Drain stdout concurrently so
+    // neither pipe can fill and block the other on a large working set.
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let (written, output) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || items.iter().try_for_each(|(_, p)| writeln!(stdin, "{}", p.display())));
+        let output = child.wait_with_output();
+        (writer.join(), output)
+    });
+    let (Ok(Ok(())), Ok(out)) = (written, output) else {
+        return fallback();
     };
     if !out.status.success() {
-        return vec![None; items.len()];
+        return fallback();
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut shas: Vec<Option<String>> = text
-        .lines()
-        .map(|l| {
-            let t = l.trim();
-            (!t.is_empty()).then(|| t.to_string())
-        })
-        .collect();
+    let shas: Vec<_> = text.lines().map(|s| Some(s.trim().to_owned())).collect();
     if shas.len() != items.len() {
-        return items
-            .iter()
-            .map(|(idx, p)| git_blob_sha(repo, p.to_str()?).filter(|_| *idx < usize::MAX))
-            .collect();
+        return fallback();
     }
-    shas.truncate(items.len());
     shas
 }
 
@@ -1092,6 +1082,33 @@ mod tests {
         assert!(active[0].text.contains("SHA-256"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_batch_drains_stdout_and_isolates_a_missing_path() {
+        let dir = temp_dir("freshness-pipes");
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let file = dir.join("good");
+        fs::write(&file, "data").unwrap();
+        let sha = git_blob_sha(&dir, "good").unwrap();
+        let large = vec![(0, file.clone()); 6000];
+        let got = git_blob_shas_batch(&dir, &large);
+        assert_eq!(got.len(), large.len());
+        assert!(got.iter().all(|v| v.as_ref() == Some(&sha)));
+        let missing = dir.join("missing");
+        assert_eq!(
+            git_blob_shas_batch(&dir, &[(0, file), (1, missing)]),
+            vec![Some(sha), None]
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

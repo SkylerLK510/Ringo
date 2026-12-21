@@ -2590,11 +2590,15 @@ impl Session {
             }
             self.compacted_threads.insert((agent, thread));
         }
+        // Legacy sessions without a saved trace start at epoch 1. Default starts at 0.
         let mut prior = kept
             .get_mut("trace")
             .map(serde_json::Value::take)
             .and_then(|v| serde_json::from_value::<trace::TraceLog>(v).ok())
-            .unwrap_or_default();
+            .unwrap_or_else(|| trace::TraceLog {
+                epoch: 1,
+                ..Default::default()
+            });
         if let Some(dir) = path.parent() {
             prior.replay(dir);
         }

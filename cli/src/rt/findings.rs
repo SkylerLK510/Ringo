@@ -45,28 +45,21 @@ fn file_core(more: &str) -> String {
 fn lines() -> String {
     format!(r"`?(?:(?::L?|#L|:[{S}]*lines?[{S}]+)~?(\d+)(?:[{S}]*[-–][{S}]*L?~?(\d+))?)?")
 }
-static LOC: LazyLock<Regex> = LazyLock::new(|| re(&format!("{}{}", file_core(""), lines())));
-/// Where a finding states its location (the `- Location:` line, the heading's trailing parentheses), a capitalised
-/// bare name with a line number is a file too: README:12, LICENSE:1, CODEOWNERS:4. Not in prose, where Note:2 is no
-/// file. The bare branch is captured in group 2 so `locations` enforces the original `(?=`?(?::L?|#L)~?\d)` lookahead.
-static NAMED: LazyLock<Regex> = LazyLock::new(|| {
-    let bare = format!(r"|([A-Z][{W}+\-]*)");
-    re(&format!("{}{}", file_core(&bare), lines()))
-});
+// Check the right boundary inside the regex so a rejected extension or known
+// filename can fall through to another alternative at the same byte offset.
+// The delimiter is only inspected: parse line numbers from the captured path end.
+fn path_pattern(more: &str) -> Regex {
+    re(&format!(r"{}(?:\z|[^{W}.@+\-\[\]/]|\.(?:\z|[^{W}]))", file_core(more)))
+}
+static LOC: LazyLock<Regex> = LazyLock::new(|| path_pattern(""));
+static NAMED: LazyLock<Regex> = LazyLock::new(|| path_pattern(&format!(r"|([A-Z][{W}+\-]*)")));
+static LINE_SUFFIX: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"\A{}", lines())));
 static BARE_LINE_PREFIX: LazyLock<Regex> = LazyLock::new(|| re(r"\A`?(?::L?|#L)~?\d"));
 
 fn left_blocked(prev: Option<char>) -> bool {
     prev.is_some_and(|c| py::is_word(c) || matches!(c, '.' | '/' | '\\' | '@' | '+' | '-' | '[' | ']'))
 }
 
-fn right_blocked(after: &str) -> bool {
-    let mut chars = after.chars();
-    match chars.next() {
-        Some(c) if py::is_word(c) || matches!(c, '@' | '+' | '-' | '[' | ']' | '/') => true,
-        Some('.') => chars.next().is_some_and(py::is_word),
-        _ => false,
-    }
-}
 static FIELD_START: LazyLock<Regex> =
     LazyLock::new(|| re(&format!(r"\A([{S}]*)[-*][{S}]*\**[A-Z][{W} -]{{0,30}}\**[{S}]*:")));
 static TRAILING: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"\(([^()]*(?:\([^()]*\)[^()]*)*)\)[{S}*.]*\z")));
@@ -185,19 +178,17 @@ const BARE_NAMES: [&str; 5] = ["Dockerfile", "Makefile", "Gemfile", "Rakefile", 
 pub fn locations(text: &str, need_line: bool, named: bool) -> Result<Vec<Anchor>> {
     let (mut out, mut seen) = (Vec::new(), HashSet::new());
     let pattern: &Regex = if named { &NAMED } else { &LOC };
-    let (line1_idx, line2_idx) = if named { (3, 4) } else { (2, 3) };
     let mut pos = 0;
     while pos <= text.len() {
         let Some(m) = pattern.captures_at(text, pos) else {
             break;
         };
-        let whole = m.get(0).expect("group 0");
         let path_m = m.get(1).expect("group 1");
         let (p_start, p_end) = (path_m.start(), path_m.end());
         let prev = text[..p_start].chars().next_back();
         let after = &text[p_end..];
         let is_bare = named && m.get(2).is_some();
-        if left_blocked(prev) || right_blocked(after) {
+        if left_blocked(prev) {
             let step = text[p_start..].chars().next().map_or(1, char::len_utf8);
             pos = p_start + step;
             continue;
@@ -207,13 +198,11 @@ pub fn locations(text: &str, need_line: bool, named: bool) -> Result<Vec<Anchor>
             pos = p_end;
             continue;
         }
-        pos = whole.end().max(p_start + 1);
+        let suffix = LINE_SUFFIX.captures(after).expect("optional line suffix");
+        pos = p_end + suffix.get(0).unwrap().end();
         let path = clean(path_m.as_str());
         let base = path.rsplit('/').next().unwrap_or("");
-        let (g2, g3) = (
-            m.get(line1_idx).map(|g| g.as_str()),
-            m.get(line2_idx).map(|g| g.as_str()),
-        );
+        let (g2, g3) = (suffix.get(1).map(|g| g.as_str()), suffix.get(2).map(|g| g.as_str()));
         if path.is_empty()
             || seen.contains(&path)
             || (need_line
@@ -508,6 +497,17 @@ pub fn reviewbench(found: &[Map<String, Value>], pr: &Map<String, Value>, agent:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_prefixes_do_not_hide_longer_alternatives() {
+        for (path, line) in [(".github/CODEOWNERS", 4), ("cli/.dockerignore", 2), ("MakefileX", 3)] {
+            let text = format!("{path}:{line}");
+            assert_eq!(
+                locations(&text, true, true).unwrap(),
+                vec![(path.into(), Line::new(line), Line::new(line))]
+            );
+        }
+    }
 
     #[test]
     fn locations_matches_boundaries_and_named_bare_files_without_fancy_regex() {

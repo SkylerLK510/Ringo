@@ -48,9 +48,9 @@ path = "tests/gate_turnrun.rs"
 required-features = ["turnrun"]
 
 [profile.release]
-# Size-optimize the bulk of the binary (-38.5% vs opt-level = 3 while keeping panic = "unwind"
-# so background update-thread catch_unwind recovery stays intact). Pin the five small, hot
-# rendering/parsing/hashing crates at opt-level = 3 to avoid the ~3x opt-level = "z" slowdown.
+# Optimize most crates for size. Keep panic = "unwind"
+# so background update-thread catch_unwind recovery stays intact. Pin the five small, hot
+# rendering/parsing/hashing crates at opt-level = 3 to favor interactive throughput.
 opt-level = "z"
 lto = true
 codegen-units = 1
