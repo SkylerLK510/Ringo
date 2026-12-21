@@ -1429,44 +1429,129 @@ const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"
 const SPIN_MS: u128 = 120;
 /// What a running job's row says while its agent has nothing more specific to report ("starting", "thinking"): a
 /// little fun while the user waits. Real activity (a tool call, an edit, streamed text) always shows as it is.
-const GOOFY: [&str; 24] = [
+/// Grouped by flavor only for whoever adds more; the pick is random across all of them.
+const GOOFY: &[&str] = &[
+    // the machine room
     "herding electrons",
-    "consulting the rubber duck",
     "reticulating splines",
-    "bribing the compiler",
-    "untangling spaghetti",
-    "asking the cat for a second opinion",
-    "polishing semicolons",
-    "counting to infinity (twice)",
-    "feeding the hamsters",
-    "warming up the flux capacitor",
-    "negotiating with the borrow checker",
-    "summoning the tests",
-    "shaking the magic 8-ball",
     "rearranging the bits",
-    "brewing more coffee",
-    "pondering the orb",
-    "untying the knots",
-    "doing a little dance",
-    "sharpening pencils",
+    "defragmenting thoughts",
+    "warming up the flux capacitor",
+    "reversing the polarity",
+    "recalibrating the doohickey",
+    "oiling the gears",
+    "dusting off the vacuum tubes",
+    "rebooting the hamster wheel",
+    "untangling the cables",
+    "convincing the ones to sit next to the zeros",
+    // code life
+    "consulting the rubber duck",
+    "bribing the compiler",
+    "negotiating with the borrow checker",
+    "untangling spaghetti",
+    "polishing semicolons",
+    "summoning the tests",
+    "naming things (the hard part)",
     "reading the manual (finally)",
-    "staring thoughtfully into the void",
+    "blaming the cache",
+    "checking it works on my machine",
+    "adding one more print statement",
+    "googling the error message",
+    "sorting tabs from spaces",
+    "refactoring the refactor",
+    // animals
+    "asking the cat for a second opinion",
+    "feeding the hamsters",
     "chasing a laser pointer",
-    "tuning the vibes",
+    "teaching the parrot regex",
+    "walking the code monkey",
+    "counting sheep, then sorting them",
+    "waking the sleepy sloth",
+    "consulting the owl",
+    "herding cats (going badly)",
+    "letting the dog out",
+    // kitchen
+    "brewing more coffee",
+    "letting the ideas simmer",
+    "kneading the dough",
+    "seasoning to taste",
+    "preheating the oven",
+    "taste-testing the soup",
+    "flipping pancakes",
+    "waiting for the toast to pop",
+    // mystic
+    "pondering the orb",
+    "shaking the magic 8-ball",
+    "reading the tea leaves",
+    "consulting the ancient scrolls",
+    "aligning the chakras",
+    "asking the stars",
+    "drawing a tarot card",
+    "rolling a d20",
+    // grand schemes
     "hatching a plan",
+    "drawing the treasure map",
+    "assembling the team",
+    "plotting a heist on the bugs",
+    "charting a course",
+    "packing a snack for the journey",
+    "putting on the thinking cap",
+    "loading the trebuchet",
+    // just vibes
+    "doing a little dance",
+    "tuning the vibes",
+    "staring thoughtfully into the void",
+    "counting to infinity (twice)",
+    "humming the elevator music",
+    "practicing a drum solo",
+    "taking a deep breath",
+    "stretching first",
+    "doodling in the margins",
+    "fluffing the pillows",
+    "sharpening pencils",
+    "untying the knots",
+    "spinning in the office chair",
+    "watering the plants",
+    "finding the missing sock",
 ];
 /// How long each goofy phrase stays before the next one.
 const GOOFY_MS: u128 = 3_500;
 
-/// The row text for an activity: a goofy phrase in place of a bare "starting" or "thinking", cycling every GOOFY_MS
-/// from a start picked by the job's number, so two jobs side by side say different things.
-fn goofy_activity(activity: &str, id: usize, age: Duration) -> std::borrow::Cow<'_, str> {
+/// This run's random seed for the goofy phrases (fresh each time Ringo starts), so no two sessions say the same
+/// things in the same order.
+fn goofy_seed() -> u64 {
+    use std::hash::BuildHasher;
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| std::collections::hash_map::RandomState::new().hash_one(std::process::id()))
+}
+
+/// A well-mixed 64-bit hash (splitmix64's finalizer): neighboring keys and steps land far apart.
+fn mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// The phrase for a row `key` at `step`: random, yet stable for the whole step (no flicker between redraws), and
+/// never the same as the step before it.
+fn goofy_pick(seed: u64, key: u64, step: u64) -> &'static str {
+    let at = |step: u64| (mix(seed ^ mix(key ^ mix(step))) % GOOFY.len() as u64) as usize;
+    let mut i = at(step);
+    if step > 0 && i == at(step - 1) {
+        i = (i + 1 + (mix(step) % (GOOFY.len() as u64 - 1)) as usize) % GOOFY.len();
+    }
+    GOOFY[i]
+}
+
+/// The row text for an activity: a random goofy phrase in place of a bare "starting" or "thinking", a new one every
+/// GOOFY_MS. `key` tells rows apart, so jobs side by side say different things.
+fn goofy_activity(activity: &str, key: u64, age: Duration) -> std::borrow::Cow<'_, str> {
     if !matches!(activity, "" | "starting" | "thinking") {
         return activity.into();
     }
-    let step = (age.as_millis() / GOOFY_MS) as usize;
-    let phrase = GOOFY[(id.wrapping_mul(7) + step) % GOOFY.len()];
-    format!("{phrase}…").into()
+    let step = (age.as_millis() / GOOFY_MS) as u64;
+    format!("{}…", goofy_pick(goofy_seed(), key, step)).into()
 }
 /// An Enter this soon after the key before it came with it, as a paste's keys do in a terminal without bracketed
 /// paste (a person's keystrokes are tens of milliseconds apart): it starts a new line instead of sending.
@@ -5520,7 +5605,7 @@ impl App {
                 )
             };
             let detail = short(
-                &goofy_activity(&job.activity, job.id, job.age()),
+                &goofy_activity(&job.activity, job.id as u64, job.age()),
                 room.saturating_sub(warning.chars().count()),
             );
             lines.push(Line::from(vec![
@@ -5545,7 +5630,11 @@ impl App {
                     format!(
                         "{}: {}",
                         sub.label,
-                        goofy_activity(&sub.activity, job.id + sub.label.len(), job.age())
+                        goofy_activity(
+                            &sub.activity,
+                            mix(job.id as u64) ^ sub.label.bytes().fold(0, |h, b| mix(h ^ b as u64)),
+                            job.age()
+                        )
                     )
                 } else {
                     format!("{}: {}", sub.label, sub.activity)
@@ -6958,17 +7047,42 @@ mod tests {
         }
         assert_eq!(goofy_activity("Read a.rs · 2 lines", 1, zero), "Read a.rs · 2 lines");
         assert_eq!(goofy_activity("writing", 1, zero), "writing");
-        let later = Duration::from_millis(GOOFY_MS as u64);
-        assert_ne!(
-            goofy_activity("thinking", 1, zero),
-            goofy_activity("thinking", 1, later),
-            "the phrase moves on"
+        let at = Duration::from_millis(GOOFY_MS as u64 * 3 + 10);
+        assert_eq!(
+            goofy_activity("thinking", 1, at),
+            goofy_activity("thinking", 1, at),
+            "stable within a step"
         );
-        assert_ne!(
-            goofy_activity("thinking", 1, zero),
-            goofy_activity("thinking", 2, zero),
-            "jobs differ"
-        );
+    }
+
+    #[test]
+    fn goofy_phrases_are_random_and_varied() {
+        assert!(GOOFY.len() >= 60, "plenty to choose from");
+        let unique: std::collections::HashSet<_> = GOOFY.iter().collect();
+        assert_eq!(unique.len(), GOOFY.len(), "no duplicate phrases");
+        for seed in [1u64, 42, 0xDEAD_BEEF] {
+            let run: Vec<_> = (0..200).map(|step| goofy_pick(seed, 1, step)).collect();
+            assert!(
+                run.windows(2).all(|w| w[0] != w[1]),
+                "never the same phrase twice in a row"
+            );
+            let seen: std::collections::HashSet<_> = run.iter().collect();
+            assert!(
+                seen.len() * 2 > GOOFY.len(),
+                "a long wait sees most phrases: {} of {}",
+                seen.len(),
+                GOOFY.len()
+            );
+            let ordered = (0..20).all(|s| {
+                let i = |s| GOOFY.iter().position(|g| *g == goofy_pick(seed, 1, s)).unwrap();
+                (i(s) + 1) % GOOFY.len() == i(s + 1)
+            });
+            assert!(!ordered, "not just walking the list in order");
+        }
+        let firsts: std::collections::HashSet<_> = (0..20u64).map(|seed| goofy_pick(seed, 1, 0)).collect();
+        assert!(firsts.len() > 8, "different runs open with different phrases");
+        let jobs: std::collections::HashSet<_> = (1..=10u64).map(|job| goofy_pick(7, job, 0)).collect();
+        assert!(jobs.len() > 5, "jobs side by side say different things");
     }
 
     #[test]
