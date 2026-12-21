@@ -267,6 +267,10 @@ impl WorktreeManager {
         }
         Ok(())
     }
+    pub fn record(&self, id: &str) -> Result<WorktreeRef, String> {
+        self.active(id)
+    }
+
     fn active(&self, id: &str) -> Result<WorktreeRef, String> {
         let record = self
             .registry()?

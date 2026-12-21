@@ -486,6 +486,11 @@ pub enum TaskCmd {
     CheckCancel(String),
     Attach(usize),
     Update(TaskUpdate),
+    /// Zero-model-call MO-3 graph commands on the selected task.
+    Graph {
+        verb: String,
+        arg: Option<String>,
+    },
 }
 
 const TASK_USAGE: &str = "/task lists tasks; /task create OBJECTIVE; /task inspect [ID]; /task progress; /task select ID; \
@@ -493,7 +498,8 @@ const TASK_USAGE: &str = "/task lists tasks; /task create OBJECTIVE; /task inspe
                           /task capabilities [AGENT]; /task check run REQUEST_ID SECONDS COMMAND; /task check cancel ID; /task attach #N; /task update objective|next TEXT; \
                           /task update constraint|issue add|remove ...; /task update constraint replace N TEXT; /task update decision accept|propose|reject TEXT; /task update decision retract N [REASON]; \
                           /task update decision remove N; \
-                          /task update artifact add|remove ...";
+                          /task update artifact add|remove ...; \
+                          /task graph load PATH|plan|dispatch|complete NODE|merge|undo|prune|status";
 
 #[derive(Debug, PartialEq)]
 pub enum CheckCmd {
@@ -670,6 +676,31 @@ fn task_command(tail: &str) -> Result<Cmd, String> {
             }
         }
         "update" => parse_task_update(rest).map(|update| Cmd::Task(TaskCmd::Update(update))),
+        "graph" => {
+            let (verb, arg) = rest
+                .split_once(char::is_whitespace)
+                .map_or((rest, None), |(verb, arg)| (verb, Some(arg.trim().to_string())));
+            match verb {
+                "plan" | "dispatch" | "merge" | "undo" | "prune" | "status"
+                    if arg.as_deref().is_none_or(str::is_empty) =>
+                {
+                    Ok(Cmd::Task(TaskCmd::Graph {
+                        verb: verb.into(),
+                        arg: None,
+                    }))
+                }
+                "load" | "complete" => arg
+                    .filter(|value| !value.is_empty() && !value.contains(char::is_whitespace))
+                    .map(|value| {
+                        Cmd::Task(TaskCmd::Graph {
+                            verb: verb.into(),
+                            arg: Some(value),
+                        })
+                    })
+                    .ok_or_else(|| TASK_USAGE.into()),
+                _ => Err(TASK_USAGE.into()),
+            }
+        }
         _ => Err(TASK_USAGE.into()),
     }
 }

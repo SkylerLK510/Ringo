@@ -572,6 +572,42 @@ impl TaskStore {
         &self.repository
     }
 
+    /// Private folder for one task, including its HTN graph and worktrees.
+    pub fn task_dir(&self, id: &str) -> Result<PathBuf> {
+        valid_task_id(id)?;
+        Ok(self.dir.join(id))
+    }
+
+    /// Records orchestration paths after a graph load, dispatch, or merge. Uses the same revision lock as other updates.
+    pub fn bind_orchestration(
+        &self,
+        id: &str,
+        expected_revision: u64,
+        request_id: &str,
+        graph_path: Option<String>,
+        worktrees: Vec<WorktreeRef>,
+        receipt: Option<MergeUndoReceipt>,
+    ) -> Result<Task> {
+        valid_task_id(id)?;
+        valid_request_id(request_id)?;
+        let fingerprint = hex(&Sha256::digest(
+            serde_json::to_vec(&(&graph_path, &worktrees, &receipt)).expect("orchestration state serializes"),
+        ));
+        self.mutate(
+            id,
+            Some(expected_revision),
+            request_id,
+            fingerprint,
+            |mut task| {
+                task.htn_graph_path = graph_path;
+                task.active_worktrees = worktrees;
+                task.last_merge_receipt = receipt;
+                Ok(task)
+            },
+            || Err(TaskError::NotFound(id.into())),
+        )
+    }
+
     pub fn load(&self, id: &str) -> Result<Task> {
         valid_task_id(id)?;
         let task = read_task(&self.dir.join(id), id)?;

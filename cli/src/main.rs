@@ -39,6 +39,8 @@ Pipelines:
   ringo wait|release ...    wait on a traced run, or stage/activate/rollback local releases
   ringo tools [--repo PATH] [--state DIR]
                             one read-only task/evidence JSON request on stdin (no model call or mutation)
+  ringo orchestrate --task-dir DIR COMMAND
+                            MO-3 graph load, dispatch, verify, merge and undo (zero model calls)
 
 Options:
   -h, --help                show this help message
@@ -71,6 +73,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "wait",
     "release",
     "tools",
+    "orchestrate",
     "version",
 ];
 
@@ -304,6 +307,10 @@ fn main() -> ExitCode {
         }
         Some("review" | "design" | "work") => pipeline(args),
         Some("tools") => tools(&args[1..]),
+        Some("orchestrate") => {
+            let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            ExitCode::from(ringo_cli::orchestrate::run_cli(&rest) as u8)
+        }
         Some("research" | "release" | "check" | "login" | "report") => harness(args),
         // A word Ringo does not know is answered here, not by ringo.py's parser, which names a file the owner never
         // ran and lists two of the commands.
