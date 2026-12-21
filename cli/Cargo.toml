@@ -49,7 +49,7 @@ required-features = ["turnrun"]
 
 [profile.release]
 # Optimize most crates for size. Keep panic = "unwind"
-# so background update-thread catch_unwind recovery stays intact. Pin the five small, hot
+# so background update-thread catch_unwind recovery stays intact. Pin the hot
 # rendering/parsing/hashing crates at opt-level = 3 to favor interactive throughput.
 opt-level = "z"
 lto = true
@@ -69,4 +69,13 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.unicode-segmentation]
+opt-level = 3
+
+[profile.release.package.compact_str]
+opt-level = 3
+
+[profile.release.package.memchr]
 opt-level = 3

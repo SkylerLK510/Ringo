@@ -1306,6 +1306,8 @@ struct App {
     /// The conversation, and each entry fitted to `fitted_w` (fitted lazily; all again when the width changes).
     out: Vec<Out>,
     fitted: Vec<FittedLines>,
+    /// Streaming edits to already fitted entries, in the current (pre-trim) index space.
+    refit: Vec<usize>,
     fitted_w: usize,
     /// Incremental width-100 plain-text export cache for `App::save()`, so completed turns are never re-rendered.
     saved_rows: Vec<Vec<String>>,
@@ -1655,6 +1657,32 @@ fn mascot(state: &str) -> &'static [Vec<&'static str>] {
         .unwrap_or(&[])
 }
 
+/// Printable ASCII is already one cell per byte. Keep Ratatui's paragraph
+/// semantics for graphemes, control characters and explicit alignment.
+fn paint_row(buf: &mut ratatui::buffer::Buffer, row: Rect, line: &Line<'_>) {
+    use ratatui::widgets::Widget;
+    if line.alignment.is_some()
+        || !line
+            .spans
+            .iter()
+            .all(|s| s.content.bytes().all(|b| (32..=126).contains(&b)))
+    {
+        Paragraph::new(line.clone()).render(row, buf);
+        return;
+    }
+    let mut x = row.x;
+    for span in &line.spans {
+        let style = line.style.patch(span.style);
+        for byte in span.content.bytes() {
+            if x >= row.right() {
+                return;
+            }
+            buf[(x, row.y)].set_char(char::from(byte)).set_style(style);
+            x += 1;
+        }
+    }
+}
+
 impl App {
     fn new(s: Session, agents: Vec<Agent>, label: String, theme: Theme, history: Vec<String>) -> App {
         App {
@@ -1673,6 +1701,7 @@ impl App {
             cleared: None,
             out: Vec::new(),
             fitted: Vec::new(),
+            refit: Vec::new(),
             fitted_w: 0,
             saved_rows: Vec::new(),
             saved_theme: theme.name,
@@ -2031,7 +2060,7 @@ impl App {
                     Said::Reply(text) => match self.streams.remove(&id) {
                         Some(s) if s.at < self.out.len() => {
                             self.out[s.at] = Out::Reply(clean(&text));
-                            self.fitted.truncate(s.at);
+                            self.refit.push(s.at);
                             self.saved_rows.truncate(s.at);
                             self.gap();
                         }
@@ -2110,7 +2139,7 @@ impl App {
             return false;
         }
         self.out[s.at] = Out::Reply(text);
-        self.fitted.truncate(s.at);
+        self.refit.push(s.at);
         self.saved_rows.truncate(s.at);
         true
     }
@@ -5608,6 +5637,15 @@ impl App {
 
     /// Fits the entries not yet fitted to `width` (every entry after the width changed); the conversation's rows.
     fn fit_to(&mut self, width: usize) -> usize {
+        // A stream can precede hundreds of unchanged entries from another job.
+        // Refit it alone, before trimming can shift indices. A resize rebuilds everything.
+        for at in self.refit.drain(..) {
+            if width == self.fitted_w
+                && let Some(rows) = self.fitted.get_mut(at)
+            {
+                *rows = self.out[at].fitted_rows(width, &self.theme);
+            }
+        }
         if self.out.len() > KEEP {
             let extra = self.out.len() - KEEP;
             self.out.drain(..extra);
@@ -5654,31 +5692,26 @@ impl App {
         let top = total.saturating_sub(h + self.scroll);
         self.scrolled = self.scroll;
         self.anchor = (self.scroll > 0).then(|| self.place(top));
-        // Walk backwards from the end when near the bottom (covers scroll == 0, streaming, and idle in O(h) time).
-        let shown: Vec<Line<'static>> = if self.scroll < total / 2 {
-            let mut rows: Vec<Line<'static>> = self
-                .fitted
-                .iter()
-                .flat_map(FittedLines::iter)
-                .chain(live_rows.iter())
-                .rev()
-                .skip(self.scroll)
-                .take(h)
-                .cloned()
-                .collect();
-            rows.reverse();
-            rows
-        } else {
-            self.fitted
-                .iter()
-                .flat_map(FittedLines::iter)
-                .chain(live_rows.iter())
-                .skip(top)
-                .take(h)
-                .cloned()
-                .collect()
+        // Borrow visible rows directly, walking from whichever end is closer.
+        let rows = self.fitted.iter().flat_map(FittedLines::iter).chain(live_rows.iter());
+        let visible = h.min(total);
+        let mut paint = |i: usize, line: &Line<'_>| {
+            let row = Rect {
+                y: area.y + i as u16,
+                height: 1,
+                ..area
+            };
+            paint_row(f.buffer_mut(), row, line);
         };
-        f.render_widget(Paragraph::new(shown), area);
+        if self.scroll < top {
+            for (i, line) in rows.rev().skip(self.scroll).take(visible).enumerate() {
+                paint(visible - 1 - i, line);
+            }
+        } else {
+            for (i, line) in rows.skip(top).take(visible).enumerate() {
+                paint(i, line);
+            }
+        }
         // until the owner says something: where to start, centred a third of the way down, under any notes
         let splash = if self.spoke {
             Vec::new()
@@ -6201,10 +6234,12 @@ impl App {
             let [view, bar, side] =
                 Layout::horizontal([Constraint::Min(1), Constraint::Length(1), Constraint::Length(PANEL_W)])
                     .areas(middle);
-            f.render_widget(
-                Paragraph::new(vec![Line::styled("│", t.border); bar.height as usize]),
-                bar,
-            );
+            if !bar.is_empty() {
+                let buf = f.buffer_mut();
+                for y in bar.top()..bar.bottom() {
+                    buf[(bar.x, y)].set_symbol("│").set_style(t.border);
+                }
+            }
             let side = Rect {
                 x: side.x + 1,
                 width: side.width.saturating_sub(1),
@@ -6214,19 +6249,20 @@ impl App {
                 Paragraph::new(self.panel(side.width as usize, side.height as usize)),
                 side,
             );
-            (view, Some((bar.x - area.x) as usize))
+            (view, Some(bar.x))
         } else {
             (middle, None)
         };
-        let ruled = |joint: &str| -> Line<'static> {
-            let mut text = "─".repeat(w);
-            if let Some(at) = split {
-                text = format!("{}{joint}{}", "─".repeat(at), "─".repeat(w.saturating_sub(at + 1)));
+        // These dividers consist entirely of known single-cell glyphs.
+        for (row, joint) in [(rule, "┬"), (base, "┴")] {
+            if !row.is_empty() {
+                let buf = f.buffer_mut();
+                for x in row.left()..row.right() {
+                    let glyph = if Some(x) == split { joint } else { "─" };
+                    buf[(x, row.y)].set_symbol(glyph).set_style(t.border);
+                }
             }
-            Line::styled(text, t.border)
-        };
-        f.render_widget(Paragraph::new(ruled("┬")), rule);
-        f.render_widget(Paragraph::new(ruled("┴")), base);
+        }
         self.conversation(f, view, live.panel);
         f.render_widget(Paragraph::new(live.queue.clone()), below);
         f.render_widget(Paragraph::new(live.menu.clone()), menu);
@@ -7145,7 +7181,7 @@ pub fn run(start: Start) -> ExitCode {
         }
         app.feed();
         dirty |= app.settle();
-        dirty |= app.fitted.len() != app.out.len();
+        dirty |= !app.refit.is_empty() || app.fitted.len() != app.out.len();
         if app.toast.as_ref().is_some_and(|(_, at)| at.elapsed() >= TOAST) {
             app.toast = None;
             dirty = true;
@@ -11411,6 +11447,54 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             i += n;
         }
         out
+    }
+
+    #[test]
+    fn fitted_rows_paint_like_paragraphs() {
+        use ratatui::{buffer::Buffer, widgets::Widget};
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        for line in [
+            Line::from(vec![Span::raw(" ab"), Span::styled("c def", bold)])
+                .style(Style::new().fg(ratatui::style::Color::Red)),
+            Line::from("a日e\u{301}"),
+            Line::from("a\tb"),
+            Line::from("right").right_aligned(),
+            Line::default(),
+        ] {
+            for width in 0..12 {
+                let row = Rect::new(2, 1, width, 1);
+                let mut expected = Buffer::empty(Rect::new(0, 0, 16, 3));
+                let mut actual = expected.clone();
+                Paragraph::new(line.clone()).render(row, &mut expected);
+                paint_row(&mut actual, row, &line);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_edits_keep_later_entries_fitted() {
+        let mut a = app(&["claude"]);
+        a.out = vec![Out::Reply("old".into()), Out::Reply("unchanged".into())];
+        a.fit_to(80);
+        let later = a.fitted[1].iter().next().unwrap().spans.as_ptr();
+        a.streams.insert(
+            1,
+            Stream {
+                at: 0,
+                raw: "new reply".into(),
+                pending_cr: false,
+                last: Instant::now(),
+                floor: 0,
+                due: None,
+            },
+        );
+        assert!(a.show_stream(1, Duration::from_secs(5)));
+        assert!(!a.refit.is_empty());
+        a.fit_to(80);
+        assert_eq!(a.fitted[1].iter().next().unwrap().spans.as_ptr(), later);
+        assert!(a.fitted[0].iter().next().unwrap().to_string().contains("new reply"));
+        assert!(a.refit.is_empty());
     }
 
     /// Not a check: prints what the path a reply is written through costs and how still its rows stay.
