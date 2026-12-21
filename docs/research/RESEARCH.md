@@ -56,6 +56,8 @@ The individual documents record their sources and benchmark versions.
 | [Verifier optimization results](VERIFIER-OPTIMIZATION.md) | Implemented local traversal change, reviewed source patch, 2,000 component pairs and 900 CLI pairs | Verifier component improved; whole-command tails remain uncertain; explicitly adopted locally on 2026-10-25 |
 | [Overfitting guardrails](../evaluation/OVERFITTING-GUARDRAILS.md) | Primary-source research, evaluation audit, evidence binding and adversarial regressions | Strengthened RRSI release claims; remaining generalization and isolation limits explicit |
 | [Optimization regression cases](../evaluation/OPTIMIZE-CASES.md) | Release rejection before inference, fresh-invocation rechecks and complete timing schedules | Implementation and offline regression tests included |
+| [Token usage research](TOKEN-USAGE-RESEARCH.md) | Where Ringo spends tokens, what it already measures and saves, and ranked opportunities | First-pass read-only review; no new measurements |
+| [Prompt caching and parallel calls](PROMPT-CACHING-PARALLEL.md) | How Ringo uses prompt caching today, and designs for letting parallel calls share a warm cache | Design research; no measured savings claimed |
 | [Latency optimization options](LATENCY-OPTIMIZATION.md) | Component profiling, possible optimizations and validation plan | Measured component costs; proposed improvements are not claimed speedups |
 | [Research requirements](RESEARCH-REQUIREMENTS.md) | Evidence, reproducibility and ML/finance validation goals | Requirements and future-work scope |
 | [Harness guide](../reference/HARNESS.md) | Runtime/evaluation architecture, provenance and guardrails | Implementation and tests included |
