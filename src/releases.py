@@ -554,23 +554,43 @@ def _is_openai_plan_spec(spec):
 
 
 def _uses_python_only_backend(argv):
-    """True when a pipeline invocation selects a Python-only backend (openai-plan)."""
-    flags = {'--backend', '--checker-backend', '--builder', '--reviewer'}
+    """True when a pipeline invocation selects a Python-only backend (openai-plan).
+
+    A repeated flag counts only by its last value (argparse semantics), and `work` also checks
+    the writer, judge and planner its --spec file names.
+    """
+    flags = {'--backend', '--checker-backend', '--builder', '--reviewer', '--planner'}
+    last, spec = {}, None
     i = 1
     while i < len(argv):
         arg = argv[i]
         if arg == '--':
             break
-        if arg in flags:
-            if i + 1 < len(argv) and _is_openai_plan_spec(argv[i + 1]):
-                return True
+        if arg in flags or arg == '--spec':
+            if i + 1 < len(argv):
+                if arg == '--spec':
+                    spec = argv[i + 1]
+                else:
+                    last[arg] = argv[i + 1]
             i += 2
             continue
         if '=' in arg:
             flag, val = arg.split('=', 1)
-            if flag in flags and _is_openai_plan_spec(val):
-                return True
+            if flag in flags:
+                last[flag] = val
+            elif flag == '--spec':
+                spec = val
         i += 1
+    if any(_is_openai_plan_spec(v) for v in last.values()):
+        return True
+    if argv[:1] == ['work'] and spec is not None:
+        try:
+            data = json.loads(Path(spec).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return False  # the workflow reports an unreadable spec itself
+        if isinstance(data, dict):
+            return any(isinstance(data.get(k), str) and _is_openai_plan_spec(data[k])
+                       for k in ('writer', 'judge', 'planner'))
     return False
 
 

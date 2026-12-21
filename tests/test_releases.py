@@ -782,6 +782,17 @@ else:
         self.assertTrue(rel._uses_python_only_backend(['design', '--checker-backend', 'openai-plan:gpt-5.4']))
         self.assertFalse(rel._uses_python_only_backend(['review', '--backend', 'claude']))
         self.assertFalse(rel._uses_python_only_backend(['review', '--', '--backend', 'openai-plan']))
+        self.assertFalse(rel._uses_python_only_backend(['review', '--backend', 'openai-plan', '--backend=claude']))
+        self.assertTrue(rel._uses_python_only_backend(['review', '--backend=claude', '--backend', 'openai-plan']))
+        self.assertTrue(rel._uses_python_only_backend(['work', '--planner', 'openai-plan']))
+        with tempfile.TemporaryDirectory() as tmp:
+            plan, plain = Path(tmp, 'plan.json'), Path(tmp, 'plain.json')
+            plan.write_text('{"writer": "claude", "judge": "openai-plan"}')
+            plain.write_text('{"writer": "claude", "judge": "codex"}')
+            self.assertTrue(rel._uses_python_only_backend(['work', '--spec', str(plan), '--out', 'o']))
+            self.assertTrue(rel._uses_python_only_backend(['work', f'--spec={plan}']))
+            self.assertFalse(rel._uses_python_only_backend(['work', '--spec', str(plain)]))
+            self.assertFalse(rel._uses_python_only_backend(['review', '--spec', str(plan)]))
 
     @unittest.skipIf(os.name == 'nt', 'the native runtime runs on macOS and Linux')
     def test_native_release_keeps_openai_plan_in_python_runtime(self):
