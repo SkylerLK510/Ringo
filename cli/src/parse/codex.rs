@@ -1,8 +1,8 @@
 //! Codex `app-server` JSON-RPC parser and per-adapter state.
 
 use super::{
-    DefaultEffort, FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, STEER_ID, Tokens, bare_command, base_name, diff_rows,
-    edit_step, preview, s, short, u, version_of,
+    DefaultEffort, FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, ReasoningScope, STEER_ID, Tokens, bare_command,
+    base_name, diff_rows, edit_step, preview, s, short, u, version_of,
 };
 use crate::limits::{self, Limit, LimitKind};
 use serde_json::Value;
@@ -354,6 +354,17 @@ impl Parser {
                     ));
                 }
                 self.codex.usage = total;
+                if let Some(n) = self
+                    .codex
+                    .usage
+                    .get("reasoningOutputTokens")
+                    .and_then(Value::as_u64)
+                {
+                    notes.push(Note::ReasoningReported {
+                        tokens: n,
+                        scope: ReasoningScope::ThreadTotal,
+                    });
+                }
                 notes.push(Note::Live(self.thread_tokens()));
                 if let Some(last) = p.pointer("/tokenUsage/last") {
                     notes.push(Note::Context(u(last, "inputTokens") + u(last, "outputTokens")));

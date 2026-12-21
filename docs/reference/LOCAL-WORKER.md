@@ -174,4 +174,7 @@ certification, two-call ceiling or worktree isolation applies.
   handles). Claude and Codex get it only with `RINGO_EPOCH_BRIEF=1`, and the `ringo_ctx` tools only with
   `RINGO_CONTEXT_MCP=1`. Both are experimental too, as is `RINGO_EDIT_TX_GUARD=1`, which keeps a warm
   conversation after a turn that edited files and ran no command where the cost model would start fresh. Ringo
-  keeps the ledger and the `spans.jsonl` chain for Claude and Codex turns as well; `/trace` shows the chain's check.
+  keeps the ledger and the `spans.jsonl` chain for Claude, Codex and agy turns as well; `/trace` shows the chain's check.
+  Each of those turns also records its reasoning stretches in `trace.jsonl` and as `thought` spans: how long, the
+  headlines the CLI showed, and the reasoning-token count when the CLI reported one (or Claude's estimate when it
+  did not). A reported zero stays zero. A missing field stays absent.

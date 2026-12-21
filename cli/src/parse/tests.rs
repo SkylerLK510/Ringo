@@ -1218,6 +1218,47 @@ fn codex_and_agy_missing_counts_are_unknown_but_explicit_zero_is_known() {
 }
 
 #[test]
+fn subscription_clis_report_reasoning_tokens_without_inventing_a_missing_count() {
+    let with = r#"{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":10,"outputTokens":4,"reasoningOutputTokens":40}}}}"#;
+    let notes = run(Style::Codex, &[with]).1;
+    assert!(notes.contains(&Note::ReasoningReported {
+        tokens: 40,
+        scope: ReasoningScope::ThreadTotal
+    }));
+    let without = r#"{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":10,"outputTokens":4}}}}"#;
+    assert!(
+        !run(Style::Codex, &[without])
+            .1
+            .iter()
+            .any(|n| matches!(n, Note::ReasoningReported { .. }))
+    );
+    let zero = r#"{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":10,"outputTokens":4,"reasoningOutputTokens":0}}}}"#;
+    assert!(run(Style::Codex, &[zero]).1.contains(&Note::ReasoningReported {
+        tokens: 0,
+        scope: ReasoningScope::ThreadTotal
+    }));
+
+    let step = r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":2,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":3,"output_tokens":1,"thinking_tokens":9}}}"#;
+    let result = r#"{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":3,"output_tokens":1,"thinking_tokens":9}}}"#;
+    let notes = run(Style::Agy, &[step, result]).1;
+    assert!(notes.contains(&Note::ReasoningReported {
+        tokens: 9,
+        scope: ReasoningScope::Call
+    }));
+    assert!(notes.contains(&Note::ReasoningReported {
+        tokens: 9,
+        scope: ReasoningScope::Turn
+    }));
+    let bare = r#"{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":3,"output_tokens":1}}}"#;
+    assert!(
+        !run(Style::Agy, &[bare])
+            .1
+            .iter()
+            .any(|n| matches!(n, Note::ReasoningReported { .. }))
+    );
+}
+
+#[test]
 fn agy_fails_closed() {
     assert!(run(Style::Agy, &AGY[..5]).0.finish().is_err()); // no result
     let denied = r#"{"event":"result","result":{"status":"SUCCESS","response":"","usage":{},"denied_actions":[{"action":"command","display_name":"RunCommand"}]}}"#;

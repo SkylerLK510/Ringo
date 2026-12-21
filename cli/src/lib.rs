@@ -60,6 +60,8 @@ pub use usage_ledger::JobUsage;
 use usage_ledger::{append_row, read_usage_rows};
 
 const LOG_LINES: usize = 2000; // per job in memory; the full stream is on disk
+/// Reasoning stretches kept on a job. The trace keeps the first `trace::MAX_TRACE_THOUGHTS` of these.
+const MAX_JOB_THOUGHTS: usize = 64;
 /// Fallback between-turn handoff ceiling when an agent's fixed base is not yet measured (see `Session::handoff`).
 /// Set high enough (160k) not to prematurely dumb down 200k-1M frontier models; adaptive + idle compaction runs by default.
 pub const HANDOFF_AT: u64 = 160_000;
@@ -895,6 +897,17 @@ pub struct Job {
     pub first_token: Option<Duration>,
     /// Unrounded total time the agent spent reasoning (see `Note::Thought`).
     pub thought_time: Duration,
+    /// Every reasoning stretch this turn, including a short one that does not earn a transcript row.
+    pub thoughts: Vec<parse::Thought>,
+    /// Stretches past `MAX_JOB_THOUGHTS`. Their token estimates still count.
+    thoughts_omitted: u32,
+    omitted_thought_tokens: u64,
+    /// Provider-reported reasoning tokens for this turn. `Some(0)` means the CLI reported zero.
+    pub reported_reasoning: Option<u64>,
+    /// A turn-level report has replaced per-call counts (agy's result).
+    reasoning_closed: bool,
+    /// Thread-cumulative reasoning already seen on a turn that does not share the session watermark.
+    reasoning_seen: u64,
     announced_stops: HashSet<String>,
     pub activity: String,
     pub tokens: Tokens,
@@ -1333,6 +1346,8 @@ pub struct Session {
     start: usize,
     /// The running total each resumable conversation last reported, by agent and conversation id.
     usage_so_far: HashMap<(Agent, String), Tokens>,
+    /// Thread-cumulative reasoning tokens last reported (Codex `reasoningOutputTokens`), same key as `usage_so_far`.
+    reasoning_so_far: HashMap<(Agent, String), u64>,
     /// Conversations whose `usage_so_far` this process has actually observed a provider total for. A watermark
     /// restored from a kept file can be behind a turn that crashed after the provider advanced, so it is not evidence
     /// of this turn's work until a note reaches this process and re-syncs it.
@@ -2110,6 +2125,7 @@ impl Session {
             returned: Vec::new(),
             start: 1,
             usage_so_far: HashMap::new(),
+            reasoning_so_far: HashMap::new(),
             usage_synced: HashSet::new(),
             mode: Mode::Ask,
             tier: Tier::Standard,
@@ -2562,6 +2578,18 @@ impl Session {
                 );
             }
         }
+        // Same watermark for Codex reasoning tokens, so a resumed thread's next turn counts only what it adds.
+        // A shell from before this key has none, and that first resumed turn is counted with the whole thread.
+        let reasoning: Vec<(String, String, u64)> = kept
+            .get_mut("reasoning")
+            .map(serde_json::Value::take)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        for (name, thread, n) in reasoning {
+            if let Some(agent) = Agent::from_name(&name).filter(|a| self.threads.get(a) == Some(&thread)) {
+                self.reasoning_so_far.insert((agent, thread), n);
+            }
+        }
         // A conversation the provider compacted before the shell ended still owes the complete owner task state: the
         // pending refresh goes on with it (same thread, same usage), and every acknowledgement cursor of that agent on
         // it is removed again, so a cursor that survived (a failed removal, or one written back) is never resumed at
@@ -2664,6 +2692,13 @@ impl Session {
             })
             .collect();
         usage.sort();
+        let mut reasoning: Vec<(&str, &str, u64)> = self
+            .reasoning_so_far
+            .iter()
+            .filter(|((agent, thread), _)| self.threads.get(agent) == Some(thread))
+            .map(|((agent, thread), n)| (agent.name(), thread.as_str(), *n))
+            .collect();
+        reasoning.sort();
         // conversations the provider compacted whose complete owner task state is still to be re-sent (see `go_on`)
         let mut refresh: Vec<(&str, &str)> = self
             .compacted_threads
@@ -2680,7 +2715,8 @@ impl Session {
             .collect();
         windows.sort();
         let kept = serde_json::json!({"threads": self.threads(), "told": self.carry(), "records": self.carry_record(),
-                                      "separate": self.separate, "reached": reached, "usage": usage, "refresh": refresh,
+                                      "separate": self.separate, "reached": reached, "usage": usage,
+                                      "reasoning": reasoning, "refresh": refresh,
                                       "windows": windows, "conversation": conversation, "folder": self.repo,
                                       "about": about, "saved": saved, "task": self.selected_task, "trace": self.trace});
         let (path, part) = (self.dir.join(KEPT), self.dir.join(format!("{KEPT}.part")));
@@ -2732,6 +2768,7 @@ impl Session {
             return false;
         };
         self.usage_so_far.remove(&(agent, old.clone()));
+        self.reasoning_so_far.remove(&(agent, old.clone()));
         self.usage_synced.remove(&(agent, old));
         self.context.remove(&agent);
         self.task_validators.retain(|(a, _), _| *a != agent);
@@ -3297,6 +3334,12 @@ impl Session {
             elapsed: None,
             first_token: None,
             thought_time: Duration::ZERO,
+            thoughts: Vec::new(),
+            thoughts_omitted: 0,
+            omitted_thought_tokens: 0,
+            reported_reasoning: None,
+            reasoning_closed: false,
+            reasoning_seen: 0,
             announced_stops: HashSet::new(),
             activity: "starting".into(),
             tokens: Tokens::default(),
@@ -4935,6 +4978,50 @@ impl Session {
         view
     }
 
+    /// Keeps a subscription CLI's reasoning-token report on the turn. Codex's count is a thread total, so only
+    /// the increase since the watermark is this turn's. Agy's result replaces the sum of its calls.
+    fn record_reasoning(&mut self, id: usize, tokens: u64, scope: parse::ReasoningScope) {
+        if id == 0 || id > self.jobs.len() {
+            return;
+        }
+        match scope {
+            parse::ReasoningScope::Call => {
+                let job = &mut self.jobs[id - 1];
+                if !job.reasoning_closed {
+                    job.reported_reasoning = Some(job.reported_reasoning.unwrap_or(0).saturating_add(tokens));
+                }
+            }
+            parse::ReasoningScope::Turn => {
+                let job = &mut self.jobs[id - 1];
+                job.reported_reasoning = Some(tokens);
+                job.reasoning_closed = true;
+            }
+            parse::ReasoningScope::ThreadTotal => {
+                let kind = self.jobs[id - 1].kind.clone();
+                let delta = if let Kind::Agent { agent, write: false } = kind {
+                    let key = (agent, self.threads.get(&agent).cloned().unwrap_or_default());
+                    let before = self.reasoning_so_far.get(&key).copied().unwrap_or(0);
+                    if tokens >= before {
+                        self.reasoning_so_far.insert(key, tokens);
+                        tokens - before
+                    } else {
+                        0
+                    }
+                } else {
+                    let seen = self.jobs[id - 1].reasoning_seen;
+                    if tokens >= seen {
+                        self.jobs[id - 1].reasoning_seen = tokens;
+                        tokens - seen
+                    } else {
+                        0
+                    }
+                };
+                let job = &mut self.jobs[id - 1];
+                job.reported_reasoning = Some(job.reported_reasoning.unwrap_or(0).saturating_add(delta));
+            }
+        }
+    }
+
     /// Persists a structured `TurnTrace` for completed/failed/stopped agent job `id`.
     fn record_turn_trace(&mut self, id: usize) {
         let Some(job) = self.jobs.get(id.saturating_sub(1)) else {
@@ -5009,6 +5096,16 @@ impl Session {
             job.touched.iter().cloned().collect()
         };
         let compacted_by_provider = job.compactions > 0;
+        let traced: Vec<trace::ThoughtTrace> = job.thoughts.iter().map(trace::ThoughtTrace::from_thought).collect();
+        let shown = traced.len().min(trace::MAX_TRACE_THOUGHTS);
+        let thoughts_omitted = job.thoughts_omitted.saturating_add((traced.len() - shown) as u32);
+        let thought_tokens = traced
+            .iter()
+            .filter_map(|t| t.tokens)
+            .fold(0u64, u64::saturating_add)
+            .saturating_add(job.omitted_thought_tokens);
+        let (reasoning_tokens, reasoning_source) = trace::reasoning_account(job.reported_reasoning, thought_tokens);
+        let thoughts = traced.into_iter().take(shown).collect();
         let trace_entry = trace::TurnTrace {
             uid,
             epoch: self.trace.epoch,
@@ -5032,10 +5129,15 @@ impl Session {
             compacted_by_provider,
             unknown_events: job.unknown_events,
             first_unknown_event: job.first_unknown_event.clone(),
+            thoughts,
+            thoughts_omitted,
+            reasoning_tokens,
+            reasoning_source,
         };
         let turn_saved = self.trace.record_turn(trace_entry.clone(), &self.dir);
         // Emit unified Traceability v2 SHA-256 spans for all subscription-backed adapters
-        // (Claude, Codex, Agy/Gemini) and plain agents; Adapter::Local emits per-round live spans.
+        // (Claude, Codex, Agy/Gemini) and plain agents, including each reasoning stretch.
+        // Adapter::Local emits per-round live spans.
         if !agent.spec().adapter.capabilities().emits_live_trace_spans {
             let adapter_name = agent.spec().adapter.protocol().id();
             let in_tok = job.tokens.input.saturating_add(job.live.input);
@@ -5137,6 +5239,40 @@ impl Session {
                     },
                 );
             }
+            for thought in &trace_entry.thoughts {
+                let label = if thought.summary.is_empty() {
+                    "thought".to_string()
+                } else {
+                    parse::short(&thought.summary, 180)
+                };
+                let mut feats = vec!["subscription_thought".to_string()];
+                if thought.summary.is_empty() {
+                    feats.push("no_reasoning_text".into());
+                }
+                let tokens = thought.tokens.map(|n| trace::SpanTokens {
+                    reasoning: Some(n),
+                    usage_known: Some(true),
+                    ..Default::default()
+                });
+                let _ = chain.record_with_extras(
+                    turn_span_id.clone(),
+                    &trace_entry.uid,
+                    thought.duration_ms,
+                    trace::SpanKind::Thought,
+                    agent.name(),
+                    Some(&model_tag),
+                    &label,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    tokens,
+                    trace::SpanExtras {
+                        features_activated: feats,
+                        ..Default::default()
+                    },
+                );
+            }
             for step in job.steps.iter().take(32) {
                 let _ = chain.record(
                     turn_span_id.clone(),
@@ -5153,7 +5289,14 @@ impl Session {
                     None,
                 );
             }
-            let _ = chain.record(
+            let mut call_feats = Vec::new();
+            if let Some(source) = trace_entry.reasoning_source {
+                call_feats.push(match source {
+                    trace::ReasoningSource::Provider => "reasoning_provider".into(),
+                    trace::ReasoningSource::Estimate => "reasoning_estimate".into(),
+                });
+            }
+            let _ = chain.record_with_extras(
                 turn_span_id.clone(),
                 &trace_entry.uid,
                 duration_ms,
@@ -5170,10 +5313,14 @@ impl Session {
                     cache_read: cache_tok,
                     output: out_tok,
                     context: in_tok.saturating_add(cache_tok),
-                    reasoning: None,
+                    reasoning: trace_entry.reasoning_tokens,
                     is_rollup: false,
                     usage_known: Some(usage_known),
                 }),
+                trace::SpanExtras {
+                    features_activated: call_feats,
+                    ..Default::default()
+                },
             );
             let mut end_feats = Vec::new();
             if !trace_entry.files_changed.is_empty() {
@@ -5181,6 +5328,9 @@ impl Session {
             }
             if !trace_entry.subagents.is_empty() {
                 end_feats.push("subagents_used".into());
+            }
+            if trace_entry.thoughts_omitted > 0 {
+                end_feats.push("thoughts_omitted".into());
             }
             let _ = chain.record_with_extras(
                 turn_span_id,
@@ -5202,7 +5352,7 @@ impl Session {
                     cache_read: cache_tok,
                     output: out_tok,
                     context: in_tok.saturating_add(cache_tok),
-                    reasoning: None,
+                    reasoning: trace_entry.reasoning_tokens,
                     is_rollup: true,
                     usage_known: Some(usage_known),
                 }),
@@ -5603,6 +5753,9 @@ impl Session {
                         let _ = input.send(Some(format!("{line}\n")));
                     }
                 }
+                Event::Note(id, Note::ReasoningReported { tokens, scope }) => {
+                    self.record_reasoning(id, tokens, scope);
+                }
                 Event::Note(id, note) => {
                     if let Note::Turn { thread, .. } = &note {
                         self.jobs[id - 1].task_thread = Some(thread.clone());
@@ -5618,6 +5771,8 @@ impl Session {
                     let so_far = matches!(note, Note::TokensSoFar(_));
                     match note {
                         Note::Session(_) => {}
+                        // Handled before this match, where the session watermark can move with the job.
+                        Note::ReasoningReported { .. } => {}
                         Note::Activity { node: None, text } => job.activity = text,
                         Note::Activity { node: Some(node), text } => {
                             if let Some(sub) = job.subs.iter_mut().find(|s| s.id == node) {
@@ -5641,6 +5796,12 @@ impl Session {
                             job.thought_time += thought.duration;
                             if thought.worth_a_row() {
                                 job.push(Said::Thought(thought.line()));
+                            }
+                            if job.thoughts.len() < MAX_JOB_THOUGHTS {
+                                job.thoughts.push(thought);
+                            } else {
+                                job.thoughts_omitted = job.thoughts_omitted.saturating_add(1);
+                                job.omitted_thought_tokens = job.omitted_thought_tokens.saturating_add(thought.tokens);
                             }
                         }
                         Note::Step(text) => job.push(Said::Step(text)),
@@ -8319,6 +8480,171 @@ sleep 10 & wait $!"#;
     }
 
     #[test]
+    fn subscription_turns_keep_reasoning_for_researchers() {
+        let mut s = record_session();
+        let codex = Agent::from_name("codex").unwrap();
+        let id = s
+            .new_job(
+                Kind::Agent {
+                    agent: codex,
+                    write: false,
+                },
+                "fix the parser",
+            )
+            .unwrap();
+        s.tx.send(Event::Note(id, Note::Session("thr-codex".into()))).unwrap();
+        s.tx.send(Event::Note(
+            id,
+            Note::Thought(parse::Thought {
+                duration: Duration::from_millis(800),
+                tokens: 0,
+                summary: String::new(),
+            }),
+        ))
+        .unwrap();
+        s.tx.send(Event::Note(
+            id,
+            Note::Thought(parse::Thought {
+                duration: Duration::from_secs(12),
+                tokens: 0,
+                summary: "Reading the parser → Planning the fix".into(),
+            }),
+        ))
+        .unwrap();
+        s.tx.send(Event::Note(
+            id,
+            Note::ReasoningReported {
+                tokens: 40,
+                scope: parse::ReasoningScope::ThreadTotal,
+            },
+        ))
+        .unwrap();
+        s.tx.send(Event::Note(
+            id,
+            Note::ReasoningReported {
+                tokens: 90,
+                scope: parse::ReasoningScope::ThreadTotal,
+            },
+        ))
+        .unwrap();
+        s.pump();
+        assert_eq!(s.jobs[id - 1].reported_reasoning, Some(90));
+        assert_eq!(s.jobs[id - 1].thoughts.len(), 2, "a short stretch with no text is kept");
+        let rows = s.jobs[id - 1]
+            .fresh
+            .iter()
+            .filter(|said| matches!(said, Said::Thought(_)))
+            .count();
+        assert_eq!(rows, 1, "a short stretch with no text still skips the transcript");
+
+        s.jobs[id - 1].status = Status::Done;
+        s.jobs[id - 1].model = Some("gpt-5.5".into());
+        s.record_turn_trace(id);
+        let turn = s.trace.turns.last().unwrap();
+        assert_eq!(turn.reasoning_tokens, Some(90));
+        assert_eq!(turn.reasoning_source, Some(trace::ReasoningSource::Provider));
+        assert_eq!(turn.thoughts[1].summary, "Reading the parser → Planning the fix");
+        assert_eq!(turn.thoughts[0].tokens, None);
+        assert!(turn.thoughts[0].duration_ms >= 800 && turn.thoughts[0].duration_ms < 900);
+
+        let (audit, _) = trace::TraceChain::audit(&s.dir);
+        assert!(audit.chain_intact, "{audit:?}");
+        assert_eq!(audit.thoughts, 2);
+        assert_eq!(audit.total_reasoning_tokens, 90);
+        assert_eq!(audit.feature_activations.get("reasoning_provider"), Some(&1));
+        assert_eq!(audit.feature_activations.get("no_reasoning_text"), Some(&1));
+        let view = s.trace_report(&[codex]);
+        assert!(view.contains("2 thoughts"), "{view}");
+        assert!(view.contains("~90 reasoning"), "{view}");
+
+        // a later turn on the same thread counts only the increase
+        let id2 = s
+            .new_job(
+                Kind::Agent {
+                    agent: codex,
+                    write: false,
+                },
+                "again",
+            )
+            .unwrap();
+        s.tx.send(Event::Note(
+            id2,
+            Note::ReasoningReported {
+                tokens: 90,
+                scope: parse::ReasoningScope::ThreadTotal,
+            },
+        ))
+        .unwrap();
+        s.tx.send(Event::Note(
+            id2,
+            Note::ReasoningReported {
+                tokens: 110,
+                scope: parse::ReasoningScope::ThreadTotal,
+            },
+        ))
+        .unwrap();
+        s.pump();
+        assert_eq!(s.jobs[id2 - 1].reported_reasoning, Some(20));
+
+        // agy: per-call counts yield to the turn total, and a later call does not add to it
+        let agy = Agent::from_name("agy").unwrap();
+        let id3 = s
+            .new_job(
+                Kind::Agent {
+                    agent: agy,
+                    write: false,
+                },
+                "agy",
+            )
+            .unwrap();
+        for (tokens, scope) in [
+            (10, parse::ReasoningScope::Call),
+            (15, parse::ReasoningScope::Call),
+            (30, parse::ReasoningScope::Turn),
+            (5, parse::ReasoningScope::Call),
+        ] {
+            s.tx.send(Event::Note(id3, Note::ReasoningReported { tokens, scope }))
+                .unwrap();
+        }
+        s.pump();
+        assert_eq!(s.jobs[id3 - 1].reported_reasoning, Some(30));
+
+        // Claude's print stream often has no text. The estimate is kept and labeled as an estimate.
+        let claude = Agent::from_name("claude").unwrap();
+        let id4 = s
+            .new_job(
+                Kind::Agent {
+                    agent: claude,
+                    write: false,
+                },
+                "claude",
+            )
+            .unwrap();
+        s.tx.send(Event::Note(
+            id4,
+            Note::Thought(parse::Thought {
+                duration: Duration::from_secs(12),
+                tokens: 1300,
+                summary: String::new(),
+            }),
+        ))
+        .unwrap();
+        s.pump();
+        s.jobs[id4 - 1].status = Status::Done;
+        s.record_turn_trace(id4);
+        let turn = s.trace.turns.iter().find(|t| t.shell_id == id4).unwrap();
+        assert_eq!(turn.reasoning_tokens, Some(1300));
+        assert_eq!(turn.reasoning_source, Some(trace::ReasoningSource::Estimate));
+        assert!(turn.thoughts[0].summary.is_empty());
+        let (audit, _) = trace::TraceChain::audit(&s.dir);
+        assert!(audit.chain_intact, "{audit:?}");
+        assert_eq!(audit.total_reasoning_tokens, 90 + 1300);
+        assert_eq!(audit.thoughts, 3);
+        assert_eq!(audit.feature_activations.get("reasoning_estimate"), Some(&1));
+        assert_eq!(audit.feature_activations.get("no_reasoning_text"), Some(&2));
+    }
+
+    #[test]
     fn the_trace_view_survives_a_one_span_chain_with_a_non_ascii_hash() {
         let s = record_session();
         let claude = Agent::from_name("claude").unwrap();
@@ -10444,6 +10770,10 @@ sleep 10 & wait $!"#;
                         compacted_by_provider: false,
                         unknown_events: 0,
                         first_unknown_event: None,
+                        thoughts: Vec::new(),
+                        thoughts_omitted: 0,
+                        reasoning_tokens: None,
+                        reasoning_source: None,
                     },
                     &sdir,
                 )
