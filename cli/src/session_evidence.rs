@@ -87,6 +87,7 @@ pub struct SessionEvidenceStore {
     root: PathBuf,
     blobs_dir: PathBuf,
     index_path: PathBuf,
+    lock_dir: Option<PathBuf>,
 }
 
 impl SessionEvidenceStore {
@@ -99,6 +100,22 @@ impl SessionEvidenceStore {
             root,
             blobs_dir,
             index_path,
+            lock_dir: None,
+        }
+    }
+
+    /// Task-scoped evidence rooted at `<task_dir>/blackboard/evidence/`, with ingest serialized by `blackboard.lock`.
+    pub fn open_task(task_dir: &Path) -> Self {
+        let session_dir = task_dir.join("blackboard");
+        let root = session_dir.join("evidence");
+        let blobs_dir = root.join("blobs");
+        let index_path = root.join("index.jsonl");
+        Self {
+            session_dir,
+            root,
+            blobs_dir,
+            index_path,
+            lock_dir: Some(task_dir.to_path_buf()),
         }
     }
 
@@ -126,6 +143,13 @@ impl SessionEvidenceStore {
 
     /// Persists `content` verbatim (deduplicated by SHA-256) and returns its `EvidenceEntry`.
     pub fn ingest(&self, kind: &str, source: &str, content: &str) -> io::Result<EvidenceEntry> {
+        let _guard = match &self.lock_dir {
+            Some(dir) => {
+                fs::create_dir_all(dir)?;
+                Some(crate::blackboard_lock::acquire_blackboard_lock(dir)?)
+            }
+            None => None,
+        };
         fs::create_dir_all(&self.blobs_dir)?;
         let id = Self::content_id(content);
         let bare = id.strip_prefix("ev:").unwrap_or(&id);
