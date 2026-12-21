@@ -80,7 +80,7 @@ impl Orchestrator {
     pub fn open(repo: &Path, task_dir: &Path) -> Result<Self, String> {
         let worktrees = WorktreeManager::new(repo, task_dir)?;
         Ok(Self {
-            repo: repo.canonicalize().map_err(|e| format!("{}: {e}", repo.display()))?,
+            repo: git_fs_path(&repo.canonicalize().map_err(|e| format!("{}: {e}", repo.display()))?),
             task_dir: worktrees.task_dir().to_path_buf(),
             worktrees,
         })
@@ -409,14 +409,22 @@ fn worker_diff(worktree: &Path, base: &str, changed: &[String]) -> Result<String
     Ok(full)
 }
 
+fn git_fs_path(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(text) => PathBuf::from(crate::snapshot::git_path_text(text).as_ref()),
+        None => path.to_path_buf(),
+    }
+}
+
 fn git_z(repo: &Path, args: &[&str]) -> Result<Vec<String>, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["-c", "commit.gpgsign=false"])
-        .args(args)
-        .output()
-        .map_err(|e| format!("git: {e}"))?;
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(git_fs_path(repo))
+        .args(["-c", "commit.gpgsign=false"]);
+    for arg in args {
+        cmd.arg(&*crate::snapshot::git_path_text(arg));
+    }
+    let out = cmd.output().map_err(|e| format!("git: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "git {}: {}",
@@ -433,13 +441,14 @@ fn git_z(repo: &Path, args: &[&str]) -> Result<Vec<String>, String> {
 }
 
 fn git_stdout(repo: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["-c", "commit.gpgsign=false"])
-        .args(args)
-        .output()
-        .map_err(|e| format!("git: {e}"))?;
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(git_fs_path(repo))
+        .args(["-c", "commit.gpgsign=false"]);
+    for arg in args {
+        cmd.arg(&*crate::snapshot::git_path_text(arg));
+    }
+    let out = cmd.output().map_err(|e| format!("git: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "git {}: {}",

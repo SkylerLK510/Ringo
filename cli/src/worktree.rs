@@ -34,7 +34,7 @@ pub struct WorktreeManager {
 
 impl WorktreeManager {
     pub fn new(repo: &Path, task_dir: &Path) -> Result<Self, String> {
-        let repo = repo.canonicalize().map_err(|e| format!("{}: {e}", repo.display()))?;
+        let repo = git_fs_path(&repo.canonicalize().map_err(|e| format!("{}: {e}", repo.display()))?);
         for path in [
             task_dir.to_path_buf(),
             task_dir.join("htn"),
@@ -45,9 +45,11 @@ impl WorktreeManager {
             }
             fs::create_dir_all(path).map_err(|e| e.to_string())?;
         }
-        let task_dir = task_dir
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", task_dir.display()))?;
+        let task_dir = git_fs_path(
+            &task_dir
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", task_dir.display()))?,
+        );
         Ok(Self { repo, task_dir })
     }
 
@@ -268,10 +270,13 @@ impl WorktreeManager {
         if record.path != self.node_path(&record.node_id)?
             || record.path.is_symlink()
             || !record.path.join(".git").is_file()
-            || git_stdout(
+            || git_fs_path(Path::new(&git_stdout(
                 &record.path,
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )? != git_stdout(&self.repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+            )?)) != git_fs_path(Path::new(&git_stdout(
+                &self.repo,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?))
         {
             return Err("worker outside registered repository".into());
         }
@@ -331,12 +336,22 @@ fn git_stdout(repo: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
+fn git_fs_path(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(text) => PathBuf::from(crate::snapshot::git_path_text(text).as_ref()),
+        None => path.to_path_buf(),
+    }
+}
+
 fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["-c", "commit.gpgsign=false"])
-        .args(args)
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(git_fs_path(repo))
+        .args(["-c", "commit.gpgsign=false"]);
+    for arg in args {
+        cmd.arg(&*crate::snapshot::git_path_text(arg));
+    }
+    let out = cmd
         .env("GIT_AUTHOR_NAME", "ringo")
         .env("GIT_AUTHOR_EMAIL", "ringo@example.invalid")
         .env("GIT_COMMITTER_NAME", "ringo")
