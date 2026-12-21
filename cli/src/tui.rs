@@ -1557,8 +1557,16 @@ fn is_waiting(activity: &str) -> bool {
     match activity {
         "" | "starting" | "thinking" | "continuing after tools" | "pendingInit" | "running" => true,
         _ => activity.strip_prefix("thinking · ~").is_some_and(|rest| {
-            rest.strip_suffix(" tokens")
-                .is_some_and(|n| !n.is_empty() && !n.contains(" · "))
+            // Match only counts produced by fmt_tokens. A headline can also end in "tokens".
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            rest.strip_suffix(" tokens").is_some_and(|count| {
+                let Some((whole, fraction)) = count.split_once('.') else {
+                    return digits(count);
+                };
+                digits(whole)
+                    && (fraction.strip_suffix('k').is_some_and(|s| s.len() == 1 && digits(s))
+                        || fraction.strip_suffix('M').is_some_and(|s| s.len() == 2 && digits(s)))
+            })
         }),
     }
 }
@@ -7064,10 +7072,12 @@ mod tests {
             "running",
             "thinking · ~120 tokens",
             "thinking · ~1.2k tokens",
+            "thinking · ~2.34M tokens",
         ] {
             assert!(is_waiting(waiting), "{waiting:?} only says the agent is busy");
         }
         for real in [
+            "thinking · ~estimate remaining tokens",
             "thinking · Planning the parser change",
             "thinking · Planning the parser change · ~120 tokens",
             "compacting the conversation",
