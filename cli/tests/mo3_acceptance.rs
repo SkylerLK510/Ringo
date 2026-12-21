@@ -810,6 +810,11 @@ fn load_preserves_complete_unterminated_event_and_append_separates_it() {
     let bytes = serde_json::to_vec(&event).unwrap();
     fs::write(&path, &bytes).unwrap();
     let mut ledger = StateLedger::load(&root);
+    assert_eq!(ledger.event_count_on_disk(), 1);
+    {
+        let (_guard, snapshot) = StateLedger::load_locked(&root).unwrap();
+        assert_eq!(snapshot.event_count_on_disk(), 1);
+    }
     assert_eq!(fs::read(&path).unwrap(), bytes);
     ledger.append_event(event).unwrap();
     assert_eq!(ledger.event_count_on_disk(), 2);
