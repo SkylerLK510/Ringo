@@ -1427,6 +1427,159 @@ impl Live {
 /// The running mark: a braille spinner, one frame per SPIN_MS while anything runs (the only redraws then).
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPIN_MS: u128 = 120;
+/// What a running job's row says while its agent has nothing more specific to report ("starting", "thinking"): a
+/// little fun while the user waits. Real activity (a tool call, an edit, streamed text) always shows as it is.
+/// Grouped by flavor only for whoever adds more; the pick is random across all of them. Keep them clearly playful:
+/// nothing about bugs, errors, crashes, retries or things going wrong, which could read as a real problem.
+const GOOFY: &[&str] = &[
+    // the machine room
+    "herding electrons",
+    "reticulating splines",
+    "rearranging the bits",
+    "warming up the flux capacitor",
+    "recalibrating the doohickey",
+    "oiling the gears",
+    "dusting off the vacuum tubes",
+    "spinning the hamster wheel",
+    "convincing the ones to sit next to the zeros",
+    "polishing the pixels",
+    // animals
+    "asking the cat for a second opinion",
+    "feeding the hamsters",
+    "chasing a laser pointer",
+    "teaching the parrot a new word",
+    "counting sheep, then sorting them",
+    "waking the sleepy sloth",
+    "consulting the owl",
+    "letting the dog out",
+    "giving the goldfish a pep talk",
+    "brushing the llama",
+    // kitchen
+    "brewing more coffee",
+    "letting the ideas simmer",
+    "kneading the dough",
+    "seasoning to taste",
+    "preheating the oven",
+    "taste-testing the soup",
+    "flipping pancakes",
+    "waiting for the toast to pop",
+    "frosting the cupcakes",
+    "slicing the pizza evenly",
+    // mystic
+    "pondering the orb",
+    "shaking the magic 8-ball",
+    "reading the tea leaves",
+    "consulting the ancient scrolls",
+    "aligning the chakras",
+    "asking the stars",
+    "drawing a tarot card",
+    "rolling a d20",
+    // grand schemes
+    "hatching a plan",
+    "drawing the treasure map",
+    "assembling the team",
+    "charting a course",
+    "packing a snack for the journey",
+    "putting on the thinking cap",
+    "loading the trebuchet",
+    "unfolding the big map",
+    // great outdoors
+    "chasing butterflies",
+    "skipping stones",
+    "watching the clouds go by",
+    "building a sandcastle",
+    "planting a tiny tree",
+    "following the rainbow",
+    "picking wildflowers",
+    "roasting marshmallows",
+    // music and art
+    "humming the elevator music",
+    "practicing a drum solo",
+    "tuning the ukulele",
+    "warming up the kazoo",
+    "mixing the perfect color",
+    "sketching a masterpiece",
+    "rehearsing the big finale",
+    "conducting the orchestra",
+    // just vibes
+    "doing a little dance",
+    "tuning the vibes",
+    "staring thoughtfully into the distance",
+    "stretching first",
+    "doodling in the margins",
+    "fluffing the pillows",
+    "sharpening pencils",
+    "spinning in the office chair",
+    "watering the plants",
+    "high-fiving the team",
+    "putting on some comfy socks",
+];
+/// How long each goofy phrase stays before the next one.
+const GOOFY_MS: u128 = 3_500;
+
+/// This run's random seed for the goofy phrases (fresh each time Ringo starts), so no two sessions say the same
+/// things in the same order.
+fn goofy_seed() -> u64 {
+    use std::hash::BuildHasher;
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| std::collections::hash_map::RandomState::new().hash_one(std::process::id()))
+}
+
+/// A well-mixed 64-bit hash (splitmix64's finalizer): neighboring keys and steps land far apart.
+fn mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// The phrase for a row `key` at `step`: random, yet stable for the whole step (no flicker between redraws), and
+/// never the same as the step before it.
+fn goofy_pick(seed: u64, key: u64, step: u64) -> &'static str {
+    let at = |step: u64| (mix(seed ^ mix(key ^ mix(step))) % GOOFY.len() as u64) as usize;
+    let mut i = at(step);
+    // Even steps are fixed anchors. An odd step avoids both neighbors, so correcting a
+    // collision cannot introduce a repeat on the next redraw. At most two slots are excluded.
+    if step % 2 == 1 {
+        let neighbors = [at(step - 1), at(step.wrapping_add(1))];
+        while neighbors.contains(&i) {
+            i = (i + 1) % GOOFY.len();
+        }
+    }
+    GOOFY[i]
+}
+
+/// Whether an activity only says the agent is busy, with nothing specific in it, for any connected agent: Ringo's own
+/// "starting"; Claude's and Codex's "thinking" (bare, or with only a token count: a reasoning headline is real
+/// news and stays); the local model's "thinking" and "continuing after tools"; a Codex subagent's "pendingInit" or
+/// "running". Gemini (agy) reports only tool calls and writing, so it waits at "starting".
+fn is_waiting(activity: &str) -> bool {
+    match activity {
+        "" | "starting" | "thinking" | "continuing after tools" | "pendingInit" | "running" => true,
+        _ => activity.strip_prefix("thinking · ~").is_some_and(|rest| {
+            // Match only counts produced by fmt_tokens. A headline can also end in "tokens".
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            rest.strip_suffix(" tokens").is_some_and(|count| {
+                let Some((whole, fraction)) = count.split_once('.') else {
+                    return digits(count);
+                };
+                digits(whole)
+                    && (fraction.strip_suffix('k').is_some_and(|s| s.len() == 1 && digits(s))
+                        || fraction.strip_suffix('M').is_some_and(|s| s.len() == 2 && digits(s)))
+            })
+        }),
+    }
+}
+
+/// The row text for an activity: a random goofy phrase in place of one that only says the agent is busy (see
+/// is_waiting), a new one every GOOFY_MS. `key` tells rows apart, so each job has its own sequence.
+fn goofy_activity(activity: &str, key: u64, age: Duration) -> std::borrow::Cow<'_, str> {
+    if !is_waiting(activity) {
+        return activity.into();
+    }
+    let step = (age.as_millis() / GOOFY_MS) as u64;
+    format!("{}…", goofy_pick(goofy_seed(), key, step)).into()
+}
 /// An Enter this soon after the key before it came with it, as a paste's keys do in a terminal without bracketed
 /// paste (a person's keystrokes are tens of milliseconds apart): it starts a new line instead of sending.
 const BURST: Duration = Duration::from_millis(15);
@@ -5478,7 +5631,10 @@ impl App {
                     short(&format!("⚠ same files as {}", overlaps.join("; ")), room / 2)
                 )
             };
-            let detail = short(&job.activity, room.saturating_sub(warning.chars().count()));
+            let detail = short(
+                &goofy_activity(&job.activity, job.id as u64, job.age()),
+                room.saturating_sub(warning.chars().count()),
+            );
             lines.push(Line::from(vec![
                 Span::styled(head, t.running),
                 Span::styled(id, t.dim),
@@ -5497,11 +5653,8 @@ impl App {
                 }
             }
             for sub in job.subs.iter().filter(|s| s.ended.is_none()) {
-                let text = if sub.activity.is_empty() {
-                    sub.label.clone()
-                } else {
-                    format!("{}: {}", sub.label, sub.activity)
-                };
+                let key = mix(job.id as u64) ^ sub.id.bytes().fold(0, |h, b| mix(h ^ b as u64));
+                let text = format!("{}: {}", sub.label, goofy_activity(&sub.activity, key, job.age()));
                 lines.push(Line::from(vec![
                     Span::styled("     └ ", t.dim),
                     Span::styled(format!("{} ", self.spinner()), t.running),
@@ -5766,7 +5919,10 @@ impl App {
                 out.push(Line::styled(fit(&format!("thread {thread}")), t.dim));
             }
             if job.running() {
-                out.push(Line::styled(fit(&job.activity), t.dim));
+                out.push(Line::styled(
+                    fit(&goofy_activity(&job.activity, job.id as u64, job.age())),
+                    t.dim,
+                ));
                 for sub in job.subs.iter().filter(|s| s.ended.is_none()) {
                     out.push(Line::styled(fit(&format!("└ {}", sub.label)), t.dim));
                 }
@@ -6897,6 +7053,82 @@ mod tests {
     use super::commands::COMMANDS;
     use super::*;
     use ringo_cli::task::{ArtifactRef, DecisionStatus};
+
+    #[test]
+    fn waiting_rows_get_goofy_but_real_activity_stays() {
+        let zero = Duration::ZERO;
+        for bland in ["", "starting", "thinking"] {
+            let text = goofy_activity(bland, 1, zero);
+            assert!(
+                text.ends_with('…') && GOOFY.iter().any(|g| text.starts_with(g)),
+                "{bland:?} -> {text}"
+            );
+        }
+        assert_eq!(goofy_activity("Read a.rs · 2 lines", 1, zero), "Read a.rs · 2 lines");
+        // every connected agent's busy-only states, and only those
+        for waiting in [
+            "continuing after tools",
+            "pendingInit",
+            "running",
+            "thinking · ~120 tokens",
+            "thinking · ~1.2k tokens",
+            "thinking · ~2.34M tokens",
+        ] {
+            assert!(is_waiting(waiting), "{waiting:?} only says the agent is busy");
+        }
+        for real in [
+            "thinking · ~estimate remaining tokens",
+            "thinking · Planning the parser change",
+            "thinking · Planning the parser change · ~120 tokens",
+            "compacting the conversation",
+            "waiting for you: Bash(rm -rf build)",
+            "$ cargo test",
+            "editing src/tui.rs",
+            "review: calling codex",
+        ] {
+            assert!(!is_waiting(real), "{real:?} is real news and must show");
+            assert_eq!(goofy_activity(real, 1, zero), real);
+        }
+        assert_eq!(goofy_activity("writing", 1, zero), "writing");
+        let at = Duration::from_millis(GOOFY_MS as u64 * 3 + 10);
+        assert_eq!(
+            goofy_activity("thinking", 1, at),
+            goofy_activity("thinking", 1, at + Duration::from_millis(3400)),
+            "stable within a step"
+        );
+    }
+
+    #[test]
+    fn goofy_phrases_are_random_and_varied() {
+        assert!(GOOFY.len() >= 60, "plenty to choose from");
+        let unique: std::collections::HashSet<_> = GOOFY.iter().collect();
+        assert_eq!(unique.len(), GOOFY.len(), "no duplicate phrases");
+        // The old collision correction repeated the adjusted phrase on the next step.
+        assert_ne!(goofy_pick(1, 1, 1879), goofy_pick(1, 1, 1880));
+        for seed in [1u64, 42, 0xDEAD_BEEF] {
+            let run: Vec<_> = (0..4096).map(|step| goofy_pick(seed, 1, step)).collect();
+            assert!(
+                run.windows(2).all(|w| w[0] != w[1]),
+                "never the same phrase twice in a row"
+            );
+            let seen: std::collections::HashSet<_> = run.iter().collect();
+            assert!(
+                seen.len() * 2 > GOOFY.len(),
+                "a long wait sees most phrases: {} of {}",
+                seen.len(),
+                GOOFY.len()
+            );
+            let ordered = (0..20).all(|s| {
+                let i = |s| GOOFY.iter().position(|g| *g == goofy_pick(seed, 1, s)).unwrap();
+                (i(s) + 1) % GOOFY.len() == i(s + 1)
+            });
+            assert!(!ordered, "not just walking the list in order");
+        }
+        let firsts: std::collections::HashSet<_> = (0..20u64).map(|seed| goofy_pick(seed, 1, 0)).collect();
+        assert!(firsts.len() > 8, "different runs open with different phrases");
+        let jobs: std::collections::HashSet<_> = (1..=10u64).map(|job| goofy_pick(7, job, 0)).collect();
+        assert!(jobs.len() > 5, "jobs side by side say different things");
+    }
 
     #[test]
     fn clip_takes_only_ascii_and_wsl_adds_windows_clip() {
