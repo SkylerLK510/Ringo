@@ -45,6 +45,7 @@ Start with a task you want to do. The references and research notes can wait unt
 | [Idle efficiency](architecture/IDLE-EFFICIENCY.md) | CLI idle invariants, the idle benchmark script, and power budgets for a future GUI |
 | [Task engine plan](architecture/RINGO-TASK-ENGINE-PLAN.md) | Phased plan for persistent tasks, cross-agent handoff and evidence-backed completion |
 | [Task checks handoff](architecture/OPENCODE-TASK-VERIFICATION-HANDOFF.md) | Implementation brief for durable checks and reviews within a task |
+| [Provider system prompts](architecture/PROVIDER-SYSTEM-PROMPTS.md) | Design proposal, tradeoffs, and evaluation gate for Ringo-owned per-provider shell prompts |
 
 ## Evaluation and improvement
 
