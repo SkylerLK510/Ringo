@@ -92,8 +92,8 @@ ported Rust pipeline modules produce the same bytes and exit behavior as their P
 
 ```mermaid
 flowchart LR
-    U["Terminal user"] --> TUI["ringo shell (cli/)"]
-    TUI --> S["Session conductor & git worktrees"]
+    U["Terminal user"] --> TUI["Terminal UI (run ringo without arguments)"]
+    TUI --> S["Session conductor"]
     S --> A["Official CLIs (claude, codex, agy)"]
     S --> L["Local worker (local_worker/ & local_agent.rs)"]
     S --> C["ringo check (checks + cross-vendor review)"]
@@ -102,9 +102,14 @@ flowchart LR
     S --> E["Evidence, usage & state ledgers"]
 ```
 
-- **Isolated worktrees:** agent edits stay in private git worktrees until you apply them.
-- **Deterministic verdicts:** `ringo check` runs project checks and a separate-vendor review, then decides the receipt verdict in code.
-- **Release contract:** `ringo.py`, `src/`, `prompts/`, `plans/`, `local_worker/` and `cli/Cargo.toml` remain at the repository root because installed binaries verify that layout on update.
+- **Where edits happen** — Ordinary shell turns can edit your working folder directly.
+  In a Git project, use [`@claude! TASK`](docs/guides/USER-GUIDE.md#compare-agents) to work
+  in a private worktree. Review the changes with `/diff ID` and bring them into your folder
+  with `/apply ID`.
+- **Deterministic verdicts** — `ringo check` runs project checks and a separate-vendor review, then decides the receipt verdict in code.
+- **Release layout** — Prebuilt releases bundle `ringo.py`, `src/`, `prompts/`, `plans/`,
+  `local_worker/` and `scripts/bench_latency.py` alongside the binary. Source builds use
+  `cli/Cargo.toml`.
 
 Browse module maps for [`cli/`](cli/README.md), [`src/`](src/README.md), [`scripts/`](scripts/README.md),
 and the [architecture notes](docs/README.md#architecture-and-design).
