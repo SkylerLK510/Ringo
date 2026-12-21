@@ -1538,14 +1538,19 @@ fn mix(mut x: u64) -> u64 {
 fn goofy_pick(seed: u64, key: u64, step: u64) -> &'static str {
     let at = |step: u64| (mix(seed ^ mix(key ^ mix(step))) % GOOFY.len() as u64) as usize;
     let mut i = at(step);
-    if step > 0 && i == at(step - 1) {
-        i = (i + 1 + (mix(step) % (GOOFY.len() as u64 - 1)) as usize) % GOOFY.len();
+    // Even steps are fixed anchors. An odd step avoids both neighbors, so correcting a
+    // collision cannot introduce a repeat on the next redraw. At most two slots are excluded.
+    if step % 2 == 1 {
+        let neighbors = [at(step - 1), at(step.wrapping_add(1))];
+        while neighbors.contains(&i) {
+            i = (i + 1) % GOOFY.len();
+        }
     }
     GOOFY[i]
 }
 
 /// The row text for an activity: a random goofy phrase in place of a bare "starting" or "thinking", a new one every
-/// GOOFY_MS. `key` tells rows apart, so jobs side by side say different things.
+/// GOOFY_MS. `key` tells rows apart, so each job has its own sequence.
 fn goofy_activity(activity: &str, key: u64, age: Duration) -> std::borrow::Cow<'_, str> {
     if !matches!(activity, "" | "starting" | "thinking") {
         return activity.into();
@@ -5626,19 +5631,8 @@ impl App {
                 }
             }
             for sub in job.subs.iter().filter(|s| s.ended.is_none()) {
-                let text = if matches!(sub.activity.as_str(), "" | "starting" | "thinking") {
-                    format!(
-                        "{}: {}",
-                        sub.label,
-                        goofy_activity(
-                            &sub.activity,
-                            mix(job.id as u64) ^ sub.label.bytes().fold(0, |h, b| mix(h ^ b as u64)),
-                            job.age()
-                        )
-                    )
-                } else {
-                    format!("{}: {}", sub.label, sub.activity)
-                };
+                let key = mix(job.id as u64) ^ sub.id.bytes().fold(0, |h, b| mix(h ^ b as u64));
+                let text = format!("{}: {}", sub.label, goofy_activity(&sub.activity, key, job.age()));
                 lines.push(Line::from(vec![
                     Span::styled("     └ ", t.dim),
                     Span::styled(format!("{} ", self.spinner()), t.running),
@@ -7050,7 +7044,7 @@ mod tests {
         let at = Duration::from_millis(GOOFY_MS as u64 * 3 + 10);
         assert_eq!(
             goofy_activity("thinking", 1, at),
-            goofy_activity("thinking", 1, at),
+            goofy_activity("thinking", 1, at + Duration::from_millis(3400)),
             "stable within a step"
         );
     }
@@ -7060,8 +7054,10 @@ mod tests {
         assert!(GOOFY.len() >= 60, "plenty to choose from");
         let unique: std::collections::HashSet<_> = GOOFY.iter().collect();
         assert_eq!(unique.len(), GOOFY.len(), "no duplicate phrases");
+        // The old collision correction repeated the adjusted phrase on the next step.
+        assert_ne!(goofy_pick(1, 1, 1879), goofy_pick(1, 1, 1880));
         for seed in [1u64, 42, 0xDEAD_BEEF] {
-            let run: Vec<_> = (0..200).map(|step| goofy_pick(seed, 1, step)).collect();
+            let run: Vec<_> = (0..4096).map(|step| goofy_pick(seed, 1, step)).collect();
             assert!(
                 run.windows(2).all(|w| w[0] != w[1]),
                 "never the same phrase twice in a row"
