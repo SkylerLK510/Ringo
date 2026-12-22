@@ -92,6 +92,13 @@ Include naturally occurring failed repairs where available. Report synthetic
 faults separately. Keep both the reference behavior and hidden checks outside
 every agent's environment.
 
+For every arm, the public contract includes the same frozen base API.
+For the residual-influence assay, preselect issues with two faulty variants
+that give distinct, opposing wrong answers on a common focal case. Record
+the two predictions before running scouts. Keep the second variant out of
+the primary comparison. Report the eligible count and exclusion reasons.
+If no issue qualifies, leave residual influence unmeasured.
+
 Build a finite pool of valid cases per issue before exposing any candidate.
 Use an independent curator and deterministic boundary generation. Record where
 the pool misses a known defect. Give the scout a fixed number of choices from
@@ -135,6 +142,33 @@ is evidence of transmission through the surrounding choices. A generic loss
 could just be distraction. Include random equal-size batches to check this.
 If there is no shift, prefer the simpler channel. This assay covers batch
 context, not every way that input choice could disclose information.
+
+### Two checks before spending a live turn
+
+**Make Neutral reproducible.** For an integer interval with inclusive bounds
+`lo` and `hi`, propose `lo`, `hi`, `lo + 1`, `hi - 1`, zero and the floor
+midpoint, in that order. Discard invalid values and duplicates. For multiple
+fields, vary one at a time from a contract-valid default, cycling fields in
+schema order. Intersect with the frozen pool and fill remaining slots from
+the unused pool in a seeded permutation fixed before seeing the patch. Give
+every arm the same number of distinct cases. If the pool is too small,
+flag the issue before assignment. Report how often the fallback supplied
+a case. A large fraction would make this mostly a random baseline.
+
+For example, a range of 0 through 10 with four slots and a complete pool
+yields 0, 10, 1 and 9. A candidate that fails only at 5 escapes this sampler.
+Keep that fixture alongside one that fails at 10 to check that the targeting
+metric distinguishes a missed opportunity from a wrong prediction.
+
+**Test the channel with a fixed selection.** Replay the same case IDs twice
+with distinct synthetic markers in the private rationale and patch metadata.
+Capture the outgoing request and enumerate readable artifacts in a fake
+client before prediction. Compare the views under the public schedule in
+the [workflow proposal](LANGUAGE-AND-VERIFICATION.md). Fail the fixture if
+either marker appears or the views differ. As a positive control, deliberately
+attach the rationale in a disposable fixture and require detection. Repeat
+after a retry and after session reuse. A clean capture only covers the
+observed host paths. It cannot establish provider-side isolation.
 
 ### 2. Decide whether to expand
 
@@ -203,7 +237,7 @@ failed replications and cheaper explanations are especially useful.
 
 | Open question | Useful contribution |
 | --- | --- |
-| Has this exact channel been tested? | Search assertion synthesis, differential testing and patch overfitting for a patch-aware input generator paired with a blind expectation writer. Check the full Independent Oracle Receipt and Nexus papers. |
+| Has this exact channel been tested? | Search assertion synthesis, differential testing and patch overfitting for a patch-aware input generator paired with a blind expectation writer. Check the full Independent Oracle Receipt paper. |
 | Can we beat the design without a second model? | Specify a deterministic boundary sampler or property-based baseline with the same input budget. |
 | Is the proposed isolation real? | Design a harmless synthetic marker test for unintended context carryover across clients. |
 | Which issues qualify? | Propose public task selection criteria and a reproducible pool generator. Keep hidden answers out of contributions. |
