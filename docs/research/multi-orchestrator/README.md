@@ -11,6 +11,8 @@ Start with the [current acceptance criteria](MO3-IMPLEMENTATION-SPEC-V2.md). [PR
 
 [What should one coding agent tell another?](INFORMATION-FLOW.md) explores a separate research question about which evidence to share during verification. Contributions and counterexamples are welcome.
 
+[Can a workflow compiler protect an independent review?](LANGUAGE-AND-VERIFICATION.md) compares Rust, OCaml, OxCaml and Rattle for the current harness and a standalone experiment.
+
 Design history in reading order follows.
 
 1. [MULTI-ORCHESTRATOR-ARCHITECTURE.md](MULTI-ORCHESTRATOR-ARCHITECTURE.md) — First design (MO-2): two-tier checked multi-orchestrator with a deterministic root control plane.
