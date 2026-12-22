@@ -6749,3 +6749,232 @@ fn refused_fresh_handoff_rolls_back_compaction_counters() {
         s.context_saved
     );
 }
+
+#[test]
+fn peer_handoff_waits_for_busy_recipient_checks_login_and_never_recurses() {
+    let r = repo("peer-transfer");
+    let (from, to) = (agent("claude"), agent("codex"));
+    let script = codex_script(
+        r#"while [ -f "$0.busy" ]; do sleep 0.02; done
+case "$thread" in *workspace-write*) echo continued > continuation.txt ;; esac"#,
+        &codex_done("finished", (1, 0, 1)),
+    )
+    .replacen(
+        "#!/bin/sh",
+        r#"#!/bin/sh
+if [ "$1" = login ]; then
+  [ -f "$0.off" ] && exit 1
+  echo 'Logged in using ChatGPT'
+  exit 0
+fi"#,
+        1,
+    );
+    let codex = fake(&root(), "codex-transfer", &script);
+    let claude = fake(
+        &root(),
+        "claude-transfer",
+        &CLAUDE_ASKS_AGENTS
+            .replace("ask_agent", "handoff_agent")
+            .replace("\"question\"", "\"brief\""),
+    );
+    let mut s = session(&r, to, &codex);
+    s.programs.insert(from, claude.clone());
+    s.asker = env!("CARGO_BIN_EXE_ringo").into();
+    s.peers = vec![from, to];
+    let busy = format!("{}.busy", codex.display());
+    fs::write(&busy, "").unwrap();
+    fs::write(
+        format!("{}.asks", claude.display()),
+        "codex|verify the parser\ncodex|duplicate\n",
+    )
+    .unwrap();
+    let running = s.launch_agent(to, false, "initial work").unwrap();
+    let send = |s: &mut Session| {
+        let source = s.launch_agent(from, false, "handoff to codex").unwrap();
+        assert_eq!(wait(s, source), Status::Done);
+        assert!(
+            s.job(source).unwrap().reply().contains("already queued"),
+            "{}",
+            s.job(source).unwrap().reply()
+        );
+        assert!(s.has_transfers());
+        source
+    };
+    let source = send(&mut s);
+    assert!(s.dispatch_transfer(&[from, to]).is_none());
+    assert_eq!(s.jobs.len(), 2);
+    fs::remove_file(busy).unwrap();
+    assert_eq!(wait(&mut s, running), Status::Done);
+    let dispatch = |s: &mut Session| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(note) = s.dispatch_transfer(&[from, to]) {
+                break note;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    fs::remove_file(r.join("continuation.txt")).unwrap();
+    let note = dispatch(&mut s);
+    assert!(note.contains("started #3"), "{note}");
+    assert_eq!(wait(&mut s, 3), Status::Done);
+    assert_eq!(s.jobs.len(), 3);
+    assert_eq!(s.jobs[2].handoff_from, Some(source));
+    assert!(!s.jobs[2].can_ask && !s.has_transfers());
+    let sent = turn_text(&codex);
+    assert!(sent.contains("verify the parser"));
+    assert!(!sent.contains("The owner's new message:\nHandoff from job"), "{sent}");
+    assert_eq!(threads(&codex).last().unwrap()["params"]["sandbox"], "workspace-write");
+    assert_eq!(fs::read_to_string(r.join("continuation.txt")).unwrap(), "continued\n");
+    assert!(s.jobs[2].changed.contains(&"continuation.txt".to_owned()));
+    assert_eq!(s.mode, Mode::Ask);
+    fs::write(format!("{}.off", codex.display()), "").unwrap();
+    send(&mut s);
+    assert!(dispatch(&mut s).contains("cancelled"));
+    assert_eq!(s.jobs.len(), 4);
+    send(&mut s);
+    s.forget();
+    assert!(!s.has_transfers());
+    assert_eq!(s.jobs.len(), 5);
+    fs::remove_file(format!("{}.off", codex.display())).unwrap();
+    fs::remove_file(r.join("continuation.txt")).unwrap();
+    for (initial, current) in [(Mode::Read, Mode::Auto), (Mode::Ask, Mode::Read)] {
+        s.mode = initial;
+        let parent = send(&mut s);
+        s.mode = current;
+        assert!(dispatch(&mut s).contains("read mode"));
+        assert_eq!(wait(&mut s, parent + 1), Status::Done);
+        assert_eq!(threads(&codex).last().unwrap()["params"]["sandbox"], "read-only");
+        assert!(!r.join("continuation.txt").exists());
+        assert_eq!(s.mode, current);
+    }
+    assert_eq!(s.jobs.len(), 9);
+    let pending = send(&mut s);
+    assert!(!s.cancel_shared_transfer(pending - 1));
+    assert!(s.cancel_shared_transfer(pending));
+    assert!(!s.has_transfers());
+}
+
+#[test]
+fn peer_batch_publishes_before_waiting_and_preserves_partial_results() {
+    let dir = repo("peer-batch");
+    let peers = vec!["codex".to_string(), "claude".to_string()];
+    let call = |a: &str, b: &str| {
+        serde_json::json!({"id":1,"method":"tools/call","params":{"name":"ask_agents","arguments":{"requests":[{"agent":a,"question":"one"},{"agent":b,"question":"two"}]}}}).to_string()+"\n"
+    };
+    let input = call("codex", "codex") + &call("codex", "claude") + &call("codex", "claude");
+    let root = dir.clone();
+    let server = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        ringo_cli::serve_asks(&root, &peers, input.as_bytes(), &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    });
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !dir.join("asks/2.json").exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(dir.join("asks/2.answer"), r#"{"ok":false,"text":"busy"}"#).unwrap();
+    fs::write(dir.join("asks/1.answer"), r#"{"ok":true,"text":"ready"}"#).unwrap();
+    let output = server.join().unwrap();
+    let rows: Vec<serde_json::Value> = output.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(rows[0]["result"]["isError"], true);
+    let answers: serde_json::Value =
+        serde_json::from_str(rows[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        answers,
+        serde_json::json!([{"agent":"codex","ok":true,"text":"ready"},{"agent":"claude","ok":false,"text":"busy"}])
+    );
+    assert_eq!(rows[2]["result"]["isError"], true);
+    assert!(
+        rows[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("remaining peer turns: 1")
+    );
+    assert!(!dir.join("asks/3.json").exists());
+}
+
+#[test]
+fn peer_parallel_handoff_edits_an_isolated_copy_while_sender_continues() {
+    let r = repo("peer-parallel");
+    let (from, to) = (agent("claude"), agent("codex"));
+    let codex = fake(
+        &root(),
+        "codex-parallel",
+        &codex_script("echo peer > peer.txt", &codex_done("finished", (1, 0, 1))).replacen(
+            "#!/bin/sh",
+            "#!/bin/sh\nif [ \"$1\" = login ]; then echo ChatGPT; exit 0; fi",
+            1,
+        ),
+    );
+    let claude = fake(
+        &root(),
+        "claude-parallel",
+        &CLAUDE_ASKS_AGENTS
+            .replace("ask_agent", "handoff_agent")
+            .replace("\"question\"", "\"parallel\":true,\"brief\"")
+            .replace(
+                "  said=$(sed",
+                "  while [ -f \"$0.wait\" ]; do sleep 0.02; done\n  echo sender > sender.txt\n  said=$(sed",
+            ),
+    );
+    let mut s = session(&r, to, &codex);
+    s.programs.insert(from, claude.clone());
+    s.asker = env!("CARGO_BIN_EXE_ringo").into();
+    s.peers = vec![from, to];
+    fs::write(format!("{}.asks", claude.display()), "codex|implement peer.txt\n").unwrap();
+    let hold = format!("{}.wait", claude.display());
+    fs::write(&hold, "").unwrap();
+    let source = s.launch_agent(from, false, "give codex an independent task").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        s.pump();
+        if let Some(note) = s.dispatch_transfer(&[from, to]) {
+            assert!(note.contains("private worktree"), "{note}");
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(wait(&mut s, 2), Status::Done);
+    assert!(s.jobs[0].running());
+    assert_eq!(s.jobs[1].handoff_from, Some(source));
+    assert!(!s.jobs[1].can_ask);
+    assert!(s.diff(2).unwrap().contains("peer.txt"));
+    assert!(!r.join("peer.txt").exists());
+    fs::remove_file(hold).unwrap();
+    assert_eq!(wait(&mut s, source), Status::Done);
+    assert_eq!(s.jobs.len(), 2);
+    s.apply(2).unwrap();
+    assert_eq!(fs::read_to_string(r.join("peer.txt")).unwrap(), "peer\n");
+    assert_eq!(fs::read_to_string(r.join("sender.txt")).unwrap(), "sender\n");
+    s.drop_worktree(2).unwrap();
+
+    // Removing edit authority after enqueue must never fall back to shared-folder work.
+    let queued = s.launch_agent(from, false, "give codex a second task").unwrap();
+    assert_eq!(wait(&mut s, queued), Status::Done);
+    assert!(s.has_transfers());
+    assert!(s.has_active_transfers());
+    s.hold = Some("paused".into());
+    assert!(
+        !s.has_active_transfers(),
+        "parked transfer behind hold should not force fast TUI polling"
+    );
+    assert!(
+        s.next_idle_deadline().is_some(),
+        "parked transfer should still expose its queue deadline"
+    );
+    s.hold = None;
+    assert!(s.has_active_transfers());
+    s.mode = Mode::Read;
+    assert!(s.dispatch_transfer(&[from, to]).unwrap().contains("editing disabled"));
+    assert!(!s.has_transfers());
+    assert_eq!(s.jobs.len(), 3);
+    let denied = s.launch_agent(from, false, "give codex another task").unwrap();
+    assert_eq!(wait(&mut s, denied), Status::Done);
+    assert!(s.jobs[denied - 1].reply().contains("edit permission"));
+    assert!(!s.has_transfers());
+    assert_eq!(s.jobs.len(), 4);
+}

@@ -2483,6 +2483,13 @@ impl App {
             self.s.busy_for(agent).is_none() && !self.queue.iter().take(i).any(|(a, ..)| *a == agent)
         });
         let Some((agent, task, line)) = free.and_then(|i| self.queue.remove(i)) else {
+            if self.talking.is_none()
+                && self.verify_job.is_none()
+                && let Some(note) = self.s.dispatch_transfer(&self.agents)
+            {
+                self.say(format!("  {note}"));
+                return true;
+            }
             return false;
         };
         let revision = self.revision.as_deref() == Some(task.as_str());
@@ -2562,6 +2569,9 @@ impl App {
             match (&job.status, found) {
                 (Status::Done, 0) => self.say(format!("  ✓ review #{review} found no defects in #{turn}")),
                 (Status::Done, n) => {
+                    if self.s.cancel_shared_transfer(turn) {
+                        self.say(format!("  handoff from #{turn} cancelled pending revision"));
+                    }
                     let task = format!(
                         "Ringo's review #{review} of your change in #{turn} found {n} defect{}. Fix the \
                                         ones that are real, here in this folder, and say for each what you did; if one \
@@ -2588,8 +2598,10 @@ impl App {
         // already been told it failed.
         if self.auto_retry_fresh
             && job.retry_fresh
+            && job.asked == 0
             && let Kind::Agent { agent, write: false } = job.kind
             && job.title_full.trim() != "/compact"
+            && job.handoff_from.is_none()
             && job.asked_by.is_none()
             && self.auto_retry.is_none()
         {
@@ -2610,6 +2622,7 @@ impl App {
                 )
             })
             && let Kind::Agent { agent, write: false } = job.kind
+            && job.handoff_from.is_none()
             && job.asked_by.is_none()
         {
             let receipts = ringo_cli::receipt_routing::load_receipts(&self.s.state().join("checks"));
@@ -3349,6 +3362,13 @@ impl App {
                     job.activity = line.clone();
                 }
                 self.say(format!("  {line}"));
+                if matches!(
+                    record.verdict,
+                    ringo_cli::verify_gate::GateVerdict::Blocked | ringo_cli::verify_gate::GateVerdict::NeedsAttention
+                ) && self.s.cancel_shared_transfer(job_id)
+                {
+                    self.say(format!("  handoff from #{job_id} cancelled after failed verification"));
+                }
                 if record.verdict == ringo_cli::verify_gate::GateVerdict::Blocked {
                     // Ringo's own turn, queued like a review's revision: never steered into a running turn (its job
                     // would carry no root), never echoed or recorded as the owner's words, and its own job keeps the
@@ -4202,7 +4222,15 @@ impl App {
         // whom this turn may ask in the middle of its work: the agents set up here
         self.s.peers = self.agents.clone();
         self.s.owner_words = (!ringos_own).then_some(words);
-        let id = self.s.launch_agent_with_model(agent, false, &expanded, model)?;
+        // Only a failed owner turn with zero peer requests can retry with its original tools.
+        let repair =
+            self.revision.as_deref() == Some(task) || self.check_retry.as_ref().is_some_and(|(retry, _)| retry == task);
+        let peers = repair.then(|| std::mem::take(&mut self.s.peers));
+        let started = self.s.launch_agent_with_model(agent, false, &expanded, model);
+        if let Some(peers) = peers {
+            self.s.peers = peers;
+        }
+        let id = started?;
         // Ultra: the plans are read while the turn runs (about a second, no model call), so its review can go to
         // a plan with room, and when none has any the owner hears it now, not after the turn.
         if self.s.tier == Tier::Ultra
@@ -4266,6 +4294,15 @@ impl App {
             Kind::Agent { agent, .. } => Some(agent),
             _ => None,
         });
+        if let Some(agent) = whose {
+            let cancelled = self.s.cancel_transfers_to(agent);
+            if cancelled > 0 {
+                self.say(format!(
+                    "  cancelled {cancelled} queued handoff(s) to @{}",
+                    agent.name()
+                ));
+            }
+        }
         let (back, keep): (VecDeque<_>, VecDeque<_>) =
             self.queue.drain(..).partition(|(a, ..)| whose.is_none_or(|w| *a == w));
         self.queue = keep;
@@ -6974,6 +7011,7 @@ pub fn run(start: Start) -> ExitCode {
         // IDLE_POLL_MAX when idle (terminal input still wakes `event::poll` immediately).
         let now = Instant::now();
         let active_work = app.s.running() > 0
+            || app.s.has_active_transfers()
             || !app.plans.is_empty()
             || app.listing.is_some()
             || app.doctor_job.is_some()
@@ -11763,7 +11801,11 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert_eq!(a.s.jobs[0].status, Status::Done);
 
         // Turn 2: resumes poisoned session -> fails with `no final reply` -> auto-retries as turn 3 fresh.
-        assert_eq!(a.talk(a.main, "follow up".into(), "follow up".into()), Ok(None));
+        let peer = Agent::from_name("codex").unwrap();
+        a.agents.push(peer);
+        a.s.programs.insert(peer, dir.join("claude"));
+        let message = "ask codex for a second opinion";
+        assert_eq!(a.talk(a.main, message.into(), message.into()), Ok(None));
         let deadline = Instant::now() + Duration::from_secs(15);
         while a.s.jobs.len() < 3 || a.s.running() > 0 || !a.queue.is_empty() {
             assert!(
@@ -11781,6 +11823,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert!(a.s.jobs[1].retry_fresh);
         assert_eq!(a.s.jobs[2].status, Status::Done);
         assert_eq!(a.s.jobs[2].reply(), "recovered fresh");
+        assert!(a.s.jobs[1].can_ask && a.s.jobs[2].can_ask);
         assert!(a.auto_retry.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12286,6 +12329,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             parent_thread_id: None,
             started_fresh: true,
             split_reason: None,
+            handoff_from: None,
             asked_by: None,
             subagents: Vec::new(),
             status: "done".into(),

@@ -48,6 +48,8 @@ pub struct TurnTrace {
     pub split_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked_by: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_from: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<SubagentTrace>,
     pub status: String,
@@ -1366,6 +1368,7 @@ mod tests {
             parent_thread_id: None,
             started_fresh: id == 1,
             split_reason: None,
+            handoff_from: None,
             asked_by: None,
             subagents: Vec::new(),
             status: "done".into(),

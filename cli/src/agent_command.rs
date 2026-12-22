@@ -36,6 +36,19 @@ pub(super) struct PreparedCommand {
 }
 
 impl Session {
+    // Team mode keeps the peer tools available without a mention. Solo turns stay lean by default.
+    fn turn_peers(&self, agent: Agent, write: bool, prompt: &str) -> Vec<Agent> {
+        if write || prompt.trim() == "/compact" {
+            return Vec::new();
+        }
+        let peers = self.askable(agent);
+        if env_flag("RINGO_TEAM") || names_agent(prompt, &peers) {
+            peers
+        } else {
+            Vec::new()
+        }
+    }
+
     pub(super) fn prepare_agent_command(&mut self, request: CommandRequest<'_>) -> Result<PreparedCommand, String> {
         let CommandRequest {
             agent,
@@ -106,17 +119,7 @@ impl Session {
                 // The means to ask another agent here in the middle of the turn, as Claude's turn is given them
                 // (`serve_asks`): one MCP server in Codex's settings, for this run only. The values are TOML, and a
                 // JSON string or list of strings reads as the same TOML.
-                // Only mount `ask-server` on Codex turns that actually name another peer agent (matching Claude),
-                // avoiding MCP tool-schema tokens and subprocess startup on solo Codex turns.
-                let others = if write || prompt.trim() == "/compact" {
-                    Vec::new()
-                } else {
-                    self.askable(agent)
-                };
-                let others: Vec<Agent> = others
-                    .into_iter()
-                    .filter(|_| names_agent(prompt, &self.askable(agent)))
-                    .collect();
+                let others = self.turn_peers(agent, write, prompt);
                 if !others.is_empty() {
                     let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
                     args.extend(others.iter().map(|a| a.name().to_string()));
@@ -125,9 +128,9 @@ impl Session {
                         &format!("mcp_servers.ringo.command={}", serde_json::json!(self.asker)),
                     ]);
                     cmd.args(["-c", &format!("mcp_servers.ringo.args={}", serde_json::json!(args))]);
-                    // Its one tool is approved ahead: a turn that may not ask for approvals (read and ask mode) was
+                    // Peer requests are approved ahead: a turn that may not ask for approvals (read and ask mode) was
                     // otherwise refused it ("ask_agent required approval, but this session's policy disallows
-                    // approvals", codex-cli 0.167.0). The turn it starts looks and does not touch.
+                    // approvals", codex-cli 0.167.0). The host enforces permissions on each peer launch.
                     cmd.args(["-c", "mcp_servers.ringo.default_tools_approval_mode=\"approve\""]);
                     self.jobs[id - 1].can_ask = true;
                 }
@@ -346,18 +349,7 @@ impl Session {
                     "--include-partial-messages",
                     "--replay-user-messages",
                 ]);
-                // whom this turn may ask in the middle of its work (see below); a turn in its own copy hears no one
-                // Only when the owner's message names one of them: the tool takes the turn out of safe mode (below),
-                // and every other turn of Claude's stays as it was, to the argument.
-                let others = if write || prompt.trim() == "/compact" {
-                    Vec::new()
-                } else {
-                    self.askable(agent)
-                };
-                let others: Vec<Agent> = others
-                    .into_iter()
-                    .filter(|_| names_agent(prompt, &self.askable(agent)))
-                    .collect();
+                let others = self.turn_peers(agent, write, prompt);
                 let can_ask = !others.is_empty();
                 let mount_ctx = !write && prompt.trim() != "/compact" && self.context_mcp_enabled();
                 let any_mcp = can_ask || mount_ctx || mount_tools_mcp;
@@ -447,9 +439,9 @@ impl Session {
                 } else if lean_asks {
                     cmd.arg("--settings").arg(r#"{"disableAllHooks":true}"#);
                 }
-                // The means to ask another agent here in the middle of the turn (`serve_asks`): one tool, served by
-                // this program from the turn's own folder, allowed without asking in every mode, because the turn
-                // it starts looks and does not touch. Not for a turn in its own copy, which hears no one.
+                // The means to ask another agent here in the middle of the turn (`serve_asks`): tools served by
+                // this program from the turn's own folder, with permissions enforced by the host on dispatch.
+                // Not for a turn in its own copy, which hears no one.
                 let mut allowed: Vec<String> = if self.mode != Mode::Read {
                     self.allowed.iter().cloned().collect()
                 } else {
@@ -461,6 +453,8 @@ impl Session {
                     args.extend(others.iter().map(|a| a.name().to_string()));
                     mcp_servers.insert("ringo".into(), serde_json::json!({"command": self.asker, "args": args}));
                     allowed.push("mcp__ringo__ask_agent".into());
+                    allowed.push("mcp__ringo__ask_agents".into());
+                    allowed.push("mcp__ringo__handoff_agent".into());
                     self.jobs[id - 1].can_ask = true;
                 }
                 if mount_ctx {

@@ -21,6 +21,7 @@ pub mod limits;
 pub mod local_agent;
 pub mod orchestrate;
 pub mod parse;
+mod peer_handoff;
 pub mod receipt_routing;
 pub mod routing;
 pub mod rt;
@@ -985,6 +986,10 @@ pub struct Job {
     pub talk: bool,
     /// Whether this turn was given the means to ask another agent (`serve_asks`), and how many asks it has made.
     pub can_ask: bool,
+    peer_task: Option<String>,
+    launch_mode: Mode,
+    queued_transfer: bool,
+    pub handoff_from: Option<usize>,
     pub asked: usize,
     /// A turn another agent asked for in the middle of its own: that turn's job, and the file its answer goes in.
     pub asked_by: Option<(usize, PathBuf)>,
@@ -1080,6 +1085,14 @@ pub fn attribute(contexts: &[u64], b: u64) -> Option<(u64, u64, u64)> {
 }
 
 impl Job {
+    fn message_heading(&self) -> &'static str {
+        if self.handoff_from.is_some() {
+            "Handoff from another agent"
+        } else {
+            "The owner's new message"
+        }
+    }
+
     fn request_cancel(&self) {
         self.retry
             .lock()
@@ -1391,6 +1404,7 @@ pub struct Session {
     /// The agents set up in the shell that runs this session: the ones a turn here may ask a question in the middle
     /// of its work (`serve_asks`). With none, no turn is given the means to.
     pub peers: Vec<Agent>,
+    transfers: VecDeque<peer_handoff::Transfer>,
     /// The program that serves a turn's asks: this one (`ringo ask-server`).
     pub asker: PathBuf,
     /// The last rate-limit event a Claude turn reported here: /usage's fallback when Claude's own answer fails.
@@ -2088,6 +2102,7 @@ impl Session {
             at_home,
             codex_home,
             home: home.clone(),
+            transfers: VecDeque::new(),
             peers: Vec::new(),
             asker: std::env::current_exe().unwrap_or_default(),
             dir,
@@ -3093,61 +3108,85 @@ impl Session {
             .collect();
         let mut any = false;
         for id in asking {
-            let n = self.jobs[id - 1].asked + 1;
             let asks = self.jobs[id - 1].dir.join("asks");
-            let Ok(bytes) = fs::read(asks.join(format!("{n}.json"))) else {
-                continue;
-            };
-            any = true;
-            self.jobs[id - 1].asked = n;
-            // the server writes each ask whole; one that does not read is answered, not waited on
-            let ask = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
-            let Kind::Agent { agent: asker, .. } = self.jobs[id - 1].kind else {
-                continue;
-            };
-            let (name, question) = (
-                ask["agent"].as_str().unwrap_or(""),
-                ask["question"].as_str().unwrap_or(""),
-            );
-            let (answer, others) = (asks.join(format!("{n}.answer")), self.askable(asker));
-            let target = match Agent::from_name(name).filter(|a| others.contains(a)) {
-                _ if n > MAX_ASKS => Err(format!(
-                    "this turn has asked {MAX_ASKS} times already: go on with what you have"
-                )),
-                None => Err(format!(
-                    "there is no agent {name} to ask here: {}",
-                    others.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ")
-                )),
-                Some(target) if self.busy_for(target).is_some() => {
-                    Err(format!("{name} is at work on something else: go on without it"))
-                }
-                Some(target) => Ok(target),
-            };
-            let started = target.and_then(|target| {
-                let prompt = format!(
-                    "{0} is in the middle of a turn for me and asks you:\n\n{question}\n\nAnswer {0} directly \
+            loop {
+                let n = self.jobs[id - 1].asked + 1;
+                let Ok(bytes) = fs::read(asks.join(format!("{n}.json"))) else {
+                    break;
+                };
+                any = true;
+                self.jobs[id - 1].asked = n;
+                // the server writes each ask whole; one that does not read is answered, not waited on
+                let ask = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
+                let Kind::Agent { agent: asker, .. } = self.jobs[id - 1].kind else {
+                    break;
+                };
+                let (name, question) = (
+                    ask["agent"].as_str().unwrap_or(""),
+                    ask["question"].as_str().unwrap_or(""),
+                );
+                let (answer, others) = (asks.join(format!("{n}.answer")), self.askable(asker));
+                let transfer = ask["handoff"] == true;
+                let target = match Agent::from_name(name).filter(|a| others.contains(a)) {
+                    _ if n > MAX_ASKS => Err(format!(
+                        "this turn has asked {MAX_ASKS} times already: go on with what you have"
+                    )),
+                    None => Err(format!(
+                        "there is no agent {name} to ask here: {}",
+                        others.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ")
+                    )),
+                    Some(_)
+                        if question.trim().is_empty()
+                            || question.len() > ASK_QUESTION_MAX
+                            || question.contains("[image:") =>
+                    {
+                        Err("invalid peer brief or attachment".into())
+                    }
+                    Some(target) if transfer => {
+                        let parallel = ask["parallel"] == true;
+                        match self.queue_transfer(id, target, question, parallel) {
+                            Ok(()) => {
+                                self.jobs[id - 1].push_log(format!("queued handoff to {name}"));
+                                answer_ask(
+                                    &answer,
+                                    true,
+                                    if parallel {
+                                        "Queued in a separate worktree pending sign-in. Continue your own work."
+                                    } else {
+                                        "Queued pending successful completion and sign-in verification. Finish your turn now."
+                                    },
+                                );
+                            }
+                            Err(e) => answer_ask(&answer, false, &e),
+                        }
+                        continue;
+                    }
+                    Some(target) if self.busy_for(target).is_some() => {
+                        Err(format!("{name} is at work on something else: go on without it"))
+                    }
+                    Some(target) => Ok(target),
+                };
+                let started = target.and_then(|target| {
+                    let prompt = format!(
+                        "{0} is in the middle of a turn for me and asks you:\n\n{question}\n\nAnswer {0} directly \
                                       and briefly. Look at the files if it helps; change nothing.",
-                    asker.name()
-                );
-                let (mode, peers) = (
-                    std::mem::replace(&mut self.mode, Mode::Read),
-                    std::mem::take(&mut self.peers),
-                );
-                let started = self.launch_agent(target, false, &prompt);
-                (self.mode, self.peers) = (mode, peers);
-                started.map_err(|e| format!("{name} could not be asked: {e}"))
-            });
-            match started {
-                Ok(asked) => {
-                    let job = &mut self.jobs[asked - 1];
-                    job.asked_by = Some((id, answer));
-                    // what it was told of the turns it missed is in its log (/show N); the conversation shows its answer
-                    job.fresh.retain(|said| !matches!(said, Said::Line(_)));
-                    self.jobs[id - 1].push_log(format!("asks {name}: {}", parse::short(question, 200)));
-                }
-                Err(why) => {
-                    self.jobs[id - 1].push_log(format!("asked {name}, and was told: {why}"));
-                    answer_ask(&answer, false, &why);
+                        asker.name()
+                    );
+                    let started = self.launch_peer(target, &prompt, Mode::Read, false, None);
+                    started.map_err(|e| format!("{name} could not be asked: {e}"))
+                });
+                match started {
+                    Ok(asked) => {
+                        let job = &mut self.jobs[asked - 1];
+                        job.asked_by = Some((id, answer));
+                        // what it was told of the turns it missed is in its log (/show N); the conversation shows its answer
+                        job.fresh.retain(|said| !matches!(said, Said::Line(_)));
+                        self.jobs[id - 1].push_log(format!("asks {name}: {}", parse::short(question, 200)));
+                    }
+                    Err(why) => {
+                        self.jobs[id - 1].push_log(format!("asked {name}, and was told: {why}"));
+                        answer_ask(&answer, false, &why);
+                    }
                 }
             }
         }
@@ -3166,6 +3205,7 @@ impl Session {
         self.before.clear();
         self.reached_before.clear();
         self.task_validators.clear();
+        self.transfers.clear();
         self.start = self.jobs.len() + 1;
     }
 
@@ -3383,6 +3423,10 @@ impl Session {
             model: None,
             talk: false,
             can_ask: false,
+            peer_task: self.selected_task.clone(),
+            launch_mode: self.mode,
+            queued_transfer: false,
+            handoff_from: None,
             asked: 0,
             asked_by: None,
             counted: false,
@@ -3440,6 +3484,17 @@ impl Session {
         write: bool,
         prompt: &str,
         model: Option<&str>,
+    ) -> Result<usize, String> {
+        self.launch_turn(agent, write, prompt, model, None)
+    }
+
+    fn launch_turn(
+        &mut self,
+        agent: Agent,
+        write: bool,
+        prompt: &str,
+        model: Option<&str>,
+        handoff_from: Option<usize>,
     ) -> Result<usize, String> {
         // the owner's words are this launch's alone: one refused below never hands them to a later launch
         let owner_words = self.owner_words.take();
@@ -3515,6 +3570,7 @@ impl Session {
             self.thread_models.insert(agent, effective_model);
         }
         let id = self.new_job(Kind::Agent { agent, write }, prompt)?;
+        self.jobs[id - 1].handoff_from = handoff_from;
         let dir = self.jobs[id - 1].dir.clone();
         if let Err(e) = fs::write(dir.join("prompt.txt"), prompt) {
             self.record_diagnostic(
@@ -3577,7 +3633,9 @@ impl Session {
         let mut sent = prompt.to_string();
         // put back if the turn never starts: what the handoff took as heard, and the turns before a restart it took as told
         let (heard, untold) = (self.heard.get(&agent).cloned(), self.told.get(&agent).cloned());
-        let connectors = prompt.trim() != "/compact"
+        // A peer brief must not activate account connectors via keywords.
+        let connectors = handoff_from.is_none()
+            && prompt.trim() != "/compact"
             && (self.wants_connectors(prompt)
                 || (!write && self.paused_connectors.is_empty() && self.reached(agent, id)));
         // the bytes of Ringo's records inside `sent` (the handoff record, the turns before a restart): the report's
@@ -3599,7 +3657,7 @@ impl Session {
                 && let Some(before) = self.told.remove(&agent)
             {
                 let rest = if sent == prompt {
-                    format!("The owner's new message:\n{prompt}")
+                    format!("{}:\n{prompt}", self.jobs[id - 1].message_heading())
                 } else {
                     sent
                 };
@@ -5124,10 +5182,15 @@ impl Session {
             parent_thread_id,
             started_fresh: job.started_fresh,
             split_reason,
+            handoff_from: job.handoff_from,
             asked_by: job.asked_by.as_ref().map(|(by, _)| *by),
             subagents,
             status,
-            owner_intent: parse::short(job.title_full.trim(), 180),
+            owner_intent: if job.handoff_from.is_some() {
+                String::new()
+            } else {
+                parse::short(job.title_full.trim(), 180)
+            },
             files_read: job.read.iter().take(24).cloned().collect(),
             files_changed,
             steps_total: job.steps.len(),
@@ -5668,6 +5731,7 @@ impl Session {
         [
             self.awake.as_ref().and_then(|a| a.next_expiry()),
             self.warm.next_idle_expiry(),
+            self.next_transfer_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -6942,26 +7006,41 @@ pub fn serve_asks(
                                       "serverInfo": {"name": "ringo", "version": env!("CARGO_PKG_VERSION")}}),
             ),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": [{
-                "name": "ask_agent",
-                "description": format!("Ask another AI agent that works in this folder a question while you work, and get \
-                                        its answer: {}. It reads the files itself and changes nothing. Each ask is a whole \
-                                        turn of that agent's, so ask when a second view would change what you do.",
-                                       peers.join(", ")),
-                "inputSchema": {"type": "object", "required": ["agent", "question"],
-                                "properties": {"agent": {"type": "string", "enum": peers}, "question": {"type": "string"}}}}]})),
+            "tools/list" => {
+                let mut tools = vec![json!({
+                    "name": "ask_agent",
+                    "description": "Ask one peer a read-only question and wait for its answer. Each peer costs one turn.",
+                    "inputSchema": {"type":"object","required":["agent","question"],"properties":{
+                        "agent":{"type":"string","enum":peers},"question":{"type":"string"}}}
+                })];
+                if peers.len() >= 2 {
+                    tools.push(json!({
+                        "name":"ask_agents",
+                        "description":"Ask independent read-only questions concurrently. Returns answers by agent. Shared budget of three peer turns including handoffs.",
+                        "inputSchema":{"type":"object","required":["requests"],"properties":{
+                            "requests":{"type":"array","minItems":2,"maxItems":MAX_ASKS,"items":tools[0]["inputSchema"]}
+                        }}
+                    }));
+                }
+                let targets: Vec<_> = peers
+                    .iter()
+                    .filter(|p| {
+                        Agent::from_name(p)
+                            .is_some_and(|a| matches!(a.spec().adapter, Adapter::Claude | Adapter::Codex))
+                    })
+                    .collect();
+                if !targets.is_empty() {
+                    tools.push(json!({
+                        "name":"handoff_agent",
+                        "description":"Hand off implementation to a signed-in peer. Include scope, files, progress and tests. Default: finish your turn so the peer can continue in this folder under current permissions. Set parallel=true for an independent task in a private Git worktree while you continue your own work. One handoff per turn.",
+                        "inputSchema":{"type":"object","required":["agent","brief"],"properties":{
+                            "agent":{"type":"string","enum":targets},"brief":{"type":"string"},"parallel":{"type":"boolean","default":false}}}
+                    }));
+                }
+                Ok(json!({"tools":tools}))
+            }
             "tools/call" => {
-                let args = &msg["params"]["arguments"];
-                let said = match (
-                    msg["params"]["name"].as_str(),
-                    args["agent"].as_str(),
-                    args["question"].as_str(),
-                ) {
-                    (Some("ask_agent"), Some(agent), Some(question)) if !question.trim().is_empty() => {
-                        ask(&dir.join("asks"), peers, &mut asked, agent, question)
-                    }
-                    _ => Err("ask_agent takes an agent and a question".to_string()),
-                };
+                let said = peer_call(&dir.join("asks"), peers, &mut asked, &msg["params"]);
                 let failed = said.is_err();
                 Ok(json!({"content": [{"type": "text", "text": said.unwrap_or_else(|e| e)}], "isError": failed}))
             }
@@ -6977,37 +7056,96 @@ pub fn serve_asks(
     Ok(())
 }
 
-/// One ask, from the server's side: written whole, then waited on. It is counted (`asked`) once it is written: the
-/// session looks for the asks in order, so one that never reached the folder must not take a number.
-fn ask(asks: &Path, peers: &[String], asked: &mut usize, agent: &str, question: &str) -> Result<String, String> {
-    if *asked >= MAX_ASKS {
+/// Validate the entire batch before publishing. Publish all requests before waiting for any
+/// response, with a single deadline and deterministic input order even on partial failure.
+fn peer_call(asks: &Path, peers: &[String], asked: &mut usize, params: &serde_json::Value) -> Result<String, String> {
+    let args = &params["arguments"];
+    let tool = params["name"].as_str().unwrap_or_default();
+    let transfer = tool == "handoff_agent";
+    let parallel = match args.get("parallel") {
+        None => false,
+        Some(value) if transfer => value.as_bool().ok_or("parallel must be a boolean")?,
+        _ => return Err("parallel is only for handoff_agent".into()),
+    };
+    let requests = match tool {
+        "ask_agents" => args["requests"]
+            .as_array()
+            .filter(|a| a.len() >= 2)
+            .ok_or("expected at least two requests")?
+            .as_slice(),
+        "ask_agent" | "handoff_agent" => std::slice::from_ref(args),
+        _ => return Err("unknown peer tool".into()),
+    };
+    let remaining = MAX_ASKS - *asked;
+    if remaining > 0 && requests.len() > remaining {
         return Err(format!(
-            "this turn has asked {MAX_ASKS} times already: go on with what you have"
+            "remaining peer turns: {remaining}. Reduce this batch of {} or use ask_agent",
+            requests.len()
         ));
     }
-    if !peers.is_empty() && !peers.iter().any(|p| p == agent) {
-        return Err(format!("there is no agent {agent} to ask here: {}", peers.join(", ")));
-    }
-    if question.len() > ASK_QUESTION_MAX {
+    if remaining == 0 {
         return Err(format!(
-            "the question exceeds the {} KiB limit",
-            ASK_QUESTION_MAX / 1024
+            "this turn has asked {asked} times already: go on with what you have"
         ));
     }
+    let mut batch = Vec::new();
+    for request in requests {
+        let agent = request["agent"].as_str().ok_or("missing agent")?;
+        if !peers.iter().any(|p| p == agent) {
+            return Err(format!("there is no agent {agent} to ask here: {}", peers.join(", ")));
+        }
+        if batch.iter().any(|(a, _)| *a == agent) {
+            return Err("duplicate peer".into());
+        }
+        let question = request[if transfer { "brief" } else { "question" }]
+            .as_str()
+            .ok_or("missing peer text")?;
+        if question.trim().is_empty() || question.contains("[image:") || question.len() > ASK_QUESTION_MAX {
+            return Err("invalid peer text, image attachment or size".into());
+        }
+        batch.push((agent, question));
+    }
+    let until = Instant::now() + ASK_WAIT;
+    let pending: Vec<_> = batch
+        .into_iter()
+        .map(|(agent, question)| (agent, publish_ask(asks, asked, agent, question, transfer, parallel)))
+        .collect();
+    let mut results = Vec::new();
+    for (agent, path) in pending {
+        let answer = path.and_then(|path| wait_answer(&path, agent, until));
+        if requests.len() == 1 {
+            return answer;
+        }
+        results.push(serde_json::json!({"agent":agent,"ok":answer.is_ok(),"text":answer.unwrap_or_else(|e|e)}));
+    }
+    Ok(serde_json::Value::Array(results).to_string())
+}
+
+fn publish_ask(
+    asks: &Path,
+    asked: &mut usize,
+    agent: &str,
+    question: &str,
+    transfer: bool,
+    parallel: bool,
+) -> Result<PathBuf, String> {
     private_dir(asks)?;
     let n = *asked + 1;
     let (file, part) = (asks.join(format!("{n}.json")), asks.join(format!("{n}.part")));
     fs::write(
         &part,
-        serde_json::json!({"agent": agent, "question": question}).to_string(),
+        serde_json::json!({"agent": agent, "question": question, "handoff":transfer, "parallel":parallel}).to_string(),
     )
     .and_then(|_| fs::rename(&part, &file))
     .map_err(|e| format!("the ask could not be written: {e}"))?;
     *asked = n;
-    let (answer, until) = (asks.join(format!("{n}.answer")), Instant::now() + ASK_WAIT);
+    Ok(asks.join(format!("{n}.answer")))
+}
+
+fn wait_answer(answer: &Path, agent: &str, until: Instant) -> Result<String, String> {
     let mut pause = Duration::from_millis(20);
     loop {
-        if let Some(v) = fs::read(&answer)
+        if let Some(v) = fs::read(answer)
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         {
@@ -10843,6 +10981,7 @@ sleep 10 & wait $!"#;
                         parent_thread_id: None,
                         started_fresh: i == 1,
                         split_reason: None,
+                        handoff_from: None,
                         asked_by: None,
                         subagents: Vec::new(),
                         status: "done".into(),

@@ -275,34 +275,35 @@ subscription each is on:
 
 How it works:
 
-- **One tool.** The turn's agent is given `ask_agent(agent, question)`, served by `ringo ask-server`, an MCP
-  server on stdio that its program starts. A call writes the ask into the turn's own folder and waits. The shell
-  that runs the turn sees it, starts the other agent's turn and writes that turn's reply back. The server reaches
-  nothing by itself, so a turn asks only whom its shell lets it: the agents set up here that work in the folder.
-- **The turn it asks for** is the other agent's own, in this folder: read mode whatever the session's, told who
-  asks and what, its reply heard whole by the others afterwards. It is not given the tool, so asks do not chain.
-- **Bounds.** One turn asks at most 3 times, so an owner's message costs at most its own turn and three more this
-  way (pinned in a test). An ask that cannot be served (no such agent, the agent at work on something else, the
-  limit) is answered at once with the reason, which the asking agent reads and works around. A turn that ends
-  takes the turn it asked for with it. In a talk no turn has the tool: the agents hear each other already.
-- **Codex** has it when your message names another agent here, as Claude does. The tool itself costs little
-  (13,394 tokens a trivial turn against 13,375 without it), but a turn without it starts no ask server and can go to
-  Codex's warm process (see Warm processes), which a turn that can ask cannot. The server goes in its settings for
-  the run, with its tool approved ahead; without that Codex refused the call in the modes that allow no approvals.
-- **Claude** has it when your message names another agent here ("ask codex", "what would agy say"), and not
-  otherwise, because the tool costs Claude its safe mode: safe mode drops MCP servers with everything else. A turn
-  that has the tool turns off what safe mode drops piece by piece (no `CLAUDE.md` or memory, no commands or skills,
-  no hooks, no MCP server but Ringo's, Claude Code's own main agent) and still reads your settings files, as safe
-  mode does, so your own deny rules, model and effort hold. What is left over safe mode is that your plugins and
-  agent files load: 10,655 tokens a trivial turn against 10,069. Not reading the settings files was leaner (10,294)
-  and would have dropped your deny rules, so it was not taken. Every other turn of Claude's is as it was, to the
-  argument.
+- **Questions.** The shell serves `ask_agent(agent, question)` and, with two or more peers,
+  `ask_agents(requests)` through the stdio MCP server `ringo ask-server`. Each request names a different
+  peer and contains a question. The server publishes the batch before waiting for answers. The shell
+  starts read-only turns up to the job limit. Results stay in request order and include individual
+  errors for busy or unavailable peers. Ending the sender stops outstanding questions.
+- **Direct handoffs.** `handoff_agent(agent, brief)` queues one continuation to Claude or Codex.
+  The acknowledgement means queued. After the sender succeeds and the recipient is free, the shell
+  verifies subscription sign-in and starts a new job linked to the sender. The recipient reports to you.
+  In ask or auto mode the recipient can edit the shared folder. Read mode keeps the turn read-only.
+  With `parallel=true`, the recipient can start before the sender finishes, in a private Git worktree.
+  The sender continues independently. Use `/diff N` and `/apply N` to review and accept the patch.
+  Parallel work requires edit permission. Both paths respect the stricter of the sender and shell modes.
+  The recipient enforces its own tools and approvals. In ask mode Codex can run sandboxed commands
+  without asking even when Claude would need permission to run them.
+  Your runnable messages have priority. The queue is bounded by the job limit and expires after 15 minutes.
+  See [Hand work directly to a peer](../guides/USER-GUIDE.md#hand-work-directly-to-a-peer).
+- **Bounds.** Each sender has three peer turns across all tools, including at most one handoff.
+  Peer turns, discussions, private worktrees and single-turn task starts cannot delegate.
+- **Availability.** Claude and Codex mount the tools when your message names a peer, or on ordinary
+  shared-folder turns with `RINGO_TEAM=1` and a peer available. These turns cannot reuse a warm process.
+  Codex preapproves peer requests. Ringo enforces permissions at launch. Claude loads the MCP server outside safe mode, disables hooks,
+  slash commands, memory and project instruction discovery, and retains your settings and deny rules.
+  Plugins and agent files can still load.
 - **agy** can be asked and cannot ask: Ringo gives it no ask tool (its `mcp(*)` permission, auto mode's edits turns
   only, opens the owner's own MCP servers).
 - Shell agents (`RINGO_CHILD=1`) may run `review`, `design` and `wait`, as well as their ask server.
   Pipeline models also receive `RINGO_PIPELINE_CHILD=1` and cannot launch another pipeline.
 
-Checked live, one run each (Claude Code 2.1.322, codex-cli 0.167.0; `cargo run --example ask`, and the last through
+Earlier live checks of single questions, one run each (Claude Code 2.1.322, codex-cli 0.167.0; `cargo run --example ask`, and the last through
 the shell in a pty):
 
 | Who asks whom | The asking turn | The turn it asked for |
@@ -318,9 +319,6 @@ A resumed Claude turn that carries the tool runs with `MCP_CONNECTION_NONBLOCKIN
 server to connect before its first request (without it the first request can go out before the server is up and the
 tool is missing from that turn: T3 Code waits on resume for this reason, and Ringo's own turn runner already sets it).
 A new session is left as it was.
-
-Not done: Claude is not given the tool unless your message names an agent; an agent that was asked cannot ask in
-its turn; agy cannot ask.
 
 ### A message while it works
 
@@ -758,7 +756,7 @@ that number as the turn's own. It now counts only what each turn adds. Claude re
 
 So the shell starts Claude in safe mode (your CLAUDE.md, skills, plugins, hooks and MCP servers are left out; sign-in,
 built-in tools and subagents work as usual), unless the task names a connector (see Modes and permissions) or
-another agent here (see [An agent asks another](#an-agent-asks-another)), and
+another agent here, or team mode mounts peer tools (see [An agent asks another](#an-agent-asks-another)), and
 appends the repository's own `CLAUDE.md` or `AGENTS.md`. Your own rules for every Claude turn can go in `rules.md`
 in Ringo's state folder (`~/.local/share/ringo/rules.md` on macOS and Linux): when that file has text, it is appended
 ahead of the repository's file. Every line in it is read on every call, so keep it short; with no file nothing is
