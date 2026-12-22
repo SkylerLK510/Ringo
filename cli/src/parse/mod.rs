@@ -14,8 +14,8 @@ mod trace;
 mod types;
 
 pub use types::{
-    FAILED, Note, Permission, RESUME_GONE, STARTED, STEER_ID, StepKind, StepMeta, StepStatus, Style, Thought, Tokens,
-    UNFINISHED, sanitize_event_type,
+    FAILED, Note, Permission, RESUME_GONE, ReasoningScope, STARTED, STEER_ID, StepKind, StepMeta, StepStatus, Style,
+    Thought, Tokens, UNFINISHED, sanitize_event_type,
 };
 
 use crate::limits::{self, Clock, Limit};

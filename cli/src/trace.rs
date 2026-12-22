@@ -2,7 +2,8 @@
 //!
 //! Every finished turn is recorded with a cross-restart `uid` (`e{epoch}-#{shell_id}`), its provider
 //! `thread_id`, any `parent_thread_id` it split from (on compaction, `/handoff`, or lost-session retry),
-//! its lane (`shared` vs `separate:<agent>`), subagent spans, and touched/read files.
+//! its lane (`shared` vs `separate:<agent>`), subagent spans, touched/read files, and the reasoning
+//! stretches the subscription CLI showed (duration, headlines, and a reasoning-token count when reported).
 //!
 //! This gives Ringo:
 //! 1. Durable, inspectable thread traceability (`/trace` and `/context`).
@@ -64,6 +65,65 @@ pub struct TurnTrace {
     pub unknown_events: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_unknown_event: Option<String>,
+    /// Reasoning stretches in order, including a short one the transcript skips. At most `MAX_TRACE_THOUGHTS`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thoughts: Vec<ThoughtTrace>,
+    /// Stretches past the cap, so a reader can tell the list is not the whole turn.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub thoughts_omitted: u32,
+    /// Reasoning tokens for this turn. Already inside `tokens` when the provider counts them in output.
+    /// Absent when neither the CLI nor a per-block estimate reported a count. `Some(0)` is a real zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_source: Option<ReasoningSource>,
+}
+
+/// How many reasoning stretches one turn trace keeps. The rest are counted in `thoughts_omitted`.
+pub const MAX_TRACE_THOUGHTS: usize = 32;
+
+/// One reasoning stretch, as the subscription CLI showed it. The summary is the headlines (or the last line),
+/// the same text the transcript row uses, not the raw chain of thought.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThoughtTrace {
+    pub duration_ms: u64,
+    /// Tokens the block itself reported. Absent when the CLI showed a stretch but no count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    /// Empty when the CLI showed no reasoning text (Claude Code's print mode often does not).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+}
+
+impl ThoughtTrace {
+    pub fn from_thought(thought: &crate::parse::Thought) -> Self {
+        Self {
+            duration_ms: u64::try_from(thought.duration.as_millis()).unwrap_or(u64::MAX),
+            tokens: (thought.tokens > 0).then_some(thought.tokens),
+            summary: thought.summary.clone(),
+        }
+    }
+}
+
+/// Where `TurnTrace::reasoning_tokens` came from. An estimate is not a billed total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningSource {
+    /// Codex `reasoningOutputTokens` or agy `thinking_tokens` for this turn.
+    Provider,
+    /// Sum of per-block estimates (Claude `thinking_tokens` events) when the CLI reported no total.
+    Estimate,
+}
+
+/// Provider count wins, including a reported zero. Otherwise a positive per-block estimate is labeled as such.
+pub fn reasoning_account(provider: Option<u64>, thought_tokens: u64) -> (Option<u64>, Option<ReasoningSource>) {
+    if let Some(n) = provider {
+        (Some(n), Some(ReasoningSource::Provider))
+    } else if thought_tokens > 0 {
+        (Some(thought_tokens), Some(ReasoningSource::Estimate))
+    } else {
+        (None, None)
+    }
 }
 
 fn is_zero_u32(n: &u32) -> bool {
@@ -382,15 +442,36 @@ impl TraceLog {
                     )
                 };
                 lines.push(format!(
-                    "    {} · {} ({tid}){fresh} · {}{subs}{changed} · \"{}\"",
+                    "    {} · {} ({tid}){fresh} · {}{subs}{changed}{} · \"{}\"",
                     t.uid,
                     t.agent,
                     t.status,
+                    thought_note(t),
                     short(&t.owner_intent, 64)
                 ));
             }
         }
         lines.join("\n")
+    }
+}
+
+fn thought_note(t: &TurnTrace) -> String {
+    let n = (t.thoughts.len() as u32).saturating_add(t.thoughts_omitted);
+    let mut parts = Vec::new();
+    if n > 0 {
+        parts.push(format!("{n} thought{}", if n == 1 { "" } else { "s" }));
+    }
+    if let Some(tokens) = t.reasoning_tokens {
+        let label = match t.reasoning_source {
+            Some(ReasoningSource::Estimate) => format!("~{} est. reasoning", crate::parse::fmt_tokens(tokens)),
+            _ => format!("{} reasoning", crate::parse::fmt_tokens(tokens)),
+        };
+        parts.push(label);
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", parts.join(" · "))
     }
 }
 
@@ -414,6 +495,9 @@ pub enum SpanKind {
     DriftCheck,
     TurnStart,
     ModelCall,
+    /// One reasoning stretch on a subscription turn. Its token fields, when present, are that stretch's
+    /// estimate and are not added to the model-call totals.
+    Thought,
     ToolCall,
     IngressFold,
     EvidenceHydrate,
@@ -572,6 +656,8 @@ pub struct AuditSummary {
     pub drift_reasons: Vec<String>,
     pub model_calls: usize,
     pub tool_calls: usize,
+    #[serde(default)]
+    pub thoughts: usize,
     pub ingress_folds: usize,
     pub hydrations: usize,
     pub constraint_mutations: usize,
@@ -583,6 +669,7 @@ pub struct AuditSummary {
     pub total_cache_read_tokens: u64,
     pub total_output_tokens: u64,
     pub total_reasoning_tokens: u64,
+    pub estimated_reasoning_tokens: u64,
     pub total_reported_tokens_including_cache: u64,
     pub total_net_tokens_excluding_cache: u64,
     pub unknown_usage_calls: usize,
@@ -990,13 +1077,19 @@ impl TraceChain {
                     summary.model_calls += 1;
                     if let Some(t) = &span.tokens {
                         if !t.is_rollup {
+                            // Reasoning is reported on its own. A call can name it when input and output are still
+                            // unknown, and a thought span is not a model call, so it is not added here.
+                            if span.features_activated.iter().any(|f| f == "reasoning_estimate") {
+                                summary.estimated_reasoning_tokens += t.reasoning.unwrap_or(0);
+                            } else {
+                                summary.total_reasoning_tokens += t.reasoning.unwrap_or(0);
+                            }
                             if t.usage_known == Some(false) {
                                 summary.unknown_usage_calls += 1;
                             } else {
                                 summary.total_input_tokens += t.input;
                                 summary.total_cache_read_tokens += t.cache_read;
                                 summary.total_output_tokens += t.output;
-                                summary.total_reasoning_tokens += t.reasoning.unwrap_or(0);
                                 let entry = atomic_by_turn.entry(span.turn_uid.as_str()).or_default();
                                 entry.0 += t.input;
                                 entry.1 += t.cache_read;
@@ -1014,6 +1107,7 @@ impl TraceChain {
                         rollups_by_turn.push((span.turn_uid.as_str(), t.input, t.cache_read, t.output));
                     }
                 }
+                SpanKind::Thought => summary.thoughts += 1,
                 SpanKind::ToolCall => summary.tool_calls += 1,
                 SpanKind::IngressFold => {
                     summary.ingress_folds += 1;
@@ -1098,9 +1192,10 @@ impl TraceChain {
             head(&s.merkle_root, 16)
         ));
         out.push_str(&format!("  Provenance     : {prov_badge}\n"));
+        let thought_word = if s.thoughts == 1 { "thought" } else { "thoughts" };
         out.push_str(&format!(
-            "  Execution      : {} model calls · {} tool calls · {} folds · {} hydrations\n",
-            s.model_calls, s.tool_calls, s.ingress_folds, s.hydrations
+            "  Execution      : {} model calls · {} tool calls · {} {thought_word} · {} folds · {} hydrations\n",
+            s.model_calls, s.tool_calls, s.thoughts, s.ingress_folds, s.hydrations
         ));
         out.push_str(&format!(
             "  State          : {} owner-rule changes · {} violations · {} fingerprinted <ringo_epoch_brief> handoffs\n",
@@ -1119,6 +1214,14 @@ impl TraceChain {
                 s.compression_ratio()
             ));
         }
+        let mut reasoning_tag = if s.total_reasoning_tokens > 0 {
+            format!(" · {} reasoning", s.total_reasoning_tokens)
+        } else {
+            String::new()
+        };
+        if s.estimated_reasoning_tokens > 0 {
+            reasoning_tag.push_str(&format!(" · ~{} est. reasoning", s.estimated_reasoning_tokens));
+        }
         let rollup_tag = if s.rollup_reconciled { "reconciled" } else { "MISMATCH" };
         let unknown_tag = if s.unknown_usage_calls > 0 {
             format!(" · {} unknown-usage calls", s.unknown_usage_calls)
@@ -1126,7 +1229,7 @@ impl TraceChain {
             String::new()
         };
         out.push_str(&format!(
-            "  Tokens & Cache : {} uncached in · {} cached ({:.1}% hit) · {} out · {} total ({} net) [{}]{}\n",
+            "  Tokens & Cache : {} uncached in · {} cached ({:.1}% hit) · {} out · {} total ({} net) [{}]{}{}\n",
             s.total_input_tokens,
             s.total_cache_read_tokens,
             s.cache_hit_pct(),
@@ -1134,7 +1237,8 @@ impl TraceChain {
             s.total_reported_tokens_including_cache,
             s.total_net_tokens_excluding_cache,
             rollup_tag,
-            unknown_tag
+            unknown_tag,
+            reasoning_tag
         ));
         out.push_str(&format!("  Training Gate  : {train_badge}\n"));
         if !spans.is_empty() {
@@ -1165,9 +1269,10 @@ impl TraceChain {
                     .as_ref()
                     .map(|t| {
                         let roll = if t.is_rollup { " rollup" } else { "" };
+                        let reason = t.reasoning.map(|n| format!(" reason={n}")).unwrap_or_default();
                         format!(
-                            " (in={} cache={} out={} ctx={}{})",
-                            t.input, t.cache_read, t.output, t.context, roll
+                            " (in={} cache={} out={} ctx={}{}{})",
+                            t.input, t.cache_read, t.output, t.context, reason, roll
                         )
                     })
                     .unwrap_or_default();
@@ -1273,6 +1378,10 @@ mod tests {
             compacted_by_provider: false,
             unknown_events: 0,
             first_unknown_event: None,
+            thoughts: Vec::new(),
+            thoughts_omitted: 0,
+            reasoning_tokens: None,
+            reasoning_source: None,
         }
     }
 
@@ -1719,6 +1828,105 @@ mod tests {
         assert!(s2.provenance_drift_detected);
         assert!(!s2.training_eligible);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thought_traces_survive_a_restart_and_an_older_line_still_loads() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ringo-trace-thoughts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut log = TraceLog::new();
+        let mut turn = sample_turn(1, 1, "claude", "thr-1111111111", "follow the reasoning");
+        turn.thoughts = vec![ThoughtTrace {
+            duration_ms: 12_000,
+            tokens: Some(1_300),
+            summary: "Planning the fix".into(),
+        }];
+        turn.thoughts_omitted = 2;
+        turn.reasoning_tokens = Some(1_300);
+        turn.reasoning_source = Some(ReasoningSource::Estimate);
+        log.record_turn(turn, &dir).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join(TRACE_FILE))
+            .unwrap()
+            .write_all(
+                br#"{"uid":"e1-#2","epoch":1,"shell_id":2,"agent":"codex","lane":"shared","started_fresh":false,"status":"done","owner_intent":"before thoughts","steps_total":0,"steps_failed":0,"tokens":4}
+"#,
+            )
+            .unwrap();
+        let mut loaded = TraceLog::new();
+        loaded.replay(&dir);
+        assert_eq!(loaded.turns.len(), 2);
+        assert_eq!(loaded.turns[0].thoughts[0].summary, "Planning the fix");
+        assert_eq!(loaded.turns[0].reasoning_source, Some(ReasoningSource::Estimate));
+        assert_eq!(loaded.turns[0].thoughts_omitted, 2);
+        assert!(loaded.turns[1].thoughts.is_empty());
+        assert_eq!(loaded.turns[1].reasoning_tokens, None);
+        let view = loaded.format_trace_view(&["claude"], &HashMap::new(), &HashMap::new(), false);
+        assert!(view.contains("3 thoughts · ~1.3k est. reasoning"), "{view}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_thought_span_does_not_add_its_tokens_to_the_model_call_total() {
+        let dir = std::env::temp_dir().join(format!("ringo-trace-thought-span-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut chain = TraceChain::open(&dir);
+        chain
+            .record(
+                None,
+                "e1-#1",
+                4_000,
+                SpanKind::Thought,
+                "claude",
+                Some("opus"),
+                "thought",
+                Vec::new(),
+                None,
+                None,
+                None,
+                Some(SpanTokens {
+                    reasoning: Some(999),
+                    usage_known: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        chain
+            .record(
+                None,
+                "e1-#1",
+                5_000,
+                SpanKind::ModelCall,
+                "claude",
+                Some("opus"),
+                "subscription turn",
+                Vec::new(),
+                None,
+                None,
+                None,
+                Some(SpanTokens {
+                    input: 10,
+                    output: 4,
+                    reasoning: Some(10),
+                    usage_known: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let (summary, _) = TraceChain::audit(&dir);
+        assert!(summary.chain_intact, "{summary:?}");
+        assert_eq!(summary.thoughts, 1);
+        assert_eq!(summary.model_calls, 1);
+        assert_eq!(summary.total_reasoning_tokens, 10);
+        assert_eq!(summary.total_output_tokens, 4);
+        let report = TraceChain::format_audit_report(&dir);
+        assert!(report.contains("1 thought"), "{report}");
+        assert!(report.contains("10 reasoning"), "{report}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

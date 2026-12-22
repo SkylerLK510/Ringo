@@ -36,7 +36,10 @@ add a dark mode switch to the settings page
 - Its reasoning stays in the conversation: each stretch of thinking that says something, or takes 3 seconds or more,
   leaves a row such as "✻ thought for 12s · Reading the parser → Planning the fix", and the turn's last row adds up
   its thinking ("thought 40s"). Claude Code shows no reasoning text to programs that drive it, so Claude's rows say
-  only how long it thought and about how many tokens it spent. Under `/tier quick` or `/tier deep` the turn's header
+  only how long it thought and about how many tokens it spent. The session trace keeps up to 32 stretches per Claude or Codex turn,
+  including short ones the transcript skips. It records how long it lasted, the headlines the CLI showed, and the reasoning-token count.
+  Codex and agy report that count. Claude's print stream often has no text, so the trace keeps the duration and
+  Claude's own token estimate and labels the count as an estimate. Under `/tier quick` or `/tier deep` the turn's header
   names the effort the agent was asked for ("xhigh effort").
 - "a read there was refused" under a step means the agent could not look somewhere (on a Mac, its privacy protection
   keeps apps out of other apps' data and some personal folders). What it could not see may still be there, so check
@@ -52,7 +55,7 @@ add a dark mode switch to the settings page
   reply, the steps taken, the files changed and the change itself. No extra call writes it, and the turn's log says
   when it happens. Within one turn, the agents' own compaction is held off, since Ringo's record replaces it,
   unless `/compaction` names a window, which they then compact within. Your explicit native overrides (Claude's
-  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `DISABLE_AUTO_COMPACT`, Codex's `model_auto_compact_token_limit`) take precedence. `/compact` compacts any agent with zero model calls (starting a fresh thread from Ringo's ground-truth handoff; `/compact llm` runs Claude's native summary), `/handoff @AGENT` hands the conversation over to another agent with Ringo's record of it (bounded, with the whole record linked) at zero model cost, `/context` shows live fill, cache warmth, adaptive next-turn status, and session savings, and `/trace` (alias `/coverage`) shows thread lineage, compaction/handoff splits, and recorded turns across restarts, including which ran on the active native thread and how many peer turns are pending in this shell.
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `DISABLE_AUTO_COMPACT`, Codex's `model_auto_compact_token_limit`) take precedence. `/compact` compacts any agent with zero model calls (starting a fresh thread from Ringo's ground-truth handoff; `/compact llm` runs Claude's native summary), `/handoff @AGENT` hands the conversation over to another agent with Ringo's record of it (bounded, with the whole record linked) at zero model cost, `/context` shows live fill, cache warmth, adaptive next-turn status, and session savings, and `/trace` (alias `/coverage`) shows thread lineage, compaction/handoff splits, and recorded turns across restarts, including which ran on the active native thread, how many peer turns are pending in this shell, and how many reasoning stretches each recent turn recorded.
 - `/use [NAME] [TASK]` (also `/skills` or `/workflows`) auto-discovers your existing Claude Code skills (`.claude/skills`), commands (`.claude/commands`), agents (`.claude/agents`), and Codex skills (`.codex/skills`)—both project-local and user-home—and lets you run any of them on any connected subscription (e.g. `/use @codex my-claude-skill fix auth`).
 - To give every Claude turn your own rules (how you push, what never to do), write them in `rules.md` in Ringo's
   state folder (`~/.local/share/ringo/rules.md`). Keep it short: every line is read on every call.

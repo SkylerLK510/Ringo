@@ -1,6 +1,6 @@
 //! Agy stream-json event parser and per-adapter state.
 
-use super::{FAILED, NULL, Note, Parser, STARTED, Tokens, base_name, s, short, u};
+use super::{FAILED, NULL, Note, Parser, ReasoningScope, STARTED, Tokens, base_name, s, short, u};
 use crate::limits;
 use serde_json::Value;
 
@@ -87,6 +87,12 @@ impl Parser {
                             if call.total() > 0 {
                                 notes.push(Note::Context(call.total()));
                             }
+                            if let Some(n) = usage.get("thinking_tokens").and_then(Value::as_u64) {
+                                notes.push(Note::ReasoningReported {
+                                    tokens: n,
+                                    scope: ReasoningScope::Call,
+                                });
+                            }
                         }
                     }
                     _ => {}
@@ -103,6 +109,12 @@ impl Parser {
                     notes.push(Note::Tokens(agy_tokens(usage)));
                 } else {
                     notes.push(Note::Uncounted);
+                }
+                if let Some(n) = usage.get("thinking_tokens").and_then(Value::as_u64) {
+                    notes.push(Note::ReasoningReported {
+                        tokens: n,
+                        scope: ReasoningScope::ResultTotal,
+                    });
                 }
                 self.reply = s(r, "response").to_string();
                 let denied: Vec<&str> = r

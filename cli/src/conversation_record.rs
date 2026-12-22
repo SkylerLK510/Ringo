@@ -692,6 +692,7 @@ impl Session {
         }
         if fresh && let Some(old) = resume.take() {
             let usage = self.usage_so_far.remove(&(agent, old.clone()));
+            let reasoning = self.reasoning_so_far.remove(&(agent, old.clone()));
             // The replacement conversation has not been observed here: its watermark, if restored, is untrusted again.
             self.usage_synced.remove(&(agent, old.clone()));
             let context = self.context.remove(&agent);
@@ -700,7 +701,13 @@ impl Session {
             self.compactions += 1;
             self.context_saved = self.context_saved.saturating_add(saved);
             // Stashed on the job so a failure before dispatch can put the conversation back.
-            self.jobs[id - 1].fresh_rollback = Some((old, usage, context, saved));
+            self.jobs[id - 1].fresh_rollback = Some(FreshRollback {
+                thread: old,
+                usage,
+                reasoning,
+                context,
+                saved,
+            });
         }
         Some((text, note, body))
     }
@@ -743,9 +750,19 @@ impl Session {
         if let Some(untold) = untold {
             self.told.insert(agent, untold);
         }
-        if let Some((old, usage, context, saved)) = self.jobs[id - 1].fresh_rollback.take() {
+        if let Some(FreshRollback {
+            thread: old,
+            usage,
+            reasoning,
+            context,
+            saved,
+        }) = self.jobs[id - 1].fresh_rollback.take()
+        {
             if let Some(usage) = usage {
                 self.usage_so_far.insert((agent, old.clone()), usage);
+            }
+            if let Some(reasoning) = reasoning {
+                self.reasoning_so_far.insert((agent, old.clone()), reasoning);
             }
             self.threads.insert(agent, old);
             if let Some(context) = context {

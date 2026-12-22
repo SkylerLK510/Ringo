@@ -12298,6 +12298,10 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             compacted_by_provider: false,
             unknown_events: 0,
             first_unknown_event: None,
+            thoughts: Vec::new(),
+            thoughts_omitted: 0,
+            reasoning_tokens: None,
+            reasoning_source: None,
         };
         let sdir = s.dir.clone();
         s.trace.record_turn(trace_turn.clone(), &sdir).unwrap();

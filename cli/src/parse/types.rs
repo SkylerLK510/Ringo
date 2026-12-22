@@ -139,6 +139,17 @@ pub struct Permission {
     pub rule: String,
 }
 
+/// Whose total a reported reasoning-token count belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReasoningScope {
+    /// A thread-cumulative total (Codex `reasoningOutputTokens` on `tokenUsage.total`).
+    ThreadTotal,
+    /// One model call's own count (agy `step_update` usage).
+    Call,
+    /// Conversation total from agy's final result. Its delta replaces the per-call sum.
+    ResultTotal,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Note {
     /// The id that resumes this conversation.
@@ -156,6 +167,11 @@ pub enum Note {
     Reply(String),
     /// A stretch of the agent's own reasoning (not a subagent's), once it ends.
     Thought(Thought),
+    /// Reasoning tokens the subscription CLI reported. A present zero is a real report; a missing field emits nothing.
+    ReasoningReported {
+        tokens: u64,
+        scope: ReasoningScope,
+    },
     /// A step the agent took (a tool call or a command) and, once known, what came of it. An edit's step carries its
     /// changed lines after the first line, each starting with `-` or `+` (see `preview`).
     Step(String),

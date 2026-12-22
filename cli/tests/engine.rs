@@ -2053,12 +2053,11 @@ fn tiers_set_each_agents_effort_and_every_job_leaves_a_usage_record() {
             "{c}\n{x}\n{a}"
         );
     }
-    // every job that used tokens is in the record /usage totals. Claude: 7 a turn. Codex and agy count what a turn
-    // added to its thread's total, and these fakes answer with one thread and one total every time, so only their
-    // first turn adds any (12 and 2). Every counted call keeps a ledger row, including known zero usage.
+    // Each tier starts fresh. Even though the fakes reuse IDs, /clear discarded their watermarks.
+    // All four turns contribute Claude 7, Codex 12 and agy 2 each.
     let (day, first) = s.used_since(86_400);
     let total = |name: &str| day.get(name).map(|t| t.total()).unwrap_or(0);
-    assert_eq!((total("claude"), total("codex"), total("agy")), (28, 12, 2));
+    assert_eq!((total("claude"), total("codex"), total("agy")), (28, 48, 8));
     assert!(first.is_some());
     assert_eq!(
         fs::read_to_string(state.join("usage.jsonl")).unwrap().lines().count(),
