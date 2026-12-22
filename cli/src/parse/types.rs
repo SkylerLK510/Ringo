@@ -218,8 +218,9 @@ pub enum Note {
     Touched(String),
     /// The agent read this file (as the agent reported it, usually an absolute path): the working set of the turn.
     Read(String),
-    /// The agent ran a shell command, which may have written files it does not report (see `Session::end_with`).
-    Ran,
+    /// The agent ran a shell command, which may have written files it does not report (see `Session::end_with`): its
+    /// text, or nothing where the agent does not say it or a subagent ran it.
+    Ran(String),
     /// The agent called one of the owner's connectors (an MCP tool): the conversation's next turn keeps them.
     Connector,
     /// The turn cannot succeed; the runner stops the job.

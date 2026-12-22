@@ -249,7 +249,7 @@ impl Parser {
                         "{mark}$ {}{how}",
                         short(bare_command(s(item, "command")), 300)
                     )));
-                    notes.push(Note::Ran);
+                    notes.push(Note::Ran(bare_command(s(item, "command")).to_string()));
                 }
                 if how.is_empty() {
                     notes.extend(

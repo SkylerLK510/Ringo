@@ -712,7 +712,7 @@ impl StateLedger {
 /// An explicit retraction at the start of a sentence ("Actually, ...", "Never mind ...", "Ignore what I said ...").
 /// "Ignore" and "disregard" count only when they point back at something said before: "Ignore the lint warnings in
 /// generated files" is a new instruction, not a retraction of the rule about generated files.
-fn is_retraction(lower: &str) -> bool {
+pub(crate) fn is_retraction(lower: &str) -> bool {
     const OPENERS: &[&str] = &[
         "actually",
         "instead",
@@ -765,7 +765,7 @@ fn split_sentences(text: &str) -> Vec<&str> {
         .collect()
 }
 
-fn classify_constraint(lower: &str) -> Option<ConstraintKind> {
+pub(crate) fn classify_constraint(lower: &str) -> Option<ConstraintKind> {
     if lower.contains("never ")
         || lower.contains("do not ")
         || lower.contains("don't ")

@@ -65,7 +65,7 @@ impl Parser {
                 }
             }
             "ran" => {
-                notes.push(Note::Ran);
+                notes.push(Note::Ran(String::new()));
             }
             "partial" => {
                 let text = s(event, "text");

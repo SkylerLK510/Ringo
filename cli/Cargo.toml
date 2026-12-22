@@ -42,6 +42,11 @@ name = "scenariorun"
 path = "src/bin/scenariorun.rs"
 required-features = ["turnrun"]
 
+[[bin]]
+name = "recordrun"
+path = "src/bin/recordrun.rs"
+required-features = ["turnrun"]
+
 [[test]]
 name = "gate_scenarios"
 path = "tests/gate_scenarios.rs"

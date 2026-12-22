@@ -218,7 +218,10 @@ fn codex_turn() {
     let failed = r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","command":"make test","exitCode":2,"status":"failed"}}}"#;
     assert_eq!(
         run(Style::Codex, &[failed]).1,
-        [Note::Step("✗ $ make test · exit 2".into()), Note::Ran],
+        [
+            Note::Step("✗ $ make test · exit 2".into()),
+            Note::Ran("make test".into())
+        ],
         "a command may have written files it does not name"
     );
     // a request of the server's own is refused at once, so the turn never waits on it
@@ -332,9 +335,9 @@ fn ringos_own_tool_shows_its_steps_and_marks_the_files() {
         },
         Note::Touched("src/a.rs".into()),
         Note::Step("Edit src/a.rs · +1 −1".into()),
-        Note::Ran,
+        Note::Ran(String::new()),
         Note::Step("✗ $ make · exit 2".into()),
-        Note::Ran,
+        Note::Ran(String::new()),
         Note::Step("$ make -k · exit 0".into()),
         Note::Looked {
             kind: "search",
@@ -445,7 +448,7 @@ fn steps_read_as_what_they_did_and_edits_show_their_lines() {
             }, // only looked: no Ran
             Note::Read("/w/a.rs".into()), // and the file it read is the working set
             Note::Step("$ cargo test".into()),
-            Note::Ran,
+            Note::Ran("cargo test".into()),
             Note::Step("Edit a.rs · +1 −1\n- 1\n+ 2".into()),
             Note::Step("Write n.rs · 2 lines\n+ one\n+ two".into()),
         ]

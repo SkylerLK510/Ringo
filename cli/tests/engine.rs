@@ -2385,6 +2385,47 @@ fn a_restart_drops_nothing_from_the_shared_conversation() {
 }
 
 #[test]
+fn a_picked_record_reaches_the_agent_with_the_command_and_the_lines_to_open() {
+    let r = repo("picked-record");
+    let talks = CLAUDE_TALKS.replace(
+        r#""command":"true""#,
+        r#""command":"make drain SHARD_ID=shard-07","description":"Run the drain check""#,
+    );
+    let claude = fake(&root(), "claude-picked-record", &talks);
+    let heard_with = |select: bool| {
+        let mut s = session(&r, agent("claude"), &claude);
+        s.select_record = select;
+        said(&mut s, "claude", "BASH");
+        for n in 0..7 {
+            let log = format!("12:00:0{n}.250 INFO pool-{n} finished a request in 12ms\n").repeat(200);
+            said(&mut s, "claude", &format!("Never restart pool {n} by hand.\n{log}"));
+        }
+        said(&mut s, "claude", "GROW"); // its window passes the handoff size
+        let id = said(&mut s, "claude", "then");
+        let (heard, resumed) = claude_heard(&claude);
+        assert!(!resumed && heard.ends_with("The owner's new message:\nthen"), "{heard}");
+        let whole = fs::read_to_string(s.job(id).unwrap().dir.join("record.md")).unwrap();
+        (heard, whole)
+    };
+    let (recent, _) = heard_with(false);
+    let (picked, whole) = heard_with(true);
+    assert!(
+        !recent.contains("SHARD_ID") && !recent.contains("[…]"),
+        "off unless it is asked for: {recent}"
+    );
+    assert!(picked.contains("$ make drain SHARD_ID=shard-07"), "{picked}");
+    assert!(
+        (0..7).all(|n| picked.contains(&format!("Never restart pool {n} by hand."))),
+        "{picked}"
+    );
+    assert!(picked.contains("[…] marks where something is left out"), "{picked}");
+    let (_, rest) = picked.split_once("#3 · the owner to claude: [lines ").expect(&picked);
+    let line: usize = rest.split('-').next().unwrap().parse().unwrap();
+    let there = whole.lines().nth(line - 1).unwrap();
+    assert_eq!(there, "#3 · the owner to claude: Never restart pool 1 by hand.");
+}
+
+#[test]
 fn a_long_conversation_starts_fresh_after_a_restart_and_keeps_the_turns_before_it() {
     let r = repo("restart-long");
     let (codex, claude) = (

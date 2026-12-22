@@ -507,7 +507,8 @@ impl Parser {
             }
         }
         if name == "Bash" {
-            notes.push(Note::Ran);
+            let own = parent.is_none();
+            notes.push(Note::Ran(if own { s(input, "command") } else { "" }.to_string()));
         }
         if name == WORK {
             // its reply says what it did; until then, its first step is what it is at

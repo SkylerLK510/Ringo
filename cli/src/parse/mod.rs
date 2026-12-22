@@ -521,7 +521,7 @@ pub(super) fn work_notes(result: &Value) -> Vec<Note> {
                     .split_once(", ")
                     .filter(|(w, _)| w.contains(" · "))
                     .map_or(rest, |(what, _)| what);
-                notes.push(Note::Ran);
+                notes.push(Note::Ran(String::new())); // the step below says it
                 notes.push(Note::Step(format!("{mark}$ {}", short(what, 300))));
             }
             "find" | "refs" | "diff" | "diff:" => notes.push(Note::Looked {
