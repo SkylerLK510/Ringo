@@ -463,18 +463,14 @@ fn path_is_hidden(root: &Path, hidden: Option<&Hidden>, path: &str) -> bool {
     if h(path) || (norm != path && h(norm)) {
         return true;
     }
-    let Some(resolved) = real(&root.join(norm)) else {
+    let Some(resolved) = real(&root.join(path)) else {
         return false;
     };
-    let rel = resolved
-        .strip_prefix(root)
-        .ok()
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            canonical(root)
-                .ok()
-                .and_then(|canon| resolved.strip_prefix(&canon).ok().map(Path::to_path_buf))
-        });
+    let rel = resolved.strip_prefix(root).ok().map(Path::to_path_buf).or_else(|| {
+        canonical(root)
+            .ok()
+            .and_then(|canon| resolved.strip_prefix(&canon).ok().map(Path::to_path_buf))
+    });
     rel.is_some_and(|r| {
         let spelled = r.to_string_lossy().replace('\\', "/");
         !spelled.is_empty() && h(&spelled)
@@ -593,6 +589,7 @@ mod tests {
         std::os::unix::fs::symlink("secret.txt", dir.join("alias.txt")).unwrap();
         std::os::unix::fs::symlink("secrets", dir.join("dir_alias")).unwrap();
 
+        std::os::unix::fs::symlink("secret.txt", dir.join(" alias ")).unwrap();
         let root = canonical(&dir).unwrap();
         let hidden = |p: &str| p == "secret.txt" || p.starts_with("secrets/");
         let tree = Tree::new(&root, Some(&hidden));
@@ -602,6 +599,7 @@ mod tests {
             "secret.txt",
             "./secret.txt",
             "alias.txt",
+            " alias ",
             "secrets/./token.txt",
             "secrets//token.txt",
             "dir_alias/token.txt",

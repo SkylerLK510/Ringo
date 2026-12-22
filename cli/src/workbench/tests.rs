@@ -778,7 +778,10 @@ fn hidden_files_cannot_be_read_or_searched_via_aliases_or_symlinks() {
     ] {
         let r = p.bench.call(script);
         assert!(
-            r.failed && r.text.contains("prohibited") && !r.text.contains("TOP_SECRET_ALPHA") && !r.text.contains("TOP_SECRET_BETA"),
+            r.failed
+                && r.text.contains("prohibited")
+                && !r.text.contains("TOP_SECRET_ALPHA")
+                && !r.text.contains("TOP_SECRET_BETA"),
             "{script}: expected prohibition without leaking secret:\n{}",
             r.text
         );
