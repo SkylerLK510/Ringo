@@ -177,7 +177,7 @@ impl<'a> Tree<'a> {
     }
 
     pub fn is_hidden(&self, path: &str) -> bool {
-        self.hidden.is_some_and(|h| h(path))
+        path_is_hidden(self.root, self.hidden, path)
     }
 
     /// Tracked files and untracked ones git does not ignore, relative to the root; every file outside a git project.
@@ -397,7 +397,7 @@ impl<'a> Tree<'a> {
                                 return kept;
                             }
                             for (i, path) in paths.iter().enumerate().skip(from).take(16) {
-                                if hidden.is_some_and(|h| h(path)) {
+                                if path_is_hidden(root, hidden, path) {
                                     continue;
                                 }
                                 let full = root.join(path);
@@ -452,6 +452,29 @@ impl<'a> Tree<'a> {
             (!hits.is_empty()).then_some((file, hits))
         })
     }
+}
+
+fn path_is_hidden(root: &Path, hidden: Option<&Hidden>, path: &str) -> bool {
+    let Some(h) = hidden else {
+        return false;
+    };
+    let norm = path.trim().replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    if h(path) || (norm != path && h(norm)) {
+        return true;
+    }
+    let Some(resolved) = real(&root.join(path)) else {
+        return false;
+    };
+    let rel = resolved.strip_prefix(root).ok().map(Path::to_path_buf).or_else(|| {
+        canonical(root)
+            .ok()
+            .and_then(|canon| resolved.strip_prefix(&canon).ok().map(Path::to_path_buf))
+    });
+    rel.is_some_and(|r| {
+        let spelled = r.to_string_lossy().replace('\\', "/");
+        !spelled.is_empty() && h(&spelled)
+    })
 }
 
 /// `name` as a whole word.
@@ -553,5 +576,50 @@ mod tests {
     fn test_paths() {
         assert!(is_test_path("cli/tests/a.rs") && is_test_path("src/test_a.py") && is_test_path("a/b.test.ts"));
         assert!(!is_test_path("src/latest.rs") && !is_test_path("src/contest_a.py"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidden_matches_symlinks_non_normalized_paths_and_case_aliases() {
+        let dir = std::env::temp_dir().join(format!("ringo-tree-hidden-{}", crate::task::request_id()));
+        std::fs::create_dir_all(dir.join("secrets")).unwrap();
+        std::fs::write(dir.join("public.txt"), "visible\n").unwrap();
+        std::fs::write(dir.join("secret.txt"), "hidden-alpha\n").unwrap();
+        std::fs::write(dir.join("secrets/token.txt"), "hidden-beta\n").unwrap();
+        std::os::unix::fs::symlink("secret.txt", dir.join("alias.txt")).unwrap();
+        std::os::unix::fs::symlink("secrets", dir.join("dir_alias")).unwrap();
+
+        std::os::unix::fs::symlink("secret.txt", dir.join(" alias ")).unwrap();
+        let root = canonical(&dir).unwrap();
+        let hidden = |p: &str| p == "secret.txt" || p.starts_with("secrets/");
+        let tree = Tree::new(&root, Some(&hidden));
+
+        assert!(!tree.is_hidden("public.txt"));
+        for path in [
+            "secret.txt",
+            "./secret.txt",
+            "alias.txt",
+            " alias ",
+            "secrets/./token.txt",
+            "secrets//token.txt",
+            "dir_alias/token.txt",
+        ] {
+            assert!(tree.is_hidden(path), "expected hidden: {path}");
+        }
+        if dir.join("SECRET.TXT").exists() {
+            assert!(tree.is_hidden("SECRET.TXT"), "expected case alias to be hidden");
+        }
+
+        let scanned = tree.scan(
+            &[
+                "public.txt".into(),
+                "./secret.txt".into(),
+                "secrets/./token.txt".into(),
+                "dir_alias/token.txt".into(),
+            ],
+            |path, _| Some(path.to_string()),
+        );
+        assert_eq!(scanned, vec!["public.txt".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

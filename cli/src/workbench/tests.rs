@@ -752,3 +752,65 @@ fn partial_undo_retries_only_unrestored_files() {
     assert!(p.read("src/use.rs").contains("drop(n)"));
     assert_eq!(p.read("README.md"), "external\n");
 }
+
+#[cfg(unix)]
+#[test]
+fn hidden_files_cannot_be_read_or_searched_via_aliases_or_symlinks() {
+    let mut p = place("hidden-aliases", |c| {
+        c.write = false;
+        c.run = false;
+        c.hidden = Some(Arc::new(|path: &str| {
+            path == "secret.txt" || path == "secrets/token.txt" || path.starts_with("secrets/")
+        }));
+    });
+    p.put("secret.txt", "TOP_SECRET_ALPHA\n");
+    p.put("secrets/token.txt", "TOP_SECRET_BETA\n");
+    std::os::unix::fs::symlink("secret.txt", p.dir.join("work/alias.txt")).unwrap();
+    std::os::unix::fs::symlink("secrets", p.dir.join("work/dir_alias")).unwrap();
+
+    for script in [
+        "show ./secret.txt",
+        "show alias.txt",
+        "show secrets/./token.txt",
+        "show secrets//token.txt",
+        "show dir_alias/token.txt",
+        "find TOP_SECRET in alias.txt",
+    ] {
+        let r = p.bench.call(script);
+        assert!(
+            r.failed
+                && r.text.contains("prohibited")
+                && !r.text.contains("TOP_SECRET_ALPHA")
+                && !r.text.contains("TOP_SECRET_BETA"),
+            "{script}: expected prohibition without leaking secret:\n{}",
+            r.text
+        );
+    }
+
+    let r = p.bench.call("find TOP_SECRET in dir_alias");
+    assert!(
+        !r.text.contains("TOP_SECRET_ALPHA") && !r.text.contains("TOP_SECRET_BETA"),
+        "find TOP_SECRET in dir_alias leaked secret:\n{}",
+        r.text
+    );
+
+    // On case-insensitive filesystems (e.g. macOS APFS default), uppercase aliases must also be refused.
+    if p.dir.join("work/SECRET.TXT").exists() {
+        for script in ["show SECRET.TXT", "find TOP_SECRET in SECRET.TXT"] {
+            let r = p.bench.call(script);
+            assert!(
+                r.failed && r.text.contains("prohibited") && !r.text.contains("TOP_SECRET_ALPHA"),
+                "{script}: expected prohibition without leaking secret:\n{}",
+                r.text
+            );
+        }
+    }
+
+    for script in ["find TOP_SECRET", "show .", "diff"] {
+        let r = p.call(script);
+        assert!(
+            !r.contains("TOP_SECRET_ALPHA") && !r.contains("TOP_SECRET_BETA"),
+            "{script}: leaked secret:\n{r}"
+        );
+    }
+}

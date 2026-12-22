@@ -1,0 +1,224 @@
+"""Paired development benchmark. Private suite: see docs/reference/LIVE-TOOLS-BENCH.md."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import sys
+import time
+
+MODES = {"baseline": "0", "additive": "1", "strict": "strict"}
+
+
+def unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key: {key}")
+        obj[key] = value
+    return obj
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def snapshot(root):
+    files = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_symlink() or ".git" in p.relative_to(root).parts:
+            raise ValueError(f"export a clean source snapshot without links or .git: {p}")
+        if p.is_file():
+            files[str(p.relative_to(root))] = [digest(p), p.stat().st_mode]
+    if not files:
+        raise ValueError(f"empty snapshot: {root}")
+    return files
+
+
+def save(path, obj):
+    path.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n")
+
+
+def schedule(suite, arms, repeats, seed):
+    rng = random.Random(seed)
+    tasks = list(suite["tasks"])
+    rng.shuffle(tasks)
+    for i in range(repeats):
+        for index, task in enumerate(tasks):
+            for provider, model in sorted(suite["models"].items()):
+                offset = (index + i) % len(arms)
+                for arm in arms[offset:] + arms[:offset]:
+                    yield dict(task=task, repeat=i, provider=provider, model_id=model, arm=arm)
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", repo, *args], timeout=30, stderr=subprocess.PIPE)
+
+
+def prepare(folder, source, expected):
+    folder.mkdir()
+    for name in ("home", "state"):
+        (folder / name).mkdir()
+    repo = folder / "repo"
+    shutil.copytree(source, repo)
+    if snapshot(repo) != expected:
+        raise ValueError("source changed")
+    git(repo, "init", "-q")
+    git(repo, "add", "-f", ".")
+    git(repo, "-c", "user.email=bench@localhost", "-c", "user.name=Bench",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "Start")
+    return git(repo, "rev-parse", "HEAD").decode().strip()
+
+
+def binaries_for(build):
+    suffix = ".exe" if os.name == "nt" else ""
+    return [build / "examples" / ("bench_turn" + suffix), build / ("ringo" + suffix)]
+
+
+def turn(folder, row, case, build, limit, identity):
+    base = prepare(folder, case / "source", identity["files"])
+    env = dict(os.environ, RINGO_NATIVE_TOOLS=MODES[row["arm"]],
+               RINGO_RELEASE_HOME=str(folder / "state"))
+    start = time.monotonic()
+    with (folder / "driver.log").open("wb") as log:
+        try:
+            result = subprocess.run([*binaries_for(build),
+                                     row["provider"], row["model_id"], str(limit), identity["access"]],
+                                    input=(case / "prompt.txt").read_bytes(), cwd=folder,
+                                    stdout=subprocess.PIPE, stderr=log, env=env, timeout=limit + 30)
+        except subprocess.TimeoutExpired:
+            row.update(timeout=True, driver_timeout=True)
+            raise
+    row["seconds"] = round(time.monotonic() - start, 3)
+    result.check_returncode()
+    data = json.loads(result.stdout)
+    tree = Path(data.pop("tree")).resolve()
+    if not tree.is_relative_to(folder):
+        raise ValueError("unexpected worktree")
+    reply = folder / "reply.txt"
+    reply.write_text(data.pop("reply"))
+    row.update(data)
+    usage = folder / "state/native-uses.jsonl"
+    if usage.exists():
+        events = [json.loads(line) for line in usage.read_text().splitlines()]
+        row["do_calls"] = len(events)
+        row["failed_steps"] = sum(sum(e["failed"].values()) for e in events)
+        row["unknown_steps"] = sum(len(e["unknown"]) for e in events)
+    if not row["done"]:
+        return
+    git(tree, "add", "-A")
+    (folder / "change.patch").write_bytes(git(tree, "diff", "--cached", "--binary", base))
+    changed = git(tree, "diff", "--cached", "--no-renames", "--name-only", "-z", base)
+    row["changed"] = [os.fsdecode(p) for p in changed.split(b"\0") if p]
+    if identity["access"] == "read":
+        ignored = git(tree, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+        row["ignored_created"] = [os.fsdecode(p) for p in ignored.split(b"\0") if p]
+    with (folder / "grade.log").open("wb") as log:
+        grade = subprocess.run([sys.executable, "-I", case / "grade.py", reply],
+                               cwd=tree, stdout=log, stderr=log, timeout=60)
+    if grade.returncode not in (0, 1):
+        raise ValueError("grader error")
+    row["verified"] = grade.returncode == 0 and not (
+        identity["access"] == "read" and (row["changed"] or row["ignored_created"]))
+
+
+def summarize(rows):
+    report = {}
+    for provider in sorted({r["provider"] for r in rows}):
+        group = [r for r in rows if r["provider"] == provider]
+        baseline = {(r["task"], r["repeat"]): r for r in group if r["arm"] == "baseline"}
+        for arm in sorted({r["arm"] for r in group} - {"baseline"}):
+            pairs = [(baseline[r["task"], r["repeat"]], r) for r in group if r["arm"] == arm]
+            valid = [(a, b) for a, b in pairs if all(
+                "verified" in r and (not r.get("model") or r["model"] == r["model_id"])
+                for r in (a, b))
+                     and a.get("model") == b.get("model")]
+            out = dict(planned=len(pairs), graded=len(valid),
+                       incomplete=len(pairs) - len(valid),
+                       timeouts={k: sum(bool(p[i].get("timeout")) for p in pairs)
+                                 for i, k in enumerate(("baseline", arm))},
+                       model_unreported=sum(not a.get("model") for a, b in valid),
+                       wins=sum(b["verified"] and not a["verified"] for a, b in valid),
+                       losses=sum(a["verified"] and not b["verified"] for a, b in valid))
+            for n, label in enumerate(("baseline", arm)):
+                side = [p[n] for p in valid]
+                out[label] = {"passed": sum(r["verified"] for r in side)}
+                for k in ("tokens", "calls", "seconds", "denied"):
+                    if side and (k == "denied" or all(r.get(k) for r in side)):
+                        out[label][k] = round(sum(r[k] for r in side), 3)
+            report[f"{provider}/{arm}"] = out
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("suite", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--build", type=Path, default=Path("cli/target/release"))
+    parser.add_argument("--candidate", choices=["strict", "additive", "both"], default="additive")
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seconds", type=int, default=180)
+    parser.add_argument("--live", action="store_true")
+    args = parser.parse_args()
+    root, output, build = (p.resolve() for p in (args.suite, args.output, args.build))
+    for path in (root, output):
+        if subprocess.run(["git", "-C", next(p for p in [path, *path.parents] if p.exists()),
+                           "rev-parse", "--git-dir"], capture_output=True).returncode == 0:
+            parser.error("keep private suites and outputs outside Git repositories")
+    if output.is_relative_to(root):
+        parser.error("keep outputs outside the suite")
+    suite = json.loads((root / "suite.json").read_text(), object_pairs_hook=unique_object)
+    if (not isinstance(suite["models"], dict) or not isinstance(suite["tasks"], dict)
+            or any(not isinstance(m, str) or not m.strip() for m in suite["models"].values())
+            or not suite["models"] or set(suite["models"]) - {"claude", "codex"}
+            or not suite["tasks"]
+            or min(args.repeat, args.seconds) < 1):
+        parser.error("invalid models, tasks, repeats or timeout")
+    identities = {}
+    for name, access in suite["tasks"].items():
+        if name != Path(name).name or name in ("", ".", "..") or access not in ("read", "write"):
+            parser.error("invalid task")
+        case = root / name
+        identities[name] = dict(access=access, files=snapshot(case / "source"),
+                                prompt=digest(case / "prompt.txt"), grader=digest(case / "grade.py"))
+    arms = ["baseline"] + (["strict", "additive"] if args.candidate == "both" else [args.candidate])
+    rows = list(schedule(suite, arms, args.repeat, args.seed))
+    print(f"{len(rows)} scheduled turns, {args.seconds}s each", flush=True)
+    if not args.live:
+        return
+    binaries = binaries_for(build)
+    hashes = {str(p): digest(p) for p in binaries}
+    output.mkdir(mode=0o700, parents=True)
+    save(output / "plan.json", dict(rows=rows, inputs=identities, binaries=hashes,
+                                    seconds=args.seconds, seed=args.seed))
+    for index, row in enumerate(rows):
+        case = root / row["task"]
+        identity = identities[row["task"]]
+        folder = output / str(index)
+        if (any(digest(p) != hashes[str(p)] for p in binaries)
+                or digest(case / "prompt.txt") != identity["prompt"]
+                or digest(case / "grade.py") != identity["grader"]):
+            raise ValueError("benchmark inputs changed")
+        try:
+            turn(folder, row, case, build, args.seconds, identity)
+        except (OSError, ValueError, subprocess.SubprocessError, KeyError) as exc:
+            row["error"] = str(exc)
+        save(output / f"{index}.json", row)
+        print(index, row["provider"], row["arm"], row.get("verified", "incomplete"), flush=True)
+        if row.get("driver_timeout"):
+            print("Driver hung. Stopping schedule. Check for surviving provider processes.", file=sys.stderr)
+            break
+    report = summarize(rows)
+    save(output / "summary.json", report)
+    print(json.dumps(report, indent=2))
+    return int(any(r["planned"] != r["graded"] for r in report.values()))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    sys.exit(main())
