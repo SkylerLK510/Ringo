@@ -1066,6 +1066,14 @@ pub fn attribute(contexts: &[u64], b: u64) -> Option<(u64, u64, u64)> {
 }
 
 impl Job {
+    fn message_heading(&self) -> &'static str {
+        if self.handoff_from.is_some() {
+            "Handoff from another agent"
+        } else {
+            "The owner's new message"
+        }
+    }
+
     fn request_cancel(&self) {
         self.retry
             .lock()
@@ -3598,7 +3606,7 @@ impl Session {
                 && let Some(before) = self.told.remove(&agent)
             {
                 let rest = if sent == prompt {
-                    format!("The owner's new message:\n{prompt}")
+                    format!("{}:\n{prompt}", self.jobs[id - 1].message_heading())
                 } else {
                     sent
                 };

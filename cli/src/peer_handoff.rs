@@ -81,6 +81,13 @@ impl Session {
         self.transfers.iter().map(|t| t.queued + ASK_WAIT).min()
     }
 
+    /// A replacement turn must decide for itself whether the original brief still applies.
+    pub fn cancel_shared_transfer(&mut self, source: usize) -> bool {
+        let before = self.transfers.len();
+        self.transfers.retain(|t| t.parallel || t.source != source);
+        before != self.transfers.len()
+    }
+
     pub fn cancel_transfers_to(&mut self, target: Agent) -> usize {
         let before = self.transfers.len();
         self.transfers.retain(|t| t.target != target);

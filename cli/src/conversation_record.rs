@@ -212,6 +212,7 @@ impl Session {
         resume: &mut Option<String>,
         prompt: &str,
     ) -> Option<(String, String, usize)> {
+        let heading = self.jobs[id - 1].message_heading();
         let fills = self.context.get(&agent).copied().unwrap_or(0);
         let threshold = self.static_threshold(agent);
         let mut notes: Vec<String> = Vec::new();
@@ -657,7 +658,7 @@ impl Session {
         else {
             return busy.map(|busy| {
                 (
-                    format!("{busy}The owner's new message:\n{prompt}"),
+                    format!("{busy}{heading}:\n{prompt}"),
                     format!("told {} which turns are still at work here", agent.name()),
                     0,
                 )
@@ -685,7 +686,7 @@ impl Session {
         };
         let record_inline = text.len() as u64;
         let record_whole = whole.len() as u64;
-        let text = format!("{text}{}The owner's new message:\n{prompt}", busy.unwrap_or_default());
+        let text = format!("{text}{}{heading}:\n{prompt}", busy.unwrap_or_default());
         if fresh {
             self.jobs[id - 1].record_bytes = Some((record_inline, write_ok.then_some(record_whole)));
             self.told.remove(&agent); // the turns before the restart it had not heard are in the record (`carried`)

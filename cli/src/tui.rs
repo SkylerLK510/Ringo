@@ -2569,6 +2569,9 @@ impl App {
             match (&job.status, found) {
                 (Status::Done, 0) => self.say(format!("  ✓ review #{review} found no defects in #{turn}")),
                 (Status::Done, n) => {
+                    if self.s.cancel_shared_transfer(turn) {
+                        self.say(format!("  handoff from #{turn} cancelled pending revision"));
+                    }
                     let task = format!(
                         "Ringo's review #{review} of your change in #{turn} found {n} defect{}. Fix the \
                                         ones that are real, here in this folder, and say for each what you did; if one \
@@ -3359,6 +3362,13 @@ impl App {
                     job.activity = line.clone();
                 }
                 self.say(format!("  {line}"));
+                if matches!(
+                    record.verdict,
+                    ringo_cli::verify_gate::GateVerdict::Blocked | ringo_cli::verify_gate::GateVerdict::NeedsAttention
+                ) && self.s.cancel_shared_transfer(job_id)
+                {
+                    self.say(format!("  handoff from #{job_id} cancelled after failed verification"));
+                }
                 if record.verdict == ringo_cli::verify_gate::GateVerdict::Blocked {
                     // Ringo's own turn, queued like a review's revision: never steered into a running turn (its job
                     // would carry no root), never echoed or recorded as the owner's words, and its own job keeps the

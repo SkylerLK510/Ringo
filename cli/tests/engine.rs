@@ -6823,7 +6823,9 @@ fi"#,
     assert_eq!(s.jobs.len(), 3);
     assert_eq!(s.jobs[2].handoff_from, Some(source));
     assert!(!s.jobs[2].can_ask && !s.has_transfers());
-    assert!(turn_text(&codex).contains("verify the parser"));
+    let sent = turn_text(&codex);
+    assert!(sent.contains("verify the parser"));
+    assert!(!sent.contains("The owner's new message:\nHandoff from job"), "{sent}");
     assert_eq!(threads(&codex).last().unwrap()["params"]["sandbox"], "workspace-write");
     assert_eq!(fs::read_to_string(r.join("continuation.txt")).unwrap(), "continued\n");
     assert!(s.jobs[2].changed.contains(&"continuation.txt".to_owned()));
@@ -6849,6 +6851,10 @@ fi"#,
         assert_eq!(s.mode, current);
     }
     assert_eq!(s.jobs.len(), 9);
+    let pending = send(&mut s);
+    assert!(!s.cancel_shared_transfer(pending - 1));
+    assert!(s.cancel_shared_transfer(pending));
+    assert!(!s.has_transfers());
 }
 
 #[test]
