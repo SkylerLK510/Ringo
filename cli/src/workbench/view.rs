@@ -430,7 +430,7 @@ impl Workbench {
             }
             Err(why) => return Err(why),
         };
-        let mut tries: Vec<(Result<Regex, regex::Error>, &str)> = Vec::new();
+        let mut tries: Vec<(String, bool, &str)> = Vec::new();
         let build = |pattern: &str, loose: bool| {
             let pattern = if *word {
                 format!(r"\b(?:{pattern})\b")
@@ -446,34 +446,34 @@ impl Workbench {
         };
         let plain = regex::escape(&query);
         if *regex {
-            tries.push((build(&query, *ignore_case), ""));
-            tries.push((build(&plain, *ignore_case), " as plain text"));
-            tries.push((build(&query, true), " in any case"));
+            tries.push((query.clone(), *ignore_case, ""));
+            tries.push((plain.clone(), *ignore_case, " as plain text"));
+            tries.push((query.clone(), true, " in any case"));
         } else {
-            tries.push((build(&plain, *ignore_case), ""));
+            tries.push((plain.clone(), *ignore_case, ""));
             if query.contains(['|', '*', '\\', '[', '^', '$', '+', '?']) {
-                tries.push((build(&query, *ignore_case), " as a pattern"));
+                tries.push((query.clone(), *ignore_case, " as a pattern"));
             }
             // `fn go(|go(` is no pattern, but it is plain what it asks for
             if query.contains('|') {
                 let parts = query.split('|').map(str::trim).filter(|p| !p.is_empty());
                 let any: Vec<String> = parts.map(regex::escape).collect();
-                tries.push((build(&any.join("|"), *ignore_case), ", any of them"));
+                tries.push((any.join("|"), *ignore_case, ", any of them"));
             }
-            tries.push((build(&plain, true), " in any case"));
+            tries.push((plain, true, " in any case"));
             if let Some(loose) = loosely(&query) {
-                tries.push((build(&loose, true), " with its words joined any way"));
+                tries.push((loose, true, " with its words joined any way"));
             }
         }
         // grep's way to write `|`: right after the text as it stands
         if query.contains(r"\|") {
-            tries.insert(1, (build(&query.replace(r"\|", "|"), *ignore_case), " as a pattern"));
+            tries.insert(1, (query.replace(r"\|", "|"), *ignore_case, " as a pattern"));
         }
         let mut wrong = None;
         let mut hits: Vec<(File, Vec<usize>)> = Vec::new();
         let mut how = "";
-        for (re, note) in tries {
-            let re = match re {
+        for (pat, loose, note) in tries {
+            let re = match build(&pat, loose) {
                 Ok(re) => re,
                 Err(e) => {
                     wrong.get_or_insert(e.to_string().lines().last().unwrap_or("a bad pattern").to_string());

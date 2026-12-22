@@ -149,14 +149,18 @@ pub fn mask(text: &str, lang: Lang) -> Vec<u8> {
 }
 
 fn line_end(src: &[u8], from: usize) -> usize {
-    find(src, from, b"\n").unwrap_or(src.len())
+    src.get(from..)
+        .and_then(|rest| rest.iter().position(|&b| b == b'\n'))
+        .map_or(src.len(), |at| from + at)
 }
 
 fn find(src: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
-    src.get(from..)?
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|at| from + at)
+    let rest = src.get(from..)?;
+    match needle {
+        [] => Some(from),
+        [b] => rest.iter().position(|x| x == b).map(|at| from + at),
+        _ => rest.windows(needle.len()).position(|w| w == needle).map(|at| from + at),
+    }
 }
 
 fn word_before(src: &[u8], i: usize) -> bool {
