@@ -3057,83 +3057,85 @@ impl Session {
             .collect();
         let mut any = false;
         for id in asking {
-            let n = self.jobs[id - 1].asked + 1;
             let asks = self.jobs[id - 1].dir.join("asks");
-            let Ok(bytes) = fs::read(asks.join(format!("{n}.json"))) else {
-                continue;
-            };
-            any = true;
-            self.jobs[id - 1].asked = n;
-            // the server writes each ask whole; one that does not read is answered, not waited on
-            let ask = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
-            let Kind::Agent { agent: asker, .. } = self.jobs[id - 1].kind else {
-                continue;
-            };
-            let (name, question) = (
-                ask["agent"].as_str().unwrap_or(""),
-                ask["question"].as_str().unwrap_or(""),
-            );
-            let (answer, others) = (asks.join(format!("{n}.answer")), self.askable(asker));
-            let transfer = ask["handoff"] == true;
-            let target = match Agent::from_name(name).filter(|a| others.contains(a)) {
-                _ if n > MAX_ASKS => Err(format!(
-                    "this turn has asked {MAX_ASKS} times already: go on with what you have"
-                )),
-                None => Err(format!(
-                    "there is no agent {name} to ask here: {}",
-                    others.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ")
-                )),
-                Some(_)
-                    if question.trim().is_empty()
-                        || question.len() > ASK_QUESTION_MAX
-                        || question.contains("[image:") =>
-                {
-                    Err("invalid peer brief or attachment".into())
-                }
-                Some(target) if transfer => {
-                    let parallel = ask["parallel"] == true;
-                    match self.queue_transfer(id, target, question, parallel) {
-                        Ok(()) => {
-                            self.jobs[id - 1].push_log(format!("queued handoff to {name}"));
-                            answer_ask(
-                                &answer,
-                                true,
-                                if parallel {
-                                    "Queued in a separate worktree pending sign-in. Continue your own work."
-                                } else {
-                                    "Queued pending successful completion and sign-in verification. Finish your turn now."
-                                },
-                            );
-                        }
-                        Err(e) => answer_ask(&answer, false, &e),
-                    }
-                    continue;
-                }
-                Some(target) if self.busy_for(target).is_some() => {
-                    Err(format!("{name} is at work on something else: go on without it"))
-                }
-                Some(target) => Ok(target),
-            };
-            let started = target.and_then(|target| {
-                let prompt = format!(
-                    "{0} is in the middle of a turn for me and asks you:\n\n{question}\n\nAnswer {0} directly \
-                                      and briefly. Look at the files if it helps; change nothing.",
-                    asker.name()
+            loop {
+                let n = self.jobs[id - 1].asked + 1;
+                let Ok(bytes) = fs::read(asks.join(format!("{n}.json"))) else {
+                    break;
+                };
+                any = true;
+                self.jobs[id - 1].asked = n;
+                // the server writes each ask whole; one that does not read is answered, not waited on
+                let ask = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
+                let Kind::Agent { agent: asker, .. } = self.jobs[id - 1].kind else {
+                    break;
+                };
+                let (name, question) = (
+                    ask["agent"].as_str().unwrap_or(""),
+                    ask["question"].as_str().unwrap_or(""),
                 );
-                let started = self.launch_peer(target, &prompt, Mode::Read, false, None);
-                started.map_err(|e| format!("{name} could not be asked: {e}"))
-            });
-            match started {
-                Ok(asked) => {
-                    let job = &mut self.jobs[asked - 1];
-                    job.asked_by = Some((id, answer));
-                    // what it was told of the turns it missed is in its log (/show N); the conversation shows its answer
-                    job.fresh.retain(|said| !matches!(said, Said::Line(_)));
-                    self.jobs[id - 1].push_log(format!("asks {name}: {}", parse::short(question, 200)));
-                }
-                Err(why) => {
-                    self.jobs[id - 1].push_log(format!("asked {name}, and was told: {why}"));
-                    answer_ask(&answer, false, &why);
+                let (answer, others) = (asks.join(format!("{n}.answer")), self.askable(asker));
+                let transfer = ask["handoff"] == true;
+                let target = match Agent::from_name(name).filter(|a| others.contains(a)) {
+                    _ if n > MAX_ASKS => Err(format!(
+                        "this turn has asked {MAX_ASKS} times already: go on with what you have"
+                    )),
+                    None => Err(format!(
+                        "there is no agent {name} to ask here: {}",
+                        others.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ")
+                    )),
+                    Some(_)
+                        if question.trim().is_empty()
+                            || question.len() > ASK_QUESTION_MAX
+                            || question.contains("[image:") =>
+                    {
+                        Err("invalid peer brief or attachment".into())
+                    }
+                    Some(target) if transfer => {
+                        let parallel = ask["parallel"] == true;
+                        match self.queue_transfer(id, target, question, parallel) {
+                            Ok(()) => {
+                                self.jobs[id - 1].push_log(format!("queued handoff to {name}"));
+                                answer_ask(
+                                    &answer,
+                                    true,
+                                    if parallel {
+                                        "Queued in a separate worktree pending sign-in. Continue your own work."
+                                    } else {
+                                        "Queued pending successful completion and sign-in verification. Finish your turn now."
+                                    },
+                                );
+                            }
+                            Err(e) => answer_ask(&answer, false, &e),
+                        }
+                        continue;
+                    }
+                    Some(target) if self.busy_for(target).is_some() => {
+                        Err(format!("{name} is at work on something else: go on without it"))
+                    }
+                    Some(target) => Ok(target),
+                };
+                let started = target.and_then(|target| {
+                    let prompt = format!(
+                        "{0} is in the middle of a turn for me and asks you:\n\n{question}\n\nAnswer {0} directly \
+                                      and briefly. Look at the files if it helps; change nothing.",
+                        asker.name()
+                    );
+                    let started = self.launch_peer(target, &prompt, Mode::Read, false, None);
+                    started.map_err(|e| format!("{name} could not be asked: {e}"))
+                });
+                match started {
+                    Ok(asked) => {
+                        let job = &mut self.jobs[asked - 1];
+                        job.asked_by = Some((id, answer));
+                        // what it was told of the turns it missed is in its log (/show N); the conversation shows its answer
+                        job.fresh.retain(|said| !matches!(said, Said::Line(_)));
+                        self.jobs[id - 1].push_log(format!("asks {name}: {}", parse::short(question, 200)));
+                    }
+                    Err(why) => {
+                        self.jobs[id - 1].push_log(format!("asked {name}, and was told: {why}"));
+                        answer_ask(&answer, false, &why);
+                    }
                 }
             }
         }
@@ -5563,6 +5565,7 @@ impl Session {
         [
             self.awake.as_ref().and_then(|a| a.next_expiry()),
             self.warm.next_idle_expiry(),
+            self.next_transfer_deadline(),
         ]
         .into_iter()
         .flatten()

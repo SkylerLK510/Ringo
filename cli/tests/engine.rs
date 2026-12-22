@@ -6951,6 +6951,18 @@ fn peer_parallel_handoff_edits_an_isolated_copy_while_sender_continues() {
     let queued = s.launch_agent(from, false, "give codex a second task").unwrap();
     assert_eq!(wait(&mut s, queued), Status::Done);
     assert!(s.has_transfers());
+    assert!(s.has_active_transfers());
+    s.hold = Some("paused".into());
+    assert!(
+        !s.has_active_transfers(),
+        "parked transfer behind hold should not force fast TUI polling"
+    );
+    assert!(
+        s.next_idle_deadline().is_some(),
+        "parked transfer should still expose its queue deadline"
+    );
+    s.hold = None;
+    assert!(s.has_active_transfers());
     s.mode = Mode::Read;
     assert!(s.dispatch_transfer(&[from, to]).unwrap().contains("editing disabled"));
     assert!(!s.has_transfers());

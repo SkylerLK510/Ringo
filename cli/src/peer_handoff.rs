@@ -65,6 +65,22 @@ impl Session {
         !self.transfers.is_empty()
     }
 
+    /// True when a queued transfer needs fast polling (an in-flight sign-in probe or ready to dispatch).
+    /// Returns false when parked behind `self.hold` with no probe running so the TUI stays idle.
+    pub fn has_active_transfers(&self) -> bool {
+        if self.transfers.is_empty() {
+            return false;
+        }
+        if self.transfers.iter().any(|t| t.probe.is_some()) {
+            return true;
+        }
+        self.hold.is_none()
+    }
+
+    pub(crate) fn next_transfer_deadline(&self) -> Option<Instant> {
+        self.transfers.iter().map(|t| t.queued + ASK_WAIT).min()
+    }
+
     pub fn cancel_transfers_to(&mut self, target: Agent) -> usize {
         let before = self.transfers.len();
         self.transfers.retain(|t| t.target != target);

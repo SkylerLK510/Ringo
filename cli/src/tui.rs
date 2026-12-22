@@ -7001,7 +7001,7 @@ pub fn run(start: Start) -> ExitCode {
         // IDLE_POLL_MAX when idle (terminal input still wakes `event::poll` immediately).
         let now = Instant::now();
         let active_work = app.s.running() > 0
-            || app.s.has_transfers()
+            || app.s.has_active_transfers()
             || !app.plans.is_empty()
             || app.listing.is_some()
             || app.doctor_job.is_some()
