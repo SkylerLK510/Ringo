@@ -2400,6 +2400,7 @@ fn a_picked_record_reaches_the_agent_with_the_command_and_the_lines_to_open() {
             let log = format!("12:00:0{n}.250 INFO pool-{n} finished a request in 12ms\n").repeat(200);
             said(&mut s, "claude", &format!("Never restart pool {n} by hand.\n{log}"));
         }
+        said(&mut s, "claude", "what does […] mean here?");
         said(&mut s, "claude", "GROW"); // its window passes the handoff size
         let id = said(&mut s, "claude", "then");
         let (heard, resumed) = claude_heard(&claude);
@@ -2410,7 +2411,7 @@ fn a_picked_record_reaches_the_agent_with_the_command_and_the_lines_to_open() {
     let (recent, _) = heard_with(false);
     let (picked, whole) = heard_with(true);
     assert!(
-        !recent.contains("SHARD_ID") && !recent.contains("[…]"),
+        !recent.contains("SHARD_ID") && !recent.contains("marks where something is left out"),
         "off unless it is asked for: {recent}"
     );
     assert!(picked.contains("$ make drain SHARD_ID=shard-07"), "{picked}");

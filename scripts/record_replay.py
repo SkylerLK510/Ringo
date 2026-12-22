@@ -409,7 +409,7 @@ def score_session(binary, session, budgets, arms, common, commands=True):
 def cmd_score(a):
     everything = load(a.sessions, 'all')
     sessions = [s for s in everything if a.split in ('all', s['split'])]
-    common = common_words(everything)
+    common = common_words([s for s in everything if s['split'] == 'dev'])  # the held-out half sets nothing
     budgets = [int(b) for b in a.budgets.split(',')]
     arms = a.arms.split(',')
     base = arms[0]
@@ -512,7 +512,7 @@ def feature_rows(binary, session, common, most=20_000):
 
 def cmd_fit(a):
     everything = load(a.sessions, 'all')
-    common = common_words(everything)
+    common = common_words([s for s in everything if s['split'] == 'dev'])  # the held-out half sets nothing
     sessions = [s for s in everything if s['split'] == 'dev']
     with ThreadPoolExecutor(a.jobs) as pool:
         got = list(pool.map(lambda s: feature_rows(a.binary, s, common), sessions))

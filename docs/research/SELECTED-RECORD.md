@@ -6,8 +6,9 @@ Date: 2026-12-22. Status: built, off by default (`RINGO_SELECT_RECORD=1`), measu
 been compared with and without it.
 
 When a conversation is cheaper to restart than to continue, Ringo starts a fresh agent from its own record of the
-turns, made without a model call. A record that does not fit was cut by age: the newest turns whole, each older turn to
-the same short form. This change picks what goes in by what it is worth to the next agent, in the same number of bytes.
+turns, made without a model call. A record that does not fit was cut by age: the newest turns whole, each older turn
+to the same short form. This change picks what goes in by what it is worth to the next agent, in the same number of
+bytes.
 
 ## Result
 
@@ -17,31 +18,31 @@ would have held. Difference in points, with a 95% interval over independent sess
 
 | Held-out half: 17 sessions, 12 independent | By age (today) | Picked | Difference | Sessions better / worse |
 |---|---|---|---|---|
-| Details the agent went back to in the next turn | 35.9% | 52.8% | +16.9 [+6.1, +25.7] | 10 / 1 |
-| Details it went back to in any later turn | 22.1% | 39.3% | +17.2 [+12.6, +21.7] | 10 / 0 |
-| Ordinary words its next reply took from earlier turns | 99.7% | 88.8% | **−10.9 [−26.8, −1.6]** | 0 / 7 |
+| Details the agent went back to in the next turn | 35.9% | 53.4% | +17.5 [+6.5, +26.5] | 10 / 1 |
+| Details it went back to in any later turn | 22.1% | 39.4% | +17.3 [+12.6, +21.8] | 10 / 0 |
+| Ordinary words its next reply took from earlier turns | 99.8% | 87.8% | **−12.0 [−27.3, −2.2]** | 0 / 8 |
 | Sentences the owner typed, held word for word | 100% | 100% | 0 | 0 / 0 |
-| Record size, mean bytes | 16,145 | 15,968 | | |
+| Record size, mean bytes | 16,145 | 15,967 | | |
 
 | Development half: 15 sessions, 12 independent | By age (today) | Picked | Difference | Sessions better / worse |
 |---|---|---|---|---|
-| Details, next turn | 38.5% | 53.4% | +14.8 [+7.2, +21.7] | 10 / 1 |
-| Details, any later turn | 22.8% | 43.5% | +20.7 [+15.5, +26.0] | 9 / 0 |
-| Ordinary words | 91.5% | 90.9% | −0.6 [−7.6, +7.3] | 4 / 4 |
+| Details, next turn | 38.5% | 53.8% | +15.3 [+7.6, +22.1] | 10 / 1 |
+| Details, any later turn | 22.8% | 43.5% | +20.6 [+15.6, +25.9] | 9 / 0 |
+| Ordinary words | 90.3% | 92.2% | +1.9 [−4.2, +9.4] | 5 / 2 |
 | Sentences the owner typed | 100% | 100% | 0 | 0 / 0 |
 
 What this does and does not say:
 
 - **It costs some explanation.** More exact detail in the same bytes leaves less of the replies' wording. On the
-  held-out half one short session, with five such words to find in two replies, makes up most of the 10.9 points; the
-  other sessions that lost any lost up to 9.
+  held-out half one short session, with eight such words to find in two replies, makes up 7.8 of the 12 points; the
+  others that lost any lost 1 to 18.
 - **Most of the gain is the commands.** Without command text in either record, picking alone gives +2.1 [+0.1, +5.7]
-  for the next turn and +3.2 [+0.1, +9.0] later on the held-out half (+4.6 [−0.7, +9.1] and +8.4 [+2.6, +15.9] on the
+  for the next turn and +3.2 [+0.1, +9.0] later on the held-out half (+4.2 [−1.0, +8.8] and +8.3 [+2.6, +15.9] on the
   development half). With the commands but newest first instead of weighed, the held-out gains are +9.2 [−1.2, +18.8]
-  and +5.9 [−4.1, +14.1], and ordinary words fall by 18.4. It takes both.
-- **It holds at tighter limits, by less.** At 16,000 bytes the held-out gains are +15.2 and +14.7 points, at 8,000
-  +11.3 and +16.6 (development half: +9.6 and +14.5, +3.2 [−1.2, +6.7] and +8.2). There the owner's sentences no longer
-  all fit, and the picked record holds 1 to 4 points fewer of them than today's. The shell's limit is 60,000.
+  and +5.9 [−4.1, +14.1], and ordinary words fall by 18.6. It takes both.
+- **It holds at tighter limits, by less.** At 16,000 bytes the held-out gains are +15.7 and +14.8 points, at 8,000
+  +11.9 and +16.6 (development half: +10.3 and +14.4, +3.2 [−1.3, +6.8] and +8.6). There the owner's sentences no
+  longer all fit, and the picked record holds 1 to 4 points fewer of them than today's. The shell's limit is 60,000.
 - **It is not a task result.** Holding a detail is not the same as using it, and an agent can often find a missing one
   again by looking. The measure is also close to what the picking aims at; the last two rows are there because it does
   not aim at them.
@@ -60,16 +61,18 @@ The replay below shows where the details an agent went back to had first stood (
 | The owner's messages | 3.6% | 2.3% | yes |
 | What agents said on the way | 1.9% | 0.9% | no |
 
-About a third of them were in commands the record does not keep, and only 5% to 32% of any row came from the newest turn, which is
-the one part cutting by age protects.
+About a third of them were in commands the record does not keep, and only 5% to 32% of any row came from the newest
+turn, which is the one part cutting by age protects.
 
 ## How it picks
 
 `cli/src/record_select.rs`. It runs only when the ordinary record leaves something out.
 
-1. **Take the turns apart** into sentences, lines and commands. A unit is a slice of the original; nothing is rephrased.
+1. **Take the turns apart** into sentences, lines and commands. A unit is a slice of the original; nothing is
+   rephrased.
 2. **Set the floor.** The newest turn, the owner's first request, their rules and corrections, and every message short
-   enough to have been typed go in before anything competes, in up to half the space. A long message is mostly paste, so only its prose does.
+   enough to have been typed go in before anything competes, in up to half the space. A long message is mostly paste,
+   so only its prose does.
 3. **Weigh the rest.** Each detail in a unit is worth the chance that an agent goes back to it, given what is known
    when the record is made: how many turns used it, whether the newest did, whether it stood in a command, a reply or
    a file list. A detail already in the record is worth nothing more, so nothing is told twice.
@@ -78,11 +81,12 @@ the one part cutting by age protects.
    (`[lines 120-164]`), so an agent can open just those.
 
 The weights are 22 fixed integers from a logistic regression on the development half. All arithmetic is on integers
-and ties break by position, so a conversation gives the same record on every platform and every run. The slowest record
-in the replay took 60 ms.
+and ties break by position, so a conversation gives the same record on every platform and every run. The slowest
+record in the replay took 53 ms.
 
-Commands are kept from now on for this (200 a turn, 2,000 bytes each). Lines that may hold a credential are replaced
-before they are stored; the check is a list of patterns and can miss one.
+Commands are kept from now on for this (200 a turn, 2,000 bytes each, marked where cut). Lines that may hold a
+credential are replaced before they are stored, and in the steps a picked record shows; the check is a list of
+patterns and can miss one.
 
 ## What the research says
 
@@ -101,24 +105,24 @@ Each figure is the source's own. None was reproduced here.
 ## Tried and dropped
 
 - **Weighing up what the owner's next message names.** Ringo has that message when it makes the record, so this looked
-  like the strongest signal. On the development half, taking it out changed the next turn by −0.8 points [−2, 0] and
-  later turns by +2.9 [0, +8]. In no group of turns was it worth more than 1.2 points,
-  including those whose message named three or more things last mentioned over two turns before (0.1). What the message
-  names is already in the prompt.
-- **Weighing identifiers only.** It holds the most detail (+23.7 next turn, held out) and loses 44 points of ordinary
-  words. The replies became a list of names with no account of them.
+  like the strongest signal. On the development half, before the last fit, taking it out changed the next turn by −0.8
+  points [−2, 0] and later turns by +2.9 [0, +8]. In no group of turns was it worth more than 1.2 points, including
+  those whose message named three or more things last mentioned over two turns before (0.1). What the message names is
+  already in the prompt.
+- **Weighing identifiers only.** It holds the most detail (+23.8 next turn, held out) and loses 40 points of ordinary
+  words.
 - **Carrying what agents said on the way.** Under 2% of what was gone back to.
 
-Taking out the reuse signal costs about a point on the development half and gains 1.6 on the held-out half: it is not
-shown to help. Recency adds 1 to 3 points. Where a term stood gives up 2 to 6 points of detail to keep 14 to 22 of
-ordinary words. The weights keep all three as fitted.
+Taking out the reuse signal costs under a point on the development half and gains 1.4 on the held-out half: it is not
+shown to help. Recency adds 0.5 to 3.4 points. Where a term stood gives up at most 5 points of detail to keep 15 to 23
+of ordinary words. The weights keep all three as fitted.
 
 ## How it was measured
 
 `scripts/record_replay.py`, with no model call. A recorded session shows what its agent needed: a detail it used in a
 turn before that turn's owner message or any tool result had shown it can only have come from earlier turns. At every
-turn from the fourth on, the script asks the real record builder (`recordrun`, built with `--features turnrun`) for the
-record a fresh agent would have been sent, and counts those details in it.
+turn from the fourth on, the script asks the real record builder (`recordrun`, built with `--features turnrun`) for
+the record a fresh agent would have been sent, and counts those details in it.
 
 - The sessions are 32 of one person's Claude Code and Codex conversations of four or more turns, from this machine.
   They stay private; only totals are published.
@@ -126,9 +130,13 @@ record a fresh agent would have been sent, and counts those details in it.
   independent ones, split in half by a hash. Intervals resample those, 2,000 times.
 - Weights, shares and the word weight were set on the development half. The table of where details came from, which
   led to carrying commands, was made from all 32 sessions, so that choice had seen the held-out half.
-- **The held-out half was run twice.** The first, blind run gave the same gains (+16.9 and +17.2) and showed a fault: in
-  one session a short owner message inside markup was taken for paste and dropped, so owner sentences fell to 90.9%.
-  The floor now keeps every short message whole. The numbers above are from the second run.
+- **The held-out half was run three times.** The first run was blind: +16.9 and +17.2 points of detail, −10.9 of
+  ordinary words. It also showed a fault: in one session a short owner message inside markup was taken for paste and
+  dropped, so owner sentences fell to 90.9%. The floor now keeps every short message whole, and a second run gave the
+  same gains with 100%. A review then found that the list of common words had been counted over both halves and that a
+  unit could be passed over after its turn had been opened. Both were fixed, the weights fitted again on the
+  development half alone, and the third run is the table above. Apart from that one rule, nothing was changed in
+  answer to a held-out result.
 
 To repeat it on your own transcripts, keeping them outside the checkout:
 

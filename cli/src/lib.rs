@@ -1147,12 +1147,19 @@ impl Job {
         if command.is_empty() {
             return;
         }
-        let mut end = command.len().min(COMMAND_BYTES);
-        while !command.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.commands.retain(|c| c != &command[..end]);
-        self.commands.push_back(command[..end].to_string());
+        let command = match command.len() > COMMAND_BYTES {
+            // the mark a picked record uses: what is left out here may be what made the command do what it did
+            true => {
+                let mut end = COMMAND_BYTES - record_select::GAP.len() - 1;
+                while !command.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}\n{}", &command[..end], record_select::GAP)
+            }
+            false => command,
+        };
+        self.commands.retain(|c| *c != command);
+        self.commands.push_back(command);
         if self.commands.len() > COMMANDS {
             self.commands.pop_front();
         }

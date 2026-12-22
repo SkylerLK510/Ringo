@@ -38,8 +38,9 @@ const CLOSING_BYTES: usize = 160;
 pub struct Turn {
     /// `#3 · the owner to codex: `, as every record opens a turn.
     pub head: String,
-    /// `codex: `, or how a turn that ended badly opens its reply.
+    /// `codex: `, or how a turn that ended badly opens its reply; that is told even when nothing of the reply is.
     pub reply_head: String,
+    pub ended_badly: bool,
     /// Whether `said` is the owner's own message; a question one agent put to another is not.
     pub owner: bool,
     /// Whether the reply is told whole where it fits: agents talking to each other hear each other out.
@@ -210,12 +211,12 @@ struct Odds {
     features: [i32; FEATURES.len()],
 }
 const TERMS: Odds = Odds {
-    base: -317,
-    features: [5, 12, 93, 103, 143, -7, -58, 50, 10, -6],
+    base: -316,
+    features: [6, 11, 93, 100, 143, -7, -58, 50, 9, -4],
 };
 const WORDS: Odds = Odds {
-    base: -475,
-    features: [0, 0, 96, 71, 31, -12, 24, 217, -16, 0],
+    base: -497,
+    features: [0, 0, 96, 85, 26, -4, 29, 226, -17, 0],
 };
 
 /// Chances in 100,000 at log-odds -8.0, -7.5, ... 4.0. A table, not `exp`: libm differs between platforms.
@@ -373,6 +374,19 @@ pub(crate) fn without_secrets(command: &str) -> String {
     match lines.iter().all(|l| *l == HIDDEN || l.trim().is_empty()) {
         true => String::new(),
         false => lines.join("\n"),
+    }
+}
+
+/// A step's line, without the command in it where that may hold a credential: how it ended is still told.
+pub(crate) fn step_without_secrets(step: &str) -> String {
+    let marks = [crate::parse::FAILED, crate::parse::UNFINISHED];
+    let mark = marks.iter().find(|m| step.starts_with(**m)).copied().unwrap_or("");
+    if !step[mark.len()..].starts_with("$ ") || !may_hold_secret(step) {
+        return step.to_string();
+    }
+    match step.rsplit_once(" · ").filter(|(_, how)| !may_hold_secret(how)) {
+        Some((_, how)) => format!("{mark}{HIDDEN} · {how}"),
+        None => format!("{mark}{HIDDEN}"),
     }
 }
 
@@ -693,6 +707,9 @@ impl<'a> Picker<'a> {
         let opened = &self.opened[u.turn];
         if !opened[PARTS] {
             cost += turn.head.len() + MARK + turn.lines.map_or(0, |(a, b)| lines_label(a, b).len());
+            if turn.ended_badly {
+                cost += turn.reply_head.len() + MARK;
+            }
         }
         if !opened[u.part as usize] {
             cost += 1 + match u.part {
@@ -753,8 +770,9 @@ impl<'a> Picker<'a> {
         }
     }
 
-    /// Picks from `units` by worth per byte until none fits or none adds anything. Worth only falls as terms are
-    /// held, so a unit whose worth is still what the heap says is the best one left (Minoux's lazy evaluation).
+    /// Picks from `units` by worth per byte until none fits or none adds anything (Minoux's lazy evaluation). What a
+    /// unit is worth only falls as terms are held, so a bid is at worst too high, and is made again when its turn comes.
+    /// Its cost falls when its turn, part, text or heading is opened by another; those bids are made again at once.
     fn take_best(&mut self, units: impl Iterator<Item = usize>, limit: usize) {
         #[derive(PartialEq, Eq)]
         struct Bid {
@@ -779,7 +797,9 @@ impl<'a> Picker<'a> {
             cost: p.cost(unit) as i64,
             unit,
         };
-        let mut heap: BinaryHeap<Bid> = units.filter(|u| !self.picked[*u]).map(|u| bid(self, u)).collect();
+        let mut open = vec![false; self.book.units.len()];
+        units.for_each(|u| open[u] = !self.picked[u]);
+        let mut heap: BinaryHeap<Bid> = (0..open.len()).filter(|u| open[*u]).map(|u| bid(self, u)).collect();
         while let Some(top) = heap.pop() {
             if self.picked[top.unit] || top.gain <= 0 {
                 continue;
@@ -789,7 +809,21 @@ impl<'a> Picker<'a> {
                 heap.push(now);
                 continue;
             }
-            self.take(top.unit, limit);
+            let all = &self.book.units;
+            let u = &all[top.unit];
+            let (opened, begun) = (self.opened[u.turn], self.begun[u.text]);
+            let headed = self.with_lead(top.unit).count() > 1;
+            if !self.take(top.unit, limit) {
+                continue;
+            }
+            let cheaper = if opened != self.opened[u.turn] {
+                all.partition_point(|v| v.turn < u.turn)..all.partition_point(|v| v.turn <= u.turn)
+            } else if !begun || headed || u.under.is_none() {
+                all.partition_point(|v| v.text < u.text)..all.partition_point(|v| v.text <= u.text)
+            } else {
+                0..0
+            };
+            heap.extend(cheaper.filter(|v| open[*v] && !self.picked[*v]).map(|v| bid(self, v)));
         }
     }
 }
@@ -819,7 +853,12 @@ fn join_slices(text: &str, slices: &[(usize, usize)], all: &[(usize, usize)]) ->
             out.push_str(GAP);
             out.push(if between.contains('\n') { '\n' } else { ' ' });
         } else if at > 0 {
-            out.push_str(if between.contains("\n\n") { "\n" } else { between });
+            // only spaces and line ends: one of either says as much, and is what a unit is charged for
+            out.push_str(match (between.contains('\n'), between.is_empty()) {
+                (true, _) => "\n",
+                (false, true) => "",
+                (false, false) => " ",
+            });
         }
         out.push_str(text[*start..*end].trim_end());
         // a slice cut after a sentence ends in the space that follows it
@@ -869,6 +908,10 @@ fn show(book: &Book, picked: &[bool]) -> String {
         if let Some((part, nth, picked, all)) = shown(Part::Reply).find(|p| !p.2.is_empty()) {
             out.push_str(&turn.reply_head);
             out.push_str(&join_slices(text(*part, *nth), picked, all));
+            out.push('\n');
+        } else if turn.ended_badly {
+            out.push_str(&turn.reply_head);
+            out.push_str(if turn.reply.is_empty() { "" } else { GAP });
             out.push('\n');
         }
         for (part, head) in [(Part::Failed, FAILED_HEAD), (Part::Step, STEP_HEAD)] {
@@ -1053,7 +1096,6 @@ pub fn select(turns: &[Turn], ids: &[usize], budget: usize, weights: &Weights) -
             out.push_str(&line);
         }
     }
-    debug_assert!(out.len() <= budget, "{} of {budget} bytes", out.len());
     (out.len() <= budget).then_some(out)
 }
 
@@ -1344,6 +1386,18 @@ mod tests {
         ] {
             assert_eq!(without_secrets(line), line);
         }
+        assert_eq!(
+            step_without_secrets("✗ $ mysql --password=x · exit 1"),
+            format!("✗ {HIDDEN} · exit 1")
+        );
+        assert_eq!(
+            step_without_secrets("◌ $ curl -H 'X-Token: abc'"),
+            format!("◌ {HIDDEN}")
+        );
+        assert_eq!(
+            step_without_secrets("✗ Count the tokens · exit 1"),
+            "✗ Count the tokens · exit 1"
+        );
         let kept = without_secrets("cd app\nexport DB_PASSWORD=x\nmake BUILD_ID=77 run");
         assert_eq!(kept, format!("cd app\n{HIDDEN}\nmake BUILD_ID=77 run"));
         let mut turns = vec![turn(1, "start", "done"), turn(2, "ok", "done")];
@@ -1372,6 +1426,56 @@ mod tests {
         assert!(
             STOP.iter()
                 .all(|w| w.len() >= 4 && w.bytes().all(|b| b.is_ascii_lowercase()))
+        );
+    }
+
+    #[test]
+    fn the_best_unit_left_is_always_the_one_picked() {
+        let mut dice = Dice(0x51_7C_C1_B7);
+        for _ in 0..150 {
+            let turns = dice.conversation();
+            let book = Book::open(&turns);
+            let limit = 200 + dice.roll(3_000);
+            let mut lazy = Picker::new(&book, &Weights::default());
+            lazy.take_best(0..book.units.len(), limit);
+            // the same by weighing every unit again before each pick
+            let mut plain = Picker::new(&book, &Weights::default());
+            while let Some(best) = (0..book.units.len())
+                .filter(|u| !plain.picked[*u] && plain.gain(*u) > 0 && plain.used + plain.cost(*u) <= limit)
+                .max_by(|a, b| {
+                    let worth = |x: usize, y: usize| plain.gain(x) * plain.cost(y) as i64;
+                    worth(*a, *b).cmp(&worth(*b, *a)).then(a.cmp(b))
+                })
+            {
+                assert!(plain.take(best, limit));
+            }
+            assert_eq!(lazy.picked, plain.picked);
+        }
+    }
+
+    #[test]
+    fn spaces_between_two_picked_lines_take_no_room() {
+        let mut turns = vec![turn(1, "start", "done"), turn(2, "ok", "done")];
+        turns[0].said = format!("Keep this{}\nNever deploy.", " ".repeat(800));
+        let record = pick(&turns, 500).unwrap();
+        assert!(record.contains("Keep this\nNever deploy."), "{record}");
+    }
+
+    #[test]
+    fn a_turn_that_ended_badly_says_so_even_when_its_reply_is_left_out() {
+        let mut turns = vec![
+            turn(1, "start", ""),
+            turn(2, "again", "well then"),
+            turn(3, "ok", "done"),
+        ];
+        turns[0].reply_head = "codex: (failed: exit 143)".into();
+        turns[1].reply_head = "codex (stopped before it finished; what it said by then): ".into();
+        (turns[0].ended_badly, turns[1].ended_badly) = (true, true);
+        let record = pick(&turns, 900).unwrap();
+        assert!(record.contains("start\ncodex: (failed: exit 143)\n"), "{record}");
+        assert!(
+            record.contains(&format!("again\n{}{GAP}\n", turns[1].reply_head)),
+            "{record}"
         );
     }
 

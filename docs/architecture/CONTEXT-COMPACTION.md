@@ -13,7 +13,7 @@ reach a record only when it is set.
 - A conversation that fits is told as before. A record that cannot be picked falls back to the one cut by age.
 
 On recorded sessions it held 53% of the details agents went back to in the next turn against 36%, in the same bytes,
-and 11 points fewer of the ordinary words. See [Picking what a fresh agent is told](../research/SELECTED-RECORD.md) for
+and 12 points fewer of the ordinary words. See [Picking what a fresh agent is told](../research/SELECTED-RECORD.md) for
 the method, sources and limits. It has not been compared in live use.
 
 ## Experimental repeated lines in Adaptive handoffs
