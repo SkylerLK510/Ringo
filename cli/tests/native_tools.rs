@@ -133,6 +133,20 @@ fn an_always_ask_rule_holds_for_the_tool_too() {
 }
 
 #[test]
+fn claude_keeps_its_own_tools_when_project_rules_apply() {
+    let place = Place::new("claude-rules");
+    let dir = place.0.join("repo/.claude");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("settings.json"), r#"{"permissions":{"deny":["Read(.env)"]}}"#).unwrap();
+    assert!(
+        !place
+            .args("logging", Mode::Auto, true, false)
+            .iter()
+            .any(|a| a.contains("ringo_work"))
+    );
+}
+
+#[test]
 fn claude_is_given_the_tool_only_when_it_is_on_and_only_what_the_turn_may_do() {
     let place = Place::new("claude");
     let off = place.args("logging", Mode::Read, false, false);
@@ -238,4 +252,28 @@ fn a_resumed_conversation_keeps_the_numbers_it_was_shown_and_a_new_one_starts_wi
             .starts_with("import sys\n\ndef f(x):"),
         "{said}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn terminating_do_stops_the_command_group() {
+    let place = Place::new("stop");
+    let root = place.0.join("repo");
+    let mut process = Command::new(env!("CARGO_BIN_EXE_ringo"))
+        .current_dir(&root)
+        .args(["do", "--run", "--state"])
+        .arg(place.0.join("state"))
+        .arg("run echo ready > started; sleep 1; echo late > finished")
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !root.join("started").exists() {
+        assert!(process.try_wait().unwrap().is_none() && Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // SAFETY: this is our unreaped child.
+    assert_eq!(unsafe { libc::kill(process.id() as i32, libc::SIGTERM) }, 0);
+    assert_eq!(process.wait().unwrap().code(), Some(128 + libc::SIGTERM));
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(!root.join("finished").exists());
 }

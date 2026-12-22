@@ -2,7 +2,7 @@
 
 use super::{
     DefaultEffort, FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, STEER_ID, Tokens, bare_command, base_name, diff_rows,
-    edit_step, preview, s, short, u, version_of, work_notes,
+    edit_step, preview, s, short, u, version_of,
 };
 use crate::limits::{self, Limit, LimitKind};
 use serde_json::Value;
@@ -314,7 +314,7 @@ impl Parser {
             ("item/completed", "mcpToolCall")
                 if s(item, "server") == crate::workbench::mcp::SERVER && s(item, "status") != "failed" =>
             {
-                notes.extend(work_notes(item.get("result").unwrap_or(&NULL)));
+                notes.extend(super::work_notes(item.get("result").unwrap_or(&NULL)));
             }
             ("item/started", "mcpToolCall") => {
                 notes.push(activity(format!("tool {}.{}", s(item, "server"), s(item, "tool"))));

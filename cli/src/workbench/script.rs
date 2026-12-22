@@ -302,7 +302,17 @@ pub fn parse(script: &str) -> Vec<Step> {
         let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((&line, ""));
         let rest = rest.trim();
         let typed = word.trim_end_matches(':').to_ascii_lowercase();
-        steps.push(match verb(&typed) {
+        let action = verb(&typed);
+        if action != Some("run")
+            && shell_heredoc(rest).is_some()
+            && !(matches!(action, Some("edit" | "write" | "before" | "after")) && heredoc(rest).is_some())
+        {
+            steps.push(Step::Bad(
+                "unsupported heredoc; use write PATH <<END or run COMMAND".into(),
+            ));
+            break;
+        }
+        steps.push(match action {
             Some("show") if typed == "sed" => sed(rest),
             Some("show") => {
                 let targets: Vec<Addr> = words(rest)
@@ -324,6 +334,7 @@ pub fn parse(script: &str) -> Vec<Step> {
                     paths: words(paths),
                 }
             }
+            Some("run") if matches!(typed.as_str(), "bash" | "sh") => p.command(&line),
             Some("run") => p.command(rest),
             Some("diff") => Step::Diff,
             Some("undo") => Step::Undo,
@@ -668,6 +679,9 @@ impl<'a> Parser<'a> {
             && text.trim_start().starts_with("*** Begin Patch")
         {
             return envelope(text);
+        }
+        if body.is_none() && !(kind == "edit" && inline.contains("==>")) {
+            self.at = self.lines.len();
         }
         if target.is_empty() {
             return bad(&format!("`{kind}` needs a target, e.g. {kind} src/a.rs:10-12 <<END"));
@@ -1171,6 +1185,28 @@ mod tests {
         assert_eq!(one("run a \\\n  b"), Step::Run("a \\\n  b".into()));
         assert_eq!(one("run cat <<< hi"), Step::Run("cat <<< hi".into()));
         assert!(matches!(one("cargo test"), Step::Bad(why) if why.contains("run cargo test")));
+    }
+
+    #[test]
+    fn unhandled_bodies_never_become_steps() {
+        for head in [
+            "cat > x <<EOF",
+            "tee x <<EOF",
+            "python3 - <<EOF",
+            "write x",
+            "after x",
+            "edit x",
+        ] {
+            assert!(
+                matches!(
+                    parse(&format!("{head}\ndelete x\nrun echo bad\nEOF")).as_slice(),
+                    [Step::Bad(_)]
+                ),
+                "{head}"
+            );
+        }
+        assert_eq!(one("bash x"), Step::Run("bash x".into()));
+        assert_eq!(one("sh x"), Step::Run("sh x".into()));
     }
 
     #[test]

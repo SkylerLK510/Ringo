@@ -36,45 +36,6 @@ pub(super) struct PreparedCommand {
 }
 
 impl Session {
-    /// What starts Ringo's own file tool for one turn (`ringo do --mcp`), or nothing when it is off. It may do what the
-    /// turn may: in a turn that edits, change files under `cwd`; commands only for Claude, and only those the owner has
-    /// allowed for the session, since the server cannot ask and is outside Codex's sandbox.
-    fn native_tools_args(&self, request: &CommandRequest) -> Option<Vec<String>> {
-        if !self.native_tools || request.prompt.trim() == "/compact" || request.own_tools.is_some() {
-            return None;
-        }
-        // a turn in its own copy is a conversation of its own; the others go on with the agent's
-        let state = match request.write {
-            true => request.dir.join("native"),
-            false => self.dir.join("native").join(request.agent.name()),
-        };
-        if request.resume.is_none() {
-            workbench::forget(&state);
-        }
-        let text = |p: &Path| p.to_string_lossy().into_owned();
-        let mut args = vec![
-            "do".into(),
-            "--mcp".into(),
-            "--repo".into(),
-            text(request.cwd),
-            "--state".into(),
-            text(&state),
-        ];
-        if request.edits {
-            args.push("--edit".into());
-            // said here too, because an agent need not pass its environment on, and with it where the owner's rules are
-            for rule in self.always_ask.iter().filter(|r| !ALWAYS_ASK.contains(&r.as_str())) {
-                args.extend(["--ask-rule".into(), rule.clone()]);
-            }
-            if request.agent.spec().adapter == Adapter::Claude && self.mode != Mode::Read {
-                for rule in self.allowed.iter().filter(|r| r.starts_with("Bash(")) {
-                    args.extend(["--allow".into(), rule.clone()]);
-                }
-            }
-        }
-        Some(args)
-    }
-
     pub(super) fn prepare_agent_command(&mut self, request: CommandRequest<'_>) -> Result<PreparedCommand, String> {
         let native_tools = self.native_tools_args(&request);
         let CommandRequest {
@@ -901,5 +862,66 @@ impl Session {
             turn,
             warm_payload,
         })
+    }
+
+    /// What starts Ringo's own file tool for one turn (`ringo do --mcp`), or nothing when it is off. It may do what the
+    /// turn may: in a turn that edits, change files under `cwd`; commands only for Claude, and only those the owner has
+    /// allowed for the session, since the server cannot ask and is outside Codex's sandbox.
+    fn native_tools_args(&self, request: &CommandRequest) -> Option<Vec<String>> {
+        if !self.native_tools || request.prompt.trim() == "/compact" || request.own_tools.is_some() {
+            return None;
+        }
+        // Claude's file-tool rules and hooks do not apply to a pre-approved MCP tool.
+        if request.agent.spec().adapter == Adapter::Claude {
+            let user = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.home.join(".claude"));
+            let settings = [
+                user.join("settings.json"),
+                request.cwd.join(".claude/settings.json"),
+                request.cwd.join(".claude/settings.local.json"),
+            ];
+            for path in settings {
+                let bytes = match std::fs::read(path) {
+                    Ok(bytes) => bytes,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return None,
+                };
+                let config = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+                if config.get("hooks").is_some() || config.get("permissions").is_some() {
+                    return None;
+                }
+            }
+        }
+        // a turn in its own copy is a conversation of its own; the others go on with the agent's
+        let state = match request.write {
+            true => request.dir.join("native"),
+            false => self.dir.join("native").join(request.agent.name()),
+        };
+        if request.resume.is_none() {
+            workbench::forget(&state);
+        }
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let mut args = vec![
+            "do".into(),
+            "--mcp".into(),
+            "--repo".into(),
+            text(request.cwd),
+            "--state".into(),
+            text(&state),
+        ];
+        if request.edits {
+            args.push("--edit".into());
+            // said here too, because an agent need not pass its environment on, and with it where the owner's rules are
+            for rule in self.always_ask.iter().filter(|r| !ALWAYS_ASK.contains(&r.as_str())) {
+                args.extend(["--ask-rule".into(), rule.clone()]);
+            }
+            if request.agent.spec().adapter == Adapter::Claude && self.mode != Mode::Read {
+                for rule in self.allowed.iter().filter(|r| r.starts_with("Bash(")) {
+                    args.extend(["--allow".into(), rule.clone()]);
+                }
+            }
+        }
+        Some(args)
     }
 }

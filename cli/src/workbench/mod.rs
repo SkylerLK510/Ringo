@@ -123,6 +123,7 @@ pub struct Workbench {
     id: u64,
     /// Lines shown by this process, by `(path, content hash)`: a long stretch is not sent twice within a few calls.
     recent: Recent,
+    measuring: bool,
     /// Stretches answered with "unchanged": asked for again, they are sent.
     told: HashSet<(String, usize, usize)>,
 }
@@ -150,6 +151,7 @@ impl Workbench {
             call: 0,
             id: 0,
             recent: HashMap::new(),
+            measuring: false,
             told: HashSet::new(),
         })
     }
@@ -182,8 +184,8 @@ impl Workbench {
         let known = self.state.views();
         let mut bases = Bases::new();
         let mut broken = false;
-        let (mut needs, mut found) = (Vec::new(), HashMap::new());
-        self.weigh(&tree, &steps, 0, &mut needs, &mut found);
+        let mut needs = Vec::new();
+        self.weigh(&tree, &steps, 0, &mut needs);
         // code asked for by name or lines is sent though it goes past the budget: asking again costs a whole round
         let exact = |t: &Addr| t.symbol.is_some() || t.lines.is_some();
         let most = if steps
@@ -219,7 +221,7 @@ impl Workbench {
                 broken |= !self.edits(&tree, &steps[i..i + n], &known, &mut bases, most, &mut reply);
                 tree.refresh();
                 i += n;
-                self.weigh(&tree, &steps, i, &mut needs, &mut found);
+                self.weigh(&tree, &steps, i, &mut needs);
                 continue;
             }
             let done = match &steps[i] {
@@ -228,16 +230,12 @@ impl Workbench {
                     reply.failed |= !all;
                     Ok(text)
                 }
-                Step::Find { .. } | Step::Refs { .. } => match found.remove(&i) {
-                    // looked up already, and all of it fits
-                    Some(Ok(text)) if text.len() <= share && text.len() < needs[i] => Ok(text),
-                    Some(Err(why)) => Err(why),
-                    _ => self.search(&tree, &steps[i], share),
-                },
+                Step::Find { .. } | Step::Refs { .. } => self.search(&tree, &steps[i], share),
                 Step::Diff => self.diff(&tree, share),
                 Step::Undo => {
                     let undone = self.undo(&mut reply.events);
                     tree.refresh();
+                    broken |= undone.is_err();
                     undone
                 }
                 Step::Run(_) if broken => Err("not run, because a step above did not go through".into()),
@@ -266,7 +264,7 @@ impl Workbench {
                 }
             }
             if matches!(steps[i], Step::Undo | Step::Run(_)) {
-                self.weigh(&tree, &steps, i + 1, &mut needs, &mut found);
+                self.weigh(&tree, &steps, i + 1, &mut needs);
             }
             i += 1;
         }
@@ -289,31 +287,20 @@ impl Workbench {
         reply
     }
 
-    /// What each step from `from` on would like to answer with. Searches up to the next change are made here: they are
-    /// cheap, and room set aside for one that finds little is room other steps go without.
-    fn weigh(
-        &mut self,
-        tree: &Tree,
-        steps: &[Step],
-        from: usize,
-        needs: &mut Vec<usize>,
-        found: &mut HashMap<usize, Result<String, String>>,
-    ) {
+    /// Size the reply without recording views for searches the budget might skip.
+    fn weigh(&mut self, tree: &Tree, steps: &[Step], from: usize, needs: &mut Vec<usize>) {
         needs.truncate(from);
-        let mut same = true;
-        for (i, step) in steps.iter().enumerate().skip(from) {
-            same &= !(step.is_write() || matches!(step, Step::Run(_)));
-            if same && let Step::Find { .. } | Step::Refs { .. } = step {
-                let most = self.need(tree, step);
+        let mut unchanged = true;
+        for step in &steps[from..] {
+            unchanged &= !(step.is_write() || matches!(step, Step::Run(_)));
+            let most = self.need(tree, step);
+            if unchanged && matches!(step, Step::Find { .. } | Step::Refs { .. }) {
+                self.measuring = true;
                 let text = self.search(tree, step, most);
-                // one that used its room up is made again with what there is
-                let size = text
-                    .as_ref()
-                    .map_or(200, |t| if t.len() + 600 < most { t.len() + 1 } else { most });
-                needs.push(size);
-                found.insert(i, text);
+                self.measuring = false;
+                needs.push(text.map_or(200, |t| if t.len() + 600 < most { t.len() + 1 } else { most }));
             } else {
-                needs.push(self.need(tree, step));
+                needs.push(most);
             }
         }
     }
@@ -645,6 +632,15 @@ impl Workbench {
                 }
                 continue;
             }
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::metadata(self.cfg.root.join(path))
+                    .ok()
+                    .map(|m| m.permissions().mode() & 0o777)
+            };
+            #[cfg(not(unix))]
+            let mode = None;
             let wrote = if stay.contains(path.as_str()) {
                 Err("left as it was, because its text could not be put in its new place".into())
             } else {
@@ -657,6 +653,7 @@ impl Workbench {
             }
             let full = self.cfg.root.join(path);
             undo.push(Undo {
+                mode,
                 path: path.clone(),
                 before: draft.before.as_ref().map(|t| self.state.keep(t)),
                 after: draft.after.as_ref().map(|t| self.state.keep(t)),
@@ -777,17 +774,24 @@ impl Workbench {
         match &draft.after {
             Some(text) => {
                 let model = draft.from.as_ref().map(|f| self.cfg.root.join(f));
-                self.put(&full, &raw(text), model.as_deref(), expected.as_deref())
+                self.put(&full, &raw(text), model.as_deref(), None, expected.as_deref())
             }
             None => std::fs::remove_file(&full).map_err(|e| e.to_string()),
         }
     }
 
     /// Puts a text on disk where, up to the last moment, `expected` is what is there.
-    fn put(&self, full: &Path, text: &str, model: Option<&Path>, expected: Option<&str>) -> Result<(), String> {
+    fn put(
+        &self,
+        full: &Path,
+        text: &str,
+        model: Option<&Path>,
+        restore_mode: Option<u32>,
+        expected: Option<&str>,
+    ) -> Result<(), String> {
         let still =
             |real: &Path| real.starts_with(&self.cfg.root) && on_disk(real).is_ok_and(|now| now.as_deref() == expected);
-        state::put_beside(full, text.as_bytes(), model, &still).map_err(|e| e.to_string())
+        state::put_beside(full, text.as_bytes(), model, restore_mode, &still).map_err(|e| e.to_string())
     }
 
     /// Takes back the last call that edited something, file by file, unless a file has changed since.
@@ -811,12 +815,13 @@ impl Workbench {
             return Err(why);
         }
         let mut out = String::new();
-        let mut all = true;
+        let mut pending = Vec::new();
         // what a move took away comes back before what it made goes
         let (back, gone): (Vec<&Undo>, Vec<&Undo>) = files.iter().rev().partition(|u| u.before.is_some());
         for undo in back.into_iter().chain(gone) {
             let full = self.cfg.root.join(&undo.path);
-            if undo.before.is_none() && !all {
+            if undo.before.is_none() && !pending.is_empty() {
+                pending.push(undo.clone());
                 out.push_str(&format!(
                     "!! {} was kept, because not everything could be put back\n",
                     undo.path
@@ -824,7 +829,7 @@ impl Workbench {
                 continue;
             }
             let Ok(now) = on_disk(&full) else {
-                all = false;
+                pending.push(undo.clone());
                 out.push_str(&format!(
                     "!! {} is no longer a text file, so it was left alone\n",
                     undo.path
@@ -836,7 +841,7 @@ impl Workbench {
                 Some(if undo.crlf { text.replace('\n', "\r\n") } else { text })
             };
             if now.is_some() != undo.after.is_some() || now != raw(&undo.after) {
-                all = false;
+                pending.push(undo.clone());
                 out.push_str(&format!(
                     "!! {} changed since that edit, so it was left alone\n",
                     undo.path
@@ -844,7 +849,7 @@ impl Workbench {
                 continue;
             }
             let put = match (raw(&undo.before), undo.before.is_some()) {
-                (Some(text), _) => self.put(&full, &text, None, now.as_deref()),
+                (Some(text), _) => self.put(&full, &text, None, undo.mode, now.as_deref()),
                 (None, false) => std::fs::remove_file(&full).map_err(|e| e.to_string()),
                 (None, true) => Err("its earlier text is no longer kept".into()),
             };
@@ -855,10 +860,15 @@ impl Workbench {
                     out.push_str(&format!("== undid {}\n", undo.path));
                 }
                 Err(e) => {
-                    all = false;
+                    pending.push(undo.clone());
                     out.push_str(&format!("!! {}: {e}\n", undo.path));
                 }
             }
+        }
+        if !pending.is_empty() {
+            pending.reverse();
+            self.state.remember(call, pending);
+            return Err(out);
         }
         Ok(out)
     }

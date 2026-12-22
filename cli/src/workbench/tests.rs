@@ -248,7 +248,22 @@ fn undo_takes_back_a_call_but_never_someone_elses_change() {
     p.put("src/use.rs", "mine\n");
     has(&p.call("undo"), &["changed since that edit, so it was left alone"]);
     assert_eq!(p.read("src/use.rs"), "mine\n");
-    has(&p.call("undo"), &["there is no edit to take back"]);
+    let retry = p.bench.call("undo\nrun echo bad");
+    assert!(retry.failed && retry.text.contains("not run"), "{}", retry.text);
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_restores_private_and_executable_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut p = Place::new("undo-mode");
+    let path = p.dir.join("work/README.md");
+    for mode in [0o600, 0o755] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        p.call("delete README.md");
+        p.call("undo");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
+    }
 }
 
 #[test]
@@ -269,6 +284,8 @@ fn what_the_turn_may_not_do_is_refused() {
         ("find key in secret.txt", "!!"),
         ("show ../../etc/hosts", "outside the folder"),
         ("show /etc/hosts", "outside the folder"),
+        #[cfg(windows)]
+        (r"show C:/outside.txt", "outside the folder"),
     ] {
         let r = p.bench.call(script);
         assert!(r.failed && r.text.contains(why), "{script}: {}", r.text);
@@ -652,7 +669,7 @@ fn a_folder_turned_into_a_link_is_not_searched() {
 fn a_file_changed_at_the_last_moment_is_left_alone() {
     let p = Place::new("moment");
     let file = p.dir.join("work/README.md");
-    assert!(state::put_beside(&file, b"mine", None, &|_| false).is_err());
+    assert!(state::put_beside(&file, b"mine", None, None, &|_| false).is_err());
     assert!(p.read("README.md").starts_with("# Demo"));
     assert_eq!(
         fs::read_dir(p.dir.join("work")).unwrap().count(),
@@ -719,4 +736,19 @@ fn the_tool_says_only_what_a_turn_can_do_and_stays_short() {
             "{example}"
         );
     }
+}
+
+#[test]
+fn partial_undo_retries_only_unrestored_files() {
+    let mut p = Place::new("retry-undo");
+    p.call("edit src/use.rs drop(n) ==> ()\ndelete README.md");
+    let edited = p.read("src/use.rs");
+    p.put("src/use.rs", "external\n");
+    assert!(p.bench.call("undo").failed);
+    assert!(p.read("README.md").starts_with("# Demo"));
+    p.put("README.md", "external\n");
+    p.put("src/use.rs", &edited);
+    assert!(!p.bench.call("undo").failed);
+    assert!(p.read("src/use.rs").contains("drop(n)"));
+    assert_eq!(p.read("README.md"), "external\n");
 }

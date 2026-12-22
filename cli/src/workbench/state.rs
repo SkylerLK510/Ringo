@@ -47,6 +47,8 @@ pub struct Undo {
     pub before: Option<String>,
     pub after: Option<String>,
     pub crlf: bool,
+    #[serde(default)]
+    pub mode: Option<u32>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -359,7 +361,13 @@ fn put(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Writes one of the owner's files whole or not at all, keeping its permissions (or those of `model`, the file it
 /// was moved from). A link is written through, to the file it names. `still` is asked at the last moment whether that
 /// file is the one that was looked at.
-pub fn put_beside(path: &Path, bytes: &[u8], model: Option<&Path>, still: &dyn Fn(&Path) -> bool) -> io::Result<()> {
+pub fn put_beside(
+    path: &Path,
+    bytes: &[u8],
+    model: Option<&Path>,
+    restore_mode: Option<u32>,
+    still: &dyn Fn(&Path) -> bool,
+) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -368,6 +376,13 @@ pub fn put_beside(path: &Path, bytes: &[u8], model: Option<&Path>, still: &dyn F
         .ok()
         .or_else(|| std::fs::metadata(model?).ok())
         .map(|m| m.permissions());
+    #[cfg(unix)]
+    let mode = mode.or_else(|| {
+        use std::os::unix::fs::PermissionsExt;
+        restore_mode.map(std::fs::Permissions::from_mode)
+    });
+    #[cfg(not(unix))]
+    let _ = restore_mode;
     let changed = || io::Error::other("it changed on disk while this ran, so it was left alone; look at it again");
     let Some(mode) = mode else {
         if !still(&path) {

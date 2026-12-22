@@ -334,7 +334,7 @@ impl Workbench {
 
     /// Lines of a file under a header, or a pointer to them when they went into this conversation a moment ago.
     fn stretch(&mut self, file: &File, head: String, a: usize, b: usize, room: usize) -> String {
-        if b + 1 >= a + REPEAT {
+        if !self.measuring && b + 1 >= a + REPEAT {
             let hash = self.state.keep(&file.text);
             let told = (hash.clone(), a, b);
             let seen = self.recent.get(&(file.path.clone(), hash)).and_then(|shown| {
@@ -379,7 +379,7 @@ impl Workbench {
             }
             last = n;
         }
-        if !file.path.starts_with('@') {
+        if !self.measuring && !file.path.starts_with('@') {
             self.state.shown(&file.path, &file.text, a, last);
             let hash = self.state.keep(&file.text);
             self.recent
@@ -655,6 +655,9 @@ impl Workbench {
                         }
                     ));
                 }
+                if self.measuring {
+                    continue;
+                }
                 if around > 0 && !h.file.path.starts_with('@') {
                     self.state.shown(&h.file.path, &h.file.text, from, upto);
                 } else if !h.file.path.starts_with('@') && h.file.line(n).chars().count() <= 200 {
@@ -831,7 +834,7 @@ impl Workbench {
             let Some(new) = new else {
                 out.push_str(&format!(
                     "== {} {path}\n",
-                    if gone { "deleted" } else { "changed, not text:" }
+                    if gone { "diff: deleted" } else { "changed, not text:" }
                 ));
                 continue;
             };
@@ -1265,8 +1268,11 @@ fn folder(tree: &Tree, dir: &str, room: usize) -> String {
         let mut rows = status.lines();
         let branch = rows.next().unwrap_or("").trim_start_matches("## ").to_string();
         let changed: Vec<String> = rows
+            .filter(|r| {
+                r.get(3..)
+                    .is_some_and(|paths| paths.split(" -> ").all(|p| !tree.is_hidden(p.trim_matches('"'))))
+            })
             .map(|r| r.trim().to_string())
-            .filter(|r| !tree.is_hidden(r.get(3..).unwrap_or("")))
             .collect();
         let changed = if changed.is_empty() {
             "nothing changed".into()

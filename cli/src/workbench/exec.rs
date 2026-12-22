@@ -9,6 +9,77 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+// Only the standalone CLI owns the process signal handlers. An embedded workbench
+// must leave its host's handlers alone. The CLI runs one command at a time.
+#[cfg(unix)]
+mod cancellation {
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
+
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static SIGNAL: AtomicI32 = AtomicI32::new(0);
+    static SERVER: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn stop(signal: i32) {
+        if !ACTIVE.load(SeqCst) {
+            // SAFETY: _exit is async-signal-safe, including while blocked on stdin.
+            unsafe { libc::_exit(128 + signal) }
+        }
+        SIGNAL.store(signal, SeqCst);
+    }
+
+    pub fn install(server: bool) {
+        SERVER.store(server, SeqCst);
+        // SAFETY: the handler only uses lock-free atomics and _exit.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = stop as *const () as usize;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                libc::sigaction(signal, &action, std::ptr::null_mut());
+            }
+        }
+    }
+
+    pub struct Running;
+    impl Running {
+        pub fn begin() -> Self {
+            ACTIVE.store(true, SeqCst);
+            Self
+        }
+
+        pub fn cancelled(&self) -> bool {
+            if SERVER.load(SeqCst) {
+                // A client can finish writing requests and still be waiting for the reply.
+                // Only a closed response pipe means the client has disappeared.
+                let mut fd = libc::pollfd {
+                    fd: libc::STDOUT_FILENO,
+                    events: 0,
+                    revents: 0,
+                };
+                // SAFETY: fd names one initialized pollfd, never retained by poll.
+                if unsafe { libc::poll(&mut fd, 1, 0) } > 0 && fd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                    SIGNAL.store(libc::SIGHUP, SeqCst);
+                }
+            }
+            SIGNAL.load(SeqCst) != 0
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            ACTIVE.store(false, SeqCst);
+            let signal = SIGNAL.load(SeqCst);
+            if signal != 0 {
+                std::process::exit(128 + signal);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) use cancellation::install;
+
 const MAX_OUTPUT: usize = 32 << 20;
 /// Of an output past that, its end is kept too: there a run says how it went.
 const MAX_END: usize = 1 << 20;
@@ -60,6 +131,8 @@ pub fn run(command: &str, cwd: &Path, limit: Duration) -> std::io::Result<Ran> {
         cmd.process_group(0);
     }
     let started = Instant::now();
+    #[cfg(unix)]
+    let running = cancellation::Running::begin();
     let mut child = cmd.spawn()?;
     drop(cmd); // its copies of the pipe's writing end, or the reader would never see the end
     // the output's start, its end once the start is full, and how much between them was dropped
@@ -87,7 +160,11 @@ pub fn run(command: &str, cwd: &Path, limit: Duration) -> std::io::Result<Ran> {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if started.elapsed() >= limit {
+        #[cfg(unix)]
+        let cancelled = running.cancelled();
+        #[cfg(not(unix))]
+        let cancelled = false;
+        if cancelled || started.elapsed() >= limit {
             timed_out = true;
             #[cfg(unix)]
             // SAFETY: a negative pid signals the process group that `process_group(0)` made for this child alone.

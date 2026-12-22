@@ -341,7 +341,10 @@ impl<'a> Tree<'a> {
     /// Why a path names nothing here: `Err` when nothing could be made there either.
     pub fn missing(&self, name: &str) -> Result<String, String> {
         let rel = self.relative(name);
-        if Path::new(&rel).is_absolute() || rel == ".." || rel.starts_with("../") {
+        if Path::new(&rel)
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir))
+        {
             return Err("it is outside the folder worked in, and only what is under that can be reached".into());
         }
         Ok(format!("no such file{}", self.nearest(name)))

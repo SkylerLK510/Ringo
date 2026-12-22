@@ -106,6 +106,10 @@ pub fn run(args: &[OsString]) -> i32 {
     let passing = (o.mcp && o.state.is_none()).then(|| own.join(crate::task::request_id()));
     o.cfg.state = passing.clone().or(o.state).unwrap_or(own);
     let served = o.mcp;
+    #[cfg(unix)]
+    if o.cfg.run {
+        super::exec::install(served);
+    }
     let code = match Workbench::open(o.cfg) {
         Err(why) => {
             eprintln!("ringo do: {why}");

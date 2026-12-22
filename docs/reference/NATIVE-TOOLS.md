@@ -23,6 +23,8 @@ well a live model uses it, and what that saves on a real task, is not measured y
 
 ## Turning it on
 
+Claude Code file rules and hooks do not cover this MCP tool. Ringo keeps Claude’s built-in tools when it detects permissions or hooks in user or project settings. Leave the feature off if you rely on managed policies or custom settings outside those files.
+
 - **In the shell**: start Ringo with `RINGO_NATIVE_TOOLS=1` (`true`, `yes` and `on` work too). Claude and Codex then get
   the tool as the MCP server `ringo_work`, and `@ollama` gets it in place of its older JSON tools. Without the variable
   every agent is started with exactly the arguments and prompts it had before.
@@ -72,7 +74,7 @@ and `cat`, `rg`, `grep` and `sed -n 10,20p` as steps.
 - **Nothing is left out silently.** What does not fit is named by the address that shows it, and a step there was no
   room for is named as not done. A reply takes about 24 KB; code asked for by name or lines may take it to 38 KB, below
   the size at which Claude Code and Codex cut a result.
-- **A pipe hides no failure.** `run cargo test | tail -3` says that `cargo test` failed, though `tail` ended well.
+- **On systems with /bin/bash, Ringo checks the last pipeline.** `run cargo test | tail -3` says that `cargo test` failed, though `tail` ended well. Earlier pipelines and other shells rely on the final exit status. A search with no matches and a pipe closed by its reader are allowed.
 
 ## What it may touch
 
