@@ -1,0 +1,164 @@
+//! The call format for a model reached over plain chat: it writes a fenced `do` block and stops, and the reply comes
+//! back as the next message. There is no JSON to get right and no schema in the request.
+
+use super::{mcp, script};
+use serde_json::Value;
+
+/// What the model is told once, at the head of its conversation.
+pub fn system(write: bool, run: bool) -> String {
+    format!(
+        "Concise coding agent in Ringo.\n{}\nTo take steps, write one block and stop; the result is the next message:\n\
+         ```do\n{}\n```\nWhen you know enough, answer in plain words with no block.",
+        mcp::steps(write, run),
+        mcp::example(write, run)
+    )
+}
+
+/// A block a model wrote.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Asked {
+    /// Its message up to the end of the block: what it wrote past that is a guess at the result, and is dropped.
+    pub said: String,
+    /// The steps, or why they are not run.
+    pub steps: Result<String, String>,
+}
+
+/// The first `do` block in a message. `cut` says the model ran out of room while writing.
+pub fn asked(content: &str, cut: bool) -> Option<Asked> {
+    let (mut at, mut from) = (0, None);
+    let mut text_until: Option<(&str, &str)> = None;
+    for line in content.split_inclusive('\n') {
+        let end = at + line.len();
+        let bare = line.trim();
+        match (from, text_until) {
+            (None, _) => {
+                let info = bare.strip_prefix("```").map(str::trim);
+                if info.is_some_and(|i| matches!(i, "do" | "ringo" | "steps")) {
+                    from = Some(end);
+                }
+            }
+            // a fence inside the text of an edit (a README's own) does not end the block
+            (Some(_), Some((opener, tag))) => {
+                if script::closes(line, opener, tag) {
+                    text_until = None;
+                }
+            }
+            (Some(from), None) if bare == "```" => {
+                return Some(Asked {
+                    said: content[..end].trim_end().to_string(),
+                    steps: Ok(content[from..at].to_string()),
+                });
+            }
+            (Some(_), None) => text_until = script::heredoc(line.trim_end()).map(|(_, tag)| (line, tag)),
+        }
+        at = end;
+    }
+    let from = from?;
+    Some(Asked {
+        said: content.trim_end().to_string(),
+        steps: if cut {
+            Err("your block was cut off before its end, so nothing was run; send fewer or shorter steps".into())
+        } else {
+            Ok(content[from..].to_string())
+        },
+    })
+}
+
+/// The steps a call to one of the worker's older JSON tools stands for: a model tuned on those still writes them.
+pub fn from_call(name: &str, args: &Value) -> Option<String> {
+    let text = |k: &str| args[k].as_str().filter(|t| !t.is_empty());
+    let lines = || match (args["start_line"].as_u64(), args["end_line"].as_u64()) {
+        (None, None) => String::new(),
+        (a, b) => format!(":{}-{}", a.unwrap_or(1), b.map_or(String::new(), |b| b.to_string())),
+    };
+    Some(match name {
+        "do" => text("steps")?.to_string(),
+        "read_file" => format!("show {}{}", text("path")?, lines()),
+        "write_file" => format!(
+            "write {} <<RINGO_END\n{}\nRINGO_END",
+            text("path")?,
+            args["content"].as_str()?.trim_end_matches('\n')
+        ),
+        "run_command" => format!("run <<RINGO_END\n{}\nRINGO_END", text("command")?),
+        "ringo_hydrate" => match text("regex") {
+            Some(re) => format!("find /{}/ in {}", re.replace('/', "\\/"), text("id")?),
+            None => format!("show {}{}", text("id")?, lines()),
+        },
+        "ringo_evidence_search" => format!("find {} in record.md", text("query")?),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workbench::script::{Step, parse};
+
+    #[test]
+    fn a_block_is_taken_out_of_what_the_model_said() {
+        let a = asked("I will look.\n```do\nshow a.rs\nfind x\n```\nThe file says 5.", false).unwrap();
+        assert_eq!(a.said, "I will look.\n```do\nshow a.rs\nfind x\n```");
+        assert_eq!(a.steps.unwrap(), "show a.rs\nfind x\n");
+        let a = asked(
+            "```do\nwrite R.md <<END\n```sh\nmake\n```\nEND\nshow R.md\n```\nmore",
+            false,
+        )
+        .unwrap();
+        assert_eq!(parse(&a.steps.unwrap()).len(), 2, "a fence inside the text stays text");
+        assert_eq!(asked("Use this:\n```rust\nfn a() {}\n```\n", false), None);
+        assert_eq!(
+            asked("```bash\nrm -rf x\n```", false),
+            None,
+            "a command shown to the owner is not a step"
+        );
+        assert!(
+            asked("```do\nshow a.rs", false).unwrap().steps.is_ok(),
+            "a stop where the fence should be"
+        );
+        assert!(
+            asked("```do\nrun rm -rf build/x", true).unwrap().steps.is_err(),
+            "half a command is never run"
+        );
+    }
+
+    #[test]
+    fn older_calls_become_steps() {
+        let steps = |name: &str, args: Value| parse(&from_call(name, &args).unwrap());
+        assert_eq!(
+            steps(
+                "read_file",
+                serde_json::json!({"path": "a.rs", "start_line": 3, "end_line": 9})
+            )[0]
+            .label(),
+            "show a.rs:3-9"
+        );
+        assert_eq!(
+            steps("read_file", serde_json::json!({"path": "a.rs", "start_line": 3}))[0].label(),
+            format!("show a.rs:3-{}", usize::MAX)
+        );
+        let written = steps(
+            "write_file",
+            serde_json::json!({"path": "a.txt", "content": "one\ntwo\n"}),
+        );
+        assert_eq!(
+            written,
+            [Step::Write {
+                path: "a.txt".into(),
+                text: "one\ntwo\n".into()
+            }]
+        );
+        assert_eq!(
+            steps("run_command", serde_json::json!({"command": "make\nmake test"})),
+            [Step::Run("make\nmake test".into())]
+        );
+        assert_eq!(
+            steps(
+                "ringo_hydrate",
+                serde_json::json!({"id": "ev:0123456789ab", "start_line": 1, "end_line": 9})
+            )[0]
+            .label(),
+            "show ev:0123456789ab:1-9"
+        );
+        assert_eq!(from_call("delete_everything", &Value::Null), None);
+    }
+}

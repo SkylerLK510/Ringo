@@ -114,6 +114,8 @@ pub struct LocalWorkerConfig {
     /// The owner's own always-ask rules (`--ask-rule`), checked with the shell's ALWAYS_ASK before any command: the
     /// worker cannot ask, so a command one of them names is not run.
     pub ask_rules: Vec<String>,
+    /// `--native-tools`: the workbench's steps in plain text (`workbench::local`) in place of the JSON tools.
+    pub native_tools: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +123,9 @@ struct ThreadState {
     id: String,
     model: String,
     messages: Vec<Value>,
+    /// The conversation was told of the native steps, not of the JSON tools.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    native: bool,
 }
 
 /// Entry point for `ringo local-worker [OPTIONS]`.
@@ -170,6 +175,7 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
     let mut prompt: Option<String> = None;
     let mut mode = "read";
     let mut ask_rules = Vec::new();
+    let mut native_tools = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -216,6 +222,7 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
                 ask_rules.push(args.get(i).ok_or("--ask-rule requires a rule")?.clone());
             }
             "--allow-commands" => allow_commands = true,
+            "--native-tools" => native_tools = true,
             "--compact" => {
                 compact_handoff = true;
             }
@@ -283,6 +290,7 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
         epoch,
         prompt,
         ask_rules,
+        native_tools,
     })
 }
 
@@ -382,8 +390,14 @@ pub fn run_worker_with(
                 .ok()
                 .and_then(|s| serde_json::from_str::<ThreadState>(&s).ok())
             {
-                Some(state) => (state.id, state.messages),
-                None => (id.clone(), default_system_messages()),
+                Some(mut state) => {
+                    // a conversation begun with the other set of tools is told of this one
+                    if state.native != cfg.native_tools && !state.messages.is_empty() {
+                        state.messages.splice(..1, system_messages(cfg));
+                    }
+                    (state.id, state.messages)
+                }
+                None => (id.clone(), system_messages(cfg)),
             }
         }
         _ => {
@@ -391,10 +405,7 @@ pub fn run_worker_with(
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            (
-                format!("local-{}-{nanos}", std::process::id()),
-                default_system_messages(),
-            )
+            (format!("local-{}-{nanos}", std::process::id()), system_messages(cfg))
         }
     };
 
@@ -516,6 +527,10 @@ pub fn run_worker_with(
     messages.push(json!({"role": "user", "content": initial_user_content}));
 
     let tools = build_tool_schemas(cfg.allow_writes, cfg.allow_writes && cfg.allow_commands);
+    let mut bench = match cfg.native_tools {
+        true => Some(open_bench(cfg, threads_dir.join(format!("{thread_id}.work")))?),
+        false => None,
+    };
     let mut total_in: u64 = 0;
     let mut total_cached: u64 = 0;
     let mut total_out: u64 = 0;
@@ -531,13 +546,18 @@ pub fn run_worker_with(
             &json!({"type": "activity", "text": if round == 0 { "thinking" } else { "continuing after tools" }}),
         );
 
-        let body = json!({
+        let mut body = json!({
             "model": cfg.model,
             "messages": messages,
             "tools": tools,
             "stream": false,
             "temperature": 0.2
         });
+        if bench.is_some()
+            && let Some(body) = body.as_object_mut()
+        {
+            body.remove("tools");
+        }
 
         let call_t0 = std::time::Instant::now();
         let resp = post_json(&body)?;
@@ -606,8 +626,47 @@ pub fn run_worker_with(
         let content = msg["content"].as_str().unwrap_or("").to_string();
         let mut tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
 
+        if let Some(bench) = bench.as_mut() {
+            if let Some(asked) = native_steps(&content, &tool_calls, choice["finish_reason"] == "length") {
+                let tool_t0 = std::time::Instant::now();
+                let (label, mut result) = match &asked.steps {
+                    Ok(steps) => (
+                        crate::parse::short(steps.trim().lines().next().unwrap_or(""), 120),
+                        run_native_steps(bench, steps, cfg, &mut ledger, out),
+                    ),
+                    Err(why) => ("cut off".into(), why.clone()),
+                };
+                let _ = chain.record(
+                    model_span_id.clone(),
+                    &turn_uid,
+                    tool_t0.elapsed().as_millis() as u64,
+                    SpanKind::ToolCall,
+                    "local",
+                    Some(&cfg.model),
+                    &format!("do {label}"),
+                    Vec::new(),
+                    None,
+                    None,
+                    Some(result.len()),
+                    None,
+                );
+                if round + 2 == MAX_TOOL_ROUNDS {
+                    result.push_str("\n(No more steps after this: answer now, in plain words.)");
+                }
+                messages.push(json!({"role": "assistant", "content": asked.said}));
+                messages.push(json!({"role": "user", "content": result}));
+                if round >= 1 && round + 1 < MAX_TOOL_ROUNDS {
+                    append_post_tool_reminder(&mut messages, &mut last_reminder_idx, &cfg.prompt);
+                }
+                continue;
+            }
+            tool_calls.clear();
+        }
+
         if tool_calls.is_empty() {
-            tool_calls = extract_content_tool_calls(&content, round);
+            if bench.is_none() {
+                tool_calls = extract_content_tool_calls(&content, round);
+            }
             if !tool_calls.is_empty() {
                 messages.push(json!({
                     "role": "assistant",
@@ -722,6 +781,7 @@ pub fn run_worker_with(
         id: thread_id.clone(),
         model: cfg.model.clone(),
         messages,
+        native: cfg.native_tools,
     };
     let path = threads_dir.join(format!("{thread_id}.json"));
     let _ = fs::write(&path, serde_json::to_string(&state).unwrap_or_else(|_| "{}".into()));
@@ -772,7 +832,7 @@ struct PreloadedFile {
     content: String,
 }
 
-enum ConfinedRead {
+pub(crate) enum ConfinedRead {
     Ok { full: PathBuf, content: String },
     Oversized,
     NotFound(String),
@@ -1627,7 +1687,7 @@ fn open_confined_regular_file(cwd: &Path, rel: &str) -> Result<(PathBuf, fs::Fil
     }
 }
 
-fn read_confined_regular_file(cwd: &Path, rel: &str, max_bytes: Option<usize>) -> ConfinedRead {
+pub(crate) fn read_confined_regular_file(cwd: &Path, rel: &str, max_bytes: Option<usize>) -> ConfinedRead {
     let (cur, file) = match open_confined_regular_file(cwd, rel) {
         Ok(pair) => pair,
         Err(err) => return err,
@@ -2117,6 +2177,7 @@ fn run_answer_only_route(
         id: thread_id.to_string(),
         model: cfg.model.clone(),
         messages: messages.clone(),
+        native: false,
     };
     let path = threads_dir.join(format!("{thread_id}.json"));
     let _ = fs::write(&path, serde_json::to_string(&state).unwrap_or_else(|_| "{}".into()));
@@ -2142,6 +2203,97 @@ fn default_system_messages() -> Vec<Value> {
         "content": "Concise coding agent in Ringo. Large tool outputs fold to `ev:<hash>`; \
                     never guess omitted lines—call `ringo_hydrate` or `ringo_evidence_search`."
     })]
+}
+
+fn system_messages(cfg: &LocalWorkerConfig) -> Vec<Value> {
+    if !cfg.native_tools {
+        return default_system_messages();
+    }
+    let text = crate::workbench::local::system(cfg.allow_writes, cfg.allow_writes && cfg.allow_commands);
+    vec![json!({"role": "system", "content": text})]
+}
+
+/// The workbench of one conversation. It is told once what this turn may do; the worker has no way to ask the owner.
+fn open_bench(cfg: &LocalWorkerConfig, state: PathBuf) -> Result<crate::workbench::Workbench, String> {
+    use std::sync::Arc;
+    let mut own = crate::workbench::Config::read_only(cfg.cwd.clone(), state);
+    own.resume = true;
+    own.write = cfg.allow_writes;
+    own.run = cfg.allow_writes && cfg.allow_commands;
+    own.ask_rules = crate::ALWAYS_ASK
+        .iter()
+        .map(|r| r.to_string())
+        .chain(cfg.ask_rules.iter().cloned())
+        .collect();
+    own.timeout = Duration::from_secs(cfg.command_timeout_s);
+    // half of what one file may fill (`read_inline_budget`): a turn takes several of these
+    own.budget = (read_inline_budget(cfg.window) / 2).clamp(4 << 10, crate::workbench::DEFAULT_BUDGET);
+    let store = SessionEvidenceStore::open(&cfg.session_dir);
+    own.kept = Some(Arc::new(move |name: &str| {
+        let kept = name.starts_with("ev:") || name == "record.md";
+        kept.then(|| store.read_raw(name).ok()).flatten()
+    }));
+    if cfg.answer_only {
+        let cfg = cfg.clone();
+        own.hidden = Some(Arc::new(move |path: &str| restricted_read(&cfg, path)));
+    }
+    crate::workbench::Workbench::open(own)
+}
+
+/// The steps in a reply: a `do` block, or a call to one of the JSON tools a model may have been tuned on.
+fn native_steps(content: &str, tool_calls: &[Value], cut: bool) -> Option<crate::workbench::local::Asked> {
+    use crate::workbench::local::{Asked, asked, from_call};
+    if let Some(asked) = asked(content, cut) {
+        return Some(asked);
+    }
+    let written = extract_content_tool_calls(content, 0);
+    let steps: Vec<String> = tool_calls
+        .iter()
+        .chain(&written)
+        .filter_map(|call| {
+            let args = &call["function"]["arguments"];
+            let args = match args.as_str() {
+                Some(text) => serde_json::from_str(text).unwrap_or(Value::Null),
+                None => args.clone(),
+            };
+            from_call(call["function"]["name"].as_str()?, &args)
+        })
+        .collect();
+    let steps = (!steps.is_empty()).then(|| steps.join("\n"))?;
+    // kept in the conversation the way it should have been written
+    Some(Asked {
+        said: format!("```do\n{steps}\n```"),
+        steps: Ok(steps),
+    })
+}
+
+fn run_native_steps(
+    bench: &mut crate::workbench::Workbench,
+    steps: &str,
+    cfg: &LocalWorkerConfig,
+    ledger: &mut crate::state_ledger::StateLedger,
+    out: &mut impl Write,
+) -> String {
+    use crate::workbench::Event;
+    let reply = bench.call(steps);
+    for event in reply.events {
+        let line = match event {
+            Event::Read(path) => {
+                let rel = path
+                    .strip_prefix(bench.root())
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned();
+                let _ = ledger.track_file(cfg.turn_number.max(1), &rel, Some(&cfg.cwd));
+                json!({"type": "read", "path": path.to_string_lossy()})
+            }
+            Event::Touched(path) => json!({"type": "touched", "path": path.to_string_lossy()}),
+            Event::Ran => json!({"type": "ran"}),
+            Event::Step(text) => json!({"type": "step", "text": text}),
+        };
+        let _ = emit(out, &line);
+    }
+    reply.text
 }
 
 const POST_TOOL_REMINDER_PREFIX: &str = "[ringo:reminder] Original question: ";
@@ -2808,7 +2960,7 @@ fn is_loopback_host(host: &str) -> bool {
 
 /// Resolves a tool-supplied path inside the workspace. Absolute paths, `..`, symlinks pointing outside `cwd`,
 /// and dangling symlinks (whose `Path::exists()` would be false) are refused.
-fn confine_path(cwd: &Path, rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn confine_path(cwd: &Path, rel: &str) -> Result<PathBuf, String> {
     use std::path::Component;
     let p = Path::new(rel.trim());
     if p.as_os_str().is_empty() {
@@ -3036,6 +3188,7 @@ mod tests {
             epoch: 1,
             prompt: "Inspect big.log".into(),
             ask_rules: Vec::new(),
+            native_tools: false,
         };
         let mut round = 0usize;
         let mut out = Vec::new();
@@ -3221,6 +3374,7 @@ mod tests {
             epoch: 1,
             prompt: "x".into(),
             ask_rules: vec!["Bash(make deploy:*)".into()],
+            native_tools: false,
         };
         let store = SessionEvidenceStore::open(&cfg.session_dir);
         let mut ledger = crate::state_ledger::StateLedger::load(&cfg.session_dir);
@@ -3338,6 +3492,7 @@ mod tests {
             epoch: 1,
             prompt: prompt.into(),
             ask_rules: Vec::new(),
+            native_tools: false,
         }
     }
 
@@ -3481,6 +3636,126 @@ mod tests {
             .map(|l| serde_json::from_str::<Value>(l).unwrap())
             .collect();
         (res, requests, events)
+    }
+
+    /// Runs a turn against a model that answers `replies` in order; gives what it was sent and what it emitted.
+    fn scripted(cfg: &LocalWorkerConfig, replies: &[&str]) -> (Result<(), String>, Vec<Value>, Vec<Value>) {
+        let mut requests: Vec<Value> = Vec::new();
+        let mut out = Vec::new();
+        let res = run_worker_with(cfg, &mut out, |req| {
+            let content = replies.get(requests.len()).ok_or("asked more often than expected")?;
+            requests.push(req.clone());
+            Ok(json!({
+                "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 1}
+            }))
+        });
+        let events = String::from_utf8(out).unwrap();
+        (
+            res,
+            requests,
+            events.lines().map(|l| serde_json::from_str(l).unwrap()).collect(),
+        )
+    }
+
+    #[test]
+    fn native_steps_look_change_and_prove_in_one_round_and_the_next_turn_goes_on() {
+        let dir = std::env::temp_dir().join(format!("ringo-local-native-{}", crate::task::request_id()));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/a.py"), "def load(x):\n    return None\n").unwrap();
+        let mut cfg = test_cfg(&dir, "make load return a dict", false, false);
+        cfg.native_tools = true;
+        cfg.allow_writes = true;
+        cfg.allow_commands = cfg!(unix);
+        let block = "On it.\n```do\nedit src/a.py#load return None ==> return {}\nshow load\nrun grep -c '{}' src/a.py\n```\nIt printed 7.";
+        let (res, sent, events) = scripted(&cfg, &[block, "Done: `load` returns a dict."]);
+        res.unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("src/a.py")).unwrap(),
+            "def load(x):\n    return {}\n"
+        );
+        assert_eq!(sent.len(), 2, "one round of steps, one answer");
+        assert!(
+            sent[0].get("tools").is_none() && sent[0]["messages"][0]["content"].as_str().unwrap().contains("```do")
+        );
+        let messages = sent[1]["messages"].as_array().unwrap();
+        let said = messages[messages.len() - 2]["content"].as_str().unwrap();
+        assert!(
+            said.ends_with("```") && !said.contains("printed 7"),
+            "its guess at the result is dropped: {said}"
+        );
+        let result = messages.last().unwrap()["content"].as_str().unwrap();
+        assert!(
+            result.contains("== edited src/a.py +1 -1") && result.contains("2     return {}"),
+            "{result}"
+        );
+        assert!(!cfg!(unix) || result.contains("exit 0"), "{result}");
+        let kinds: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+        assert!(
+            kinds.contains(&"touched") && kinds.contains(&"read") && kinds.last() == Some(&"done"),
+            "{kinds:?}"
+        );
+
+        // the next turn of this conversation: numbers it saw still hold though the file grew, and a JSON call still works
+        fs::write(dir.join("src/a.py"), "import os\n\ndef load(x):\n    return {}\n").unwrap();
+        cfg.resume = Some(events[0]["id"].as_str().unwrap().to_string());
+        cfg.prompt = "return a list".into();
+        let json_call = r#"{"name": "read_file", "arguments": {"path": "src/a.py"}}"#;
+        let (res, sent, _) = scripted(&cfg, &["```do\nedit src/a.py:2 {} ==> []\n```", json_call, "Done."]);
+        res.unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("src/a.py")).unwrap(),
+            "import os\n\ndef load(x):\n    return []\n"
+        );
+        let last = sent[2]["messages"].to_string();
+        assert!(
+            last.contains("```do\\nshow src/a.py\\n```") && last.contains("4     return []"),
+            "{last}"
+        );
+
+        // read mode: the same steps change nothing
+        cfg.allow_writes = false;
+        cfg.resume = None;
+        let (_, sent, _) = scripted(
+            &cfg,
+            &["```do\nwrite src/a.py <<END\nx\nEND\nrun touch made\n```", "I may not."],
+        );
+        assert!(sent[1]["messages"].to_string().contains("may read, not edit") && !dir.join("made").exists());
+        assert!(
+            !sent[0]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("write PATH")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_thread_keeps_its_tools_told_right_when_the_switch_changes() {
+        let dir = std::env::temp_dir().join(format!("ringo-local-switch-{}", crate::task::request_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = test_cfg(&dir, "hello", false, false);
+        let (_, sent, events) = scripted(&cfg, &["hi"]);
+        assert_eq!(sent[0]["messages"][0], default_system_messages()[0]);
+        assert_eq!(sent[0]["tools"].as_array().unwrap().len(), 3);
+        let id = events[0]["id"].as_str().unwrap().to_string();
+        let kept = fs::read_to_string(dir.join("session/local_threads").join(format!("{id}.json"))).unwrap();
+        assert!(
+            !kept.contains("native"),
+            "a thread that never used them is stored as before: {kept}"
+        );
+        cfg.resume = Some(id);
+        for native in [true, false] {
+            cfg.native_tools = native;
+            let (_, sent, _) = scripted(&cfg, &["hi"]);
+            let head = sent[0]["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(
+                (head.contains("```do"), sent[0].get("tools").is_none()),
+                (native, native)
+            );
+            assert_eq!(sent[0]["messages"][1]["content"], "hello");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

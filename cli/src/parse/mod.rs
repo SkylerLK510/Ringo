@@ -480,6 +480,74 @@ pub(super) fn base_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+/// The name Claude gives Ringo's own file tool (`ringo do --mcp`).
+pub(super) const WORK: &str = "mcp__ringo_work__do";
+
+/// What a call to Ringo's own file tool did, read from the headings of its reply (`workbench`), one step a line.
+pub(super) fn work_notes(result: &Value) -> Vec<Note> {
+    let text = match result.get("content") {
+        Some(Value::String(t)) => t.clone(),
+        Some(Value::Array(parts)) => parts.iter().map(|p| s(p, "text")).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    };
+    let mut notes = Vec::new();
+    for line in text.lines() {
+        if let Some(why) = line.strip_prefix("!! ") {
+            notes.push(Note::Step(format!("{FAILED}{}", short(why, 160))));
+            continue;
+        }
+        let Some(head) = line.strip_prefix("== ") else { continue };
+        let (word, rest) = head.split_once(' ').unwrap_or((head, ""));
+        let path = rest.rsplit_once(" +").map_or(rest, |(path, _)| path).to_string();
+        match word {
+            "edited" | "wrote" => {
+                let count = rest
+                    .rsplit_once(" +")
+                    .map_or(String::new(), |(_, n)| format!(" · +{}", n.replace('-', "−")));
+                let verb = if word == "edited" { "Edit" } else { "Write" };
+                notes.push(Note::Touched(path.clone()));
+                notes.push(Note::Step(format!("{verb} {path}{count}")));
+            }
+            "deleted" | "undid" => {
+                notes.push(Note::Touched(path.clone()));
+                notes.push(Note::Step(format!(
+                    "{} {path}",
+                    if word == "undid" { "Undo" } else { "Delete" }
+                )));
+            }
+            "run" => {
+                let mark = if rest.contains(" · exit 0,") { "" } else { FAILED };
+                let what = rest
+                    .split_once(", ")
+                    .filter(|(w, _)| w.contains(" · "))
+                    .map_or(rest, |(what, _)| what);
+                notes.push(Note::Ran);
+                notes.push(Note::Step(format!("{mark}$ {}", short(what, 300))));
+            }
+            "find" | "refs" | "diff" | "diff:" => notes.push(Note::Looked {
+                kind: "search",
+                text: short(head, 120),
+            }),
+            "new" | "changed" | "changed," => {} // the files `diff` lists
+            _ => {
+                // `== src/a.rs:3-9 name`, `== src/a.rs 40 lines`, `== src/ 4 files`
+                let file = word
+                    .rsplit_once(':')
+                    .filter(|(_, n)| n.starts_with(|c: char| c.is_ascii_digit()));
+                let file = file.map_or(word, |(file, _)| file);
+                if !file.ends_with('/') && !file.starts_with('@') {
+                    notes.push(Note::Read(file.to_string()));
+                }
+                notes.push(Note::Looked {
+                    kind: "read",
+                    text: format!("read {}", short(word, 120)),
+                });
+            }
+        }
+    }
+    notes
+}
+
 /// The kind of looking a tool does, for a step the shell counts instead of showing (`Note::Looked`).
 pub(super) fn looked(tool: &str) -> Option<&'static str> {
     match tool {

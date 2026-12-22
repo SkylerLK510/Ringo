@@ -32,6 +32,7 @@ Start with a task you want to do. The references and research notes can wait unt
 | [Token usage](reference/TOKEN-USAGE.md) | Which tokens are counted and how unknown usage is represented |
 | [Releases](reference/RELEASES.md) | Bundles, activation, rollback and latency checks |
 | [Local worker](reference/LOCAL-WORKER.md) | The standalone local inference worker, its deadlines, checks and routing policy |
+| [Native tools](reference/NATIVE-TOOLS.md) | `ringo do`: the opt-in tool with which a model looks, changes and proves in one call |
 | [Vendor access](reference/VENDOR-ACCESS.md) | How Ringo invokes each agent CLI, credential mechanisms and links to vendor terms |
 | [Stream invariants](reference/STREAM-INVARIANTS.md) | The contract for what Ringo reads from Claude Code and Codex child processes |
 

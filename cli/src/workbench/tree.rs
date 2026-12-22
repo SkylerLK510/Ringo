@@ -1,0 +1,554 @@
+//! The files a script can see: listed as git sees them, read in parallel, confined to the workspace. Nothing is
+//! indexed ahead or kept between calls, so an answer is never stale.
+
+use super::code::{self, Lang, Symbol};
+use regex::bytes::Regex;
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+/// A larger file is not searched; `show` still reads its lines.
+const MAX_SEARCHED: u64 = 4 << 20;
+const MAX_READ: usize = 64 << 20;
+const MAX_FILES: usize = 200_000;
+const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "__pycache__", "venv"];
+
+/// `std::fs::canonicalize` in the form git and the owner's rules use: Windows answers with a `\\?\` in front.
+pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    let real = std::fs::canonicalize(path)?;
+    Ok(match real.to_str() {
+        Some(text) if cfg!(windows) => PathBuf::from(&*crate::snapshot::git_path_text(text)),
+        _ => real,
+    })
+}
+
+/// Where a path leads through links, in the letter case the disk has. A file yet to be made has no real path of its
+/// own, but a folder above it does.
+pub fn real(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|above| {
+        let below = path.strip_prefix(above).ok()?;
+        let above = canonical(above).ok()?;
+        // joined with nothing, a path gains a slash
+        Some(if below.as_os_str().is_empty() {
+            above
+        } else {
+            above.join(below)
+        })
+    })
+}
+
+pub struct File {
+    pub path: String,
+    pub text: String,
+    pub lang: Lang,
+    starts: Vec<usize>,
+    masked: OnceLock<Vec<u8>>,
+    symbols: OnceLock<Vec<Symbol>>,
+}
+
+impl File {
+    pub fn new(path: &str, text: String) -> Self {
+        let mut starts = vec![0];
+        starts.extend(
+            text.bytes()
+                .enumerate()
+                .filter(|(_, b)| *b == b'\n')
+                .map(|(i, _)| i + 1),
+        );
+        if starts.len() > 1 && starts.last() == Some(&text.len()) {
+            starts.pop();
+        }
+        Self {
+            path: path.into(),
+            lang: Lang::of(path),
+            text,
+            starts,
+            masked: OnceLock::new(),
+            symbols: OnceLock::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        if self.text.is_empty() { 0 } else { self.starts.len() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// Line `n` (1-based) without its newline; empty past the end.
+    pub fn line(&self, n: usize) -> &str {
+        let Some(&from) = n.checked_sub(1).and_then(|i| self.starts.get(i)) else {
+            return "";
+        };
+        let to = self.starts.get(n).copied().unwrap_or(self.text.len());
+        self.text[from..to].trim_end_matches(['\n', '\r'])
+    }
+
+    /// The bytes of lines `a..=b`, their newlines included.
+    pub fn span(&self, a: usize, b: usize) -> std::ops::Range<usize> {
+        let from = self.starts.get(a.saturating_sub(1)).copied().unwrap_or(self.text.len());
+        let to = self.starts.get(b).copied().unwrap_or(self.text.len());
+        from..to.max(from)
+    }
+
+    pub fn line_at(&self, offset: usize) -> usize {
+        self.starts.partition_point(|&s| s <= offset)
+    }
+
+    pub fn masked(&self) -> &[u8] {
+        self.masked.get_or_init(|| code::mask(&self.text, self.lang))
+    }
+
+    pub fn symbols(&self) -> &[Symbol] {
+        self.symbols
+            .get_or_init(|| code::symbols(&self.text, self.masked(), self.lang))
+    }
+
+    pub fn label(&self, symbol: usize) -> String {
+        code::qualified(self.symbols(), symbol, self.lang)
+    }
+
+    pub fn is_test(&self, line: usize) -> bool {
+        if is_test_path(&self.path) {
+            return true;
+        }
+        let symbols = self.symbols();
+        let mut at = code::enclosing(symbols, line);
+        while let Some(i) = at {
+            if (symbols[i].kind == "mod" && symbols[i].name.starts_with("test")) || symbols[i].name.starts_with("test_")
+            {
+                return true;
+            }
+            at = symbols[i].parent;
+        }
+        false
+    }
+}
+
+pub fn is_test_path(path: &str) -> bool {
+    path.split('/')
+        .any(|p| matches!(p, "tests" | "test" | "__tests__" | "spec" | "testdata" | "fixtures"))
+        || path.rsplit('/').next().is_some_and(|name| {
+            let stem = name.split('.').next().unwrap_or(name);
+            name.contains(".test.")
+                || name.contains(".spec.")
+                || stem.starts_with("test_")
+                || stem.ends_with("_test")
+                || stem == "tests"
+        })
+}
+
+pub fn is_doc_path(path: &str) -> bool {
+    matches!(Lang::of(path), Lang::Markdown) || path.ends_with(".txt") || path.ends_with(".rst")
+}
+
+/// What a name in a script turned out to be.
+pub enum Found {
+    File(String),
+    Dir(String),
+    Many(Vec<String>),
+}
+
+pub type Hidden = dyn Fn(&str) -> bool + Send + Sync;
+
+pub struct Tree<'a> {
+    pub root: &'a Path,
+    hidden: Option<&'a Hidden>,
+    list: OnceCell<Arc<Vec<String>>>,
+    loaded: RefCell<HashMap<String, Arc<File>>>,
+}
+
+impl<'a> Tree<'a> {
+    pub fn new(root: &'a Path, hidden: Option<&'a Hidden>) -> Self {
+        Self {
+            root,
+            hidden,
+            list: OnceCell::new(),
+            loaded: RefCell::default(),
+        }
+    }
+
+    /// Forgets what was read: a command or an edit may have changed it.
+    pub fn refresh(&mut self) {
+        self.list = OnceCell::new();
+        self.loaded.borrow_mut().clear();
+    }
+
+    pub fn is_hidden(&self, path: &str) -> bool {
+        self.hidden.is_some_and(|h| h(path))
+    }
+
+    /// Tracked files and untracked ones git does not ignore, relative to the root; every file outside a git project.
+    pub fn list(&self) -> Arc<Vec<String>> {
+        self.list
+            .get_or_init(|| {
+                let args = [
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "--deduplicate",
+                ];
+                let mut files: Vec<String> = match crate::snapshot::git_raw(self.root, &args) {
+                    Ok(out) => out
+                        .split(|b| *b == 0)
+                        .filter(|p| !p.is_empty())
+                        .filter_map(|p| String::from_utf8(p.to_vec()).ok())
+                        .collect(),
+                    Err(_) => walk(self.root, ""),
+                };
+                // where a link stands now in place of a tracked folder, git still names the files that were under it
+                let mut linked = HashMap::from([(String::new(), false)]);
+                files.retain(|f| !self.is_hidden(f) && !self.under_link(f, &mut linked));
+                files.truncate(MAX_FILES);
+                files.sort();
+                Arc::new(files)
+            })
+            .clone()
+    }
+
+    /// Whether a folder on the way to `path` is a link. `linked` remembers each folder's answer.
+    fn under_link(&self, path: &str, linked: &mut HashMap<String, bool>) -> bool {
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        if let Some(&known) = linked.get(dir) {
+            return known;
+        }
+        let is = self.under_link(dir, linked)
+            || std::fs::symlink_metadata(self.root.join(dir)).is_ok_and(|m| m.file_type().is_symlink());
+        linked.insert(dir.into(), is);
+        is
+    }
+
+    /// A path as the workspace names it: an absolute one inside the root loses the root.
+    pub fn relative(&self, name: &str) -> String {
+        let name = name.trim();
+        let path = Path::new(name);
+        if path.is_absolute() {
+            let real = real(path);
+            for p in [Some(path), real.as_deref()].into_iter().flatten() {
+                if let Ok(rel) = p.strip_prefix(self.root) {
+                    let rel = rel.to_string_lossy();
+                    return if rel.is_empty() {
+                        ".".into()
+                    } else {
+                        rel.replace('\\', "/")
+                    };
+                }
+            }
+        }
+        let trimmed = name.trim_end_matches('/').trim_start_matches("./");
+        if trimmed.is_empty() { ".".into() } else { trimmed.into() }
+    }
+
+    /// The file or folder a name means. A name that is not a path is looked for at the end of the listed ones, so
+    /// `local_agent.rs` finds `cli/src/local_agent.rs` when there is only one.
+    pub fn resolve(&self, name: &str) -> Option<Found> {
+        let rel = self.relative(name);
+        if rel == "." {
+            return Some(Found::Dir(".".into()));
+        }
+        if rel.contains(['*', '?']) {
+            let re = glob(&rel);
+            let hits: Vec<String> = self
+                .list()
+                .iter()
+                .filter(|f| re.is_match(f.as_bytes()))
+                .cloned()
+                .collect();
+            return (!hits.is_empty()).then_some(Found::Many(hits));
+        }
+        if let Ok(full) = crate::local_agent::confine_path(self.root, &rel) {
+            if full.is_file() {
+                return Some(Found::File(rel));
+            }
+            if full.is_dir() {
+                return Some(Found::Dir(rel));
+            }
+        }
+        if !rel.contains(['/', '.']) {
+            return None;
+        }
+        let tail = format!("/{rel}");
+        let mut hits: Vec<String> = self.list().iter().filter(|f| f.ends_with(&tail)).cloned().collect();
+        match hits.len() {
+            0 => None,
+            1 => hits.pop().map(Found::File),
+            _ => Some(Found::Many(hits)),
+        }
+    }
+
+    /// Reads one named file. It must be UTF-8 text inside the workspace.
+    pub fn load(&self, path: &str) -> Result<Arc<File>, String> {
+        if let Some(file) = self.loaded.borrow().get(path) {
+            return Ok(file.clone());
+        }
+        let file = Arc::new(File::new(path, self.read(path)?));
+        self.loaded.borrow_mut().insert(path.into(), file.clone());
+        Ok(file)
+    }
+
+    /// The file's text as it is on disk now.
+    pub fn read(&self, path: &str) -> Result<String, String> {
+        use crate::local_agent::ConfinedRead;
+        if self.is_hidden(path) {
+            return Err(format!("the user prohibited reading '{path}'"));
+        }
+        match crate::local_agent::read_confined_regular_file(self.root, path, Some(MAX_READ)) {
+            ConfinedRead::Ok { content, .. } => Ok(content),
+            ConfinedRead::Oversized => Err(format!("{path} is larger than {} MB", MAX_READ >> 20)),
+            ConfinedRead::Denied(why) | ConfinedRead::NotFound(why) | ConfinedRead::Failed(why) => {
+                Err(why.trim_start_matches("error reading ").to_string())
+            }
+        }
+    }
+
+    /// The listed files a scope names (all of them when it is empty). A path git ignores is read when it is named.
+    pub fn scope(&self, names: &[String]) -> Result<Vec<String>, String> {
+        if names.is_empty() {
+            return Ok(self.list().to_vec());
+        }
+        let mut out = Vec::new();
+        for name in names {
+            match self.resolve(name) {
+                Some(Found::File(f)) if self.is_hidden(&f) => return Err(format!("the user prohibited reading '{f}'")),
+                Some(Found::File(f)) => out.push(f),
+                Some(Found::Many(f)) => out.extend(f),
+                Some(Found::Dir(d)) if d == "." => out.extend(self.list().iter().cloned()),
+                Some(Found::Dir(d)) => {
+                    let prefix = format!("{d}/");
+                    let listed: Vec<String> = self.list().iter().filter(|f| f.starts_with(&prefix)).cloned().collect();
+                    if listed.is_empty() {
+                        out.extend(
+                            walk(&self.root.join(&d), &prefix)
+                                .into_iter()
+                                .filter(|f| !self.is_hidden(f)),
+                        );
+                    } else {
+                        out.extend(listed);
+                    }
+                }
+                None => return Err(format!("no path '{name}'{}", self.nearest(name))),
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Why a path names nothing here: `Err` when nothing could be made there either.
+    pub fn missing(&self, name: &str) -> Result<String, String> {
+        let rel = self.relative(name);
+        if Path::new(&rel).is_absolute() || rel == ".." || rel.starts_with("../") {
+            return Err("it is outside the folder worked in, and only what is under that can be reached".into());
+        }
+        Ok(format!("no such file{}", self.nearest(name)))
+    }
+
+    /// Up to three listed files a wrong path may have meant, as `; close: a, b`.
+    pub fn nearest(&self, name: &str) -> String {
+        let want = name.rsplit('/').next().unwrap_or(name).to_lowercase();
+        let stem = want.split('.').next().unwrap_or(&want).to_string();
+        let list = self.list();
+        let mut close: Vec<(usize, &String)> = list
+            .iter()
+            .filter_map(|f| {
+                let base = f.rsplit('/').next().unwrap_or(f).to_lowercase();
+                let score = if base == want {
+                    0
+                } else if stem.len() > 2 && base.contains(&stem) {
+                    1
+                } else if super::misspelt(base.split('.').next().unwrap_or(&base), &stem) {
+                    2
+                } else {
+                    return None;
+                };
+                Some((score, f))
+            })
+            .collect();
+        close.sort();
+        match close.len() {
+            0 => String::new(),
+            _ => {
+                let names: Vec<&str> = close.iter().take(3).map(|(_, f)| f.as_str()).collect();
+                format!("; close: {}", names.join(", "))
+            }
+        }
+    }
+
+    /// Runs `f` over the text files in `paths` on every core and keeps what it returns, in path order.
+    pub fn scan<T: Send>(&self, paths: &[String], f: impl Fn(&str, &[u8]) -> Option<T> + Sync) -> Vec<T> {
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+        let (root, hidden) = (self.root, self.hidden);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut out: Vec<(usize, T)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers.min(paths.len().div_ceil(8)).max(1))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut kept = Vec::new();
+                        loop {
+                            let from = next.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
+                            if from >= paths.len() {
+                                return kept;
+                            }
+                            for (i, path) in paths.iter().enumerate().skip(from).take(16) {
+                                if hidden.is_some_and(|h| h(path)) {
+                                    continue;
+                                }
+                                let full = root.join(path);
+                                // a link is not followed: it could lead outside the workspace
+                                let plain = std::fs::symlink_metadata(&full)
+                                    .is_ok_and(|m| m.file_type().is_file() && m.len() <= MAX_SEARCHED);
+                                if !plain {
+                                    continue;
+                                }
+                                let Ok(bytes) = std::fs::read(&full) else { continue };
+                                if bytes.iter().take(4096).any(|b| *b == 0) {
+                                    continue;
+                                }
+                                if let Some(t) = f(path, &bytes) {
+                                    kept.push((i, t));
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        });
+        out.sort_by_key(|(i, _)| *i);
+        out.into_iter().map(|(_, t)| t).collect()
+    }
+
+    /// Every match in `paths`: the file, and the byte offset of each match.
+    pub fn grep(&self, re: &Regex, paths: &[String]) -> Vec<(File, Vec<usize>)> {
+        self.scan(paths, |path, bytes| {
+            let first = re.find(bytes)?.start();
+            let text = String::from_utf8(bytes.to_vec()).ok()?;
+            let mut hits = vec![first];
+            hits.extend(re.find_iter(text.as_bytes()).skip(1).map(|m| m.start()));
+            Some((File::new(path, text), hits))
+        })
+    }
+
+    /// Files that declare `name` (`go`, `Foo::go`), with the matching symbols.
+    pub fn defining(&self, name: &str, paths: &[String]) -> Vec<(File, Vec<usize>)> {
+        let last = name.rsplit(['.', ':']).next().unwrap_or(name).trim_end_matches("()");
+        if last.is_empty() {
+            return Vec::new();
+        }
+        let re = word(last);
+        self.scan(paths, |path, bytes| {
+            if matches!(Lang::of(path), Lang::Other | Lang::Markdown | Lang::Yaml | Lang::Toml) || !re.is_match(bytes) {
+                return None;
+            }
+            let file = File::new(path, String::from_utf8(bytes.to_vec()).ok()?);
+            let hits = code::named(file.symbols(), name);
+            (!hits.is_empty()).then_some((file, hits))
+        })
+    }
+}
+
+/// `name` as a whole word.
+pub fn word(name: &str) -> Regex {
+    let edge = |c: Option<char>| {
+        if c.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            r"\b"
+        } else {
+            ""
+        }
+    };
+    let re = format!(
+        "{}{}{}",
+        edge(name.chars().next()),
+        regex::escape(name),
+        edge(name.chars().next_back())
+    );
+    Regex::new(&re).unwrap_or_else(|_| Regex::new("$^").expect("a pattern that matches nothing"))
+}
+
+fn glob(pattern: &str) -> Regex {
+    let mut re = String::from("^");
+    // a bare `*.rs` means one anywhere, as a search tool takes it
+    if !pattern.contains('/') {
+        re.push_str("(?:.*/)?");
+    }
+    let mut rest = pattern;
+    while let Some(c) = rest.chars().next() {
+        if let Some(r) = rest.strip_prefix("**/") {
+            re.push_str("(?:.*/)?");
+            rest = r;
+            continue;
+        }
+        if let Some(r) = rest.strip_prefix("**") {
+            re.push_str(".*");
+            rest = r;
+            continue;
+        }
+        match c {
+            '*' => re.push_str("[^/]*"),
+            '?' => re.push_str("[^/]"),
+            c => re.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    re.push('$');
+    Regex::new(&re).unwrap_or_else(|_| Regex::new("$^").expect("a pattern that matches nothing"))
+}
+
+fn walk(dir: &Path, prefix: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut todo: Vec<(PathBuf, String)> = vec![(dir.to_path_buf(), prefix.to_string())];
+    while let Some((dir, prefix)) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if kind.is_dir() && !name.starts_with('.') && !SKIPPED_DIRS.contains(&name.as_str()) {
+                todo.push((entry.path(), format!("{prefix}{name}/")));
+            } else if kind.is_file() {
+                out.push(format!("{prefix}{name}"));
+            }
+            if out.len() >= MAX_FILES {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_and_spans() {
+        let f = File::new("a.txt", "one\ntwo\r\n\nfour".into());
+        assert_eq!(
+            (f.len(), f.line(2), f.line(3), f.line(4), f.line(5)),
+            (4, "two", "", "four", "")
+        );
+        assert_eq!(&f.text[f.span(2, 3)], "two\r\n\n");
+        assert_eq!(&f.text[f.span(4, 9)], "four");
+        assert_eq!((f.line_at(0), f.line_at(4), f.line_at(10)), (1, 2, 4));
+        assert_eq!(File::new("a", "x\n".into()).len(), 1);
+        assert_eq!(File::new("a", String::new()).len(), 0);
+    }
+
+    #[test]
+    fn globs() {
+        let ok = |g: &str, p: &str| glob(g).is_match(p.as_bytes());
+        assert!(ok("*.rs", "cli/src/a.rs") && ok("cli/**/*.rs", "cli/a.rs") && ok("cli/**/*.rs", "cli/src/x/a.rs"));
+        assert!(!ok("cli/*.rs", "cli/src/a.rs") && !ok("*.rs", "a.rsx"));
+    }
+
+    #[test]
+    fn test_paths() {
+        assert!(is_test_path("cli/tests/a.rs") && is_test_path("src/test_a.py") && is_test_path("a/b.test.ts"));
+        assert!(!is_test_path("src/latest.rs") && !is_test_path("src/contest_a.py"));
+    }
+}

@@ -42,6 +42,7 @@ pub mod worktree;
 use snapshot::{fits_store, git_path_text, undo_store};
 use snapshot::{git, git_raw, run_git};
 pub mod warm;
+pub mod workbench;
 pub mod workspace;
 use parse::{Note, Parser, Permission, Style, Tokens};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -576,6 +577,22 @@ pub const ALWAYS_ASK: [&str; 16] = [
     "Edit(~/.gemini/**)",
     "Write(~/.gemini/**)",
 ];
+
+/// `ALWAYS_ASK` with the owner's own `ask` rules from `permissions.json` in Ringo's state folder.
+pub(crate) fn ask_rules(root: &Path) -> Vec<String> {
+    let mut rules: Vec<String> = ALWAYS_ASK.iter().map(|r| r.to_string()).collect();
+    let own = fs::read_to_string(root.join("permissions.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let own = own.iter().filter_map(|v| v.get("ask")?.as_array()).flatten();
+    let own: Vec<String> = own
+        .filter_map(|r| r.as_str())
+        .map(str::to_string)
+        .filter(|r| !rules.contains(r))
+        .collect();
+    rules.extend(own);
+    rules
+}
 
 /// Whether this Claude Code takes `--system-prompt-snapshot` (2.1.257 on), cached for real binaries (>4 KiB)
 /// per (canonical path, mtime, len) so resumed turns do not spawn a synchronous `claude --version` subprocess on
@@ -1427,6 +1444,9 @@ pub struct Session {
     /// selected task get the task-scoped `ringo tools --mcp` server (`select_read`, `batch_read`). Read once when
     /// the session opens, as `RINGO_CONTEXT_MCP` is fixed for the process.
     pub tools_mcp: bool,
+    /// Opt-in (`RINGO_NATIVE_TOOLS=1`): Claude, Codex and the local worker get Ringo's own file tool (`workbench`).
+    /// Off, every agent is started and told exactly as without it.
+    pub native_tools: bool,
 }
 
 /// `RINGO_PROMPT_MAX_BYTES`: unset or empty is no ceiling; a positive whole number of bytes is the ceiling; anything
@@ -2031,19 +2051,7 @@ impl Session {
             .into_iter()
             .map(|a| (a, PathBuf::from(&a.spec().program)))
             .collect();
-        let mut always_ask: Vec<String> = ALWAYS_ASK.iter().map(|r| r.to_string()).collect();
-        let own = fs::read_to_string(root.join("permissions.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-        always_ask.extend(
-            own.iter()
-                .filter_map(|v| v.get("ask")?.as_array())
-                .flatten()
-                .filter_map(|r| r.as_str())
-                .map(str::to_string)
-                .filter(|r| !always_ask.contains(r))
-                .collect::<Vec<_>>(),
-        );
+        let always_ask = ask_rules(root);
         let snapshot_store = snapshot::open_snapshot_store(root, &repo, &home, index);
         let no_undo = snapshot_store.disabled_reason().map(str::to_string);
         let at_home = !home.as_os_str().is_empty() && home.starts_with(&repo);
@@ -2146,6 +2154,7 @@ impl Session {
             task_validators: HashMap::new(),
             gateway_orchestrator: gateway::orchestrator::enabled(),
             tools_mcp: env_flag("RINGO_TOOLS_MCP"),
+            native_tools: env_flag("RINGO_NATIVE_TOOLS"),
         })
     }
 

@@ -307,6 +307,75 @@ fn claude_tool_calls_show_once_with_what_came_of_them() {
 }
 
 #[test]
+fn ringos_own_tool_shows_its_steps_and_marks_the_files() {
+    let (server, tool) = (crate::workbench::mcp::SERVER, crate::workbench::mcp::TOOL);
+    let name = format!("mcp__{server}__{tool}");
+    assert_eq!(name, super::WORK);
+    let steps = "show src/a.rs#load\nedit src/a.rs#load 1 ==> 2\nrun make";
+    let reply = "== src/a.rs:3-9 load\n3 fn load() {\n== edited src/a.rs +1 -1\n-4 1\n+4 2\n== run make · exit 2, 0.1s\nno rule\n== run make -k · exit 0, 0.1s\n== find x: 2 lines in 1 file\n== ./ 4 files, 26 lines\n!! edit b.rs: no such file\n== wrote src/c.rs +9 -0\n";
+    let content = serde_json::json!([{"type": "text", "text": reply}]);
+    let call = |parent: Option<&str>| {
+        serde_json::json!({"type": "assistant", "parent_tool_use_id": parent,
+            "message": {"content": [{"type": "tool_use", "id": "w", "name": name, "input": {"steps": steps}}]}})
+        .to_string()
+    };
+    let done = |parent: Option<&str>| {
+        serde_json::json!({"type": "user", "parent_tool_use_id": parent, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "w", "content": content, "is_error": false}]}})
+        .to_string()
+    };
+    let expect = [
+        Note::Read("src/a.rs".into()),
+        Note::Looked {
+            kind: "read",
+            text: "read src/a.rs:3-9".into(),
+        },
+        Note::Touched("src/a.rs".into()),
+        Note::Step("Edit src/a.rs · +1 −1".into()),
+        Note::Ran,
+        Note::Step("✗ $ make · exit 2".into()),
+        Note::Ran,
+        Note::Step("$ make -k · exit 0".into()),
+        Note::Looked {
+            kind: "search",
+            text: "find x: 2 lines in 1 file".into(),
+        },
+        Note::Looked {
+            kind: "read",
+            text: "read ./".into(),
+        },
+        Note::Step("✗ edit b.rs: no such file".into()),
+        Note::Touched("src/c.rs".into()),
+        Note::Step("Write src/c.rs · +9 −0".into()),
+    ];
+    let notes = run(Style::Claude, &[&call(None), &done(None)]).1;
+    let at = notes.iter().position(|n| *n == expect[0]).expect("the reply's notes");
+    assert_eq!(notes[at..at + expect.len()], expect);
+    assert!(!notes.contains(&Note::Connector));
+    assert!(notes.contains(&Note::Activity {
+        node: None,
+        text: "show src/a.rs#load".into()
+    }));
+    let below = run(Style::Claude, &[&call(Some("p")), &done(Some("p"))]).1;
+    assert!(below.contains(&expect[2]) && !below.contains(&expect[3]), "{below:?}");
+    let item = |status: &str, result: serde_json::Value| {
+        serde_json::json!({"method": if status == "inProgress" { "item/started" } else { "item/completed" }, "params": {"item": {
+            "type": "mcpToolCall", "id": "m", "server": server, "tool": tool, "status": status,
+            "arguments": {"steps": steps}, "result": result}}})
+        .to_string()
+    };
+    let codex = [
+        item("inProgress", serde_json::Value::Null),
+        item("completed", serde_json::json!({"content": content})),
+    ];
+    let notes = run(Style::Codex, &[&codex[0], &codex[1]]).1;
+    assert!(
+        expect.iter().all(|n| notes.contains(n)) && !notes.contains(&Note::Connector),
+        "{notes:?}"
+    );
+}
+
+#[test]
 fn steps_read_as_what_they_did_and_edits_show_their_lines() {
     let call = |id: &str, name: &str, input: serde_json::Value| {
         serde_json::json!({"type": "assistant",

@@ -1,8 +1,8 @@
 //! Claude Code `stream-json` parser and per-adapter state.
 
 use super::{
-    FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, Permission, Tokens, UNFINISHED, base_name, edit_rows, edit_step,
-    fmt_tokens, looked, mentions_lost_session, outcome, preview, s, short, u,
+    FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, Permission, Tokens, UNFINISHED, WORK, base_name, edit_rows,
+    edit_step, fmt_tokens, looked, mentions_lost_session, outcome, preview, s, short, u, work_notes,
 };
 use crate::limits::{self, Limit, LimitKind};
 use serde_json::Value;
@@ -283,6 +283,13 @@ impl Parser {
                     } else if let Some(at) = self.claude.calls.iter().position(|(call, ..)| call == id) {
                         let (_, tool, text, rows) = self.claude.calls.remove(at);
                         notes.extend(self.refused(block));
+                        if tool == WORK && ok {
+                            let mut did = work_notes(block);
+                            // a subagent's steps are not listed, but what it touched counts
+                            did.retain(|n| parent.is_none() || !matches!(n, Note::Step(_) | Note::Looked { .. }));
+                            notes.extend(did);
+                            continue;
+                        }
                         let text = format!("{text}{}", outcome(&tool, block, ok));
                         notes.push(match (ok, looked(&tool)) {
                             (true, Some(kind)) => Note::Looked { kind, text },
@@ -501,6 +508,21 @@ impl Parser {
         }
         if name == "Bash" {
             notes.push(Note::Ran);
+        }
+        if name == WORK {
+            // its reply says what it did; until then, its first step is what it is at
+            let first = s(input, "steps").trim().lines().next().unwrap_or("");
+            notes = vec![Note::Activity {
+                node: parent.clone(),
+                text: short(first, 70),
+            }];
+            self.claude.calls.push((
+                s(block, "id").to_string(),
+                name.to_string(),
+                short(first, 120),
+                String::new(),
+            ));
+            return notes;
         }
         if name.starts_with("mcp__") {
             notes.push(Note::Connector);
