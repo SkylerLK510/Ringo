@@ -36,8 +36,8 @@ add a dark mode switch to the settings page
 - Its reasoning stays in the conversation: each stretch of thinking that says something, or takes 3 seconds or more,
   leaves a row such as "✻ thought for 12s · Reading the parser → Planning the fix", and the turn's last row adds up
   its thinking ("thought 40s"). Claude Code shows no reasoning text to programs that drive it, so Claude's rows say
-  only how long it thought and about how many tokens it spent. The session trace keeps every stretch, including a
-  short one the transcript skips: how long it lasted, the headlines the CLI showed, and the reasoning-token count.
+  only how long it thought and about how many tokens it spent. The session trace keeps up to 32 stretches per Claude or Codex turn,
+  including short ones the transcript skips. It records how long it lasted, the headlines the CLI showed, and the reasoning-token count.
   Codex and agy report that count. Claude's print stream often has no text, so the trace keeps the duration and
   Claude's own token estimate and labels the count as an estimate. Under `/tier quick` or `/tier deep` the turn's header
   names the effort the agent was asked for ("xhigh effort").

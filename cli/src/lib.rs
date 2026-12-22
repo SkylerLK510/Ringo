@@ -2585,7 +2585,7 @@ impl Session {
             }
         }
         // Same watermark for Codex reasoning tokens, so a resumed thread's next turn counts only what it adds.
-        // A shell from before this key has none, and that first resumed turn is counted with the whole thread.
+        // On older saves the first resumed report establishes a baseline without charging past work.
         let reasoning: Vec<(String, String, u64)> = kept
             .get_mut("reasoning")
             .map(serde_json::Value::take)
@@ -4999,26 +4999,32 @@ impl Session {
                     job.reported_reasoning = Some(job.reported_reasoning.unwrap_or(0).saturating_add(tokens));
                 }
             }
-            parse::ReasoningScope::Turn => {
+            parse::ReasoningScope::ResultTotal | parse::ReasoningScope::ThreadTotal => {
                 let job = &mut self.jobs[id - 1];
-                job.reported_reasoning = Some(tokens);
-                job.reasoning_closed = true;
-            }
-            parse::ReasoningScope::ThreadTotal => {
-                let Kind::Agent { agent, write: false } = self.jobs[id - 1].kind else {
+                let Kind::Agent { agent, write: false } = job.kind else {
                     return;
                 };
-                let key = (agent, self.threads.get(&agent).cloned().unwrap_or_default());
-                let before = self.reasoning_so_far.get(&key).copied().unwrap_or(0);
-                if tokens < before {
-                    // Re-sync watermark on thread reset/regression without attributing a bogus delta.
-                    self.reasoning_so_far.insert(key, tokens);
+                let Some(thread) = job
+                    .task_thread
+                    .as_ref()
+                    .or(job.task_resume.as_ref())
+                    .or(self.threads.get(&agent))
+                else {
+                    return;
+                };
+                let previous = self.reasoning_so_far.insert((agent, thread.clone()), tokens);
+                if previous.is_none() && job.task_resume.as_ref() == Some(thread) {
                     return;
                 }
-                self.reasoning_so_far.insert(key, tokens);
-                let delta = tokens - before;
-                let job = &mut self.jobs[id - 1];
-                job.reported_reasoning = Some(job.reported_reasoning.unwrap_or(0).saturating_add(delta));
+                let Some(delta) = tokens.checked_sub(previous.unwrap_or(0)) else {
+                    return;
+                };
+                if scope == parse::ReasoningScope::ResultTotal {
+                    job.reported_reasoning = Some(delta);
+                    job.reasoning_closed = true;
+                } else {
+                    job.reported_reasoning = Some(job.reported_reasoning.unwrap_or(0).saturating_add(delta));
+                }
             }
         }
     }
@@ -8602,10 +8608,12 @@ sleep 10 & wait $!"#;
                 "agy",
             )
             .unwrap();
+        s.jobs[id3 - 1].task_resume = Some("agy-thread".into());
+        s.reasoning_so_far.insert((agy, "agy-thread".into()), 50);
         for (tokens, scope) in [
             (10, parse::ReasoningScope::Call),
             (15, parse::ReasoningScope::Call),
-            (30, parse::ReasoningScope::Turn),
+            (80, parse::ReasoningScope::ResultTotal),
             (5, parse::ReasoningScope::Call),
         ] {
             s.tx.send(Event::Note(id3, Note::ReasoningReported { tokens, scope }))
@@ -8643,7 +8651,8 @@ sleep 10 & wait $!"#;
         assert!(turn.thoughts[0].summary.is_empty());
         let (audit, _) = trace::TraceChain::audit(&s.dir);
         assert!(audit.chain_intact, "{audit:?}");
-        assert_eq!(audit.total_reasoning_tokens, 90 + 1300);
+        assert_eq!(audit.total_reasoning_tokens, 90);
+        assert_eq!(audit.estimated_reasoning_tokens, 1300);
         assert_eq!(audit.thoughts, 3);
         assert_eq!(audit.feature_activations.get("reasoning_estimate"), Some(&1));
         assert_eq!(audit.feature_activations.get("no_reasoning_text"), Some(&2));
@@ -8706,6 +8715,13 @@ sleep 10 & wait $!"#;
         });
         s.roll_back_turn(id6, codex, None, None);
         assert_eq!(s.reasoning_so_far.get(&(codex, old_thread)), Some(&75));
+
+        // A saved thread from before reasoning was recorded needs a baseline first.
+        s.jobs[id6 - 1].task_resume = Some("legacy".into());
+        s.record_reasoning(id6, 800, parse::ReasoningScope::ThreadTotal);
+        assert_eq!(s.jobs[id6 - 1].reported_reasoning, None);
+        s.record_reasoning(id6, 825, parse::ReasoningScope::ThreadTotal);
+        assert_eq!(s.jobs[id6 - 1].reported_reasoning, Some(25));
 
         // `/clear` (`forget`) clears reasoning and usage watermarks.
         s.forget();

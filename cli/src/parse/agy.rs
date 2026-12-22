@@ -113,7 +113,7 @@ impl Parser {
                 if let Some(n) = usage.get("thinking_tokens").and_then(Value::as_u64) {
                     notes.push(Note::ReasoningReported {
                         tokens: n,
-                        scope: ReasoningScope::Turn,
+                        scope: ReasoningScope::ResultTotal,
                     });
                 }
                 self.reply = s(r, "response").to_string();

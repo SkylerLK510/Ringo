@@ -1247,7 +1247,7 @@ fn subscription_clis_report_reasoning_tokens_without_inventing_a_missing_count()
     }));
     assert!(notes.contains(&Note::ReasoningReported {
         tokens: 9,
-        scope: ReasoningScope::Turn
+        scope: ReasoningScope::ResultTotal
     }));
     let bare = r#"{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":3,"output_tokens":1}}}"#;
     assert!(

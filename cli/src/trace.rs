@@ -669,6 +669,7 @@ pub struct AuditSummary {
     pub total_cache_read_tokens: u64,
     pub total_output_tokens: u64,
     pub total_reasoning_tokens: u64,
+    pub estimated_reasoning_tokens: u64,
     pub total_reported_tokens_including_cache: u64,
     pub total_net_tokens_excluding_cache: u64,
     pub unknown_usage_calls: usize,
@@ -1078,7 +1079,11 @@ impl TraceChain {
                         if !t.is_rollup {
                             // Reasoning is reported on its own. A call can name it when input and output are still
                             // unknown, and a thought span is not a model call, so it is not added here.
-                            summary.total_reasoning_tokens += t.reasoning.unwrap_or(0);
+                            if span.features_activated.iter().any(|f| f == "reasoning_estimate") {
+                                summary.estimated_reasoning_tokens += t.reasoning.unwrap_or(0);
+                            } else {
+                                summary.total_reasoning_tokens += t.reasoning.unwrap_or(0);
+                            }
                             if t.usage_known == Some(false) {
                                 summary.unknown_usage_calls += 1;
                             } else {
@@ -1209,11 +1214,14 @@ impl TraceChain {
                 s.compression_ratio()
             ));
         }
-        let reasoning_tag = if s.total_reasoning_tokens > 0 {
+        let mut reasoning_tag = if s.total_reasoning_tokens > 0 {
             format!(" · {} reasoning", s.total_reasoning_tokens)
         } else {
             String::new()
         };
+        if s.estimated_reasoning_tokens > 0 {
+            reasoning_tag.push_str(&format!(" · ~{} est. reasoning", s.estimated_reasoning_tokens));
+        }
         let rollup_tag = if s.rollup_reconciled { "reconciled" } else { "MISMATCH" };
         let unknown_tag = if s.unknown_usage_calls > 0 {
             format!(" · {} unknown-usage calls", s.unknown_usage_calls)

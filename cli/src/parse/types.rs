@@ -146,8 +146,8 @@ pub enum ReasoningScope {
     ThreadTotal,
     /// One model call's own count (agy `step_update` usage).
     Call,
-    /// The turn's own total (agy `result` usage). It replaces any call counts already added.
-    Turn,
+    /// Conversation total from agy's final result. Its delta replaces the per-call sum.
+    ResultTotal,
 }
 
 #[derive(Debug, Clone, PartialEq)]
