@@ -10,6 +10,7 @@ the remaining scripts are run from a repository checkout or CI workflow.
 | --- | --- |
 | `bench_idle.py` | Measures idle CPU, RAM, wakeups, child-process footprint and optional macOS GPU utilization ([notes](../docs/architecture/IDLE-EFFICIENCY.md)) |
 | `bench_latency.py` | Paired local CLI latency experiments using simulated backends ([notes](../docs/architecture/LATENCY.md)) |
+| `bench_native_tools.py` | Replays real commits through Ringo's `do`, Claude Code's tools (emulated) and the older worker tools, and counts what each costs. No model calls ([notes](../docs/reference/NATIVE-TOOLS.md#measuring-it)) |
 | `evalplus_study.py` | AGCL evaluation harness for HumanEval+ and MBPP+ ([preregistration](../docs/research/prereg/2026-10-29-v3-refine-mbpp.md)) |
 | `harbenchmark.py` | HarBenchmark v0.1 public development cases and offline scorer ([reference](../docs/evaluation/HARBENCHMARK.md)) |
 | `install_local.sh` | Builds and installs a local `@release`-mode binary with managed runtime bundle and auto-update support |

@@ -96,6 +96,7 @@ All paths below are relative to `cli/src/`.
 | Path | Responsibility |
 | --- | --- |
 | `local_agent.rs` | Pure-Rust OpenAI-compatible local worker (`ringo local-worker`) |
+| `workbench/` | Ringo's own tool for models, `do` ([reference](../docs/reference/NATIVE-TOOLS.md)): `script.rs` the language, `tree.rs` files and search, `code.rs` symbols, `edit.rs` changes, `exec.rs` commands, `state.rs` what a conversation was shown, `view.rs` the answers, `mcp.rs`, `cli.rs` and `local.rs` its three callers |
 
 ### Rust/Python parity runtime (`rt/`)
 

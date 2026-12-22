@@ -18,6 +18,7 @@ backends, accounting and evaluation tools. For interactive use, start with the
 | `wait DIR` | Waits for a background run to finish and prints its state |
 | `release` | Manages approved, versioned releases of Ringo itself |
 | `tools` | Serves one read-only task/evidence JSON request on stdin (see [shared tasks and evidence](SHARED-TASK-TOOLS.md)) |
+| `do` | Looks at, changes and checks code by plain lines, for a model or a person (see [native tools](NATIVE-TOOLS.md)). Zero model calls |
 | `orchestrate` | Loads an MO-3 graph, dispatches isolated worktrees, verifies workers, merges, and undoes. Zero model calls |
 | `doctor` | Inspects connected subscriptions, billing hygiene, Python/git readiness, and with `--compliance` reports factual vendor invocation, credential mechanisms, pooling checks, and policy links (see [Vendor access](VENDOR-ACCESS.md)) |
 | `ringo` (the shell) | A full-screen session for working with several agents and running Ringo's pipelines |

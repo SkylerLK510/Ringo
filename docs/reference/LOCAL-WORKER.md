@@ -164,6 +164,8 @@ certification, two-call ceiling or worktree isolation applies.
     120). The worker cannot ask the owner. So in ask mode it runs no command, and in auto mode it refuses any
     command an always-ask rule names (Ringo's own, such as `sudo` or a force push, and the owner's
     `permissions.json` ones).
+  - With `RINGO_NATIVE_TOOLS=1` these tools make way for one, `do`, which the model calls in plain text
+    (see [native tools](NATIVE-TOOLS.md)). The same modes and refusals hold.
 - **What it keeps.** These live in the session folder (`~/.local/share/ringo/shell/<session>/`, private to the
   owner, outside the repository):
   - `local_threads/*.json`: the whole conversation, file contents included;

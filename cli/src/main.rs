@@ -39,6 +39,8 @@ Pipelines:
   ringo wait|release ...    wait on a traced run, or stage/activate/rollback local releases
   ringo tools [--repo PATH] [--state DIR]
                             one read-only task/evidence JSON request on stdin (no model call or mutation)
+  ringo do [--edit] [--run] [STEP...]
+                            look, change and check code in one go with plain steps (no model call; --help lists them)
   ringo orchestrate --task-dir DIR COMMAND
                             MO-3 graph load, dispatch, verify, merge and undo (zero model calls)
 
@@ -73,6 +75,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "wait",
     "release",
     "tools",
+    "do",
     "orchestrate",
     "version",
 ];
@@ -118,6 +121,7 @@ fn main() -> ExitCode {
         || command == Some("context-server")
         || command == Some("local-worker")
         || command == Some("tools")
+        || command == Some("do")
         || (std::env::var_os("RINGO_PIPELINE_CHILD").is_none()
             && matches!(command, Some("review" | "design" | "check" | "wait")));
     if std::env::var_os("RINGO_CHILD").is_some() && !allowed {
@@ -307,6 +311,7 @@ fn main() -> ExitCode {
         }
         Some("review" | "design" | "work") => pipeline(args),
         Some("tools") => tools(&args[1..]),
+        Some("do") => ExitCode::from(ringo_cli::workbench::cli::run(&args[1..]) as u8),
         Some("orchestrate") => {
             let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
             ExitCode::from(ringo_cli::orchestrate::run_cli(&rest) as u8)

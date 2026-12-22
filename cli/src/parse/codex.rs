@@ -307,6 +307,15 @@ impl Parser {
                     }
                 }
             }
+            ("item/started", "mcpToolCall") if s(item, "server") == crate::workbench::mcp::SERVER => {
+                let steps = item.pointer("/arguments/steps").and_then(Value::as_str).unwrap_or("");
+                notes.push(activity(short(steps.trim().lines().next().unwrap_or("working"), 70)));
+            }
+            ("item/completed", "mcpToolCall")
+                if s(item, "server") == crate::workbench::mcp::SERVER && s(item, "status") != "failed" =>
+            {
+                notes.extend(super::work_notes(item.get("result").unwrap_or(&NULL)));
+            }
             ("item/started", "mcpToolCall") => {
                 notes.push(activity(format!("tool {}.{}", s(item, "server"), s(item, "tool"))));
                 notes.push(Note::Connector);
