@@ -74,6 +74,11 @@ def prepare(folder, source, expected):
     return git(repo, "rev-parse", "HEAD").decode().strip()
 
 
+def binaries_for(build):
+    suffix = ".exe" if os.name == "nt" else ""
+    return [build / "examples" / ("bench_turn" + suffix), build / ("ringo" + suffix)]
+
+
 def turn(folder, row, case, build, limit, identity):
     base = prepare(folder, case / "source", identity["files"])
     env = dict(os.environ, RINGO_NATIVE_TOOLS=MODES[row["arm"]],
@@ -81,7 +86,7 @@ def turn(folder, row, case, build, limit, identity):
     start = time.monotonic()
     with (folder / "driver.log").open("wb") as log:
         try:
-            result = subprocess.run([build / "examples/bench_turn", build / "ringo",
+            result = subprocess.run([*binaries_for(build),
                                      row["provider"], row["model_id"], str(limit), identity["access"]],
                                     input=(case / "prompt.txt").read_bytes(), cwd=folder,
                                     stdout=subprocess.PIPE, stderr=log, env=env, timeout=limit + 30)
@@ -105,17 +110,20 @@ def turn(folder, row, case, build, limit, identity):
         row["unknown_steps"] = sum(len(e["unknown"]) for e in events)
     if not row["done"]:
         return
-    git(tree, "add", "-A", "-f")
+    git(tree, "add", "-A")
     (folder / "change.patch").write_bytes(git(tree, "diff", "--cached", "--binary", base))
     changed = git(tree, "diff", "--cached", "--no-renames", "--name-only", "-z", base)
     row["changed"] = [os.fsdecode(p) for p in changed.split(b"\0") if p]
+    if identity["access"] == "read":
+        ignored = git(tree, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+        row["ignored_created"] = [os.fsdecode(p) for p in ignored.split(b"\0") if p]
     with (folder / "grade.log").open("wb") as log:
         grade = subprocess.run([sys.executable, "-I", case / "grade.py", reply],
                                cwd=tree, stdout=log, stderr=log, timeout=60)
     if grade.returncode not in (0, 1):
         raise ValueError("grader error")
     row["verified"] = grade.returncode == 0 and not (
-        identity["access"] == "read" and row["changed"])
+        identity["access"] == "read" and (row["changed"] or row["ignored_created"]))
 
 
 def summarize(rows):
@@ -125,7 +133,9 @@ def summarize(rows):
         baseline = {(r["task"], r["repeat"]): r for r in group if r["arm"] == "baseline"}
         for arm in sorted({r["arm"] for r in group} - {"baseline"}):
             pairs = [(baseline[r["task"], r["repeat"]], r) for r in group if r["arm"] == arm]
-            valid = [(a, b) for a, b in pairs if all("verified" in r for r in (a, b))
+            valid = [(a, b) for a, b in pairs if all(
+                "verified" in r and (not r.get("model") or r["model"] == r["model_id"])
+                for r in (a, b))
                      and a.get("model") == b.get("model")]
             out = dict(planned=len(pairs), graded=len(valid),
                        incomplete=len(pairs) - len(valid),
@@ -149,7 +159,7 @@ def main():
     parser.add_argument("suite", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--build", type=Path, default=Path("cli/target/release"))
-    parser.add_argument("--candidate", choices=["strict", "additive", "both"], default="strict")
+    parser.add_argument("--candidate", choices=["strict", "additive", "both"], default="additive")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--seconds", type=int, default=180)
@@ -160,8 +170,12 @@ def main():
         if subprocess.run(["git", "-C", next(p for p in [path, *path.parents] if p.exists()),
                            "rev-parse", "--git-dir"], capture_output=True).returncode == 0:
             parser.error("keep private suites and outputs outside Git repositories")
+    if output.is_relative_to(root):
+        parser.error("keep outputs outside the suite")
     suite = json.loads((root / "suite.json").read_text(), object_pairs_hook=unique_object)
-    if (not suite["models"] or set(suite["models"]) - {"claude", "codex"}
+    if (not isinstance(suite["models"], dict) or not isinstance(suite["tasks"], dict)
+            or any(not isinstance(m, str) or not m.strip() for m in suite["models"].values())
+            or not suite["models"] or set(suite["models"]) - {"claude", "codex"}
             or not suite["tasks"]
             or min(args.repeat, args.seconds) < 1):
         parser.error("invalid models, tasks, repeats or timeout")
@@ -177,7 +191,7 @@ def main():
     print(f"{len(rows)} scheduled turns, {args.seconds}s each", flush=True)
     if not args.live:
         return
-    binaries = [build / "examples/bench_turn", build / "ringo"]
+    binaries = binaries_for(build)
     hashes = {str(p): digest(p) for p in binaries}
     output.mkdir(mode=0o700, parents=True)
     save(output / "plan.json", dict(rows=rows, inputs=identities, binaries=hashes,

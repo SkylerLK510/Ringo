@@ -7,7 +7,7 @@ edits but provides no security isolation. Keep secrets out. Use a separate machi
 or sandbox for untrusted inputs. This is for development, outside protected evaluation.
 
 Build the example and binary together from the revision under test. Strict needs a
-revision with strict mode and telemetry. On an older revision use `--candidate additive`.
+revision with strict mode and telemetry. The default is `--candidate additive`.
 From the repository root on macOS or Linux, using Python 3.11+:
 
 ```sh
@@ -16,7 +16,7 @@ python3 scripts/bench_live_tools.py "$SUITE" "$NEW_OUTPUT" --repeat 2
 python3 scripts/bench_live_tools.py "$SUITE" "$NEW_OUTPUT" --repeat 2 --live
 ```
 
-Both paths must be outside Git. The output must be new. The first command with
+Both paths must be outside Git. The output must be new and outside the suite. The first command with
 Python validates the inventory without starting a model. Use `--build DIR` to point
 to another build containing ringo and examples/bench_turn. Baseline disables
 Ringo native tools. Strict requests exclusive mode. Additive keeps provider tools
@@ -52,12 +52,13 @@ plan.json freezes order and hashes. Numbered JSON files hold per-turn metrics.
 Each matching directory contains the session, logs, reply and binary patch when
 available. Check state/native-uses.jsonl for actual do usage. Missing telemetry
 is unknown. The script records failed and unknown steps when available. Read
-tasks fail on file changes. Grade before interpreting token or latency differences.
+tasks fail on file changes, including new ignored files. Ignored build outputs
+are excluded from the patch. Grade before interpreting token or latency differences.
 
 summary.json compares each candidate to baseline separately per provider. Wins
 and losses are discordant outcomes. Totals include both correct and incorrect
 graded turns. Tokens include cache reads and writes. Calls are counts reported
-by Ringo's provider parsers. Missing counts are omitted. A reported model mismatch,
+by Ringo's provider parsers. Missing counts are omitted. A reported model differing from the requested ID or the paired arm,
 timeout, failed launch or missing grade makes the comparison incomplete and exits
 nonzero. Two missing model names are flagged as unreported. Do not draw conclusions
 from incomplete runs or unconfirmed models. Inspect each loss, check permission

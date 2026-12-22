@@ -23,7 +23,7 @@ class LiveTools(unittest.TestCase):
         rows = []
         for i in range(4):
             for arm in ("baseline", "strict"):
-                rows.append(dict(provider="codex", arm=arm, task="x", repeat=i, model="m",
+                rows.append(dict(provider="codex", arm=arm, task="x", repeat=i, model="m", model_id="m",
                                  verified=(i == 0) == (arm == "strict"), tokens=10, denied=0))
         rows[-1]["model"] = "other"
         del rows[-3]["verified"]
@@ -32,6 +32,11 @@ class LiveTools(unittest.TestCase):
         self.assertEqual((result["planned"], result["graded"]), (4, 2))
         self.assertEqual((result["wins"], result["losses"]), (1, 1))
         self.assertNotIn("tokens", result["baseline"])
+
+    def test_same_substitution_in_both_arms_is_incomplete(self):
+        rows = [dict(provider="codex", arm=arm, task="x", repeat=0, model_id="m",
+                     model="fallback", verified=True, denied=0) for arm in ("baseline", "strict")]
+        self.assertEqual(bench.summarize(rows)["codex/strict"]["incomplete"], 1)
 
     def test_duplicate_task_rejected(self):
         with self.assertRaisesRegex(ValueError, "duplicate key"):
@@ -52,29 +57,40 @@ class LiveTools(unittest.TestCase):
     def test_end_to_end_offline(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            case = root / "x"
+            suite = root / "suite"
+            case = suite / "x"
             (case / "source").mkdir(parents=True)
             (case / "source/file").write_text("start")
+            (case / "source/.gitignore").write_text("cache.bin\n")
             (case / "prompt.txt").write_text("placeholder")
             (case / "grade.py").write_text("from pathlib import Path\n"
-                                           "raise SystemExit(int(Path('file').read_text() != 'strict'))")
-            bench.save(root / "suite.json", dict(tasks={"x": "write"}, models={"codex": "m"}))
+                                           "raise SystemExit(int(Path('file').read_text() != '1'))")
+            bench.save(suite / "suite.json", dict(tasks={"x": "write"}, models={"codex": "m"}))
             (root / "examples").mkdir()
-            (root / "ringo").touch()
-            driver = root / "examples/bench_turn"
+            driver, binary = bench.binaries_for(root)
+            binary.touch()
             driver.write_text("""#!/usr/bin/env python3
 import json, os, pathlib
 repo = pathlib.Path.cwd() / 'repo'
 assert (repo / 'file').read_text() == 'start'
+(repo / 'cache.bin').write_text('ignored')
 (repo / 'file').write_text(os.environ['RINGO_NATIVE_TOOLS'])
 print(json.dumps(dict(done=True, tree=str(repo), reply='', model='m', tokens=5, denied=0)))
 """)
-            driver.chmod(0o700)
+            # Windows cannot execute a Python fixture via its shebang.
+            run = bench.subprocess.run
+
+            def launch(argv, *args, **kwargs):
+                if argv[0] == driver:
+                    argv = [bench.sys.executable, *argv]
+                return run(argv, *args, **kwargs)
+
             out = root / "run"
-            with patch("sys.argv", ["bench", str(root), str(out), "--build", str(root)]):
+            with patch("sys.argv", ["bench", str(suite), str(out), "--build", str(root)]):
                 bench.main()
                 self.assertFalse(out.exists())
-                with patch("sys.argv", bench.sys.argv + ["--live"]):
+                with patch("sys.argv", bench.sys.argv + ["--live"]), patch.object(bench.subprocess, "run", launch):
                     self.assertEqual(bench.main(), 0)
-            self.assertEqual(json.loads((out / "summary.json").read_text())["codex/strict"]["wins"], 1)
+            self.assertEqual(json.loads((out / "summary.json").read_text())["codex/additive"]["wins"], 1)
+            self.assertEqual(json.loads((out / "1.json").read_text())["changed"], ["file"])
             self.assertEqual((case / "source/file").read_text(), "start")
