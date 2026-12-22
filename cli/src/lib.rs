@@ -882,6 +882,14 @@ pub struct Sub {
     pub ended: Option<bool>,
 }
 
+struct FreshRollback {
+    thread: String,
+    usage: Option<Tokens>,
+    reasoning: Option<u64>,
+    context: Option<u64>,
+    saved: u64,
+}
+
 pub struct Job {
     pub id: usize,
     pub kind: Kind,
@@ -906,8 +914,6 @@ pub struct Job {
     pub reported_reasoning: Option<u64>,
     /// A turn-level report has replaced per-call counts (agy's result).
     reasoning_closed: bool,
-    /// Thread-cumulative reasoning already seen on a turn that does not share the session watermark.
-    reasoning_seen: u64,
     announced_stops: HashSet<String>,
     pub activity: String,
     pub tokens: Tokens,
@@ -1001,7 +1007,7 @@ pub struct Job {
     task_resume: Option<String>,
     /// The native conversation state a fresh handoff replaced this turn. Restored when the turn fails before any
     /// provider call, so a refused launch leaves the conversation available for retry.
-    fresh_rollback: Option<(String, Option<Tokens>, Option<u64>, u64)>,
+    fresh_rollback: Option<FreshRollback>,
     /// A read turn that began a new native conversation (no thread was resumed), and the bytes of the text sent to
     /// it: its first context report, less this text, measures the agent's fixed base (`Session::bases`).
     fresh_thread: bool,
@@ -3151,6 +3157,9 @@ impl Session {
     /// A new conversation: the next turn of each agent starts fresh instead of resuming (`/clear`).
     pub fn forget(&mut self) {
         self.threads.clear();
+        self.usage_so_far.clear();
+        self.reasoning_so_far.clear();
+        self.usage_synced.clear();
         self.context.clear();
         self.heard.clear();
         self.told.clear();
@@ -3339,7 +3348,6 @@ impl Session {
             omitted_thought_tokens: 0,
             reported_reasoning: None,
             reasoning_closed: false,
-            reasoning_seen: 0,
             announced_stops: HashSet::new(),
             activity: "starting".into(),
             tokens: Tokens::default(),
@@ -4997,25 +5005,18 @@ impl Session {
                 job.reasoning_closed = true;
             }
             parse::ReasoningScope::ThreadTotal => {
-                let kind = self.jobs[id - 1].kind.clone();
-                let delta = if let Kind::Agent { agent, write: false } = kind {
-                    let key = (agent, self.threads.get(&agent).cloned().unwrap_or_default());
-                    let before = self.reasoning_so_far.get(&key).copied().unwrap_or(0);
-                    if tokens >= before {
-                        self.reasoning_so_far.insert(key, tokens);
-                        tokens - before
-                    } else {
-                        0
-                    }
-                } else {
-                    let seen = self.jobs[id - 1].reasoning_seen;
-                    if tokens >= seen {
-                        self.jobs[id - 1].reasoning_seen = tokens;
-                        tokens - seen
-                    } else {
-                        0
-                    }
+                let Kind::Agent { agent, write: false } = self.jobs[id - 1].kind else {
+                    return;
                 };
+                let key = (agent, self.threads.get(&agent).cloned().unwrap_or_default());
+                let before = self.reasoning_so_far.get(&key).copied().unwrap_or(0);
+                if tokens < before {
+                    // Re-sync watermark on thread reset/regression without attributing a bogus delta.
+                    self.reasoning_so_far.insert(key, tokens);
+                    return;
+                }
+                self.reasoning_so_far.insert(key, tokens);
+                let delta = tokens - before;
                 let job = &mut self.jobs[id - 1];
                 job.reported_reasoning = Some(job.reported_reasoning.unwrap_or(0).saturating_add(delta));
             }
@@ -5044,7 +5045,7 @@ impl Session {
         let parent_thread_id = if job.resume_lost {
             job.task_resume.clone()
         } else {
-            job.fresh_rollback.as_ref().map(|(old, ..)| old.clone())
+            job.fresh_rollback.as_ref().map(|rb| rb.thread.clone())
         };
         let split_reason: Option<String> = if job.resume_lost {
             Some("lost_session".into())
@@ -5249,9 +5250,10 @@ impl Session {
                 if thought.summary.is_empty() {
                     feats.push("no_reasoning_text".into());
                 }
+                let thought_known = trace_entry.reasoning_source != Some(trace::ReasoningSource::Estimate);
                 let tokens = thought.tokens.map(|n| trace::SpanTokens {
                     reasoning: Some(n),
-                    usage_known: Some(true),
+                    usage_known: Some(thought_known),
                     ..Default::default()
                 });
                 let _ = chain.record_with_extras(
@@ -8555,7 +8557,10 @@ sleep 10 & wait $!"#;
         assert_eq!(audit.feature_activations.get("no_reasoning_text"), Some(&1));
         let view = s.trace_report(&[codex]);
         assert!(view.contains("2 thoughts"), "{view}");
-        assert!(view.contains("~90 reasoning"), "{view}");
+        assert!(
+            view.contains("90 reasoning") && !view.contains("~90 reasoning"),
+            "{view}"
+        );
 
         // a later turn on the same thread counts only the increase
         let id2 = s
@@ -8642,6 +8647,70 @@ sleep 10 & wait $!"#;
         assert_eq!(audit.thoughts, 3);
         assert_eq!(audit.feature_activations.get("reasoning_estimate"), Some(&1));
         assert_eq!(audit.feature_activations.get("no_reasoning_text"), Some(&2));
+        let claude_view = s.trace_report(&[claude]);
+        assert!(claude_view.contains("~1.3k est. reasoning"), "{claude_view}");
+
+        s.jobs[id2 - 1].status = Status::Done;
+        s.jobs[id3 - 1].status = Status::Done;
+
+        // A regressed thread total re-syncs the watermark so subsequent increments count accurately.
+        let id5 = s
+            .new_job(
+                Kind::Agent {
+                    agent: codex,
+                    write: false,
+                },
+                "resync",
+            )
+            .unwrap();
+        s.tx.send(Event::Note(
+            id5,
+            Note::ReasoningReported {
+                tokens: 50,
+                scope: parse::ReasoningScope::ThreadTotal,
+            },
+        ))
+        .unwrap();
+        s.tx.send(Event::Note(
+            id5,
+            Note::ReasoningReported {
+                tokens: 75,
+                scope: parse::ReasoningScope::ThreadTotal,
+            },
+        ))
+        .unwrap();
+        s.pump();
+        assert_eq!(s.jobs[id5 - 1].reported_reasoning, Some(25));
+
+        s.jobs[id5 - 1].status = Status::Done;
+
+        // Fresh handoff rollback restores the reasoning watermark along with the thread.
+        let id6 = s
+            .new_job(
+                Kind::Agent {
+                    agent: codex,
+                    write: false,
+                },
+                "rollback",
+            )
+            .unwrap();
+        let old_thread = s.threads.remove(&codex).unwrap();
+        let old_reasoning = s.reasoning_so_far.remove(&(codex, old_thread.clone()));
+        assert_eq!(old_reasoning, Some(75));
+        s.jobs[id6 - 1].fresh_rollback = Some(FreshRollback {
+            thread: old_thread.clone(),
+            usage: None,
+            reasoning: old_reasoning,
+            context: None,
+            saved: 0,
+        });
+        s.roll_back_turn(id6, codex, None, None);
+        assert_eq!(s.reasoning_so_far.get(&(codex, old_thread)), Some(&75));
+
+        // `/clear` (`forget`) clears reasoning and usage watermarks.
+        s.forget();
+        assert!(s.reasoning_so_far.is_empty());
+        assert!(s.usage_so_far.is_empty());
     }
 
     #[test]

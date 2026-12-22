@@ -462,11 +462,11 @@ fn thought_note(t: &TurnTrace) -> String {
         parts.push(format!("{n} thought{}", if n == 1 { "" } else { "s" }));
     }
     if let Some(tokens) = t.reasoning_tokens {
-        let kind = match t.reasoning_source {
-            Some(ReasoningSource::Estimate) => " est. reasoning",
-            _ => " reasoning",
+        let label = match t.reasoning_source {
+            Some(ReasoningSource::Estimate) => format!("~{} est. reasoning", crate::parse::fmt_tokens(tokens)),
+            _ => format!("{} reasoning", crate::parse::fmt_tokens(tokens)),
         };
-        parts.push(format!("~{}{kind}", crate::parse::fmt_tokens(tokens)));
+        parts.push(label);
     }
     if parts.is_empty() {
         String::new()
