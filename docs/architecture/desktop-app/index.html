@@ -69,8 +69,14 @@ kbd{font:500 13px Figtree,system-ui,sans-serif;color:var(--dim)}
 .files{padding:2px 8px 12px;display:grid;gap:1px}.files div{display:flex;gap:8px;padding:6px 8px;border-radius:8px}.files div:first-child{background:var(--card)}.files span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.files em{font-style:normal;color:var(--ok)}.files del{text-decoration:none;color:var(--bad)}
 .diff{font:13px/1.65 "Geist Mono",ui-monospace,monospace;padding:12px 0;overflow:auto;white-space:pre;flex:1}.diff div{padding:0 14px;width:max-content;min-width:100%}.diff .a{background:color-mix(in srgb,var(--ok) 15%,var(--card))}.diff .d{background:color-mix(in srgb,var(--bad) 17%,var(--card))}
 .work .btns{padding:14px;margin:0}
-@container(max-width:1040px){.win{grid-template-columns:200px minmax(0,1fr)}.work{display:none}.mid{padding-inline:34px 18px}}
-@container(max-width:620px){.win{grid-template-columns:minmax(0,1fr);height:auto}.sb{display:none}.mid{padding-inline:16px;background:none}.talk{overflow:visible;padding-bottom:96px}.say{white-space:normal;max-width:34cqw;line-height:1.25}}
+.fresh{display:none!important}.win.first{grid-template-columns:228px minmax(0,1fr)}.win.first .work,.win.first .had{display:none}.win.first .fresh{display:flex!important}
+.win.first .mid header,.win.first .talk>*,.win.first .box{width:100%;max-width:660px;margin-inline:auto}.win.first .talk{padding-top:34px}
+.hello h3{font-size:28px}.hello p{margin-top:8px;max-width:56ch}.prov{display:grid;gap:10px}
+.pv{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;min-height:66px;padding:11px 14px;border-radius:14px;background:var(--card);box-shadow:0 1px 0 var(--line),0 10px 26px -18px #0007}
+.pv>i{font-style:normal;font-weight:700;min-width:104px;text-align:center;padding:3px 11px;border-radius:99px;background:var(--c);color:var(--card)}.pv>div:first-of-type{flex:1 1 210px}.pv small{display:block;font-size:14px;color:var(--dim)}.pv code{font-size:13px;overflow-wrap:anywhere}
+.pv .btns{margin:0}.pv button{font:600 14px Figtree,system-ui,sans-serif;color:inherit;border:0;background:none;cursor:pointer;min-height:38px}.pv button.go{color:var(--on);background:var(--acc)}.pv .yes{color:var(--ok);font-weight:700}
+@container(max-width:1040px){.win,.win.first{grid-template-columns:200px minmax(0,1fr)}.work{display:none}.mid{padding-inline:34px 18px}}
+@container(max-width:620px){.win,.win.first{grid-template-columns:minmax(0,1fr);height:auto}.sb{display:none}.mid{padding-inline:16px;background:none}.talk{overflow:visible;padding-bottom:96px}.say{white-space:normal;max-width:34cqw;line-height:1.25}}
 /* nav */
 .scroll{overflow-x:auto}.nav{display:flex;gap:6px;padding-block:12px}.nav a{flex:none;color:var(--ink);text-decoration:none;font-weight:600;font-size:15px;padding:11px 14px;border-radius:12px}.nav a:hover{background:var(--fawn)}
 /* bars */
@@ -108,24 +114,40 @@ table{border-collapse:collapse;width:100%;font-size:16px}th,td{text-align:start;
 <p>One native Mac window for Claude, Codex and the rest of your agents. It draws straight to the graphics chip with no browser inside, and it comes in two coats: Siamese, the default, and Pink.</p>
 <p class="small">Design proposal, 23 December 2026. Nothing here is built yet.</p></div>
 <div class="pick"><div class="seg" id="skins" role="group" aria-label="Coat"><button data-v="siamese">Siamese</button><button data-v="pink">Pink</button></div><div class="seg" id="modes" role="group" aria-label="Time of day"><button data-v="light">Day</button><button data-v="dark">Night</button></div></div></div>
-<div class="seg mo" id="moments" role="group" aria-label="What is happening in the app"><button data-v="work">Agents working</button><button data-v="ask">One needs you</button><button data-v="limit">A plan runs out</button><button data-v="done">Work is checked</button><button data-v="idle">Nothing running</button></div>
-<div class="app"><div class="win">
+<div class="seg mo" id="moments" role="group" aria-label="What is happening in the app"><button data-v="first">First launch</button><button data-v="work">Agents working</button><button data-v="ask">One needs you</button><button data-v="limit">A plan runs out</button><button data-v="done">Work is checked</button><button data-v="idle">Nothing running</button></div>
+<div class="app"><div class="win" id="win">
 <div class="sb"><div class="tl"><i></i><i></i><i></i></div>
 <div class="r"><span>New thread</span><kbd>⌘N</kbd></div><div class="r"><span>Find anything</span><kbd>⌘K</kbd></div>
-<div class="r p">pocket-recipes</div>
-<div class="r on"><i class="dot" id="sdot"></i><span>Offline sync for recipes</span></div><div class="r w1"><i class="dot ok"></i><span>Dark mode in settings</span></div><div class="r"><i class="dot"></i><span>Fix the flaky login test</span></div>
-<div class="r p">weather-station</div>
-<div class="r w2" id="other"><i class="dot run"></i><span>Read the sensor over BLE</span></div><div class="r"><i class="dot"></i><span>Explain the parser</span></div>
+<div class="r fresh"><span>Open a folder</span><kbd>⌘O</kbd></div>
+<div class="r p had">pocket-recipes</div>
+<div class="r on had"><i class="dot" id="sdot"></i><span>Offline sync for recipes</span></div><div class="r w1 had"><i class="dot ok"></i><span>Dark mode in settings</span></div><div class="r had"><i class="dot"></i><span>Fix the flaky login test</span></div>
+<div class="r p had">weather-station</div>
+<div class="r w2 had" id="other"><i class="dot run"></i><span>Read the sensor over BLE</span></div><div class="r had"><i class="dot"></i><span>Explain the parser</span></div>
 <div class="plans" id="plans"></div></div>
-<div class="mid"><header><b>Offline sync for recipes</b><span>main</span></header><div class="talk" id="talk"></div><div class="box"><div class="say" id="say"></div><canvas id="strip" aria-hidden="true"></canvas><button id="boop" aria-label="Boop Ringo"></button><div id="box"></div></div></div>
+<div class="mid"><header><b id="ttl"></b><span id="branch"></span></header><div class="talk" id="talk"></div><div class="box"><div class="say" id="say"></div><canvas id="strip" aria-hidden="true"></canvas><button id="boop" aria-label="Boop Ringo"></button><div id="box"></div></div></div>
 <div class="work"><div class="tabs"><b>Changes</b><span>Receipt</span><span>Terminal</span></div>
 <div class="files"><div><span>src/sync/queue.ts</span><em>+48</em><del>−6</del></div><div><span>src/db.ts</span><em>+12</em><del>−3</del></div><div><span>tests/sync.test.ts</span><em>+64</em><del>−0</del></div></div>
 <div class="diff" id="diff"></div><div class="btns"><span class="b">Undo turn</span><span class="b">Comment</span></div></div>
 </div></div>
-<p class="small cap" style="margin-top:16px">Mock-up with a made-up project and numbers. The buttons above it work: change the coat, the time of day and what the agents are doing. Click Ringo for a boop.</p>
+<p class="small cap" style="margin-top:16px">Mock-up with a made-up project and numbers. The buttons above it work: change the coat, the time of day and what’s going on. In First launch, the Sign in and Install buttons play out too. Click Ringo for a boop.</p>
 </div></section>
 
-<div class="band" style="padding-block:18px 0"><nav class="in scroll nav" aria-label="Sections"><a href="#speed">Speed</a><a href="#look">The look</a><a href="#cat">The cat</a><a href="#artist">For the artist</a><a href="#moves">What carries over</a><a href="#how">How it works</a><a href="#order">Build order</a><a href="#decide">Still open</a></nav></div>
+<div class="band" style="padding-block:18px 0"><nav class="in scroll nav" aria-label="Sections"><a href="#agents">Your agents</a><a href="#speed">Speed</a><a href="#look">The look</a><a href="#cat">The cat</a><a href="#artist">For the artist</a><a href="#moves">What carries over</a><a href="#how">How it works</a><a href="#order">Build order</a><a href="#decide">Still open</a></nav></div>
+
+<section class="band sidebg" id="agents"><div class="in"><h2>Your agents are ready before you ask</h2>
+<p style="margin-top:14px">The first launch is one screen, and it’s already filled in. Ringo looks for the agents on your Mac and checks who’s signed in while the window opens. If one is ready, just start typing.</p>
+<table class="stack gap"><thead><tr><th>What Ringo finds</th><th>What you see</th><th>What one click does</th></tr></thead><tbody>
+<tr><td>Signed in</td><td>Ready, with the name of your plan</td><td>Nothing to do</td></tr>
+<tr><td>Installed, signed out</td><td>Sign in</td><td>Opens the provider’s own page in your browser. When you finish, the row turns ready and Ringo comes back to the front</td></tr>
+<tr><td>Not installed</td><td>Install</td><td>Shows the provider’s own install command, runs it when you say yes, then goes straight on to signing in</td></tr>
+<tr><td>A local model</td><td>Optional</td><td>Lets you pick one. It’s never chosen for you</td></tr>
+<tr><td>Something Ringo doesn’t know</td><td>Add</td><td>Takes the command you start it with. It works in its own copy of your project, as it does today</td></tr>
+</tbody></table>
+<div class="three gap"><div><h3>You can type first</h3><p>Send a message to an agent you haven’t connected and it waits. It goes out the moment you’ve signed in, and comes back to the message box if you cancel. It never goes to a different provider instead.</p></div>
+<div><h3>It asks where it matters</h3><p>The <code>@</code> list shows providers you haven’t connected, each with a Connect button. If a plan runs out and nobody can take over, Ringo offers to connect someone. If a sign-in expires halfway, the thread keeps your message and asks you to sign in again.</p></div>
+<div><h3>Ringo never sees your login</h3><p>There’s no box for a password, code or key. Codex and Antigravity have a sign-in made for apps. Claude is different: Anthropic <a href="https://code.claude.com/docs/en/legal-and-compliance">doesn’t let other apps offer its login</a>, so Ringo opens the official Claude Code program and you sign in there.</p></div></div>
+<p class="small gap">macOS doesn’t tell an app opened from the Dock where your terminal keeps its tools. Looking only where macOS points, none of the four agents on the test Mac was found, so Ringo asks your terminal’s settings instead. That took 38 ms, and checking each sign-in took 15 to 65 ms. The terminal and the window share one list, so agents you’ve already set up in the terminal are there from the start.</p>
+</div></section>
 
 <section class="band" id="speed"><div class="in two">
 <div><h2>The others each carry a browser. Ringo won’t.</h2>
@@ -144,6 +166,7 @@ table{border-collapse:collapse;width:100%;font-size:16px}th,td{text-align:start;
 <div class="in gap"><h3 style="margin-bottom:10px">A release that misses one of these doesn’t ship</h3>
 <table class="stack goal"><thead><tr><th>What you feel</th><th>Goal</th><th>How it’s checked</th></tr></thead><tbody>
 <tr><td>Opening the app, ready to type</td><td>under 250 ms</td><td>Middle of 20 cold starts, plus the first start after an update. Graphics code ships ready-made, because preparing it on the spot took 201 ms</td></tr>
+<tr><td>Knowing which agents are ready</td><td>under 250 ms</td><td>From the window appearing to every provider row filled in, on a Mac opened from the Dock. The window never waits for it</td></tr>
 <tr><td>A key press reaching the screen</td><td>under 16 ms</td><td>99 of 100 presses, while three recorded agent streams play back. Slow-motion video confirms it before a release</td></tr>
 <tr><td>Switching to a 10,000-entry thread</td><td>under 50 ms</td><td>Click to first full frame, reading the end of the thread from disk. Drawing it took about 3 ms in the benchmark</td></tr>
 <tr><td>Scrolling that thread</td><td>120 fps</td><td>99 of 100 frames inside 8.3 ms, once more with VoiceOver on</td></tr>
@@ -158,7 +181,7 @@ table{border-collapse:collapse;width:100%;font-size:16px}th,td{text-align:start;
 <p>The app follows the same rule. The conversation is the light, warm middle, and the window darkens toward its edges in a soft blend, with no lines between panes. A thread glows while an agent is on it and darkens the longer you leave it. You see what’s fresh before you read a word.</p></div></div>
 <div class="warm" aria-label="How a thread darkens as it cools"><div style="background:var(--open);color:var(--ink)"><span>Offline sync for recipes</span><span>open now</span></div><div style="background:var(--w2)"><span>Read the sensor over BLE</span><span>agent running</span></div><div style="background:var(--w1)"><span>Dark mode in settings</span><span>today</span></div><div><span>Fix the flaky login test</span><span>last week</span></div></div></div>
 <h3 class="gap" style="margin-bottom:6px">Two coats, each with a day and a night</h3>
-<p>Both grow from the palettes already in the terminal app. Pink day is new. Every text colour reads at 4.5:1 or better on the surfaces it’s used on.</p>
+<p>Both grow from the palettes already in the terminal app. Pink day is new. The app opens in Siamese, and Pink is one click away in Settings. Every text colour reads at 4.5:1 or better on the surfaces it’s used on.</p>
 <div class="coats gap" id="coats" style="margin-top:22px"></div>
 <div class="three gap"><div><h3>The accent means alive</h3><p>Sapphire in Siamese and hot pink in Pink mark a running agent, your cursor and the one button to press next. Nothing decorative gets it, so a glance at the sidebar tells you what’s moving.</p></div>
 <div><h3>Each agent keeps its colour</h3><p>Claude is clay and Codex is mint in both coats. When work passes from one to the other, you see the colour change in the thread. Names always sit beside colours, so nothing depends on colour alone.</p></div>
@@ -207,13 +230,13 @@ table{border-collapse:collapse;width:100%;font-size:16px}th,td{text-align:start;
 <div><h3>Long threads</h3><p>Only rows on screen are laid out, and text that hasn’t changed isn’t shaped again. A long reply is cut into blocks of 4 KB or less, and only the last one is still open. Finished entries go to disk and are read back as you scroll: ten threads of 10,000 entries at 2 KB each would be 200 MB, more than the whole memory goal.</p></div>
 <div><h3>Several projects</h3><p>Each open thread has its own engine and its own background thread, so a slow one can’t freeze the window. They share one limit on running agents and one reading of your plan limits. Two threads never edit the same folder at once: the second waits or gets its own copy. Closing a window doesn’t stop its agents. Quitting the app does, after asking.</p></div></div>
 <div class="two gap"><div><h3>If it crashes</h3><p style="margin-top:8px">What you send is saved before the engine sees it. After a restart you get back the draft, the lines still waiting, an open handover offer and the reply up to its last finished part. The turn that was running is marked interrupted, and waiting lines don’t start until you say so. Today a crash loses the draft, the queue and the offer.</p></div>
-<div><h3>Getting the core out of the terminal code</h3><p style="margin-top:8px"><code>cli/src/tui.rs</code> is 12,528 lines and mixes decisions with drawing. It comes apart in nine small moves, each leaving the terminal working. Tests for what happens when a turn ends come first, because today nothing tests the step that offers a handover. Every move is listed in <code>docs/architecture/DESKTOP-APP.md</code>.</p></div></div>
+<div><h3>Getting the core out of the terminal code</h3><p style="margin-top:8px"><code>cli/src/tui.rs</code> is 12,528 lines and mixes decisions with drawing. It comes apart in ten small moves, each leaving the terminal working. Tests for what happens when a turn ends come first, because today nothing tests the step that offers a handover. Every move is listed in <code>docs/architecture/DESKTOP-APP.md</code>.</p></div></div>
 </div></section>
 
 <section class="band sidebg" id="order"><div class="in"><h2>Prove the speed first, then make it lovely</h2>
 <ol class="steps gap"><li><h3>Speed proof</h3><p>Drawing plain text is already measured and fast. What’s left is a real window playing back three recorded agents while someone types: key press to screen, launch, formatted text, scrolling with VoiceOver on, and battery. If formatted text is what misses, replies stream plain and get their formatting when they finish. If plain text misses too, the project stops there.</p></li>
-<li><h3>The shared core</h3><p>The nine moves out of the terminal code. The terminal gets the crash recovery first, before there is any window.</p></li>
-<li><h3>One good thread</h3><p>Both coats, the message box, live replies, permission questions and undo, with one agent.</p></li>
+<li><h3>The shared core</h3><p>The ten moves out of the terminal code. The terminal gets the crash recovery first, before there is any window.</p></li>
+<li><h3>One good thread</h3><p>First launch with your providers, both coats, the message box, live replies, permission questions and undo, with one agent.</p></li>
 <li><h3>Every day</h3><p>Projects, many threads, the Changes pane, ⌘K and plan limits. This is where you could stop opening the terminal.</p></li>
 <li><h3>Only in Ringo</h3><p>Side-by-side lanes, handovers and the Done tag.</p></li>
 <li><h3>Finish</h3><p>The artist’s icon, Ringo’s full set of poses, notifications, a menu bar item, and a signed app that updates itself.</p></li></ol>
@@ -222,7 +245,7 @@ table{border-collapse:collapse;width:100%;font-size:16px}th,td{text-align:start;
 </div></section>
 
 <section class="band edge" id="decide"><div class="in"><h2>Two decisions still open</h2>
-<div class="three gap" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr))"><div><h3>Should the first launch ask for a coat?</h3><p>The proposal is yes. One screen, two windows, “Pick a coat”, and you’re in. The other way is to open in Siamese and leave Pink in Settings.</p></div>
+<div class="three gap" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr))"><div><h3>Should people be able to paste an API key?</h3><p>The proposal is not at first. Ringo runs on plans you already pay for, and today it removes keys so a turn can’t quietly bill one. The cost is that anyone who only has a key can’t use Claude or Codex here.</p></div>
 <div><h3>Is it Mac only to begin with?</h3><p>The proposal is yes. One platform makes the speed goals honest and ships sooner. The cost is that anyone on Windows or Linux waits on the terminal version.</p></div></div>
 </div></section>
 
@@ -304,7 +327,19 @@ const lane=(who,meta,body)=>`<div class="lane" style="--c:var(--${who.toLowerCas
 const chips=(n,b)=>`<div class="chips"><span>@ ${n}</span><span>Ask first</span><span>Standard</span><span class="send">${b}</span></div>`;
 const claudeWork=step('Read 6 files, searched 4 times')+step('Edited src/sync/queue.ts',48,6)+step('Edited src/db.ts',12,3);
 const before='<div class="me">What happens to a recipe saved with no signal?</div><div>It’s lost. <code>save()</code> calls the server straight away and drops the recipe if that fails. Nothing tells the person.</div>';
+// First launch: what each provider's row says in each state. Everything here is pretend; nothing is installed or signed in.
+const PV={claude:{n:'Claude',c:'claude',ready:'Claude Code is here and signed in. Max plan.'},
+codex:{n:'Codex',c:'codex',out:'Installed. Use the ChatGPT plan you already have.',wait:'Finish on OpenAI’s page in your browser. This row updates by itself.',ready:'Signed in with ChatGPT. Plus plan.'},
+agy:{n:'Antigravity',c:'dim',none:'Not on this Mac yet.',out:'Installed. Use your Google account.',ask:'This runs Google’s own installer:<br><code>curl -fsSL https://antigravity.google/cli/install.sh | bash</code>',inst:'Installing. Sign-in comes next.',wait:'Finish on Google’s page in your browser. This row updates by itself.',ready:'Installed and signed in with Google.'}};
+const ACT={out:[['wait','Sign in',1]],none:[['ask','Install']],ask:[['inst','Run it',1],['none','Not now']],wait:[['out','Cancel']],inst:[['none','Cancel']]};
+let pv={},ptimer={};
+const row=k=>{const v=PV[k],st=pv[k];return `<i>${v.n}</i><div>${st==='ready'?'<span class="yes">Ready</span>':''}<small>${v[st]}</small></div><div class="btns">${(ACT[st]||[]).map(([to,t,go])=>`<button class="b${go?' go':''}" data-p="${k}" data-to="${to}">${t}</button>`).join('')}</div>`};
+const go=(k,to)=>{clearTimeout(ptimer[k]);pv[k]=to;const e=document.querySelector(`[data-row=${k}]`);if(!e)return;const had=e.contains(document.activeElement);e.innerHTML=row(k);if(had)(e.querySelector('button')||e).focus();
+const next={wait:'ready',inst:'wait'}[to];if(next)ptimer[k]=setTimeout(()=>go(k,next),2200);
+if(to==='ready'){if(k==='codex')plans([100,100]);C.mood='done';C.st='';C.still=false;calm.matches?pose():play()}};
+const fresh=()=>{Object.values(ptimer).forEach(clearTimeout);pv={claude:'ready',codex:'out',agy:'none'};return `<div class="hello"><h3>Here’s who’s on this Mac</h3><p>Ringo uses the plans you already pay for. Each provider signs you in on its own page, and Ringo never sees a password or key.</p></div><div class="prov" aria-live="polite">${Object.keys(PV).map(k=>`<div class="pv" data-row="${k}" tabindex="-1" style="--c:var(--${PV[k].c})">${row(k)}</div>`).join('')}<div class="pv" style="--c:var(--dim)"><i>Others</i><div><small>Grok, a local model, or any agent you start with a command.</small></div><div class="btns"><span class="b">Add</span></div></div></div>`};
 const M={
+first:{dot:'',say:'nice to meet you',plan:[100,null],talk:fresh,box:`<div class="ph">Ask Claude something, or open a folder</div>${chips('Claude','Send')}`},
 work:{dot:'run',say:'chasing a laser pointer',plan:[62,81],talk:before+`<div class="me"><b>@Claude</b> add offline sync for saved recipes. <b>@Codex</b> write the tests while Claude works.</div><div class="lanes">${lane('Claude','1m 12s',claudeWork+'<div>Saved recipes now go into a queue on the phone first. When it’s back online, the queue <i class="caret"></i></div>')}${lane('Codex','48s',step('Read 3 files')+step('Created tests/sync.test.ts',64)+step('Running npm test')+'<div>Two of the five tests cover a recipe saved offline and sent later. <i class="caret"></i></div>')}</div>`,box:`<div class="ph">Add to what Claude is doing</div>${chips('Claude','Stop')}`},
 ask:{dot:'ask',say:'needs your answer',plan:[58,81],talk:before+`<div class="me"><b>@Claude</b> add offline sync for saved recipes.</div>${lane('Claude','waiting for you',step('Read 6 files, searched 4 times')+'<div>The queue needs somewhere to live on the phone. A small, well-used package handles that, so I’d like to add it instead of writing my own storage.</div>')}`,box:`<div class="t">Claude wants to run a command</div><div class="ph" style="margin-top:6px"><code>npm install idb</code><br>It uses the network and adds a package to this project.</div><div class="btns" style="margin-top:12px"><span class="b go">Yes, this once<kbd>1</kbd></span><span class="b">Yes, this session<kbd>2</kbd></span><span class="b">No<kbd>3</kbd></span></div>`},
 limit:{dot:'ask',say:'Claude is out until 3:40',plan:[0,81],talk:`<div class="me"><b>@Claude</b> add offline sync for saved recipes.</div>${lane('Claude','stopped at its limit',claudeWork+'<div>The queue is finished. Next is sending it when the phone reconnects.</div>')}${lane('Codex','ready','<div>Codex has 81% of its five-hour limit left. It would get your messages, Claude’s steps and the changed files, and start with the reconnect.</div><div class="btns"><span class="b go">Hand to Codex</span><span class="b">Wait for Claude</span></div>')}`,box:`<div class="ph">Message Codex</div>${chips('Codex','Send')}`},
@@ -320,7 +355,7 @@ const newDot=()=>{const a=lo()+6,b=hi()+Ringo.W-4,c=C.x+Ringo.W/2;let x=pick(a,b
 const show=(k,t,dy=0,flip=C.dir<0?1:0)=>{sx.clearRect(0,0,strip.width,SH);const m=rim(strip),x=Math.round(C.x),y=SH-Ringo.H;if(['walk','stand','crouch','leap','sit','loaf'].includes(k))Ringo.paint(sx,Ringo.frame(k,t),x,y+dy,{...m,flip});else Ringo.act(sx,k,t,x,y,m);
 if(C.dot!==null&&C.mood==='work')Ringo.laser(sx,Math.round(C.dot),SH-3);$('boop').style.transform=`translateX(${x*2+18}px)`};
 const walkTo=x=>{const d=x-C.x;if(Math.abs(d)<2){C.x=x;return true}C.dir=Math.sign(d);C.x+=C.dir*1.5;show('walk',C.t);return false};
-const SETTLE={ask:['ask',36],limit:['bowl',50],idle:['sleep',1]};
+const SETTLE={first:['sit',1],ask:['ask',36],limit:['bowl',50],idle:['sleep',1]};
 function tick(){C.t++;
 if(C.boop){C.boop--;show('boop',16-C.boop);return}
 if(C.mood!=='work'){C.dot=null;C.dir=1;if(C.st!=='rest')to('rest',0);
@@ -332,14 +367,16 @@ if(C.st==='crouch'){if(C.t%3===0)C.dot+=C.t%2?1:-1;show('crouch',C.t);if(C.t>=C.
 if(C.st==='leap'){C.x=Math.max(lo(),Math.min(hi(),C.x+C.dir*3));show('leap',C.t,-Math.round(Math.sin(C.t/7*Math.PI)*7));if(C.t>=C.n){if(--C.hops>0){newDot();to('chase',0)}else{C.dot=null;to('sit',pick(25,75))}}}}
 let timer=0;const play=()=>{const on=C.seen&&!C.still&&!document.hidden&&!calm.matches;if(on&&!timer)timer=setInterval(tick,100);if(!on&&timer){clearInterval(timer);timer=0}};
 const rest=()=>{C.still=true;play()};
-const pose=()=>{C.x=hi();C.dir=1;C.dot=null;const k={work:'sit',ask:'ask',limit:'bowl',done:'loaf',idle:'sleep'}[C.mood];show(k,1)};
+const pose=()=>{C.x=hi();C.dir=1;C.dot=null;const k={first:'sit',work:'sit',ask:'ask',limit:'bowl',done:'loaf',idle:'sleep'}[C.mood];show(k,1)};
 function enter(k){C.mood=k;C.still=false;C.boop=0;C.dot=null;to('sit',14);if(C.x<0)C.x=hi()-30;C.x=Math.max(lo(),Math.min(hi(),C.x));calm.matches?pose():tick();play()}
 $('boop').onclick=()=>{C.boop=16;if(calm.matches){show('boop',4);C.boop=0;return}if(C.still){C.still=false;to('again',0)}play()};
 new ResizeObserver(()=>{const w=Math.max(60,Math.floor((strip.parentNode.clientWidth-16)/2));if(w===strip.width)return;strip.width=w;strip.height=SH;strip.style.width=w*2+'px';C.x=Math.max(lo(),Math.min(hi(),C.x<0?hi()-30:C.x));C.still||calm.matches?settle():show('sit',1)}).observe(strip.parentNode);
-const settle=()=>{if(C.mood==='work')return pose();C.dir=1;show({ask:'ask',limit:'bowl',done:'loaf',idle:'sleep'}[C.mood],C.mood==='limit'?21:1)};
+const settle=()=>{if(C.mood==='work')return pose();C.dir=1;show({first:'sit',ask:'ask',limit:'bowl',done:'loaf',idle:'sleep'}[C.mood],C.mood==='limit'?21:1)};
 const press=(g,v)=>$(g).querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.v===v));
-const moment=k=>{const m=M[k];$('sdot').className='dot '+m.dot;$('talk').innerHTML=m.talk;$('box').innerHTML=m.box;$('say').textContent=m.say;$('other').className=k==='idle'?'r w1':'r w2';$('other').firstChild.className=k==='idle'?'dot':'dot run';enter(k);
-$('plans').innerHTML=[['Claude','claude'],['Codex','codex']].map(([n,c],i)=>`<div><b>${n}</b><span>${m.plan[i]}% left</span><div class="bar"><i style="width:${m.plan[i]}%;background:var(--${c})"></i></div></div>`).join('');press('moments',k)};
+const plans=p=>$('plans').innerHTML=[['Claude','claude'],['Codex','codex']].map(([n,c],i)=>p[i]===null?'':`<div><b>${n}</b><span>${p[i]}% left</span><div class="bar"><i style="width:${p[i]}%;background:var(--${c})"></i></div></div>`).join('');
+$('talk').addEventListener('click',e=>{const b=e.target.closest('[data-p]');if(b)go(b.dataset.p,b.dataset.to)});
+const moment=k=>{const m=M[k],f=k==='first';$('win').classList.toggle('first',f);$('ttl').textContent=f?'Welcome to Ringo':'Offline sync for recipes';$('branch').textContent=f?'':'main';$('sdot').className='dot '+m.dot;$('talk').innerHTML=f?m.talk():m.talk;$('box').innerHTML=m.box;$('say').textContent=m.say;$('other').className=(k==='idle'?'r w1':'r w2')+' had';$('other').firstChild.className=k==='idle'?'dot':'dot run';enter(k);
+plans(m.plan);press('moments',k)};
 $('diff').innerHTML=[[' ','export async function save(r) {'],['d','  await api.put(r.id, r)'],['a','  await db.queue.add(r)'],['a','  if (navigator.onLine) flush()'],[' ','}'],[' ',''],['a','export async function flush() {'],['a','  const all = await db.queue.all()'],['a','  for (const r of all) {'],['a','    await api.put(r.id, r)'],['a','    await db.queue.remove(r.id)'],['a','  }'],['a','}']].map(([k,t])=>`<div class="${k.trim()}">${k==='a'?'+':k==='d'?'−':' '} ${t.replace(/</g,'&lt;')}</div>`).join('');
 const bars=(i,d)=>$(i).innerHTML=d.map(([n,v])=>`<div class="${n==='Ringo, goal'?'us':''}"><span>${n}</span><span>${n==='Ringo, goal'?'under ':''}${v.toLocaleString('en-US')}</span><u style="width:${v/d[0][1]*100}%"></u></div>`).join('');
 bars('mem',[['T3 Code',1062],['ChatGPT with Codex',1034],['Claude',693],['Ringo, goal',150]]);

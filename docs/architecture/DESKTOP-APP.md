@@ -18,9 +18,84 @@ coats, day and night, and what the agents are doing.
 | Draw with gpui, from Ringo's own fork, on Metal | A streaming frame costs about 0.5 ms of processor time, and the app carries no browser | Electron and Tauri. A web view brings its own processes and its own idle cost |
 | Link `ringo_cli` into the app | No server, port or protocol between the window and the engine | A background service. It would keep turns alive through a window crash, but adds a second program to version and secure |
 | Move the conversation rules into one shared core | A fix to queueing or handover reaches both front ends | Copying the rules into the window |
+| Fill in the first screen for people, and sign in through each provider's own program | Someone with a working agent can type at once, and Ringo never holds a login | A form for keys or passwords, and a setup wizard with steps |
 | Give each open thread one owner on its own background thread | Git and shutdown can block for longer than a frame | A shared lock. The window would wait on it during a git snapshot |
 | Send the window the current picture, newest wins, and let it read finished entries from disk | Unread pictures cannot pile up, and a missed one never matters | Sending changes. They have to be merged, and a window that falls behind has to be rebuilt |
 | Mac first, on macOS 14 or later | One platform makes the speed goals testable. From macOS 14, gpui can stop the display timer when nothing changes | Windows and Linux at the same time. gpui supports both, so they can follow |
+
+## Connecting providers
+
+The first launch is one screen that is already filled in. While the window opens, Ringo looks for the agents on the
+Mac and checks who is signed in. If one is ready, the owner can type at once. The same screen sits in Settings, and
+the list is the `agents.json` the terminal already uses, so agents set up there are ready here.
+
+![The first launch: Claude is ready, Codex has a Sign in button and Antigravity an Install button](desktop-app/first-launch.png)
+
+| What Ringo finds | The row says | One click |
+| --- | --- | --- |
+| Signed in | Ready, and the plan if the program reports it | Nothing to do |
+| Installed, signed out | Sign in | Opens the provider's own page. The row turns ready by itself and Ringo comes back to the front |
+| Not installed | Install | Shows the provider's own install command, runs it after a yes, then goes on to signing in |
+| A local model | Optional | Picks a model. It is never chosen for the owner, as today |
+| A program Ringo does not know | Add | Takes its command. It works only in its own copy of the folder, as today |
+
+### How each one signs in
+
+| Provider | Start | How Ringo knows it is done |
+| --- | --- | --- |
+| Codex | `account/login/start` on its [app server](https://learn.chatgpt.com/docs/app-server) returns the page to open | `account/login/completed`. At launch, `codex login status` |
+| Claude | Ringo starts the unmodified `claude auth login`, which opens Anthropic's page. If it needs more, it opens in Terminal | The program ends, then `claude auth status` |
+| Antigravity | `agy acp` lists its sign-in methods, and the [protocol](https://agentclientprotocol.com/protocol/authentication) has an `authenticate` call | The answer to that call. Signed out, it refuses a session with `Authentication required` |
+| Grok | Its own first start, in Terminal | It cannot be asked. The row says so, and the first turn tells |
+| Ollama | Nothing to sign in to | Its local server answers |
+
+### Rules
+
+- **Ringo never holds a login.** The contract has no field for a password, code, token or key. Anthropic
+  [does not let other apps offer Claude.ai login](https://code.claude.com/docs/en/legal-and-compliance), but a
+  person may sign in to the unmodified Claude Code with their own plan. So the Claude button reads "Open Claude Code
+  to sign in", and nothing in the window looks like a Claude login.
+- **The programs are found the way the terminal finds them.** An app opened from Finder or the Dock gets the search
+  path `/usr/bin:/bin:/usr/sbin:/sbin`. With that path, none of the four agents installed on the test Mac was found.
+  `installed` (`lib.rs:2033`) only reads that path, so the window would offer to install what is already there.
+  Ringo asks the login shell for its path once, in the background and with a time limit, and also looks in the usual
+  install folders. Agents get the same path, since they need `node` and `git` too.
+- **Slow is not signed out.** Today a status check that takes over three seconds counts as "not signed in"
+  (`lib.rs:7243`). It becomes `Trouble`, with a button to check again.
+- **A line can go first.** A line for a provider that is not ready waits in the queue and goes out once it is. If
+  the owner cancels, it comes back to the message box. It never goes to a different provider by itself.
+- **It asks where it matters.** The `@` list shows providers that are not connected, with a Connect button. When a
+  plan runs out and nobody can take over, the offer is to connect someone. When a login expires during a turn, the
+  thread keeps the line and asks for a new sign-in.
+- **Nothing installs quietly.** The exact command is on screen before it runs, and Ringo never asks for an
+  administrator password.
+
+```rust
+/// One per app, shared by every thread. It has no field for a password, code, token or key.
+pub enum ProviderCommand {
+    Check(Agent),
+    Install(Agent), // only after the owner has seen the command
+    SignIn { agent: Agent, method: Option<String> },
+    Cancel(Agent),
+    Add { name: String, command: Vec<String> },
+    Remove(Agent),
+}
+pub struct ProviderView { pub agent: Agent, pub state: ProviderState, pub methods: Vec<(String, String)> }
+pub enum ProviderState {
+    Checking,
+    Missing { install: String },
+    Installing { last_line: String },
+    SignedOut,
+    SigningIn,                      // the provider's own page is open
+    Ready { plan: Option<String> },
+    Unchecked,                      // no way to ask, so its first turn will tell
+    Trouble { why: String },        // a check, install or sign-in failed, and why
+}
+impl Providers {
+    pub fn send(&self, command: ProviderCommand) { todo!() }
+    pub fn view(&self) -> Option<Arc<Vec<ProviderView>>> { todo!() } // complete, newest wins
+}
+```
 
 ## The shared core
 
@@ -86,6 +161,7 @@ pub struct Holds {
     pub updating: Option<String>,
     pub no_slot: bool,
     pub folder_busy: bool, // another thread is working in the same folder
+    pub signing_in: Vec<Agent>, // lines for these wait until they are ready
 }
 /// Each choice has its label, so "for this session" always shows the rule it would allow.
 pub struct Ask {
@@ -215,6 +291,7 @@ One frame at 120 Hz is 8.3 ms. A release that misses a goal does not ship.
 | Goal | Limit | What is known today |
 | --- | --- | --- |
 | Open, ready to type | 250 ms | Not measured. Compiling the graphics code at start took 201 ms the first time (5 of 5 runs), so it ships compiled |
+| Every provider row filled in, after the window appears | 250 ms | Checks took 15 ms for Codex, 52 ms for Claude and 65 ms for Antigravity, and run side by side. Reading the shell's path took 38 ms. The window never waits for them |
 | Key press to screen | 16 ms, 99 of 100 | Not measured. Needs a real window |
 | Switch to a 10,000-entry thread | 50 ms | Drawing it: 2.4 ms processor, 0.7 ms graphics. Reading the last 64 KB: 0.2 ms from a warm cache |
 | Scroll that thread | 120 fps, 99 of 100 | Not measured |
@@ -275,8 +352,8 @@ Each phase ends with something to run and a gate. A failed gate stops the next p
 | Phase | Result | Gate |
 | --- | --- | --- |
 | 0. Speed proof | One window replaying three recorded agent streams | Launch, key to screen, formatted text, scrolling with VoiceOver on, and idle all meet their limits. If plain text misses, the project stops |
-| 1. Shared core | The nine moves below. The terminal gains crash recovery | Every existing check still holds after each move, and latency and idle results match the release before |
-| 2. One good thread | Both coats, message box, live replies, questions, stop and undo, one agent | A day of real work in it without opening the terminal |
+| 1. Shared core | The ten moves below. The terminal gains crash recovery | Every existing check still holds after each move, and latency and idle results match the release before |
+| 2. One good thread | First launch and providers, both coats, message box, live replies, questions, stop and undo, one agent at a time | On a new Mac account, opened from the Dock: with an agent signed in, the first message needs no setup click. Signed out, each provider needs one click and its own page. Then a day of real work without opening the terminal |
 | 3. Every day | Several projects, sidebar, Changes pane, command palette, plan limits | Ten threads under 150 MB. The app-wide cap on agents is set |
 | 4. Only in Ringo | Side-by-side lanes, handovers, the Done tag, `/discuss` | A handover and a crash in the middle of one both end with the right queue |
 | 5. Finish | Icon, notifications, menu bar item, signed updates | All goals measured on the signed app |
@@ -301,6 +378,7 @@ a small helper that reports what was said, queued, offered and started, so they 
 | 7. Commands | `submit`, `send`, `run`, `parse` | `parses_routes_and_commands`, `full_mode_is_typed_shown_and_not_kept`, and new tests of what each command changes, since the first only covers parsing |
 | 8. Answers | `answer_key` sends `Decide` | New test: a key for an old question does nothing |
 | 9. Host | `set_waker`, `Port`, the intake, engine and reader threads | New tests: idle gives no wake time, a check that ends while idle still queues its retry, two threads never overlap in one folder, and a window that skips pictures ends with the right text |
+| 10. Providers | `found`, `connect` and `save` from `setup.rs` become `ringo_cli::providers`. The terminal keeps its questions | New tests with stand-in programs that are missing, signed out, slow, cancelled and ready, and one with the Dock's search path |
 
 Old saved conversations keep opening through the current code until move 6 has shipped for a release.
 
@@ -310,8 +388,17 @@ Old saved conversations keep opening through the current code until move 6 has s
 - The cost of formatted replies with code blocks and tables.
 - How much memory a long `Session` holds per finished turn.
 - Several `Session`s in one process. The code has no obvious blocker, and nobody has run it.
+- Any sign-in started from an app. The Codex and Antigravity calls are documented and present in the installed
+  versions, but none was run. Whether `claude auth login` works without a terminal is unknown, which is why Terminal
+  is the way back.
+- How Anthropic's rules apply to an app that starts Claude Code for its owner. They also say products that offer
+  Claude Code may not restrict its sign-in methods, while Ringo turns away Console and API key logins today. Settle
+  both with Anthropic before a release.
 - That moving the rules is the larger half of the work. It is a guess.
 
 ## Not in the first version
 
 Windows and Linux, a built-in browser, code editing, a phone app, voice and a theme editor.
+
+API keys are left out too. Ringo removes them from every agent it starts, so a turn cannot quietly bill one. People
+who only have a key would need that decision changed.
