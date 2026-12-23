@@ -218,10 +218,7 @@ fn codex_turn() {
     let failed = r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","command":"make test","exitCode":2,"status":"failed"}}}"#;
     assert_eq!(
         run(Style::Codex, &[failed]).1,
-        [
-            Note::Step("✗ $ make test · exit 2".into()),
-            Note::Ran("make test".into())
-        ],
+        [Note::Step("✗ $ make test · exit 2".into()), Note::Ran],
         "a command may have written files it does not name"
     );
     // a request of the server's own is refused at once, so the turn never waits on it
@@ -335,9 +332,9 @@ fn ringos_own_tool_shows_its_steps_and_marks_the_files() {
         },
         Note::Touched("src/a.rs".into()),
         Note::Step("Edit src/a.rs · +1 −1".into()),
-        Note::Ran(String::new()),
+        Note::Ran,
         Note::Step("✗ $ make · exit 2".into()),
-        Note::Ran(String::new()),
+        Note::Ran,
         Note::Step("$ make -k · exit 0".into()),
         Note::Looked {
             kind: "search",
@@ -448,7 +445,7 @@ fn steps_read_as_what_they_did_and_edits_show_their_lines() {
             }, // only looked: no Ran
             Note::Read("/w/a.rs".into()), // and the file it read is the working set
             Note::Step("$ cargo test".into()),
-            Note::Ran("cargo test".into()),
+            Note::Ran,
             Note::Step("Edit a.rs · +1 −1\n- 1\n+ 2".into()),
             Note::Step("Write n.rs · 2 lines\n+ one\n+ two".into()),
         ]
@@ -2323,5 +2320,55 @@ fn events_every_current_vendor_turn_sends_are_not_unknown() {
             !codex.line(line).iter().any(|n| matches!(n, Note::UnknownEvent(_))),
             "{line}"
         );
+    }
+}
+
+#[test]
+fn only_successful_command_results_enter_opt_in_history() {
+    let mut claude = Parser::new(Style::Claude);
+    claude.capture_commands = true;
+    let request = |id: &str| {
+        json!({"type":"assistant","message":{"id":id,"content":[
+            {"type":"tool_use","id":id,"name":"Bash","input":{"command":format!("make {id}"),"description":"Run check"}}
+        ]}})
+        .to_string()
+    };
+    let result = |id: &str, failed: bool| {
+        json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":id,"is_error":failed,"content":if failed {"permission denied"} else {"ok"}}
+        ]}}).to_string()
+    };
+    let commands = |notes: Vec<Note>| {
+        notes
+            .into_iter()
+            .filter_map(|n| match n {
+                Note::Command(c) => Some(c),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for id in ["declined", "ok", "pending"] {
+        let notes = claude.line(&request(id));
+        assert!(notes.contains(&Note::Ran));
+        assert!(commands(notes).is_empty());
+    }
+    assert_eq!(commands(claude.line(&result("ok", false))), ["make ok"]);
+    assert!(commands(claude.line(&result("declined", true))).is_empty());
+    assert!(commands(claude.line(r#"{"type":"result","subtype":"success","result":"done"}"#)).is_empty());
+    let mut codex = Parser::new(Style::Codex);
+    codex.capture_commands = true;
+    let missing = r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","command":"make test"}}}"#;
+    let notes = codex.line(missing);
+    assert!(notes.contains(&Note::Step("✗ $ make test · outcome unknown".into())));
+    assert!(commands(notes).is_empty());
+    for (status, code) in [("declined", 0), ("failed", 1), ("completed", 1), ("completed", 0)] {
+        let line = json!({"method":"item/completed","params":{"item":{"type":"commandExecution",
+            "command":"make test","exitCode":code,"status":status}}});
+        let got = commands(codex.line(&line.to_string()));
+        if status == "completed" && code == 0 {
+            assert_eq!(got, ["make test"]);
+        } else {
+            assert!(got.is_empty());
+        }
     }
 }

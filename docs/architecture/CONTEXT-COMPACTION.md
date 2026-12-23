@@ -3,14 +3,16 @@
 ## Experimental picked record
 
 Set `RINGO_SELECT_RECORD=1` to have a record that does not hold everything picked by what it is worth to the next agent
-instead of cut by age. It is never longer than the record it stands in for, so when to start fresh is decided as before.
-Leave it unset for the original renderer. Unset or not, the shell keeps each turn's commands in memory for it; they
-reach a record only when it is set.
+instead of cut by age. The selection budget includes the extra explanation of omissions and line numbers.
+The shell keeps a separate command history only when this option is on. With it off, the original step summaries
+and record renderer are unchanged.
 
 - The newest turn, the first request, the owner's rules and every short message of theirs go in first. The rest is
   picked by worth per byte with fixed weights, no model call, and the same result every time.
 - `[…]` marks each cut and `[lines a-b]` names a turn's lines in the whole record, which then also lists the commands.
-- A conversation that fits is told as before. A record that cannot be picked falls back to the one cut by age.
+- A conversation that fits keeps its original structure. A record that cannot be picked falls back to the one cut by age.
+  With selection enabled, command steps are filtered for likely credentials in both the inline and saved records.
+  The filter is heuristic. Keep records private.
 
 On recorded sessions it held 53% of the details agents went back to in the next turn against 36%, in the same bytes,
 and 12 points fewer of the ordinary words. See [Picking what a fresh agent is told](../research/SELECTED-RECORD.md) for

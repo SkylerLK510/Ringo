@@ -1,5 +1,9 @@
 """Tests for scripts/record_replay.py: what it reads from a transcript, what counts as drawn, and how it is averaged."""
 import json
+import os
+import tempfile
+from types import SimpleNamespace
+from unittest import mock
 import sys
 import unittest
 from pathlib import Path
@@ -14,6 +18,33 @@ def turn(owner, *events, reply=''):
 
 
 class RecordReplay(unittest.TestCase):
+    def test_convert_keeps_unicode_lines_and_writes_private_sessions(self):
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root) / 'sessions'
+            text = 'owner message with a Unicode\u2028separator'
+            raw = {'type': 'user', 'message': {'content': text}}
+            (Path(root) / 'raw.jsonl').write_text(json.dumps(raw, ensure_ascii=False))
+            with mock.patch('builtins.print'):
+                replay.cmd_convert(SimpleNamespace(out=out, transcripts=[root], min_turns=1))
+            [path] = out.glob('*.json')
+            self.assertEqual(json.loads(path.read_text())['turns'][0]['owner'], text)
+            if os.name == 'posix':
+                self.assertEqual(path.stat().st_mode & 0o077, 0)
+                self.assertEqual(out.stat().st_mode & 0o077, 0)
+
+    def test_replay_uses_each_arms_own_archive_and_counts_its_notice(self):
+        turns = [turn('start', ('use', 'pool_name')), turn('go'), turn('next'), turn('again', ('use', 'pool_name'))]
+        rows = [dict(at=3, arm=arm, budget=budget, text=full, whole=full if budget == 8000 else '',
+                     micros=10, notice_bytes=extra)
+                for budget in (8000, 16000)
+                for arm, full, extra in [('recent', 'start', 0), ('select', 'pool_name', 12)]]
+        with mock.patch.object(replay, 'replay', return_value=rows):
+            scored = replay.score_session('', {'turns': turns}, [], [], set())
+        for budget in (8000, 16000):
+            self.assertEqual(scored['recent'][budget]['now_max'], [0.0])
+            self.assertEqual(scored['select'][budget]['now_max'], [1.0])
+            self.assertEqual(scored['select'][budget]['bytes'], [len('pool_name') + 12])
+
     def test_terms_are_what_the_record_builder_calls_terms(self):
         # the Rust test in cli/src/record_select.rs reads the same list
         for text, want in json.loads((ROOT / 'tests/record_terms.json').read_text()):
@@ -70,7 +101,17 @@ class RecordReplay(unittest.TestCase):
         [got] = build.turns
         self.assertEqual((got['owner'], got['reply'], got['said']), ('fix it', 'Fixed.', ['Looking.']))
         self.assertEqual(got['steps'], ['✗ Test · exit 2', 'Edit a.py'])
-        self.assertEqual((got['commands'], got['read'], got['touched']), (['make t N=3'], ['/r/a.py'], ['/r/a.py']))
+        self.assertEqual((got['commands'], got['read'], got['touched']), ([], ['/r/a.py'], ['/r/a.py']))
+
+    def test_only_confirmed_commands_enter_replay_history(self):
+        build = replay.Builder('claude')
+        build.owner('check')
+        for key in ('pending', 'refused', 'ok'):
+            build.call(key, ['Run check'], key, commands=[f'make {key}'])
+        build.result('ok', 'done', False)
+        build.result('refused', 'permission denied', True, why='permission denied')
+        self.assertEqual(build.turns[0]['commands'], ['make ok'])
+        self.assertEqual(build.turns[0]['steps'], ['◌ Run check', '✗ Run check · permission denied', 'Run check'])
 
     def test_a_codex_call_that_only_looks_is_a_read_and_any_other_a_command(self):
         code = 'await tools.exec_command({cmd:"sed -n \'1,9p\' src/a.rs"}); tools.exec_command({cmd:"cargo test -p x"})'

@@ -352,6 +352,9 @@ fn may_hold_secret(line: &str) -> bool {
         "akia",
     ];
     names.iter().any(|name| lower.contains(name))
+        || lower.split_whitespace().any(|w| matches!(w, "-u" | "--user" | "--proxy-user" | "--pass"))
+            && lower.contains("curl ")
+        || lower.contains("--user=")
         || after("token", |c| c == 's') // "max_tokens" counts tokens
         || lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').any(|word| word.starts_with("sk-"))
         || lower.split("://").skip(1).any(|url| url.split(['/', ' ', '"', '\'']).next().is_some_and(|h| h.contains('@')))
@@ -364,12 +367,21 @@ fn may_hold_secret(line: &str) -> bool {
 /// A command without the lines that may hold a credential; empty when that leaves nothing. A turn's steps already told
 /// the start of some commands; this is the whole of every one, so it does not start with those.
 pub(crate) fn without_secrets(command: &str) -> String {
+    // The body of a key or a continued assignment need not look sensitive on its own.
+    if command.contains("PRIVATE KEY-----") {
+        return String::new();
+    }
     if !command.lines().any(may_hold_secret) {
         return command.to_string();
     }
+    let mut continued = false;
     let lines: Vec<&str> = command
         .lines()
-        .map(|l| if may_hold_secret(l) { HIDDEN } else { l })
+        .map(|l| {
+            let hide = continued || may_hold_secret(l);
+            continued = hide && l.ends_with('\\');
+            if hide { HIDDEN } else { l }
+        })
         .collect();
     match lines.iter().all(|l| *l == HIDDEN || l.trim().is_empty()) {
         true => String::new(),
@@ -379,9 +391,10 @@ pub(crate) fn without_secrets(command: &str) -> String {
 
 /// A step's line, without the command in it where that may hold a credential: how it ended is still told.
 pub(crate) fn step_without_secrets(step: &str) -> String {
-    let marks = [crate::parse::FAILED, crate::parse::UNFINISHED];
+    let marks = [crate::parse::FAILED, crate::parse::UNFINISHED, crate::parse::STARTED];
     let mark = marks.iter().find(|m| step.starts_with(**m)).copied().unwrap_or("");
-    if !step[mark.len()..].starts_with("$ ") || !may_hold_secret(step) {
+    let body = &step[mark.len()..];
+    if !(body.starts_with("$ ") || body.starts_with("run ")) || !may_hold_secret(step) {
         return step.to_string();
     }
     match step.rsplit_once(" · ").filter(|(_, how)| !may_hold_secret(how)) {
@@ -421,14 +434,16 @@ fn slice_text(text: &str) -> Vec<(usize, usize, bool)> {
         let (start, end) = (at, at + line.trim_end().len());
         at += line.len();
         let bare = line.trim();
-        if bare.starts_with("```") || bare.starts_with("~~~") {
+        let delimiter = bare.starts_with("```") || bare.starts_with("~~~");
+        if delimiter {
+            // Keep the delimiters as selectable text, including the language on the opening line.
+            // Dropping them can turn an owner's quoted example into an apparent instruction.
             fenced = !fenced;
-            continue;
         }
         if bare.is_empty() {
             continue;
         }
-        let prose = !fenced && is_prose(line);
+        let prose = !fenced && !delimiter && is_prose(line);
         let mut cuts = Vec::new();
         if prose {
             let mut from = start;
@@ -707,6 +722,9 @@ impl<'a> Picker<'a> {
         let opened = &self.opened[u.turn];
         if !opened[PARTS] {
             cost += turn.head.len() + MARK + turn.lines.map_or(0, |(a, b)| lines_label(a, b).len());
+            if turn.undone {
+                cost += UNDONE.len();
+            }
             if turn.ended_badly {
                 cost += turn.reply_head.len() + MARK;
             }
@@ -812,16 +830,20 @@ impl<'a> Picker<'a> {
             let all = &self.book.units;
             let u = &all[top.unit];
             let (opened, begun) = (self.opened[u.turn], self.begun[u.text]);
-            let headed = self.with_lead(top.unit).count() > 1;
+            let lead = u.under.filter(|id| !self.picked[*id]).unwrap_or(top.unit);
             if !self.take(top.unit, limit) {
                 continue;
             }
             let cheaper = if opened != self.opened[u.turn] {
                 all.partition_point(|v| v.turn < u.turn)..all.partition_point(|v| v.turn <= u.turn)
-            } else if !begun || headed || u.under.is_none() {
+            } else if !begun {
                 all.partition_point(|v| v.text < u.text)..all.partition_point(|v| v.text <= u.text)
             } else {
-                0..0
+                // Only the contiguous children of a newly bought heading got cheaper.
+                // Re-bidding the entire text for each independent line grows the heap quadratically.
+                let start = lead + 1;
+                let count = all[start..].iter().take_while(|v| v.under == Some(lead)).count();
+                start..start + count
             };
             heap.extend(cheaper.filter(|v| open[*v] && !self.picked[*v]).map(|v| bid(self, v)));
         }
@@ -830,6 +852,7 @@ impl<'a> Picker<'a> {
 
 /// A gap's mark with what divides it from the text on both sides.
 const MARK: usize = GAP.len() + 2;
+const UNDONE: &str = "(changes taken back with /undo)\n";
 const FAILED_HEAD: &str = "failed steps: ";
 const STEP_HEAD: &str = "steps: ";
 const COMMAND_HEAD: &str = "commands it ran:\n";
@@ -842,11 +865,14 @@ fn lines_label(first: usize, last: usize) -> String {
 /// mark that says something was.
 fn join_slices(text: &str, slices: &[(usize, usize)], all: &[(usize, usize)]) -> String {
     let mut out = String::new();
-    let gone = |from: usize, to: usize| all.iter().any(|(s, e)| *s >= from && *e <= to && s < e);
+    let gone = |from: usize, to: usize| {
+        let next = all.partition_point(|(start, _)| *start < from);
+        all.get(next).is_some_and(|(_, end)| *end <= to)
+    };
     let mut at = 0;
     for (start, end) in slices {
         let between = &text[at..*start];
-        if gone(at, *start) || (between.contains("```") && at > 0) {
+        if gone(at, *start) {
             if !out.is_empty() {
                 out.push(if between.contains('\n') { '\n' } else { ' ' });
             }
@@ -913,6 +939,9 @@ fn show(book: &Book, picked: &[bool]) -> String {
             out.push_str(&turn.reply_head);
             out.push_str(if turn.reply.is_empty() { "" } else { GAP });
             out.push('\n');
+        }
+        if turn.undone {
+            out.push_str(UNDONE);
         }
         for (part, head) in [(Part::Failed, FAILED_HEAD), (Part::Step, STEP_HEAD)] {
             let steps: Vec<String> = shown(part)
@@ -1063,6 +1092,11 @@ pub fn select(turns: &[Turn], ids: &[usize], budget: usize, weights: &Weights) -
         pick.take_in_order(newest_first(of(&|u| u.rule)).into_iter(), limit, RULE_BYTES);
         let said = of(&|u| u.part == Part::Said && turns[u.turn].owner && (u.prose || typed[u.turn]));
         pick.take_in_order(newest_first(said).into_iter(), limit, OWNER_BYTES);
+        // A failed check can contain no new terms at all once the command is known.
+        // Keep the latest failure before spending spare room on successful steps.
+        if let Some(failed) = units.iter().rposition(|u| u.part == Part::Failed) {
+            pick.take(failed, room);
+        }
         let limit = pick.used + room * TALK_PERCENT / 100;
         let talk = of(&|u| u.part == Part::Reply && turns[u.turn].talk);
         pick.take_in_order(newest_first(talk).into_iter(), limit.min(room), usize::MAX);
@@ -1278,9 +1312,12 @@ mod tests {
         let mut turns: Vec<Turn> = (1..=12).map(|id| turn(id, "go on", &chatter)).collect();
         turns[3].said = "<thread>\n    <message from=\"owner\">so what changed</message>\n</thread>".into();
         turns[5].said = "x=1;y=2".into();
+        turns[6].said = "Example only:\n```sh\nrun example\n```\n~~~text\nend\n~~~".into();
         let record = pick(&turns, 3_000).unwrap();
         assert!(
-            record.contains("so what changed</message>") && record.contains("x=1;y=2"),
+            record.contains(&turns[6].said)
+                && record.contains("so what changed</message>")
+                && record.contains("x=1;y=2"),
             "{record}"
         );
     }
@@ -1337,6 +1374,11 @@ mod tests {
             "{record}"
         );
         assert!(record.contains("files read: README.md (#3)\n"), "{record}");
+        turns[2].changed.push("src/b.rs".into());
+        let record = pick(&turns, 3_000).unwrap();
+        assert!(record.contains("src/b.rs (#3)"), "{record}");
+        let second = record.split_once("#2 ·").unwrap().1.split_once("#3 ·").unwrap().0;
+        assert!(second.contains(UNDONE), "{record}");
     }
 
     #[test]
@@ -1373,6 +1415,9 @@ mod tests {
             "OPENAI=sk-abc123 run",
             "echo ghp_abcdef",
             "mysql --password=x",
+            "curl -u sample:example https://example.org",
+            "export API_KEY=\\\nexample",
+            "-----BEGIN PRIVATE KEY-----\nexample\n-----END PRIVATE KEY-----",
             "login aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3",
         ] {
             assert_eq!(without_secrets(line), "", "{line}");
@@ -1459,6 +1504,14 @@ mod tests {
         turns[0].said = format!("Keep this{}\nNever deploy.", " ".repeat(800));
         let record = pick(&turns, 500).unwrap();
         assert!(record.contains("Keep this\nNever deploy."), "{record}");
+    }
+
+    #[test]
+    fn repeating_a_command_in_the_request_does_not_hide_its_failed_exit() {
+        let mut turns = vec![turn(1, "make test · exit 1", "done"), turn(2, "continue", "ok")];
+        turns[0].failed.push("✗ $ make test · exit 1".into());
+        let record = pick(&turns, 900).unwrap();
+        assert!(record.contains("failed steps: ✗ $ make test · exit 1"), "{record}");
     }
 
     #[test]

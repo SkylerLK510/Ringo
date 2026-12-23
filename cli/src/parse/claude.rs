@@ -9,6 +9,8 @@ use serde_json::Value;
 
 #[derive(Default)]
 pub(super) struct ClaudeState {
+    /// Only the main agent's Bash calls awaiting confirmation. An unanswered call is not a command it ran.
+    pending_commands: std::collections::HashMap<String, String>,
     /// Claude's tool calls waiting for their result (tool_use id, tool, how the call reads, an edit's changed lines).
     pub(super) calls: Vec<(String, String, String, String)>,
     /// Claude's usage per API message so far (message id, usage): each id counts once.
@@ -282,6 +284,12 @@ impl Parser {
                         notes.push(Note::SubagentEnd { id: id.to_string(), ok });
                     } else if let Some(at) = self.claude.calls.iter().position(|(call, ..)| call == id) {
                         let (_, tool, text, rows) = self.claude.calls.remove(at);
+                        if tool == "Bash"
+                            && let Some(command) = self.claude.pending_commands.remove(id)
+                            && ok
+                        {
+                            notes.push(Note::Command(command));
+                        }
                         notes.extend(self.refused(block));
                         if tool == WORK && ok {
                             let mut did = work_notes(block);
@@ -305,6 +313,7 @@ impl Parser {
                 self.completed += 1;
                 self.claude.answered = true;
                 self.claude.seen.clear();
+                self.claude.pending_commands.clear();
                 notes.extend(
                     self.claude
                         .calls
@@ -507,8 +516,13 @@ impl Parser {
             }
         }
         if name == "Bash" {
-            let own = parent.is_none();
-            notes.push(Note::Ran(if own { s(input, "command") } else { "" }.to_string()));
+            notes.push(Note::Ran);
+            if self.capture_commands && parent.is_none() && !s(block, "id").is_empty() {
+                let command = crate::command_for_record(s(input, "command"));
+                if !command.is_empty() {
+                    self.claude.pending_commands.insert(s(block, "id").to_string(), command);
+                }
+            }
         }
         if name == WORK {
             // its reply says what it did; until then, its first step is what it is at

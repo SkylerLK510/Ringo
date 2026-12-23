@@ -21,6 +21,7 @@ import random
 import re
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -73,16 +74,20 @@ class Builder:
         if not self.turns:
             return
         turn = self.turns[-1]
-        self.calls[key] = (turn, len(turn['steps']), len(steps))
-        turn['steps'].extend(steps)
+        self.calls[key] = (turn, len(turn['steps']), steps, commands)
+        # A missing result must not turn a pending "$ ..." into a successful command at replay.
+        turn['steps'].extend(f'◌ {step}' if commands else step for step in steps)
         turn['events'].append(['use', uses])
-        turn['commands'].extend(commands)
         for name, values in (('touched', touched), ('read', read)):
             turn[name].extend(v for v in values if v and v not in turn[name])
 
     def result(self, key, text, failed, why=''):
         if key in self.calls:
-            turn, at, count = self.calls[key]
+            turn, at, steps, commands = self.calls.pop(key)
+            count = len(steps)
+            turn['steps'][at:at + count] = steps
+            if not failed:
+                turn['commands'].extend(commands)
             if failed and count:
                 turn['steps'][at + count - 1] = f"✗ {turn['steps'][at + count - 1]} · {why or 'failed'}"
         if self.turns:
@@ -178,7 +183,7 @@ def codex_events(lines, build):
 
 def read_lines(path):
     out = []
-    for line in Path(path).read_text(errors='replace').splitlines():
+    for line in Path(path).read_text(errors='replace').split('\n'):
         try:
             row = json.loads(line)
         except ValueError:
@@ -222,7 +227,7 @@ def groups(sessions):
 
 def cmd_convert(a):
     out = Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
     kept = {}
     paths = [p for root in a.transcripts for p in sorted(Path(root).expanduser().rglob('*.jsonl'))]
     with ThreadPoolExecutor(6) as pool:
@@ -233,7 +238,13 @@ def cmd_convert(a):
     group = groups(kept)
     for name, turns in kept.items():
         row = {'name': name, 'group': group[name], 'split': split_of(group[name]), 'turns': turns}
-        (out / f'{name}.json').write_text(json.dumps(row, ensure_ascii=False))
+        # Transcripts contain raw commands and tool output. Publish a private file atomically,
+        # even on a rerun into an existing directory with a permissive umask.
+        with tempfile.TemporaryDirectory(dir=out) as staging:
+            temp = Path(staging) / 'session'
+            temp.touch(mode=0o600)
+            temp.write_text(json.dumps(row, ensure_ascii=False), encoding='utf-8')
+            temp.replace(out / f'{name}.json')
     print(json.dumps({'files': len(paths), 'sessions': len(kept), 'groups': len(set(group.values()))}))
 
 
@@ -345,7 +356,7 @@ def replay(binary, session, budgets, arms, features=False, commands=True):
     done = subprocess.run([binary], input=json.dumps(job), capture_output=True, text=True, timeout=600)
     if done.returncode:
         raise SystemExit(f"recordrun failed on {session['name']}: {done.stderr[-400:]}")
-    return [json.loads(line) for line in done.stdout.splitlines()]
+    return [json.loads(line) for line in done.stdout.split('\n') if line]
 
 
 def load(folder, split):
@@ -382,27 +393,32 @@ def score_session(binary, session, budgets, arms, common, commands=True):
     rows = replay(binary, session, budgets, arms, commands=commands)
     for row in rows:
         if row['whole']:
-            whole.setdefault(row['at'], row['whole'])
+            whole[row['at'], row['arm']] = row['whole']
     turns = session['turns']
     for at in {row['at'] for row in rows}:
         now, later = drawn_terms(turns, at)
-        most = whole.get(at, '')
-        wanted[at] = {'now': (now, terms(most)), 'later': (later - now, terms(most)),
-                      'words': (drawn_words(turns, at, common), words(most)),
-                      'owner': (owner_sentences(turns[:at]), None)}
+        wanted[at] = {'now': now, 'later': later - now, 'words': drawn_words(turns, at, common),
+                      'owner': owner_sentences(turns[:at])}
     for row in rows:
         cell = out.setdefault(row['arm'], {}).setdefault(row['budget'], {})
-        cell.setdefault('bytes', []).append(len(row['text'].encode()))
+        cell.setdefault('bytes', []).append(len(row['text'].encode()) + row['notice_bytes'])
         cell.setdefault('micros', []).append(row['micros'])
         flat = ' '.join(row['text'].split())
         held = {'now': terms(row['text']), 'words': words(row['text'])}
         held['later'] = held['now']
-        for name, (want, most) in wanted[row['at']].items():
+        archive = whole[row['at'], row['arm']]
+        for name, want in wanted[row['at']].items():
             if not want:
                 continue
             have = {w for w in want if w in flat} if name == 'owner' else want & held[name]
             cell.setdefault(name, []).append(len(have) / len(want))
-            cell.setdefault(name + '_max', []).append(1.0 if most is None else len(want & most) / len(want))
+            # Commands in a selected archive cannot raise the baseline's ceiling.
+            if name == 'owner':
+                ceiling = 1.0
+            else:
+                most = words(archive) if name == 'words' else terms(archive)
+                ceiling = len(want & most) / len(want)
+            cell.setdefault(name + '_max', []).append(ceiling)
     return out
 
 
@@ -544,7 +560,8 @@ def main():
             s.add_argument('--split', choices=('dev', 'test', 'all'), default='dev')
             s.add_argument('--budgets', default='8000,16000,32000,60000')
             s.add_argument('--arms', default='recent,select')
-            s.add_argument('--no-commands', action='store_true', help='leave command text out of every arm')
+            s.add_argument('--no-commands', action='store_true',
+                           help='omit separately captured commands, retaining the original step summaries')
             s.add_argument('--json', action='store_true')
     a = p.parse_args()
     {'convert': cmd_convert, 'fit': cmd_fit, 'score': cmd_score}[a.cmd](a)

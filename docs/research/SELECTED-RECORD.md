@@ -12,6 +12,10 @@ bytes.
 
 ## Result
 
+These measurements predate review fixes to the selection budget, fenced text, failure retention and command filtering.
+The replay now charges the selection notice and computes each variant's ceiling from its own archive. The original
+private sessions have not been rerun with these changes.
+
 Both records at the default limit (60,000 bytes), each at most as long as the one it stands in for. "Went back to" is
 the share of the paths, identifiers and numbers that the recorded agent took from earlier turns and that the record
 would have held. Difference in points, with a 95% interval over independent sessions.
@@ -36,7 +40,7 @@ What this does and does not say:
 - **It costs some explanation.** More exact detail in the same bytes leaves less of the replies' wording. On the
   held-out half one short session, with eight such words to find in two replies, makes up 7.8 of the 12 points; the
   others that lost any lost 1 to 18.
-- **Most of the gain is the commands.** Without command text in either record, picking alone gives +2.1 [+0.1, +5.7]
+- **Most of the gain is the commands.** Without separately captured commands (ordinary step summaries remain), picking alone gives +2.1 [+0.1, +5.7]
   for the next turn and +3.2 [+0.1, +9.0] later on the held-out half (+4.2 [−1.0, +8.8] and +8.3 [+2.6, +15.9] on the
   development half). With the commands but newest first instead of weighed, the held-out gains are +9.2 [−1.2, +18.8]
   and +5.9 [−4.1, +14.1], and ordinary words fall by 18.6. It takes both.
@@ -84,7 +88,7 @@ The weights are 22 fixed integers from a logistic regression on the development 
 and ties break by position, so a conversation gives the same record on every platform and every run. The slowest
 record in the replay took 53 ms.
 
-Commands are kept from now on for this (200 a turn, 2,000 bytes each, marked where cut). Lines that may hold a
+With selection enabled, Ringo keeps successful commands for this (200 a turn, 2,000 bytes each, marked where cut). Lines that may hold a
 credential are replaced before they are stored, and in the steps a picked record shows; the check is a list of
 patterns and can miss one.
 

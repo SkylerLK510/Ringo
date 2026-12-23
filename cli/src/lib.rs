@@ -1110,6 +1110,22 @@ pub fn attribute(contexts: &[u64], b: u64) -> Option<(u64, u64, u64)> {
     }))
 }
 
+/// Bound command text before it enters a pending tool call or a job's history.
+fn command_for_record(command: &str) -> String {
+    let command = record_select::without_secrets(command.trim());
+    match command.len() > COMMAND_BYTES {
+        // the mark a picked record uses: what is left out here may be what made the command do what it did
+        true => {
+            let mut end = COMMAND_BYTES - record_select::GAP.len() - 1;
+            while !command.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}\n{}", &command[..end], record_select::GAP)
+        }
+        false => command,
+    }
+}
+
 impl Job {
     fn message_heading(&self) -> &'static str {
         if self.handoff_from.is_some() {
@@ -1143,23 +1159,11 @@ impl Job {
     }
 
     fn keep_command(&mut self, command: &str) {
-        let command = record_select::without_secrets(command.trim());
         if command.is_empty() {
             return;
         }
-        let command = match command.len() > COMMAND_BYTES {
-            // the mark a picked record uses: what is left out here may be what made the command do what it did
-            true => {
-                let mut end = COMMAND_BYTES - record_select::GAP.len() - 1;
-                while !command.is_char_boundary(end) {
-                    end -= 1;
-                }
-                format!("{}\n{}", &command[..end], record_select::GAP)
-            }
-            false => command,
-        };
-        self.commands.retain(|c| *c != command);
-        self.commands.push_back(command);
+        self.commands.retain(|c| c != command);
+        self.commands.push_back(command.to_string());
         if self.commands.len() > COMMANDS {
             self.commands.pop_front();
         }
@@ -3940,9 +3944,11 @@ impl Session {
                 let (home, chosen) = (self.codex_home.clone(), chosen_model.clone());
                 move |model: Option<&str>| limits::codex_default_effort(&home, model.or(chosen.as_deref()))
             });
+        let mut parser = Parser::new(style);
+        parser.capture_commands = self.select_record;
         let parser = match turn {
-            Some(turn) => Parser::new(style).with_turn(turn),
-            None => Parser::new(style),
+            Some(turn) => parser.with_turn(turn),
+            None => parser,
         };
         let parser = match effort_default {
             Some(default) => parser.with_effort_default(default),
@@ -6104,10 +6110,8 @@ impl Session {
                                 }
                             }
                         }
-                        Note::Ran(command) => {
-                            job.ran = true;
-                            job.keep_command(&command);
-                        }
+                        Note::Ran => job.ran = true,
+                        Note::Command(command) => job.keep_command(&command),
                         Note::Connector => job.reached = true,
                         Note::Turn { thread, turn } => job.codex_turn = Some((thread, turn)),
                         Note::Refused(n) => {

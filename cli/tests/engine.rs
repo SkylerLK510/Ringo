@@ -2147,7 +2147,8 @@ head -n 1 > "$0.stdin"
 echo '{"type":"system","subtype":"init","session_id":"s-1","apiKeySource":"none"}'
 case "$(cat "$0.stdin")" in *WRITE-O*) echo o > o.txt
   echo '{"type":"assistant","message":{"id":"w1","content":[{"type":"tool_use","id":"tu1","name":"Write","input":{"file_path":"'"$PWD"'/o.txt","content":"o"}}]},"parent_tool_use_id":null}' ;; esac
-case "$(cat "$0.stdin")" in *'BASH"}}') echo '{"type":"assistant","message":{"id":"b1","content":[{"type":"tool_use","id":"tu2","name":"Bash","input":{"command":"true"}}]},"parent_tool_use_id":null}' ;; esac
+case "$(cat "$0.stdin")" in *'BASH"}}') echo '{"type":"assistant","message":{"id":"b1","content":[{"type":"tool_use","id":"tu2","name":"Bash","input":{"command":"true"}}]},"parent_tool_use_id":null}'
+  echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu2","content":"ok"}]}}' ;; esac
 case "$(cat "$0.stdin")" in *'GROW"}}') big=170000 ;; *'HUGE"}}') big=300 ;; *) big=10 ;; esac
 echo '{"type":"assistant","message":{"id":"m1","content":[],"usage":{"input_tokens":'$big',"output_tokens":5}},"parent_tool_use_id":null}'
 echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
@@ -2395,7 +2396,10 @@ fn a_picked_record_reaches_the_agent_with_the_command_and_the_lines_to_open() {
     let heard_with = |select: bool| {
         let mut s = session(&r, agent("claude"), &claude);
         s.select_record = select;
-        said(&mut s, "claude", "BASH");
+        let first = said(&mut s, "claude", "BASH");
+        let job = s.job(first).unwrap();
+        assert!(job.ran);
+        assert_eq!(job.commands.len(), usize::from(select));
         for n in 0..7 {
             let log = format!("12:00:0{n}.250 INFO pool-{n} finished a request in 12ms\n").repeat(200);
             said(&mut s, "claude", &format!("Never restart pool {n} by hand.\n{log}"));
