@@ -6,18 +6,31 @@
 //! the address that shows it. No model call is made here.
 //!
 //! `script` is the language, `code` finds symbols, `tree` lists and searches, `edit` changes text, `exec` runs
-//! commands, `state` keeps what a conversation was shown, `view` words the answers, `mcp` serves it to other agents'
+//! commands, `kept` those that outlive a call, `helper` hands tasks to other turns, `run` tells what came of both,
+//! `gate` says which need the owner, `state` keeps what a conversation was shown, `view` words the answers, `mcp` serves it to other agents'
 //! CLIs and `cli` is `ringo do`.
 
+pub mod cage;
 pub mod cli;
 pub mod code;
 pub mod edit;
 pub mod exec;
+pub mod gate;
+pub mod helper;
+pub mod kept;
+mod keys;
 pub mod local;
 pub mod mcp;
+mod os;
+mod pdf;
+mod run;
+mod screen;
 pub mod script;
+pub mod sight;
 mod state;
 pub mod tree;
+mod typing;
+pub mod uses;
 mod view;
 
 use edit::Region;
@@ -30,6 +43,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tree::{File, Found, Tree};
 
+/// Starts the note under a command that failed in Ringo's sandbox.
+pub(crate) const WALLED: &str = "note: the sandbox may have refused it something";
 /// Bytes of one reply, about 7,000 tokens. A caller with a small window passes less.
 pub const DEFAULT_BUDGET: usize = 24 << 10;
 const LEAST_SHARE: usize = 1200;
@@ -55,7 +70,33 @@ pub struct Config {
     pub ask_rules: Vec<String>,
     /// When set, `run` takes only commands one of these rules allows (`Bash(cargo test:*)`).
     pub allow_rules: Option<Vec<String>>,
+    /// Every call was put to the owner's shell before it came here (`gate`). With `access`, one that was allowed has a
+    /// note that says so.
+    pub asked: bool,
+    /// Where the owner's shell writes what this turn may do now (`cage::Access`), read before each edit and command.
+    /// Without it, a call that was put to the owner's shell is taken as allowed.
+    pub access: Option<PathBuf>,
+    /// Files outside `root` may be read by their full path, and changed when the call was put to the owner's shell.
+    pub outside: bool,
+    /// The program and arguments a command is started through: a sandbox of somebody else's.
+    pub wrap: Vec<String>,
+    /// Hold commands in Ringo's own sandbox (`cage`), as far as `access` lets them.
+    pub sandbox: bool,
+    /// Commands the owner lets run outside that sandbox without being asked.
+    pub free_rules: Vec<String>,
+    /// Told to the model with the steps: what commands may reach here.
+    pub note: String,
+    /// Where to add a line about each call (`uses`), and the agent named in it.
+    pub uses: Option<(PathBuf, String)>,
+    /// How long a call waits for a command. One that takes longer is killed, or goes on in the background when there
+    /// is a `keeper`.
     pub timeout: Duration,
+    /// Ringo's own program, which keeps commands that outlive a call (`kept`). Without it none do.
+    pub keeper: Option<PathBuf>,
+    /// The process that kept commands are stopped with: Ringo's shell.
+    pub owner: Option<u32>,
+    /// The agents that can take a task from here (`agent TASK`), the one that asks first. Ringo's shell starts them.
+    pub helpers: Vec<String>,
     pub budget: usize,
     /// Text kept elsewhere under a name the workspace does not have: `ev:…` handles and the session's record.
     pub kept: Option<Arc<Kept>>,
@@ -64,6 +105,17 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn offer(&self) -> mcp::Offer<'_> {
+        mcp::Offer {
+            write: self.write,
+            run: self.run,
+            keep: self.run && self.keeper.is_some(),
+            leave: self.sandbox && self.asked,
+            helpers: if self.keeper.is_some() { &self.helpers } else { &[] },
+            note: &self.note,
+        }
+    }
+
     pub fn read_only(root: PathBuf, state: PathBuf) -> Self {
         Self {
             root,
@@ -73,7 +125,18 @@ impl Config {
             run: false,
             ask_rules: Vec::new(),
             allow_rules: None,
+            asked: false,
+            access: None,
+            outside: false,
+            wrap: Vec::new(),
+            sandbox: false,
+            free_rules: Vec::new(),
+            note: String::new(),
+            uses: None,
             timeout: Duration::from_secs(300),
+            keeper: None,
+            owner: None,
+            helpers: Vec::new(),
             budget: DEFAULT_BUDGET,
             kept: None,
             hidden: None,
@@ -95,8 +158,23 @@ pub enum Event {
 pub struct Reply {
     pub text: String,
     pub events: Vec<Event>,
+    /// Pictures a step showed, for a client that can pass them on.
+    pub images: Vec<Image>,
     /// A step was refused, did not apply, or a command failed.
     pub failed: bool,
+    /// The first word of each step that was refused or did not apply.
+    pub refused: Vec<String>,
+}
+
+pub struct Image {
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} of {} bytes", self.mime, self.bytes.len())
+    }
 }
 
 /// A file as a script's edits leave it, before anything is written.
@@ -126,6 +204,9 @@ pub struct Workbench {
     measuring: bool,
     /// Stretches answered with "unchanged": asked for again, they are sent.
     told: HashSet<(String, usize, usize)>,
+    /// Whether the owner, or a rule of theirs, allowed this call (`gate::allow`).
+    granted: bool,
+    commands: run::Commands,
 }
 
 /// The first `max` characters of a line, or a few more when only those are left; what was cut is counted.
@@ -141,7 +222,7 @@ impl Workbench {
         cfg.root = tree::canonical(&cfg.root).map_err(|e| format!("{}: {e}", cfg.root.display()))?;
         for rule in &mut cfg.ask_rules {
             if let Some((tool @ ("Edit" | "Write"), path)) = rule.split_once('(') {
-                *rule = format!("{tool}({}", spelled(path));
+                *rule = format!("{tool}({}", tree::spelled(Path::new(path)));
             }
         }
         let state = State::open(&cfg.state, cfg.resume)?;
@@ -153,6 +234,8 @@ impl Workbench {
             recent: HashMap::new(),
             measuring: false,
             told: HashSet::new(),
+            granted: false,
+            commands: run::Commands::default(),
         })
     }
 
@@ -168,18 +251,42 @@ impl Workbench {
 
     /// Runs a script. Reading steps each get a share of the reply; edits side by side are written together.
     pub fn call(&mut self, script: &str) -> Reply {
+        let started = std::time::Instant::now();
+        self.granted = self.cfg.asked && gate::take_yes(self.state.dir(), script);
+        self.commands.new_call();
+        let mut reply = self.answer(script);
+        reply.text.push_str(&self.news());
+        if let Some((path, agent)) = &self.cfg.uses {
+            uses::add(path, agent, script, &reply, started.elapsed());
+        }
+        reply
+    }
+
+    fn answer(&mut self, script: &str) -> Reply {
         self.call += 1;
         let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         self.id = clock.map_or(0, |d| d.as_nanos() as u64).max(self.id + 1);
         let steps = script::parse(script);
         let mut reply = Reply::default();
         if steps.is_empty() {
-            reply.text = mcp::describe(self.cfg.write, self.cfg.run);
+            reply.text = mcp::describe(self.cfg.offer());
             return reply;
         }
         let root = self.cfg.root.clone();
         let hidden = self.cfg.hidden.clone();
         let mut tree = Tree::new(&root, hidden.as_deref());
+        tree.outside = self.cfg.outside;
+        // the tool sees no more than its commands do, and with the owner's yes what the call names as well: a link that
+        // leads to something else was not shown to them
+        if self.cfg.sandbox {
+            let mut now = self.access().ok().flatten().unwrap_or_default();
+            if self.granted {
+                let named = gate::wants(&serde_json::Value::from(script), &root, Some(self.state.dir()));
+                now.read
+                    .extend(named.reads.into_iter().chain(named.writes).map(PathBuf::from));
+            }
+            tree.sight = Some(cage::seen(&root, &now));
+        }
         // line numbers in this script were read before it ran, so nothing it shows itself can be what they mean
         let known = self.state.views();
         let mut bases = Bases::new();
@@ -224,9 +331,22 @@ impl Workbench {
                 self.weigh(&tree, &steps, i, &mut needs);
                 continue;
             }
+            if matches!(steps[i], Step::Agent(_)) && !broken {
+                // those side by side are at work side by side
+                let briefs: Vec<&script::Brief> = steps[i..]
+                    .iter()
+                    .map_while(|s| if let Step::Agent(b) = s { Some(b) } else { None })
+                    .collect();
+                let (text, ok) = self.helpers(&mut tree, &briefs, share, &mut reply.events);
+                reply.text.push_str(&text);
+                reply.failed |= !ok;
+                i += briefs.len();
+                self.weigh(&tree, &steps, i, &mut needs);
+                continue;
+            }
             let done = match &steps[i] {
                 Step::Show(targets) => {
-                    let (text, all) = self.show(&tree, targets, share, &mut reply.events);
+                    let (text, all) = self.show(&tree, targets, share, &mut reply);
                     reply.failed |= !all;
                     Ok(text)
                 }
@@ -238,12 +358,33 @@ impl Workbench {
                     broken |= undone.is_err();
                     undone
                 }
-                Step::Run(_) if broken => Err("not run, because a step above did not go through".into()),
-                Step::Run(command) => {
-                    let (text, ok) = self.command(&mut tree, command, share, &mut reply.events);
+                Step::Run(_) | Step::Start(_) | Step::Free { .. } | Step::Term { .. } | Step::Agent(_) if broken => {
+                    Err("not run, because a step above did not go through".into())
+                }
+                Step::Type { .. } if broken => Err("not typed, because a step above did not go through".into()),
+                Step::Run(command) | Step::Start(command) | Step::Free { command, .. } | Step::Term { command, .. } => {
+                    let how = run::How {
+                        start: matches!(steps[i], Step::Start(_) | Step::Free { start: true, .. }),
+                        term: matches!(steps[i], Step::Term { .. }),
+                        free: matches!(steps[i], Step::Free { .. } | Step::Term { free: true, .. }),
+                    };
+                    let (text, ok) = self.command(&mut tree, command, how, share, &mut reply.events);
                     reply.failed |= !ok;
                     text
                 }
+                Step::Type { id, typed } => {
+                    let (text, ok) = self.type_into(&mut tree, *id, typed, share, &mut reply.events);
+                    reply.failed |= !ok;
+                    // what follows was written for a program that got this
+                    broken |= text.is_err();
+                    text
+                }
+                Step::Wait { ids, secs, text } => {
+                    let (text, ok) = self.wait(&mut tree, ids, *secs, text.as_deref(), share, &mut reply.events);
+                    reply.failed |= !ok;
+                    text
+                }
+                Step::Stop(ids) => self.stop(&mut tree, ids, &mut reply.events),
                 Step::Bad(why) => {
                     broken = true;
                     Err(why.clone())
@@ -255,6 +396,7 @@ impl Workbench {
                 Err(why) => {
                     reply.failed = true;
                     let label = steps[i].label();
+                    reply.refused.push(uses::word(&label).into());
                     let label = if label == "?" {
                         String::new()
                     } else {
@@ -263,7 +405,7 @@ impl Workbench {
                     reply.text.push_str(&format!("!! {label}{why}\n"));
                 }
             }
-            if matches!(steps[i], Step::Undo | Step::Run(_)) {
+            if steps[i] == Step::Undo || steps[i].runs() {
                 self.weigh(&tree, &steps, i + 1, &mut needs);
             }
             i += 1;
@@ -292,7 +434,7 @@ impl Workbench {
         needs.truncate(from);
         let mut unchanged = true;
         for step in &steps[from..] {
-            unchanged &= !(step.is_write() || matches!(step, Step::Run(_)));
+            unchanged &= !(step.is_write() || step.runs());
             let most = self.need(tree, step);
             if unchanged && matches!(step, Step::Find { .. } | Step::Refs { .. }) {
                 self.measuring = true;
@@ -318,7 +460,14 @@ impl Workbench {
             Step::Show(targets) => targets.iter().map(|t| self.need_of(tree, t)).sum(),
             Step::Find { show: true, .. } => SEARCH.1,
             Step::Find { .. } | Step::Refs { .. } => SEARCH.0,
-            Step::Diff | Step::Run(_) => 5000,
+            Step::Agent(_) => run::REPORT,
+            Step::Diff
+            | Step::Run(_)
+            | Step::Start(_)
+            | Step::Free { .. }
+            | Step::Term { .. }
+            | Step::Type { .. }
+            | Step::Wait { .. } => 5000,
             _ => 500,
         }
     }
@@ -335,6 +484,12 @@ impl Workbench {
         let Some(Found::File(path)) = tree.resolve(&addr.name) else {
             return UNKNOWN;
         };
+        if view::is_image(&path) {
+            return 200;
+        }
+        if view::is_pdf(&path) {
+            return self.cfg.budget; // how much there is to read in it is not known before it is read
+        }
         let Ok(file) = tree.load(&path) else { return 200 };
         match (&addr.symbol, addr.lines) {
             (Some(name), _) => {
@@ -371,34 +526,75 @@ impl Workbench {
         }
     }
 
+    fn is_outside(&self, path: &str) -> bool {
+        self.cfg.outside && tree::is_full(path)
+    }
+
+    /// Where a path is on disk, held to the folder worked in unless it may lead out.
+    fn place(&self, path: &str) -> Result<PathBuf, String> {
+        match self.is_outside(path) {
+            true => tree::unlinked(path),
+            false => crate::local_agent::confine_path(&self.cfg.root, path),
+        }
+    }
+
+    /// What the owner lets this turn do now, where their shell keeps a word on it.
+    fn access(&self) -> Result<Option<cage::Access>, String> {
+        let Some(file) = &self.cfg.access else { return Ok(None) };
+        let word = std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        word.map(Some)
+            .ok_or("not done, because Ringo's word on what this turn may do is missing".into())
+    }
+
     fn refuse_edit(&self, path: &str) -> Option<String> {
         if !self.cfg.write {
             return Some("this turn may read, not edit".into());
+        }
+        let now = match self.access() {
+            Ok(now) => now,
+            Err(why) => return Some(why),
+        };
+        if now.as_ref().is_some_and(|now| !now.edit) {
+            return Some(run::ONLY_LOOKS.into());
+        }
+        let outside = self.is_outside(path);
+        if outside && !self.cfg.asked {
+            return Some("it is outside the folder worked in, where this turn may read, not edit".into());
+        }
+        let unseen = outside && now.is_some() && !self.granted;
+        if unseen {
+            // the mode lets it through with full access, and in the sandbox where commands could write it too
+            let open = !self.cfg.sandbox || cage::is_temporary(Path::new(path));
+            if !(open && now.is_some_and(|now| now.unasked)) {
+                return Some(
+                    "it is outside the folder worked in, and the owner has not allowed this call; send it in a call \
+                     of its own, and it is put to them"
+                        .into(),
+                );
+            }
         }
         // a link or another spelling of a protected file is that file
         let named = self.cfg.root.join(path);
         let real = tree::real(&named).filter(|real| *real != named);
         [Some(named), real].into_iter().flatten().find_map(|full| {
-            let path = spelled(&full.strip_prefix(&self.cfg.root).unwrap_or(&full).to_string_lossy());
+            let path = tree::spelled(full.strip_prefix(&self.cfg.root).unwrap_or(&full));
             if path.split('/').any(|p| p.eq_ignore_ascii_case(".git")) {
                 return Some("git's own files are changed with git".into());
             }
             if self.cfg.hidden.as_ref().is_some_and(|h| h(&path)) {
                 return Some("the user prohibited this file".into());
             }
-            ["Edit", "Write"]
-                .iter()
-                .any(|tool| {
+            // a full path was held against the owner's rules before the call was allowed
+            ((!outside || unseen)
+                && ["Edit", "Write"].iter().any(|tool| {
                     let p = crate::parse::Permission {
-                        id: String::new(),
                         tool: (*tool).into(),
-                        input: serde_json::json!({ "file_path": spelled(&full.to_string_lossy()) }),
-                        what: String::new(),
-                        rule: String::new(),
+                        input: serde_json::json!({ "file_path": tree::spelled(&full) }),
+                        ..Default::default()
                     };
                     crate::always_asks(&self.cfg.ask_rules, &p)
-                })
-                .then(|| "an always-ask rule names this file, so its change needs the owner's yes".into())
+                }))
+            .then(|| "an always-ask rule names this file, so its change needs the owner's yes".into())
         })
     }
 
@@ -530,7 +726,7 @@ impl Workbench {
         if drafts.contains_key(path) {
             return Ok(());
         }
-        let full = crate::local_agent::confine_path(&self.cfg.root, path)?;
+        let full = self.place(path)?;
         let before = if full.exists() { Some(tree.read(path)?) } else { None };
         // a file that ends every line with CRLF is edited with plain newlines and written back as it was
         let crlf = before.as_ref().is_some_and(|t| {
@@ -613,6 +809,7 @@ impl Workbench {
                 _ => Ok(()),
             };
             if let Err(why) = done {
+                reply.refused.push(uses::word(&step.label()).into());
                 failed.push(format!("!! {}: {why}\n", clip(&step.label(), 100)));
             }
         }
@@ -764,7 +961,7 @@ impl Workbench {
 
     fn write(&self, tree: &Tree, path: &str, draft: &Draft) -> Result<(), String> {
         let raw = |t: &String| if draft.crlf { t.replace('\n', "\r\n") } else { t.clone() };
-        let full = crate::local_agent::confine_path(&self.cfg.root, path)?;
+        let full = self.place(path)?;
         let now = if full.exists() { Some(tree.read(path)?) } else { None };
         // a file that is new to this script takes its line ends from the one it was moved from
         let expected = draft.before.as_ref().map(raw);
@@ -789,8 +986,8 @@ impl Workbench {
         restore_mode: Option<u32>,
         expected: Option<&str>,
     ) -> Result<(), String> {
-        let still =
-            |real: &Path| real.starts_with(&self.cfg.root) && on_disk(real).is_ok_and(|now| now.as_deref() == expected);
+        let held = |real: &Path| real.starts_with(&self.cfg.root) || self.cfg.outside && real == full;
+        let still = |real: &Path| held(real) && on_disk(real).is_ok_and(|now| now.as_deref() == expected);
         state::put_beside(full, text.as_bytes(), model, restore_mode, &still).map_err(|e| e.to_string())
     }
 
@@ -804,7 +1001,7 @@ impl Workbench {
         };
         // what may not be edited may not be put back either; the copies are kept for a turn that may
         let refused = files.iter().find_map(|undo| {
-            let why = match crate::local_agent::confine_path(&self.cfg.root, &undo.path) {
+            let why = match self.place(&undo.path) {
                 Ok(_) => self.refuse_edit(&undo.path)?,
                 Err(why) => why,
             };
@@ -872,139 +1069,6 @@ impl Workbench {
         }
         Ok(out)
     }
-
-    fn refuse_run(&self, command: &str) -> Option<String> {
-        if !self.cfg.run {
-            return Some("commands are not offered here; use the shell tool you have, or leave it to the owner".into());
-        }
-        let p = crate::parse::Permission {
-            id: String::new(),
-            tool: "Bash".into(),
-            input: serde_json::json!({ "command": command }),
-            what: String::new(),
-            rule: String::new(),
-        };
-        if crate::always_asks(&self.cfg.ask_rules, &p) {
-            return Some(
-                "an always-ask rule names this command, so it needs the owner's yes, which cannot be asked for here"
-                    .into(),
-            );
-        }
-        match &self.cfg.allow_rules {
-            Some(rules) if !allowed(rules, command) => Some(
-                "the owner has not allowed this command ahead; run it with your own shell tool, which can ask".into(),
-            ),
-            _ => None,
-        }
-    }
-
-    fn command(
-        &mut self,
-        tree: &mut Tree,
-        command: &str,
-        share: usize,
-        events: &mut Vec<Event>,
-    ) -> (Result<String, String>, bool) {
-        let line = clip(command.lines().next().unwrap_or(command), 160);
-        if let Some(why) = self.refuse_run(command) {
-            events.push(Event::Step(format!("✗ $ {line} · not run")));
-            return (Err(why), false);
-        }
-        let before = stamps(tree);
-        events.push(Event::Ran);
-        let ran = match exec::run(command, &self.cfg.root, self.cfg.timeout) {
-            Ok(ran) => ran,
-            Err(e) => return (Err(format!("could not start: {e}")), false),
-        };
-        tree.refresh();
-        let ok = ran.code == Some(0) && !ran.timed_out && ran.hidden.is_none();
-        let end = match (ran.timed_out, ran.code, &ran.hidden) {
-            (true, ..) => format!("killed after {}s", self.cfg.timeout.as_secs()),
-            (_, _, Some((part, code))) => format!("`{part}` failed with exit {code}, though the pipe ended well"),
-            (_, Some(code), _) => format!("exit {code}"),
-            _ => "ended by a signal".into(),
-        };
-        events.push(Event::Step(format!("{}$ {line} · {end}", if ok { "" } else { "✗ " })));
-        let name = format!("@{}", self.state.log(&ran.output));
-        let shown = exec::digest(&ran.output, ok, share.saturating_sub(300).min(LONGEST_OUTPUT), &name);
-        let whole = shown.trim_end() == ran.output.trim_end();
-        let mut out = format!(
-            "== run {line} · {end}, {:.1}s{}\n{shown}",
-            ran.took.as_secs_f32(),
-            if whole {
-                String::new()
-            } else {
-                format!(" · {} lines saved as {name}", ran.output.lines().count())
-            }
-        );
-        if !ok {
-            out.push_str(&self.sources(tree, &shown, events));
-        }
-        if let Some(before) = before {
-            let after = stamps(tree).unwrap_or_default();
-            let mut changed: Vec<String> = after
-                .iter()
-                .filter(|(path, stamp)| before.get(*path) != Some(stamp))
-                .map(|(path, _)| path.clone())
-                .collect();
-            changed.extend(
-                before
-                    .keys()
-                    .filter(|p| !after.contains_key(*p))
-                    .map(|p| format!("{p} (gone)")),
-            );
-            changed.sort();
-            if !changed.is_empty() {
-                out.push_str(&format!("it changed {}\n", some(&changed, 8)));
-                events.extend(
-                    changed
-                        .iter()
-                        .map(|p| Event::Touched(self.cfg.root.join(p.trim_end_matches(" (gone)")))),
-                );
-            }
-        }
-        (Ok(out), ok)
-    }
-
-    /// The source at the places a failure names, unless the output already quotes it.
-    fn sources(&mut self, tree: &Tree, shown: &str, events: &mut Vec<Event>) -> String {
-        let mut out = String::new();
-        let mut done: Vec<(String, usize)> = Vec::new();
-        for (path, line) in exec::places(shown) {
-            if done.len() == 4 {
-                break;
-            }
-            let Some(Found::File(path)) = tree.resolve(&path) else {
-                continue;
-            };
-            let Ok(file) = tree.load(&path) else { continue };
-            let text = file.line(line).trim();
-            if text.is_empty() || shown.contains(text) || done.iter().any(|(p, l)| *p == path && l.abs_diff(line) < 5) {
-                continue;
-            }
-            let (mut a, mut b) = (line.saturating_sub(3).max(1), (line + 2).min(file.len()));
-            let mut within = String::new();
-            if let Some(i) = code::enclosing(file.symbols(), line) {
-                let s = &file.symbols()[i];
-                (a, b) = (a.max(s.doc), b.min(s.end));
-                within = format!(" in {}", file.label(i));
-            }
-            out.push_str(&format!("== {path}:{a}-{b}{within}\n"));
-            out.push_str(&self.listing(&file, a, b, usize::MAX));
-            events.push(Event::Read(self.cfg.root.join(&path)));
-            done.push((path, line));
-        }
-        out
-    }
-}
-
-/// A path in the one spelling rules and files are compared in: Windows has two separators and a long form.
-fn spelled(path: &str) -> String {
-    if cfg!(windows) {
-        crate::snapshot::git_path_text(path).replace('\\', "/")
-    } else {
-        path.into()
-    }
 }
 
 /// The text at a path, or `None` only when there is nothing at all.
@@ -1016,11 +1080,15 @@ fn on_disk(full: &Path) -> std::io::Result<Option<String>> {
     }
 }
 
+/// One command with nothing in it the shell would expand, chain or redirect.
+fn plain(command: &str) -> bool {
+    !command.contains(|c: char| ";|&$<>()`\\\n{}".contains(c))
+}
+
 /// `Bash(cargo test:*)`, `Bash(exact command)` or `Bash`. A prefix rule covers one plain command only: anything the
 /// shell would expand, chain or redirect could carry another past it.
 fn allowed(rules: &[String], command: &str) -> bool {
     let command = command.trim();
-    let plain = !command.contains(|c: char| ";|&$<>()`\\\n{}".contains(c));
     rules.iter().any(|rule| {
         if rule == "Bash" || rule == "Bash(*)" {
             return true;
@@ -1030,7 +1098,7 @@ fn allowed(rules: &[String], command: &str) -> bool {
         };
         match body.strip_suffix(":*").or_else(|| body.strip_suffix(" *")) {
             Some(prefix) => {
-                plain
+                plain(command)
                     && command
                         .strip_prefix(prefix)
                         .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))

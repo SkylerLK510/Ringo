@@ -723,13 +723,52 @@ fn it_speaks_mcp() {
     assert!(replies[3]["error"].is_object() && replies[4]["error"].is_object());
 }
 
+fn describe(write: bool, run: bool, note: &str) -> String {
+    let keep = run;
+    let leave = run;
+    mcp::describe(mcp::Offer {
+        write,
+        run,
+        keep,
+        leave,
+        note,
+        helpers: &[],
+    })
+}
+
+#[test]
+fn helpers_are_offered_as_far_as_the_turn_goes() {
+    let names = ["claude".to_string(), "codex".to_string()];
+    let told = |write, helpers| {
+        mcp::describe(mcp::Offer {
+            write,
+            helpers,
+            ..Default::default()
+        })
+    };
+    assert!(!told(true, &[]).contains("agent"));
+    let look = told(false, &names[..1]);
+    assert!(
+        look.contains("\nagent TASK") && !look.contains("agent!") && !look.contains("@NAME"),
+        "{look}"
+    );
+    let all = told(true, &names);
+    assert!(
+        all.contains("\nagent! TASK") && all.contains("another model takes it: @codex\n"),
+        "{all}"
+    );
+    assert!(all.len() < told(true, &[]).len() + 620, "{}", all.len());
+}
+
 #[test]
 fn the_tool_says_only_what_a_turn_can_do_and_stays_short() {
-    let (all, look) = (mcp::describe(true, true), mcp::describe(false, false));
+    let (all, look) = (describe(true, true, ""), describe(false, false, ""));
     assert!(all.len() < 1900 && look.len() < 900, "{} {}", all.len(), look.len());
     assert!(!look.contains("\nedit ") && !look.contains("\nrun "), "{look}");
+    // what its commands may reach, in the words of who started it, is a line before the example
+    assert!(describe(true, true, "No network.").contains("\nNo network.\nExample:\n"));
     // every example it gives is a script
-    for text in [mcp::describe(true, true), mcp::describe(true, false), look] {
+    for text in [describe(true, true, ""), describe(true, false, ""), look] {
         let example = text.split_once("Example:\n").unwrap().1;
         assert!(
             !script::parse(example).iter().any(|s| matches!(s, Step::Bad(_))),
@@ -812,5 +851,322 @@ fn hidden_files_cannot_be_read_or_searched_via_aliases_or_symlinks() {
             !r.contains("TOP_SECRET_ALPHA") && !r.contains("TOP_SECRET_BETA"),
             "{script}: leaked secret:\n{r}"
         );
+    }
+}
+
+/// A one-pixel PNG.
+const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOmsAAAAASUVORK5CYII=";
+
+#[test]
+fn a_picture_goes_along_with_the_reply_and_only_from_the_workspace() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut p = Place::new("picture");
+    let root = p.bench.root().to_path_buf();
+    fs::write(root.join("shot.png"), STANDARD.decode(PIXEL).unwrap()).unwrap();
+    fs::write(root.join("fake.png"), "not a picture").unwrap();
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"do","arguments":{"steps":"show shot.png\nshow load"}}}"#;
+    let mut out = Vec::new();
+    mcp::serve(&mut p.bench, call.as_bytes(), &mut out).unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let content = reply["result"]["content"].as_array().unwrap();
+    has(
+        content[0]["text"].as_str().unwrap(),
+        &["== shot.png image/png, ", "pub fn load"],
+    );
+    assert_eq!(content.len(), 2);
+    assert_eq!(
+        content[1],
+        serde_json::json!({"type": "image", "mimeType": "image/png", "data": PIXEL})
+    );
+
+    let reply = p.bench.call("show fake.png");
+    assert!(reply.failed && reply.images.is_empty(), "{}", reply.text);
+    #[cfg(unix)]
+    {
+        fs::write(p.dir.join("private.png"), STANDARD.decode(PIXEL).unwrap()).unwrap();
+        std::os::unix::fs::symlink(p.dir.join("private.png"), root.join("link.png")).unwrap();
+        let reply = p.bench.call("show link.png");
+        assert!(reply.failed && reply.images.is_empty(), "{}", reply.text);
+    }
+}
+
+#[test]
+fn a_call_the_owner_was_asked_about_is_not_judged_again_and_others_are() {
+    let rules = || vec!["Bash(echo hi:*)".to_string()];
+    let mut asked = place("asked", |c| (c.run, c.asked, c.ask_rules) = (true, true, rules()));
+    has(&asked.call("run echo hi there"), &["hi there", "exit 0"]);
+    let mut not = place("not-asked", |c| (c.run, c.ask_rules) = (true, rules()));
+    has(
+        &not.call("run echo hi there"),
+        &["an always-ask rule names this command"],
+    );
+}
+
+#[test]
+fn use_is_counted_without_what_was_worked_on() {
+    let log = std::env::temp_dir().join(format!("ringo-uses-{}.jsonl", crate::task::request_id()));
+    let mut p = place("uses", |c| {
+        (c.write, c.run) = (true, true);
+        c.uses = Some((log.clone(), "claude".into()));
+    });
+    p.bench.call("show src/lib.rs#load\nedit src/lib.rs#load nowhere ==> x");
+    p.bench
+        .call("run echo secret-word; echo '!! edit: only printed'; exit 3");
+    p.bench.call("grep src/lib.rs\nmkdir src/x\ncustomer_name x");
+    let kept = fs::read_to_string(&log).unwrap();
+    assert_eq!(kept.lines().count(), 3);
+    for private in ["secret-word", "lib.rs", "nowhere", "load", "customer"] {
+        assert!(!kept.contains(private), "{private} in {kept}");
+    }
+    let said = uses::report(&log);
+    has(
+        &said,
+        &[
+            "claude: 3 calls, 2.0 steps a call, 33% with a single step",
+            "failed: edit 1 of 1, run 1 of 1",
+            "tried, but not a step: mkdir 1, other 1",
+        ],
+    );
+    let _ = fs::remove_file(&log);
+}
+
+/// A small PDF with a line of text on each page; an empty one is a page with nothing on it.
+#[cfg(target_os = "macos")]
+fn a_pdf(pages: &[&str]) -> String {
+    let kids: Vec<String> = (0..pages.len()).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), pages.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    for (i, text) in pages.iter().enumerate() {
+        let draw = format!("BT /F1 12 Tf 72 700 Td ({text}) Tj ET");
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+            5 + 2 * i
+        ));
+        objects.push(format!("<< /Length {} >>\nstream\n{draw}\nendstream", draw.len()));
+    }
+    let (mut out, mut at) = (String::from("%PDF-1.4\n"), Vec::new());
+    for (i, object) in objects.iter().enumerate() {
+        at.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+    }
+    let table: String = at.iter().map(|n| format!("{n:010} 00000 n \n")).collect();
+    let (count, start) = (objects.len() + 1, out.len());
+    out + &format!(
+        "xref\n0 {count}\n0000000000 65535 f \n{table}trailer << /Size {count} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_pdf_is_read_by_the_page_and_shown_where_the_words_are_not_enough() {
+    let mut p = Place::new("pdf");
+    let long = "The load test of the beam went on for nine days and ended well.";
+    let pages: Vec<&str> = std::iter::repeat_n(long, 5).chain([""]).chain([long]).collect();
+    std::fs::write(p.dir.join("work/a.pdf"), a_pdf(&pages)).unwrap();
+    std::fs::write(p.dir.join("work/bad.pdf"), "not one").unwrap();
+    // the words of all of them, and a picture only of the page that has none
+    let all = p.bench.call("show a.pdf");
+    assert!(
+        all.text.contains("PDF of 7 pages") && all.text.matches(long).count() == 6,
+        "{}",
+        all.text
+    );
+    assert!(all.text.contains("page 6, see the picture"), "{}", all.text);
+    assert_eq!(all.images.len(), 1);
+    assert!(all.images[0].bytes.starts_with(b"\x89PNG"));
+    // pages asked for by number come with their pictures
+    let two = p.bench.call("show a.pdf:2-3");
+    assert_eq!(
+        (two.text.matches(long).count(), two.images.len()),
+        (2, 2),
+        "{}",
+        two.text
+    );
+    assert!(p.bench.call("show a.pdf:9").text.contains("it has 7 pages"));
+    assert!(p.bench.call("show bad.pdf").text.contains("not a PDF that can be read"));
+    // what does not fit is named by its pages, and the copies are gone
+    p.bench.cfg.budget = 2048;
+    let many: Vec<&str> = std::iter::repeat_n(long, 90).collect();
+    std::fs::write(p.dir.join("work/b.pdf"), a_pdf(&many)).unwrap();
+    let cut = p.bench.call("show b.pdf").text;
+    assert!(
+        cut.len() < 2600 && cut.contains("PDF of 90 pages") && cut.contains("-90\n"),
+        "{cut}"
+    );
+    let left = std::fs::read_dir(p.dir.join("state")).unwrap().flatten();
+    assert!(
+        !left
+            .into_iter()
+            .any(|e| e.file_name().to_string_lossy().starts_with("pdf-"))
+    );
+}
+
+#[test]
+fn a_file_outside_is_reached_by_its_full_path_only_where_the_owner_was_asked() {
+    let mut p = Place::new("outside");
+    let out = tree::canonical(&p.dir).unwrap().join("far");
+    std::fs::create_dir_all(out.join("sub")).unwrap();
+    std::fs::write(out.join("a.rs"), "fn far() {\n    near()\n}\n").unwrap();
+    std::fs::write(out.join("sub/b.txt"), "a needle here\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(out.join("a.rs"), out.join("link.rs")).unwrap();
+    let at = |name: &str| tree::spelled(&out.join(name));
+    let refused = p.bench.call(&format!("show {}", at("a.rs"))).text;
+    assert!(refused.contains("outside the folder worked in"), "{refused}");
+
+    p.bench.cfg.outside = true;
+    let text = p
+        .bench
+        .call(&format!(
+            "show {}#far\nfind needle in {}\nshow ../far",
+            at("a.rs"),
+            tree::spelled(&out)
+        ))
+        .text;
+    for must in ["near()", "sub/b.txt"] {
+        assert!(text.contains(must), "{must} in {text}");
+    }
+    // reading only, while nobody was asked
+    let edit = format!(
+        "edit {}#far near ==> there\nwrite {} <<END\nnew\nEND",
+        at("a.rs"),
+        at("new/c.txt")
+    );
+    let text = p.bench.call(&edit).text;
+    assert!(
+        text.contains("may read, not edit") && !out.join("new").exists(),
+        "{text}"
+    );
+    p.bench.cfg.asked = true;
+    p.bench.call(&edit);
+    assert!(std::fs::read_to_string(out.join("a.rs")).unwrap().contains("there()"));
+    assert_eq!(std::fs::read_to_string(out.join("new/c.txt")).unwrap(), "new\n");
+    // its line numbers follow it, and `undo` takes it back
+    let text = p
+        .bench
+        .call(&format!("edit {}:2 <<END\n    gone()\nEND", at("a.rs")))
+        .text;
+    assert!(text.contains("== edited"), "{text}");
+    p.bench.call("undo");
+    assert!(std::fs::read_to_string(out.join("a.rs")).unwrap().contains("there()"));
+    // where Ringo keeps a word on what the turn may do, the tool looks for the owner's yes itself
+    let word = p.dir.join("access.json");
+    let may = |edit: bool| {
+        let now = crate::workbench::cage::Access {
+            edit,
+            ..Default::default()
+        };
+        std::fs::write(&word, serde_json::to_vec(&now).unwrap()).unwrap();
+    };
+    may(true);
+    p.bench.cfg.access = Some(word.clone());
+    let state = p.bench.state.dir().to_path_buf();
+    let steps = format!("edit {} there ==> here", at("a.rs"));
+    let holds = |text: &str| std::fs::read_to_string(out.join("a.rs")).unwrap().contains(text);
+    assert!(
+        p.bench
+            .call(&steps)
+            .text
+            .contains("the owner has not allowed this call")
+    );
+    gate::allow(&state, &steps).unwrap();
+    p.bench.call(&steps);
+    assert!(holds("here()"));
+    // an `undo` changes that file too: the owner is shown so, and a yes is for one call
+    let undo = serde_json::json!({"steps": "undo"});
+    let wants = |state| gate::wants(&undo, p.bench.root(), state);
+    assert_eq!(wants(Some(state.as_path())).writes, [at("a.rs")]);
+    assert!(wants(None).is_empty());
+    let text = p.bench.call("undo").text;
+    assert!(
+        text.contains("the owner has not allowed this call") && holds("here()"),
+        "{text}"
+    );
+    gate::allow(&state, "undo").unwrap();
+    p.bench.call("undo");
+    assert!(holds("there()"));
+    may(false);
+    for steps in [steps.as_str(), "write here.txt <<END\nx\nEND", "run touch here.txt"] {
+        gate::allow(&state, steps).unwrap();
+        p.bench.cfg.run = true;
+        let text = p.bench.call(steps).text;
+        assert!(text.contains("switched to read mode"), "{text}");
+    }
+    assert!(holds("there()") && !p.bench.root().join("here.txt").exists());
+    p.bench.cfg.access = None;
+    // a link is not followed: the owner was asked about the path as it was written
+    #[cfg(unix)]
+    {
+        let text = p
+            .bench
+            .call(&format!("edit {} there ==> x\nshow {0}", at("link.rs")))
+            .text;
+        assert!(text.matches("it goes through a link").count() == 2, "{text}");
+    }
+    // git's own files are git's, wherever they are
+    let text = p
+        .bench
+        .call(&format!("write {} <<END\nx\nEND", at("r/.git/config")))
+        .text;
+    assert!(text.contains("git's own files"), "{text}");
+}
+
+/// On Windows a file has several names, and some lead to what is no file.
+#[test]
+fn a_name_on_a_windows_drive_has_one_spelling() {
+    for (name, one) in [
+        (r"C:\a\b.txt", Some("C:/a/b.txt")),
+        ("c:/a/../b", Some("C:/a/../b")),
+        ("/d/a", Some("D:/a")),
+        ("/d", Some("D:/")),
+        (r"\\?\C:\a", Some("C:/a")),
+        ("/etc/hosts", None),
+        ("C:a", None),
+        ("a/b", None),
+        (r"\\.\PhysicalDrive0", None),
+        (r"\\server\share\a", None),
+        ("C:/a.txt::$DATA", None),
+        ("C:/a.txt.", None),
+        ("C:/a /b", None),
+    ] {
+        assert_eq!(tree::drive(name).as_deref(), one, "{name}");
+    }
+}
+
+/// The owner is asked by one reading of a name and the file is opened by another: they must not differ.
+#[test]
+fn a_name_that_is_inside_to_the_one_who_judges_is_inside_to_the_one_who_opens_it() {
+    let p = Place::new("names");
+    let mut tree = Tree::new(p.bench.root(), None);
+    tree.outside = true;
+    let odd = [
+        ".//etc/hosts",
+        "././/etc/hosts",
+        ".///etc//hosts/",
+        "./~/x",
+        "./ ~/x",
+        "a//b",
+        "./a/",
+        "",
+        ".",
+    ];
+    for name in odd {
+        assert_eq!(tree::outside(p.bench.root(), name), None, "{name}");
+        let once = tree.relative(name);
+        assert!(!tree.is_outside(&once), "{name} became {once}");
+        assert_eq!(tree.relative(&once), once, "{name}");
+    }
+    assert_eq!(tree.relative(".//etc/hosts"), "etc/hosts");
+    assert_eq!(tree.relative("a//b/"), "a/b");
+    let far = match cfg!(windows) {
+        true => ["C:/etc/hosts", "../x", "~/x", " /c/etc/hosts", r"D:\x", r"..\x"].as_slice(),
+        false => &["/etc/hosts", "../x", "~/x", " /etc/hosts"],
+    };
+    for name in far {
+        let judged = tree::outside(p.bench.root(), name).unwrap();
+        assert!(tree.relative(name) == judged && tree.is_outside(&judged), "{name}");
     }
 }

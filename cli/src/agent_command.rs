@@ -35,6 +35,12 @@ pub(super) struct PreparedCommand {
     pub warm_payload: Option<String>,
 }
 
+/// Whether an agent's commands wait for the owner where Ringo has no sandbox for them. Codex brings one of its own,
+/// which is not relied on under Windows: nobody has seen it hold there with Ringo's tool.
+fn waits(adapter: Adapter) -> bool {
+    adapter == Adapter::Claude || cfg!(windows) && adapter == Adapter::Codex
+}
+
 impl Session {
     // Team mode keeps the peer tools available without a mention. Solo turns stay lean by default.
     fn turn_peers(&self, agent: Agent, write: bool, prompt: &str) -> Vec<Agent> {
@@ -50,7 +56,15 @@ impl Session {
     }
 
     pub(super) fn prepare_agent_command(&mut self, request: CommandRequest<'_>) -> Result<PreparedCommand, String> {
-        let native_tools = self.native_tools_args(&request);
+        let native_tools = self.native_tools_args(&request)?;
+        let strict = self.native_strict && native_tools.is_some();
+        if strict && self.jobs[request.id - 1].helper.is_none() {
+            let state = self.tool_state(request.id, request.agent, request.write);
+            let tasks = workbench::helper::folder(&state);
+            self.drop_tasks(&tasks); // what a turn cut short left behind
+            workbench::gate::forget_yes(&state);
+            self.jobs[request.id - 1].tasks = Some(tasks);
+        }
         let CommandRequest {
             agent,
             id,
@@ -72,6 +86,33 @@ impl Session {
             raw_owner_turn,
         } = request;
         let spec = agent.spec();
+        // Full access is the tool's: an agent whose commands do not pass through Ringo runs as in auto mode.
+        let through_ringo = strict && matches!(spec.adapter, Adapter::Codex | Adapter::Claude);
+        let full = through_ringo && edits && self.mode == Mode::Full;
+        if edits && self.mode == Mode::Full && !full && prompt.trim() != "/compact" {
+            self.jobs[id - 1].push_log(format!(
+                "full mode does not reach @{}: its commands do not pass through Ringo, so this turn runs as in auto mode",
+                agent.name()
+            ));
+        }
+        if edits && !through_ringo && self.jobs[id - 1].helper.is_some() {
+            return Err(format!(
+                "@{0} does not work through Ringo's tool, so it may only look: agent @{0} TASK",
+                agent.name()
+            ));
+        }
+        let caged = strict && self.caged(spec.adapter, edits);
+        let judged = through_ringo && edits && (full || caged || waits(spec.adapter));
+        self.jobs[id - 1].judged = judged;
+        if through_ringo && (edits || caged) {
+            self.jobs[id - 1].leave = Some(crate::Leave {
+                file: self.access_file(agent, write, id),
+                edit: edits,
+                boxed: caged,
+                access: Default::default(),
+            });
+            self.put_access(id, self.access(id))?;
+        }
         let mut cmd = Command::new(self.program(agent));
         let sandbox = if edits { "workspace-write" } else { "read-only" };
         // Track B, opt-in (`RINGO_TOOLS_MCP=1`, `Session::tools_mcp`): off, no turn mounts `ringo_tools`, so its
@@ -202,9 +243,47 @@ impl Session {
                     let server = format!("mcp_servers.{}", workbench::mcp::SERVER);
                     cmd.args(["-c", &format!("{server}.command={}", serde_json::json!(self.asker))]);
                     cmd.args(["-c", &format!("{server}.args={}", serde_json::json!(args))]);
-                    cmd.args(["-c", &format!("{server}.default_tools_approval_mode=\"approve\"")]);
+                    // each call is put to Ringo first, which answers it (`Session::may`)
+                    let approval = if judged { "prompt" } else { "approve" };
+                    cmd.args(["-c", &format!("{server}.default_tools_approval_mode=\"{approval}\"")]);
+                    if judged {
+                        // An `approve` for this one tool in the owner's config.toml went before the line above: the
+                        // call ran and Ringo was never asked (checked, codex-cli 0.179.0). This key replaces it.
+                        let tool = workbench::mcp::TOOL;
+                        cmd.args(["-c", &format!("{server}.tools.{tool}.approval_mode=\"prompt\"")]);
+                    }
+                    // Codex defers an MCP server's tools: the model is told the bare name `mcp__ringo_work` and has to
+                    // search for what it is (checked against a stand-in for the API, codex-cli 0.179.0). Named here,
+                    // the tool and its description are in every request, called directly and not from JavaScript.
+                    cmd.args([
+                        "-c",
+                        &format!(
+                            "features.code_mode.direct_only_tool_namespaces=[\"mcp__{}\"]",
+                            workbench::mcp::SERVER
+                        ),
+                    ]);
                 }
-                let auto = edits && self.mode == Mode::Auto;
+                if strict {
+                    // One way to do each thing: no shell and no image viewer of Codex's own. Its apply_patch cannot be
+                    // turned off, so the thread's sandbox is read-only below and a patch is refused; the tool's edits
+                    // and its commands, which have a sandbox of their own (in full mode none), are outside that. A call
+                    // may wait for a command for many minutes, and Codex gives it one unless told.
+                    cmd.args(["-c", "features.shell_tool=false", "-c", "features.view_image=false"]);
+                    // Nor helpers of its own: those of Ringo's tool are turns the owner sees and can stop. This is the one
+                    // setting that takes `spawn_agent` and what is said about it away, 7.9 KB of every request;
+                    // `features.multi_agent` does not (codex-cli 0.179.0). Its sleep is `wait` here.
+                    cmd.args(["-c", "agents.enabled=false", "-c", "features.sleep_tool=false"]);
+                    let server = format!("mcp_servers.{}", workbench::mcp::SERVER);
+                    cmd.args(["-c", &format!("{server}.tool_timeout_sec=1800")]);
+                    let vars = std::env::vars_os()
+                        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())));
+                    let names = serde_json::json!(command_env(vars, full));
+                    cmd.args(["-c", &format!("{server}.env_vars={names}")]);
+                    // Codex would tell the model that nothing here can be written, which is true of its own tools
+                    // only. What holds for the tool is in the tool's description (`--note`).
+                    cmd.args(["-c", "include_permissions_instructions=false"]);
+                }
+                let auto = edits && self.mode.acts();
                 let net = auto && self.web_access;
                 if edits {
                     // Auto + web_access: sandbox has network; otherwise strictly off, overriding user Codex config.
@@ -264,10 +343,19 @@ impl Session {
                     let limit = self.compaction_window.map_or(1_000_000, |w| w - w.div_ceil(10));
                     cmd.args(["-c", &format!("model_auto_compact_token_limit={limit}")]);
                 }
+                // strict: nothing Codex does by itself may write, and no reviewer may let it
+                let auto = auto && !strict;
+                let sandbox = if strict { "read-only" } else { sandbox };
                 let mut thread = serde_json::json!({"cwd": cwd, "sandbox": sandbox,
                                                     "approvalPolicy": if auto { "on-request" } else { "never" }});
                 if auto {
                     thread["approvalsReviewer"] = "auto_review".into();
+                }
+                if judged {
+                    // Of all Codex may ask for, only a tool call reaches Ringo; the rest is refused as with "never".
+                    // Read by app-server behind the `experimentalApi` capability below (codex-cli 0.179.0).
+                    thread["approvalPolicy"] = serde_json::json!({"granular": {"mcp_elicitations": true,
+                        "sandbox_approval": false, "rules": false, "skill_approval": false, "request_permissions": false}});
                 }
                 // the owner's choice of model (/model, or a task assignment's explicit model); given on resuming too,
                 // so a conversation goes on with it
@@ -318,8 +406,11 @@ impl Session {
                     None => "thread/start",
                 };
                 let thread_req = serde_json::json!({"id": 2, "method": method, "params": thread});
-                let hello = serde_json::json!({"id": 1, "method": "initialize",
+                let mut hello = serde_json::json!({"id": 1, "method": "initialize",
                                                "params": {"clientInfo": {"name": "ringo", "version": env!("CARGO_PKG_VERSION")}}});
+                if judged {
+                    hello["params"]["capabilities"] = serde_json::json!({"experimentalApi": true});
+                }
                 input = Some(format!(
                     "{hello}\n{}\n{thread_req}\n",
                     serde_json::json!({"method": "initialized"})
@@ -408,7 +499,10 @@ impl Session {
                 match self.mode {
                     Mode::Read => cmd.args(["--permission-prompts", "none", "--permission-mode", "default"]),
                     Mode::Ask => cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits"]),
-                    Mode::Auto => cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", "auto"]),
+                    // full: the same, and Ringo answers for its own tool (`Session::may`)
+                    Mode::Auto | Mode::Full => {
+                        cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", "auto"])
+                    }
                 };
                 // A turn in read mode runs in the owner's own tree with no sandbox, so it never edits and never runs
                 // commands (a command could write files); deny rules win in every mode. Otherwise edits in its folder
@@ -445,7 +539,13 @@ impl Session {
                     // CLAUDE.md, where such a rule would otherwise live. It also drops Claude Code's attribution reminder
                     // from every turn: 626 bytes less a request (measured against a local capture server).
                     // Codex 0.165.0 adds none (codex_git_commit is removed and off) and agy has no such line.
-                    let mut settings = serde_json::json!({"permissions": {"ask": self.always_ask},
+                    let mut ask = self.always_ask.clone();
+                    if strict && edits {
+                        // Every call comes to Ringo, in auto mode too: it answers at once unless a command needs the
+                        // owner (`Session::may`). No model reviews it, so that costs no tokens.
+                        ask.push(parse::WORK.into());
+                    }
+                    let mut settings = serde_json::json!({"permissions": {"ask": ask},
                                                           "attribution": {"commit": "", "pr": ""}});
                     if lean_asks {
                         settings["disableAllHooks"] = true.into();
@@ -458,7 +558,14 @@ impl Session {
                 // this program from the turn's own folder, with permissions enforced by the host on dispatch.
                 // Not for a turn in its own copy, which hears no one.
                 let mut allowed: Vec<String> = if self.mode != Mode::Read {
-                    self.allowed.iter().cloned().collect()
+                    // the rules about files and commands are for tools a strict turn does not have; without them a new
+                    // rule does not restart the process that is kept warm
+                    let of_own = |r: &&String| ["Bash(", "Read(", "Edit("].iter().any(|t| r.starts_with(t));
+                    self.allowed
+                        .iter()
+                        .filter(|r| !(strict && of_own(r)))
+                        .cloned()
+                        .collect()
                 } else {
                     Vec::new()
                 };
@@ -535,7 +642,9 @@ impl Session {
                         SERVER.into(),
                         serde_json::json!({"command": self.asker, "args": args, "alwaysLoad": true}),
                     );
-                    allowed.push(format!("mcp__{SERVER}__{TOOL}"));
+                    if !(strict && edits) {
+                        allowed.push(format!("mcp__{SERVER}__{TOOL}"));
+                    }
                 }
                 if !mcp_servers.is_empty() {
                     cmd.arg("--mcp-config")
@@ -552,6 +661,21 @@ impl Session {
                 // as it does in Claude Code.
                 if let Some(model) = chosen_model.or(own_model.as_deref()) {
                     cmd.args(["--model", model]);
+                }
+                if strict {
+                    // No built-in tool but those Ringo's has no answer to: the web, the search that finds a
+                    // connector's tools, and the skills of a specialist that has them.
+                    let mut tools: Vec<&str> = Vec::new();
+                    if self.web_access {
+                        tools.extend(["WebSearch", "WebFetch"]);
+                    }
+                    if connectors {
+                        tools.push("ToolSearch");
+                    }
+                    if spec.skills {
+                        tools.push("Skill");
+                    }
+                    cmd.arg("--tools").arg(tools.join(","));
                 }
                 // A specialist's file may list the tools it uses: Claude Code then offers it those of its own and no
                 // others. It can only narrow: what this mode denies above stays denied.
@@ -743,7 +867,7 @@ impl Session {
                             "execute_url(*)",
                         ],
                     )
-                } else if self.mode == Mode::Auto {
+                } else if self.mode.acts() {
                     (
                         &["write_file(*)", "command(*)", "mcp(*)"],
                         &["unsandboxed(*)", "execute_url(*)"],
@@ -797,7 +921,7 @@ impl Session {
                 // which the worker cannot get, so it runs none (`local_agent::parse_args`).
                 let mode = match (edits, self.mode) {
                     (false, _) => "read",
-                    (true, Mode::Auto) => "auto",
+                    (true, Mode::Auto | Mode::Full) => "auto",
                     (true, _) => "ask",
                 };
                 cmd = Command::new(&self.asker);
@@ -861,12 +985,28 @@ impl Session {
     /// What starts Ringo's own file tool for one turn (`ringo do --mcp`), or nothing when it is off. It may do what the
     /// turn may: in a turn that edits, change files under `cwd`; commands only for Claude, and only those the owner has
     /// allowed for the session, since the server cannot ask and is outside Codex's sandbox.
-    fn native_tools_args(&self, request: &CommandRequest) -> Option<Vec<String>> {
+    ///
+    /// In strict mode the agent has no shell of its own, so commands are the tool's, and every call of a turn that
+    /// edits is put to Ringo first (`--asked`). They run in Ringo's own sandbox (`--sandbox`), except where the owner
+    /// sees each one (Claude in ask mode) or gave full access. Where Ringo has no sandbox (Windows, a Linux without a
+    /// working `bwrap`), Claude's wait for the owner and Codex's run in Codex's own (`--wrap`), as its shell would; on
+    /// Windows they wait as well ([`waits`]). The turn is refused where the tool cannot be given, rather than run on
+    /// other tools unnoticed.
+    fn native_tools_args(&self, request: &CommandRequest) -> Result<Option<Vec<String>>, String> {
         if !self.native_tools || request.prompt.trim() == "/compact" || request.own_tools.is_some() {
-            return None;
+            return Ok(None);
         }
+        let adapter = request.agent.spec().adapter;
+        let without = |path: &Path, why: &str| match self.native_strict {
+            true => Err(format!(
+                "RINGO_NATIVE_TOOLS=strict: {} {why}, which Ringo's own tool would not follow. Remove them there, or set \
+                 RINGO_NATIVE_TOOLS=1 to let Claude keep its own tools in this project",
+                path.display()
+            )),
+            false => Ok(None),
+        };
         // Claude's file-tool rules and hooks do not apply to a pre-approved MCP tool.
-        if request.agent.spec().adapter == Adapter::Claude {
+        if adapter == Adapter::Claude {
             let user = std::env::var_os("CLAUDE_CONFIG_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| self.home.join(".claude"));
@@ -876,22 +1016,20 @@ impl Session {
                 request.cwd.join(".claude/settings.local.json"),
             ];
             for path in settings {
-                let bytes = match std::fs::read(path) {
+                let bytes = match std::fs::read(&path) {
                     Ok(bytes) => bytes,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => return None,
+                    Err(_) => return without(&path, "cannot be read and may hold rules or hooks"),
                 };
-                let config = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+                let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                    return without(&path, "is not valid JSON and may hold rules or hooks");
+                };
                 if config.get("hooks").is_some() || config.get("permissions").is_some() {
-                    return None;
+                    return without(&path, "has permission rules or hooks");
                 }
             }
         }
-        // a turn in its own copy is a conversation of its own; the others go on with the agent's
-        let state = match request.write {
-            true => request.dir.join("native"),
-            false => self.dir.join("native").join(request.agent.name()),
-        };
+        let state = self.tool_state(request.id, request.agent, request.write);
         if request.resume.is_none() {
             workbench::forget(&state);
         }
@@ -903,19 +1041,109 @@ impl Session {
             text(request.cwd),
             "--state".into(),
             text(&state),
+            "--uses".into(),
+            request.agent.name().into(),
         ];
+        let full = self.native_strict && request.edits && self.mode == Mode::Full;
+        let codex = self.native_strict && adapter == Adapter::Codex;
+        let caged = self.caged(adapter, request.edits);
+        // the calls Ringo's shell is asked about first
+        let judged = request.edits && self.native_strict && (full || caged || waits(adapter));
+        args.extend(["--owner".into(), std::process::id().to_string()]);
+        if self.native_strict {
+            // what Claude Code's own shell waits at most; past it a command goes on in the background
+            args.extend(["--timeout".into(), "600".into()]);
+            // the agent's own way to start others is off, so these are its only ones; a helper has none
+            if self.jobs[request.id - 1].helper.is_none() {
+                let names: Vec<&str> = self.helpers_for(request.agent).iter().map(|a| a.name()).collect();
+                args.extend(["--helpers".into(), names.join(",")]);
+            }
+        }
+        if self.native_strict && (request.edits || caged) {
+            let file = self.access_file(request.agent, request.write, request.id);
+            let how = if caged { "--sandbox" } else { "--access" };
+            args.extend([how.into(), text(&file)]);
+        }
+        let net = request.edits && self.mode.acts() && self.web_access;
+        // what the agent would otherwise spend a turn finding out
+        let mut note = String::new();
+        if codex && request.edits {
+            note.push_str("This is the one way to change files or run commands here; apply_patch is refused. ");
+        }
+        if full {
+            note.push_str("Commands run with the owner's full access: no sandbox, the whole machine and the network. ");
+        } else if caged {
+            note.push_str(match (request.edits, net) {
+                (true, true) => {
+                    "Commands run in Ringo's sandbox: they write in this folder, temporary ones and build caches, with \
+                     network. "
+                }
+                (true, false) => {
+                    "Commands run in Ringo's sandbox: they write in this folder, temporary ones and build caches, \
+                     without network. "
+                }
+                (false, _) => "Commands run in Ringo's sandbox, which writes nothing here and has no network. ",
+            });
+            for rule in self.free_rules.iter().filter(|r| judged && r.starts_with("Bash(")) {
+                args.extend(["--free-rule".into(), rule.clone()]);
+            }
+        } else if codex && waits(adapter) {
+            note.push_str(match request.edits {
+                true => "There is no sandbox here, so the owner is asked first about each command. ",
+                false => "This turn only looks: there is no sandbox here to run commands in. ",
+            });
+        } else if codex {
+            // Codex's own sandbox, as its shell would have had it, around each command
+            let mode = if request.edits { "workspace-write" } else { "read-only" };
+            note.push_str(match (request.edits, net) {
+                (true, true) => {
+                    "Commands run in a sandbox that writes only in this folder and the temporary one, with network."
+                }
+                (true, false) => {
+                    "Commands run in a sandbox that writes only in this folder and the temporary one, without network."
+                }
+                (false, _) => {
+                    "This is the one way to run commands here, in a sandbox that writes nothing and has no network."
+                }
+            });
+            let wrap = [
+                text(&self.program(request.agent)),
+                "sandbox".into(),
+                "-c".into(),
+                format!("sandbox_mode=\"{mode}\""),
+                "-c".into(),
+                format!("sandbox_workspace_write.network_access={net}"),
+                "--".into(),
+            ];
+            args.extend(["--wrap".into(), serde_json::json!(wrap).to_string()]);
+        }
+        if judged || caged {
+            args.push("--outside".into());
+            note.push_str(match (full, request.edits) {
+                (true, _) => "Name files outside this folder by their full path.",
+                (false, true) => {
+                    "Name files outside this folder by their full path; the owner is asked before they are changed."
+                }
+                (false, false) => "Name files outside this folder by their full path.",
+            });
+        }
+        if !note.is_empty() {
+            args.extend(["--note".into(), note.trim_end().into()]);
+        }
         if request.edits {
             args.push("--edit".into());
             // said here too, because an agent need not pass its environment on, and with it where the owner's rules are
             for rule in self.always_ask.iter().filter(|r| !ALWAYS_ASK.contains(&r.as_str())) {
                 args.extend(["--ask-rule".into(), rule.clone()]);
             }
-            if request.agent.spec().adapter == Adapter::Claude && self.mode != Mode::Read {
+            if judged {
+                args.push("--asked".into());
+            } else if adapter == Adapter::Claude && self.mode != Mode::Read {
                 for rule in self.allowed.iter().filter(|r| r.starts_with("Bash(")) {
                     args.extend(["--allow".into(), rule.clone()]);
                 }
             }
         }
-        Some(args)
+        Ok(Some(args))
     }
 }

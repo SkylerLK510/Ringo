@@ -131,7 +131,7 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
     },
     CommandHelp {
         name: "mode",
-        usage: "/mode ask|auto|read",
+        usage: "/mode ask|auto|read|full",
         description: "what agents may do without asking",
         aliases: &[],
         takes_args: true,
@@ -251,7 +251,7 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "show",
         usage: "/show N",
-        description: "print job N's log",
+        description: "print job N's log; /show claude@3 prints what a command in the background says",
         aliases: &[],
         takes_args: true,
     },
@@ -279,7 +279,7 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "kill",
         usage: "/kill N",
-        description: "stop job N",
+        description: "stop job N; /kill claude@3 stops a command in the background",
         aliases: &[],
         takes_args: true,
     },
@@ -547,6 +547,12 @@ pub enum Cmd {
     Backend(String),
     Show(usize),
     Kill(usize),
+    /// A command in the background, `claude@3`: its output, or its end.
+    Behind {
+        stop: bool,
+        agent: Option<String>,
+        n: u32,
+    },
     Diff(usize),
     Apply(usize),
     ApplyAllowProtected(usize),
@@ -573,7 +579,7 @@ pub enum Cmd {
     UpdateStatus,
     /// `/update approve`: the pipelines move to the release `/update` checked.
     Approve,
-    /// `/mode` (None: show it) or `/mode ask|auto|read`.
+    /// `/mode` (None: show it) or `/mode ask|auto|read|full`.
     Mode(Option<Mode>),
     /// `/auto`: auto mode on, or back to ask mode.
     Auto,
@@ -927,7 +933,8 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             },
             "mode" => match words.next() {
                 None => Ok(Cmd::Mode(None)),
-                Some(m) => Mode::from_name(m).map(|m| Cmd::Mode(Some(m))).ok_or("/mode ask, /mode auto or /mode read".into()),
+                Some("full") => Ok(Cmd::Mode(Some(Mode::Full))),
+                Some(m) => Mode::from_name(m).map(|m| Cmd::Mode(Some(m))).ok_or("/mode ask, /mode auto, /mode read or /mode full".into()),
             },
             "theme" => Ok(Cmd::Theme(words.next().map(str::to_string))),
             "update" => match (words.next(), words.next()) {
@@ -940,6 +947,12 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
                 _ => Err("/update, /update check, /update status, /update approve, or /update auto on|off".into()),
             },
             "backend" if !tail.is_empty() => Ok(Cmd::Backend(tail.into())),
+            "show" | "kill" if tail.contains('@') => {
+                let (agent, n) = tail.split_once('@').unwrap_or_default();
+                let n = n.parse().map_err(|_| format!("/{name} claude@3: the agent, and the number of its command"))?;
+                let agent = (!agent.is_empty()).then(|| agent.to_lowercase());
+                Ok(Cmd::Behind { stop: name == "kill", agent, n })
+            }
             "show" | "kill" | "diff" | "drop" => {
                 let id = job_number(words.next())?;
                 if words.next().is_some() {
@@ -1050,6 +1063,20 @@ mod tests {
             }
         }
         assert!(parse("/task graph complete two words", &agents).is_err());
+    }
+
+    #[test]
+    fn a_command_in_the_background_is_named_by_its_agent_and_number() {
+        let agents = vec![Agent::from_name("claude").unwrap()];
+        let behind = |stop, agent: Option<&str>| Cmd::Behind {
+            stop,
+            agent: agent.map(str::to_string),
+            n: 3,
+        };
+        assert_eq!(parse("/kill claude@3", &agents), Ok(behind(true, Some("claude"))));
+        assert_eq!(parse("/show @3", &agents), Ok(behind(false, None)));
+        assert!(parse("/kill claude@x", &agents).is_err() && parse("/kill @3 @4", &agents).is_err());
+        assert_eq!(parse("/kill #3", &agents), Ok(Cmd::Kill(3)));
     }
 
     #[test]

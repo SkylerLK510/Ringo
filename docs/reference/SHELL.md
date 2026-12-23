@@ -417,11 +417,11 @@ renamed `resumed.json`, so one conversation is listed once. /restart goes throug
 | You type | What happens |
 |---|---|
 | `TEXT` (no `/` or `@`) | a turn of the agent you are talking to, in this folder, continuing its conversation: it reads, changes files there, and asks before anything else (in `ask` mode). Each agent takes one turn at a time in the folder, and the agents work side by side: a line for an agent whose turn runs goes into that turn (Claude, Codex) or waits under the input for it (Esc stops the latest turn and gives its agent's waiting lines back to the input) |
-| `/undo` | the files the latest turn here changed go back as they were before it; each `/undo` goes one turn further back. A file you edited since makes it refuse and touch nothing |
+| `/undo` | the files the latest turn here changed go back as they were before it; each `/undo` goes one turn further back. A file you edited since makes it refuse and touch nothing. It also covers [places outside the project](NATIVE-TOOLS.md#undo-outside-the-project) |
 | `/ask TEXT` | a quick answer: one tool-free call with your last few `/ask` questions and answers as context; it cannot see your files. Measured: about 1,300 tokens for a design question that cost about 19,700 as a Claude Code turn. When the call reads the line as a task (files to change, read or review, or live sources) it answers with one `ROUTE:` line instead, and the shell gives it to the agent you are talking to, or to `/research`; a review is put in the input line for you to say what to review |
 | `/clear` | a new conversation: each agent's next turn starts fresh, and a plain question carries no earlier answers |
 | `/separate`, `/together` | `/separate`: each agent keeps a conversation of its own, and nothing of one is told to another. `/together` (the default): one conversation again. Either way the agents work in the folder at the same time, one turn each. Text after either is sent as a line of its own once it has switched (`/separate @codex write the README`); any other command that takes nothing refuses text after it rather than drop it. The head says `separate` while it is on |
-| `/mode ask\|auto\|read`, `/auto`, Shift-Tab | how far every agent may act without asking (see [Modes and permissions](#modes-and-permissions)); `/auto` turns auto on (typed with auto on, it says so: a toggle would turn it off unseen), Shift-Tab cycles ask, auto, read. Remembered for next time |
+| `/mode ask\|auto\|read\|full`, `/auto`, Shift-Tab | how far every agent may act without asking (see [Modes and permissions](#modes-and-permissions)); `/auto` turns auto on (typed with auto on, it says so: a toggle would turn it off unseen), Shift-Tab cycles ask, auto, read. Remembered for next time, except `full`, which is typed each time |
 | `/tier quick\|standard\|deep\|ultra` | how hard agents think (see [Tiers](#tiers)); for this session only |
 | `/discuss TOPIC`, `/discuss`, `/discuss @A @B TOPIC` | the agents talk it over among themselves, one at a time, while you read (see [The agents' talk](#the-agents-talk)); alone, the last turn |
 | `/agent`, `/agent add NAME FILE [codex] [skills]`, `/agent remove NAME` | your own agents (see [Agents of your own](#agents-of-your-own)): a file of standing instructions makes Claude or Codex a specialist under its own name, talked to as `@NAME` |
@@ -440,7 +440,7 @@ renamed `resumed.json`, so one conversation is listed once. /restart goes throug
 | `/diff N`, `/apply N`, `/drop N` | see a copy's change, apply it to your files (uncommitted, onto what is there now), remove the copy |
 | `/restart` | start the installed Ringo in this terminal, the conversations going on (applies an update; see Ringo's own updates) |
 | `/update`, `/update approve` | update the agents found out of date; when a release runs the pipelines, check this Ringo's against it offline, then move them on your approval (see The pipelines' release) |
-| `/show N`, `/kill N`, `/copy`, `/backend SPEC`, `/theme NAME`, `/setup`, `/quit` | print a job's log (its last 2,000 lines; the whole stream is in its folder), stop it with everything it started, copy the last answer, set the backend for `/ask` and pipelines, change colours, add an agent, quit |
+| `/show N`, `/kill N` (`claude@3` for a command an agent left in the background), `/copy`, `/backend SPEC`, `/theme NAME`, `/setup`, `/quit` | print a job's log (its last 2,000 lines; the whole stream is in its folder), stop it with everything it started, copy the last answer, set the backend for `/ask` and pipelines, change colours, add an agent, quit |
 
 Start `ringo` in any folder, as you would `claude` or `codex`. In a git project each turn's change can be undone,
 copies work and `/review BASE` reviews its commits; in any other folder, a repository that holds your home folder (a
@@ -516,6 +516,10 @@ One switch sets how far every agent may act without asking; it applies to the tu
 | `ask` (the default) | reads, and edits files in its folder (yours, or its copy), freely: Claude Code's accept-edits mode, in which plain file commands such as `mkdir` there run without asking; every other action waits for you: a command such as `curl`, `gh` or `npm`, a connector call, a file outside its folder | works inside its sandbox (`workspace-write`: edits in its folder, no network); it cannot stop to ask, so what the sandbox refuses fails |
 | `auto` | Claude Code's auto mode: it acts on its own and its safety review blocks what is dangerous; what that review blocks repeatedly, and what an always-ask rule names, waits for you | approvals `on-request` with Codex's own reviewer answering them (`approvalsReviewer: auto_review`, what `--approve-for-me` sets), and the network on in the sandbox, for git, gh and installs, on every turn, a resumed one too |
 | `read` | no edits, no commands, no connectors; `@agent!` is refused | read-only sandbox; `@agent!` is refused |
+| `full` | commands run at once with no sandbox, through Ringo's own tool only; an always-ask rule still waits for you. Needs `RINGO_NATIVE_TOOLS=strict` ([Full access](NATIVE-TOOLS.md#full-access)) | the same |
+
+With `RINGO_NATIVE_TOOLS=strict` both agents work through Ringo's own tool, and the table in
+[Strict mode](NATIVE-TOOLS.md#strict-mode) holds instead: on macOS and Linux commands run in Ringo's sandbox, and Codex asks you too.
 
 When an agent waits, a box takes the place of the input and says in plain words what it wants (to run a command,
 open a web page, use a connector), shows the whole action, every line of a command included, and offers the answers:
@@ -536,7 +540,8 @@ auto-mode review blocks more by default: force pushes however written, destroyin
 session, downloading and running code, sending data out, production deploys. Add your own rules, in Claude's
 permission-rule syntax, as `{"ask": ["Bash(terraform apply:*)"]}` in `permissions.json` in Ringo's state folder.
 These rules are Claude's: Codex has no per-run rule list Ringo can pass, so its guard is its sandbox (it writes only
-in its worktree) and, in auto mode, its own reviewer.
+in its worktree) and, in auto mode, its own reviewer. In strict mode they hold for Codex too, because it brings
+every call to Ringo.
 
 **Connectors.** A Claude turn whose task names a service only your connectors reach (Jira, Confluence, ClickUp,
 Gmail, email, calendar, Google Drive or Docs, Slack, Linear, Notion, Figma, Datadog, Intercom) runs with your MCP

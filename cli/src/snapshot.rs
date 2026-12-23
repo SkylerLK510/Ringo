@@ -45,8 +45,9 @@ pub(crate) fn git_path_text(path: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Borrowed(path)
 }
 
-/// A path given to git as `--git-dir` or `--work-tree`. On Windows the store and the folder come from `resolved`, which
-/// gives verbatim (`\\?\`) paths, and Git for Windows takes `--git-dir \\?\C:\...` for "not a git repository".
+/// A path given to git as `--git-dir`, `--work-tree` or its index. On Windows the store and the folder come from
+/// `resolved`, which gives verbatim (`\\?\`) paths, and Git for Windows takes `--git-dir \\?\C:\...` for "not a git
+/// repository".
 fn git_path_arg(path: &Path) -> std::ffi::OsString {
     match path.to_str() {
         Some(text) if cfg!(windows) => git_path_text(text).into_owned().into(),
@@ -100,7 +101,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 /// `git` with a private index file in place of the repository's own.
 pub(crate) fn git_index(dir: &Path, index: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = git_in(dir);
-    cmd.env("GIT_INDEX_FILE", index);
+    cmd.env("GIT_INDEX_FILE", git_path_arg(index));
     run_git(cmd, args).map(trimmed)
 }
 

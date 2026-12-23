@@ -5,6 +5,7 @@
 pub mod adapter;
 mod agent_command;
 pub mod awake;
+mod background;
 pub mod base_prompt;
 pub mod blackboard_lock;
 pub mod context_policy;
@@ -14,12 +15,14 @@ pub mod evidence;
 pub mod framing;
 pub mod gateway;
 pub mod guardrails;
+mod helpers;
 pub mod htn;
 pub mod imports;
 pub mod interface_digest;
 pub mod limits;
 pub mod local_agent;
 pub mod orchestrate;
+mod outside;
 pub mod parse;
 mod peer_handoff;
 pub mod receipt_routing;
@@ -45,6 +48,9 @@ use snapshot::{git, git_raw, run_git};
 pub mod warm;
 pub mod workbench;
 pub mod workspace;
+pub use background::Behind;
+use helpers::By;
+pub use helpers::Helper;
 use parse::{Note, Parser, Permission, Style, Tokens};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -474,9 +480,15 @@ pub enum Mode {
     Auto,
     /// Agents look but do not touch: no edits, no commands, no connectors.
     Read,
+    /// The commands of Ringo's own tool (`workbench`) run at once and unsandboxed; only an always-ask rule still
+    /// waits for the owner. The agents' own tools stay locked (`RINGO_NATIVE_TOOLS=strict`), so the access is
+    /// Ringo's to give and to take back. An agent whose commands do not pass through Ringo runs as in `Auto`.
+    Full,
 }
 
 impl Mode {
+    /// The modes Shift-Tab cycles and a saved setting may name. Not `Full`: it is typed each time (`/mode full`), so
+    /// neither a key press nor an earlier shell can turn it on.
     pub const ALL: [Mode; 3] = [Mode::Ask, Mode::Auto, Mode::Read];
 
     pub fn name(self) -> &'static str {
@@ -484,16 +496,25 @@ impl Mode {
             Mode::Ask => "ask",
             Mode::Auto => "auto",
             Mode::Read => "read",
+            Mode::Full => "full",
         }
+    }
+
+    /// Whether agents act on their own, inside a sandbox or a safety review of their own where they have one.
+    pub fn acts(self) -> bool {
+        matches!(self, Mode::Auto | Mode::Full)
     }
 
     pub fn from_name(name: &str) -> Option<Mode> {
         Mode::ALL.into_iter().find(|m| m.name() == name)
     }
 
-    /// The next mode in Shift-Tab's cycle: ask, auto, read.
+    /// The next mode in Shift-Tab's cycle: ask, auto, read. From full, back to ask.
     pub fn next(self) -> Mode {
-        Mode::ALL[(Mode::ALL.iter().position(|m| *m == self).unwrap_or(0) + 1) % Mode::ALL.len()]
+        match Mode::ALL.iter().position(|m| *m == self) {
+            Some(at) => Mode::ALL[(at + 1) % Mode::ALL.len()],
+            None => Mode::Ask,
+        }
     }
 }
 
@@ -584,17 +605,35 @@ pub const ALWAYS_ASK: [&str; 16] = [
 /// `ALWAYS_ASK` with the owner's own `ask` rules from `permissions.json` in Ringo's state folder.
 pub(crate) fn ask_rules(root: &Path) -> Vec<String> {
     let mut rules: Vec<String> = ALWAYS_ASK.iter().map(|r| r.to_string()).collect();
-    let own = fs::read_to_string(root.join("permissions.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-    let own = own.iter().filter_map(|v| v.get("ask")?.as_array()).flatten();
-    let own: Vec<String> = own
-        .filter_map(|r| r.as_str())
-        .map(str::to_string)
+    let own: Vec<String> = own_rules(root, "ask")
+        .into_iter()
         .filter(|r| !rules.contains(r))
         .collect();
     rules.extend(own);
     rules
+}
+
+/// What the owner lets agents do in strict mode without being asked, the `allow` rules of the same file: commands,
+/// which then run outside Ringo's sandbox (`Bash(docker compose:*)`), and files outside the project
+/// (`Read(~/specs/**)`, `Edit(~/notes/**)`).
+pub(crate) fn free_rules(root: &Path) -> Vec<String> {
+    let home = workbench::sight::home().unwrap_or_default();
+    let rules = own_rules(root, "allow").into_iter();
+    rules
+        .filter(|r| ["Bash(", "Read(", "Edit("].iter().any(|tool| r.starts_with(tool)))
+        .map(|r| match r.split_once("(~/") {
+            Some((tool @ ("Read" | "Edit"), rest)) => format!("{tool}({}/{rest}", home.display()),
+            _ => r,
+        })
+        .collect()
+}
+
+fn own_rules(root: &Path, key: &str) -> Vec<String> {
+    let own = fs::read_to_string(root.join("permissions.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let rules = own.iter().filter_map(|v| v.get(key)?.as_array()).flatten();
+    rules.filter_map(|r| r.as_str()).map(str::to_string).collect()
 }
 
 /// Whether this Claude Code takes `--system-prompt-snapshot` (2.1.257 on), cached for real binaries (>4 KiB)
@@ -750,6 +789,14 @@ pub const OUT_OF_TURN_TOOLS: [&str; 15] = [
 const CODEX_IN_RINGO: &str = "Ringo launched this conversation, so do not read Ringo's guides or run Ringo inside it, \
     even where other instructions say to; do the task directly and check it as you normally would.";
 
+/// What let an action go ahead without the owner being asked: a rule they allowed for this session, or full access.
+const ALLOWED: &str = "allowed (this session)";
+const FULL_ACCESS: &str = "allowed (full access)";
+
+/// Full access is Ringo's own tool's: without it an agent would need its own shell unlocked, out of Ringo's hands.
+pub const FULL_NEEDS_STRICT: &str = "full mode gives commands to Ringo's own tool, so that tool has to be the only one: \
+    start Ringo with RINGO_NATIVE_TOOLS=strict, then /mode full";
+
 /// Where a shell command could start (the line's start, after whitespace or `;&|()`$`).
 fn command_boundary(c: Option<char>) -> bool {
     c.is_none_or(|c| c.is_whitespace() || ";&|()`$".contains(c))
@@ -836,7 +883,8 @@ pub fn rule_covers(rule: &str, p: &Permission) -> bool {
         if field.is_empty() {
             return false;
         }
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        let home = home.map(PathBuf::from).unwrap_or_default();
         let dir = dir
             .strip_prefix("~/")
             .map_or_else(|| PathBuf::from(dir), |rest| home.join(rest));
@@ -849,6 +897,22 @@ pub fn rule_covers(rule: &str, p: &Permission) -> bool {
 /// `Session::always_asks` decides it: a command named by its path (`/usr/bin/sudo`) counts as its name, and any push
 /// that can overwrite or delete what is on the remote asks however it is spelled.
 pub fn always_asks(rules: &[String], p: &Permission) -> bool {
+    if p.tool == parse::WORK {
+        // Ringo's own tool: the commands in the script, and the files outside its folder. Those inside it checks.
+        use workbench::gate::{as_bash, file};
+        let change = |path: &String| ["Edit", "Write"].iter().any(|t| always_asks(rules, &file(t, path)));
+        return p
+            .wants
+            .commands
+            .iter()
+            .any(|c| always_asks(rules, &as_bash(&c.command)))
+            || p.wants
+                .typing
+                .iter()
+                .any(|t| t.typed.text().lines().any(|l| always_asks(rules, &as_bash(l))))
+            || p.wants.reads.iter().any(|path| always_asks(rules, &file("Read", path)))
+            || p.wants.writes.iter().any(change);
+    }
     let bare = (p.tool == "Bash")
         .then(|| p.input.get("command").and_then(|c| c.as_str()))
         .flatten()
@@ -867,6 +931,18 @@ pub fn always_asks(rules: &[String], p: &Permission) -> bool {
                 .get("command")
                 .and_then(|c| c.as_str())
                 .is_some_and(rewrites_remote))
+}
+
+/// What a turn of Ringo's own tool was last let do.
+#[derive(Clone, Debug)]
+struct Leave {
+    /// Where the tool reads it, before each edit and command.
+    file: PathBuf,
+    /// The turn was started to edit.
+    edit: bool,
+    /// Its commands run in Ringo's own sandbox.
+    boxed: bool,
+    access: workbench::cage::Access,
 }
 
 /// Whether a task names a service only the owner's connectors reach. An identifier (`email_parser`) is one word.
@@ -963,6 +1039,8 @@ pub struct Job {
     pub after: Option<String>,
     pub changed: Vec<String>,
     pub undone: bool,
+    /// The places outside the project that the turn was let into; at its end, those it changed (`outside`).
+    elsewhere: outside::Places,
     /// What the agent waits for the owner to allow, oldest first.
     pub asks: VecDeque<Permission>,
     /// A turn in this folder: None in the conversation all agents share; Some(its agent) when it ran in /separate,
@@ -1005,8 +1083,16 @@ pub struct Job {
     pub can_ask: bool,
     peer_task: Option<String>,
     launch_mode: Mode,
+    /// Every call to Ringo's own tool in this turn is put to Ringo first (`Session::may`).
+    judged: bool,
+    /// Its commands run in Ringo's sandbox.
+    leave: Option<Leave>,
     queued_transfer: bool,
     pub handoff_from: Option<usize>,
+    /// It helps the turn that `asked_by` names, in that one's folder and on a conversation of its own.
+    pub helper: Option<Helper>,
+    /// Where this turn's tool leaves tasks for helpers.
+    tasks: Option<PathBuf>,
     pub asked: usize,
     /// A turn another agent asked for in the middle of its own: that turn's job, and the file its answer goes in.
     pub asked_by: Option<(usize, PathBuf)>,
@@ -1145,10 +1231,13 @@ impl Job {
     }
 
     fn push(&mut self, said: Said) {
+        let quiet = self.helper.is_some(); // its work is in its log; the conversation has a line for its start and end
         let (Said::Reply(text) | Said::Thought(text) | Said::Step(text) | Said::Line(text) | Said::Looked(_, text)) =
             &said
         else {
-            self.fresh.push(said); // a piece of the reply: the log takes the whole reply when it comes
+            if !quiet {
+                self.fresh.push(said); // a piece of the reply: the log takes the whole reply when it comes
+            }
             return;
         };
         if let Said::Step(step) = &said {
@@ -1160,7 +1249,9 @@ impl Job {
             }
             self.log.push_back(l.to_string());
         }
-        self.fresh.push(said);
+        if !quiet {
+            self.fresh.push(said);
+        }
     }
 
     /// Non-blocking mid-turn efficiency watchdog: flags repetitive read/status polling loops at high context
@@ -1432,6 +1523,10 @@ pub struct Session {
     awake_note: Option<String>,
     /// Rules that wait for the owner in every mode: ALWAYS_ASK and the owner's own.
     pub always_ask: Vec<String>,
+    /// What goes ahead unasked in strict mode by the owner's own rules (`free_rules`).
+    pub free_rules: Vec<String>,
+    /// Files and folders the owner named in their messages, which agents may read then though they are private.
+    named: BTreeSet<PathBuf>,
     /// Rules the owner allowed for this session: answered at once, and given to every later Claude turn.
     pub allowed: BTreeSet<String>,
     /// Plain lines the ask call answered with `ROUTE: <route>` (a task, not a question): (ask job, route), for the
@@ -1482,6 +1577,13 @@ pub struct Session {
     /// Opt-in (`RINGO_NATIVE_TOOLS=1`): Claude, Codex and the local worker get Ringo's own file tool (`workbench`).
     /// Off, every agent is started and told exactly as without it.
     pub native_tools: bool,
+    /// `RINGO_NATIVE_TOOLS=strict`: and nothing else for files and commands. Claude is started without its built-in
+    /// tools and Codex without its shell and with a sandbox its own edits cannot leave a mark in.
+    pub native_strict: bool,
+    /// Commands agents left running (`background`), as last looked at, and what is to be said of those that ended.
+    background: Vec<Behind>,
+    background_at: Option<Instant>,
+    background_news: Vec<String>,
 }
 
 /// `RINGO_PROMPT_MAX_BYTES`: unset or empty is no ceiling; a positive whole number of bytes is the ceiling; anything
@@ -1943,25 +2045,54 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
 /// so an agent cannot start another shell; bounded reviews/designs remain available.
 fn agent_env(cmd: &mut Command) {
     for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.ends_with("API_KEY")
-            || k.ends_with("AUTH_TOKEN")
-            || [
-                "OPENAI_BASE_URL",
-                "OPENAI_API_BASE",
-                "OPENAI_ACCESS_TOKEN",
-                "ANTHROPIC_BASE_URL",
-                "OPENAI_IDENTITY_TOKEN_FILE",
-                "OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID",
-                "CLAUDE_CODE_USE_BEDROCK",
-                "CLAUDE_CODE_USE_VERTEX",
-            ]
-            .contains(&k.as_ref())
-        {
+        if withheld(&key.to_string_lossy()) {
             cmd.env_remove(&key);
         }
     }
     cmd.env("RINGO_CHILD", "1");
+}
+
+/// Whether a variable is kept from every agent (`agent_env`).
+fn withheld(name: &str) -> bool {
+    name.ends_with("API_KEY")
+        || name.ends_with("AUTH_TOKEN")
+        || [
+            "OPENAI_BASE_URL",
+            "OPENAI_API_BASE",
+            "OPENAI_ACCESS_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "OPENAI_IDENTITY_TOKEN_FILE",
+            "OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+        ]
+        .contains(&name)
+}
+
+/// The variables a command of Ringo's tool gets under Codex, which gives an MCP server only a dozen of its own unless
+/// they are named: without them a command had no SSH agent, no toolchain settings and no RINGO_CHILD. Outside full
+/// access, not those that look like secrets, by their name or because they hold an address with a password in it.
+fn command_env(vars: impl Iterator<Item = (String, String)>, full: bool) -> Vec<String> {
+    let mut out: Vec<String> = vars
+        .filter(|(name, value)| !withheld(name) && (full || !looks_secret(name, value)))
+        .map(|(name, _)| name)
+        .collect();
+    out.push("RINGO_CHILD".into());
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether a variable looks like a secret, by its name or because it holds an address with a password in it.
+pub(crate) fn looks_secret(name: &str, value: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    ["KEY", "SECRET", "TOKEN", "PASS", "_PWD", "CREDENTIAL"]
+        .iter()
+        .any(|s| name.contains(s))
+        || value
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split('/').next()?.rsplit_once('@'))
+            .is_some_and(|(user, _)| user.contains(':'))
 }
 
 /// Stops a job's whole process group: on Unix, TERM then KILL after a grace period. A Ringo pipeline gets INT first:
@@ -2076,7 +2207,7 @@ impl Session {
                 .map_err(|e| format!("{}: {e}", ignore.display()))?;
         }
         // create_dir claims a name atomically, so two sessions never share a folder
-        let dir = (0..100)
+        let dir = (0..1000)
             .map(|n| parent.join(format!("{stamp}-{}-{n}", std::process::id())))
             .find(|d| fs::create_dir(d).is_ok())
             .ok_or(format!("cannot create a session folder in {}", parent.display()))?;
@@ -2172,6 +2303,8 @@ impl Session {
             codex_limits: None,
             awake_note: None,
             always_ask,
+            free_rules: free_rules(root),
+            named: BTreeSet::new(),
             allowed: BTreeSet::new(),
             routed: VecDeque::new(),
             owner_words: None,
@@ -2191,7 +2324,11 @@ impl Session {
             task_validators: HashMap::new(),
             gateway_orchestrator: gateway::orchestrator::enabled(),
             tools_mcp: env_flag("RINGO_TOOLS_MCP"),
-            native_tools: env_flag("RINGO_NATIVE_TOOLS"),
+            native_tools: env_flag("RINGO_NATIVE_TOOLS") || native_strict(),
+            native_strict: native_strict(),
+            background: Vec::new(),
+            background_at: None,
+            background_news: Vec::new(),
         })
     }
 
@@ -3181,7 +3318,7 @@ impl Session {
                                       and briefly. Look at the files if it helps; change nothing.",
                         asker.name()
                     );
-                    let started = self.launch_peer(target, &prompt, Mode::Read, false, None);
+                    let started = self.launch_peer(target, &prompt, Mode::Read, false, By::Owner);
                     started.map_err(|e| format!("{name} could not be asked: {e}"))
                 });
                 match started {
@@ -3235,10 +3372,6 @@ impl Session {
     /// run from the folder's top (a patch applied from below it would skip the files outside it).
     fn folder(&self) -> Command {
         self.snapshot_store.git_command()
-    }
-
-    fn folder_git(&self, args: &[&str]) -> Result<String, String> {
-        self.snapshot_store.run_git(args)
     }
 
     /// Whether the owner's own Codex instructions (the first of AGENTS.override.md and AGENTS.md with any text in it)
@@ -3321,62 +3454,75 @@ impl Session {
     /// /undo goes one turn further back). Any of them edited since that turn, anywhere in it, makes it refuse,
     /// leaving everything as is.
     pub fn undo(&mut self) -> Result<String, String> {
-        if let Some(why) = &self.no_undo {
+        let job = self.jobs.iter().rev().find(|j| j.can_be_undone());
+        if let (None, Some(why)) = (job, &self.no_undo) {
             return Err(format!("/undo is off here: {why}"));
         }
         self.idle("/undo")?;
-        let job = self
-            .jobs
-            .iter()
-            .rev()
-            .find(|j| !j.running() && !j.undone && j.after.is_some() && !j.changed.is_empty())
-            .ok_or("nothing to undo: no agent turn has changed files here yet")?;
-        let (id, before, after) = (
-            job.id,
-            job.before.clone().unwrap_or_default(),
-            job.after.clone().unwrap_or_default(),
-        );
-        let (file, index, changed) = (job.dir.join("undo.patch"), job.dir.join("index"), job.changed.clone());
-        // git apply alone would also take back a turn's lines in a file edited elsewhere since: compare first
-        let now = self.snapshot(&index)?;
-        let mut args = vec![
-            "diff",
-            "--no-renames",
-            "--name-only",
-            after.as_str(),
-            now.as_str(),
-            "--",
-        ];
-        args.extend(changed.iter().map(String::as_str));
-        let edited = self.folder_git(&args)?;
-        if !edited.is_empty() {
-            return Err(format!(
-                "{} changed after #{id}, so nothing was undone",
-                edited.lines().collect::<Vec<_>>().join(", ")
-            ));
+        let job = job.ok_or("nothing to undo: no agent turn has changed files here yet")?;
+        let id = job.id;
+        let (patch, index) = (job.dir.join("undo.patch"), job.dir.join("index"));
+        let here = match (&job.before, &job.after) {
+            (Some(before), Some(after)) if !job.changed.is_empty() => Some(outside::Change {
+                store: self.snapshot_store.as_ref(),
+                index: &index,
+                patch: &patch,
+                before,
+                after,
+                changed: &job.changed,
+            }),
+            _ => None,
+        };
+        // everything is looked at before anything is put back: all of it goes, or none
+        here.as_ref().map_or(Ok(()), |c| c.check(id))?;
+        let patches: Vec<PathBuf> = (0..job.elsewhere.kept().len())
+            .map(|n| job.dir.join(format!("undo-{n}.patch")))
+            .collect();
+        for (place, patch) in job.elsewhere.kept().iter().zip(&patches) {
+            place.check(id, patch)?;
         }
-        let mut args = vec!["diff", "--binary", after.as_str(), before.as_str(), "--"];
-        args.extend(changed.iter().map(String::as_str)); // its own files only (see `end_with`)
-        fs::write(&file, run_git(self.folder(), &args)?).map_err(|e| e.to_string())?;
-        let file = file.to_string_lossy().into_owned();
-        self.folder_git(&["apply", "--check", &file])
-            .map_err(|e| format!("#{id}'s files no longer match it, so nothing was undone ({e})"))?;
-        self.folder_git(&["apply", &file])?;
-        let job = &mut self.jobs[id - 1];
-        job.undone = true;
-        Ok(format!("undid #{id}: {} back as before", job.changed.join(", ")))
+        here.as_ref().map_or(Ok(()), |c| c.take_back())?;
+        let failed: Vec<String> = job
+            .elsewhere
+            .kept()
+            .iter()
+            .zip(&patches)
+            .filter_map(|(p, f)| p.take_back(f).err())
+            .collect();
+        let away = job.outside();
+        let mut said = Vec::new();
+        if here.is_some() {
+            said.push(format!("{} back as before", job.changed.join(", ")));
+        }
+        if !away.is_empty() && failed.is_empty() {
+            said.push(format!("outside the project, {} back as before", away.join(", ")));
+        }
+        self.jobs[id - 1].undone = true;
+        match failed.is_empty() {
+            true => Ok(format!("undid #{id}: {}", said.join("; "))),
+            // what was put back stays so: a second try would find it changed
+            false => Err(format!(
+                "undid #{id} only in part: {}not put back: {}",
+                said.iter().map(|s| format!("{s}; ")).collect::<String>(),
+                failed.join("; ")
+            )),
+        }
     }
 
     fn new_job(&mut self, kind: Kind, title: &str) -> Result<usize, String> {
-        if let Some(why) = &self.hold {
-            return Err(format!("{why}; try again when it finishes"));
-        }
-        if self.running() >= self.max_jobs {
+        if self.taken() >= self.max_jobs {
             return Err(format!(
                 "{} jobs are running (limit {}); wait for one or /kill it",
-                self.running(),
+                self.taken(),
                 self.max_jobs
             ));
+        }
+        self.add_job(kind, title)
+    }
+
+    fn add_job(&mut self, kind: Kind, title: &str) -> Result<usize, String> {
+        if let Some(why) = &self.hold {
+            return Err(format!("{why}; try again when it finishes"));
         }
         let id = self.jobs.len() + 1;
         let dir = self.dir.join("jobs").join(id.to_string());
@@ -3417,6 +3563,7 @@ impl Session {
             after: None,
             changed: Vec::new(),
             undone: false,
+            elsewhere: Default::default(),
             asks: VecDeque::new(),
             lane: None,
             steps: Vec::new(),
@@ -3434,8 +3581,12 @@ impl Session {
             can_ask: false,
             peer_task: self.selected_task.clone(),
             launch_mode: self.mode,
+            judged: false,
+            leave: None,
             queued_transfer: false,
             handoff_from: None,
+            helper: None,
+            tasks: None,
             asked: 0,
             asked_by: None,
             counted: false,
@@ -3494,7 +3645,7 @@ impl Session {
         prompt: &str,
         model: Option<&str>,
     ) -> Result<usize, String> {
-        self.launch_turn(agent, write, prompt, model, None)
+        self.launch_turn(agent, write, prompt, model, By::Owner)
     }
 
     fn launch_turn(
@@ -3503,8 +3654,10 @@ impl Session {
         write: bool,
         prompt: &str,
         model: Option<&str>,
-        handoff_from: Option<usize>,
+        by: By,
     ) -> Result<usize, String> {
+        // `write` is a conversation of its own, and for a helper no more than that: it works where its asker does
+        let copy = write && !matches!(by, By::Helper(_));
         // the owner's words are this launch's alone: one refused below never hands them to a later launch
         let owner_words = self.owner_words.take();
         let owner_typed = owner_words.as_deref() == Some(prompt);
@@ -3513,7 +3666,7 @@ impl Session {
         {
             return Err(problem);
         }
-        if write && !self.git {
+        if copy && !self.git {
             return Err(format!(
                 "@{}! edits in a private git worktree, so it needs a git project: start ringo inside one \
                                 (or run git init here). @{} without ! works in any folder",
@@ -3547,10 +3700,13 @@ impl Session {
         if !spec.read && !write {
             return Err(format!("{name} works only in its own copy of the folder: use @{name}!"));
         }
-        if write && self.mode == Mode::Read {
+        if copy && self.mode == Mode::Read {
             return Err(format!(
                 "read mode: agents do not edit. /mode ask (or Shift-Tab) lets @{name}! edit its own copy"
             ));
+        }
+        if self.mode == Mode::Full && !self.native_strict {
+            return Err(FULL_NEEDS_STRICT.into());
         }
         if !write && let Some(busy) = self.busy_for(agent) {
             return Err(format!(
@@ -3558,7 +3714,7 @@ impl Session {
             ));
         }
         // A turn in the owner's folder edits it, unless in read mode; a write turn edits its own copy.
-        let edits = write || self.mode != Mode::Read;
+        let edits = copy || self.mode != Mode::Read;
         // a specialist of the owner's: what makes it one, or no turn at all
         let (own, own_model, own_tools) = match own_file(spec)? {
             Some(file) => (Some(file.text), file.model, file.tools),
@@ -3578,8 +3734,32 @@ impl Session {
             }
             self.thread_models.insert(agent, effective_model);
         }
-        let id = self.new_job(Kind::Agent { agent, write }, prompt)?;
-        self.jobs[id - 1].handoff_from = handoff_from;
+        let kind = Kind::Agent { agent, write };
+        let (owners, mut going_on) = (matches!(by, By::Owner), None);
+        if owners && self.native_strict {
+            let words = owner_words.as_deref().unwrap_or(prompt);
+            self.named.extend(workbench::sight::named_in(words));
+        }
+        let id = match by {
+            By::Owner => self.new_job(kind, prompt)?,
+            By::Handoff(from) => {
+                let id = self.new_job(kind, prompt)?;
+                self.jobs[id - 1].handoff_from = Some(from);
+                id
+            }
+            By::Helper(wanted) => {
+                let id = self.add_job(kind, prompt)?;
+                if let Some(before) = wanted.after.map(|b| &self.jobs[b - 1]) {
+                    let so_far = before.so_far;
+                    going_on = before.task_thread.clone();
+                    self.jobs[id - 1].so_far = so_far;
+                }
+                let job = &mut self.jobs[id - 1];
+                job.helper = Some(Helper::new(wanted.after));
+                job.asked_by = Some((wanted.asker, wanted.answer));
+                id
+            }
+        };
         let dir = self.jobs[id - 1].dir.clone();
         if let Err(e) = fs::write(dir.join("prompt.txt"), prompt) {
             self.record_diagnostic(
@@ -3594,7 +3774,7 @@ impl Session {
             self.end(id, Status::Failed(e.clone()));
             return Err(e);
         }
-        let cwd = if write {
+        let cwd = if copy {
             // The copy starts from the folder as it is now, uncommitted changes included, so its change applies
             // back onto it.
             let wt = dir.join("wt");
@@ -3628,7 +3808,8 @@ impl Session {
             job.push_log(format!("its own copy of this folder as it is now (/show {id}: where)"));
             wt
         } else {
-            if edits && self.undoable() {
+            // a helper's edits are among those of the turn it helps
+            if edits && !write && self.undoable() {
                 // Kept for /undo; a turn whose before cannot be taken still runs, without an undo. Taken anew even
                 // right behind another turn: an /undo or an edit of yours in between belongs to neither.
                 match self.snapshot(&dir.join("index")) {
@@ -3636,14 +3817,18 @@ impl Session {
                     Err(e) => self.jobs[id - 1].push_log(format!("no /undo for this turn: {e}")),
                 }
             }
-            self.repo.clone()
+            self.copy_of(id).unwrap_or_else(|| self.repo.clone())
         };
-        let mut resume = if write { None } else { self.threads.get(&agent).cloned() };
+        let mut resume = if write {
+            going_on
+        } else {
+            self.threads.get(&agent).cloned()
+        };
         let mut sent = prompt.to_string();
         // put back if the turn never starts: what the handoff took as heard, and the turns before a restart it took as told
         let (heard, untold) = (self.heard.get(&agent).cloned(), self.told.get(&agent).cloned());
         // A peer brief must not activate account connectors via keywords.
-        let connectors = handoff_from.is_none()
+        let connectors = owners
             && prompt.trim() != "/compact"
             && (self.wants_connectors(prompt)
                 || (!write && self.paused_connectors.is_empty() && self.reached(agent, id)));
@@ -3684,7 +3869,8 @@ impl Session {
                 ));
             }
         }
-        let selected = if prompt.trim() != "/compact" {
+        // a helper has its task from the turn it helps, not from the task list
+        let selected = if prompt.trim() != "/compact" && (copy || !write) {
             match self.selected_task() {
                 Ok(task) => task,
                 Err(why) => {
@@ -4605,7 +4791,17 @@ impl Session {
     fn end_with(&mut self, id: usize, status: Status, reply: String) {
         // A turn another agent asked for: what it said is that agent's answer. A turn that ends takes the turns it
         // asked for with it: no one is waiting for them.
-        if let Some((_, answer)) = self.jobs[id - 1].asked_by.clone() {
+        self.helper_ended(id, &status);
+        if let Some(tasks) = self.jobs[id - 1].tasks.take() {
+            self.drop_tasks(&tasks);
+        }
+        if let Kind::Agent { agent, write: true } = self.jobs[id - 1].kind {
+            self.end_behind(&self.tool_state(id, agent, true));
+        }
+        if let Some((asker, answer)) = self.jobs[id - 1].asked_by.clone()
+            && self.jobs[id - 1].helper.as_ref().is_none_or(Helper::wanted)
+        {
+            let helper = self.jobs[id - 1].helper.is_some();
             let who = match self.jobs[id - 1].kind {
                 Kind::Agent { agent, .. } => agent.name(),
                 _ => "it",
@@ -4614,6 +4810,12 @@ impl Session {
                 Status::Done if !reply.trim().is_empty() => answer_ask(&answer, true, reply.trim()),
                 Status::Done => answer_ask(&answer, false, &format!("{who} gave no answer")),
                 Status::Failed(why) => answer_ask(&answer, false, &format!("{who} could not answer: {why}")),
+                _ if helper && self.jobs[asker - 1].running() => answer_ask(&answer, false, "the owner stopped it"),
+                _ if helper => answer_ask(
+                    &answer,
+                    false,
+                    "it was stopped, because the turn that asked for it ended",
+                ),
                 _ => answer_ask(&answer, false, &format!("{who} was stopped before it answered")),
             }
         }
@@ -4623,9 +4825,10 @@ impl Session {
             .filter(|j| j.running() && j.asked_by.as_ref().is_some_and(|(by, _)| *by == id))
             .map(|j| j.id)
             .collect();
-        for asked in left {
-            let _ = self.kill(asked);
+        for asked in &left {
+            let _ = self.kill(*asked);
         }
+        self.wait_for_helpers(&left);
         let base = match self.jobs[id - 1].kind {
             Kind::Agent { agent, .. } => self.base_median(agent),
             _ => None,
@@ -4926,30 +5129,7 @@ impl Session {
         if let Some(before) = self.jobs[id - 1].before.clone()
             && let Ok(after) = self.snapshot_with_reuse(&self.jobs[id - 1].dir.join("index"), true)
         {
-            let mut changed: Vec<String> = if before == after {
-                Vec::new()
-            } else {
-                run_git(
-                    self.folder(),
-                    &[
-                        "-c",
-                        "core.quotepath=false",
-                        "diff",
-                        "--no-renames",
-                        "--name-only",
-                        "-z",
-                        &before,
-                        &after,
-                    ],
-                )
-                .map(|raw| {
-                    raw.split(|&b| b == 0)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| String::from_utf8_lossy(s).into_owned())
-                        .collect()
-                })
-                .unwrap_or_default()
-            };
+            let mut changed = outside::differing(self.snapshot_store.as_ref(), &before, &after);
             // Another agent's turn here at the same time (/separate) is in this diff too: the turn keeps only the
             // files it said it edited and the other did not, so /undo never takes back the other's work. A command
             // the other ran may have written any file without saying so: then the turn keeps none.
@@ -5004,6 +5184,7 @@ impl Session {
                 job.push_log(note);
             }
         }
+        self.close_outside(id);
         self.record_turn_trace(id);
     }
 
@@ -5741,6 +5922,7 @@ impl Session {
             self.awake.as_ref().and_then(|a| a.next_expiry()),
             self.warm.next_idle_expiry(),
             self.next_transfer_deadline(),
+            self.next_look_behind(),
         ]
         .into_iter()
         .flatten()
@@ -5779,9 +5961,11 @@ impl Session {
     }
 
     pub fn pump(&mut self) -> bool {
-        let mut changed = self.take_asks();
+        let mut changed = self.take_asks() | self.take_tasks();
         self.keep_awake();
+        self.mark_access();
         self.reap_idle_warm();
+        changed |= self.look_behind();
         while let Ok(event) = self.rx.try_recv() {
             changed = true;
             match event {
@@ -5819,12 +6003,39 @@ impl Session {
                     }
                 }
                 Event::Note(id, Note::Permission(p)) => {
-                    if self.allowed.contains(&p.rule) && !self.always_asks(&p) {
-                        self.answer(id, &p, true, "allowed (this session)");
+                    let root = self.copy_of(id).unwrap_or_else(|| self.repo.clone());
+                    let job = &self.jobs[id - 1];
+                    let codex = matches!(job.kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Codex);
+                    let mut p = p;
+                    if p.tool == parse::WORK {
+                        let root = workbench::tree::canonical(&root).unwrap_or(root);
+                        let state = self.jobs[id - 1].leave.is_some().then(|| self.state_of(id)).flatten();
+                        p = parse::work_permission(p.id, &p.input, &root, state.as_deref());
+                    }
+                    if codex && !job.judged {
+                        // no other turn is started so that Codex may ask, and it was refused before too
+                        self.answer(
+                            id,
+                            &p,
+                            false,
+                            "refused (this turn was not started so that Codex may ask)",
+                        );
+                    } else if self.native_strict && p.tool == parse::WORK && p.wants.is_empty() {
+                        // looking, and edits the tool holds to the workspace: nothing to ask, and its steps are logged
+                        self.send_answer(id, &p, true);
+                    } else if let Some(said) = self.may(id, &p) {
+                        match said {
+                            "" => self.send_answer(id, &p, true), // its steps are logged too
+                            said => self.answer_by(id, &p, said),
+                        }
                     } else {
                         // The whole request in the job's log too, where a long one can be read before answering.
-                        self.jobs[id - 1].push_log(format!("asks before it acts: {}", p.what));
-                        self.jobs[id - 1].asks.push_back(p);
+                        let job = &mut self.jobs[id - 1];
+                        job.push_log(format!("asks before it acts: {}", p.what));
+                        if p.tool == parse::WORK {
+                            job.activity = p.waits_for();
+                        }
+                        job.asks.push_back(p);
                     }
                 }
                 Event::Note(id, Note::Unserved(request)) => {
@@ -5848,6 +6059,9 @@ impl Session {
                     let acted = note_acknowledges_delivery(&note);
                     let mut used = false;
                     let compacted = matches!(note, Note::Compacted);
+                    let copy = self.copy_of(id);
+                    // what a helper does to files is a part of the turn it helps
+                    let mut helped = None;
                     let job = &mut self.jobs[id - 1];
                     let so_far = matches!(note, Note::TokensSoFar(_));
                     match note {
@@ -5942,8 +6156,13 @@ impl Session {
                                     }
                                 }
                                 // a job with a conversation of its own (a write job) can still report its total
-                                // more than once: a line the owner sent while it worked ends in a result of its own
-                                _ if so_far => {
+                                // more than once: a line the owner sent while it worked ends in a result of its own. A
+                                // helper that is asked more goes on with a conversation that has a total already
+                                Kind::Agent { agent, .. }
+                                    if so_far
+                                        || job.helper.is_some()
+                                            && matches!(agent.spec().adapter, Adapter::Codex | Adapter::Agy) =>
+                                {
                                     let before = job.so_far;
                                     if t.total() >= before.total() {
                                         job.so_far = t;
@@ -6031,16 +6250,18 @@ impl Session {
                         Note::Call => job.calls += 1,
                         Note::CallInput(n) => job.call_inputs.push(n),
                         Note::Touched(path) => {
-                            let cwd = job.worktree.clone().unwrap_or_else(|| self.repo.clone());
+                            let cwd = copy.clone().unwrap_or_else(|| self.repo.clone());
                             let path = Path::new(&path);
                             let rel = path
                                 .strip_prefix(&cwd)
                                 .or_else(|_| path.strip_prefix(cwd.canonicalize().unwrap_or_default()))
                                 .unwrap_or(path);
-                            job.touched.insert(rel.to_string_lossy().into_owned());
+                            let rel = rel.to_string_lossy().into_owned();
+                            job.touched.insert(rel.clone());
+                            helped = Some(Some(rel));
                         }
                         Note::Read(path) => {
-                            let cwd = job.worktree.clone().unwrap_or_else(|| self.repo.clone());
+                            let cwd = copy.clone().unwrap_or_else(|| self.repo.clone());
                             let path = Path::new(&path);
                             // The agents' own session files and Ringo's state say nothing of the work (/tmp stays).
                             let at = resolved(&cwd.join(path));
@@ -6052,7 +6273,7 @@ impl Session {
                             .any(|dir| at.starts_with(resolved(dir)));
                             // Write jobs keep their project worktree under the state root.
                             let ringo_state = at.starts_with(resolved(&self.root))
-                                && !job.worktree.as_ref().is_some_and(|wt| at.starts_with(resolved(wt)));
+                                && !copy.as_ref().is_some_and(|wt| at.starts_with(resolved(wt)));
                             if !provider_state && !ringo_state {
                                 let rel = path
                                     .strip_prefix(&cwd)
@@ -6067,7 +6288,10 @@ impl Session {
                                 }
                             }
                         }
-                        Note::Ran => job.ran = true,
+                        Note::Ran => {
+                            job.ran = true;
+                            helped = Some(None);
+                        }
                         Note::Connector => job.reached = true,
                         Note::Turn { thread, turn } => job.codex_turn = Some((thread, turn)),
                         Note::Refused(n) => {
@@ -6116,7 +6340,17 @@ impl Session {
                         Note::CostUsd(usd) => job.cost_usd = Some(job.cost_usd.unwrap_or(0.0) + usd),
                         Note::Permission(_) | Note::Unserved(_) => {} // handled above
                     }
+                    if let Some(touched) = helped
+                        && self.jobs[id - 1].helper.is_some()
+                        && let Some((asker, _)) = self.jobs[id - 1].asked_by
+                    {
+                        match touched {
+                            Some(path) => drop(self.jobs[asker - 1].touched.insert(path)),
+                            None => self.jobs[asker - 1].ran = true,
+                        }
+                    }
                     if (acted || used || compacted)
+                        && self.jobs[id - 1].helper.is_none()
                         && let Kind::Agent { agent, .. } = self.jobs[id - 1].kind
                         && let Some(report) = self.jobs[id - 1].assembly.clone()
                     {
@@ -6207,7 +6441,8 @@ impl Session {
             .and_then(|j| j.asks.pop_front())
             .ok_or(format!("#{id} is not waiting for an answer"))?;
         // An always-ask action is allowed one at a time: "this session" counts as once for it.
-        let decision = if decision == Decision::Session && self.always_asks(&p) {
+        // Nor is there a "this session" for a call no rule describes (`gate::rules`).
+        let decision = if decision == Decision::Session && (self.always_asks(&p) || p.rule.is_empty()) {
             Decision::Once
         } else {
             decision
@@ -6217,19 +6452,30 @@ impl Session {
             Decision::Session => "you allowed for this session",
             Decision::Deny => "you declined",
         };
-        self.answer(id, &p, decision != Decision::Deny, said);
         if decision == Decision::Session {
-            self.allowed.insert(p.rule.clone());
+            match p.tool == parse::WORK {
+                true => self.allowed.extend(p.wants.rules()),
+                false => {
+                    self.allowed.insert(p.rule.clone());
+                }
+            }
+            self.mark_access(); // before the answer, which the command follows at once
+        }
+        match decision {
+            Decision::Deny => self.answer(id, &p, false, said),
+            _ => self.answer_by(id, &p, said),
+        }
+        if decision == Decision::Session {
             for job in 1..=self.jobs.len() {
                 let same: Vec<Permission> = self.jobs[job - 1]
                     .asks
                     .iter()
-                    .filter(|q| q.rule == p.rule && !self.always_asks(q))
+                    .filter(|q| self.may(job, q).is_some())
                     .cloned()
                     .collect();
                 self.jobs[job - 1].asks.retain(|q| !same.contains(q));
                 for q in same {
-                    self.answer(job, &q, true, "allowed (this session)");
+                    self.answer_by(job, &q, ALLOWED);
                 }
             }
         }
@@ -6243,8 +6489,204 @@ impl Session {
         always_asks(&self.always_ask, p)
     }
 
-    /// Writes an answer to the agent, logs it in the job, and keeps it in the session's action log.
-    fn answer(&mut self, id: usize, p: &Permission, allow: bool, said: &str) {
+    /// Says yes to an action, and by whose word. The tool is left a note of a yes that is the owner's or a rule's of
+    /// theirs, before the answer that the call follows at once; without it the tool would refuse what is asked.
+    fn answer_by(&mut self, id: usize, p: &Permission, said: &str) {
+        self.keep_what_changes(id, p);
+        if p.tool == parse::WORK
+            && said != FULL_ACCESS
+            && self.jobs[id - 1].leave.is_some()
+            && let Some(state) = self.state_of(id)
+            && let Err(e) = workbench::gate::allow(&state, &workbench::gate::steps_of(&p.input))
+        {
+            self.record_diagnostic("strict-tools", format!("{}: {e}", state.display()));
+        }
+        self.answer(id, p, true, said);
+    }
+
+    /// Where the tool of an agent's turn keeps its state.
+    fn state_of(&self, id: usize) -> Option<PathBuf> {
+        match self.jobs[id - 1].kind {
+            Kind::Agent { agent, write } => Some(self.tool_state(id, agent, write)),
+            _ => None,
+        }
+    }
+
+    /// Whether the commands of job `id` go ahead as the mode is now: with full access, or in Ringo's sandbox. A switch
+    /// down reaches a running turn and a switch up does not. In ask mode Claude's commands wait for the owner; Codex's
+    /// run in a sandbox with no network, as its own do.
+    fn unasked(&self, id: usize) -> bool {
+        let job = &self.jobs[id - 1];
+        let claude = matches!(job.kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Claude);
+        match &job.leave {
+            Some(leave) if leave.boxed => {
+                leave.edit
+                    && match claude {
+                        true => self.mode.acts(),
+                        false => self.mode != Mode::Read,
+                    }
+            }
+            _ => (job.launch_mode, self.mode) == (Mode::Full, Mode::Full),
+        }
+    }
+
+    /// Whether an action of job `id`'s goes ahead without the owner, and by what: the rules allowed for this session,
+    /// full access, or the sandbox its commands run in, which needs no word (an empty one).
+    fn may(&self, id: usize, p: &Permission) -> Option<&'static str> {
+        let job = &self.jobs[id - 1];
+        if p.tool == parse::WORK && self.mode == Mode::Read && job.leave.is_some() {
+            // the tool holds it to looking from here on, whatever it says, and refuses a change. What an always-ask
+            // rule names is still put to the owner.
+            let mut looks = p.clone();
+            looks.wants.writes.clear();
+            return (!self.always_asks(&looks)).then_some("");
+        }
+        if self.always_asks(p) {
+            return None;
+        }
+        if p.tool != parse::WORK {
+            return self.allowed.contains(&p.rule).then_some(ALLOWED);
+        }
+        if !self.native_strict && p.wants.is_empty() {
+            return None;
+        }
+        use workbench::{cage, gate};
+        let boxed = job.leave.as_ref().is_some_and(|l| l.boxed);
+        if !boxed && self.unasked(id) {
+            return Some(FULL_ACCESS);
+        }
+        let held = boxed && self.unasked(id);
+        let rules = self.rules();
+        let private = held && self.are_private(id, &p.wants.reads);
+        // into a program that may do no more than the turn may now
+        let now = self.access(id);
+        let caged = |t: &gate::Typing| held && t.held.as_ref().is_some_and(|h| h.is_within(&now));
+        let by_cage = held
+            && !private
+            && p.wants.commands.iter().all(|c| !c.free)
+            && p.wants.typing.iter().all(caged)
+            && p.wants.writes.iter().all(|w| cage::is_temporary(Path::new(w)));
+        if by_cage {
+            return Some("");
+        }
+        let runs = |c: &gate::Asked| held && !c.free || gate::goes_ahead(&c.command, &rules);
+        let writes = |w: &String| held && cage::is_temporary(Path::new(w)) || gate::reaches(&rules, "Edit", w);
+        let types = |t: &gate::Typing| caged(t) || t.rule().is_some_and(|rule| rules.contains(&rule));
+        let all = p.wants.commands.iter().all(runs)
+            && p.wants.typing.iter().all(types)
+            && (held && !private || p.wants.reads.iter().all(|r| gate::reaches(&rules, "Read", r)))
+            && p.wants.writes.iter().all(writes);
+        all.then_some(ALLOWED)
+    }
+
+    /// The rules that let something go ahead: the owner's own, and those allowed for this session.
+    fn rules(&self) -> Vec<String> {
+        self.free_rules.iter().chain(&self.allowed).cloned().collect()
+    }
+
+    /// Whether any of these paths is the owner's own business (`workbench::sight`), and not opened to job `id`.
+    fn are_private(&self, id: usize, paths: &[String]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        use workbench::tree::{canonical, real};
+        let root = self.copy_of(id).unwrap_or_else(|| self.repo.clone());
+        let sight = workbench::cage::seen(&canonical(&root).unwrap_or(root), &self.access(id));
+        let open = |path: &String| sight.is_open(&real(Path::new(path)).unwrap_or_else(|| path.into()));
+        !paths.iter().all(open)
+    }
+
+    /// Whether a turn's commands run in Ringo's own sandbox: in strict mode where there is one, unless the owner sees
+    /// each command (Claude in ask mode) or gave full access.
+    fn caged(&self, adapter: Adapter, edits: bool) -> bool {
+        self.native_strict
+            && matches!(adapter, Adapter::Claude | Adapter::Codex)
+            && !(edits && self.mode == Mode::Full)
+            && !(edits && adapter == Adapter::Claude && !self.mode.acts())
+            && workbench::cage::available()
+    }
+
+    /// Where the tool of an agent finds what its commands may do.
+    fn access_file(&self, agent: Agent, write: bool, id: usize) -> PathBuf {
+        self.dir.join(match write {
+            true => format!("access-{id}.json"),
+            false => format!("access-{}.json", agent.name()),
+        })
+    }
+
+    /// What job `id` may do now.
+    fn access(&self, id: usize) -> workbench::cage::Access {
+        let job = &self.jobs[id - 1];
+        let edit = job.leave.as_ref().is_some_and(|l| l.edit) && self.mode != Mode::Read;
+        let rules = self.rules();
+        let mut read = workbench::gate::opened(&rules);
+        read.extend(self.named.iter().cloned());
+        read.sort();
+        read.dedup();
+        workbench::cage::Access {
+            edit,
+            unasked: self.unasked(id),
+            write: if edit {
+                workbench::gate::folders(&rules)
+            } else {
+                Vec::new()
+            },
+            read,
+            net: edit && job.launch_mode.acts() && self.mode.acts() && self.web_access,
+        }
+    }
+
+    /// Writes down what running turns may do, where that changed. A turn whose file cannot be written is left with
+    /// none: its edits and commands are refused rather than run by an older word.
+    fn mark_access(&mut self) {
+        for id in 1..=self.jobs.len() {
+            if self.jobs[id - 1].leave.is_none() || !self.jobs[id - 1].running() {
+                continue;
+            }
+            let now = self.access(id);
+            if self.jobs[id - 1].leave.as_ref().is_none_or(|l| l.access == now) {
+                continue;
+            }
+            if let Err(e) = self.put_access(id, now) {
+                self.jobs[id - 1].push_log(format!("its edits and commands are refused from here on: {e}"));
+            }
+        }
+    }
+
+    fn put_access(&mut self, id: usize, access: workbench::cage::Access) -> Result<(), String> {
+        let Some(leave) = &mut self.jobs[id - 1].leave else {
+            return Ok(());
+        };
+        leave.access = access;
+        self.keep_opened(id);
+        let Some(leave) = &self.jobs[id - 1].leave else {
+            return Ok(());
+        };
+        let new = leave.file.with_extension("new");
+        let text = serde_json::to_vec(&leave.access).unwrap_or_default();
+        let put = fs::write(&new, text).and_then(|()| fs::rename(&new, &leave.file));
+        put.map_err(|e| {
+            let _ = fs::remove_file(&leave.file);
+            format!("{} could not be written: {e}", leave.file.display())
+        })
+    }
+
+    fn send_answer(&self, id: usize, p: &Permission, allow: bool) {
+        if matches!(self.jobs[id - 1].kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Codex) {
+            // Codex's id is a number or a string, kept as its JSON (`Parser::codex`)
+            let request: serde_json::Value = serde_json::from_str(&p.id).unwrap_or_default();
+            let result = match allow {
+                true => serde_json::json!({"action": "accept", "content": {}}),
+                false => serde_json::json!({"action": "decline"}),
+            };
+            if let Some(input) = &self.jobs[id - 1].input {
+                let _ = input.send(Some(format!(
+                    "{}\n",
+                    serde_json::json!({"id": request, "result": result})
+                )));
+            }
+            return;
+        }
         let response = if allow {
             serde_json::json!({"behavior": "allow", "updatedInput": p.input})
         } else {
@@ -6252,10 +6694,15 @@ impl Session {
         };
         let line = serde_json::json!({"type": "control_response", "response": {"subtype": "success", "request_id": p.id,
                                       "response": response}});
-        let job = &mut self.jobs[id - 1];
-        if let Some(input) = &job.input {
+        if let Some(input) = &self.jobs[id - 1].input {
             let _ = input.send(Some(format!("{line}\n")));
         }
+    }
+
+    /// Writes an answer to the agent, logs it in the job, and keeps it in the session's action log.
+    fn answer(&mut self, id: usize, p: &Permission, allow: bool, said: &str) {
+        self.send_answer(id, p, allow);
+        let job = &mut self.jobs[id - 1];
         job.push_log(format!("{said}: {}", p.what));
         if job.asks.is_empty() {
             job.activity = if allow {
@@ -6709,6 +7156,10 @@ fn env_flag(name: &str) -> bool {
     std::env::var(name)
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn native_strict() -> bool {
+    std::env::var("RINGO_NATIVE_TOOLS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("strict"))
 }
 
 pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
@@ -8945,6 +9396,358 @@ sleep 10 & wait $!"#;
     }
 
     #[test]
+    fn a_call_to_ringos_own_tool_waits_for_the_owner_only_when_one_of_its_commands_must() {
+        let mut s = record_session();
+        s.native_strict = true;
+        let agent = Agent::from_name("claude").unwrap();
+        let id = s.new_job(Kind::Agent { agent, write: false }, "x").unwrap();
+        let (to_agent, answers) = channel();
+        s.jobs[id - 1].input = Some(to_agent);
+        let ask = |s: &mut Session, request: &str, steps: &str| {
+            let line = serde_json::json!({"type": "control_request", "request_id": request, "request": {
+                "subtype": "can_use_tool", "tool_name": parse::WORK, "input": {"steps": steps}}});
+            let mut parser = parse::Parser::new(parse::Style::Claude);
+            for note in parser.line(&line.to_string()) {
+                s.tx.send(Event::Note(id, note)).unwrap();
+            }
+            s.pump();
+        };
+        // what came back, as (request, behavior), with the input as it was sent
+        let answered = || -> Vec<(String, String)> {
+            answers
+                .try_iter()
+                .flatten()
+                .map(|line: String| {
+                    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let r = &v["response"];
+                    let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+                    (text(&r["request_id"]), text(&r["response"]["behavior"]))
+                })
+                .collect()
+        };
+        let allow = |r: &str| (r.to_string(), "allow".to_string());
+
+        ask(&mut s, "look", "show src/a.rs\nedit src/a.rs 1 ==> 2");
+        ask(&mut s, "edit", "write b.sh <<END\nrun sudo rm -rf /\nEND");
+        assert_eq!(answered(), [allow("look"), allow("edit")]);
+        assert_eq!(s.waiting(), 0);
+
+        // two calls wait; the answer to one for the session lets the other through, as it is another test run
+        ask(&mut s, "test", "edit src/a.rs 1 ==> 2\nrun cargo test --locked a");
+        ask(&mut s, "again", "run cargo test b");
+        ask(&mut s, "other", "run cargo test b\nrun rm -r out");
+        assert_eq!((answered().len(), s.waiting()), (0, 3));
+        let (_, p) = s.pending().unwrap();
+        assert_eq!(
+            (p.what.as_str(), p.rule.as_str()),
+            ("run cargo test --locked a", "Bash(cargo test:*)")
+        );
+        s.decide(id, Decision::Session).unwrap();
+        assert_eq!(answered(), [allow("test"), allow("again")]);
+        // a call goes ahead only when every command in it may
+        let (_, p) = s.pending().unwrap();
+        assert_eq!(p.what, "run cargo test b\nrun rm -r out");
+        s.decide(id, Decision::Deny).unwrap();
+        assert_eq!(answered(), [("other".to_string(), "deny".to_string())]);
+
+        // a rule with a `*` in it would allow more than was shown, so the yes is for this once
+        ask(&mut s, "wild", "run ls *");
+        s.decide(id, Decision::Session).unwrap();
+        assert_eq!(answered(), [allow("wild")]);
+        ask(&mut s, "wider", "run ls /private");
+        assert_eq!((answered().len(), s.waiting()), (0, 1));
+        s.decide(id, Decision::Deny).unwrap();
+        answered();
+
+        // an always-ask command waits each time, however it is wrapped and whatever was allowed
+        s.allowed.insert("Bash".into());
+        ask(&mut s, "any", "run make");
+        assert_eq!(answered(), [allow("any")]);
+        for steps in ["run git push --force", "show a\nrun true && /usr/bin/sudo ls"] {
+            ask(&mut s, "always", steps);
+            assert_eq!((answered().len(), s.waiting()), (0, 1), "{steps}");
+            s.decide(id, Decision::Session).unwrap();
+            assert_eq!(answered(), [allow("always")]);
+        }
+    }
+
+    /// Both agents bring a call to Ringo in full mode, each in its own words, and hear the same answer.
+    #[test]
+    fn full_access_is_ringos_to_give_and_to_take_back_from_a_running_turn() {
+        for name in ["claude", "codex"] {
+            let mut s = record_session();
+            s.native_strict = true;
+            let agent = Agent::from_name(name).unwrap();
+            let start = |s: &mut Session, mode: Mode| {
+                s.mode = mode;
+                let id = s.new_job(Kind::Agent { agent, write: false }, "x").unwrap();
+                let (to_agent, answers) = channel();
+                s.jobs[id - 1].input = Some(to_agent);
+                s.jobs[id - 1].judged = mode == Mode::Full;
+                s.jobs[id - 1].leave = Some(Leave {
+                    file: s.dir.join(format!("access-{id}.json")),
+                    edit: true,
+                    boxed: false,
+                    access: Default::default(),
+                });
+                s.put_access(id, s.access(id)).unwrap();
+                (id, answers)
+            };
+            let ask = |s: &mut Session, id: usize, steps: &str| {
+                let input = serde_json::json!({ "steps": steps });
+                let (style, line) = match name {
+                    "claude" => (
+                        parse::Style::Claude,
+                        serde_json::json!({"type": "control_request", "request_id": "r", "request": {
+                            "subtype": "can_use_tool", "tool_name": parse::WORK, "input": input}}),
+                    ),
+                    _ => (
+                        parse::Style::Codex,
+                        serde_json::json!({"id": 0, "method": "mcpServer/elicitation/request", "params": {
+                            "serverName": "ringo_work", "_meta": {"codex_approval_kind": "mcp_tool_call",
+                            "tool_name": "do", "tool_params": input}}}),
+                    ),
+                };
+                for note in parse::Parser::new(style).line(&line.to_string()) {
+                    s.tx.send(Event::Note(id, note)).unwrap();
+                }
+                s.pump();
+            };
+            let said = |answers: &Receiver<Option<String>>| -> Vec<bool> {
+                let all = answers.try_iter().flatten();
+                all.map(|line| {
+                    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    match name {
+                        "claude" => v["response"]["response"]["behavior"] == "allow",
+                        _ => {
+                            assert_eq!(v["id"], 0, "Codex's own number: {v}");
+                            v["result"]["action"] == "accept"
+                        }
+                    }
+                })
+                .collect()
+            };
+
+            let state = s.tool_folder(agent);
+            let yes = |steps: &str| workbench::gate::take_yes(&state, steps);
+            let unasked = |s: &Session, id: usize| {
+                let word = fs::read(s.dir.join(format!("access-{id}.json"))).unwrap();
+                let now: workbench::cage::Access = serde_json::from_slice(&word).unwrap();
+                now.edit && now.unasked
+            };
+
+            let (id, answers) = start(&mut s, Mode::Full);
+            ask(&mut s, id, "edit a.rs 1 ==> 2\nrun rm -r out && curl example.org");
+            ask(&mut s, id, "show a.rs");
+            assert_eq!((said(&answers), s.waiting()), (vec![true, true], 0), "{name}");
+            assert!(unasked(&s, id), "what the tool goes by in the middle of a call");
+            // only a yes of the owner's own is noted for it, so that one outlives the mode
+            assert!(!yes("edit a.rs 1 ==> 2\nrun rm -r out && curl example.org"));
+            // an always-ask command still waits, and each time
+            for _ in 0..2 {
+                ask(&mut s, id, "run ls\nrun /usr/bin/sudo ls");
+                assert_eq!((said(&answers).len(), s.waiting()), (0, 1), "{name}");
+                s.decide(id, Decision::Session).unwrap();
+                assert_eq!(said(&answers), [true]);
+                assert!(yes("run ls\nrun /usr/bin/sudo ls") && !yes("run ls\nrun /usr/bin/sudo ls"));
+            }
+            ask(&mut s, id, "run git push --force");
+            s.decide(id, Decision::Deny).unwrap();
+            assert!(said(&answers) == [false] && !yes("run git push --force"), "{name}");
+
+            // taken back while it runs: its next command waits
+            s.mode = Mode::Ask;
+            ask(&mut s, id, "run make");
+            assert_eq!((said(&answers).len(), s.waiting()), (0, 1), "{name}");
+            s.decide(id, Decision::Deny).unwrap();
+            assert!(said(&answers) == [false] && !unasked(&s, id));
+
+            // a turn that was started with less is not raised; one of Codex's that was not to ask is refused
+            let (id, answers) = start(&mut s, Mode::Auto);
+            s.mode = Mode::Full;
+            ask(&mut s, id, "run make");
+            match name {
+                "claude" => assert_eq!((said(&answers).len(), s.waiting()), (0, 1)),
+                _ => assert_eq!((said(&answers), s.waiting()), (vec![false], 0)),
+            }
+            let log = fs::read_to_string(s.dir.join("actions.jsonl")).unwrap();
+            assert!(
+                log.contains("curl example.org") && log.contains("allowed (full access)"),
+                "every command is kept: {log}"
+            );
+        }
+    }
+
+    /// In Ringo's sandbox a command needs nobody's yes. What leaves the sandbox or the folder does, for both agents,
+    /// and a yes for the session reaches the commands of the running turn.
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_in_the_sandbox_asks_only_about_what_leaves_it() {
+        for name in ["claude", "codex"] {
+            let mut s = record_session();
+            (s.native_strict, s.mode) = (true, Mode::Auto);
+            s.free_rules = vec!["Bash(docker compose:*)".into()];
+            let agent = Agent::from_name(name).unwrap();
+            let id = s.new_job(Kind::Agent { agent, write: false }, "x").unwrap();
+            let file = s.dir.join("access-test.json");
+            s.jobs[id - 1].judged = true;
+            s.jobs[id - 1].leave = Some(Leave {
+                file: file.clone(),
+                edit: true,
+                boxed: true,
+                access: Default::default(),
+            });
+            s.put_access(id, s.access(id)).unwrap();
+            let access = || -> workbench::cage::Access { serde_json::from_slice(&fs::read(&file).unwrap()).unwrap() };
+            assert!(access().edit && access().net && access().write.is_empty());
+            // whether it goes ahead, waits, and what the owner reads
+            let ask = |s: &mut Session, steps: &str| -> Option<String> {
+                let input = serde_json::json!({ "steps": steps });
+                let p = parse::work_permission("0".into(), &input, Path::new(""), None);
+                s.tx.send(Event::Note(id, Note::Permission(p))).unwrap();
+                s.pump();
+                s.jobs[id - 1].asks.back().map(|p| p.what.clone())
+            };
+            for free in [
+                "run make && rm -r out\nstart npm run dev\nwait @1\nstop",
+                "show /etc/hosts\nfind a in /usr/include",
+                "start python3 -i\ntype print(1)\npress enter",
+                "write /tmp/a.py <<END\nx\nEND\nrun python3 /tmp/a.py",
+                "run! docker compose ps",
+            ] {
+                assert_eq!(ask(&mut s, free), None, "{name}: {free}");
+            }
+            for (steps, what) in [
+                ("run ls\nrun! docker ps", "run ls\nrun outside the sandbox: docker ps"),
+                ("run sudo ls", "run sudo ls"),
+                ("edit /opt/x/a.rs 1 ==> 2", "change /opt/x/a.rs"),
+                ("show a.rs\nwrite ~/.codex/config.toml <<END\nEND", "config.toml"),
+                ("run! docker compose ps && curl x", "docker compose ps && curl x"),
+                ("show ~/no-such.pdf", "no-such.pdf"),
+                ("find key in ~/.ssh", ".ssh"),
+                ("term bash\ntype sudo ls", "type into bash: sudo ls"),
+                ("term! bash\ntype ls", "outside the sandbox: bash"),
+            ] {
+                let said = ask(&mut s, steps).unwrap_or_else(|| panic!("{name}: {steps} went ahead"));
+                assert!(said.contains(what), "{name}: {said}");
+                assert!(s.jobs[id - 1].activity.contains("waiting for you"));
+                s.decide(id, Decision::Deny).unwrap();
+            }
+
+            // what the owner names in a message is theirs to show, except for keys
+            let home = workbench::sight::home().unwrap();
+            s.named.insert(home.join("no-such.pdf"));
+            assert_eq!(ask(&mut s, "show ~/no-such.pdf"), None, "{name}");
+            assert!(ask(&mut s, "find key in ~/.aws").is_some());
+            s.decide(id, Decision::Deny).unwrap();
+
+            // typing goes ahead into a program held as this turn is; into others with a yes, once or for the session
+            let state = s.dir.join("typed-state");
+            let program = |n: u32, held: Option<&workbench::cage::Access>| {
+                let mut spec = workbench::kept::Spec::new("bash -i", Path::new("/"), &[], None, Default::default());
+                spec.held = held.cloned();
+                let dir = state.join("kept").join(n.to_string());
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("job.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
+            };
+            program(1, Some(&s.access(id)));
+            program(2, None);
+            let typed = |s: &Session, steps: &str| {
+                let input = serde_json::json!({ "steps": steps });
+                let p = parse::work_permission("0".into(), &input, Path::new("/work"), Some(&state));
+                (s.may(id, &p).is_some(), p.rule)
+            };
+            assert!(typed(&s, "type @1 ls").0 && !typed(&s, "type @1 sudo ls").0);
+            assert!(typed(&s, "press @2 ctrl-c").0 && !typed(&s, "press @2 y enter").0);
+            let (went, rule) = typed(&s, "type @2 ls");
+            assert_eq!((went, rule.as_str()), (false, "Type(@2 bash -i)"));
+            s.allowed.insert(rule);
+            assert!(typed(&s, "type @2 rm x").0 && !typed(&s, "type @2 sudo rm x").0);
+
+            // a yes for the session is for the folder, and the sandbox opens to it before the answer goes out
+            let other = s.repo.join("other-project");
+            fs::create_dir_all(&other).unwrap();
+            let other = other.canonicalize().unwrap();
+            crate::snapshot::git(&other, &["init", "-q", "."]).unwrap();
+            // the test's folders are under the temporary one, which is open to begin with
+            let judged = |s: &Session, path: &Path| {
+                let input = serde_json::json!({"steps": format!("edit {}/a.rs 1 ==> 2", path.display())});
+                s.may(
+                    id,
+                    &parse::work_permission("0".into(), &input, Path::new("/work"), None),
+                )
+                .is_some()
+            };
+            assert!(judged(&s, &other));
+            s.allowed.insert(format!("Edit({}/**)", other.display()));
+            s.allowed.insert("Edit(/opt/x/**)".into());
+            assert!(judged(&s, Path::new("/opt/x")) && !judged(&s, Path::new("/opt/xy")));
+            s.pump();
+            assert_eq!(access().write, [PathBuf::from("/opt/x"), other.clone()]);
+
+            // a switch down of the mode reaches the running turn; Codex's commands go on, without the network
+            s.mode = Mode::Ask;
+            s.pump();
+            assert!(access().edit && !access().net);
+            assert_eq!(ask(&mut s, "run make").is_some(), name == "claude");
+            if name == "claude" {
+                s.decide(id, Decision::Deny).unwrap();
+            }
+            // in read mode there is nothing to ask: the tool holds the turn to looking, by the word it reads
+            s.mode = Mode::Read;
+            assert_eq!(
+                ask(&mut s, "edit a.rs 1 ==> 2\nrun! make\nedit /opt/x/a.rs 1 ==> 2"),
+                None,
+                "{name}"
+            );
+            assert!(!access().edit && !access().unasked && access().write.is_empty());
+            // except what an always-ask rule names
+            assert!(ask(&mut s, "run sudo ls").is_some(), "{name}");
+            s.decide(id, Decision::Deny).unwrap();
+            assert!(!typed(&s, "type @1 sudo ls").0 && typed(&s, "type @1 ls").0);
+        }
+    }
+
+    #[test]
+    fn full_mode_is_not_reached_by_a_key_a_setting_or_without_the_tool() {
+        assert_eq!((Mode::from_name("full"), Mode::Full.next()), (None, Mode::Ask));
+        let mut s = record_session();
+        (s.mode, s.native_strict) = (Mode::Full, false);
+        let claude = Agent::from_name("claude").unwrap();
+        s.programs
+            .insert(claude, std::env::current_exe().expect("a program that exists"));
+        assert_eq!(s.launch_agent(claude, false, "x").unwrap_err(), FULL_NEEDS_STRICT);
+        assert!(s.jobs.is_empty());
+    }
+
+    #[test]
+    fn a_command_under_codex_gets_the_owners_environment_and_secrets_only_with_full_access() {
+        let plain = [
+            ("SSH_AUTH_SOCK", "/tmp/a"),
+            ("PROXY", "http://proxy:80/a:b@c"),
+            ("OLDPWD", "/w"),
+        ];
+        let secret = [
+            ("GH_TOKEN", "x"),
+            ("npm_token", "x"),
+            ("PGPASSWORD", "x"),
+            ("MYSQL_PWD", "x"),
+            ("DB_URL", "postgres://me:pw@db/app"),
+        ];
+        let env = |full: bool| {
+            let all = plain.into_iter().chain(secret).chain([("OPENAI_API_KEY", "x")]);
+            command_env(all.map(|(n, v)| (n.to_string(), v.to_string())), full)
+        };
+        assert_eq!(env(false), ["OLDPWD", "PROXY", "RINGO_CHILD", "SSH_AUTH_SOCK"]);
+        assert_eq!(
+            env(true).len(),
+            4 + secret.len(),
+            "all but the API key: {:?}",
+            env(true)
+        );
+    }
+
+    #[test]
     fn the_local_worker_hears_the_sessions_real_mode_and_the_owners_ask_rules() {
         let mut s = record_session();
         let ollama = Agent::from_name("ollama").unwrap();
@@ -8955,6 +9758,14 @@ sleep 10 & wait $!"#;
             .filter(|r| !ALWAYS_ASK.contains(&r.as_str()))
             .count();
         let dir = s.dir.clone();
+        s.new_job(
+            Kind::Agent {
+                agent: ollama,
+                write: false,
+            },
+            "x",
+        )
+        .unwrap();
         let mut args = |mode: Mode, edits: bool| -> Vec<String> {
             s.mode = mode;
             let prepared = s
@@ -9007,6 +9818,11 @@ sleep 10 & wait $!"#;
         );
         let mode_of = |args: &[String]| args[args.iter().position(|a| a == "--mode").unwrap() + 1].clone();
         assert_eq!(mode_of(&args(Mode::Read, false)), "read");
+        assert_eq!(
+            mode_of(&args(Mode::Full, true)),
+            "auto",
+            "its commands do not pass through Ringo"
+        );
         // ask mode is no longer sent as auto: the worker runs no command there (local_agent::parse_args)
         assert_eq!(mode_of(&args(Mode::Ask, true)), "ask");
         let auto = args(Mode::Auto, true);
@@ -9016,6 +9832,11 @@ sleep 10 & wait $!"#;
         assert!(
             auto.windows(2).any(|w| w == ["--ask-rule", "Bash(make deploy:*)"]),
             "{auto:?}"
+        );
+        let log = &s.jobs[0].log;
+        assert!(
+            log.len() == 1 && log[0].contains("full mode does not reach @ollama"),
+            "{log:?}"
         );
     }
 
@@ -11068,6 +11889,7 @@ sleep 10 & wait $!"#;
             what: tricky.clone(),
             rule: String::new(),
             input: serde_json::json!({"file_path": tricky}),
+            ..Default::default()
         };
         assert!(rule_covers(&rule, &perm));
         let empty = Permission {
@@ -11076,6 +11898,7 @@ sleep 10 & wait $!"#;
             what: String::new(),
             rule: String::new(),
             input: serde_json::json!({}),
+            ..Default::default()
         };
         assert!(!rule_covers(&rule, &empty));
         let _ = fs::remove_dir_all(&dir);

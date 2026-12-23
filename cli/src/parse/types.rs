@@ -125,7 +125,7 @@ impl StepMeta {
 }
 
 /// An agent asking before it acts (Claude's `can_use_tool` control request; verified with Claude Code 2.1.316).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Permission {
     /// The id the answer must carry.
     pub id: String,
@@ -137,6 +137,8 @@ pub struct Permission {
     /// The permission rule an "allow for this session" answer adds, as Claude writes rules: `Bash(git status)`, a
     /// tool name.
     pub rule: String,
+    /// For a call to Ringo's own tool, what is in it that the owner has a say in.
+    pub wants: Box<crate::workbench::gate::Wants>,
 }
 
 /// Whose total a reported reasoning-token count belongs to.

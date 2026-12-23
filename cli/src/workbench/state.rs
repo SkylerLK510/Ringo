@@ -74,6 +74,21 @@ pub struct State {
     resume: bool,
 }
 
+/// The files that so many `undo` steps would change, as edits would.
+pub fn undone(dir: &Path, steps: usize) -> Vec<String> {
+    if steps == 0 {
+        return Vec::new();
+    }
+    let undo = read(dir).unwrap_or_default().undo;
+    let mut calls: Vec<u64> = undo.iter().map(|(call, _)| *call).collect();
+    calls.dedup();
+    let last = &calls[calls.len().saturating_sub(steps)..];
+    let files = undo.iter().filter(|(call, _)| last.contains(call));
+    files
+        .flat_map(|(_, files)| files.iter().map(|u| u.path.clone()))
+        .collect()
+}
+
 /// Forgets the lines a conversation was shown: another one starts with this folder.
 pub fn forget(dir: &Path) {
     if dir.join("state.json").exists()
@@ -213,15 +228,28 @@ impl State {
     }
 
     pub fn log(&mut self, text: &str) -> u32 {
-        let n = self.change(|saved| {
+        let n = self.next_log();
+        self.log_as(n, text);
+        n
+    }
+
+    /// The number the next saved output has: a command is known by it before it ends.
+    pub fn next_log(&mut self) -> u32 {
+        self.change(|saved| {
             saved.logs += 1;
             saved.logs
-        });
+        })
+    }
+
+    pub fn log_as(&mut self, n: u32, text: &str) {
         let _ = put(&self.dir.join("logs").join(n.to_string()), text.as_bytes());
         if n > LOGS_KEPT {
             let _ = std::fs::remove_file(self.dir.join("logs").join((n - LOGS_KEPT).to_string()));
         }
-        n
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// Changes what is kept on disk, with whatever another process added to it: two of them (`ringo do` in two
@@ -255,6 +283,9 @@ impl State {
     }
 
     pub fn read_log(&self, n: u32) -> Result<String, String> {
+        if let Some(kept) = super::kept::Kept::at(&self.dir, n) {
+            return Ok(kept.text());
+        }
         std::fs::read_to_string(self.dir.join("logs").join(n.to_string()))
             .map_err(|_| format!("no saved output @{n}; the newest is @{}", self.saved.logs))
     }
@@ -321,7 +352,7 @@ fn read(dir: &Path) -> Option<Saved> {
     serde_json::from_slice(&std::fs::read(dir.join("state.json")).ok()?).ok()
 }
 
-fn private_dir(dir: &Path) -> io::Result<()> {
+pub(super) fn private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -349,7 +380,7 @@ fn fresh(path: &Path) -> io::Result<(PathBuf, std::fs::File)> {
 }
 
 /// Writes a private file whole or not at all.
-fn put(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn put(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let (part, mut file) = fresh(path)?;
     let done = file.write_all(bytes).and_then(|()| std::fs::rename(&part, path));
     if done.is_err() {

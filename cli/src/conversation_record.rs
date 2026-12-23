@@ -1114,6 +1114,14 @@ impl Session {
                 // or another turn at work here at the same time ran commands; the files it said it edited
                 part += &format!("edited (as it reported): {}\n", files(&j.touched));
             }
+            let outside = j.outside();
+            if !outside.is_empty() {
+                part += &format!(
+                    "changed outside the project: {}{}\n",
+                    outside.iter().take(20).cloned().collect::<Vec<_>>().join(", "),
+                    if j.undone { " (taken back with /undo)" } else { "" }
+                );
+            }
             // the files it read: all of them, in the whole record only (the inline record has one line for all turns)
             if full && !j.read.is_empty() {
                 part += &format!("read: {}\n", j.read.join(", "));

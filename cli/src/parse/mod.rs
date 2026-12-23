@@ -483,6 +483,47 @@ pub(super) fn base_name(path: &str) -> &str {
 /// The name Claude gives Ringo's own file tool (`ringo do --mcp`).
 pub(super) const WORK: &str = "mcp__ringo_work__do";
 
+/// A call to Ringo's own tool as the owner decides about it. `root` is the folder it works in; the parser does not know
+/// it and gives none, and `Session` looks at the call again with it, and with the tool's folder, `state`.
+pub(crate) fn work_permission(
+    id: String,
+    input: &Value,
+    root: &std::path::Path,
+    state: Option<&std::path::Path>,
+) -> Permission {
+    let wants = crate::workbench::gate::wants(input, root, state);
+    Permission {
+        id,
+        tool: WORK.into(),
+        input: input.clone(),
+        what: match wants.is_empty() {
+            true => format!("do {}", crate::workbench::gate::steps_of(input)),
+            false => wants.said(),
+        },
+        rule: wants.rules().join(", "),
+        wants: Box::new(wants),
+    }
+}
+
+impl Permission {
+    /// What the job is doing while the owner is asked. Of a call to Ringo's own tool it is not known yet whether they
+    /// will be.
+    pub(super) fn waits(&self) -> Option<Note> {
+        (self.tool != WORK).then(|| self.waiting())
+    }
+
+    fn waiting(&self) -> Note {
+        Note::Activity {
+            node: None,
+            text: self.waits_for(),
+        }
+    }
+
+    pub(crate) fn waits_for(&self) -> String {
+        format!("waiting for you: {}", short(&self.what, 60))
+    }
+}
+
 /// What a call to Ringo's own file tool did, read from the headings of its reply (`workbench`), one step a line.
 pub(super) fn work_notes(result: &Value) -> Vec<Note> {
     let text = match result.get("content") {
@@ -515,7 +556,22 @@ pub(super) fn work_notes(result: &Value) -> Vec<Note> {
                     if word == "undid" { "Undo" } else { "Delete" }
                 )));
             }
-            "run" => {
+            "typed" | "pressed" => {
+                let mark = if head.contains(" · not all of it got there") {
+                    FAILED
+                } else {
+                    ""
+                };
+                notes.push(Note::Ran);
+                notes.push(Note::Step(format!("{mark}{}", short(head, 300))));
+            }
+            "run" | "run!" | "start" | "start!" | "term" | "term!"
+                if !rest.contains(" · exit ") && rest.contains("as @") =>
+            {
+                notes.push(Note::Ran);
+                notes.push(Note::Step(format!("$ {}", short(rest, 300))));
+            }
+            "run" | "run!" | "start" | "start!" | "term" | "term!" => {
                 let mark = if rest.contains(" · exit 0,") { "" } else { FAILED };
                 let what = rest
                     .split_once(", ")
@@ -529,6 +585,14 @@ pub(super) fn work_notes(result: &Value) -> Vec<Note> {
                 text: short(head, 120),
             }),
             "new" | "changed" | "changed," => {} // the files `diff` lists
+            "stopped" => notes.push(Note::Step(format!("Stop {}", short(rest, 300)))),
+            // a command in the background; of a helper Ringo itself says how it goes
+            _ if word.starts_with('@') && rest.contains(" · ") => {
+                if !["agent ", "agent! "].iter().any(|a| rest.starts_with(a)) {
+                    notes.push(Note::Ran);
+                    notes.push(Note::Step(format!("{word} {}", short(rest, 300))));
+                }
+            }
             _ => {
                 // `== src/a.rs:3-9 name`, `== src/a.rs 40 lines`, `== src/ 4 files`
                 let file = word
@@ -646,15 +710,22 @@ impl Parser {
     }
 
     pub(super) fn refused(&mut self, output: &Value) -> Option<Note> {
-        if self.refused || !output.to_string().contains("Operation not permitted") {
+        let output = output.to_string();
+        if self.refused || !output.contains("Operation not permitted") {
             return None;
         }
         self.refused = true;
-        Some(Note::Log(
-            "a read there was refused (Operation not permitted, macOS's privacy protection on a Mac): what \
-                        it could not read may still be there"
-                .into(),
-        ))
+        let what = match output.contains(crate::workbench::WALLED) {
+            true => {
+                "something was refused there (Operation not permitted), by Ringo's sandbox or, for a read, by \
+                 macOS's privacy protection: what it could not read may still be there"
+            }
+            false => {
+                "a read there was refused (Operation not permitted, macOS's privacy protection on a Mac): what \
+                 it could not read may still be there"
+            }
+        };
+        Some(Note::Log(what.into()))
     }
 
     pub fn new(style: Style) -> Parser {

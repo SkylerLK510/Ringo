@@ -2,6 +2,8 @@
 //! writes code as code. The parser also takes the formats models were trained on (`apply_patch` envelopes, unified
 //! diffs, SEARCH/REPLACE blocks) and the shell habits they fall back to (`cat`, `rg`, `sed -n 10,20p`).
 
+use super::keys::{self, Typed};
+
 /// Where a step points: `path`, `path:10-20`, `path#name`, a bare symbol name, or saved output `@3`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Addr {
@@ -72,10 +74,65 @@ pub enum Step {
         to: String,
     },
     Run(String),
+    /// A command that goes on while the work does.
+    Start(String),
+    /// `run!` and `start!`: the same outside Ringo's sandbox, which the owner has to allow.
+    Free {
+        command: String,
+        start: bool,
+    },
+    /// A command in a terminal of its own, for what asks questions or draws a screen.
+    Term {
+        command: String,
+        free: bool,
+    },
+    /// Into a program that runs: the one with this number, or the one there is.
+    Type {
+        id: Option<u32>,
+        typed: Typed,
+    },
+    /// Waits for commands in the background, all of them or the one that was started last.
+    Wait {
+        ids: Vec<u32>,
+        secs: Option<u64>,
+        /// Until the output has this in it, not until the command ends.
+        text: Option<String>,
+    },
+    Stop(Vec<u32>),
+    /// A task for a helper: an agent's turn of its own, which reports back.
+    Agent(Brief),
     Diff,
     Undo,
     /// A line that is not a step, and what to write instead.
     Bad(String),
+}
+
+/// What a helper is asked to do.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Brief {
+    pub task: String,
+    /// It may change files (`agent!`).
+    pub edit: bool,
+    /// The agent that takes it, when not the one that asks.
+    pub name: Option<String>,
+    /// The helper that goes on with it, knowing what it did before.
+    pub after: Option<u32>,
+    /// In the background.
+    pub start: bool,
+}
+
+impl Brief {
+    /// The step without `start`, on one line.
+    pub fn label(&self) -> String {
+        let who = match (&self.name, self.after) {
+            (_, Some(n)) => format!("@{n} "),
+            (Some(name), _) => format!("@{name} "),
+            _ => String::new(),
+        };
+        let mark = if self.edit { "!" } else { "" };
+        let line = self.task.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        format!("agent{mark} {who}{line}")
+    }
 }
 
 impl Step {
@@ -83,6 +140,21 @@ impl Step {
         matches!(
             self,
             Self::Edit { .. } | Self::Write { .. } | Self::Move { .. } | Self::Undo
+        )
+    }
+
+    /// Whether files may be others after it, by what a command did.
+    pub fn runs(&self) -> bool {
+        matches!(
+            self,
+            Self::Run(_)
+                | Self::Start(_)
+                | Self::Free { .. }
+                | Self::Term { .. }
+                | Self::Type { .. }
+                | Self::Wait { .. }
+                | Self::Stop(_)
+                | Self::Agent(_)
         )
     }
 
@@ -102,11 +174,29 @@ impl Step {
             Self::Write { path, .. } => format!("write {path}"),
             Self::Move { from, to } => format!("move {from} {to}"),
             Self::Run(command) => format!("run {command}"),
+            Self::Start(command) => format!("start {command}"),
+            Self::Free { command, start: true } => format!("start! {command}"),
+            Self::Free { command, start: false } => format!("run! {command}"),
+            Self::Term { command, free } => format!("term{} {command}", if *free { "!" } else { "" }),
+            Self::Type { id, typed } => {
+                let into = numbers(id.as_slice());
+                match typed {
+                    Typed::Text(text) => format!("type{into} {text}"),
+                    Typed::Keys(keys) => format!("press{into} {}", keys.join(" ")),
+                }
+            }
+            Self::Wait { ids, .. } => format!("wait{}", numbers(ids)),
+            Self::Stop(ids) => format!("stop{}", numbers(ids)),
+            Self::Agent(brief) => brief.label(),
             Self::Diff => "diff".into(),
             Self::Undo => "undo".into(),
             Self::Bad(_) => "?".into(),
         }
     }
+}
+
+fn numbers(ids: &[u32]) -> String {
+    ids.iter().map(|n| format!(" @{n}")).collect()
 }
 
 impl std::fmt::Display for Addr {
@@ -248,6 +338,13 @@ const VERBS: &[(&str, &[&str])] = &[
     ("delete", &["rm", "remove"]),
     ("move", &["mv", "rename"]),
     ("run", &["bash", "sh", "exec", "shell", "$"]),
+    ("start", &["background", "bg"]),
+    ("term", &["terminal", "pty", "tty"]),
+    ("type", &["input", "stdin", "send"]),
+    ("press", &["key", "keys", "send_keys", "send-keys"]),
+    ("wait", &["await"]),
+    ("stop", &[]),
+    ("agent", &["subagent", "helper", "delegate"]),
     ("diff", &[]),
     ("undo", &["revert"]),
 ];
@@ -276,6 +373,7 @@ pub fn parse(script: &str) -> Vec<Step> {
     let mut p = Parser { lines, at: 0 };
     let mut steps = Vec::new();
     while let Some(line) = p.next() {
+        let raw = line;
         let line = line.trim();
         if line.is_empty() || (line.starts_with('#') && !line.starts_with("#!")) || line.starts_with("//") {
             continue;
@@ -302,8 +400,26 @@ pub fn parse(script: &str) -> Vec<Step> {
         let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((&line, ""));
         let rest = rest.trim();
         let typed = word.trim_end_matches(':').to_ascii_lowercase();
-        let action = verb(&typed);
-        if action != Some("run")
+        let free = matches!(typed.as_str(), "run!" | "start!" | "term!");
+        // `start agent TASK`, and not a program of that name with no more to it
+        let helped = |word: &str| verb(word.trim_end_matches('!')) == Some("agent");
+        let (start, brief) = match rest.split_once(char::is_whitespace) {
+            Some((word, rest)) if typed == "start" && matches!(word, "agent" | "agent!") => (true, Some((word, rest))),
+            _ => (false, helped(&typed).then_some((typed.as_str(), rest))),
+        };
+        if let Some((word, rest)) = brief {
+            steps.push(p.brief(rest.trim(), word.ends_with('!'), start));
+            continue;
+        }
+        let typed = if free {
+            typed.trim_end_matches('!').to_string()
+        } else {
+            typed
+        };
+        // `kill 123` is the shell's
+        let ours = typed == "kill" && rest.starts_with('@');
+        let action = if ours { Some("stop") } else { verb(&typed) };
+        if !matches!(action, Some("run" | "start" | "term" | "type"))
             && shell_heredoc(rest).is_some()
             && !(matches!(action, Some("edit" | "write" | "before" | "after")) && heredoc(rest).is_some())
         {
@@ -334,8 +450,44 @@ pub fn parse(script: &str) -> Vec<Step> {
                     paths: words(paths),
                 }
             }
+            Some("term") => match p.command(rest) {
+                Step::Run(command) => Step::Term { command, free },
+                other => other,
+            },
+            // what is typed is typed as it is written, indented too
+            Some("type") => p.typing(raw.trim_start()[word.len()..].trim_end()),
+            Some("press") => match into(rest) {
+                (id, rest) if !rest.trim().is_empty() => match keys::parse(rest) {
+                    Ok(all) => Step::Type {
+                        id,
+                        typed: Typed::Keys(all),
+                    },
+                    Err(word) => Step::Bad(format!(
+                        "`{}` is no key; there are enter tab esc space backspace delete up down left right home end \
+                         pageup pagedown f1-f12 ctrl-X alt-X and single characters, each also as down*3; for text use type",
+                        crate::parse::short(&word, 40)
+                    )),
+                },
+                _ => Step::Bad("write it as: press [@N] KEY..., such as press down enter".into()),
+            },
+            Some(kind @ ("run" | "start")) if free => match p.command(rest) {
+                Step::Run(command) => Step::Free {
+                    command,
+                    start: kind == "start",
+                },
+                other => other,
+            },
             Some("run") if matches!(typed.as_str(), "bash" | "sh") => p.command(&line),
             Some("run") => p.command(rest),
+            Some("start") => match p.command(rest) {
+                Step::Run(command) => Step::Start(command),
+                other => other,
+            },
+            Some("wait") => wait(rest),
+            Some("stop") => match ids(rest) {
+                Some(ids) => Step::Stop(ids),
+                None => Step::Bad("write it as: stop @N".into()),
+            },
             Some("diff") => Step::Diff,
             Some("undo") => Step::Undo,
             Some("move") => match words(rest).as_slice() {
@@ -360,13 +512,82 @@ pub fn parse(script: &str) -> Vec<Step> {
             }
             Some(name) => Step::Bad(format!("`{name}` needs a target")),
             None => Step::Bad(format!(
-                "`{}` is not a step. Steps: show, find, refs, edit, after, before, write, delete, move, run, diff, undo; for a shell command write `run {}`",
+                "`{}` is not a step. Steps: show, find, refs, edit, after, before, write, delete, move, run, start, term, type, press, wait, stop, agent, diff, undo; for a shell command write `run {}`",
                 crate::parse::short(word, 40),
                 crate::parse::short(&line, 60),
             )),
         });
     }
     steps
+}
+
+/// `@3 @4`, all of it.
+fn ids(text: &str) -> Option<Vec<u32>> {
+    let words = text.split([' ', ',']).filter(|w| !w.is_empty());
+    words.map(|w| w.strip_prefix('@').unwrap_or(w).parse().ok()).collect()
+}
+
+/// The `@3` that a line may begin with, and the rest after one space.
+fn into(text: &str) -> (Option<u32>, &str) {
+    let named = text.trim_start().strip_prefix('@');
+    let (word, rest) = named.map_or(("", ""), |n| n.split_once(' ').unwrap_or((n, "")));
+    match word.trim_end_matches(':').parse() {
+        Ok(n) => (Some(n), rest),
+        Err(_) => (None, text.strip_prefix(' ').unwrap_or(text)),
+    }
+}
+
+/// `90`, `90s`, `5m`, as seconds.
+fn seconds(word: &str) -> Option<u64> {
+    let digits = word.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let n: u64 = digits.parse().ok()?;
+    match &word[digits.len()..] {
+        "" | "s" | "sec" | "secs" | "second" | "seconds" => Some(n),
+        "m" | "min" | "mins" | "minute" | "minutes" => n.checked_mul(60),
+        _ => None,
+    }
+}
+
+/// `wait [@N...] [SECONDS] [for TEXT]`
+fn wait(rest: &str) -> Step {
+    let (mut ids, mut secs, mut text) = (Vec::new(), None, None);
+    let mut rest = rest.trim();
+    while !rest.is_empty() {
+        let (word, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let after = after.trim();
+        if let Some(n) = word
+            .trim_end_matches(',')
+            .strip_prefix('@')
+            .and_then(|n| n.parse().ok())
+        {
+            ids.push(n);
+        } else if let Some(n) = seconds(word) {
+            secs = Some(n);
+            // `5 minutes`
+            let unit = after.split_whitespace().next().unwrap_or("");
+            if word.bytes().all(|b| b.is_ascii_digit())
+                && unit.starts_with(|c: char| c.is_ascii_alphabetic())
+                && let Some(n) = seconds(&format!("{word}{unit}"))
+            {
+                secs = Some(n);
+                rest = after[unit.len()..].trim();
+                continue;
+            }
+        } else if matches!(word, "for" | "until") && !after.is_empty() {
+            // `wait for @3`, `wait @3 for 60s`
+            let next = after.split_whitespace().next().unwrap_or("");
+            if !next.starts_with('@') && seconds(after).is_none() {
+                let quote = after.chars().next().filter(|c| matches!(c, '"' | '\'' | '`'));
+                let bare = quote.and_then(|q| after.strip_prefix(q)?.strip_suffix(q));
+                text = Some(bare.unwrap_or(after).to_string());
+                break;
+            }
+        } else {
+            return Step::Bad("write it as: wait @N [SECONDS] [for TEXT]".into());
+        }
+        rest = after;
+    }
+    Step::Wait { ids, secs, text }
 }
 
 fn is_diff_line(line: &&str) -> bool {
@@ -605,6 +826,55 @@ impl<'a> Parser<'a> {
         Step::Bad(format!(
             "the text opened with <<{tag} is never closed: end it with a line that is only {tag}, not indented. Nothing from there on was done"
         ))
+    }
+
+    /// `agent [@NAME | @N] TASK`, the task on this line or up to END. It is prose: quotes in it are left alone.
+    fn brief(&mut self, rest: &str, edit: bool, start: bool) -> Step {
+        let (who, rest) = match rest.strip_prefix('@') {
+            Some(named) => named.split_once(char::is_whitespace).unwrap_or((named, "")),
+            None => ("", rest),
+        };
+        let mut task = rest.trim().to_string();
+        if let Some((before, tag)) = heredoc(rest.trim()) {
+            let Some(text) = self.body(tag) else {
+                return self.unclosed(tag);
+            };
+            task = format!("{before}\n{text}").trim().to_string();
+        }
+        if task.is_empty() {
+            return Step::Bad("write it as: agent TASK, or agent <<END, the task on lines of its own, END".into());
+        }
+        let after = who.parse().ok();
+        Step::Agent(Brief {
+            task,
+            edit,
+            name: (!who.is_empty() && after.is_none()).then(|| who.to_lowercase()),
+            after,
+            start,
+        })
+    }
+
+    /// `type [@N] TEXT`, or the lines up to END.
+    fn typing(&mut self, rest: &str) -> Step {
+        let (id, text) = into(rest);
+        let mut text = text.to_string();
+        if let Some(("", tag)) = heredoc(text.trim()) {
+            match self.body(tag) {
+                Some(body) => text = body,
+                None => return self.unclosed(tag),
+            }
+        } else if let Some(tag) = shell_heredoc(&text) {
+            // meant for the shell that runs there; without its end, the line is all there is
+            let at = self.at;
+            match self.body(&tag) {
+                Some(body) => text = format!("{text}\n{body}\n{tag}"),
+                None => self.at = at,
+            }
+        }
+        Step::Type {
+            id,
+            typed: Typed::Text(text),
+        }
     }
 
     fn command(&mut self, rest: &str) -> Step {
@@ -1207,6 +1477,31 @@ mod tests {
         }
         assert_eq!(one("bash x"), Step::Run("bash x".into()));
         assert_eq!(one("sh x"), Step::Run("sh x".into()));
+    }
+
+    #[test]
+    fn a_task_for_a_helper_is_prose() {
+        let brief = |script: &str| match one(script) {
+            Step::Agent(brief) => brief,
+            other => panic!("{other:?}"),
+        };
+        let b = brief("agent find out why it doesn't build | and say so");
+        assert_eq!(b.task, "find out why it doesn't build | and say so");
+        assert!(!b.edit && !b.start && b.name.is_none() && b.after.is_none());
+        let b = brief("start agent! @Codex fix <<END\na \"b\nrun x\nEND");
+        assert_eq!(
+            (b.task.as_str(), b.name.as_deref()),
+            ("fix\na \"b\nrun x", Some("codex"))
+        );
+        assert!(b.edit && b.start);
+        assert_eq!(b.label(), "agent! @codex fix");
+        let b = brief("agent @3 and the tests?");
+        assert_eq!((b.task.as_str(), b.after), ("and the tests?", Some(3)));
+        assert!(matches!(one("agent"), Step::Bad(_)) && matches!(one("agent @codex"), Step::Bad(_)));
+        assert!(matches!(parse("agent <<END\nno end")[..], [Step::Bad(_)]));
+        // a program of that name is a command like any other
+        assert_eq!(one("start agents serve"), Step::Start("agents serve".into()));
+        assert_eq!(one("run agent x"), Step::Run("agent x".into()));
     }
 
     #[test]

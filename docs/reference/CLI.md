@@ -260,7 +260,7 @@ Install it with `cargo install --locked --path cli`, then type `ringo` to open R
 - Give a task to several agents at once, each in its own copy, run Ringo's pipelines with them, and watch every job
   and subagent as it runs.
 - On first start, the shell finds the agents installed on your computer and signs you in.
-- One switch (`/mode ask|auto|read`, or Shift-Tab) sets how far every agent may go before it asks you.
+- One switch (`/mode ask|auto|read|full`, or Shift-Tab) sets how far every agent may go before it asks you.
 
 Start with the step-by-step [user guide](../guides/USER-GUIDE.md) (`/help` in the shell). The full reference is
 [docs/reference/SHELL.md](SHELL.md).
