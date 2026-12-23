@@ -8,12 +8,100 @@ const COUNT_MARK: &str = "[Ringo repeat count";
 const COUNT_LABEL: &str = "[repeats counted] ";
 const COUNT_HEADER: &str = "Owner excerpts (Ringo marks line counts in brackets):\n";
 const EXACT_NOTICE: &str = "the owner's words are exact";
+const SELECT_NOTICE: &str = " It was too long to send whole: […] marks where something is left out, and a turn's \
+                             [lines] are where it is in that file.";
+const SELECT_NOTICE_ALONE: &str = " It was too long to send whole: […] marks where something is left out.";
 const COUNT_NOTICE: &str = "repeat counts are Ringo metadata. Read the original record for literal owner input";
 
 fn count_repeats_enabled(agent: Agent, mode: context_policy::Mode) -> bool {
     matches!(agent.spec().adapter, Adapter::Claude | Adapter::Codex)
         && mode == context_policy::Mode::Adaptive
         && std::env::var_os("RINGO_COMPACT_REPEATS").is_some_and(|v| v == "1")
+}
+
+/// A step as a record keeps it: to STEP_CHARS, marked "…" where cut. A failed step ends in what became of it
+/// (` · exit 2`, or the tool's error), and that end is kept inside the bound: a cut never hides why it failed.
+fn step_head(step: &str, redact: bool) -> String {
+    // Inspect the step before shortening it, including in complete records and the recovery file.
+    let clean;
+    let step = if redact {
+        clean = record_select::step_without_secrets(step);
+        &clean
+    } else {
+        step
+    };
+    let upto = |text: &str, n: usize| match text.char_indices().nth(n) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_string(),
+    };
+    if step.chars().count() <= STEP_CHARS {
+        return step.to_string();
+    }
+    match step.rsplit_once(" · ").filter(|_| step.starts_with(parse::FAILED)) {
+        Some((body, end)) => {
+            let end = upto(end, STEP_CHARS / 2);
+            format!("{} · {end}", upto(body, STEP_CHARS - 3 - end.chars().count()))
+        }
+        None => upto(step, STEP_CHARS),
+    }
+}
+
+/// How a record that does not hold everything is made: picked by what it is worth (`record_select`).
+struct Pick {
+    /// The line of the whole record its first turn is on; None where the agent is given no whole record to open.
+    first_line: Option<usize>,
+    weights: record_select::Weights,
+    /// Set when the latest record made with this was picked: one that holds everything, or cannot be, is not.
+    used: std::cell::Cell<bool>,
+}
+
+impl Pick {
+    fn new(first_line: Option<usize>, weights: record_select::Weights) -> Self {
+        let used = std::cell::Cell::new(false);
+        Pick {
+            first_line,
+            weights,
+            used,
+        }
+    }
+}
+
+/// As many files' changes as fit `room` bytes, each whole: `newest` names files, the last touched first, and those go
+/// first. The start of the first one when not even that fits.
+fn whole_files(diff: &str, newest: &[String], room: usize) -> String {
+    if diff.len() <= room {
+        return diff.to_string();
+    }
+    let mut files: Vec<&str> = Vec::new();
+    let mut start = 0;
+    for (at, _) in diff.match_indices("\ndiff --git ") {
+        files.push(&diff[start..=at]);
+        start = at + 1;
+    }
+    files.push(&diff[start..]);
+    let touched = |file: &str| {
+        let head = file.lines().next().unwrap_or("");
+        newest
+            .iter()
+            .position(|name| head.ends_with(name.as_str()))
+            .unwrap_or(usize::MAX)
+    };
+    files.sort_by_key(|file| touched(file)); // stable: git's order among the rest
+    let mark = |n: usize| format!("(the change to {n} more files is in the whole record)\n");
+    let space = room.saturating_sub(mark(files.len()).len());
+    let mut out = String::new();
+    let mut left = 0;
+    for file in &files {
+        if out.len() + file.len() <= space {
+            out.push_str(file);
+        } else {
+            left += 1;
+        }
+    }
+    if out.is_empty() {
+        return record_head(files[0], room);
+    }
+    out + &mark(left)
 }
 
 fn repeat_markers(text: &str) -> bool {
@@ -285,10 +373,15 @@ impl Session {
                 (true, false) => format!("the turns before the restart and {span}"),
                 _ => span,
             };
+            // agy opens the whole record only in read mode, so elsewhere no line of it is named
+            let opens_whole = agent.spec().adapter != Adapter::Agy || self.mode == Mode::Read;
+            let mut pick = self
+                .select_record
+                .then(|| Pick::new(opens_whole.then_some(1), record_select::Weights::default()));
             let (record, whole, complete) = if fresh {
-                self.fresh_record_within(agent, turns, rich, limit, true)
+                self.fresh_record_picked(agent, turns, rich, limit, true, pick.as_mut())
             } else {
-                self.record_full(turns, 0)
+                self.assemble_record(turns, 0, RECORD_BYTES, false, pick.as_ref())
             };
             let head = match fresh {
                 true => "Ringo's record of this conversation so far, which you start fresh from",
@@ -301,11 +394,18 @@ impl Session {
                                    constraint or detail.",
                 self.jobs[id - 1].dir.join("record.md").display()
             );
-            let whole_at = if complete || (agent.spec().adapter == Adapter::Agy && self.mode != Mode::Read) {
+            let mut whole_at = if complete || !opens_whole {
                 String::new()
             } else {
                 pointer.clone()
             };
+            if pick.as_ref().is_some_and(|pick| pick.used.get()) {
+                whole_at += if opens_whole {
+                    SELECT_NOTICE
+                } else {
+                    SELECT_NOTICE_ALONE
+                };
+            }
             // A restart may carry a counted excerpt even after the option is disabled.
             let owner_notice = if (count_repeats_enabled(agent, mode) || self.carried(agent).is_some())
                 && record.contains(COUNT_MARK)
@@ -323,7 +423,9 @@ impl Session {
                 text = format!("{}\n\n{text}", self.turn_policy.handoff_instruction);
             }
             let about = (text.len() as u64).div_ceil(4); // the owner's message goes either way
-            let wrap = text.len() - record.trim_end().len() + if whole_at.is_empty() { pointer.len() } else { 0 };
+            // a complete record rebuilt shorter names the whole one, and may be picked
+            let notices = pointer.len() + if self.select_record { SELECT_NOTICE.len() } else { 0 };
+            let wrap = text.len() - record.trim_end().len() + if whole_at.is_empty() { notices } else { 0 };
             let ids: Vec<usize> = turns.iter().map(|j| j.id).collect();
             Some(Candidate {
                 fresh,
@@ -837,6 +939,18 @@ impl Session {
         limit: usize,
         anchored: bool,
     ) -> (String, String, bool) {
+        self.fresh_record_picked(agent, turns, cap, limit, anchored, None)
+    }
+
+    fn fresh_record_picked(
+        &self,
+        agent: Agent,
+        turns: &[&Job],
+        cap: usize,
+        limit: usize,
+        anchored: bool,
+        mut pick: Option<&mut Pick>,
+    ) -> (String, String, bool) {
         let mut anchor = if anchored {
             self.ground_truth_anchor()
         } else {
@@ -862,12 +976,23 @@ impl Session {
             }
         };
         let count_repeats = count_repeats_enabled(agent, self.context_mode);
-        let render = |cap, limit| self.assemble_record(turns, cap, limit, count_repeats);
+        let separator = "\n\n(Ringo restarted here; the turns since are numbered from #1 again)\n\n";
+        if let Some(Pick {
+            first_line: Some(line), ..
+        }) = pick.as_mut()
+        {
+            // what stands before the turns in the whole record: the anchor, and the record a restart carried
+            let lines = |text: &str| text.matches('\n').count();
+            *line += lines(&anchor);
+            if let Some(before) = self.carried(agent).filter(|b| !b.trim().is_empty()) {
+                *line += lines(before.trim_end()) + lines(separator);
+            }
+        }
+        let render = |cap, limit| self.assemble_record(turns, cap, limit, count_repeats, pick.as_deref());
         let Some(before) = self.carried(agent) else {
             let (rec, whole, complete) = render(cap.saturating_sub(anchor.len()), limit);
             return (prepend(rec), prepend(whole), complete);
         };
-        let separator = "\n\n(Ringo restarted here; the turns since are numbered from #1 again)\n\n";
         let older_room = if bounded && !turns.is_empty() {
             before.len().min(limit / 3).saturating_add(separator.len())
         } else {
@@ -930,10 +1055,93 @@ impl Session {
     /// it is ever given: an adaptive record (MIN_ADAPTIVE_RECORD_BYTES) less the anchor, of which the turns before a
     /// restart may take a third and the separator (70 bytes), and the 128 bytes held back for a notice.
     pub(super) fn record_within(&self, turns: &[&Job], cap: usize, limit: usize) -> (String, String, bool) {
-        self.assemble_record(turns, cap, limit, false)
+        self.assemble_record(turns, cap, limit, false, None)
     }
 
-    fn assemble_record(&self, turns: &[&Job], cap: usize, limit: usize, count_repeats: bool) -> (String, String, bool) {
+    /// `turns` as `record_select` reads them: what each said and ran, and where it is in the whole record.
+    fn turns_to_pick(&self, turns: &[&Job], whole: &[String], first_line: Option<usize>) -> Vec<record_select::Turn> {
+        let mut line = first_line;
+        turns
+            .iter()
+            .zip(whole)
+            .map(|(j, text)| {
+                let who = match j.kind {
+                    Kind::Agent { agent, .. } => agent.name(),
+                    Kind::Ringo { .. } => "ringo",
+                };
+                let asker = self.asker(j);
+                let count = text.trim_end().lines().count();
+                let lines = line.map(|at| (at, at + count.saturating_sub(1)));
+                line = line.map(|at| at + text.matches('\n').count() + 1); // the turns are joined by a line end
+                let reply = j.reply().trim().to_string();
+                let mut seen = BTreeSet::new();
+                let (failed, done): (Vec<&String>, Vec<&String>) = j
+                    .steps
+                    .iter()
+                    .filter(|s| seen.insert(s.as_str()))
+                    .partition(|s| parse::StepMeta::from_display(s).is_failed());
+                let (ran, other): (Vec<&String>, Vec<&String>) = done.into_iter().partition(|s| s.starts_with("$ "));
+                // a command known by its step alone (Ringo's own tools run some); a kept one's step is its first line
+                let kept = |step: &str| j.commands.iter().any(|c| c.starts_with(step.trim_end_matches('…')));
+                let known = ran.iter().map(|s| &s[2..]).filter(|s| !kept(s));
+                let known = known.map(record_select::without_secrets).filter(|c| !c.is_empty());
+                let told =
+                    |steps: Vec<&String>| -> Vec<String> { steps.into_iter().map(|s| step_head(s, true)).collect() };
+                record_select::Turn {
+                    head: match asker {
+                        Some(asker) => format!("#{} · {asker} asked {who} (relayed by Ringo): ", j.id),
+                        None => format!("#{} · the owner to {who}: ", j.id),
+                    },
+                    reply_head: match (&j.status, reply.is_empty()) {
+                        (Status::Done, _) => format!("{who}: "),
+                        (Status::Failed(why), true) => format!("{who}: (failed: {})", parse::short(why, 300)),
+                        (Status::Failed(why), false) => {
+                            format!(
+                                "{who} (failed: {}; what it said before it ended): ",
+                                parse::short(why, 300)
+                            )
+                        }
+                        (_, true) => format!("{who}: (stopped before it finished)"),
+                        (_, false) => format!("{who} (stopped before it finished; what it said by then): "),
+                    },
+                    ended_badly: j.status != Status::Done,
+                    owner: asker.is_none(),
+                    talk: j.talk || asker.is_some(),
+                    said: j.title_full.trim().to_string(),
+                    reply,
+                    failed: told(failed),
+                    commands: j.commands.iter().cloned().chain(known).collect(),
+                    steps: told(other),
+                    changed: match j.changed.is_empty() {
+                        false => j.changed.clone(),
+                        true => j.touched.iter().cloned().collect(),
+                    },
+                    read: j.read.clone(),
+                    undone: j.undone,
+                    lines,
+                }
+            })
+            .collect()
+    }
+
+    /// The agent whose question `j` answers: a question another agent put through Ringo is not the owner's words.
+    fn asker(&self, j: &Job) -> Option<&'static str> {
+        j.handoff_from
+            .or_else(|| j.asked_by.as_ref().map(|(by, _)| *by))
+            .and_then(|by| match self.jobs.get(by.checked_sub(1)?)?.kind {
+                Kind::Agent { agent, .. } => Some(agent.name()),
+                Kind::Ringo { .. } => None,
+            })
+    }
+
+    fn assemble_record(
+        &self,
+        turns: &[&Job],
+        cap: usize,
+        limit: usize,
+        count_repeats: bool,
+        pick: Option<&Pick>,
+    ) -> (String, String, bool) {
         // Never mix literal count syntax in one owner turn with generated metadata in another.
         let count_repeats = count_repeats && !turns.iter().any(|j| repeat_markers(&j.title_full));
         debug_assert!(((MIN_ADAPTIVE_RECORD_BYTES - ANCHOR_BYTES) * 2 / 3 - 128..=RECORD_BYTES).contains(&limit));
@@ -941,37 +1149,11 @@ impl Session {
             Some((at, _)) => format!("{}… (cut; the whole is in the record)", &text[..at]),
             None => text.to_string(),
         };
-        // A step as a record keeps it: to STEP_CHARS, marked "…" where cut. A failed step ends in what became of it
-        // (` · exit 2`, or the tool's error), and that end is kept inside the bound: a cut never hides why it failed.
-        let step_head = |step: &str| -> String {
-            let upto = |text: &str, n: usize| match text.char_indices().nth(n) {
-                Some((at, _)) => format!("{}…", &text[..at]),
-                None => text.to_string(),
-            };
-            if step.chars().count() <= STEP_CHARS {
-                return step.to_string();
-            }
-            match step.rsplit_once(" · ").filter(|_| step.starts_with(parse::FAILED)) {
-                Some((body, end)) => {
-                    let end = upto(end, STEP_CHARS / 2);
-                    format!("{} · {end}", upto(body, STEP_CHARS - 3 - end.chars().count()))
-                }
-                None => upto(step, STEP_CHARS),
-            }
-        };
         let who = |j: &Job| match j.kind {
             Kind::Agent { agent, .. } => agent.name(),
             Kind::Ringo { .. } => "ringo",
         };
-        // a question another agent put through Ringo is not the owner's words
-        let asker = |j: &Job| {
-            j.handoff_from
-                .or_else(|| j.asked_by.as_ref().map(|(by, _)| *by))
-                .and_then(|by| match self.jobs.get(by.checked_sub(1)?)?.kind {
-                    Kind::Agent { agent, .. } => Some(agent.name()),
-                    Kind::Ringo { .. } => None,
-                })
-        };
+        let asker = |j: &Job| self.asker(j);
         // The owner's words in left-out turns, newest first into `room` bytes, told oldest first. A relayed question
         // is not the owner's, so it is not here (the coverage index still names its turn).
         let owner_words = |omitted: &[&Job], room: usize| {
@@ -1093,8 +1275,8 @@ impl Session {
                     .into_iter()
                     .filter_map(|s| counts.remove(s).map(|count| (s, count)))
                     .map(|(s, count)| match count {
-                        1 => step_head(s),
-                        n => format!("{} ({n} times)", step_head(s)),
+                        1 => step_head(s, self.select_record || pick.is_some()),
+                        n => format!("{} ({n} times)", step_head(s, self.select_record || pick.is_some())),
                     })
                     .collect();
                 part += &format!("steps ({} in all): {}\n", j.steps.len(), steps.join(" | "));
@@ -1238,6 +1420,7 @@ impl Session {
         }
         let mut whole: Vec<String> = turns.iter().map(|j| render(j, true, true)).collect();
         let mut diff_cut = false;
+        let mut change = None;
         // The change the turns made: from before the first to after the one that ended last (agents work side by
         // side, so that need not be the last in the list), in their files only.
         // ceiling: a file one of these turns changed that a turn left out of them (its agent's own) changed too
@@ -1264,6 +1447,7 @@ impl Session {
                     kept.push(format!("{label}{shown}"));
                 }
                 whole.push(format!("{label}{diff}"));
+                change = Some(diff);
             }
         }
         // The rich tier: the saving pays for the replies and steps the lean record cut.
@@ -1297,8 +1481,150 @@ impl Session {
             };
             complete &= kept[at] == bare;
         }
-        (kept.join("\n"), whole.join("\n"), complete)
+        let recent = kept.join("\n");
+        if let Some(pick) = pick {
+            pick.used.set(false);
+        }
+        let Some(pick) = pick.filter(|_| !complete) else {
+            return (recent, whole.join("\n"), complete);
+        };
+        // The commands as they were run are nowhere in the steps when the agent describes them instead.
+        for (j, text) in turns.iter().zip(&mut whole).filter(|(j, _)| !j.commands.is_empty()) {
+            let ran: Vec<String> = j.commands.iter().map(|c| format!("$ {c}\n")).collect();
+            text.push_str(&format!("commands it ran:\n{}", ran.concat()));
+        }
+        // Never more bytes than the record this stands in for, so what the context policy decided on still holds.
+        // Charge the extra instructions as well as the selected text. Both versions already
+        // include the recovery pointer when a whole record can be opened.
+        let notice = if pick.first_line.is_some() {
+            SELECT_NOTICE
+        } else {
+            SELECT_NOTICE_ALONE
+        };
+        let budget = recent.trim_end().len().saturating_sub(notice.len());
+        let label = "The change these turns made, as git shows it:\n";
+        let share = change
+            .as_ref()
+            .map_or(0, |d| (label.len() + d.len() + 1).min(budget / 5));
+        let ids: Vec<usize> = turns.iter().map(|j| j.id).collect();
+        let parts = self.turns_to_pick(turns, &whole, pick.first_line);
+        let picked = record_select::select(&parts, &ids, budget - share, &pick.weights);
+        let Some(mut record) = picked else {
+            return (recent, whole.join("\n"), complete);
+        };
+        pick.used.set(true);
+        if let Some(diff) = change {
+            let room = (budget - record.len()).saturating_sub(label.len() + 1).min(16_000);
+            let newest: Vec<String> = parts
+                .iter()
+                .rev()
+                .flat_map(|t| t.changed.iter().rev().cloned())
+                .collect();
+            let shown = whole_files(&diff, &newest, room);
+            if !shown.is_empty() {
+                record.push_str(&format!("\n{label}{shown}"));
+            }
+        }
+        (record, whole.join("\n"), complete)
     }
+}
+
+/// Records at every turn of a recorded conversation, for `recordrun` (scripts/record_replay.py): `{"turns": [...],
+/// "budgets": [...], "arms": [...], "features": bool}` in, one line per record out. No agent runs.
+#[cfg(feature = "turnrun")]
+pub fn replay_records(job: &serde_json::Value, out: &mut dyn std::io::Write) -> Result<(), String> {
+    use serde_json::{Value, json};
+    let text = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
+    let list = |v: &Value, key: &str| -> Vec<String> {
+        let items = v[key].as_array().map(Vec::as_slice).unwrap_or_default();
+        items.iter().filter_map(Value::as_str).map(str::to_string).collect()
+    };
+    // a folder this call made, and nobody else can read: it is removed at the end
+    let home = (0..100)
+        .map(|n| std::env::temp_dir().join(format!("ringo-recordrun-{}-{n}", std::process::id())))
+        .find(|dir| fs::create_dir(dir).is_ok())
+        .ok_or("cannot create a folder for the replay")?;
+    let repo = home.join("repo");
+    let result = (|| {
+        private_dir(&home)?;
+        private_dir(&repo)?;
+        let mut s = Session::with_state(&repo, &home.join("state"))?;
+        // The replay arm controls selection, independent of the invoking shell's settings.
+        s.select_record = false;
+        let turns = job["turns"].as_array().ok_or("turns must be a list")?;
+        for turn in turns {
+            let agent = Agent::from_name(&text(turn, "agent")).ok_or("unknown agent")?;
+            let id = s.new_job(Kind::Agent { agent, write: false }, &text(turn, "owner"))?;
+            let j = &mut s.jobs[id - 1];
+            j.status = Status::Done;
+            j.steps = list(turn, "steps");
+            j.touched = list(turn, "touched").into_iter().collect();
+            j.read = list(turn, "read");
+            list(turn, "commands")
+                .iter()
+                .for_each(|c| j.keep_command(&command_for_record(c)));
+            fs::write(j.dir.join("reply.md"), text(turn, "reply")).map_err(|e| e.to_string())?;
+        }
+        let arms = list(job, "arms");
+        for at in 3..turns.len() {
+            let lane: Vec<&Job> = s.jobs[..at].iter().collect();
+            if job["features"] == true {
+                let whole = vec![String::new(); lane.len()];
+                let known = record_select::features(&s.turns_to_pick(&lane, &whole, None));
+                writeln!(out, "{}", json!({"at": at, "terms": known})).map_err(|e| e.to_string())?;
+            }
+            // The archive is independent of the byte budget. Send it once per arm and boundary.
+            let mut sent = BTreeSet::new();
+            for budget in job["budgets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+            {
+                if !((MIN_ADAPTIVE_RECORD_BYTES - ANCHOR_BYTES) * 2 / 3 - 128..=RECORD_BYTES)
+                    .contains(&(budget as usize))
+                {
+                    return Err(format!("unsupported record budget: {budget}"));
+                }
+                let limit = budget as usize;
+                let began = Instant::now();
+                let (recent, recent_whole, complete) = s.assemble_record(&lane, limit, limit, false, None);
+                let recent_took = began.elapsed();
+                if complete {
+                    continue; // everything fits: nothing is chosen
+                }
+                for arm in &arms {
+                    let weights = match arm.as_str() {
+                        "recent" => None,
+                        "select" => Some(record_select::Weights::default()),
+                        name => Some(
+                            name.strip_prefix("no-")
+                                .and_then(record_select::Weights::without)
+                                .ok_or("unknown arm")?,
+                        ),
+                    };
+                    let began = Instant::now();
+                    let (record, whole, took, notice_bytes) = match weights {
+                        None => (recent.clone(), recent_whole.clone(), recent_took, 0),
+                        Some(weights) => {
+                            let pick = Pick::new(Some(1), weights);
+                            let (record, whole, _) = s.assemble_record(&lane, limit, limit, false, Some(&pick));
+                            let notice = if pick.used.get() { SELECT_NOTICE.len() } else { 0 };
+                            (record, whole, began.elapsed(), notice)
+                        }
+                    };
+                    let whole = if sent.insert(arm) { whole.as_str() } else { "" };
+                    let row = json!({"at": at, "budget": budget, "arm": arm, "text": record, "recent_bytes": recent.len(),
+                                     "notice_bytes": notice_bytes,
+                                     "whole": whole, "micros": took.as_micros() as u64});
+                    writeln!(out, "{row}").map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&home);
+    result
 }
 
 #[cfg(test)]
@@ -1323,6 +1649,155 @@ mod tests {
         let id = s.new_job(Kind::Agent { agent, write: false }, task).unwrap();
         s.jobs[id - 1].status = Status::Done;
         id
+    }
+
+    /// A conversation too long to send whole, its commands known and one of them told by its description alone.
+    fn long_conversation(s: &mut Session) {
+        for n in 1..=9 {
+            let id = add_turn(s, &format!("step {n}, please"));
+            let job = &mut s.jobs[id - 1];
+            job.steps = vec!["Run the drain check".into(), "✗ cargo build · exit 101".into()];
+            job.keep_command(&format!("make drain SHARD_ID=shard-{n:02}"));
+            let filler = "This part went as planned and there is nothing more to add to it. ".repeat(20);
+            let reply = format!("{filler}\nThe pool in `pool/size_{n}.rs` stays at {n}04 workers.\n{filler}");
+            fs::write(job.dir.join("reply.md"), reply).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_picked_record_is_no_longer_than_the_one_it_stands_in_for_and_names_the_right_lines() {
+        let mut s = test_session();
+        long_conversation(&mut s);
+        let agent = Agent::from_name("codex").unwrap();
+        s.before.insert(agent, "earlier: keep it flat\nand small".into());
+        let turns = s.lane(agent, s.jobs.len() + 1);
+        for limit in [6_000, 9_000] {
+            let (recent, _, complete) = s.fresh_record_within(agent, &turns, 0, limit, true);
+            assert!(!complete);
+            let mut pick = Pick::new(Some(1), record_select::Weights::default());
+            let (record, whole, complete) = s.fresh_record_picked(agent, &turns, 0, limit, true, Some(&mut pick));
+            assert!(pick.used.get());
+            assert!(
+                !complete && record.trim_end().len() + SELECT_NOTICE.len() <= recent.trim_end().len(),
+                "{} of {}",
+                record.len(),
+                recent.len()
+            );
+            assert!(
+                record.contains(record_select::GAP) && record.contains("keep it flat"),
+                "{record}"
+            );
+            assert!(
+                !recent.contains("SHARD_ID=") && record.contains("$ make drain SHARD_ID=shard-09"),
+                "{record}"
+            );
+            let lines: Vec<&str> = whole.lines().collect();
+            let mut named = 0;
+            for line in record.lines().filter(|l| l.contains("[lines ")) {
+                let (head, rest) = line.split_once("[lines ").unwrap();
+                let (first, last) = rest.split_once(']').unwrap().0.split_once('-').unwrap();
+                let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
+                assert!(
+                    lines[first - 1].starts_with(head),
+                    "line {first} is {:?}, not {head:?}",
+                    lines[first - 1]
+                );
+                assert!(
+                    lines[last - 1].starts_with("$ make drain"),
+                    "line {last} is {:?}",
+                    lines[last - 1]
+                );
+                named += 1;
+            }
+            assert!(named >= 5, "{record}");
+        }
+    }
+
+    #[test]
+    fn a_conversation_that_fits_is_told_whole_whether_or_not_records_are_picked() {
+        let mut s = test_session();
+        add_turn(&mut s, "one");
+        add_turn(&mut s, "two");
+        let agent = Agent::from_name("codex").unwrap();
+        let turns = s.lane(agent, 3);
+        let mut pick = Pick::new(Some(1), record_select::Weights::default());
+        assert_eq!(
+            s.fresh_record_within(agent, &turns, 0, RECORD_BYTES, true),
+            s.fresh_record_picked(agent, &turns, 0, RECORD_BYTES, true, Some(&mut pick))
+        );
+        assert!(!pick.used.get());
+    }
+
+    #[test]
+    fn a_picked_record_takes_commands_from_steps_too_and_no_credential_from_either() {
+        let mut s = test_session();
+        long_conversation(&mut s);
+        let job = s.jobs.last_mut().unwrap();
+        job.keep_command(&command_for_record(&format!(
+            "python3 - <<'EOF'\n{}\nEOF",
+            "work(ROUND_9)\n".repeat(300)
+        )));
+        job.steps = vec![
+            "$ make drain SHARD_ID=shard-09".into(), // kept as a command as well
+            "$ rg LEASE_TTL_MS src/lease.rs".into(), // one of Ringo's own tools ran it
+            "✗ $ mysql --password=hunter2 · exit 1".into(),
+        ];
+        let agent = Agent::from_name("codex").unwrap();
+        let turns = s.lane(agent, s.jobs.len() + 1);
+        let whole = vec![String::new(); turns.len()];
+        let last = s.turns_to_pick(&turns, &whole, None).pop().unwrap();
+        assert_eq!(
+            last.failed,
+            ["✗ [a line that may hold a credential was left out] · exit 1"]
+        );
+        assert_eq!(last.commands.len(), 3, "{:?}", last.commands);
+        assert_eq!(last.commands[0], "make drain SHARD_ID=shard-09");
+        assert_eq!(last.commands[2], "rg LEASE_TTL_MS src/lease.rs");
+        let cut = &last.commands[1];
+        assert!(
+            cut.len() <= 2_000 && cut.ends_with(&format!("\n{}", record_select::GAP)),
+            "{cut}"
+        );
+    }
+
+    #[test]
+    fn command_redaction_covers_complete_records_and_the_recovery_file() {
+        for long in [false, true] {
+            let mut s = test_session();
+            if long {
+                long_conversation(&mut s);
+            }
+            let id = add_turn(&mut s, "test the connection");
+            s.jobs[id - 1].steps = vec![
+                "✗ $ mysql --password=example-only · exit 1".into(),
+                "· $ curl -u test:example-only https://example.org".into(),
+                "$ make check".into(),
+            ];
+            let turns = s.lane(Agent::from_name("codex").unwrap(), id + 1);
+            let pick = Pick::new(Some(1), record_select::Weights::default());
+            let (inline, archive, complete) = s.assemble_record(&turns, 0, 6_000, false, Some(&pick));
+            assert_eq!(complete, !long);
+            assert_eq!(pick.used.get(), long);
+            assert!(!inline.contains("example-only") && !archive.contains("example-only"));
+            assert!(archive.contains("exit 1") && archive.contains("make check"));
+            s.select_record = true;
+            let carried = s.carry_record();
+            assert!(carried.iter().any(|(_, _, text)| text.contains("make check")));
+            assert!(carried.iter().all(|(_, _, text)| !text.contains("example-only")));
+            let saved = fs::read_to_string(s.dir.join("record-codex.md")).unwrap();
+            assert!(!saved.contains("example-only"));
+        }
+    }
+
+    #[test]
+    fn a_change_too_long_to_show_is_shown_a_file_at_a_time_the_last_touched_first() {
+        let file = |name: &str, n: usize| format!("diff --git a/{name} b/{name}\n{}", "+line\n".repeat(n));
+        let diff = [file("a.rs", 50), file("b.rs", 10), file("c.rs", 10)].concat();
+        assert_eq!(whole_files(&diff, &[], diff.len()), diff);
+        let shown = whole_files(&diff, &["c.rs".into(), "a.rs".into()], 260);
+        let mark = "(the change to 1 more files is in the whole record)\n";
+        assert_eq!(shown, [file("c.rs", 10), file("b.rs", 10), mark.into()].concat());
+        assert!(whole_files(&diff, &["a.rs".into()], 120).starts_with("diff --git a/a.rs b/a.rs\n+line"));
     }
 
     #[test]
@@ -1422,7 +1897,7 @@ mod tests {
         }
         let turns = s.lane(agent, s.jobs.len() + 1);
         let (baseline, original, _) = s.record_within(&turns, 0, 9000);
-        let (record, archive, complete) = s.assemble_record(&turns, 0, 9000, true);
+        let (record, archive, complete) = s.assemble_record(&turns, 0, 9000, true, None);
         assert!(!baseline.contains("Change the format to JSON."));
         assert_eq!(original, archive);
         assert!(record.len() < baseline.len() && baseline.len() <= 9000);
@@ -1438,7 +1913,7 @@ mod tests {
         // Verify that the freed bytes don't admit a different reply or an older turn.
         for limit in [4_800, 6_000, 8_000, 9_000, 11_000, RECORD_BYTES] {
             let (before, _, _) = s.record_within(&turns, limit, limit);
-            let (after, _, _) = s.assemble_record(&turns, limit, limit, true);
+            let (after, _, _) = s.assemble_record(&turns, limit, limit, true, None);
             assert!(after.len() <= before.len() && before.len() <= limit);
             let replies = |s: &str| {
                 s.lines()
@@ -1455,7 +1930,7 @@ mod tests {
         let turns = s.lane(agent, s.jobs.len() + 1);
         assert_eq!(
             s.record_within(&turns, 0, 9000),
-            s.assemble_record(&turns, 0, 9000, true)
+            s.assemble_record(&turns, 0, 9000, true, None)
         );
     }
 

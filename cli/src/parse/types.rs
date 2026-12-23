@@ -220,6 +220,8 @@ pub enum Note {
     Read(String),
     /// The agent ran a shell command, which may have written files it does not report (see `Session::end_with`).
     Ran,
+    /// A successful shell command for an opt-in record, after its result arrived.
+    Command(String),
     /// The agent called one of the owner's connectors (an MCP tool): the conversation's next turn keeps them.
     Connector,
     /// The turn cannot succeed; the runner stops the job.

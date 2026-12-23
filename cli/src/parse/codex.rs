@@ -216,6 +216,12 @@ impl Parser {
             ("item/completed", "commandExecution") => {
                 notes.extend(self.refused(item));
                 let how = match (item.get("exitCode").and_then(Value::as_i64), s(item, "status")) {
+                    // A declined item can still have a zero exit code. Don't promote it (or an
+                    // item with no outcome) via the selector's successful-step fallback.
+                    (Some(0), status) if self.capture_commands && !matches!(status, "" | "completed") => {
+                        format!(" · {status}")
+                    }
+                    (None, "") if self.capture_commands => " · outcome unknown".into(),
                     (Some(0), _) => String::new(),
                     (Some(code), _) => format!(" · exit {code}"),
                     (None, "" | "completed") => String::new(),
@@ -250,6 +256,9 @@ impl Parser {
                         short(bare_command(s(item, "command")), 300)
                     )));
                     notes.push(Note::Ran);
+                    if self.capture_commands && how.is_empty() {
+                        notes.push(Note::Command(crate::command_for_record(bare_command(s(item, "command")))));
+                    }
                 }
                 if how.is_empty() {
                     notes.extend(

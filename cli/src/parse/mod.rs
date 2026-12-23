@@ -226,6 +226,7 @@ pub(super) const PREVIEW: usize = 8;
 pub(super) const NEW_FILE_PREVIEW: usize = 4;
 
 pub struct Parser {
+    pub(crate) capture_commands: bool,
     style: Style,
     line_number: usize,
     pub(super) reply: String,
@@ -659,6 +660,7 @@ impl Parser {
 
     pub fn new(style: Style) -> Parser {
         Parser {
+            capture_commands: false,
             style,
             line_number: 0,
             reply: String::new(),

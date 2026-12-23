@@ -2322,3 +2322,53 @@ fn events_every_current_vendor_turn_sends_are_not_unknown() {
         );
     }
 }
+
+#[test]
+fn only_successful_command_results_enter_opt_in_history() {
+    let mut claude = Parser::new(Style::Claude);
+    claude.capture_commands = true;
+    let request = |id: &str| {
+        json!({"type":"assistant","message":{"id":id,"content":[
+            {"type":"tool_use","id":id,"name":"Bash","input":{"command":format!("make {id}"),"description":"Run check"}}
+        ]}})
+        .to_string()
+    };
+    let result = |id: &str, failed: bool| {
+        json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":id,"is_error":failed,"content":if failed {"permission denied"} else {"ok"}}
+        ]}}).to_string()
+    };
+    let commands = |notes: Vec<Note>| {
+        notes
+            .into_iter()
+            .filter_map(|n| match n {
+                Note::Command(c) => Some(c),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for id in ["declined", "ok", "pending"] {
+        let notes = claude.line(&request(id));
+        assert!(notes.contains(&Note::Ran));
+        assert!(commands(notes).is_empty());
+    }
+    assert_eq!(commands(claude.line(&result("ok", false))), ["make ok"]);
+    assert!(commands(claude.line(&result("declined", true))).is_empty());
+    assert!(commands(claude.line(r#"{"type":"result","subtype":"success","result":"done"}"#)).is_empty());
+    let mut codex = Parser::new(Style::Codex);
+    codex.capture_commands = true;
+    let missing = r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","command":"make test"}}}"#;
+    let notes = codex.line(missing);
+    assert!(notes.contains(&Note::Step("✗ $ make test · outcome unknown".into())));
+    assert!(commands(notes).is_empty());
+    for (status, code) in [("declined", 0), ("failed", 1), ("completed", 1), ("completed", 0)] {
+        let line = json!({"method":"item/completed","params":{"item":{"type":"commandExecution",
+            "command":"make test","exitCode":code,"status":status}}});
+        let got = commands(codex.line(&line.to_string()));
+        if status == "completed" && code == 0 {
+            assert_eq!(got, ["make test"]);
+        } else {
+            assert!(got.is_empty());
+        }
+    }
+}

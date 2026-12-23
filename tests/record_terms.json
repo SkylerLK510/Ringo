@@ -1,0 +1,50 @@
+[
+ [
+  "Look at cli/src/lib.rs, then rerun.",
+  [
+   "cli/src/lib.rs",
+   "lib.rs"
+  ]
+ ],
+ [
+  "Set RATE_LIMIT_MS to 2500 (was 40).",
+  [
+   "2500",
+   "rate_limit_ms"
+  ]
+ ],
+ [
+  "plain words only, nothing here",
+  []
+ ],
+ [
+  "fooBar and Parser::step at v1.2.3-rc.1",
+  [
+   "foobar",
+   "parser::step",
+   "v1.2.3-rc.1"
+  ]
+ ],
+ [
+  "see https://example.com/a/b12?c=d.",
+  [
+   "b12",
+   "https://example.com/a/b12"
+  ]
+ ],
+ [
+  "a-b well-known feat/selected-record x-y-z-w",
+  [
+   "feat/selected-record",
+   "x-y-z-w"
+  ]
+ ],
+ [
+  "50% of 8443 and #217, 日本語 naïve_test",
+  [
+   "217",
+   "8443",
+   "ve_test"
+  ]
+ ]
+]
