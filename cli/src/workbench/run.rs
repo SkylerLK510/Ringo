@@ -393,7 +393,16 @@ impl Workbench {
         let sight = cage::seen(&self.cfg.root, &now);
         let output = &output[output.floor_char_boundary(output.len().saturating_sub(16 << 10))..];
         let mut out: Vec<String> = Vec::new();
+        // A variable the command names matters more than incidental paths in its output.
+        let secrets = cage::secrets_in_env();
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
         for text in [command, output] {
+            let words: HashSet<&str> = text.split(|c| !word(c)).collect();
+            for name in &secrets {
+                if words.contains(name.as_str()) && !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
             for name in PATHS
                 .captures_iter(text)
                 .take(400)
@@ -412,13 +421,6 @@ impl Workbench {
                 }
             }
         }
-        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-        let words: HashSet<&str> = command.split(|c| !word(c)).chain(output.split(|c| !word(c))).collect();
-        out.extend(
-            cage::secrets_in_env()
-                .into_iter()
-                .filter(|name| words.contains(name.as_str())),
-        );
         out
     }
 

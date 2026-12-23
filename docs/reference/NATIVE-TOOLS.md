@@ -124,7 +124,7 @@ the steps that read, and what follows is open in it:
 - a file or folder you name by its full path in a message, and what you allowed for the session.
 
 Keys, passwords, histories and conversations (`~/.ssh`, `~/.aws`, `~/.netrc`, `~/.zsh_history`, browsers' data, the
-agents' own logins and more) stay closed inside a folder you opened as well, until you name or allow the very file. So do
+agents' own logins and more) stay closed inside a folder you opened as well, until you explicitly approve the file. Naming it in a message does not grant access. So do
 other disks, the keychain, and variables whose name or value looks like a secret. A command that was refused something is
 told what, and can ask you with `run!`.
 
@@ -133,8 +133,9 @@ What this does not do:
 - **What is in the project can be sent**, a `.env` in it included, as with the agents' own tools. Turn the web off
   (`/connect web no`) where that matters.
 - Outside your home folder and other disks everything on the system can be read.
-- On Linux, `.env` files of projects beside this one are found by a search: four folders deep, and up to 20,000 files.
-  Any past that can be read.
+- On Linux the sandbox checks neighboring folders for `.env` files up to 16 levels deep and 20,000 entries.
+  It hides unchecked folders, including neighboring `.git`, `.venv`, `node_modules` and `target` directories.
+  Explicit folder grants can reopen them.
 - In `full` mode, and for a command you let out, nothing is closed.
 
 ## Commands in the background
@@ -157,7 +158,8 @@ In the shell, the ones that run are listed below the jobs. `/show claude@3` prin
 ### Typing into a program
 
 What `start` runs has an open input: `type TEXT` sends it a line, and the reply is what the program answered. `press
-ctrl-c` interrupts it and `press ctrl-d` ends its input.
+ctrl-c` interrupts it and `press ctrl-d` ends its input. On Windows, if the command is still running two seconds
+after Ctrl+C, Ringo ends that command and its child processes.
 
 `term COMMAND` starts a program in a real terminal of 120 by 40, for what asks questions, draws a menu or fills the
 screen (`npm init`, `gdb`, `vim`, a REPL). The reply shows the screen as you would see it, then only what
@@ -237,8 +239,8 @@ Before anything is put back, all of it is checked. If one of the files was chang
 names it. The turn's last line and `/undo` list what changed outside.
 
 What you change yourself in such a project or folder while the turn runs counts as the turn's, as it does in this project,
-and `/undo` takes it back too. That goes for a folder the turn made as well: it is removed with all that was in it when
-the turn ended. A step that edits one file answers for that file alone.
+and `/undo` takes it back too. For individually tracked paths outside the project, Ringo removes new folders only
+when empty. Other files added there during the turn survive. A step that edits one file answers for that file alone.
 
 Not covered:
 

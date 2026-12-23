@@ -1135,6 +1135,8 @@ pub struct Job {
     wall_start: SystemTime,
     /// A turn that started fresh from Ringo's record: the inline handoff text and record.md, in bytes.
     record_bytes: Option<(u64, Option<u64>)>,
+    /// Only an archive actually referenced in this turn's handoff can be read.
+    archive: Option<PathBuf>,
     /// How many times the provider compacted this turn's root conversation in place (`Note::Compacted`).
     pub compactions: u32,
     /// Count of unrecognized vendor stream event types observed in this turn (`Note::UnknownEvent`).
@@ -3489,7 +3491,14 @@ impl Session {
             .zip(&patches)
             .filter_map(|(p, f)| p.take_back(f).err())
             .collect();
-        let away = job.outside();
+        let retained: Vec<_> = job
+            .elsewhere
+            .kept()
+            .iter()
+            .filter_map(|p| p.retained_folder())
+            .collect();
+        let mut away = job.outside();
+        away.retain(|path| !retained.contains(path));
         let mut said = Vec::new();
         if here.is_some() {
             said.push(format!("{} back as before", job.changed.join(", ")));
@@ -3497,6 +3506,7 @@ impl Session {
         if !away.is_empty() && failed.is_empty() {
             said.push(format!("outside the project, {} back as before", away.join(", ")));
         }
+        said.extend(retained.into_iter().map(|path| format!("kept nonempty folder {path}")));
         self.jobs[id - 1].undone = true;
         match failed.is_empty() {
             true => Ok(format!("undid #{id}: {}", said.join("; "))),
@@ -3604,6 +3614,7 @@ impl Session {
             started_fresh: false,
             call_inputs: Vec::new(),
             record_bytes: None,
+            archive: None,
             wall_start: SystemTime::now(),
             cli_version: None,
             limit: None,
@@ -3736,8 +3747,12 @@ impl Session {
         }
         let kind = Kind::Agent { agent, write };
         let (owners, mut going_on) = (matches!(by, By::Owner), None);
-        if owners && self.native_strict {
-            let words = owner_words.as_deref().unwrap_or(prompt);
+        // Peer questions and generated prompts can also use By::Owner. Only
+        // text captured at the owner's input may open a path for this session.
+        if owners
+            && self.native_strict
+            && let Some(words) = owner_words.as_deref()
+        {
             self.named.extend(workbench::sight::named_in(words));
         }
         let id = match by {
@@ -6025,7 +6040,18 @@ impl Session {
                         self.send_answer(id, &p, true);
                     } else if let Some(said) = self.may(id, &p) {
                         match said {
-                            "" => self.send_answer(id, &p, true), // its steps are logged too
+                            "" => {
+                                // A plain run can still leave the sandbox under a configured allow rule.
+                                if self.mode != Mode::Read
+                                    && p.wants
+                                        .commands
+                                        .iter()
+                                        .any(|c| workbench::gate::goes_ahead(&c.command, &self.free_rules))
+                                {
+                                    self.keep_what_changes(id, &p);
+                                }
+                                self.send_answer(id, &p, true);
+                            }
                             said => self.answer_by(id, &p, said),
                         }
                     } else {
@@ -6534,7 +6560,10 @@ impl Session {
     /// full access, or the sandbox its commands run in, which needs no word (an empty one).
     fn may(&self, id: usize, p: &Permission) -> Option<&'static str> {
         let job = &self.jobs[id - 1];
-        if p.tool == parse::WORK && self.mode == Mode::Read && job.leave.is_some() {
+        if p.tool == parse::WORK
+            && self.mode == Mode::Read
+            && job.leave.as_ref().is_some_and(|l| l.boxed || p.wants.reads.is_empty())
+        {
             // the tool holds it to looking from here on, whatever it says, and refuses a change. What an always-ask
             // rule names is still put to the owner.
             let mut looks = p.clone();
@@ -6572,9 +6601,10 @@ impl Session {
         let runs = |c: &gate::Asked| held && !c.free || gate::goes_ahead(&c.command, &rules);
         let writes = |w: &String| held && cage::is_temporary(Path::new(w)) || gate::reaches(&rules, "Edit", w);
         let types = |t: &gate::Typing| caged(t) || t.rule().is_some_and(|rule| rules.contains(&rule));
+        let reads = |r: &String| job.archive.as_deref() == Some(Path::new(r)) || gate::reaches(&rules, "Read", r);
         let all = p.wants.commands.iter().all(runs)
             && p.wants.typing.iter().all(types)
-            && (held && !private || p.wants.reads.iter().all(|r| gate::reaches(&rules, "Read", r)))
+            && (held && !private || p.wants.reads.iter().all(reads))
             && p.wants.writes.iter().all(writes);
         all.then_some(ALLOWED)
     }
@@ -6621,6 +6651,7 @@ impl Session {
         let rules = self.rules();
         let mut read = workbench::gate::opened(&rules);
         read.extend(self.named.iter().cloned());
+        read.extend(job.archive.iter().cloned());
         read.sort();
         read.dedup();
         workbench::cage::Access {
@@ -6938,6 +6969,9 @@ impl Session {
             thread::sleep(Duration::from_millis(10));
         }
         self.pump();
+        // A Unix restart keeps this PID. Explicitly retire commands whose
+        // state will no longer be reachable from the new session.
+        self.end_background();
     }
 }
 
@@ -9562,6 +9596,12 @@ sleep 10 & wait $!"#;
             s.decide(id, Decision::Deny).unwrap();
             assert!(said(&answers) == [false] && !unasked(&s, id));
 
+            s.mode = Mode::Read;
+            ask(&mut s, id, "show ~/.ssh/id_rsa");
+            assert_eq!((said(&answers).len(), s.waiting()), (0, 1), "{name}");
+            s.decide(id, Decision::Deny).unwrap();
+            assert_eq!(said(&answers), [false]);
+
             // a turn that was started with less is not raised; one of Codex's that was not to ask is refused
             let (id, answers) = start(&mut s, Mode::Auto);
             s.mode = Mode::Full;
@@ -10830,6 +10870,9 @@ sleep 10 & wait $!"#;
                 assert!(prompt.contains("Original objective in this shell"));
                 assert!(prompt.contains("Owner constraint 23") && prompt.contains("an earlier reply"));
                 assert!(prompt.contains("The whole record, uncut, is in"));
+                assert_eq!(s.jobs[id - 1].archive.as_ref(), Some(&archive));
+                assert!(s.access(id).read.contains(&archive));
+                assert!(!s.access(id).read.contains(&s.jobs[id - 1].dir));
                 assert!(prompt.ends_with("Check the result"));
                 let whole = fs::read_to_string(archive).unwrap();
                 assert!(whole.contains("Owner constraint 0") && whole.contains("Owner constraint 23"));

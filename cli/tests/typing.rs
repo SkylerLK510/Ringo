@@ -277,7 +277,7 @@ fn typing_goes_no_further_than_the_program_was_let_and_the_turn_is() {
         fs::write(b.dir.join("access.json"), serde_json::to_vec(access).unwrap()).unwrap();
     };
     // in the sandbox it needs nobody's yes, and what is typed is held as the program is
-    b.call("term bash --norc --noprofile -i");
+    has(&b.call("term bash --norc --noprofile -i"), &["runs as @1"]);
     let text = b.call("type echo here > f && cat f; echo x > ../out || echo re''fused");
     has(&text, &["here", "refused"]);
     assert!(!b.dir.join("out").exists());

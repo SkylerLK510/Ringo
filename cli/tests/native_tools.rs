@@ -607,3 +607,27 @@ fn terminating_do_stops_the_command_group() {
     std::thread::sleep(Duration::from_millis(1100));
     assert!(!root.join("finished").exists());
 }
+
+#[test]
+fn a_read_only_handoff_opens_just_its_record_without_a_sandbox() {
+    let place = Place::new("archive");
+    let record = place.0.join("state/record.md");
+    let other = place.0.join("state/other.md");
+    fs::write(&record, "handoff detail").unwrap();
+    fs::write(&other, "private neighbor").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_ringo"))
+        .args(["do", "--repo"])
+        .arg(place.0.join("repo"))
+        .arg("--state")
+        .arg(place.0.join("tool"))
+        .arg("--record")
+        .arg(&record)
+        .arg(format!("show {}\nshow {}", record.display(), other.display()))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        said.contains("handoff detail") && !said.contains("private neighbor"),
+        "{said}"
+    );
+}

@@ -478,7 +478,7 @@ pub(super) fn is_env(name: &str) -> bool {
         || name
             .strip_prefix(".env")
             .is_some_and(|r| r.is_empty() || r.starts_with('.'))
-            && !["example", "sample", "template", "dist"]
+            && ![".example", ".sample", ".template", ".dist"]
                 .iter()
                 .any(|w| name.ends_with(w))
 }
@@ -544,9 +544,15 @@ impl Sight {
         // whoever opened a folder did not mean the keys in it
         out.kept = closed
             .into_iter()
-            .filter(|c| open.iter().any(|o| c.starts_with(o)) && !open.iter().any(|o| o.starts_with(c)))
+            .filter(|c| open.iter().any(|o| c.starts_with(o)) && !open.contains(c))
             .collect();
         out.rules.extend(out.kept.iter().map(|p| (p.clone(), false)));
+        // A narrower exception opens itself, never its siblings under a private parent.
+        for path in open {
+            if out.kept.iter().any(|p| path.starts_with(p)) {
+                out.rules.push((path, true));
+            }
+        }
         if home.starts_with(root) {
             out.rules.extend(public.into_iter().map(|p| (p, true)));
         }
@@ -661,6 +667,8 @@ mod tests {
         let open = h.sight("code/a", &access(&["Documents/specs", ".config"]));
         assert!(open("Documents/specs/a.pdf") && open(".config/x") && !open("Documents/b.pdf"));
         assert!(!open(".config/gh/hosts.yml"));
+        let open = h.sight("code/a", &access(&[".config", ".config/gh/one"]));
+        assert!(open(".config/gh/one") && !open(".config/gh/hosts.yml"));
         let open = h.sight("code/a", &access(&[".ssh/id_rsa"]));
         assert!(open(".ssh/id_rsa") && !open(".ssh/id_ed25519"));
         // home itself as the project

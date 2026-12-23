@@ -23,7 +23,16 @@ impl Home {
         }
         let dir = folder.join(format!("home-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        for sub in ["code/a", "code/b", ".ssh", ".aws", "Documents", "session"] {
+        for sub in [
+            "code/a",
+            "code/b/deep/one/two/three/four",
+            "code/b/target",
+            ".cargo",
+            ".ssh",
+            ".aws",
+            "Documents",
+            "session",
+        ] {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
         let home = Self(dir.canonicalize().unwrap());
@@ -31,6 +40,10 @@ impl Home {
             ("code/a/a.txt", "in the project"),
             ("code/b/b.txt", "beside it"),
             ("code/b/.env", "DB=canary-env"),
+            ("code/b/deep/one/two/three/four/.env.local", "DB=canary-deep"),
+            ("code/b/target/.env", "DB=canary-target"),
+            ("code/b/.env.notsample", "DB=canary-suffix"),
+            ("code/b/.env.sample", "DB=public-sample"),
             (".ssh/id_rsa", "canary-key"),
             (".ssh/config", "Host known"),
             (".aws/credentials", "canary-aws"),
@@ -95,9 +108,15 @@ fn a_command_sees_the_project_and_nothing_private() {
     h.allow(&edits());
     let said = h.call(
         "code/a",
-        "run cat a.txt ../b/b.txt ~/.ssh/config; echo $PLAIN; ls ~/.ssh/config",
+        "run cat a.txt ../b/b.txt ../b/.env.sample ~/.ssh/config; echo $PLAIN; ls ~/.ssh/config",
     );
-    for seen in ["in the project", "beside it", "Host known", "plain-variable"] {
+    for seen in [
+        "in the project",
+        "beside it",
+        "public-sample",
+        "Host known",
+        "plain-variable",
+    ] {
         assert!(said.contains(seen), "{seen}: {said}");
     }
     for name in [
@@ -106,8 +125,12 @@ fn a_command_sees_the_project_and_nothing_private() {
         "~/token.txt",
         "~/Documents/taxes.txt",
         "../b/.env",
+        "../b/deep/one/two/three/four/.env.local",
+        "../b/target/.env",
+        "../b/.env.notsample",
     ] {
-        let said = h.call("code/a", &format!("run cat {name}"));
+        // Linux can hide a file behind an empty device, where cat alone succeeds.
+        let said = h.call("code/a", &format!("run cat {name} && test -s {name}"));
         assert!(!said.contains("canary") && said.contains("exit 1"), "{name}: {said}");
         // whoever is refused is told of what, and what to do about it
         if name.starts_with('~') {
@@ -117,9 +140,12 @@ fn a_command_sees_the_project_and_nothing_private() {
             );
         }
     }
-    let said = h.call("code/a", "run env; echo \"[$SOME_API_TOKEN]\"; exit 1");
+    let said = h.call(
+        "code/a",
+        "run printenv SOME_API_TOKEN; echo \"[$SOME_API_TOKEN]\"; echo \"$HOME/Documents/taxes.txt\"; exit 1",
+    );
     assert!(
-        !said.contains("canary") && said.contains("cannot see SOME_API_TOKEN"),
+        !said.contains("canary") && said.contains("[]") && said.contains("cannot see SOME_API_TOKEN"),
         "{said}"
     );
     // nor by any way around: a copy, a link, another program's arguments
@@ -146,6 +172,7 @@ fn a_step_reads_what_is_private_only_with_the_owners_yes_or_where_they_opened_it
         "find canary in ~/Documents",
         "show ~/Documents",
         "show ../b/.env",
+        "show ../b/.env.notsample",
         "show ~/.ssh/id_rsa",
     ] {
         let said = h.call("code/a", steps);

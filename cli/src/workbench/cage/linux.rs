@@ -2,7 +2,7 @@
 //! earlier, so the order here is that of `Sight`, where the last rule decides.
 
 use super::*;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
 /// The whole system read-only, a device folder with only what every program needs (its own terminals and none of the
 /// owner's), and a process list with only what runs inside: elsewhere the variables of any program can be read.
@@ -46,26 +46,46 @@ impl Mounts {
     }
 }
 
-/// `.env` files of the projects beside this one, as far as a short look finds them: those near the top come first.
-fn env_files(near: &Path, root: &Path) -> Vec<PathBuf> {
-    const DEEPEST: usize = 4;
-    const MOST: usize = 20_000;
-    let (mut out, mut seen, mut todo) = (Vec::new(), 0, VecDeque::from([(near.to_path_buf(), 0)]));
-    while let Some((dir, depth)) = todo.pop_front() {
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            seen += 1;
-            let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
-            match entry.file_type() {
-                Ok(t) if t.is_dir() => {
-                    let skipped = path == root || matches!(name.as_str(), "node_modules" | ".git" | "target" | ".venv");
-                    if depth < DEEPEST && seen < MOST && !skipped {
-                        todo.push_back((path, depth + 1));
-                    }
+/// Hide a neighboring directory if we cannot check all its entries for private files.
+/// The project and explicit grants are mounted separately after these covers.
+fn env_files(near: &Path, root: &Path, mut left: usize) -> Vec<PathBuf> {
+    fn scan(dir: &Path, root: &Path, depth: usize, left: &mut usize, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        let start = out.len();
+        let mut children = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if *left == 0 || entry.file_name().to_str().is_none() {
+                out.truncate(start);
+                out.push(dir.into());
+                return Ok(());
+            }
+            *left -= 1;
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let kind = entry.file_type()?;
+            if kind.is_dir() && path != root {
+                if depth >= 16 || matches!(&*name, "node_modules" | ".git" | "target" | ".venv") {
+                    out.push(path);
+                } else {
+                    children.push(path);
                 }
-                Ok(t) if t.is_file() && crate::workbench::sight::is_env(&name) => out.push(path),
-                _ => {}
+            } else if kind.is_file() && crate::workbench::sight::is_env(&name) {
+                out.push(path);
             }
         }
+        for path in children {
+            let start = out.len();
+            if *left == 0 || scan(&path, root, depth + 1, left, out).is_err() {
+                out.truncate(start);
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    if scan(near, root, 0, &mut left, &mut out).is_err() {
+        return vec![near.into()];
     }
     out
 }
@@ -105,11 +125,10 @@ pub fn arguments(root: &Path, private: &Path, access: &Access) -> Vec<String> {
     };
     let open_to_write = |m: &mut Mounts, all: &[PathBuf]| {
         for path in all {
-            match path.exists() {
-                true => m.bind("--bind", path),
-                // a tool that makes its cache here has one for as long as the command runs
-                false if path.parent().is_some_and(Path::exists) => m.put(&["--tmpfs", &path.to_string_lossy()]),
-                false => {}
+            // Missing cache paths can be files. Bubblewrap cannot make a mount point
+            // for them under a read-only parent. Journals can also vanish during setup.
+            if path.exists() {
+                m.bind("--bind-try", path);
             }
         }
     };
@@ -131,12 +150,14 @@ pub fn arguments(root: &Path, private: &Path, access: &Access) -> Vec<String> {
         match open {
             true if writable.contains(path) => m.bind("--bind", path),
             // the folder worked in may lie in one that is written
-            true if path.exists() && (!seen || path == root) => m.bind("--ro-bind", path),
+            true if path.exists() && (!seen || path == root || m.covers.iter().any(|c| path.starts_with(c))) => {
+                m.bind("--ro-bind", path)
+            }
             false if seen => m.cover(path),
             _ => {}
         }
         if *open && Some(path) == sight.near.as_ref() {
-            env_files(path, root).iter().for_each(|env| m.cover(env));
+            env_files(path, root, 20_000).iter().for_each(|env| m.cover(env));
         }
     }
     let mut links = sight.links.clone();
@@ -189,4 +210,24 @@ pub fn arguments(root: &Path, private: &Path, access: &Access) -> Vec<String> {
     }
     m.put(&["--"]);
     m.out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfinished_scans_cover_the_unchecked_directory_and_skip_the_project() {
+        let near = std::env::temp_dir().join(format!("ringo-scan-{}", crate::task::request_id()));
+        let root = near.join("project");
+        let other = near.join("neighbor");
+        for dir in [&root, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(".env"), "private").unwrap();
+            std::fs::write(dir.join("a"), "public").unwrap();
+        }
+        assert_eq!(env_files(&near, &root, 3), std::slice::from_ref(&other));
+        assert_eq!(env_files(&near, &root, 4), [other.join(".env")]);
+        std::fs::remove_dir_all(near).unwrap();
+    }
 }

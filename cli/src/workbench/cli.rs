@@ -33,6 +33,7 @@ reply. Starts no model. `ringo do` with no steps on a terminal lists them.
   --asked        The client puts every call to the owner first (implies --run); with --access, one that the owner
                  allowed has a note in --state
   --outside      Let steps name files outside the folder by their full path: read them, and with --asked edit them
+  --record FILE  Offer the handoff archive by its exact path, leaving adjacent files private
   --note TEXT    Tell the model this with the list of steps, such as what its commands may reach
   --uses NAME    Count this agent's calls for --report: step names and sizes, never code or paths
   --report       How agents have used the tool so far, and which steps failed them
@@ -90,6 +91,15 @@ fn parse(args: &[OsString]) -> Result<Option<Options>, String> {
                 (o.cfg.sandbox, o.cfg.run) = (true, true);
             }
             "--outside" => o.cfg.outside = true,
+            "--record" => {
+                let file = PathBuf::from(value()?);
+                o.cfg.kept = Some(std::sync::Arc::new(move |name| {
+                    if PathBuf::from(name) != file || !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                        return None;
+                    }
+                    std::fs::read_to_string(&file).ok()
+                }));
+            }
             "--note" => o.cfg.note = value()?.to_string_lossy().into_owned(),
             "--uses" => {
                 let agent = value()?.to_string_lossy().into_owned();

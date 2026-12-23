@@ -430,7 +430,7 @@ fn watch(dir: &Path, spec: &Spec) -> std::io::Result<()> {
             break;
         }
         why = why.or_else(|| reason(dir, owner.as_ref()));
-        if why.is_some() {
+        if why.is_some() || asked.is_some() {
             let asked = *asked.get_or_insert_with(|| {
                 group.iter().for_each(Group::ask_to_end);
                 nap = Duration::from_millis(2);
@@ -455,6 +455,10 @@ fn watch(dir: &Path, spec: &Spec) -> std::io::Result<()> {
                     let on = screen.as_deref().map(locked);
                     if on.is_none() && matches!(&typed, Typed::Keys(all) if all.iter().any(|k| k == "ctrl-c")) {
                         group.iter().for_each(Group::interrupt);
+                        // A Windows child can lose the hidden console or ignore Ctrl+C.
+                        // Give it the same grace period as stop, then end only this job.
+                        #[cfg(windows)]
+                        asked.get_or_insert_with(Instant::now);
                     }
                     acts(&typed, on.as_deref(), lines)
                         .into_iter()

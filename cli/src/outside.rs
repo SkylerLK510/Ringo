@@ -64,7 +64,7 @@ enum Image {
         mode: u32,
     },
     Link(PathBuf),
-    /// A folder with all that is in it: one that a turn made has nothing of anybody else's.
+    /// A digest detects later edits, but cannot establish who created each child.
     Folder {
         hash: String,
     },
@@ -144,7 +144,7 @@ fn folder(path: &Path) -> std::io::Result<Image> {
 fn put_back(path: &Path, was: &Image, copy: &Path, new: &[PathBuf]) -> std::io::Result<()> {
     let is_folder = path.symlink_metadata().is_ok_and(|m| m.is_dir());
     let gone = || match is_folder {
-        true => fs::remove_dir_all(path),
+        true => fs::remove_dir(path),
         false => match fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -152,7 +152,12 @@ fn put_back(path: &Path, was: &Image, copy: &Path, new: &[PathBuf]) -> std::io::
     };
     match was {
         Image::Nothing => {
-            gone()?;
+            // Another writer may have added files during the turn. Individually
+            // tracked children clean up their own empty parents as they go.
+            match gone() {
+                Err(e) if is_folder && e.kind() == std::io::ErrorKind::DirectoryNotEmpty => return Ok(()),
+                other => other?,
+            }
             // only those with nothing of anybody else's in them
             new.iter().rev().for_each(|dir| drop(fs::remove_dir(dir)));
         }
@@ -174,13 +179,13 @@ fn put_back(path: &Path, was: &Image, copy: &Path, new: &[PathBuf]) -> std::io::
             }
             fs::rename(&part, path).inspect_err(|_| drop(fs::remove_file(&part)))?;
         }
+        #[cfg(unix)]
         Image::Link(to) => {
             gone()?;
-            #[cfg(unix)]
             std::os::unix::fs::symlink(to, path)?;
-            #[cfg(not(unix))]
-            let _ = to;
         }
+        #[cfg(not(unix))]
+        Image::Link(_) => return Err(std::io::ErrorKind::Unsupported.into()),
         Image::Folder { .. } | Image::Other => return Err(std::io::ErrorKind::Unsupported.into()),
     }
     Ok(())
@@ -312,6 +317,23 @@ impl Elsewhere {
         if let Some(change) = self.change(patch) {
             return change.check(id).map_err(|e| format!("{}: {e}", short(&self.path)));
         }
+        if let Kept::File { before, after, .. } = &self.kept {
+            if !cfg!(unix) && matches!(before, Image::Link(_)) {
+                return Err(format!(
+                    "cannot restore link {}, so nothing was undone",
+                    short(&self.path)
+                ));
+            }
+            if !matches!(before, Image::Nothing)
+                && matches!(after, Image::Folder { .. })
+                && fs::read_dir(&self.path).is_ok_and(|mut entries| entries.next().is_some())
+            {
+                return Err(format!(
+                    "{} is a nonempty folder, so nothing was undone",
+                    short(&self.path)
+                ));
+            }
+        }
         match self.is_as_left() {
             true => Ok(()),
             false => Err(format!(
@@ -327,6 +349,19 @@ impl Elsewhere {
             Kept::File { after, .. } => image(&self.path, None).is_ok_and(|now| now == *after),
             Kept::Folder { .. } => true,
         }
+    }
+
+    /// Asked after all named children have been undone, as the last may remove its empty parent.
+    pub(super) fn retained_folder(&self) -> Option<String> {
+        let made = matches!(
+            &self.kept,
+            Kept::File {
+                before: Image::Nothing,
+                after: Image::Folder { .. },
+                ..
+            }
+        );
+        (made && self.path.is_dir()).then(|| short(&self.path))
     }
 
     pub(super) fn take_back(&self, patch: &Path) -> Result<(), String> {
@@ -714,7 +749,7 @@ impl Session {
                 false
             }
         });
-        // a folder goes with all that is in it, so it comes before what is kept in there by itself
+        // Check a folder before undoing any tracked children that would change its digest.
         mine.sort_by_key(|place| place.path.components().count());
         let job = &mut self.jobs[id - 1];
         said.into_iter().for_each(|line| job.push_log(line));
@@ -844,6 +879,36 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn undo_tracks_a_plain_command_let_out_by_an_owner_rule() {
+        let mut p = Place::new("allow-rule");
+        p.1.free_rules = vec!["Bash(cp:*)".into()];
+        let id = p.turn(Mode::Auto);
+        p.call(id, &format!("run cp a {}/e", tree::spelled(&p.0)));
+        p.put("e", "A");
+        p.end(id);
+        p.1.undo().unwrap();
+        assert_eq!(p.text("e"), "e");
+    }
+
+    #[test]
+    fn undo_leaves_untracked_files_created_during_a_turn() {
+        let mut p = Place::new("concurrent");
+        let dir = tree::spelled(&p.0);
+        let id = p.turn(Mode::Full);
+        p.call(id, &format!("run mkdir -p {dir}/made/a && cp a {dir}/made/a/f"));
+        p.put("made/a/f", "A");
+        p.put("made/a/mine", "owner");
+        p.end(id);
+        let said = p.1.undo().unwrap();
+        assert!(
+            said.contains("kept nonempty folder") && said.contains("/made/a"),
+            "{said}"
+        );
+        assert_eq!(p.text("made/a/mine"), "owner");
+        assert!(!p.0.join("made/a/f").exists());
     }
 
     #[test]

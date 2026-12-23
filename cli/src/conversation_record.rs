@@ -573,6 +573,9 @@ impl Session {
                 }
             }
         }
+        if write_ok && picked.as_ref().is_some_and(|p| p.needs_archive) {
+            self.jobs[id - 1].archive = Some(file.clone());
+        }
         // Observed before anything of this turn is sent. A new conversation had nothing to resume, so there was no
         // decision to observe.
         if self.observe_decisions

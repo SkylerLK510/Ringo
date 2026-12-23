@@ -127,6 +127,12 @@ impl Session {
         Ok(format!("{name}: its last lines of {}\n{last}", lines.len()))
     }
 
+    pub(super) fn end_background(&self) {
+        for command in self.all_behind() {
+            command.kept.ask_to_stop();
+        }
+    }
+
     /// The commands of a conversation that is over: nobody can wait for them or stop them any more.
     pub(super) fn end_behind(&self, state: &Path) {
         for kept in Kept::all(state) {

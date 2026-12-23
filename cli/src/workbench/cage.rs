@@ -357,41 +357,48 @@ fn names_a_program(file: &Path) -> bool {
         // git writes these for a worktree, and there they lead back
         return !file.components().any(|c| c.as_os_str() == "worktrees");
     }
-    let text = std::fs::read(file).unwrap_or_default();
-    let text = String::from_utf8_lossy(&text).to_ascii_lowercase();
-    // names and addresses, which hold any word
-    let named = [
-        "url",
-        "pushurl",
-        "fetch",
-        "merge",
-        "remote",
-        "[remote",
-        "[branch",
-        "[submodule",
-    ];
-    let says = |line: &&str| !named.iter().any(|n| line.trim_start().starts_with(n));
-    let text = text.lines().filter(says).collect::<Vec<_>>().join("\n");
-    [
-        "fsmonitor",
-        "hookspath",
-        "command",
-        "cmd",
-        "helper",
-        "driver",
-        "editor",
-        "pager",
-        "program",
-        "include",
-        "clean",
-        "smudge",
-        "process",
-        "textconv",
-        "proxy",
-        "alias",
-    ]
-    .iter()
-    .any(|w| text.contains(w))
+    if !file.exists() {
+        return false;
+    }
+    // Use Git's own parser without loading included files. Matching values or
+    // subsection names would mistake paths such as libs/process-utils for hooks.
+    let Ok(output) = std::process::Command::new("git")
+        .args(["config", "--no-includes", "--null", "--name-only", "--list", "--file"])
+        .arg(file)
+        .output()
+    else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    let keys = String::from_utf8_lossy(&output.stdout);
+    keys.split('\0').any(|key| {
+        let section = key.split('.').next().unwrap_or("");
+        let name = key.rsplit('.').next().unwrap_or("");
+        matches!(section, "alias" | "include" | "includeif" | "pager")
+            || [
+                "fsmonitor",
+                "hookspath",
+                "command",
+                "cmd",
+                "helper",
+                "driver",
+                "editor",
+                "pager",
+                "program",
+                "clean",
+                "smudge",
+                "process",
+                "textconv",
+                "proxy",
+                "askpass",
+                "uploadpack",
+                "receivepack",
+            ]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    })
 }
 
 impl Mended {
@@ -462,6 +469,25 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn git_programs_are_identified_by_keys_not_paths() {
+        let file = std::env::temp_dir().join(format!("ringo-config-{}", crate::task::request_id()));
+        for (text, program) in [
+            (
+                "[core]\nworktree = ../libs/process-utils\n[remote \"helper\"]\nurl = ../clean",
+                false,
+            ),
+            ("[core]\nsshCommand = ssh", true),
+            ("[filter \"x\"]\nprocess = custom", true),
+            ("[includeIf \"gitdir:~/x\"]\npath = other", true),
+            ("[alias]\nt = !test", true),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(names_a_program(&file), program, "{text}");
+        }
+        std::fs::remove_file(file).unwrap();
     }
 
     fn edits() -> Access {

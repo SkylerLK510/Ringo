@@ -133,12 +133,22 @@ pub fn wants(args: &Value, root: &Path, state: Option<&Path>) -> Wants {
                         held: (!new.free).then(Access::default),
                     });
                 } else if let Some(kept) = state.and_then(|dir| Kept::typed_into(dir, id)) {
-                    // one that is not there is not typed into either
                     wants.typing.push(Typing {
                         n: Some(kept.n),
                         program: program(&kept.spec.command),
                         typed,
                         held: kept.spec.held,
+                    });
+                } else if let Some(n) = id
+                    && latest.is_some()
+                {
+                    // A numbered target can come into existence in this very call.
+                    // Its identity and sandbox are unknown until the steps run.
+                    wants.typing.push(Typing {
+                        n: None,
+                        program: format!("@{n}"),
+                        typed,
+                        held: None,
                     });
                 }
             }
@@ -207,6 +217,9 @@ impl Wants {
             }
         }
         for (tool, paths) in [("Read", &self.reads), ("Edit", &self.writes)] {
+            if paths.iter().any(|p| sight::is_too_wide(Path::new(p))) {
+                return Vec::new();
+            }
             for rule in paths.iter().map(|p| folder_rule(tool, p)) {
                 if !out.contains(&rule) {
                     out.push(rule);
@@ -235,7 +248,11 @@ fn folder_rule(tool: &str, path: &str) -> String {
 /// Whether one of these rules lets a file outside be read or changed. Leave to change it is leave to read it.
 pub fn reaches(rules: &[String], tool: &str, path: &str) -> bool {
     let tools: &[&str] = if tool == "Read" { &["Read", "Edit"] } else { &["Edit"] };
+    let exact = sight::is_secret(Path::new(path));
     let covers = |tool: &&str| {
+        if exact {
+            return rules.contains(&format!("{tool}({path})"));
+        }
         let p = file(tool, path);
         rules.iter().any(|rule| crate::rule_covers(rule, &p))
     };
@@ -261,7 +278,9 @@ pub fn folders(rules: &[String]) -> Vec<PathBuf> {
 pub fn opened(rules: &[String]) -> Vec<PathBuf> {
     let body = |r: &String| {
         let rest = r.strip_prefix("Read(").or(r.strip_prefix("Edit("))?.strip_suffix(')')?;
-        Some(PathBuf::from(rest.strip_suffix("/**").unwrap_or(rest)))
+        let path = PathBuf::from(rest.strip_suffix("/**").unwrap_or(rest));
+        // An exact directory rule is not a recursive grant to commands.
+        (rest.ends_with("/**") || !path.is_dir()).then_some(path)
     };
     rules.iter().filter_map(body).filter(|p| p.is_absolute()).collect()
 }
@@ -353,6 +372,9 @@ mod tests {
         assert_eq!(commands(&json!("start npm run dev\nwait @1\nstop @1")), ["npm run dev"]);
         assert!(commands(&json!({"steps": "show a.rs\nrefs run"})).is_empty());
         let free = wants(&json!("run! docker ps\nstart! x"), Path::new("/work"), None);
+        let numbered = wants(&json!("term bash\ntype @4 sudo ls"), Path::new("/work"), None);
+        assert!(numbered.said().contains("type into @4: sudo ls"), "{}", numbered.said());
+        assert!(numbered.rules().is_empty() && numbered.typing[0].held.is_none());
         assert!(free.commands.iter().all(|c| c.free) && free.commands.len() == 2);
         assert_eq!(
             free.said(),
@@ -423,6 +445,12 @@ mod tests {
         assert!(!reaches(&rules, "Edit", &file("notes.txt")));
         assert!(!reaches(&rules, "Edit", &file("project/../notes.txt")));
         let home = std::env::var("HOME").unwrap();
+        let secret = format!("{home}/.config/gh/hosts.yml");
+        let broad = [format!("Edit({home}/.config/**)")];
+        assert!(!reaches(&broad, "Read", &secret) && !reaches(&broad, "Edit", &secret));
+        assert!(reaches(&[format!("Read({secret})")], "Read", &secret));
+        assert!(wants(&json!("show ~"), Path::new("/work"), None).rules().is_empty());
+        assert!(opened(&[format!("Read({home})")]).is_empty());
         let only = wants(&json!("edit ~/.zshrc 1 ==> 2"), Path::new("/work"), None).rules();
         assert_eq!(only, [format!("Edit({home}/.zshrc)")]);
         assert!(folders(&only).is_empty() && reaches(&only, "Edit", &format!("{home}/.zshrc")));

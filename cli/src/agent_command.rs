@@ -560,7 +560,7 @@ impl Session {
                 let mut allowed: Vec<String> = if self.mode != Mode::Read {
                     // the rules about files and commands are for tools a strict turn does not have; without them a new
                     // rule does not restart the process that is kept warm
-                    let of_own = |r: &&String| ["Bash(", "Read(", "Edit("].iter().any(|t| r.starts_with(t));
+                    let of_own = |r: &&String| ["Bash(", "Read(", "Edit(", "Type("].iter().any(|t| r.starts_with(t));
                     self.allowed
                         .iter()
                         .filter(|r| !(strict && of_own(r)))
@@ -1116,6 +1116,14 @@ impl Session {
                 "--".into(),
             ];
             args.extend(["--wrap".into(), serde_json::json!(wrap).to_string()]);
+        }
+        if self.native_strict
+            && !judged
+            && !caged
+            && let Some(file) = &self.jobs[request.id - 1].archive
+        {
+            // No permission channel and no sandbox. Offer only the named archive.
+            args.extend(["--record".into(), text(file)]);
         }
         if judged || caged {
             args.push("--outside".into());
