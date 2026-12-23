@@ -183,7 +183,7 @@ def codex_events(lines, build):
 
 def read_lines(path):
     out = []
-    for line in Path(path).read_text(errors='replace').split('\n'):
+    for line in Path(path).read_text(encoding='utf-8', errors='replace').split('\n'):
         try:
             row = json.loads(line)
         except ValueError:
@@ -353,14 +353,14 @@ def replay(binary, session, budgets, arms, features=False, commands=True):
     keep = ('agent', 'owner', 'reply', 'steps', 'touched', 'read') + (('commands',) if commands else ())
     job = {'turns': [{k: t[k] for k in keep} for t in session['turns']], 'budgets': budgets, 'arms': arms,
            'features': features}
-    done = subprocess.run([binary], input=json.dumps(job), capture_output=True, text=True, timeout=600)
+    done = subprocess.run([binary], input=json.dumps(job), capture_output=True, encoding='utf-8', timeout=600)
     if done.returncode:
         raise SystemExit(f"recordrun failed on {session['name']}: {done.stderr[-400:]}")
     return [json.loads(line) for line in done.stdout.split('\n') if line]
 
 
 def load(folder, split):
-    rows = [json.loads(p.read_text()) for p in sorted(Path(folder).glob('*.json'))]
+    rows = [json.loads(p.read_text(encoding='utf-8')) for p in sorted(Path(folder).glob('*.json'))]
     return [r for r in rows if split == 'all' or r['split'] == split]
 
 
@@ -532,7 +532,7 @@ def cmd_fit(a):
     sessions = [s for s in everything if s['split'] == 'dev']
     with ThreadPoolExecutor(a.jobs) as pool:
         got = list(pool.map(lambda s: feature_rows(a.binary, s, common), sessions))
-    names = json.loads(subprocess.run([a.binary, '--names'], capture_output=True, text=True, check=True).stdout)
+    names = json.loads(subprocess.run([a.binary, '--names'], capture_output=True, encoding='utf-8', check=True).stdout)
     size = {}
     for s in sessions:
         size[s['group']] = size.get(s['group'], 0) + 1

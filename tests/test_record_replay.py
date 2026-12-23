@@ -23,11 +23,12 @@ class RecordReplay(unittest.TestCase):
             out = Path(root) / 'sessions'
             text = 'owner message with a Unicode\u2028separator'
             raw = {'type': 'user', 'message': {'content': text}}
-            (Path(root) / 'raw.jsonl').write_text(json.dumps(raw, ensure_ascii=False))
+            (Path(root) / 'raw.jsonl').write_text(json.dumps(raw, ensure_ascii=False), encoding='utf-8')
             with mock.patch('builtins.print'):
                 replay.cmd_convert(SimpleNamespace(out=out, transcripts=[root], min_turns=1))
             [path] = out.glob('*.json')
-            self.assertEqual(json.loads(path.read_text())['turns'][0]['owner'], text)
+            [session] = replay.load(out, 'all')
+            self.assertEqual(session['turns'][0]['owner'], text)
             if os.name == 'posix':
                 self.assertEqual(path.stat().st_mode & 0o077, 0)
                 self.assertEqual(out.stat().st_mode & 0o077, 0)
@@ -47,7 +48,7 @@ class RecordReplay(unittest.TestCase):
 
     def test_terms_are_what_the_record_builder_calls_terms(self):
         # the Rust test in cli/src/record_select.rs reads the same list
-        for text, want in json.loads((ROOT / 'tests/record_terms.json').read_text()):
+        for text, want in json.loads((ROOT / 'tests/record_terms.json').read_text(encoding='utf-8')):
             self.assertEqual(sorted(replay.terms(text)), want, text)
 
     def test_a_term_is_drawn_only_when_nothing_in_the_turn_had_shown_it(self):
