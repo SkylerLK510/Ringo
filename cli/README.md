@@ -78,6 +78,7 @@ All paths below are relative to `cli/src/`.
 | `blackboard_lock.rs` | Advisory in-process and file locks for blackboard state |
 | `interface_digest.rs` | Deterministic interface digest from unified diffs |
 | `state_file.rs` | Atomic state-file read/write helpers |
+| `record_select.rs` | Picks what a handoff record holds when not everything fits ([notes](../docs/research/SELECTED-RECORD.md)) |
 | `state_ledger.rs` | Persistent state ledger and deterministic epoch brief renderer |
 
 ### Read-only gateway and MCP
@@ -138,6 +139,7 @@ Disabled by default so `cargo install` builds only `ringo`; enabled in CI with `
 | --- | --- |
 | `bin/turnrun.rs` | Isolated shell-turn measurement binary |
 | `bin/scenariorun.rs` | Scripted `Session` scenario runner |
+| `bin/recordrun.rs` | Handoff records at every turn of a recorded conversation, for `scripts/record_replay.py` |
 
 ## Tests and live examples
 

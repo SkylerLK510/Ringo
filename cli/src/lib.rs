@@ -26,6 +26,7 @@ mod outside;
 pub mod parse;
 mod peer_handoff;
 pub mod receipt_routing;
+pub mod record_select;
 pub mod routing;
 pub mod rt;
 pub mod session_evidence;
@@ -49,6 +50,8 @@ pub mod warm;
 pub mod workbench;
 pub mod workspace;
 pub use background::Behind;
+#[cfg(feature = "turnrun")]
+pub use conversation_record::replay_records;
 use helpers::By;
 pub use helpers::Helper;
 use parse::{Note, Parser, Permission, Style, Tokens};
@@ -117,6 +120,9 @@ const OWNER_WORDS_CHARS: usize = 1_000;
 const OWNER_WORDS_BYTES: usize = 12_000;
 /// Files a job remembers it read (the working set the record names), the oldest dropped.
 const READ_FILES: usize = 200;
+/// Shell commands a job remembers, and how much of one (a script can be pasted into a command).
+const COMMANDS: usize = 200;
+const COMMAND_BYTES: usize = 2_000;
 /// The inline record's one line of files read: at most this many paths and bytes (the rest are in the whole record).
 const READ_LINE_PATHS: usize = 40;
 const READ_LINE_BYTES: usize = 3_000;
@@ -1048,6 +1054,9 @@ pub struct Job {
     pub lane: Option<Agent>,
     /// Each step's first line (a command and its exit, an edit), for Ringo's record of the conversation.
     pub steps: Vec<String>,
+    /// The shell commands it ran, as it ran them, oldest first: a step can stand for one by its description alone
+    /// ("Run the tests"), and what the next agent reuses is the command. At most `COMMANDS`, the oldest dropped.
+    pub commands: VecDeque<String>,
     /// Whether it ran a shell command, which may have written files it did not report.
     pub ran: bool,
     /// Lines for the agent's stdin while the turn runs (Claude's answers to its permission requests); None closes it.
@@ -1189,6 +1198,22 @@ pub fn attribute(contexts: &[u64], b: u64) -> Option<(u64, u64, u64)> {
     }))
 }
 
+/// Bound command text before it enters a pending tool call or a job's history.
+fn command_for_record(command: &str) -> String {
+    let command = record_select::without_secrets(command.trim());
+    match command.len() > COMMAND_BYTES {
+        // the mark a picked record uses: what is left out here may be what made the command do what it did
+        true => {
+            let mut end = COMMAND_BYTES - record_select::GAP.len() - 1;
+            while !command.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}\n{}", &command[..end], record_select::GAP)
+        }
+        false => command,
+    }
+}
+
 impl Job {
     fn message_heading(&self) -> &'static str {
         if self.handoff_from.is_some() {
@@ -1220,6 +1245,18 @@ impl Job {
     pub fn running(&self) -> bool {
         self.status == Status::Running
     }
+
+    fn keep_command(&mut self, command: &str) {
+        if command.is_empty() {
+            return;
+        }
+        self.commands.retain(|c| c != command);
+        self.commands.push_back(command.to_string());
+        if self.commands.len() > COMMANDS {
+            self.commands.pop_front();
+        }
+    }
+
     pub fn age(&self) -> Duration {
         self.elapsed.unwrap_or_else(|| self.started.elapsed())
     }
@@ -1450,6 +1487,8 @@ pub struct Session {
     /// no command run since) then keeps a warm conversation the cost model would start fresh. Off by default: it is
     /// unmeasured and only ever picks the dearer start (`context_policy::decide_with_edit_tx`).
     pub edit_tx_guard: bool,
+    /// `RINGO_SELECT_RECORD`: a record that does not hold everything is picked (`record_select`), not cut by age.
+    pub select_record: bool,
     /// Number of zero-token Ringo handoff compactions performed in this session.
     pub compactions: u32,
     /// Cumulative context tokens shed across Ringo handoff compactions in this session.
@@ -2274,6 +2313,7 @@ impl Session {
             compaction_window: None,
             context_price: None,
             edit_tx_guard: env_flag("RINGO_EDIT_TX_GUARD"),
+            select_record: env_flag("RINGO_SELECT_RECORD"),
             compactions: 0,
             context_saved: 0,
             verify_gate,
@@ -3577,6 +3617,7 @@ impl Session {
             asks: VecDeque::new(),
             lane: None,
             steps: Vec::new(),
+            commands: VecDeque::new(),
             ran: false,
             input: None,
             pid: None,
@@ -4104,9 +4145,11 @@ impl Session {
                 let (home, chosen) = (self.codex_home.clone(), chosen_model.clone());
                 move |model: Option<&str>| limits::codex_default_effort(&home, model.or(chosen.as_deref()))
             });
+        let mut parser = Parser::new(style);
+        parser.capture_commands = self.select_record;
         let parser = match turn {
-            Some(turn) => Parser::new(style).with_turn(turn),
-            None => Parser::new(style),
+            Some(turn) => parser.with_turn(turn),
+            None => parser,
         };
         let parser = match effort_default {
             Some(default) => parser.with_effort_default(default),
@@ -6318,6 +6361,7 @@ impl Session {
                             job.ran = true;
                             helped = Some(None);
                         }
+                        Note::Command(command) => job.keep_command(&command),
                         Note::Connector => job.reached = true,
                         Note::Turn { thread, turn } => job.codex_turn = Some((thread, turn)),
                         Note::Refused(n) => {
