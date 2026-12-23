@@ -94,7 +94,7 @@ fn parse(args: &[OsString]) -> Result<Option<Options>, String> {
             "--record" => {
                 let file = PathBuf::from(value()?);
                 o.cfg.kept = Some(std::sync::Arc::new(move |name| {
-                    if PathBuf::from(name) != file || !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    if std::path::Path::new(name) != file || !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
                         return None;
                     }
                     std::fs::read_to_string(&file).ok()

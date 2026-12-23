@@ -9066,6 +9066,25 @@ sleep 10 & wait $!"#;
         )
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_peer_prompt_does_not_open_paths_for_the_session() {
+        for owner in [false, true] {
+            let mut s = record_session();
+            let agent = Agent::from_name("codex").unwrap();
+            s.programs.insert(agent, PathBuf::from("/usr/bin/false"));
+            (s.native_tools, s.native_strict, s.mode) = (true, true, Mode::Read);
+            let file = s.repo.join("owner-notes");
+            fs::write(&file, "notes").unwrap();
+            let text = format!("look at {}", file.display());
+            s.owner_words = owner.then(|| text.clone());
+            let _ = s.launch_agent(agent, false, &text);
+            assert!(!s.jobs.is_empty());
+            assert_eq!(s.named.contains(&file.canonicalize().unwrap()), owner);
+            s.shutdown();
+        }
+    }
+
     #[test]
     fn a_question_another_agent_relays_never_adds_or_takes_back_an_owner_rule() {
         let mut s = record_session();

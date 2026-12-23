@@ -347,8 +347,14 @@ pub fn home() -> Option<PathBuf> {
 
 /// Whether a path is a key, a password or a history, or lies among them.
 pub fn is_secret(path: &Path) -> bool {
-    let below = |home: PathBuf| path.strip_prefix(home).is_ok_and(|p| is_listed(p, SECRETS));
-    home().is_some_and(below) && !is_public_key(path)
+    home().is_some_and(|home| secret_below(&home, path))
+}
+
+fn secret_below(home: &Path, path: &Path) -> bool {
+    path.strip_prefix(home).is_ok_and(|p| {
+        is_listed(p, SECRETS) && !is_public_key(path)
+            || SETTINGS.iter().any(|name| p == Path::new(name)) && holds_a_secret(path)
+    })
 }
 
 fn is_listed(path: &Path, list: &[&str]) -> bool {
@@ -667,6 +673,9 @@ mod tests {
         let open = h.sight("code/a", &access(&["Documents/specs", ".config"]));
         assert!(open("Documents/specs/a.pdf") && open(".config/x") && !open("Documents/b.pdf"));
         assert!(!open(".config/gh/hosts.yml"));
+        h.put(".cargo/config.toml", "token = 'private'");
+        assert!(secret_below(&h.0, &h.0.join(".cargo/config.toml")));
+        assert!(!h.sight("code/a", &access(&[".cargo"]))(".cargo/config.toml"));
         let open = h.sight("code/a", &access(&[".config", ".config/gh/one"]));
         assert!(open(".config/gh/one") && !open(".config/gh/hosts.yml"));
         let open = h.sight("code/a", &access(&[".ssh/id_rsa"]));
