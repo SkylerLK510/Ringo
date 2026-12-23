@@ -20,7 +20,15 @@ Both paths must be outside Git. The output must be new and outside the suite. Th
 Python validates the inventory without starting a model. Use `--build DIR` to point
 to another build containing ringo and examples/bench_turn. Baseline disables
 Ringo native tools. Strict requests exclusive mode. Additive keeps provider tools
-available alongside do. Use `--candidate both` for all three. A provider-specific
+available alongside do. Use `--candidate both` for these three. Use `--candidate all`
+to include a fourth arm, choice, which adds guidance to the additive tool description.
+The choice-vs-additive summary uses only matched tasks and repeats. Claude
+also regains its native file tools in choice, so that contrast measures both changes.
+Rebuild the example and binary together. An unconfirmed tool offer is incomplete.
+An offer confirms launch configuration, not successful use. Use
+`--candidate choice` for just baseline and choice. Baseline still uses the Ringo
+session launcher. Inspect provider settings for suppressed tools before attributing
+differences to guidance. A provider-specific
 replacement would require a separate implementation.
 
 ## Private suite contract

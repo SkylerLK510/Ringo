@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-MODES = {"baseline": "0", "additive": "1", "strict": "strict"}
+MODES = {"baseline": "0", "additive": "1", "strict": "strict", "choice": "choice"}
 
 
 def unique_object(pairs):
@@ -96,6 +96,8 @@ def turn(folder, row, case, build, limit, identity):
     row["seconds"] = round(time.monotonic() - start, 3)
     result.check_returncode()
     data = json.loads(result.stdout)
+    if data.get("offered") != row["arm"]:
+        raise ValueError("driver did not confirm requested tools (check settings and rebuild both binaries)")
     tree = Path(data.pop("tree")).resolve()
     if not tree.is_relative_to(folder):
         raise ValueError("unexpected worktree")
@@ -130,8 +132,12 @@ def summarize(rows):
     report = {}
     for provider in sorted({r["provider"] for r in rows}):
         group = [r for r in rows if r["provider"] == provider]
-        baseline = {(r["task"], r["repeat"]): r for r in group if r["arm"] == "baseline"}
-        for arm in sorted({r["arm"] for r in group} - {"baseline"}):
+        modes = {r["arm"] for r in group}
+        comparisons = [("baseline", arm) for arm in sorted(modes - {"baseline"})]
+        if {"choice", "additive"} <= modes:
+            comparisons.append(("additive", "choice"))
+        for reference, arm in comparisons:
+            baseline = {(r["task"], r["repeat"]): r for r in group if r["arm"] == reference}
             pairs = [(baseline[r["task"], r["repeat"]], r) for r in group if r["arm"] == arm]
             valid = [(a, b) for a, b in pairs if all(
                 "verified" in r and (not r.get("model") or r["model"] == r["model_id"])
@@ -140,17 +146,18 @@ def summarize(rows):
             out = dict(planned=len(pairs), graded=len(valid),
                        incomplete=len(pairs) - len(valid),
                        timeouts={k: sum(bool(p[i].get("timeout")) for p in pairs)
-                                 for i, k in enumerate(("baseline", arm))},
+                                 for i, k in enumerate((reference, arm))},
                        model_unreported=sum(not a.get("model") for a, b in valid),
                        wins=sum(b["verified"] and not a["verified"] for a, b in valid),
                        losses=sum(a["verified"] and not b["verified"] for a, b in valid))
-            for n, label in enumerate(("baseline", arm)):
+            for n, label in enumerate((reference, arm)):
                 side = [p[n] for p in valid]
                 out[label] = {"passed": sum(r["verified"] for r in side)}
                 for k in ("tokens", "calls", "seconds", "denied"):
                     if side and (k == "denied" or all(r.get(k) for r in side)):
                         out[label][k] = round(sum(r[k] for r in side), 3)
-            report[f"{provider}/{arm}"] = out
+            label = arm if reference == "baseline" else f"{arm}-vs-{reference}"
+            report[f"{provider}/{label}"] = out
     return report
 
 
@@ -159,7 +166,7 @@ def main():
     parser.add_argument("suite", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--build", type=Path, default=Path("cli/target/release"))
-    parser.add_argument("--candidate", choices=["strict", "additive", "both"], default="additive")
+    parser.add_argument("--candidate", choices=["strict", "additive", "choice", "both", "all"], default="additive")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--seconds", type=int, default=180)
@@ -187,6 +194,8 @@ def main():
         identities[name] = dict(access=access, files=snapshot(case / "source"),
                                 prompt=digest(case / "prompt.txt"), grader=digest(case / "grade.py"))
     arms = ["baseline"] + (["strict", "additive"] if args.candidate == "both" else [args.candidate])
+    if args.candidate == "all":
+        arms = list(MODES)
     rows = list(schedule(suite, arms, args.repeat, args.seed))
     print(f"{len(rows)} scheduled turns, {args.seconds}s each", flush=True)
     if not args.live:

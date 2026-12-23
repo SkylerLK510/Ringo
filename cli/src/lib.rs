@@ -1160,6 +1160,8 @@ pub struct Job {
     pub assembly: Option<serde_json::Value>,
     /// The observation of this turn's Resume or Fresh decision, when it had one (`decision_ledger`).
     decision: Option<decision_ledger::Observation>,
+    /// Whether the provider launch included the Ringo workbench server.
+    pub workbench_offered: bool,
     /// Activation telemetry for Ringo's deterministic gateway orchestrator and MCP tool mounting.
     pub optimization_telemetry: Option<gateway::telemetry::OptimizationTelemetry>,
     /// Gateway task_read validator awaiting confirmed delivery before promotion to `Session::task_validators`.
@@ -1618,6 +1620,8 @@ pub struct Session {
     /// Opt-in (`RINGO_NATIVE_TOOLS=1`): Claude, Codex and the local worker get Ringo's own file tool (`workbench`).
     /// Off, every agent is started and told exactly as without it.
     pub native_tools: bool,
+    /// Add decision guidance alongside provider tools, without changing the permissions or local worker.
+    pub native_choice: bool,
     /// `RINGO_NATIVE_TOOLS=strict`: and nothing else for files and commands. Claude is started without its built-in
     /// tools and Codex without its shell and with a sandbox its own edits cannot leave a mark in.
     pub native_strict: bool,
@@ -2368,6 +2372,7 @@ impl Session {
             tools_mcp: env_flag("RINGO_TOOLS_MCP"),
             native_tools: env_flag("RINGO_NATIVE_TOOLS") || native_strict(),
             native_strict: native_strict(),
+            native_choice: std::env::var("RINGO_NATIVE_TOOLS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("choice")),
             background: Vec::new(),
             background_at: None,
             background_news: Vec::new(),
@@ -3672,6 +3677,7 @@ impl Session {
                 || title.trim() == "/compact",
             assembly: None,
             decision: None,
+            workbench_offered: false,
             optimization_telemetry: None,
             pending_task_validator: None,
         });

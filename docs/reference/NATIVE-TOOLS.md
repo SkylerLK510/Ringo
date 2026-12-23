@@ -28,6 +28,10 @@ Claude Code file rules and hooks do not cover this MCP tool. Ringo keeps Claudeâ
 - **In the shell**: start Ringo with `RINGO_NATIVE_TOOLS=1` (`true`, `yes` and `on` work too). Claude and Codex then get
   the tool as the MCP server `ringo_work`, and `@ollama` gets it in place of its older JSON tools. Without the variable
   every agent is started with exactly the arguments and prompts it had before.
+- **Let the model choose with guidance**: `RINGO_NATIVE_TOOLS=choice` keeps Claude and Codex's existing tools
+  and adds a short note to the MCP description. It suggests batching known steps or looking up symbols with
+  `do`, using provider tools for simple or unsupported operations, and waiting for evidence before deciding
+  dependent steps. The model picks each time. The local worker, permission checks and default stay unchanged.
 - **As the only tool**: `RINGO_NATIVE_TOOLS=strict` ([below](#strict-mode)).
 - **By hand, or from any agent that has a shell**: `ringo do`, which works whatever the variable says.
 - **In another MCP client**: `ringo do --mcp`, with `--edit` and `--run` when it may change files or run commands.
@@ -44,7 +48,7 @@ EOF
 
 ## Strict mode
 
-With `1`, Claude keeps `Bash` and Codex its shell, and a model that can choose tends to choose what it knows. With
+With `1` or `choice`, Claude keeps `Bash` and Codex its shell, and a model that can choose tends to choose what it knows. With
 `RINGO_NATIVE_TOOLS=strict` there is nothing to choose: files, commands and helpers go through `do`, and that is held by
 how each CLI is started and not by asking the model.
 
@@ -310,7 +314,7 @@ and `cat`, `rg`, `grep` and `sed -n 10,20p` as steps.
   | Codex | Never: the server is outside Codex's sandbox, so Codex uses its own shell |
   | `@ollama` | As its `run_command`: auto mode with `RINGO_LOCAL_COMMANDS=1` |
 
-- With the tool on, Claude's `Grep` and `Glob` are taken away, and `Edit` and `Write` in a turn that edits, so that one
+- With `1`, Claude's `Grep` and `Glob` are taken away, and `Edit` and `Write` in a turn that edits, so that one
   set of tools does the work. `Read` stays (images, PDFs, notebooks), and so does `Bash`.
 - Mounting the server takes Claude's read turns out of `--safe-mode`, as any MCP server does.
 

@@ -16,9 +16,6 @@ fn main() -> Result<(), String> {
     s.mode = Mode::Ask;
     s.gateway_orchestrator = false;
     s.tools_mcp = false;
-    if env::var("RINGO_NATIVE_TOOLS").as_deref() == Ok("strict") && !s.native_tools {
-        return Err("build lacks strict support".into());
-    }
     let agent = Agent::from_name(provider).ok_or("unknown agent")?;
     let id = s.launch_agent_with_model(agent, access == "write", &prompt, Some(model))?;
     let mut denied = 0;
@@ -41,10 +38,19 @@ fn main() -> Result<(), String> {
     }
     let j = s.job(id)?;
     let t = &j.tokens;
+    let offered = if !j.workbench_offered {
+        "baseline"
+    } else if s.native_strict {
+        "strict"
+    } else if s.native_choice {
+        "choice"
+    } else {
+        "additive"
+    };
     println!(
         "{}",
         json!({
-            "done": matches!(j.status, Status::Done) && !timeout, "timeout":timeout,
+            "offered": offered, "done": matches!(j.status, Status::Done) && !timeout, "timeout":timeout,
             "status": format!("{:?}", j.status), "model":j.model, "denied":denied,
             "calls":j.calls, "input":t.input, "cache_read":t.cache_read,
             "cache_write":t.cache_write,"output":t.output,"tokens":t.total(),
