@@ -11284,7 +11284,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
     fn a_step_stays_on_one_row_and_keeps_what_came_of_it() {
         assert_eq!(one_row("Read a.rs · 2 lines", 40), "Read a.rs · 2 lines");
         assert_eq!(
-            one_row("Grep langgraph|deepagents|langchain in exovra-platform · 2 lines", 30),
+            one_row("Grep langgraph|deepagents|langchain in example-project · 2 lines", 30),
             "Grep langgraph|deep… · 2 lines",
             "exactly 30 columns"
         );
