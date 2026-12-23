@@ -230,6 +230,49 @@ fn codex_turn() {
     );
 }
 
+/// The request as codex-cli 0.179.0 sends it with `mcp_elicitations` granted (its description field left out).
+#[test]
+fn codex_asks_about_a_tool_call_and_about_nothing_else() {
+    let call = |server: &str, tool: &str, params: &str| {
+        format!(
+            r#"{{"method":"mcpServer/elicitation/request","id":0,"params":{{"threadId":"01a1","turnId":"u1","serverName":"{server}","environmentId":null,"mode":"form","_meta":{{"codex_approval_kind":"mcp_tool_call","tool_name":"{tool}","tool_params":{params}}},"message":"Allow?","requestedSchema":{{"type":"object","properties":{{}}}}}}}}"#
+        )
+    };
+    let asked = |line: &str| {
+        let mut p = Parser::new(Style::Codex);
+        let notes = p.line(line);
+        assert!(p.take_writes().is_empty(), "the owner answers");
+        notes
+            .into_iter()
+            .find_map(|n| match n {
+                Note::Permission(p) => Some(p),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let p = asked(&call("ringo_work", "do", r#"{"steps":"show a\nrun make\nrun ls"}"#));
+    assert_eq!(
+        (p.id.as_str(), p.tool.as_str(), p.what.as_str()),
+        ("0", super::WORK, "run make\nrun ls")
+    );
+    assert_eq!(p.input["steps"], "show a\nrun make\nrun ls");
+    let p = asked(&call("jira", "create", r#"{"title":"x"}"#));
+    assert_eq!(
+        (p.what.as_str(), p.rule.as_str()),
+        (r#"jira create {"title":"x"}"#, "mcp__jira__create")
+    );
+    // a form some server wants filled in
+    let mut p = Parser::new(Style::Codex);
+    p.line(r#"{"method":"mcpServer/elicitation/request","id":1,"params":{"serverName":"jira","mode":"form","message":"Your name?"}}"#);
+    assert!(p.take_writes()[0].contains("does not serve"));
+    // a call that does not say what it would do is not taken for one that does nothing
+    for params in ["null", r#""run make""#] {
+        let notes = p.line(&call("ringo_work", "do", params));
+        assert!(!notes.iter().any(|n| matches!(n, Note::Permission(_))), "{params}");
+        assert!(p.take_writes()[0].contains("does not serve"));
+    }
+}
+
 #[test]
 fn claude_tool_calls_show_once_with_what_came_of_them() {
     let call = |id: &str, name: &str, input: &str| {
@@ -356,6 +399,24 @@ fn ringos_own_tool_shows_its_steps_and_marks_the_files() {
         node: None,
         text: "show src/a.rs#load".into()
     }));
+    let reply = "== start! npm run dev · runs as @1\n(nothing printed yet)\n== @1 npm run dev · still runs after 9s\n== @2 agent look · done, 3s\n== @1 12 lines\n== stopped @1 npm run dev\n== term python3 -q · runs as @3\n>>>\n== typed 6*7 into @3\n42\n";
+    let result = serde_json::json!({"content": [{"type": "text", "text": reply}]});
+    let logged: Vec<_> = super::work_notes(&result)
+        .into_iter()
+        .filter(|n| *n != Note::Ran)
+        .collect();
+    let expect_there = [
+        Note::Step("$ npm run dev · runs as @1".into()),
+        Note::Step("@1 npm run dev · still runs after 9s".into()),
+        Note::Looked {
+            kind: "read",
+            text: "read @1".into(),
+        },
+        Note::Step("Stop @1 npm run dev".into()),
+        Note::Step("$ python3 -q · runs as @3".into()),
+        Note::Step("typed 6*7 into @3".into()),
+    ];
+    assert_eq!(logged, expect_there);
     let below = run(Style::Claude, &[&call(Some("p")), &done(Some("p"))]).1;
     assert!(below.contains(&expect[2]) && !below.contains(&expect[3]), "{below:?}");
     let item = |status: &str, result: serde_json::Value| {
@@ -868,6 +929,19 @@ fn a_refused_read_is_said_to_the_owner_once() {
     assert_eq!(said(&run(Style::Codex, &[codex]).1), 1);
     let fine = r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","command":"ls","exitCode":0,"status":"completed","aggregatedOutput":"a.rs"}}}"#;
     assert_eq!(said(&run(Style::Codex, &[fine]).1), 0);
+    // a command in Ringo's own sandbox: a write that was stopped is not called a read
+    let walled = format!(
+        r#"{{"method":"item/completed","params":{{"item":{{"type":"mcpToolCall","server":"ringo_work","tool":"do","status":"completed","result":{{"content":[{{"type":"text","text":"== ran touch .git/x · exit 1\ntouch: .git/x: Operation not permitted\n{}"}}]}}}}}}}}"#,
+        crate::workbench::WALLED
+    );
+    let notes = run(Style::Codex, &[&walled]).1;
+    assert_eq!(said(&notes), 1, "{notes:?}");
+    assert!(
+        notes
+            .iter()
+            .any(|n| matches!(n, Note::Log(l) if l.contains("Ringo's sandbox"))),
+        "{notes:?}"
+    );
 }
 
 #[test]

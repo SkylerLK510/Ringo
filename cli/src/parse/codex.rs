@@ -1,11 +1,12 @@
 //! Codex `app-server` JSON-RPC parser and per-adapter state.
 
 use super::{
-    DefaultEffort, FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, ReasoningScope, STEER_ID, Tokens, bare_command,
-    base_name, diff_rows, edit_step, preview, s, short, u, version_of,
+    DefaultEffort, FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, Permission, ReasoningScope, STEER_ID, Tokens, WORK,
+    bare_command, base_name, diff_rows, edit_step, preview, s, short, u, version_of, work_permission,
 };
 use crate::limits::{self, Limit, LimitKind};
 use serde_json::Value;
+use std::path::Path;
 
 pub(super) struct CodexState {
     /// Codex: the turn/start request, sent once the thread's id is known; the thread; its usage so far.
@@ -52,14 +53,42 @@ impl Default for CodexState {
     }
 }
 
+/// A tool call Codex puts to its client before it runs (approval policy `granular` with `mcp_elicitations`, codex-cli
+/// 0.179.0): Ringo's own tool in full mode, and any other server's tool that needs a yes there. A form a server wants
+/// filled in is not one, and is refused with every other request; so is a call that comes without its arguments, since
+/// a yes would be to something nobody has seen.
+fn tool_approval(id: &Value, method: &str, params: &Value) -> Option<Permission> {
+    let meta = params.get("_meta").unwrap_or(&NULL);
+    if method != "mcpServer/elicitation/request" || s(meta, "codex_approval_kind") != "mcp_tool_call" {
+        return None;
+    }
+    let tool = format!("mcp__{}__{}", s(params, "serverName"), s(meta, "tool_name"));
+    let input = meta.get("tool_params").filter(|v| v.is_object())?;
+    if tool == WORK {
+        return Some(work_permission(id.to_string(), input, Path::new(""), None));
+    }
+    Some(Permission {
+        id: id.to_string(),
+        what: format!("{} {} {input}", s(params, "serverName"), s(meta, "tool_name")),
+        rule: tool.clone(),
+        input: input.clone(),
+        tool,
+        ..Default::default()
+    })
+}
+
 impl Parser {
     /// `codex app-server` messages (JSON-RPC over stdio): the answers to Ringo's requests (1 initialize, 2 the
-    /// thread, 3 the turn), the thread's notifications, and requests of the server's own, refused at once so the turn
-    /// never waits on them.
+    /// thread, 3 the turn), the thread's notifications, and requests of the server's own. A tool call that needs a yes
+    /// goes to the owner (`tool_approval`); any other request is refused at once, so the turn never waits on it.
     pub(super) fn codex(&mut self, m: &Value) -> Vec<Note> {
         let method = s(m, "method");
         if let Some(id) = m.get("id") {
             if !method.is_empty() {
+                if let Some(p) = tool_approval(id, method, m.get("params").unwrap_or(&NULL)) {
+                    let waits = p.waits();
+                    return waits.into_iter().chain([Note::Permission(p)]).collect();
+                }
                 self.writes.push(
                     serde_json::json!({"id": id, "error": {"code": -32601,
                     "message": "Ringo does not serve this request"}})
@@ -323,7 +352,9 @@ impl Parser {
             ("item/completed", "mcpToolCall")
                 if s(item, "server") == crate::workbench::mcp::SERVER && s(item, "status") != "failed" =>
             {
-                notes.extend(super::work_notes(item.get("result").unwrap_or(&NULL)));
+                let result = item.get("result").unwrap_or(&NULL);
+                notes.extend(self.refused(result));
+                notes.extend(super::work_notes(result));
             }
             ("item/started", "mcpToolCall") => {
                 notes.push(activity(format!("tool {}.{}", s(item, "server"), s(item, "tool"))));
@@ -453,6 +484,8 @@ impl Parser {
                 | "codex/event/exec_command_output_delta"
                 // codex-cli 0.179.0 app-server, on every turn: the thread's state and the remote-control daemon's
                 | "thread/status/changed"
+                | "thread/readState/changed"
+                | "serverRequest/resolved"
                 | "remoteControl/status/changed",
                 _,
             ) => {}

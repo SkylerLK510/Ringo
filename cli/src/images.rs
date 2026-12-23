@@ -33,7 +33,11 @@ fn read(path: &Path) -> Result<(Vec<u8>, &'static str, &'static str), String> {
         // A mistakenly attached pipe must not freeze the shell before we can check its type.
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let file = options.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    decode(options.open(path).map_err(|e| format!("{}: {e}", path.display()))?)
+}
+
+/// The picture in a file that is already open: its bytes, its type by its first ones, and the usual ending.
+pub(crate) fn decode(file: fs::File) -> Result<(Vec<u8>, &'static str, &'static str), String> {
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("attach an image file".into());
     }

@@ -66,7 +66,8 @@ pub struct WarmKey {
 /// A fingerprint of everything a process is started with: program, folder, arguments and environment, so harness
 /// permissions, web-access overrides, connector policies or instructions can never leak across turns. Left out: a
 /// resumed turn's session (`--resume ID`, `--system-prompt-snapshot`), which the warm process already holds
-/// (`WarmPool::try_reuse` checks it). An instructions file counts by its content, not its path: each job writes its
+/// (`WarmPool::try_reuse` checks it), and with it the wait for MCP servers a resumed turn starts with, which a running
+/// process has behind it. An instructions file counts by its content, not its path: each job writes its
 /// own copy, and an edit to the file must start a new process.
 pub fn launch_fingerprint(cmd: &Command) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -85,7 +86,10 @@ pub fn launch_fingerprint(cmd: &Command) -> u64 {
             _ => arg.hash(&mut h),
         }
     }
-    let mut envs: Vec<_> = cmd.get_envs().collect();
+    let mut envs: Vec<_> = cmd
+        .get_envs()
+        .filter(|(name, _)| *name != "MCP_CONNECTION_NONBLOCKING")
+        .collect();
     envs.sort();
     envs.hash(&mut h);
     h.finish()
@@ -769,6 +773,7 @@ mod tests {
             cmd.args(["-p", "--permission-mode", "acceptEdits"]).args(extra);
             if let Some(id) = resume {
                 cmd.args(["--resume", id, "--system-prompt-snapshot", "off"]);
+                cmd.env("MCP_CONNECTION_NONBLOCKING", "0");
             }
             cmd.arg("--append-system-prompt-file")
                 .arg(file)

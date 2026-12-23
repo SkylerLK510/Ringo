@@ -4,7 +4,7 @@
 use regex::Regex;
 use std::collections::HashSet;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -78,9 +78,24 @@ mod cancellation {
 }
 
 #[cfg(unix)]
-pub(super) use cancellation::install;
+pub(super) use cancellation::{Running, install};
 
-const MAX_OUTPUT: usize = 32 << 20;
+/// Elsewhere no signal says so; a command ends with the pipe its keeper holds.
+#[cfg(not(unix))]
+pub(super) struct Running;
+
+#[cfg(not(unix))]
+impl Running {
+    pub fn begin() -> Self {
+        Self
+    }
+
+    pub fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+pub(super) const MAX_OUTPUT: usize = 32 << 20;
 /// Of an output past that, its end is kept too: there a run says how it went.
 const MAX_END: usize = 1 << 20;
 
@@ -95,27 +110,59 @@ pub struct Ran {
     pub took: Duration,
 }
 
-/// Runs a shell command in `cwd`. Past `limit` it is killed with everything it started.
-pub fn run(command: &str, cwd: &Path, limit: Duration) -> std::io::Result<Ran> {
-    let (mut reader, writer) = std::io::pipe()?;
-    let bash = Path::new("/bin/bash");
-    let mark = format!("{MARK}{}", crate::task::request_id());
-    let mut cmd = Command::new(match () {
-        _ if bash.exists() => "/bin/bash",
-        _ if cfg!(windows) => "sh",
-        _ => "/bin/sh",
+/// The mark a command's shell ends its output with.
+pub(super) fn new_mark() -> String {
+    format!("{MARK}{}", crate::task::request_id())
+}
+
+/// The shell for commands, and whether it is bash. On Windows that is the one git comes with, which need not be on the
+/// path; the `bash` that is there may be another system's.
+fn shell_program() -> &'static (PathBuf, bool) {
+    static SHELL: LazyLock<(PathBuf, bool)> = LazyLock::new(|| {
+        let known = [("/bin/bash", true), ("/bin/sh", false)];
+        if !cfg!(windows) {
+            let (path, bash) = known[usize::from(!Path::new(known[0].0).exists())];
+            return (path.into(), bash);
+        }
+        let named = std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH").map(PathBuf::from);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let gits = std::env::split_paths(&path).filter(|dir| dir.join("git.exe").exists());
+        let beside = gits.flat_map(|dir| {
+            let up = dir
+                .ancestors()
+                .skip(1)
+                .take(2)
+                .map(Path::to_path_buf)
+                .collect::<Vec<_>>();
+            up.into_iter().map(|up| up.join("bin").join("bash.exe"))
+        });
+        match named.into_iter().chain(beside).find(|p| p.exists()) {
+            Some(bash) => (bash, true),
+            None => ("sh".into(), false),
+        }
     });
+    &SHELL
+}
+
+/// The shell that runs a command, through `wrap` (a sandbox and its arguments) when there is one. Its input and
+/// output are the caller's to set. With a `mark` it ends its output with how the parts of its last pipe ended.
+pub(super) fn shell(command: &str, cwd: &Path, wrap: &[String], mark: Option<&str>) -> Command {
+    let (shell, bash) = shell_program();
+    let mut cmd = match wrap {
+        [] => Command::new(shell),
+        [program, args @ ..] => {
+            let mut cmd = Command::new(program);
+            cmd.args(args).arg(shell);
+            cmd
+        }
+    };
     cmd.arg("-c")
-        .arg(if bash.exists() {
+        .arg(match mark {
             // `cargo test | tail` ends well however the tests went: bash says how each part of the pipe ended
-            format!("trap 'echo \"{mark} ${{PIPESTATUS[*]}}\" >&2' EXIT; {command}")
-        } else {
-            command.to_string()
+            Some(mark) if *bash => format!("trap 'echo \"{mark} ${{PIPESTATUS[*]}}\" >&2' EXIT; {command}"),
+            _ => command.to_string(),
         })
         .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(writer.try_clone()?)
-        .stderr(writer)
         // nobody is there to page, answer a prompt or watch a progress bar
         .envs([
             ("NO_COLOR", "1"),
@@ -125,18 +172,62 @@ pub fn run(command: &str, cwd: &Path, limit: Duration) -> std::io::Result<Ran> {
             ("GIT_PAGER", "cat"),
             ("GIT_TERMINAL_PROMPT", "0"),
         ]);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+    super::os::command(&mut cmd);
+    cmd
+}
+
+/// Takes the shell's mark out of an output, and returns how the parts of its last pipe ended.
+pub(super) fn unmark(text: &mut String, mark: &str) -> Vec<i32> {
+    let Some(at) = text.rfind(mark) else { return Vec::new() };
+    let end = text[at..].find('\n').map_or(text.len(), |n| at + n + 1);
+    let codes = text[at + mark.len()..end].split_whitespace();
+    let parts = codes.filter_map(|code| code.parse::<i32>().ok()).collect();
+    text.replace_range(at..end, "");
+    parts
+}
+
+/// An output's start, its end once the start is full, and how much between them was dropped.
+#[derive(Default)]
+pub(super) struct Ends {
+    pub start: Vec<u8>,
+    pub end: Vec<u8>,
+    pub dropped: usize,
+}
+
+impl Ends {
+    /// Takes the next bytes in, and returns how many of them still belong to the start.
+    pub fn add(&mut self, chunk: &[u8], in_start: usize) -> usize {
+        let room = MAX_OUTPUT.saturating_sub(in_start).min(chunk.len());
+        self.end.extend_from_slice(&chunk[room..]);
+        if self.end.len() > 2 * MAX_END {
+            self.dropped += self.end.len() - MAX_END;
+            self.end.drain(..self.end.len() - MAX_END);
+        }
+        room
     }
+}
+
+/// The two ends of an output as one text, with a line for what was dropped between them.
+pub(super) fn joined(start: &[u8], end: &[u8], dropped: usize) -> String {
+    let mut text = String::from_utf8_lossy(start).into_owned();
+    if dropped > 0 {
+        text.push_str(&format!("\n[{dropped} bytes were left out here]\n"));
+    }
+    text.push_str(&String::from_utf8_lossy(end));
+    text
+}
+
+/// Runs a shell command in `cwd`. Past `limit` it is killed with everything it started.
+pub fn run(command: &str, cwd: &Path, limit: Duration, wrap: &[String]) -> std::io::Result<Ran> {
+    let (mut reader, writer) = std::io::pipe()?;
+    let mark = new_mark();
+    let mut cmd = shell(command, cwd, wrap, Some(&mark));
+    cmd.stdin(Stdio::null()).stdout(writer.try_clone()?).stderr(writer);
     let started = Instant::now();
-    #[cfg(unix)]
-    let running = cancellation::Running::begin();
-    let mut child = cmd.spawn()?;
+    let running = Running::begin();
+    let (mut child, group) = super::os::spawn(&mut cmd)?;
     drop(cmd); // its copies of the pipe's writing end, or the reader would never see the end
-    // the output's start, its end once the start is full, and how much between them was dropped
-    let seen = Arc::new(Mutex::new((Vec::new(), Vec::new(), 0usize)));
+    let seen = Arc::new(Mutex::new(Ends::default()));
     let sink = seen.clone();
     let pump = std::thread::spawn(move || {
         let mut chunk = [0u8; 16 << 10];
@@ -145,14 +236,9 @@ pub fn run(command: &str, cwd: &Path, limit: Duration) -> std::io::Result<Ran> {
                 break;
             }
             let mut all = sink.lock().unwrap_or_else(|e| e.into_inner());
-            let (start, end, dropped) = &mut *all;
-            let room = MAX_OUTPUT.saturating_sub(start.len()).min(n);
-            start.extend_from_slice(&chunk[..room]);
-            end.extend_from_slice(&chunk[room..n]);
-            if end.len() > 2 * MAX_END {
-                *dropped += end.len() - MAX_END;
-                end.drain(..end.len() - MAX_END);
-            }
+            let had = all.start.len();
+            let room = all.add(&chunk[..n], had);
+            all.start.extend_from_slice(&chunk[..room]);
         }
     });
     let (mut timed_out, mut nap) = (false, Duration::from_millis(2));
@@ -160,17 +246,9 @@ pub fn run(command: &str, cwd: &Path, limit: Duration) -> std::io::Result<Ran> {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        #[cfg(unix)]
-        let cancelled = running.cancelled();
-        #[cfg(not(unix))]
-        let cancelled = false;
-        if cancelled || started.elapsed() >= limit {
+        if running.cancelled() || started.elapsed() >= limit {
             timed_out = true;
-            #[cfg(unix)]
-            // SAFETY: a negative pid signals the process group that `process_group(0)` made for this child alone.
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
+            group.kill();
             let _ = child.kill();
             break child.wait()?;
         }
@@ -183,19 +261,9 @@ pub fn run(command: &str, cwd: &Path, limit: Duration) -> std::io::Result<Ran> {
     while !pump.is_finished() && grace.elapsed() < Duration::from_millis(400) {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let (start, end, dropped) = std::mem::take(&mut *seen.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut text = String::from_utf8_lossy(&start).into_owned();
-    if dropped > 0 {
-        text.push_str(&format!("\n[{dropped} bytes were left out here]\n"));
-    }
-    text.push_str(&String::from_utf8_lossy(&end));
-    let mut parts: Vec<i32> = Vec::new();
-    if let Some(at) = text.rfind(&mark) {
-        let end = text[at..].find('\n').map_or(text.len(), |n| at + n + 1);
-        let codes = text[at + mark.len()..end].split_whitespace();
-        parts.extend(codes.filter_map(|code| code.parse::<i32>().ok()));
-        text.replace_range(at..end, "");
-    }
+    let all = std::mem::take(&mut *seen.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut text = joined(&all.start, &all.end, all.dropped);
+    let parts = unmark(&mut text, &mark);
     Ok(Ran {
         code: status.code(),
         hidden: if status.success() {
@@ -213,7 +281,7 @@ pub fn run(command: &str, cwd: &Path, limit: Duration) -> std::io::Result<Ran> {
 const MARK: &str = "\u{1e}ringo-parts-";
 
 /// The failure of a pipe's earlier part that the last one's success hides, as (its first words, its exit code).
-fn masked(command: &str, parts: &[i32]) -> Option<(String, i32)> {
+pub(super) fn masked(command: &str, parts: &[i32]) -> Option<(String, i32)> {
     let said = last_pipe(command);
     let (_, earlier) = parts.split_last()?;
     earlier.iter().enumerate().find_map(|(i, &code)| {
@@ -309,7 +377,12 @@ struct Piece {
 /// At most about `budget` bytes of an output saved as `name`. Every line left out is named by the address that
 /// shows it.
 pub fn digest(output: &str, ok: bool, budget: usize, name: &str) -> String {
-    let lines: Vec<&str> = output.lines().collect();
+    digest_after(output, 0, ok, budget, name)
+}
+
+/// `digest` of what comes after the first `told` lines.
+pub fn digest_after(output: &str, told: usize, ok: bool, budget: usize, name: &str) -> String {
+    let lines: Vec<&str> = output.lines().skip(told).collect();
     let mut pieces: Vec<Piece> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -365,11 +438,11 @@ pub fn digest(output: &str, ok: bool, budget: usize, name: &str) -> String {
             }
         } else {
             ends(&mut keep, &mut take, 6);
-            let mut told: HashSet<&str> = HashSet::new();
+            let mut said: HashSet<&str> = HashSet::new();
             let mut i = 0;
             while i < pieces.len() {
                 let text = pieces[i].text.as_str();
-                if !TROUBLE.is_match(text) || NO_TROUBLE.is_match(text) || !told.insert(text) {
+                if !TROUBLE.is_match(text) || NO_TROUBLE.is_match(text) || !said.insert(text) {
                     i += 1;
                     continue;
                 }
@@ -384,7 +457,7 @@ pub fn digest(output: &str, ok: bool, budget: usize, name: &str) -> String {
                 }
             }
             // nothing that reads like a failure: the end is the best guess at what went wrong
-            let mut tail = if told.is_empty() { 0 } else { usize::MAX / 2 };
+            let mut tail = if said.is_empty() { 0 } else { usize::MAX / 2 };
             for i in (0..pieces.len()).rev() {
                 tail += size(&pieces[i]);
                 if tail > 1500 || !take(&mut keep, i) {
@@ -407,7 +480,7 @@ pub fn digest(output: &str, ok: bool, budget: usize, name: &str) -> String {
             i += 1;
         }
         let to = pieces[i - 1].to;
-        out.push_str(&format!("… {name}:{from}-{to}\n"));
+        out.push_str(&format!("… {name}:{}-{}\n", told + from, told + to));
     }
     out
 }
@@ -498,16 +571,22 @@ mod tests {
     #[test]
     fn a_command_keeps_its_order_stops_at_its_limit_and_does_not_wait_for_a_server() {
         let dir = std::env::temp_dir();
-        let r = run("echo a; echo b >&2; echo c; exit 3", &dir, Duration::from_secs(20)).unwrap();
+        let r = run("echo a; echo b >&2; echo c; exit 3", &dir, Duration::from_secs(20), &[]).unwrap();
         assert_eq!((r.code, r.output.as_str(), r.timed_out), (Some(3), "a\nb\nc\n", false));
-        let r = run("echo up; sleep 30", &dir, Duration::from_millis(200)).unwrap();
+        let r = run("echo up; sleep 30", &dir, Duration::from_millis(200), &[]).unwrap();
         assert!(r.timed_out && r.output == "up\n" && r.took < Duration::from_secs(10));
         let started = Instant::now();
-        let r = run("sleep 5 & echo on", &dir, Duration::from_secs(20)).unwrap();
+        let r = run("sleep 5 & echo on", &dir, Duration::from_secs(20), &[]).unwrap();
         assert!(r.output == "on\n" && started.elapsed() < Duration::from_secs(4));
+        // through another program, the exit code, the parts of a pipe and the time limit are still the command's own
+        let wrap = ["/usr/bin/env".to_string(), "WRAPPED=yes".to_string()];
+        let r = run("echo $WRAPPED; exit 4", &dir, Duration::from_secs(20), &wrap).unwrap();
+        assert_eq!((r.code, r.output.as_str()), (Some(4), "yes\n"));
+        let r = run("sleep 30", &dir, Duration::from_millis(200), &wrap).unwrap();
+        assert!(r.timed_out && r.took < Duration::from_secs(10));
         if Path::new("/bin/bash").exists() {
             let run = |command: &str| {
-                let r = run(command, &dir, Duration::from_secs(20)).unwrap();
+                let r = run(command, &dir, Duration::from_secs(20), &[]).unwrap();
                 assert_eq!(r.code, Some(0), "{command}");
                 (r.hidden, r.output)
             };

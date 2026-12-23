@@ -2,6 +2,7 @@
 //! indexed ahead or kept between calls, so an answer is never stale.
 
 use super::code::{self, Lang, Symbol};
+use super::sight::Sight;
 use regex::bytes::Regex;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -23,6 +24,15 @@ pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     })
 }
 
+/// A path in the one spelling that rules, files and the agent's text have: Windows has two separators and a long form.
+pub fn spelled(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    match cfg!(windows) {
+        true => crate::snapshot::git_path_text(&path).replace('\\', "/"),
+        false => path.into_owned(),
+    }
+}
+
 /// Where a path leads through links, in the letter case the disk has. A file yet to be made has no real path of its
 /// own, but a folder above it does.
 pub fn real(path: &Path) -> Option<PathBuf> {
@@ -36,6 +46,100 @@ pub fn real(path: &Path) -> Option<PathBuf> {
             above.join(below)
         })
     })
+}
+
+/// Whether a name is a path from the top, in the spelling `outside` gives it: `/x`, on Windows `C:/x`.
+pub fn is_full(path: &str) -> bool {
+    match cfg!(windows) {
+        true => drive(path).is_some(),
+        false => path.starts_with('/'),
+    }
+}
+
+/// A path on a Windows drive as `C:/x`; git's shell writes `/c/x` for it. `None` for anything else, which no step
+/// reaches: a device, a share, and a name that Windows takes for another (`a.txt::$DATA`, `a.txt.`).
+pub fn drive(name: &str) -> Option<String> {
+    let name = crate::snapshot::git_path_text(name).replace('\\', "/");
+    let (letter, rest) = match *name.as_bytes() {
+        [letter, b':', b'/', ..] | [b'/', letter, b'/', ..] => (letter, &name[3..]),
+        [b'/', letter] => (letter, ""),
+        _ => return None,
+    };
+    let another = |part: &str| part.contains(':') || part.ends_with(['.', ' ']) && part != "." && part != "..";
+    (letter.is_ascii_alphabetic() && !rest.split('/').any(another))
+        .then(|| format!("{}:/{rest}", char::from(letter.to_ascii_uppercase())))
+}
+
+/// Where a name that leads out of `root` points, as an absolute path worked out from its words alone (`~`, `..`), so
+/// that whoever judges the path and whoever opens it mean the same one. `None` for a name inside.
+pub fn outside(root: &Path, name: &str) -> Option<String> {
+    use std::path::Component;
+    let name = name.trim();
+    let below_home = (name == "~").then_some("").or_else(|| name.strip_prefix("~/"));
+    let path = match below_home {
+        Some(rest) => {
+            let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+            PathBuf::from(home).join(rest)
+        }
+        None if cfg!(windows) => PathBuf::from(drive(name).unwrap_or_else(|| name.into())),
+        None => PathBuf::from(name),
+    };
+    let climbs = path.components().any(|c| c == Component::ParentDir);
+    if !(path.is_absolute() || climbs) {
+        return None;
+    }
+    let mut plain = PathBuf::new();
+    for part in root.join(&path).components() {
+        match part {
+            Component::ParentDir => {
+                plain.pop();
+            }
+            Component::CurDir => {}
+            part => plain.push(part),
+        }
+    }
+    // the links every Mac has at its root
+    if cfg!(target_os = "macos") && ["/tmp", "/var", "/etc"].iter().any(|p| plain.starts_with(p)) {
+        plain = Path::new("/private").join(plain.strip_prefix("/").ok()?);
+    }
+    if plain.starts_with(root) || real(&plain).is_some_and(|r| r.starts_with(root)) {
+        return None;
+    }
+    let path = plain.to_string_lossy();
+    match cfg!(windows) {
+        true => drive(&path),
+        false => Some(path.into_owned()),
+    }
+}
+
+/// An outside path's place on disk. A link on the way is refused: it was judged as it was written.
+pub fn unlinked(path: &str) -> Result<PathBuf, String> {
+    let named = PathBuf::from(path);
+    match real(&named) {
+        Some(real) if real != named => Err(format!("it goes through a link; name it as {}", spelled(&real))),
+        _ => Ok(named),
+    }
+}
+
+/// The files under a folder outside the workspace, each with `prefix` before it.
+fn listed(dir: &Path, prefix: &str) -> Vec<String> {
+    let args = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--deduplicate",
+    ];
+    // a project elsewhere may name a program in its settings for git to ask about its files
+    let args = [&["-c", "core.fsmonitor=false"][..], &args].concat();
+    let Ok(out) = crate::snapshot::git_raw(dir, &args) else {
+        return walk(dir, prefix);
+    };
+    let files = out.split(|b| *b == 0).filter(|p| !p.is_empty()).take(MAX_FILES);
+    files
+        .map(|p| format!("{prefix}{}", String::from_utf8_lossy(p)))
+        .collect()
 }
 
 pub struct File {
@@ -155,7 +259,11 @@ pub type Hidden = dyn Fn(&str) -> bool + Send + Sync;
 
 pub struct Tree<'a> {
     pub root: &'a Path,
+    /// Whether an absolute path may lead out of the root: only where each call was put to the owner's shell first.
+    pub outside: bool,
     hidden: Option<&'a Hidden>,
+    /// What this turn may see of the owner's things, where it is held to that.
+    pub sight: Option<Sight>,
     list: OnceCell<Arc<Vec<String>>>,
     loaded: RefCell<HashMap<String, Arc<File>>>,
 }
@@ -164,7 +272,9 @@ impl<'a> Tree<'a> {
     pub fn new(root: &'a Path, hidden: Option<&'a Hidden>) -> Self {
         Self {
             root,
+            outside: false,
             hidden,
+            sight: None,
             list: OnceCell::new(),
             loaded: RefCell::default(),
         }
@@ -177,7 +287,23 @@ impl<'a> Tree<'a> {
     }
 
     pub fn is_hidden(&self, path: &str) -> bool {
-        path_is_hidden(self.root, self.hidden, path)
+        path_is_hidden(self.root, self.hidden, path) || self.is_private(path)
+    }
+
+    /// Whether a path, as `relative` gives it, is the owner's own business.
+    fn is_private(&self, path: &str) -> bool {
+        self.sight.as_ref().is_some_and(|s| !s.is_open(&self.root.join(path)))
+    }
+
+    /// Why a hidden path is not read.
+    pub fn prohibited(&self, path: &str) -> String {
+        match self.is_private(path) {
+            true => format!(
+                "'{path}' is private: it is the owner's and not part of this project. Send it in a call of its own, or \
+                 ask them to name it in a message"
+            ),
+            false => format!("the user prohibited reading '{path}'"),
+        }
     }
 
     /// Tracked files and untracked ones git does not ignore, relative to the root; every file outside a git project.
@@ -222,9 +348,33 @@ impl<'a> Tree<'a> {
         is
     }
 
-    /// A path as the workspace names it: an absolute one inside the root loses the root.
+    /// Whether a path, as `relative` gives it, is one outside the root.
+    pub fn is_outside(&self, path: &str) -> bool {
+        self.outside && is_full(path)
+    }
+
+    /// A path as the workspace names it: an absolute one inside the root loses the root, and one outside is given in
+    /// full where it may be named.
     pub fn relative(&self, name: &str) -> String {
-        let name = name.trim();
+        if !self.outside {
+            return self.inside(name);
+        }
+        if let Some(path) = outside(self.root, name) {
+            return path;
+        }
+        // `outside` alone says what lies outside, to the one who judges a call too: what it takes for a name inside
+        // (`.//etc/hosts`, `./~/x`) must not read as the other kind here, or when it is looked at again
+        let inside = self.inside(name);
+        match is_full(&inside) || outside(self.root, &inside).is_some() {
+            true => format!("./{inside}"),
+            false => inside,
+        }
+    }
+
+    fn inside(&self, name: &str) -> String {
+        use std::path::Component;
+        let on_drive = cfg!(windows).then(|| drive(name.trim())).flatten();
+        let name = on_drive.as_deref().unwrap_or(name.trim());
         let path = Path::new(name);
         if path.is_absolute() {
             let real = real(path);
@@ -239,8 +389,20 @@ impl<'a> Tree<'a> {
                 }
             }
         }
-        let trimmed = name.trim_end_matches('/').trim_start_matches("./");
-        if trimmed.is_empty() { ".".into() } else { trimmed.into() }
+        let parts: Option<Vec<_>> = path
+            .components()
+            .filter(|c| *c != Component::CurDir)
+            .map(|c| match c {
+                Component::Normal(part) => part.to_str(),
+                Component::ParentDir => Some(".."),
+                _ => None,
+            })
+            .collect();
+        match parts {
+            Some(parts) if parts.is_empty() => ".".into(),
+            Some(parts) => parts.join("/"),
+            None => name.trim_end_matches('/').into(),
+        }
     }
 
     /// The file or folder a name means. A name that is not a path is looked for at the end of the listed ones, so
@@ -249,6 +411,13 @@ impl<'a> Tree<'a> {
         let rel = self.relative(name);
         if rel == "." {
             return Some(Found::Dir(".".into()));
+        }
+        if self.is_outside(&rel) {
+            return match std::fs::metadata(&rel).ok()? {
+                m if m.is_dir() => Some(Found::Dir(rel)),
+                m if m.is_file() => Some(Found::File(rel)),
+                _ => None,
+            };
         }
         if rel.contains(['*', '?']) {
             let re = glob(&rel);
@@ -290,13 +459,36 @@ impl<'a> Tree<'a> {
         Ok(file)
     }
 
+    /// The folder a path is held to, and the path in it.
+    fn based<'p>(&'p self, path: &'p str) -> Result<(&'p Path, &'p str), String> {
+        if !self.is_outside(path) {
+            return Ok((self.root, path));
+        }
+        unlinked(path)?;
+        let (top, rest) = path.split_at(if cfg!(windows) { "C:/".len() } else { "/".len() });
+        Ok((Path::new(top), rest))
+    }
+
+    /// The file itself, held to the workspace as `read` is: checked on the open file, not on its name.
+    pub fn open(&self, path: &str) -> Result<std::fs::File, String> {
+        use crate::local_agent::ConfinedRead;
+        let (root, path) = self.based(path)?;
+        crate::local_agent::open_confined_regular_file(root, path)
+            .map(|(_, file)| file)
+            .map_err(|why| match why {
+                ConfinedRead::Denied(why) | ConfinedRead::NotFound(why) | ConfinedRead::Failed(why) => why,
+                _ => "it cannot be read".into(),
+            })
+    }
+
     /// The file's text as it is on disk now.
     pub fn read(&self, path: &str) -> Result<String, String> {
         use crate::local_agent::ConfinedRead;
         if self.is_hidden(path) {
-            return Err(format!("the user prohibited reading '{path}'"));
+            return Err(self.prohibited(path));
         }
-        match crate::local_agent::read_confined_regular_file(self.root, path, Some(MAX_READ)) {
+        let (root, path) = self.based(path)?;
+        match crate::local_agent::read_confined_regular_file(root, path, Some(MAX_READ)) {
             ConfinedRead::Ok { content, .. } => Ok(content),
             ConfinedRead::Oversized => Err(format!("{path} is larger than {} MB", MAX_READ >> 20)),
             ConfinedRead::Denied(why) | ConfinedRead::NotFound(why) | ConfinedRead::Failed(why) => {
@@ -313,10 +505,16 @@ impl<'a> Tree<'a> {
         let mut out = Vec::new();
         for name in names {
             match self.resolve(name) {
-                Some(Found::File(f)) if self.is_hidden(&f) => return Err(format!("the user prohibited reading '{f}'")),
+                Some(Found::File(f)) if self.is_hidden(&f) => return Err(self.prohibited(&f)),
+                Some(Found::Dir(d)) if self.is_outside(&d) && self.is_hidden(&d) => return Err(self.prohibited(&d)),
                 Some(Found::File(f)) => out.push(f),
                 Some(Found::Many(f)) => out.extend(f),
                 Some(Found::Dir(d)) if d == "." => out.extend(self.list().iter().cloned()),
+                Some(Found::Dir(d)) if self.is_outside(&d) => {
+                    let prefix = format!("{}/", d.trim_end_matches('/'));
+                    let files = listed(&unlinked(&d)?, &prefix);
+                    out.extend(files.into_iter().filter(|f| !self.is_hidden(f)));
+                }
                 Some(Found::Dir(d)) => {
                     let prefix = format!("{d}/");
                     let listed: Vec<String> = self.list().iter().filter(|f| f.starts_with(&prefix)).cloned().collect();
@@ -341,6 +539,9 @@ impl<'a> Tree<'a> {
     /// Why a path names nothing here: `Err` when nothing could be made there either.
     pub fn missing(&self, name: &str) -> Result<String, String> {
         let rel = self.relative(name);
+        if self.is_outside(&rel) {
+            return Ok("no such file".into());
+        }
         if Path::new(&rel)
             .components()
             .any(|part| !matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir))
@@ -397,7 +598,8 @@ impl<'a> Tree<'a> {
                                 return kept;
                             }
                             for (i, path) in paths.iter().enumerate().skip(from).take(16) {
-                                if path_is_hidden(root, hidden, path) {
+                                // the text of a PDF is not in its bytes
+                                if super::view::is_pdf(path) || path_is_hidden(root, hidden, path) {
                                     continue;
                                 }
                                 let full = root.join(path);

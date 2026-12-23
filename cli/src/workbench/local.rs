@@ -9,7 +9,11 @@ pub fn system(write: bool, run: bool) -> String {
     format!(
         "Concise coding agent in Ringo.\n{}\nTo take steps, write one block and stop; the result is the next message:\n\
          ```do\n{}\n```\nWhen you know enough, answer in plain words with no block.",
-        mcp::steps(write, run),
+        mcp::steps(mcp::Offer {
+            write,
+            run,
+            ..Default::default()
+        }),
         mcp::example(write, run)
     )
 }

@@ -114,11 +114,25 @@ agent's settings.
 | `ask` | read, and change files in this folder |
 | `auto` | act on their own; only what their safety review flags waits |
 | `read` | look only: no changes, no commands |
+| `full` | run any command on your machine, except those an always-ask rule names |
 
-Shift-Tab cycles the modes, `/mode ask|auto|read` sets one, and `/auto` turns auto on (never off: `/mode ask` does). A new mode
+Shift-Tab cycles the first three, `/mode ask|auto|read|full` sets one, and `/auto` turns auto on (never off: `/mode ask` does). A new mode
 applies to the turns started after it and is remembered for next time. Codex cannot stop to ask, so in `ask` mode it
 changes files in this folder but has no network. Grok runs only as `@grok!` in `auto` mode. Its tools run
 with automatic approval inside the job's worktree.
+
+`full` is never remembered and has to be typed. It works when Ringo was started with `RINGO_NATIVE_TOOLS=strict`, where
+agents have only Ringo's own tool to work with: Ringo passes each command, keeps a record of it, and Shift-Tab ends it
+at once, also for a turn already running. See [Full access](../reference/NATIVE-TOOLS.md#full-access) for what it does
+not protect from.
+
+Started that way, Codex can ask you too. In the other modes the commands of both agents run in a sandbox of Ringo's on
+macOS and Linux, which hides your private files from them ([what is
+private](../reference/NATIVE-TOOLS.md#what-is-private)); on Windows each command waits for you. Agents can leave a command
+running and type into it (`/show claude@3` shows its output, `/kill claude@3` stops it), and give parts of their work to
+helpers, which you see as jobs. `/undo` also takes back [what a turn changed outside the
+project](../reference/NATIVE-TOOLS.md#undo-outside-the-project). [Strict mode](../reference/NATIVE-TOOLS.md#strict-mode)
+has the details.
 
 ## Choose how hard agents think
 

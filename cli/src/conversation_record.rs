@@ -675,6 +675,9 @@ impl Session {
                 }
             }
         }
+        if write_ok && picked.as_ref().is_some_and(|p| p.needs_archive) {
+            self.jobs[id - 1].archive = Some(file.clone());
+        }
         // Observed before anything of this turn is sent. A new conversation had nothing to resume, so there was no
         // decision to observe.
         if self.observe_decisions
@@ -1295,6 +1298,14 @@ impl Session {
                 // nothing git saw as its own: no snapshot of the folder (no /undo here: the home folder, a large one),
                 // or another turn at work here at the same time ran commands; the files it said it edited
                 part += &format!("edited (as it reported): {}\n", files(&j.touched));
+            }
+            let outside = j.outside();
+            if !outside.is_empty() {
+                part += &format!(
+                    "changed outside the project: {}{}\n",
+                    outside.iter().take(20).cloned().collect::<Vec<_>>().join(", "),
+                    if j.undone { " (taken back with /undo)" } else { "" }
+                );
             }
             // the files it read: all of them, in the whole record only (the inline record has one line for all turns)
             if full && !j.read.is_empty() {

@@ -1879,8 +1879,7 @@ fn always_ask_actions_reach_the_owner_every_time() {
         id: "r".into(),
         tool: tool.into(),
         input,
-        what: String::new(),
-        rule: String::new(),
+        ..Default::default()
     };
     let covers = |rule: &str, p: &ringo_cli::parse::Permission| ringo_cli::rule_covers(rule, p);
     let bash = |c: &str| ask("Bash", serde_json::json!({"command": c}));

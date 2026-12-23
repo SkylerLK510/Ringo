@@ -2,7 +2,7 @@
 
 use super::{
     FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, Permission, Tokens, UNFINISHED, WORK, base_name, edit_rows,
-    edit_step, fmt_tokens, looked, mentions_lost_session, outcome, preview, s, short, u, work_notes,
+    edit_step, fmt_tokens, looked, mentions_lost_session, outcome, preview, s, short, u, work_notes, work_permission,
 };
 use crate::limits::{self, Limit, LimitKind};
 use serde_json::Value;
@@ -402,6 +402,12 @@ impl Parser {
                     return vec![Note::Unserved(id)];
                 }
                 let (tool, input) = (s(r, "tool_name").to_string(), r.get("input").unwrap_or(&NULL));
+                if tool == super::WORK {
+                    let p = work_permission(id, input, std::path::Path::new(""), None);
+                    notes.extend(p.waits());
+                    notes.push(Note::Permission(p));
+                    return notes;
+                }
                 let target = ["command", "file_path", "url", "path", "pattern", "query"]
                     .iter()
                     .map(|k| s(input, k))
@@ -430,17 +436,16 @@ impl Parser {
                         "" => tool.clone(),
                         c => format!("{tool}({c})"),
                     });
-                notes.push(Note::Activity {
-                    node: None,
-                    text: format!("waiting for you: {}", short(&what, 60)),
-                });
-                notes.push(Note::Permission(Permission {
+                let p = Permission {
                     id,
                     tool,
                     input: input.clone(),
                     what,
                     rule,
-                }));
+                    ..Default::default()
+                };
+                notes.extend(p.waits());
+                notes.push(Note::Permission(p));
             }
             (
                 "system",

@@ -445,6 +445,14 @@ fn reviewer(
 
 pub use ringo_cli::parse::fmt_tokens;
 
+/// The names of up to three files, or two and how many more.
+fn few(files: &[String]) -> String {
+    match files.len() {
+        n if n <= 3 => files.join(", "),
+        n => format!("{} and {} more", files[..2].join(", "), n - 2),
+    }
+}
+
 fn fmt_age(d: Duration) -> String {
     let s = d.as_secs();
     if s < 3600 {
@@ -1968,10 +1976,14 @@ impl App {
     /// Who runs a job, as the shell names it, in that agent's colour.
     fn who(&self, job: &ringo_cli::Job) -> (String, Style) {
         match &job.kind {
-            Kind::Agent { agent, write } => (
-                format!("{}{}", agent.name(), if *write { " (own copy)" } else { "" }),
-                self.agent_style(*agent),
-            ),
+            Kind::Agent { agent, write } => {
+                let what = match (&job.helper, write) {
+                    (Some(_), _) => " (helper)",
+                    (_, true) => " (own copy)",
+                    _ => "",
+                };
+                (format!("{}{what}", agent.name()), self.agent_style(*agent))
+            }
             Kind::Ringo { command } => (format!("ringo {command}"), self.theme.ringo),
         }
     }
@@ -2110,16 +2122,23 @@ impl App {
                     Status::Failed(_) => Some((false, Instant::now())),
                     _ => None,
                 };
-                // a turn of the agents' talk that ended well has no row of its own: the talk's last row counts them all
+                // a turn of the agents' talk that ended well has no row of its own: the talk's last row counts them all.
+                // Nor has a helper: the turn it helped says how it went
                 let lines = match (self.s.jobs[i].talk, &self.s.jobs[i].status) {
                     (true, Status::Done) => Vec::new(),
+                    _ if self.s.jobs[i].helper.is_some() => Vec::new(),
                     _ => self.job_end(&self.s.jobs[i]),
                 };
                 self.out.extend(lines.into_iter().map(|l| Out::Line(l, 2)));
                 self.ended[i] = true;
-                self.last = 0;
+                if self.s.jobs[i].helper.is_none() {
+                    self.last = 0;
+                }
                 ended.push(id);
             }
+        }
+        for line in self.s.background_news() {
+            self.say(format!("  {line}"));
         }
         let any = !ended.is_empty();
         for id in ended {
@@ -2207,11 +2226,14 @@ impl App {
         } else if job.worktree.is_some() && job.status == Status::Done {
             tail += &format!(" · change ready: /diff {0} shows it, /apply {0} keeps it", job.id);
         } else if !job.changed.is_empty() {
-            let files = match job.changed.len() {
-                n if n <= 3 => job.changed.join(", "),
-                n => format!("{} and {} more", job.changed[..2].join(", "), n - 2),
-            };
-            tail += &format!(" · changed {files} (/undo takes it back)");
+            tail += &format!(" · changed {} (/undo takes it back)", few(&job.changed));
+        }
+        let outside = job.outside();
+        if !outside.is_empty() {
+            tail += &format!(
+                " · changed outside the project: {} (/undo takes it back)",
+                few(&outside)
+            );
         }
         // the job's own header above names it
         let mut lines = vec![Line::from(vec![
@@ -2252,9 +2274,20 @@ impl App {
         lines
     }
 
-    /// Sets the mode for the turns started from now on (a running turn keeps its own), and saves it.
+    /// Sets the mode for the turns started from now on (a running turn keeps its own), and saves it. Full mode is this
+    /// shell's alone and never saved.
     fn set_mode(&mut self, mode: Mode) -> String {
+        if mode == Mode::Full && !self.s.native_strict {
+            return format!("  mode stays {}: {}", self.s.mode.name(), ringo_cli::FULL_NEEDS_STRICT);
+        }
+        let ends = self.s.mode == Mode::Full && mode != Mode::Full;
         self.s.mode = mode;
+        if mode == Mode::Full {
+            return "  mode: full: the commands of agents run at once, with no sandbox, on the whole machine and the \
+                    network, all through Ringo's own tool; always-ask rules still wait for you. From the next turn, in \
+                    this shell only; Shift-Tab or /mode ask ends it, for a running turn's next command too"
+                .into();
+        }
         let saved = crate::theme::set_setting("mode", serde_json::json!(mode.name()))
             .err()
             .map_or(String::new(), |e| format!(" (not saved: {e})"));
@@ -2263,12 +2296,19 @@ impl App {
                 "agents edit files here (/undo takes it back) and ask before commands, the network, pushes and PRs"
             }
             Mode::Auto => "agents act on their own; flagged actions and always-ask rules still wait for you",
-            Mode::Read => "agents look but do not touch",
+            Mode::Read | Mode::Full => "agents look but do not touch", // full: answered above
         };
-        format!(
-            "  mode: {}: {what}; a turn already running keeps its own{saved}",
-            mode.name()
-        )
+        let behind: Vec<String> = self.s.background().iter().map(|b| b.name()).collect();
+        let running = match ends {
+            true if !behind.is_empty() => &format!(
+                "full access is over: a turn still running asks you before its next command. What was started in the \
+                 background goes on with the access it had: /kill {}",
+                behind.join(", /kill ")
+            ),
+            true => "full access is over: a turn still running asks you before its next command",
+            false => "a turn already running keeps its own",
+        };
+        format!("  mode: {}: {what}; {running}{saved}", mode.name())
     }
 
     /// Starts the task an /ask call routed (`ROUTE: <route>`): code turns go to the agent the owner talks to, sources
@@ -2468,14 +2508,14 @@ impl App {
     fn must_wait(&self, agent: Agent) -> bool {
         self.s.busy_for(agent).is_some()
             || self.queue.iter().any(|(a, ..)| *a == agent)
-            || self.s.running() >= self.s.max_jobs
+            || self.s.taken() >= self.s.max_jobs
             || self.s.hold.is_some()
             || self.checking.is_some()
     }
 
     /// Starts the oldest waiting line whose agent is free (each agent's lines go in order); true when it did.
     fn dispatch(&mut self) -> bool {
-        if self.s.running() >= self.s.max_jobs || self.s.hold.is_some() || self.checking.is_some() {
+        if self.s.taken() >= self.s.max_jobs || self.s.hold.is_some() || self.checking.is_some() {
             return false;
         }
         let free = (0..self.queue.len()).find(|&i| {
@@ -4784,7 +4824,7 @@ impl App {
                 })
             }
             Cmd::Mode(None) => Some(format!(
-                "  mode: {} (Shift-Tab cycles ask, auto, read)",
+                "  mode: {} (Shift-Tab cycles ask, auto, read; /mode full lets commands run unasked and unsandboxed)",
                 self.s.mode.name()
             )),
             Cmd::Mode(Some(mode)) => Some(self.set_mode(mode)),
@@ -4985,6 +5025,16 @@ impl App {
                     job.dir.display(),
                     log.join("\n")
                 ))
+            }
+            Cmd::Behind { stop, agent, n } => {
+                let agent = match agent {
+                    Some(name) => Some(Agent::from_name(&name).ok_or(format!("there is no agent {name}"))?),
+                    None => None,
+                };
+                Some(match stop {
+                    true => format!("  {}", self.s.stop_behind(agent, n)?),
+                    false => self.s.show_behind(agent, n)?,
+                })
             }
             Cmd::Kill(id) => {
                 // a turn in this folder: its agent's waiting lines come back to the input, as Esc does
@@ -5245,10 +5295,10 @@ impl App {
     }
 
     /// The answers a permission request offers, in order: once, for the session (unless an always-ask rule covers
-    /// it), no.
+    /// it, or no rule can say what was shown), no.
     fn choices(&self, p: &ringo_cli::parse::Permission) -> Vec<(Decision, String)> {
         let mut choices = vec![(Decision::Once, "Yes".to_string())];
-        if !self.s.always_asks(p) {
+        if !self.s.always_asks(p) && !p.rule.is_empty() {
             choices.push((
                 Decision::Session,
                 format!(
@@ -5840,7 +5890,9 @@ impl App {
                 Span::styled(warning, t.warn),
                 Span::raw(detail),
             ]));
-            if let Kind::Agent { agent, .. } = job.kind {
+            if let Kind::Agent { agent, .. } = job.kind
+                && job.helper.is_none()
+            {
                 let (ctx, limit) = self.s.context_fill(agent);
                 if let Some(warn) = job.bloat_warning(ctx, limit) {
                     lines.push(Line::from(vec![
@@ -5858,6 +5910,19 @@ impl App {
                     Span::styled(short(&text, width.saturating_sub(9)), t.dim),
                 ]));
             }
+        }
+        for behind in self.s.background() {
+            lines.push(Line::from(vec![
+                Span::styled(" ⋯ ", t.dim),
+                Span::styled(behind.name(), self.agent_style(behind.agent)),
+                Span::styled(
+                    short(
+                        &format!(" · {} · in the background: {}", fmt_age(behind.age()), behind.line),
+                        width.saturating_sub(3 + cols(&behind.name())),
+                    ),
+                    t.dim,
+                ),
+            ]));
         }
         if lines.len() > max {
             let cut = lines.len() - max + 1;
@@ -6130,14 +6195,15 @@ impl App {
             .jobs
             .iter()
             .rev()
-            .find(|j| !j.running() && j.after.is_some() && !j.changed.is_empty())
+            .find(|j| !j.running() && (j.after.is_some() && !j.changed.is_empty() || !j.outside().is_empty()))
             .filter(|j| !j.undone)
         {
+            let changed: Vec<String> = job.changed.iter().cloned().chain(job.outside()).collect();
             out.push(Line::default());
             out.push(head("CHANGED"));
-            out.extend(job.changed.iter().take(4).map(|f| Line::raw(fit(f))));
-            if job.changed.len() > 4 {
-                out.push(Line::styled(format!("and {} more", job.changed.len() - 4), t.dim));
+            out.extend(changed.iter().take(4).map(|f| Line::raw(fit(f))));
+            if changed.len() > 4 {
+                out.push(Line::styled(format!("and {} more", changed.len() - 4), t.dim));
             }
             out.push(Line::styled(fit("/undo takes it back"), t.dim));
         }
@@ -6233,10 +6299,17 @@ impl App {
         };
         let tier = format!("{dev}{}{tier}", if self.s.separate { "separate · " } else { "" });
         // a tier other than standard (and /separate) is the last to go: it changes what each turn costs
+        // and so is full access
+        let full = self.s.mode == Mode::Full;
+        let last = if full {
+            format!("{mode} · {tier}")
+        } else {
+            tier.clone()
+        };
         let right = [
             format!("{mode} mode · {tier}{tokens} tokens "),
             format!("{mode} · {tier}{tokens} "),
-            format!("{} ", tier.trim_end_matches(['·', ' '])),
+            format!("{} ", last.trim_end_matches(['·', ' '])),
             String::new(),
         ]
         .into_iter()
@@ -6265,7 +6338,14 @@ impl App {
                 Span::raw(left),
                 Span::styled(news, Style::new().add_modifier(Modifier::BOLD)),
                 Span::raw(" ".repeat(pad)),
-                Span::raw(right),
+                Span::styled(
+                    right,
+                    if full {
+                        Style::new().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new()
+                    },
+                ),
             ]))
             .style(t.header),
             head,
@@ -7587,6 +7667,7 @@ mod tests {
         assert_eq!(parse("/mode", Codex), Ok(Cmd::Mode(None)));
         assert_eq!(parse("/mode auto", Codex), Ok(Cmd::Mode(Some(Mode::Auto))));
         assert_eq!(parse("/mode read", Codex), Ok(Cmd::Mode(Some(Mode::Read))));
+        assert_eq!(parse("/mode full", Codex), Ok(Cmd::Mode(Some(Mode::Full))));
         assert!(parse("/mode yolo", Codex).is_err());
         assert_eq!(parse("/auto", Codex), Ok(Cmd::Auto));
         for manual in ["/usrman", "/instructions", "/manual", "/help", "/?"] {
@@ -11203,7 +11284,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
     fn a_step_stays_on_one_row_and_keeps_what_came_of_it() {
         assert_eq!(one_row("Read a.rs · 2 lines", 40), "Read a.rs · 2 lines");
         assert_eq!(
-            one_row("Grep langgraph|deepagents|langchain in exovra-platform · 2 lines", 30),
+            one_row("Grep langgraph|deepagents|langchain in example-project · 2 lines", 30),
             "Grep langgraph|deep… · 2 lines",
             "exactly 30 columns"
         );
@@ -11319,6 +11400,26 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         a.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
         assert_eq!(a.s.mode, mode.next());
         assert_eq!(a.input, vec!['/'], "Shift-Tab must not accept a completion");
+    }
+
+    #[test]
+    fn full_mode_is_typed_shown_and_not_kept() {
+        let mut a = app(&["claude", "codex"]);
+        let was = a.s.mode;
+        let said = a.set_mode(Mode::Full);
+        assert!(a.s.mode == was && said.contains("RINGO_NATIVE_TOOLS=strict"), "{said}");
+        a.s.native_strict = true;
+        let said = a.set_mode(Mode::Full);
+        assert!(a.s.mode == Mode::Full && said.contains("this shell only"), "{said}");
+        for (width, shown) in [(100, "full mode"), (30, "full")] {
+            let head = &screen(&mut a, width, 24)[0];
+            assert!(head.contains(shown), "{head}");
+        }
+        // one press of Shift-Tab is out of it
+        a.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+        assert_eq!(a.s.mode, Mode::Ask);
+        let saved = crate::theme::settings_all();
+        assert_ne!(saved["mode"], "full", "a new shell never starts in it");
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use super::code::{self, Lang, Symbol};
 use super::script::{Addr, Step};
 use super::tree::{self, File, Found, Tree};
-use super::{Event, Shared, Workbench, clip, close_names, some};
+use super::{Event, Reply, Shared, Workbench, clip, close_names, some};
 use regex::bytes::{Regex, RegexBuilder};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,6 +19,31 @@ const LONG: usize = 90;
 const NEAR: usize = 14;
 /// An outline longer than this says less of each symbol instead.
 pub(super) const OUTLINE: usize = 10 << 10;
+
+/// Bytes of pictures in one reply: the Messages API takes 5 MB of base64 an image, and base64 is a third longer.
+const MOST_PICTURE: usize = 3_500_000;
+
+/// Whether one more picture goes into the reply.
+fn fits(reply: &Reply, more: &[u8]) -> bool {
+    let sent: usize = reply.images.iter().map(|i| i.bytes.len()).sum();
+    sent + more.len() <= MOST_PICTURE
+}
+
+/// Whether a path names a picture a model can be shown.
+pub(super) fn is_image(path: &str) -> bool {
+    let end = path.rsplit_once('.').map_or("", |(_, end)| end).to_ascii_lowercase();
+    ["png", "jpg", "jpeg", "gif", "webp"].contains(&end.as_str())
+}
+
+pub(super) fn is_pdf(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, end)| end.eq_ignore_ascii_case("pdf"))
+}
+
+/// Pages of a PDF that go along as pictures in one reply.
+const PDF_PICTURES: usize = 3;
+/// A page with less text than this is a scan or a drawing: its picture says what it is.
+const PDF_BLANK: usize = 40;
 
 /// Lines gathered under a byte limit.
 struct Page {
@@ -50,26 +75,119 @@ impl Page {
 }
 
 impl Workbench {
-    pub(super) fn show(
-        &mut self,
-        tree: &Tree,
-        targets: &[Addr],
-        share: usize,
-        events: &mut Vec<Event>,
-    ) -> (String, bool) {
+    pub(super) fn show(&mut self, tree: &Tree, targets: &[Addr], share: usize, reply: &mut Reply) -> (String, bool) {
         let (mut out, mut all) = (String::new(), true);
         let needs: Vec<usize> = targets.iter().map(|t| self.need_of(tree, t)).collect();
         for (i, target) in targets.iter().enumerate() {
             let left = super::portion(&needs[i..], share.saturating_sub(out.len()));
-            match self.show_one(tree, target, left.max(600), targets.len(), events) {
+            let shown = self.picture(tree, target, reply);
+            if let Some(shown) = shown.or_else(|| self.pdf(tree, target, left.max(600), reply)) {
+                match shown {
+                    Ok(text) => out.push_str(&text),
+                    Err(why) => {
+                        all = false;
+                        reply.refused.push("show".into());
+                        out.push_str(&format!("!! show {target}: {why}\n"));
+                    }
+                }
+                continue;
+            }
+            match self.show_one(tree, target, left.max(600), targets.len(), &mut reply.events) {
                 Ok(text) => out.push_str(&text),
                 Err(why) => {
                     all = false;
+                    reply.refused.push("show".into());
                     out.push_str(&format!("!! show {target}: {why}\n"));
                 }
             }
         }
         (out, all)
+    }
+
+    /// A picture named by its path goes along with the reply; `None` when the target is something else.
+    fn picture(&self, tree: &Tree, addr: &Addr, reply: &mut Reply) -> Option<Result<String, String>> {
+        let Some(Found::File(path)) = tree.resolve(&addr.name).filter(|_| is_image(&addr.name)) else {
+            return None;
+        };
+        Some((|| {
+            if tree.is_hidden(&path) {
+                return Err(tree.prohibited(&path));
+            }
+            let (bytes, mime, _) = crate::images::decode(tree.open(&path)?)?;
+            if !fits(reply, &bytes) {
+                return Err(format!(
+                    "{} KB is more than one reply can carry ({} KB); make a smaller copy with a command",
+                    bytes.len() >> 10,
+                    MOST_PICTURE >> 10
+                ));
+            }
+            reply.events.push(Event::Read(self.cfg.root.join(&path)));
+            let text = format!("== {path} {mime}, {} bytes\n", bytes.len());
+            reply.images.push(super::Image { mime, bytes });
+            Ok(text)
+        })())
+    }
+
+    /// A PDF: the text of its pages as far as there is room, or of those asked for, with their pictures when they are
+    /// few. A page that has no text to speak of is shown as a picture too.
+    fn pdf(&self, tree: &Tree, addr: &Addr, room: usize, reply: &mut Reply) -> Option<Result<String, String>> {
+        let Some(Found::File(path)) = tree.resolve(&addr.name).filter(|_| is_pdf(&addr.name)) else {
+            return None;
+        };
+        Some((|| {
+            if tree.is_hidden(&path) {
+                return Err(tree.prohibited(&path));
+            }
+            let copy = super::pdf::Copy::new(tree.open(&path)?, self.state.dir())?;
+            // a page gives a line at least, so more of them would not fit
+            let (from, to) = addr.lines.unwrap_or((1, usize::MAX));
+            let to = to.min(from.saturating_add(room / 40));
+            let pdf = copy.text(from, to)?;
+            if pdf.read.is_empty() {
+                return Err(format!("it has {} pages", pdf.pages));
+            }
+            reply.events.push(Event::Read(self.cfg.root.join(&path)));
+            let few = addr.lines.is_some() && pdf.read.len() <= PDF_PICTURES;
+            let (mut out, mut pictures) = (format!("== {path}, PDF of {} pages\n", pdf.pages), 0);
+            for page in &pdf.read {
+                let text = page.text.trim();
+                let blank = text.len() < PDF_BLANK;
+                let mut said = String::new();
+                if (few || blank) && pictures < PDF_PICTURES {
+                    let bytes = copy.picture(page.n)?;
+                    if fits(reply, &bytes) {
+                        pictures += 1;
+                        said = ", see the picture".into();
+                        let mime = "image/png";
+                        reply.images.push(super::Image { mime, bytes });
+                    }
+                }
+                if said.is_empty() && blank {
+                    said = format!(", hardly any text: show {path}:{} has its picture", page.n);
+                }
+                let left = room.saturating_sub(out.len() + 80);
+                if left < 200 && page.n > from {
+                    let last = addr.lines.map_or(pdf.pages, |(_, to)| to.min(pdf.pages));
+                    out.push_str(&format!("… {path}:{}-{last}\n", page.n));
+                    return Ok(out);
+                }
+                out.push_str(&format!("page {}{said}\n", page.n));
+                let cut = text.char_indices().map(|(i, _)| i).take_while(|i| *i <= left).last();
+                match text.len() > left {
+                    true => out.push_str(&format!(
+                        "{}\n… cut; send show {path}:{} alone\n",
+                        &text[..cut.unwrap_or(0)],
+                        page.n
+                    )),
+                    false => out.push_str(&format!("{text}\n")),
+                }
+            }
+            let last = pdf.read.last().map_or(from, |p| p.n);
+            if last < pdf.pages.min(addr.lines.map_or(usize::MAX, |(_, to)| to)) {
+                out.push_str(&format!("… {path}:{}-{}\n", last + 1, pdf.pages));
+            }
+            Ok(out)
+        })())
     }
 
     fn show_one(
@@ -94,6 +212,9 @@ impl Workbench {
         let path = match tree.resolve(&addr.name) {
             Some(Found::File(path)) => path,
             Some(Found::Dir(dir)) => {
+                if tree.is_hidden(&dir) {
+                    return Err(tree.prohibited(&dir));
+                }
                 let text = folder(tree, &dir, room);
                 events.push(Event::Step(format!("List {dir}")));
                 return Ok(text);
@@ -195,6 +316,8 @@ impl Workbench {
     fn symbol(&mut self, tree: &Tree, file: &File, hit: usize, room: usize, users: bool) -> String {
         let s = file.symbols()[hit].clone();
         let head = format!("== {}:{}-{} {}\n", file.path, s.doc, s.end, file.label(hit));
+        // the code that would use it is not here
+        let users = users && !tree.is_outside(&file.path);
         let mut used = if users {
             self.used_by(tree, file, &s)
         } else {

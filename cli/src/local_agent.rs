@@ -303,11 +303,10 @@ fn asks_owner(own_rules: &[String], command: &str) -> bool {
         .chain(own_rules.iter().cloned())
         .collect();
     let p = crate::parse::Permission {
-        id: String::new(),
         tool: "Bash".into(),
         input: json!({ "command": command }),
         what: command.to_string(),
-        rule: String::new(),
+        ..Default::default()
     };
     crate::always_asks(&rules, &p)
 }
@@ -1635,7 +1634,7 @@ const MAX_TOOL_READ_BYTES: usize = 64 * 1024 * 1024;
 /// stays inside the workspace; dangling symlinks and targets outside it are refused. The canonical path, which
 /// has no symlinks left, is then opened with `O_NOFOLLOW | O_NONBLOCK` on unix, so a FIFO or device cannot block
 /// the worker, and the opened handle must be a regular file that still lies inside the workspace.
-fn open_confined_regular_file(cwd: &Path, rel: &str) -> Result<(PathBuf, fs::File), ConfinedRead> {
+pub(crate) fn open_confined_regular_file(cwd: &Path, rel: &str) -> Result<(PathBuf, fs::File), ConfinedRead> {
     let trimmed = rel.trim();
     if trimmed.is_empty() {
         return Err(ConfinedRead::Denied("empty path".into()));
