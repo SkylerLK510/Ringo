@@ -31,7 +31,7 @@ pub(super) fn word(label: &str) -> &str {
 }
 
 /// Adds one call. A log that cannot be written never stands in the way of the work.
-pub fn add(path: &Path, agent: &str, script: &str, reply: &Reply, took: Duration) {
+pub fn add(path: &Path, agent: &str, script: &str, reply: &Reply, took: Duration, repeated: bool) {
     if std::fs::metadata(path).is_ok_and(|m| m.len() > MOST) {
         return;
     }
@@ -59,7 +59,7 @@ pub fn add(path: &Path, agent: &str, script: &str, reply: &Reply, took: Duration
     }
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let line = json!({"at": at.map_or(0, |d| d.as_secs()), "agent": agent, "steps": steps, "failed": failed,
-                      "unknown": unknown, "in": script.len(), "out": reply.text.len(), "ms": took.as_millis() as u64});
+                      "repeated_failure": repeated, "unknown": unknown, "in": script.len(), "out": reply.text.len(), "ms": took.as_millis() as u64});
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -77,6 +77,7 @@ pub fn add(path: &Path, agent: &str, script: &str, reply: &Reply, took: Duration
 struct Sum {
     calls: u64,
     single: u64,
+    repeats: u64,
     steps: BTreeMap<String, u64>,
     failed: BTreeMap<String, u64>,
     unknown: BTreeMap<String, u64>,
@@ -109,6 +110,7 @@ pub fn report(path: &Path) -> String {
             *sum.unknown.entry(name.to_string()).or_default() += 1;
         }
         sum.calls += 1;
+        sum.repeats += u64::from(line["repeated_failure"] == true);
         sum.single += u64::from(n <= 1);
         sum.sent += line["in"].as_u64().unwrap_or(0);
         sum.got += line["out"].as_u64().unwrap_or(0);
@@ -137,6 +139,9 @@ pub fn report(path: &Path) -> String {
             s.sent / s.calls,
             s.got / s.calls,
         ));
+        if s.repeats > 0 {
+            out.push(format!("  consecutive identical failed calls: {} retries", s.repeats));
+        }
         if !s.failed.is_empty() {
             let part = |(name, n): (&String, &u64)| {
                 let of = s.steps.get(name).copied().unwrap_or(0).max(*n);

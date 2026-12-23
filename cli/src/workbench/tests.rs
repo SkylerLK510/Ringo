@@ -1170,3 +1170,33 @@ fn a_name_that_is_inside_to_the_one_who_judges_is_inside_to_the_one_who_opens_it
         assert!(tree.relative(name) == judged && tree.is_outside(&judged), "{name}");
     }
 }
+
+#[test]
+fn repeated_failures_are_observed_without_retaining_scripts_or_changing_replies() {
+    let mut p = Place::new("repeats");
+    let log = p.dir.join("counts");
+    p.bench.cfg.uses = Some((log.clone(), "test".into()));
+    let a = "show missing_private_a.rs";
+    let b = "show missing_private_b.rs";
+    let first = p.bench.call(a);
+    assert!(first.failed);
+    assert_eq!(p.bench.call(a).text, first.text);
+    p.bench.call(b);
+    p.bench.call(a);
+    p.bench.call("show README.md");
+    p.bench.call(a);
+    p.bench.new_reader();
+    p.bench.call(a);
+    p.bench.call(a);
+    let data = fs::read_to_string(&log).unwrap();
+    assert!(!data.contains("missing_private"));
+    let flags = data
+        .lines()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            row["repeated_failure"].as_bool().unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(flags, [false, true, false, false, false, false, false, true]);
+    assert!(uses::report(&log).contains("2 retries"));
+}
