@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-MODES = {"baseline": "0", "additive": "additive", "strict": "strict", "choice": "choice"}
+MODES = {"baseline": "0", "additive": "additive", "strict": "strict", "choice": "choice", "cli": "cli"}
 WARM = b"Reply with the one word ok. Use no tools."
 
 # What a program started by an agent inherits from it, and what the owner set for Ringo: either would change the arms.
@@ -281,7 +281,7 @@ def main():
     parser.add_argument("suite", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--build", type=Path, default=Path("cli/target/release"))
-    parser.add_argument("--candidate", choices=["strict", "additive", "choice", "both", "all"], default="additive")
+    parser.add_argument("--candidate", choices=["strict", "additive", "choice", "cli", "both", "all"], default="additive")
     parser.add_argument("--choice-build", type=Path, help="compare two choice builds in mirrored blocks")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)

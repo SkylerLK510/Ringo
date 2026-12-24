@@ -48,16 +48,16 @@ const REACH: &str = "What commands reach is the owner's choice: in a sandbox thi
     caches, with full access the whole machine. A reply says what was held back. Name files outside this folder by \
     their full path.";
 
-/// Short (~70-token) Bash-first optional hint appended when `RINGO_NATIVE_TOOLS=cli` is active on edit turns.
-const CLI_TOOLS_HINT: &str = "Shell efficiency: batch related reads, searches, or test runs into one shell call \
-    instead of separate turns. For large files or symbol lookups, `ringo do` is on PATH (optional): \
-    `ringo do 'outline PATH'`, `ringo do 'show PATH#sym'`, `ringo do 'refs sym'`, `ringo do 'edit PATH#sym OLD ==> NEW'` \
-    (chainable with `&&` tests).";
+/// Short (~50-token) Bash-efficiency hint appended when `RINGO_NATIVE_TOOLS=cli` is active on edit turns.
+const CLI_TOOLS_HINT: &str = "Shell efficiency: batch independent reads/searches in one call. \
+    Prefer rg -n and sed -n 'A,Bp' over dumping whole large files with cat; check wc -l if unsure. \
+    Chain edit && quiet tests (e.g. pytest -q --tb=short) && git diff --stat in one call instead of a separate final git turn. \
+    Keep final replies brief.";
 
 /// Read-only variant of `CLI_TOOLS_HINT` (used for Codex read-only turns; Claude read-only denies Bash).
-const CLI_TOOLS_READ_HINT: &str = "Shell efficiency: batch related reads or searches into one shell call \
-    instead of separate turns. For large files or symbol lookups, `ringo do` is on PATH (optional): \
-    `ringo do 'outline PATH'`, `ringo do 'show PATH#sym'`, `ringo do 'refs sym'`.";
+const CLI_TOOLS_READ_HINT: &str = "Shell efficiency: batch independent reads/searches in one call. \
+    Locate with rg -n, check size with wc -l, and read targeted slices with sed -n 'A,Bp'. \
+    Keep final replies brief.";
 
 fn prepend_path(cmd: &mut Command, dir: Option<&Path>) {
     let Some(dir) = dir.filter(|d| !d.as_os_str().is_empty()) else {
@@ -604,6 +604,10 @@ impl Session {
                     // Its helpers are turns the owner sees, and other agents too. The two ways to start one took 5.8 KB
                     // of a 26 KB request (Claude Code 2.1.357, measured against a local capture server).
                     deny.push("Agent");
+                    if cli_tools {
+                        // Dead schemas in coding turns (0 uses across 48 benchmark runs); keeps Bash/Read/Edit/Write intact.
+                        deny.extend(["NotebookEdit", "Monitor", "McpTaskCheck"]);
+                    }
                 } else if native_tools.is_some() {
                     // the ones Ringo's own tool takes the place of: two ways to do one thing cost tokens in every call
                     deny.extend(

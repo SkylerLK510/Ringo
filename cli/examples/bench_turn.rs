@@ -24,10 +24,17 @@ fn main() -> Result<(), String> {
     s.models.insert(agent, model.clone()); // a helper it starts of its own kind runs on the same model
     let id = s.launch_agent_with_model(agent, access == "write", &prompt, Some(model))?;
     let mut denied = 0;
+    let mut approved = 0;
     let mut timeout = false;
     while s.job(id)?.running() {
         s.pump();
         while let Some((pending, _)) = s.pending() {
+            let p = s.pending().map(|(_, p)| p.clone()).unwrap();
+            if env::var_os("BENCH_APPROVE").is_some() && !s.always_asks(&p) {
+                s.decide(pending, Decision::Session)?;
+                approved += 1;
+                continue;
+            }
             s.decide(pending, Decision::Deny)?;
             denied += 1;
         }
@@ -59,7 +66,9 @@ fn main() -> Result<(), String> {
             "cache_read": job.tokens.cache_read, "cache_write": job.tokens.cache_write, "output": job.tokens.output}),
         );
     }
-    let offered = if !j.workbench_offered {
+    let offered = if s.native_cli && !j.workbench_offered {
+        "cli"
+    } else if !j.workbench_offered {
         "baseline"
     } else if s.native_strict {
         "strict"
@@ -72,7 +81,7 @@ fn main() -> Result<(), String> {
         "{}",
         json!({
             "offered": offered, "done": matches!(j.status, Status::Done) && !timeout, "timeout":timeout,
-            "status": format!("{:?}", j.status), "model":j.model, "denied":denied,
+            "status": format!("{:?}", j.status), "model":j.model, "denied":denied, "approved":approved,
             "opening_cache":j.claude_opening_cache.map(|(read, write)| json!({"read":read,"write":write})),
             "calls":calls,"usage":usage, "input":t.input, "cache_read":t.cache_read,
             "cache_write":t.cache_write,"output":t.output,"tokens":t.total(),

@@ -9188,12 +9188,16 @@ sleep 10 & wait $!"#;
                     args.iter().any(|a| a == "Agent"),
                     "cli mode should deny Agent: {args:?}"
                 );
+                assert!(
+                    args.iter().any(|a| a == "NotebookEdit") && args.iter().any(|a| a == "Monitor"),
+                    "cli mode should deny dead schemas: {args:?}"
+                );
                 let pos = args
                     .iter()
                     .position(|a| a == "--append-system-prompt-file")
                     .expect("expected --append-system-prompt-file");
                 let text = fs::read_to_string(&args[pos + 1]).unwrap();
-                assert!(text.contains("ringo do"), "hint missing: {text}");
+                assert!(text.contains("Shell efficiency:"), "hint missing: {text}");
             } else {
                 assert!(
                     !args.iter().any(|a| a.contains("mcp_servers.ringo_work")),
@@ -9204,7 +9208,7 @@ sleep 10 & wait $!"#;
                     "cli mode should disable Codex subagents: {args:?}"
                 );
                 let input = prepared.input.as_deref().unwrap_or_default();
-                assert!(input.contains("ringo do"), "Codex hint missing: {input}");
+                assert!(input.contains("Shell efficiency:"), "Codex hint missing: {input}");
             }
         }
     }
