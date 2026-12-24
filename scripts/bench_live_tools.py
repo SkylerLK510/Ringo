@@ -104,6 +104,8 @@ def turn(folder, row, case, build, limit, identity):
     reply = folder / "reply.txt"
     reply.write_text(data.pop("reply"))
     row.update(data)
+    if row["provider"] == "claude":
+        row["usage_models"] = usage_models(folder / "state")
     usage = folder / "state/native-uses.jsonl"
     if usage.exists():
         events = [json.loads(line) for line in usage.read_text().splitlines()]
@@ -164,6 +166,22 @@ def summarize(rows):
     return report
 
 
+def usage_models(state):
+    """The models behind a Claude turn's tokens, which include its subagents and helper calls."""
+    models = set()
+    for path in state.glob("shell/*/jobs/1/events.jsonl"):
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if '"modelUsage"' in line or '"model_usage_since_last_result"' in line:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(event, dict) and event.get("type") == "result":
+                    used = event.get("model_usage_since_last_result") or event.get("modelUsage")
+                    models.update(used if isinstance(used, dict) else ())
+    return sorted(models)
+
+
 def cost_per_pass(rows):
     """Charge failed attempts too. Suppress estimates if any usage is missing."""
     passed = sum(r.get("verified") is True for r in rows)
@@ -181,7 +199,9 @@ def cost_per_pass(rows):
     rates = {("claude", "claude-sonnet-5-6"): ("input_equivalents", (20, 1, 40, 100), 20),
              ("codex", "gpt-6-astra"): ("estimated_credits", (250, 25, 250, 1250), 1_000_000)}
     models = {(r["provider"], r.get("model")) for r in rows}
-    if passed and len(models) == 1 and (rate := rates.get(next(iter(models)))):
+    # One model's weights say nothing about tokens another model used, or may have used.
+    mixed = any(r["provider"] == "claude" and r.get("usage_models") != [r.get("model")] for r in rows)
+    if passed and not mixed and len(models) == 1 and (rate := rates.get(next(iter(models)))):
         unit, weights, divisor = rate
         total = sum(result["usage"][k] * w for k, w in zip(keys, weights))
         result.update(unit=unit, weighted_per_pass=round(total / (divisor * passed), 6))

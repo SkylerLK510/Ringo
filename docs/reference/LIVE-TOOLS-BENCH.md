@@ -79,7 +79,9 @@ null per-pass estimates. The weights for input, cache reads, cache writes and ou
 rate, and 250 / 25 / 250 / 1250 credits per million for gpt-6-astra. They are fixed
 assumptions for comparing arms on one model. They do not measure invoices or change
 runtime billing. Other models, and usage that does not add up to the turn's tokens, get
-no weighted estimate.
+no weighted estimate. Neither does a comparison where a Claude turn also used another
+model, for a subagent or a helper call: `usage_models` in each row lists what its tokens
+came from.
 
 If the driver itself hangs beyond the extra 30 seconds, scheduling stops. Remaining
 pairs count as incomplete. Check for surviving provider processes before restarting.
