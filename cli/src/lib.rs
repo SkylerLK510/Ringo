@@ -11,6 +11,7 @@ pub mod blackboard_lock;
 pub mod context_policy;
 mod conversation_record;
 pub mod decision_ledger;
+pub mod error;
 pub mod evidence;
 pub mod framing;
 pub mod gateway;
@@ -25,8 +26,10 @@ pub mod orchestrate;
 mod outside;
 pub mod parse;
 mod peer_handoff;
+pub mod permissions;
 pub mod receipt_routing;
 pub mod record_select;
+pub mod registry;
 pub mod routing;
 pub mod rt;
 pub mod session_evidence;
@@ -39,6 +42,7 @@ pub mod task_check;
 pub mod images;
 pub mod snapshot;
 pub mod trace;
+mod trace_bridge;
 pub mod turn_policy;
 pub mod usage_ledger;
 pub mod verify_gate;
@@ -52,9 +56,19 @@ pub mod workspace;
 pub use background::Behind;
 #[cfg(feature = "turnrun")]
 pub use conversation_record::replay_records;
+pub use error::{RingoError, TurnFailureKind, classify_turn_failure};
 use helpers::By;
 pub use helpers::Helper;
 use parse::{Note, Parser, Permission, Style, Tokens};
+pub use permissions::{
+    ALWAYS_ASK, Decision, FULL_NEEDS_STRICT, OUT_OF_TURN_TOOLS, always_asks, rewrites_remote, rule_covers,
+};
+use permissions::{ask_rules, free_rules};
+#[cfg(test)]
+use registry::with_modelfile;
+pub use registry::{
+    Adapter, Agent, INSTRUCTIONS_MAX, OwnFile, Spec, home_path, instructions, own_file, set_up_by_default, valid_name,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
@@ -141,340 +155,6 @@ pub const KEPT: &str = "resume.json";
 /// and half of all real jobs pass 200k (the median Claude job, 391k, does), so a warning each 200k would have said
 /// 1,975 things over 292 real jobs, 97 in one; doubling says 480, at most 7 in a job (ledger replay, 2026-11-14).
 const LIVE_WARN_AT: u64 = 200_000;
-
-/// How Ringo talks to an agent's program. The protocols are code; which agents use them, and how each one is
-/// installed, signed in and updated, is data: agents.json in the binary, plus the owner's own entries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Adapter {
-    /// `codex exec --json`.
-    Codex,
-    /// `claude -p --output-format stream-json`.
-    Claude,
-    /// `agy --input-format stream-json --output-format stream-json`, the prompt on stdin.
-    Agy,
-    /// `ringo local-worker`: native OpenAI-compatible local model worker with Tier-0 folding.
-    Local,
-    /// Any other program: its own command line, the reply as plain text, write turns only.
-    Plain,
-}
-
-/// One agent Ringo can drive.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Spec {
-    pub name: String,
-    pub company: String,
-    pub adapter: Adapter,
-    /// The program run (default: the name).
-    pub program: String,
-    pub install: String,
-    /// Its own sign-in command, run in the owner's terminal (empty: its first interactive start signs in).
-    pub login: Vec<String>,
-    /// Whether it has a verified read-only mode; without one only `@name!` write turns run.
-    pub read: bool,
-    /// Plain adapter: the arguments after the program, `{prompt}` and `{cwd}` filled in; without `{prompt}` the
-    /// prompt goes on stdin.
-    pub args: Vec<String>,
-    /// The npm package whose latest release the update check compares against (none: no release check).
-    pub npm: Option<String>,
-    /// The agent's own updater, for an install that is neither Homebrew nor npm.
-    pub self_update: Option<String>,
-    /// The vendor's install script for this OS: the update for any other install, run only by `/update`.
-    pub installer: Option<String>,
-    /// Added by the owner (kept in agents.json), not shipped with Ringo.
-    pub custom: bool,
-    /// What makes an agent of the owner's a specialist: a file of standing instructions that goes to its every turn
-    /// (see `instructions`). A Claude or Codex agent only: Ringo has no place to give them to another.
-    pub instructions: Option<String>,
-    /// Claude only: outside read mode its turns load the owner's Claude Code skills, plugins and connectors, which
-    /// every other turn goes without (see `launch_agent`).
-    pub skills: bool,
-}
-
-/// A path as its owner typed it: `~/` is their home folder.
-pub fn home_path(path: &str) -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    path.strip_prefix("~/")
-        .map_or_else(|| PathBuf::from(path), |rest| home.join(rest))
-}
-
-/// The most a specialist's instructions may hold: they are read on every call of its turns (about 100k tokens here).
-pub const INSTRUCTIONS_MAX: usize = 400_000;
-
-/// A specialist's file as it stands now: its standing instructions, and what its opening `---` block says of the
-/// model it runs on and the tools it uses, as an agent file made for Claude Code has them.
-#[derive(Debug, Default, PartialEq)]
-pub struct OwnFile {
-    pub text: Vec<u8>,
-    /// `model:` (not `inherit`): the model its turns run on, unless the owner chose one with /model.
-    pub model: Option<String>,
-    /// `tools:` the built-in tools it is offered, and no others (a connector's tools are not Ringo's to offer): none
-    /// when the line names none of those. No such line, or `default` in it: None, every tool as usual.
-    pub tools: Option<Vec<String>>,
-}
-
-/// A specialist's standing instructions (`Spec::instructions`), read anew for each turn, so an edit applies at the
-/// next one: the file's text without a leading `---` block (a Claude Code agent file opens with its name and
-/// description there). An agent that has none: None. A file that cannot be read, holds nothing or is too large is an
-/// error, never a turn without them: that turn would not be this agent's.
-pub fn instructions(spec: &Spec) -> Result<Option<Vec<u8>>, String> {
-    own_file(spec).map(|file| file.map(|f| f.text))
-}
-
-/// `instructions`, with what the file's opening block says of its model and tools.
-pub fn own_file(spec: &Spec) -> Result<Option<OwnFile>, String> {
-    let Some(path) = &spec.instructions else {
-        return Ok(None);
-    };
-    let file = home_path(path);
-    let opened = fs::File::open(&file).map_err(|e| {
-        format!(
-            "{}'s instructions could not be read ({}: {e})",
-            spec.name,
-            file.display()
-        )
-    })?;
-    let meta = opened.metadata().map_err(|e| {
-        format!(
-            "{}'s instructions could not be read ({}: {e})",
-            spec.name,
-            file.display()
-        )
-    })?;
-    if !meta.is_file() {
-        return Err(format!(
-            "{}'s instructions path is not a regular file ({})",
-            spec.name,
-            file.display()
-        ));
-    }
-    const FRONTMATTER_BUDGET: usize = 64 * 1024;
-    let cap = INSTRUCTIONS_MAX + FRONTMATTER_BUDGET;
-    let mut bytes = Vec::new();
-    opened.take((cap + 1) as u64).read_to_end(&mut bytes).map_err(|e| {
-        format!(
-            "{}'s instructions could not be read ({}: {e})",
-            spec.name,
-            file.display()
-        )
-    })?;
-    if bytes.len() > cap {
-        return Err(format!(
-            "{}'s instructions are over {cap} bytes, and they are read on every call: \
-                                                         keep them under {INSTRUCTIONS_MAX} ({})",
-            spec.name,
-            file.display()
-        ));
-    }
-    let (mut body, mut head) = (&bytes[..], &bytes[..0]);
-    if let Some(rest) = bytes.strip_prefix(b"---\n").or_else(|| bytes.strip_prefix(b"---\r\n")) {
-        let mut at = 0;
-        for line in rest.split_inclusive(|b| *b == b'\n') {
-            if line.trim_ascii_end() == b"---" {
-                (head, body) = (&rest[..at], &rest[at + line.len()..]);
-                break;
-            }
-            at += line.len();
-        }
-    }
-    let body = body.trim_ascii();
-    match body.len() {
-        0 => {
-            return Err(format!(
-                "{}'s instructions file has no text in it ({})",
-                spec.name,
-                file.display()
-            ));
-        }
-        n if n > INSTRUCTIONS_MAX => {
-            return Err(format!(
-                "{}'s instructions are {n} bytes, and they are read on every call: \
-                                                         keep them under {INSTRUCTIONS_MAX} ({})",
-                spec.name,
-                file.display()
-            ));
-        }
-        _ => {}
-    }
-    // The block's `model:` and `tools:` lines, the two that change how a turn runs. A value is one line, or for the
-    // tools a list: `tools: Read, Grep`, `tools: [Read, Grep]`, or `- Read` lines under it.
-    let bare = |v: &str| v.trim().trim_matches(['"', '\'']).trim().to_string();
-    let (mut model, mut tools, mut listing) = (None, None::<Vec<String>>, false);
-    for line in String::from_utf8_lossy(head).lines() {
-        if let Some(item) = line.trim_start().strip_prefix('-').filter(|_| listing) {
-            tools.get_or_insert_default().push(bare(item));
-        } else if let Some(value) = line.strip_prefix("model:") {
-            listing = false;
-            model = Some(bare(value)).filter(|m| m != "inherit" && valid_model(m));
-        } else if let Some(value) = line.strip_prefix("tools:") {
-            listing = value.trim().is_empty();
-            tools = Some(value.trim().trim_matches(['[', ']']).split(',').map(bare).collect());
-        } else if !line.trim().is_empty() {
-            listing = false;
-        }
-    }
-    // `default` is Claude Code's word for its whole set: no restriction. Otherwise the names Ringo can pass on are
-    // kept, and a line that leaves none offers none: it was written to narrow, and must not widen by being unreadable.
-    let tools = tools
-        .filter(|all| !all.iter().any(|t| t.eq_ignore_ascii_case("default")))
-        .map(|mut all| {
-            all.retain(|t| {
-                !t.is_empty() && !t.starts_with("mcp__") && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            });
-            all
-        });
-    Ok(Some(OwnFile {
-        text: body.to_vec(),
-        model,
-        tools,
-    }))
-}
-
-/// A name that can be a program on PATH and go into a command line: letters, digits, `-`, `_`, `.`.
-pub fn valid_name(name: &str) -> bool {
-    name.len() <= 40
-        && name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-}
-
-impl Spec {
-    /// An agents.json entry, or why Ringo cannot run it.
-    pub fn from_json(v: &serde_json::Value, custom: bool) -> Result<Spec, String> {
-        let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
-        let list = |k: &str| -> Result<Vec<String>, String> {
-            let Some(items) = v.get(k) else { return Ok(Vec::new()) };
-            items
-                .as_array()
-                .ok_or(format!("\"{k}\" must be a list of strings"))?
-                .iter()
-                .map(|x| {
-                    x.as_str()
-                        .map(str::to_string)
-                        .ok_or(format!("\"{k}\" must be a list of strings"))
-                })
-                .collect()
-        };
-        let name = text("name").ok_or("an entry without a \"name\"")?;
-        if !valid_name(&name) {
-            return Err(format!(
-                "`{name}` cannot be an agent name: use letters, digits, - _ or ."
-            ));
-        }
-        let adapter_name = text("adapter").unwrap_or_else(|| "plain".to_string());
-        let adapter = Adapter::from_name(&adapter_name)
-            .ok_or_else(|| format!("{name}: no adapter `{adapter_name}` (codex, claude, agy, local or plain)"))?;
-        let read = v.get("read").and_then(|b| b.as_bool()).unwrap_or(false);
-        let instructions = text("instructions").filter(|p| !p.trim().is_empty());
-        let skills = v.get("skills").and_then(|b| b.as_bool()).unwrap_or(false);
-        adapter
-            .protocol()
-            .validate_spec(&name, read, instructions.is_some(), skills)?;
-        let os = if cfg!(windows) { "windows" } else { "unix" };
-        let installer = v
-            .get("installer")
-            .and_then(|i| i.get(os))
-            .and_then(|s| s.as_str())
-            .map(str::to_string);
-        Ok(Spec {
-            program: text("program").unwrap_or_else(|| name.clone()),
-            company: text("company").unwrap_or_else(|| format!("{name} (added by you)")),
-            install: text("install").unwrap_or_default(),
-            login: list("login")?,
-            read,
-            args: list("args")?,
-            npm: text("npm"),
-            self_update: text("self_update"),
-            installer,
-            adapter,
-            name,
-            custom,
-            instructions,
-            skills,
-        })
-    }
-}
-
-static REGISTRY: std::sync::RwLock<Vec<&'static Spec>> = std::sync::RwLock::new(Vec::new());
-
-/// Every agent this process knows, the built-in ones first.
-fn registry() -> std::sync::RwLockReadGuard<'static, Vec<&'static Spec>> {
-    static BUILT_IN: std::sync::Once = std::sync::Once::new();
-    BUILT_IN.call_once(|| {
-        let list: Vec<serde_json::Value> = serde_json::from_str(include_str!("agents.json")).expect("agents.json");
-        let mut r = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
-        let home = ringo_home();
-        r.extend(list.iter().map(|v| {
-            let mut spec = Spec::from_json(v, false).expect("built-in agent");
-            spec.install = with_modelfile(&spec.install, &home);
-            &*Box::leak(Box::new(spec))
-        }));
-    });
-    REGISTRY.read().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The `ollama` agent's install hint names Ringo's own copy of the ringo-coder Modelfile: a path read from the folder
-/// the owner happens to be in would not find it. An install without that copy (a release's) is told where it is.
-fn with_modelfile(install: &str, home: &Path) -> String {
-    const AT: &str = "{ringo_coder_modelfile}";
-    if !install.contains(AT) {
-        return install.to_string();
-    }
-    let file = home.join("scripts").join("ringo_coder").join("Modelfile.ringo-coder");
-    let at = match file.is_file() {
-        true => format!("'{}'", file.display()),
-        false => "Modelfile.ringo-coder (from scripts/ringo_coder/ in Ringo's repository, \
-                  github.com/SkylerLK510/Ringo)"
-            .to_string(),
-    };
-    install.replace(AT, &at)
-}
-
-/// Whether first-run setup connects this installed agent on Enter, and `ringo doctor` probes it before the owner
-/// has set it up. The experimental local agent (`ollama`) is neither: the `ollama` program on PATH says nothing of
-/// the model it needs or of the owner wanting it. It is listed, and set up when the owner names it.
-pub fn set_up_by_default(agent: Agent) -> bool {
-    let spec = agent.spec();
-    !spec.custom && spec.adapter.capabilities().set_up_by_default
-}
-
-/// An agent: a handle on its entry, cheap to copy and compare.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Agent(usize);
-
-impl Agent {
-    /// Every agent Ringo knows: the built-in ones, then the owner's.
-    pub fn all() -> Vec<Agent> {
-        (0..registry().len()).map(Agent).collect()
-    }
-
-    pub fn spec(self) -> &'static Spec {
-        registry()[self.0]
-    }
-
-    pub fn name(self) -> &'static str {
-        &self.spec().name
-    }
-
-    pub fn from_name(name: &str) -> Option<Agent> {
-        // The local-model agent was briefly called `local` on this branch: that word is too common to name an agent
-        // (`names_agent` would read "my local changes" as asking it), so a saved `local` means `ollama` now.
-        let name = if name == "local" { "ollama" } else { name };
-        registry().iter().position(|s| s.name == name).map(Agent)
-    }
-
-    /// Adds an agent to this process; refused when the name is taken. Each entry lives as long as the process.
-    pub fn register(spec: Spec) -> Result<Agent, String> {
-        drop(registry()); // the built-in agents first
-        let mut r = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
-        if r.iter().any(|s| s.name == spec.name) {
-            return Err(format!("Ringo already has an agent called {}", spec.name));
-        }
-        r.push(Box::leak(Box::new(spec)));
-        Ok(Agent(r.len() - 1))
-    }
-}
 
 /// How far agents act without asking: one switch for every agent (`/mode`, Shift-Tab in the shell).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -573,73 +253,6 @@ impl Tier {
     pub fn effort_for(self, adapter: Adapter) -> Option<&'static str> {
         adapter.protocol().map_effort(self.effort())
     }
-}
-
-/// The owner's answer to an agent that asks before it acts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Decision {
-    Once,
-    /// Allow it and the same rule for the rest of this session, in every agent turn.
-    Session,
-    Deny,
-}
-
-/// Actions that wait for the owner in ask and auto mode alike, whatever an allow rule or a safety review says, as
-/// Claude permission rules (ask rules win over allow rules). Claude's auto-mode review blocks more on its own
-/// (force pushes, destroying files that existed before the session, downloading and running code, sending data
-/// out); these name what must reach a person. The owner's own list, `permissions.json` {"ask": [...]} in Ringo's
-/// state folder, is added to it.
-pub const ALWAYS_ASK: [&str; 16] = [
-    "Bash(sudo:*)",
-    "Bash(dd:*)",
-    "Bash(mkfs:*)",
-    "Bash(diskutil:*)",
-    "Bash(git push --force:*)",
-    "Bash(git push -f:*)",
-    "Bash(gh release:*)",
-    "Bash(gh repo create:*)",
-    "Bash(gh repo delete:*)",
-    "Bash(gh gist create:*)",
-    "Edit(~/.claude/**)",
-    "Write(~/.claude/**)",
-    "Edit(~/.codex/**)",
-    "Write(~/.codex/**)",
-    "Edit(~/.gemini/**)",
-    "Write(~/.gemini/**)",
-];
-
-/// `ALWAYS_ASK` with the owner's own `ask` rules from `permissions.json` in Ringo's state folder.
-pub(crate) fn ask_rules(root: &Path) -> Vec<String> {
-    let mut rules: Vec<String> = ALWAYS_ASK.iter().map(|r| r.to_string()).collect();
-    let own: Vec<String> = own_rules(root, "ask")
-        .into_iter()
-        .filter(|r| !rules.contains(r))
-        .collect();
-    rules.extend(own);
-    rules
-}
-
-/// What the owner lets agents do in strict mode without being asked, the `allow` rules of the same file: commands,
-/// which then run outside Ringo's sandbox (`Bash(docker compose:*)`), and files outside the project
-/// (`Read(~/specs/**)`, `Edit(~/notes/**)`).
-pub(crate) fn free_rules(root: &Path) -> Vec<String> {
-    let home = workbench::sight::home().unwrap_or_default();
-    let rules = own_rules(root, "allow").into_iter();
-    rules
-        .filter(|r| ["Bash(", "Read(", "Edit("].iter().any(|tool| r.starts_with(tool)))
-        .map(|r| match r.split_once("(~/") {
-            Some((tool @ ("Read" | "Edit"), rest)) => format!("{tool}({}/{rest}", home.display()),
-            _ => r,
-        })
-        .collect()
-}
-
-fn own_rules(root: &Path, key: &str) -> Vec<String> {
-    let own = fs::read_to_string(root.join("permissions.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-    let rules = own.iter().filter_map(|v| v.get(key)?.as_array()).flatten();
-    rules.filter_map(|r| r.as_str()).map(str::to_string).collect()
 }
 
 /// Whether this Claude Code takes `--system-prompt-snapshot` (2.1.257 on), cached for real binaries (>4 KiB)
@@ -767,25 +380,6 @@ pub(crate) fn stderr_tail(path: &Path) -> String {
     }
 }
 
-/// Claude Code tools that act outside the agent's turn, denied in every Claude turn Ringo starts.
-pub const OUT_OF_TURN_TOOLS: [&str; 15] = [
-    "CronCreate",
-    "CronDelete",
-    "CronList",
-    "ScheduleWakeup",
-    "RemoteTrigger",
-    "PushNotification",
-    "SendToProject",
-    "SendToProjectContext",
-    "EnterWorktree",
-    "ExitWorktree",
-    "DesignSync",
-    "ReportFindings",
-    "Workflow",
-    "ListAgents",
-    "SendMessage",
-];
-
 /// Sent to a Codex turn whose owner's own Codex instructions send it to Ringo: without it, one small task (add a
 /// function and check it) read Ringo's 25 KB guide, started a Ringo review inside the turn and used 283,594 tokens;
 /// with it (and the two tools `launch_agent` turns off), 55,966 for the same result (codex-cli 0.166.0). It promises
@@ -798,146 +392,6 @@ const CODEX_IN_RINGO: &str = "Ringo launched this conversation, so do not read R
 /// What let an action go ahead without the owner being asked: a rule they allowed for this session, or full access.
 const ALLOWED: &str = "allowed (this session)";
 const FULL_ACCESS: &str = "allowed (full access)";
-
-/// Full access is Ringo's own tool's: without it an agent would need its own shell unlocked, out of Ringo's hands.
-pub const FULL_NEEDS_STRICT: &str = "full mode gives commands to Ringo's own tool, so that tool has to be the only one: \
-    start Ringo with RINGO_NATIVE_TOOLS=strict, then /mode full";
-
-/// Where a shell command could start (the line's start, after whitespace or `;&|()`$`).
-fn command_boundary(c: Option<char>) -> bool {
-    c.is_none_or(|c| c.is_whitespace() || ";&|()`$".contains(c))
-}
-
-/// The command with each absolute path that starts a word cut to its last part, so `/usr/bin/sudo -n` reads as
-/// `sudo -n` for the always-ask rules. Only for matching: an extra match only asks once more.
-fn without_command_paths(command: &str) -> String {
-    let mut out = String::with_capacity(command.len());
-    let mut chars = command.char_indices().peekable();
-    let mut prev = None;
-    while let Some((i, c)) = chars.next() {
-        if c == '/' && command_boundary(prev) {
-            let end = command[i..]
-                .find(|c: char| command_boundary(Some(c)))
-                .map_or(command.len(), |n| i + n);
-            let word = &command[i..end];
-            out.push_str(word.rsplit('/').next().unwrap_or(word));
-            while chars.peek().is_some_and(|(j, _)| *j < end) {
-                chars.next();
-            }
-            prev = word.chars().next_back();
-            continue;
-        }
-        out.push(c);
-        prev = Some(c);
-    }
-    out
-}
-
-/// Whether a shell line runs a `git push` that can overwrite or delete what is on the remote, wherever the flag
-/// sits: `-f` or a short-flag group with `f` or `d`, `--force*`, `--delete`, `--mirror`, `--prune`, or a `+ref` /
-/// `:ref` refspec.
-pub fn rewrites_remote(command: &str) -> bool {
-    command.split(|c: char| c == '\n' || ";&|()`".contains(c)).any(|part| {
-        let words: Vec<&str> = part.split_whitespace().collect();
-        let Some(at) = words.iter().position(|w| w.rsplit('/').next() == Some("git")) else {
-            return false;
-        };
-        let mut rest = words[at + 1..].iter();
-        // git's own options before the subcommand; -C and -c take a value
-        let push = loop {
-            match rest.next() {
-                Some(&("-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace")) => {
-                    rest.next();
-                }
-                Some(w) if w.starts_with('-') => {}
-                Some(w) => break *w == "push",
-                None => break false,
-            }
-        };
-        push && rest.any(|w| {
-            let w = w.trim_matches(|c| c == '"' || c == '\'');
-            w.starts_with("--force")
-                || ["--delete", "--mirror", "--prune"].contains(&w)
-                || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains(['f', 'd']))
-                || (w.len() > 1 && (w.starts_with('+') || w.starts_with(':')))
-        })
-    })
-}
-
-/// Whether a Claude permission rule (`Tool`, `Tool(exact)`, `Bash(prefix:*)`, `Edit(~/dir/**)`) covers an action.
-/// A `Bash(prefix:*)` rule matches the prefix as a command anywhere in the line (after `;`, `&&`, `|`, `$(`, a
-/// newline, or a space: `xargs sudo`), so a chained command cannot slip past it; a match too many only means the
-/// action is asked about once more.
-pub fn rule_covers(rule: &str, p: &Permission) -> bool {
-    let Some((tool, content)) = rule.strip_suffix(')').and_then(|r| r.split_once('(')) else {
-        return rule == p.tool;
-    };
-    if tool != p.tool {
-        return false;
-    }
-    let field = ["command", "file_path", "notebook_path", "path"]
-        .iter()
-        .find_map(|k| p.input.get(k).and_then(|v| v.as_str()).filter(|v| !v.is_empty()))
-        .unwrap_or("");
-    if let Some(prefix) = content.strip_suffix(":*") {
-        let boundary = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || ";&|()`$".contains(c));
-        return field.match_indices(prefix).any(|(i, _)| {
-            boundary(field[..i].chars().next_back()) && boundary(field[i + prefix.len()..].chars().next())
-        });
-    }
-    if let Some(dir) = content.strip_suffix("/**") {
-        if field.is_empty() {
-            return false;
-        }
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-        let home = home.map(PathBuf::from).unwrap_or_default();
-        let dir = dir
-            .strip_prefix("~/")
-            .map_or_else(|| PathBuf::from(dir), |rest| home.join(rest));
-        return resolved(Path::new(field)).starts_with(resolved(&dir));
-    }
-    field == content
-}
-
-/// Whether one of the always-ask `rules` (ALWAYS_ASK and the owner's own) covers this action, as
-/// `Session::always_asks` decides it: a command named by its path (`/usr/bin/sudo`) counts as its name, and any push
-/// that can overwrite or delete what is on the remote asks however it is spelled.
-pub fn always_asks(rules: &[String], p: &Permission) -> bool {
-    if p.tool == parse::WORK {
-        // Ringo's own tool: the commands in the script, and the files outside its folder. Those inside it checks.
-        use workbench::gate::{as_bash, file};
-        let change = |path: &String| ["Edit", "Write"].iter().any(|t| always_asks(rules, &file(t, path)));
-        return p
-            .wants
-            .commands
-            .iter()
-            .any(|c| always_asks(rules, &as_bash(&c.command)))
-            || p.wants
-                .typing
-                .iter()
-                .any(|t| t.typed.text().lines().any(|l| always_asks(rules, &as_bash(l))))
-            || p.wants.reads.iter().any(|path| always_asks(rules, &file("Read", path)))
-            || p.wants.writes.iter().any(change);
-    }
-    let bare = (p.tool == "Bash")
-        .then(|| p.input.get("command").and_then(|c| c.as_str()))
-        .flatten()
-        .map(|c| (c, without_command_paths(c)))
-        .filter(|(c, bare)| c != bare)
-        .map(|(_, bare)| {
-            let mut q = p.clone();
-            q.input["command"] = serde_json::Value::String(bare);
-            q
-        });
-    rules
-        .iter()
-        .any(|rule| rule_covers(rule, p) || bare.as_ref().is_some_and(|q| rule_covers(rule, q)))
-        || (p.tool == "Bash"
-            && p.input
-                .get("command")
-                .and_then(|c| c.as_str())
-                .is_some_and(rewrites_remote))
-}
 
 /// What a turn of Ringo's own tool was last let do.
 #[derive(Clone, Debug)]
@@ -5152,12 +4606,11 @@ impl Session {
             let job = &mut self.jobs[id - 1];
             let poisoned = !job.resume_lost
                 && job.task_resume.is_some()
-                && job.limit.is_none()
                 && matches!(
                     &status,
                     Status::Failed(reason)
-                        if (unread && reason == "no final reply")
-                            || parse::is_unresumable_session_error(reason)
+                        if error::classify_turn_failure(reason, unread, job.limit.is_some())
+                            .poisons_resumed_session()
                 );
             if poisoned {
                 let why = match &status {
@@ -5465,234 +4918,7 @@ impl Session {
             reasoning_source,
         };
         let turn_saved = self.trace.record_turn(trace_entry.clone(), &self.dir);
-        // Emit unified Traceability v2 SHA-256 spans for all subscription-backed adapters
-        // (Claude, Codex, Agy/Gemini) and plain agents, including each reasoning stretch.
-        // Adapter::Local emits per-round live spans.
-        if !agent.spec().adapter.capabilities().emits_live_trace_spans {
-            let adapter_name = agent.spec().adapter.protocol().id();
-            let in_tok = job.tokens.input.saturating_add(job.live.input);
-            let cache_tok = job.tokens.cache_read.saturating_add(job.live.cache_read);
-            let out_tok = job.tokens.output.saturating_add(job.live.output);
-            let used_total = in_tok.saturating_add(cache_tok).saturating_add(out_tok);
-            let usage_known = job.counted || used_total > 0;
-            let duration_ms = job.started.elapsed().as_millis() as u64;
-            let model_tag = job.model.clone().unwrap_or_else(|| agent.name().to_string());
-            let mut flags = std::collections::BTreeMap::new();
-            flags.insert("adapter".into(), adapter_name.into());
-            flags.insert("auth_mode".into(), "subscription".into());
-            flags.insert("lane".into(), trace_entry.lane.clone());
-            flags.insert("started_fresh".into(), trace_entry.started_fresh.to_string());
-            if let Some(tid) = &trace_entry.thread_id {
-                flags.insert("thread_id".into(), tid.clone());
-            }
-            let mut chain = trace::TraceChain::open(&self.dir);
-            let manifest_span = chain
-                .record_with_extras(
-                    None,
-                    &trace_entry.uid,
-                    0,
-                    trace::SpanKind::SessionManifest,
-                    agent.name(),
-                    Some(&model_tag),
-                    &format!("subscription manifest ({adapter_name}:{model_tag})"),
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    trace::SpanExtras {
-                        provenance: Some(trace::RuntimeProvenance {
-                            model_tag: model_tag.clone(),
-                            model_digest: None,
-                            adapter_sha256: None,
-                            system_prompt_sha256: trace::sha256_hex(
-                                format!("subscription:{adapter_name}:{model_tag}").as_bytes(),
-                            ),
-                            endpoint: Some(format!("subscription:{adapter_name}")),
-                            temperature: None,
-                            seed: None,
-                            num_ctx: None,
-                            max_tokens: None,
-                            active_flags: flags,
-                        }),
-                        features_activated: vec![format!("subscription_{adapter_name}")],
-                        ..Default::default()
-                    },
-                )
-                .ok();
-            let manifest_id = manifest_span.as_ref().map(|s| s.span_id.clone());
-            let turn_span = chain
-                .record(
-                    manifest_id,
-                    &trace_entry.uid,
-                    0,
-                    trace::SpanKind::TurnStart,
-                    agent.name(),
-                    Some(&model_tag),
-                    &trace_entry.owner_intent,
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .ok();
-            let turn_span_id = turn_span.as_ref().map(|s| s.span_id.clone());
-            if compacted_by_provider || trace_entry.split_reason.is_some() {
-                let mut cfeats = Vec::new();
-                if compacted_by_provider {
-                    cfeats.push("provider_compacted".into());
-                }
-                if let Some(reason) = &trace_entry.split_reason {
-                    cfeats.push(format!("split_{reason}"));
-                }
-                let _ = chain.record_with_extras(
-                    turn_span_id.clone(),
-                    &trace_entry.uid,
-                    0,
-                    trace::SpanKind::CompactionDecision,
-                    agent.name(),
-                    Some(&model_tag),
-                    &format!(
-                        "compactions={} split={}",
-                        job.compactions,
-                        trace_entry.split_reason.as_deref().unwrap_or("none")
-                    ),
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    trace::SpanExtras {
-                        features_activated: cfeats,
-                        ..Default::default()
-                    },
-                );
-            }
-            for thought in &trace_entry.thoughts {
-                let label = if thought.summary.is_empty() {
-                    "thought".to_string()
-                } else {
-                    parse::short(&thought.summary, 180)
-                };
-                let mut feats = vec!["subscription_thought".to_string()];
-                if thought.summary.is_empty() {
-                    feats.push("no_reasoning_text".into());
-                }
-                let thought_known = trace_entry.reasoning_source != Some(trace::ReasoningSource::Estimate);
-                let tokens = thought.tokens.map(|n| trace::SpanTokens {
-                    reasoning: Some(n),
-                    usage_known: Some(thought_known),
-                    ..Default::default()
-                });
-                let _ = chain.record_with_extras(
-                    turn_span_id.clone(),
-                    &trace_entry.uid,
-                    thought.duration_ms,
-                    trace::SpanKind::Thought,
-                    agent.name(),
-                    Some(&model_tag),
-                    &label,
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                    tokens,
-                    trace::SpanExtras {
-                        features_activated: feats,
-                        ..Default::default()
-                    },
-                );
-            }
-            for step in job.steps.iter().take(32) {
-                let _ = chain.record(
-                    turn_span_id.clone(),
-                    &trace_entry.uid,
-                    0,
-                    trace::SpanKind::ToolCall,
-                    agent.name(),
-                    Some(&model_tag),
-                    step,
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                    None,
-                );
-            }
-            let mut call_feats = Vec::new();
-            if let Some(source) = trace_entry.reasoning_source {
-                call_feats.push(match source {
-                    trace::ReasoningSource::Provider => "reasoning_provider".into(),
-                    trace::ReasoningSource::Estimate => "reasoning_estimate".into(),
-                });
-            }
-            let _ = chain.record_with_extras(
-                turn_span_id.clone(),
-                &trace_entry.uid,
-                duration_ms,
-                trace::SpanKind::ModelCall,
-                agent.name(),
-                Some(&model_tag),
-                &format!("{adapter_name} subscription turn ({})", trace_entry.status),
-                Vec::new(),
-                None,
-                None,
-                None,
-                Some(trace::SpanTokens {
-                    input: in_tok,
-                    cache_read: cache_tok,
-                    output: out_tok,
-                    context: in_tok.saturating_add(cache_tok),
-                    reasoning: trace_entry.reasoning_tokens,
-                    is_rollup: false,
-                    usage_known: Some(usage_known),
-                }),
-                trace::SpanExtras {
-                    features_activated: call_feats,
-                    ..Default::default()
-                },
-            );
-            let mut end_feats = Vec::new();
-            if !trace_entry.files_changed.is_empty() {
-                end_feats.push("files_changed".into());
-            }
-            if !trace_entry.subagents.is_empty() {
-                end_feats.push("subagents_used".into());
-            }
-            if trace_entry.thoughts_omitted > 0 {
-                end_feats.push("thoughts_omitted".into());
-            }
-            let _ = chain.record_with_extras(
-                turn_span_id,
-                &trace_entry.uid,
-                duration_ms,
-                trace::SpanKind::TurnEnd,
-                agent.name(),
-                Some(&model_tag),
-                &format!(
-                    "{} ({} steps, {} failed)",
-                    trace_entry.status, trace_entry.steps_total, trace_entry.steps_failed
-                ),
-                Vec::new(),
-                None,
-                None,
-                None,
-                Some(trace::SpanTokens {
-                    input: in_tok,
-                    cache_read: cache_tok,
-                    output: out_tok,
-                    context: in_tok.saturating_add(cache_tok),
-                    reasoning: trace_entry.reasoning_tokens,
-                    is_rollup: true,
-                    usage_known: Some(usage_known),
-                }),
-                trace::SpanExtras {
-                    features_activated: end_feats,
-                    ..Default::default()
-                },
-            );
-        }
+        trace_bridge::emit_subscription_turn_spans(&self.dir, agent, job, &trace_entry, compacted_by_provider);
         self.trace_diagnostic(split_saved);
         self.trace_diagnostic(turn_saved);
     }
@@ -7196,10 +6422,11 @@ pub fn add_custom_agent(root: &Path, entry: serde_json::Value) -> Result<Agent, 
     Agent::register(spec)
 }
 
-/// Takes the owner's entry `name` out of `root`/agents.json, and out of the agents set up there. This process keeps
-/// knowing the name until it ends (`Agent::register`). False when there was no such entry.
+/// Takes the owner's entry `name` out of `root`/agents.json, out of the agents set up there, and out of this
+/// process's active registry (`Agent::unregister`) so the name can be reused without restarting Ringo.
+/// False when there was no such entry.
 pub fn remove_custom_agent(root: &Path, name: &str) -> Result<bool, String> {
-    with_agents_lock(root, || {
+    let removed = with_agents_lock(root, || {
         let mut file = read_agents_file(root);
         let named = |v: &serde_json::Value| v.as_str().or(v["name"].as_str()) == Some(name);
         let Some(custom) = file["custom"].as_array_mut().filter(|c| c.iter().any(named)) else {
@@ -7210,7 +6437,11 @@ pub fn remove_custom_agent(root: &Path, name: &str) -> Result<bool, String> {
             agents.retain(|v| !named(v));
         }
         write_agents_file(root, &file).map(|_| true)
-    })
+    })?;
+    if removed {
+        let _ = Agent::unregister(name);
+    }
+    Ok(removed)
 }
 
 /// The agents set up with `ringo setup` (state_root()/agents.json), the owner's own entries registered first;
@@ -9810,7 +9041,9 @@ sleep 10 & wait $!"#;
             s.allowed.insert("Edit(/opt/x/**)".into());
             assert!(judged(&s, Path::new("/opt/x")) && !judged(&s, Path::new("/opt/xy")));
             s.pump();
-            assert_eq!(access().write, [PathBuf::from("/opt/x"), other.clone()]);
+            let mut expected = vec![PathBuf::from("/opt/x"), other.clone()];
+            expected.sort();
+            assert_eq!(access().write, expected);
 
             // a switch down of the mode reaches the running turn; Codex's commands go on, without the network
             s.mode = Mode::Ask;
