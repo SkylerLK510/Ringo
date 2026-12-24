@@ -17,6 +17,11 @@ pub(super) enum By {
     Handoff(usize),
     /// A turn that wants a report.
     Helper(Wanted),
+    /// A follow-up turn continuing an existing copy job in the same worktree and conversation.
+    FollowUp {
+        from: usize,
+        mark_notes_sent: bool,
+    },
 }
 
 pub(super) struct Wanted {
@@ -61,8 +66,14 @@ impl Session {
     /// Where a job's tool keeps its state: a helper that goes on with a conversation knows what that one was shown.
     pub(super) fn tool_state(&self, id: usize, agent: Agent, write: bool) -> PathBuf {
         let mut id = id;
-        while let Some(before) = self.jobs[id - 1].helper.as_ref().and_then(|h| h.after) {
-            id = before;
+        loop {
+            if let Some(before) = self.jobs[id - 1].helper.as_ref().and_then(|h| h.after) {
+                id = before;
+            } else if let Some(prev) = self.jobs[id - 1].continued_from {
+                id = prev;
+            } else {
+                break;
+            }
         }
         // a turn in its own copy is a conversation of its own; the others go on with the agent's
         match write {

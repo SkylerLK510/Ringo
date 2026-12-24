@@ -46,6 +46,7 @@ Start with a task you want to do. The references and research notes can wait unt
 | [Terminal feedback](architecture/TERMINAL-PERFORMANCE.md) | Live status lines and throughput reporting |
 | [Idle efficiency](architecture/IDLE-EFFICIENCY.md) | CLI idle invariants, the idle benchmark script, and power budgets for a future GUI |
 | [Desktop app](architecture/DESKTOP-APP.md) | Design proposal for a native Mac window: connecting providers, the shared conversation core, speed goals, measurements and build order |
+| [Coding app parity plan](architecture/CODING-APP-PARITY-PLAN.md) | What Ringo lacks next to other coding apps, checked against the code, and six numbered build briefs with their review checks |
 | [Task engine plan](architecture/RINGO-TASK-ENGINE-PLAN.md) | Phased plan for persistent tasks, cross-agent handoff and evidence-backed completion |
 | [Task checks handoff](architecture/OPENCODE-TASK-VERIFICATION-HANDOFF.md) | Implementation brief for durable checks and reviews within a task |
 | [Provider system prompts](architecture/PROVIDER-SYSTEM-PROMPTS.md) | Design proposal, tradeoffs, and evaluation gate for Ringo-owned per-provider shell prompts |
