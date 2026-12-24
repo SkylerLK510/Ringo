@@ -205,13 +205,13 @@ impl BgBus {
                 } => {
                     if self.verify_job_id == Some(job_id) {
                         self.verify_job_id = None;
+                        events.push(BgEvent::Verify {
+                            job_id,
+                            root_turn_id,
+                            author,
+                            result,
+                        });
                     }
-                    events.push(BgEvent::Verify {
-                        job_id,
-                        root_turn_id,
-                        author,
-                        result,
-                    });
                 }
                 BgEvent::Plan { agent, said, result } => {
                     self.plans_in_flight = self.plans_in_flight.saturating_sub(1);
@@ -235,8 +235,8 @@ impl BgBus {
                 BgEvent::Quota { job_id, result } => {
                     if self.quota_job_id == Some(job_id) {
                         self.quota_job_id = None;
+                        events.push(BgEvent::Quota { job_id, result });
                     }
-                    events.push(BgEvent::Quota { job_id, result });
                 }
             }
         }
@@ -318,5 +318,38 @@ mod tests {
         }
         assert!(!bus.is_listing());
         assert!(matches!(got.as_slice(), [BgEvent::Models { said: true, .. }]));
+    }
+
+    #[test]
+    fn bus_discards_superseded_quota_events() {
+        let mut bus = BgBus::new();
+        let (tx, rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        bus.spawn_quota(1, move || {
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+            let _ = done_tx.send(());
+            Ok(("stale".to_string(), String::new()))
+        });
+        bus.spawn_quota(2, || Ok(("fresh".to_string(), String::new())));
+        let _ = tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut seen = Vec::new();
+        while bus.has_in_flight() || seen.is_empty() {
+            assert!(Instant::now() < deadline, "quota events timed out");
+            seen.extend(bus.drain());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Let the stale thread finish its channel send after signaling done_tx.
+        std::thread::sleep(Duration::from_millis(25));
+        seen.extend(bus.drain());
+        assert!(matches!(
+            seen.as_slice(),
+            [BgEvent::Quota {
+                job_id: 2,
+                result: Ok(Ok((backend, _)))
+            }] if backend == "fresh"
+        ));
     }
 }
