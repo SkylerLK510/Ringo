@@ -58,28 +58,45 @@ the list is the `agents.json` the terminal already uses, so agents set up there 
 - **The programs are found the way the terminal finds them.** An app opened from Finder or the Dock gets the search
   path `/usr/bin:/bin:/usr/sbin:/sbin`. With that path, none of the four agents installed on the test Mac was found.
   `installed` (`lib.rs:2033`) only reads that path, so the window would offer to install what is already there.
-  Ringo asks the login shell for its path once, in the background and with a time limit, and also looks in the usual
-  install folders. Agents get the same path, since they need `node` and `git` too.
+  Ringo asks the login shell for its path once, in the background, and also looks in the usual install folders. Agents
+  get the same path, since they need `node` and `git` too.
+- **The shell cannot hold it up.** The login shell runs without a terminal and with its input closed, so nothing in a
+  profile can ask a question. It prints the path between two markers made up for that run, and anything outside them,
+  such as a greeting, is ignored. It has its own process group, which is ended whole after two seconds. Then the usual
+  folders have to do. They include the ones version managers use, because some people set their path only in the file
+  for interactive shells, which this does not read.
 - **Slow is not signed out.** Today a status check that takes over three seconds counts as "not signed in"
-  (`lib.rs:7243`). It becomes `Trouble`, with a button to check again.
+  (`lib.rs:7268-7272`). It becomes `Trouble`, with a button to check again.
 - **A line can go first.** A line for a provider that is not ready waits in the queue and goes out once it is. If
   the owner cancels, it comes back to the message box. It never goes to a different provider by itself.
+  [What a waiting line does](#what-a-waiting-line-does) covers every state.
+- **Every wait ends.** A check has three seconds. A sign-in has ten minutes, since closing the browser tab tells Ringo
+  nothing. An install has ten minutes without a new line of output. Past that, Ringo ends the program it started and
+  the row turns to `Trouble`. These are starting values, to be set in phase 2.
+- **A late answer changes nothing.** Each provider has a private attempt number. An install, a sign-in, a cancel and a
+  removal each start a new one, and so does a check when none of them is running. A result that carries an older
+  number is dropped, so a slow check from before a sign-in cannot turn the row back to `SignedOut`.
 - **It asks where it matters.** The `@` list shows providers that are not connected, with a Connect button. When a
   plan runs out and nobody can take over, the offer is to connect someone. When a login expires during a turn, the
   thread keeps the line and asks for a new sign-in.
 - **Nothing installs quietly.** The exact command is on screen before it runs, and Ringo never asks for an
-  administrator password.
+  administrator password. `Install` carries the command that was shown, and is refused if it is not the one Ringo would
+  run now.
+- **One list, two programs.** The app and the terminal both write `agents.json`. Both use the lock file and the rename into place
+  that `save_agents_in` uses today (`lib.rs:7056-7080`), and change the file as it is then, not as they last read it.
 
 ```rust
 /// One per app, shared by every thread. It has no field for a password, code, token or key.
 pub enum ProviderCommand {
     Check(Agent),
-    Install(Agent), // only after the owner has seen the command
+    Install { agent: Agent, shown: String }, // the command that was on screen; any other is refused
     SignIn { agent: Agent, method: Option<String> },
-    Cancel(Agent),
+    Cancel(Agent), // ends the install or sign-in; waiting lines belong to their threads
     Add { name: String, command: Vec<String> },
-    Remove(Agent),
+    Remove(Agent), // refused while one of its turns runs
 }
+/// All rows at once. `version` grows with every change, so each reader can tell whether it has seen this one.
+pub struct ProviderList { pub version: u64, pub rows: Vec<ProviderView> }
 pub struct ProviderView { pub agent: Agent, pub state: ProviderState, pub methods: Vec<(String, String)> }
 pub enum ProviderState {
     Checking,
@@ -93,9 +110,34 @@ pub enum ProviderState {
 }
 impl Providers {
     pub fn send(&self, command: ProviderCommand) { todo!() }
-    pub fn view(&self) -> Option<Arc<Vec<ProviderView>>> { todo!() } // complete, newest wins
+    pub fn view(&self) -> Arc<ProviderList> { todo!() } // never waits, and reading it takes nothing from other readers
+    /// Calls `wake` after each new version can be read, until the `Watch` is dropped.
+    pub fn watch(&self, wake: Waker) -> Watch { todo!() }
 }
 ```
+
+Every open thread and the window watch the list. That is how a thread with nothing but a waiting line can sleep with
+`next_wake` at `None` and still send it the moment a sign-in ends. It subscribes first and reads the list after, so a
+change in between is not missed.
+
+### What a waiting line does
+
+The providers belong to the app and a waiting line belongs to its thread. So a cancel in Settings or in one thread never
+empties the queue of another. Only removing a provider reaches the lines of every thread.
+
+| The provider is | The line |
+| --- | --- |
+| `Checking` | Waits, shown as checking and not as signing in. At most three seconds |
+| `Missing`, `SignedOut` | Waits, with Install or Sign in beside it |
+| `Installing`, `SigningIn` | Waits, with Cancel beside it |
+| `Ready`, `Unchecked` | Goes out. For `Unchecked` the turn itself tells whether it is signed in |
+| `Trouble` | Waits, with the reason and Try again beside it |
+| Removed | Comes back to the message box, in every thread, because nothing is left to wait for |
+
+- Every waiting line also has Take back, whatever it waits for.
+- Cancel beside a line ends the sign-in and takes back that thread's lines for the provider. Another thread that waits
+  for the same one keeps its lines. They now say it is signed out, with Sign in and Take back.
+- Cancel in Settings ends the sign-in and takes back no lines.
 
 ## The shared core
 
@@ -114,18 +156,22 @@ This is the public contract. It type-checks against stand-ins for the existing t
 pub enum Command {
     /// A typed line, and the only route to `/mode full`.
     Send { text: String, images: Vec<PathBuf>, seen: Seen },
-    Draft(String),
+    Draft(Draft),
+    TakeBack(LineId), // one waiting line, back to the message box; nothing if it has started
     Decide { ask: AskKey, decision: Decision },
     Handover { offer: OfferId, accept: bool },
     Stop(TurnId),
     Undo(TurnId), // refused unless it is `State::undo_next`
     Apply(TurnId),
     Drop(TurnId),
-    ReleaseQueue { run: bool }, // after a restart: start the waiting lines, or give them back
+    StopBackground(BackgroundId), // ends a command an agent left running, with what it started
+    ReleaseQueue { hold: HoldId, run: bool }, // after a restart: start the lines it holds, or give them back
     SetMode(SavedMode),
     SetTier(Tier),
-    Close,
+    ShutDown, // ends the thread's engine. Closing a window sends nothing
 }
+/// What the message box holds. `returned` names the given-back lines that are in it, so saving it is the receipt.
+pub struct Draft { pub text: String, pub images: Vec<PathBuf>, pub returned: Vec<LineId> }
 /// What was on screen when Enter was pressed. A plain line, `y` or `/undo` acts on these or does nothing.
 pub struct Seen { pub to: Agent, pub offer: Option<OfferId>, pub undo: Option<TurnId> }
 pub enum SavedMode { Ask, Auto, Read } // no Full, so no picker or saved file can turn it on
@@ -146,7 +192,7 @@ pub struct State {
     pub ask: Option<Ask>,
     pub offer: Option<Offer>,
     pub talk: Option<TalkView>,
-    pub background: Vec<String>, // commands an agent left running
+    pub background: Vec<(BackgroundId, String)>, // commands an agent left running
     pub copies: Vec<TurnId>,     // finished work copies waiting for apply or drop
     pub undo_next: Option<TurnId>,
     pub agents: Vec<AgentView>,  // set-up agents, their models and plan limits
@@ -156,12 +202,12 @@ pub struct State {
 }
 /// Why waiting lines are not starting. Several can be true, and lines start when none is.
 pub struct Holds {
-    pub restarted: bool,
+    pub restarted: Option<HoldId>, // new after each restart, so an old answer releases nothing
     pub review: Option<TurnId>,
     pub updating: Option<String>,
     pub no_slot: bool,
     pub folder_busy: bool, // another thread is working in the same folder
-    pub signing_in: Vec<Agent>, // lines for these wait until they are ready
+    pub not_ready: Vec<Agent>, // lines for these wait; `Providers::view` says why
 }
 /// Each choice has its label, so "for this session" always shows the rule it would allow.
 pub struct Ask {
@@ -174,6 +220,8 @@ pub struct Ask {
 }
 pub struct Offer { pub id: OfferId, pub from: Agent, pub to: Agent, pub why: String }
 
+/// The entry's place in the thread, from 0 up to `Frame::len`. It never changes and is never used again.
+pub struct EntryId(pub u64);
 pub struct Entry {
     pub id: EntryId,
     pub turn: Option<TurnId>,
@@ -191,10 +239,17 @@ pub struct Text { pub settled: Vec<Arc<str>>, pub open: Arc<str> }
 /// What only a front end can do, or asked for. Queued, never replaced.
 pub enum Effect {
     GiveBack(Vec<Returned>), Insert(String), Copy(String), Theme(String), Setup, Update, Restart, Quit,
-    Entries(Vec<Arc<Entry>>), Changes(TurnId, String), OpenFailed(OpenError), Closed,
+    Entries { asked: Range<u64>, found: Result<Vec<Arc<Entry>>, ReadError> },
+    Changes { turn: TurnId, from: u64, found: Result<Page, ReadError> },
+    OpenFailed(OpenError), Closed,
 }
+/// Part of a diff, 256 KB at most. `next` is where the rest starts.
+pub struct Page { pub text: String, pub next: Option<u64> }
+pub enum ReadError { Gone, Disk(String) } // `Gone`: no such entry or turn. `Disk` can be tried again
 
-pub struct Returned { pub to: Agent, pub text: String, pub images: Vec<PathBuf>, pub maybe_delivered: bool }
+pub struct Returned {
+    pub line: LineId, pub to: Agent, pub text: String, pub images: Vec<PathBuf>, pub maybe_delivered: bool,
+}
 
 /// One per open thread, with one owner. The terminal calls it directly; the window gives it a thread.
 pub struct Conversation<E: Engine = Session> {
@@ -207,7 +262,7 @@ impl<E: Engine> Conversation<E> {
     pub fn next_wake(&self, now: Instant) -> Option<Instant> { todo!() } // None: sleep until woken
     pub fn frame(&self) -> Frame { todo!() }
     pub fn effects(&mut self) -> Vec<Effect> { todo!() }
-    pub fn close(self) { todo!() }
+    pub fn shut_down(self) { todo!() }
 }
 
 /// What the window holds. No call waits on git, disk, a child process or shutdown.
@@ -217,7 +272,7 @@ impl Port {
     pub fn effect(&self) -> Option<Effect> { todo!() }
     pub fn read(&self, what: Read) { todo!() } // answered by an effect
 }
-pub enum Read { Entries(Range<u64>), Changes(TurnId) }
+pub enum Read { Entries(Range<u64>), Changes { turn: TurnId, from: u64 } }
 ```
 
 ### Rules the core keeps
@@ -239,6 +294,24 @@ pub enum Read { Entries(Range<u64>), Changes(TurnId) }
 - **An offer and a review can both be open.** This can already happen, because the limit branch does not look for a
   running review (`tui.rs:2657-2686`). The rule becomes: accepting the offer puts the task first in the queue, and
   it starts when the review ends.
+- **A line given back is never lost or doubled.** A returned line stays in the thread's folder until a saved draft names
+  it in `returned`. The text and the receipt are one record, so a crash cannot split them. The front end saves the draft
+  as soon as it adds a line, before anything else is sent, and a draft that names a line is kept until the core has
+  noted it. If the app stops before that, the line is given back again at the next start, and the front end skips a line
+  its draft already names. Returned text goes above what the owner has typed, with an empty line between, and never
+  replaces a word. Images are added to the ones there. Text for an agent other than the addressee starts with its
+  `@name`.
+- **A held queue keeps its order.** While the lines from before a restart are held, a new line joins the end and waits
+  too, and the window says so. `ReleaseQueue` names the hold it answers. One that names an older hold, or comes a second
+  time, does nothing. Giving the held lines back leaves the new ones, which then start.
+- **A read always gets an answer.** Each answer names what was asked for, and a failure is an answer too. One answer
+  holds at most 256 entries or 256 KB of a diff, and the window asks for the next part when it is scrolled to. The core
+  keeps one waiting read of each kind. A newer one replaces it, so answers nobody wants cannot pile up.
+- **Closing a window is not stopping.** The app holds each thread's `Port`, and the window only draws from it. Closing a
+  window stops the drawing and sends nothing, so its agents go on and its questions show in the sidebar. `ShutDown`
+  stops the running turns and the background commands, notes both in the journal and ends with `Closed`. Quitting asks
+  first when anything runs, then sends it to every thread. A thread that has no window, no turn, no background command
+  and no waiting line is shut down by the app, and opens again from disk.
 - **Nothing runs, nothing wakes.** Today the loop finds agent output and finished checks by polling (`tui.rs:79`,
   `3390`). Every reader and background worker puts its result in a channel and then calls one waker: agent output,
   checks, plan and model reads, and an agent slot that frees up in another project. In that order, because a worker
@@ -272,6 +345,7 @@ core notes in its journal which lines it has handled.
 | --- | --- | --- |
 | Line just sent | Lost if it was queued | In the queue if the core had taken it, otherwise back in the message box |
 | Draft, waiting lines, handover offer | Lost | Back. Waiting lines stay put until the owner releases them |
+| Line on its way back to the message box | Lost | Given back again, once |
 | Reply being written | Raw vendor output only | Back up to the last finished block |
 | Running turn | Not shown | Marked interrupted, with a warning if its process may still be alive |
 | Open permission question, full access, unhandled Stop or answer | Gone | Gone, on purpose |
@@ -297,7 +371,7 @@ One frame at 120 Hz is 8.3 ms. A release that misses a goal does not ship.
 | Scroll that thread | 120 fps, 99 of 100 | Not measured |
 | Idle, focused | under 1% CPU, under 5 wake-ups a second | Same limits as [idle efficiency](IDLE-EFFICIENCY.md) |
 | Idle, hidden | under 0.2% CPU, no graphics work | Same |
-| Memory, ten threads open | 150 MB, app only | Not measured. The core keeps only what is still changing and pages the rest from disk |
+| Memory, ten threads open | 150 MB, app only | Not measured. The core keeps only what is still changing and pages the rest from disk. An entry that is still growing stays in memory whole, so long replies and command output are the risk |
 | App on disk | 40 MB | The terminal program is 5.7 MB |
 
 ### Measured so far
@@ -351,10 +425,10 @@ Each phase ends with something to run and a gate. A failed gate stops the next p
 
 | Phase | Result | Gate |
 | --- | --- | --- |
-| 0. Speed proof | One window replaying three recorded agent streams | Launch, key to screen, formatted text, scrolling with VoiceOver on, and idle all meet their limits. If plain text misses, the project stops |
+| 0. Speed proof | One window replaying three recorded agent streams | Launch, key to screen, formatted text, scrolling with VoiceOver on, and idle all meet their limits. If plain text misses, the project stops. A native `NSTextView` inside the gpui window is tried here too: Ringo's sprite drawn over its edge, clipping, focus, and typing Japanese |
 | 1. Shared core | The ten moves below. The terminal gains crash recovery | Every existing check still holds after each move, and latency and idle results match the release before |
-| 2. One good thread | First launch and providers, both coats, message box, live replies, questions, stop and undo, one agent at a time | On a new Mac account, opened from the Dock: with an agent signed in, the first message needs no setup click. Signed out, each provider needs one click and its own page. Then a day of real work without opening the terminal |
-| 3. Every day | Several projects, sidebar, Changes pane, command palette, plan limits | Ten threads under 150 MB. The app-wide cap on agents is set |
+| 2. One good thread | First launch and providers, both coats, message box, live replies, questions, stop and undo, one agent at a time | On a new Mac account, opened from the Dock: with an agent signed in, the first message needs no setup click. Signed out, each provider needs one click and its own page. Each install command is the vendor's current one, from a package manager or with a checksum where the vendor has either. Claude's way back through Terminal is on the visual page and has been tried. Then a day of real work without opening the terminal |
+| 3. Every day | Several projects, sidebar, Changes pane, command palette, plan limits | Ten threads under 150 MB, also while each one writes a single entry of 5 MB. If that misses, finished blocks of a growing entry move to disk. The app-wide cap on agents is set |
 | 4. Only in Ringo | Side-by-side lanes, handovers, the Done tag, `/discuss` | A handover and a crash in the middle of one both end with the right queue |
 | 5. Finish | Icon, notifications, menu bar item, signed updates | All goals measured on the signed app |
 
@@ -377,8 +451,8 @@ a small helper that reports what was said, queued, offered and started, so they 
 | 6. Journal | `save`, `keep`. After a crash the terminal newly shows an interrupted turn, and asks whether to start the held lines (`y`) or give them back (`n`) | `a_restarted_conversation_keeps_colours_markdown_and_reflows`, a new test that cuts the journal at every byte, and one that stops a fake engine between each record and the act it records |
 | 7. Commands | `submit`, `send`, `run`, `parse` | `parses_routes_and_commands`, `full_mode_is_typed_shown_and_not_kept`, and new tests of what each command changes, since the first only covers parsing |
 | 8. Answers | `answer_key` sends `Decide` | New test: a key for an old question does nothing |
-| 9. Host | `set_waker`, `Port`, the intake, engine and reader threads | New tests: idle gives no wake time, a check that ends while idle still queues its retry, two threads never overlap in one folder, and a window that skips pictures ends with the right text |
-| 10. Providers | `found`, `connect` and `save` from `setup.rs` become `ringo_cli::providers`. The terminal keeps its questions | New tests with stand-in programs that are missing, signed out, slow, cancelled and ready, and one with the Dock's search path |
+| 9. Host | `set_waker`, `Port`, the intake, engine and reader threads | New tests: idle gives no wake time, a check that ends while idle still queues its retry, two threads never overlap in one folder, a window that skips pictures ends with the right text, a crash on either side of a saved draft gives a line back once, and closing a window stops nothing |
+| 10. Providers | `found`, `connect` and `save` from `setup.rs` become `ringo_cli::providers`. The terminal keeps its questions | New tests with stand-in programs that are missing, signed out, slow, cancelled and ready, one with the Dock's search path, and one with a shell profile that greets, asks and hangs. A waiting line in two threads meets every row of [the table above](#what-a-waiting-line-does), and a check that answers late changes nothing |
 
 Old saved conversations keep opening through the current code until move 6 has shipped for a release.
 
@@ -386,7 +460,7 @@ Old saved conversations keep opening through the current code until move 6 has s
 
 - Launch, key press to screen, scrolling, memory and battery. They need a real window, which is what phase 0 is for.
 - The cost of formatted replies with code blocks and tables.
-- How much memory a long `Session` holds per finished turn.
+- How much memory a long `Session` holds per finished turn, and how much entries that grow for a long time hold.
 - Several `Session`s in one process. The code has no obvious blocker, and nobody has run it.
 - Any sign-in started from an app. The Codex and Antigravity calls are documented and present in the installed
   versions, but none was run. Whether `claude auth login` works without a terminal is unknown, which is why Terminal
