@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Ringo for desktop</title>
+<meta name="claude:search" content="Design proposal for Ringo for desktop, a native Mac app for running coding agents side by side. Shows a clickable mock-up of the app in five situations, two colour themes (Siamese and Pink) in day and night, with light centres and dark edges like a Siamese cat, speed budgets with measured comparisons, an animated pixel-art Siamese cat in eight poses, a brief for the icon artist, the architecture and the build order.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=Gabarito:wght@500;600;700&family=Geist+Mono:wght@400;500&display=swap">
+<style>
+:root{color-scheme:light dark}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+:root,[data-skin=siamese]{--mid:light-dark(#b08963,#231a15);--open:light-dark(#fffaf2,#46372e);--w2:light-dark(#604f46,#33281f);--w1:light-dark(#4c3b33,#221a15);--bg:light-dark(#fffaf2,#2b211c);--pt:light-dark(#3d2d26,#15100d);--ptink:light-dark(#f6ead9,#f2e8da);--ptdim:light-dark(#cdb9a2,#b09d87);--ptacc:light-dark(#7cc0ff,#7cc0ff);--ptok:light-dark(#9bcf9c,#9bcf9c);--ptwarn:light-dark(#efc07c,#efc07c);--ptclaude:light-dark(#eba384,#eba384);--ptcodex:light-dark(#7fd3b1,#7fd3b1);--fawn:light-dark(#f0e4d2,#211915);--card:light-dark(#ffffff,#392c25);--ink:light-dark(#33251e,#f6ecdf);--dim:light-dark(#6b5646,#c2af98);--acc:light-dark(#1f62a8,#7cc0ff);--on:light-dark(#ffffff,#0d1e2e);--soft:light-dark(#dcebfa,#26405a);--ok:light-dark(#2f6a39,#9bcf9c);--bad:light-dark(#ab3434,#f39a98);--warn:light-dark(#855000,#efc07c);--claude:light-dark(#994524,#eba384);--codex:light-dark(#116a55,#7fd3b1);--field:light-dark(#86bdf0,#1c3d5c);--fink:light-dark(#22170f,#f6ecdf);--line:color-mix(in srgb,var(--ink) 15%,transparent)}
+[data-skin=pink]{--mid:light-dark(#ffbcd9,#2d1123);--open:light-dark(#fff6fa,#5c2a48);--w2:light-dark(#ffc4de,#431a34);--w1:light-dark(#ffb0d3,#2f1023);--bg:light-dark(#fff6fa,#38162b);--pt:light-dark(#ff9cc8,#1e0915);--ptink:light-dark(#4a1030,#ffe4ee);--ptdim:light-dark(#66213f,#cf9fb5);--ptacc:light-dark(#85093f,#ff9ac7);--ptok:light-dark(#0c4f2a,#a5e0b2);--ptwarn:light-dark(#6b3500,#ffcb8a);--ptclaude:light-dark(#7c2f14,#f8ad8a);--ptcodex:light-dark(#0a4f44,#8ce0cc);--fawn:light-dark(#ffe1ec,#2b1021);--card:light-dark(#ffffff,#4a2039);--ink:light-dark(#4a1c33,#ffe9f1);--dim:light-dark(#7d4560,#dfb4c8);--acc:light-dark(#b5165b,#ff9ac7);--on:light-dark(#ffffff,#3a0c25);--soft:light-dark(#ffdbe8,#6b2a50);--ok:light-dark(#286639,#a5e0b2);--bad:light-dark(#a82019,#ffa3a3);--warn:light-dark(#7f4a00,#ffcb8a);--claude:light-dark(#984022,#f8ad8a);--codex:light-dark(#0b6656,#8ce0cc);--field:light-dark(#ffbdd8,#7d1c4d);--fink:light-dark(#4a1030,#ffe9f1);--line:color-mix(in srgb,var(--ink) 15%,transparent)}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 Figtree,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:Gabarito,Figtree,system-ui,sans-serif;font-weight:600;line-height:1.08;margin:0;text-wrap:balance}
+h1{font-size:clamp(36px,5vw,52px)}h2{font-size:clamp(28px,3.6vw,40px);max-width:22ch}h3{font-size:21px;line-height:1.2}
+p{margin:0;max-width:66ch}p+p{margin-top:.8em}a{color:var(--acc)}code{font:.92em "Geist Mono",ui-monospace,monospace;overflow-wrap:anywhere}
+.band{padding-block:clamp(40px,6vw,84px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.in{max-width:1240px;margin:0 auto}.field{background:linear-gradient(in oklab to bottom,var(--from,var(--bg)),var(--field) 120px,var(--field) calc(100% - 120px),var(--to,var(--bg)));color:var(--fink);padding-block:clamp(130px,13vw,170px)}.edge{background:linear-gradient(in oklab to bottom,var(--fawn),var(--pt) 120px);color:var(--ptink);padding-top:160px}.sidebg{background:var(--fawn)}
+.small{font-size:15px;color:var(--dim)}.field .small{color:inherit}
+.gap{margin-top:clamp(22px,3vw,40px)}
+.two{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(28px,5vw,72px);align-items:start}
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px 40px}.three h3{margin-bottom:8px}
+@media(max-width:820px){.two,.three{grid-template-columns:minmax(0,1fr)}}
+/* hero */
+.hero{margin-top:calc(-1*env(safe-area-inset-top,0px));padding-top:calc(env(safe-area-inset-top,0px) + clamp(30px,4vw,56px));padding-bottom:0;background:linear-gradient(in oklab to bottom,var(--field) calc(100% - 420px),var(--bg) calc(100% - 90px));color:var(--fink)}.hero .cap{color:var(--dim)}
+.top{display:flex;flex-wrap:wrap;gap:24px 60px;align-items:end;justify-content:space-between}
+.top>div:first-child{flex:1 1 420px}.top p{font-size:19px;margin-top:14px;max-width:54ch}.top .small{font-size:15px;margin-top:10px;color:inherit}
+.pick{display:flex;flex-wrap:wrap;gap:10px}
+.seg{display:inline-flex;flex-wrap:wrap;padding:4px;gap:2px;border:0;margin:0;border-radius:16px;background:color-mix(in srgb,currentColor 14%,transparent)}
+.seg button{font:600 15px/1 Figtree,system-ui,sans-serif;color:inherit;background:none;border:0;border-radius:12px;min-height:44px;padding:0 16px;cursor:pointer}
+.seg button[aria-pressed=true]{background:var(--fink);color:var(--field)}
+button:focus-visible,a:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.mo{margin:26px 0 14px}
+/* the app mock-up */
+.app{--hacc:var(--acc);--hok:var(--ok);--hwarn:var(--warn);color:var(--ink);container-type:inline-size;border-radius:16px;overflow:hidden;background:var(--bg);box-shadow:0 0 0 1px var(--line),0 30px 70px -24px #0007;font-size:14px;line-height:1.45}
+.win{display:grid;grid-template-columns:228px minmax(0,1fr) 352px;height:700px}
+.sb{--acc:var(--ptacc);--soft:color-mix(in srgb,var(--ptacc) 35%,transparent);--ok:var(--ptok);--warn:var(--ptwarn);--claude:var(--ptclaude);--codex:var(--ptcodex);--dim:var(--ptdim);background:var(--pt);color:var(--ptink);padding:14px 4px 14px 12px;display:flex;flex-direction:column;gap:2px}
+.tl{display:flex;gap:8px;padding:2px 6px 14px}.tl i{width:12px;height:12px;border-radius:50%;background:#ff5f57}.tl i+i{background:#febc2e}.tl i+i+i{background:#28c840}
+.sb .r{display:flex;align-items:center;gap:8px;padding:7px 8px;border-radius:9px;white-space:nowrap}.sb .r span{overflow:hidden;text-overflow:ellipsis;flex:1}
+.sb .w1{background:var(--w1)}.sb .w2{background:var(--w2)}.sb .on{background:var(--open);color:var(--ink);font-weight:600}.sb .on .dot{--acc:var(--hacc);--ok:var(--hok);--warn:var(--hwarn)}.sb .p{color:var(--dim);font-weight:600;padding-top:14px}
+kbd{font:500 13px Figtree,system-ui,sans-serif;color:var(--dim)}
+.dot{width:9px;height:9px;border-radius:50%;flex:none;background:none;box-shadow:inset 0 0 0 1.5px var(--dim)}.dot.run{background:var(--acc);box-shadow:0 0 0 3px var(--soft)}.dot.ask{background:var(--warn);box-shadow:none}.dot.ok{background:var(--ok);box-shadow:none}
+.plans{margin-top:auto;padding:10px 8px 2px;display:grid;gap:8px;font-size:13px}.plans div{display:grid;grid-template-columns:1fr auto;gap:3px}
+.bar{grid-column:1/-1;height:6px;border-radius:9px;background:color-mix(in srgb,var(--ptink) 20%,transparent);overflow:hidden}.bar i{display:block;height:100%;border-radius:9px;transition:width .18s}
+.mid{display:flex;flex-direction:column;padding-inline:40px 26px;background:linear-gradient(in oklab to right,var(--pt),var(--mid) 17px,var(--bg) 46px)}
+.mid header{display:flex;align-items:center;gap:10px;height:58px;flex:none;white-space:nowrap;font:600 18px Gabarito,Figtree,sans-serif}.mid header b{font-weight:600}.mid header span{font:500 14px Figtree,sans-serif}
+.mid header b{overflow:hidden;text-overflow:ellipsis}.mid header span{color:var(--dim);margin-left:auto}
+.talk{flex:1;overflow:auto;padding:6px 0 88px;display:flex;flex-direction:column;gap:14px;font-size:15px}
+.me{align-self:flex-end;background:var(--soft);border-radius:16px 16px 5px 16px;padding:10px 14px;max-width:86%}
+.me b{color:var(--acc)}
+.lanes{display:grid;grid-template-columns:repeat(auto-fit,minmax(218px,1fr));gap:12px}
+.lane{border-radius:14px;padding:12px 14px;display:grid;gap:8px;align-content:start;background:var(--card);box-shadow:0 1px 0 var(--line),0 10px 26px -18px #0007}
+.who{display:flex;align-items:center;gap:8px;font-weight:700}.who i{font-style:normal;padding:2px 11px;border-radius:99px;background:var(--c);color:var(--card)}.who span{margin-left:auto;font-weight:500;font-size:13px;color:var(--dim)}
+.st{color:var(--dim);font-size:14px}.st em{font-style:normal;color:var(--ok)}.st del{text-decoration:none;color:var(--bad)}
+.caret{display:inline-block;width:8px;height:1.05em;vertical-align:-3px;border-radius:2px;background:var(--acc)}
+.btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:4px}.b{border-radius:10px;padding:8px 13px;font-weight:600;box-shadow:inset 0 0 0 1.5px var(--line)}.b.go{background:var(--acc);color:var(--on);box-shadow:none}.b kbd{color:inherit;margin-left:6px}
+.tagrow{display:grid;grid-template-columns:auto 1fr;gap:16px;align-items:center;border-radius:14px;padding:14px;background:var(--card);box-shadow:inset 0 0 0 1px var(--line)}
+.tagrow ul{list-style:none;margin:0;padding:0;display:grid;gap:3px}
+.tag{width:84px;height:84px;border-radius:50%;display:grid;place-items:center;background:var(--ok);color:var(--bg);font:700 20px Gabarito,Figtree,sans-serif;position:relative;box-shadow:inset 0 0 0 4px var(--ok),inset 0 0 0 5.5px var(--bg)}
+.box{position:relative;margin:0 0 18px;border-radius:16px;background:var(--card);box-shadow:inset 0 0 0 1px var(--line),0 -8px 24px -18px #0006;padding:14px 16px 10px;flex:none}
+.box .ph{color:var(--dim);font-size:15px;min-height:26px}.box .ph code{color:var(--ink)}.box .t{font-weight:700;color:var(--ink)}
+.chips{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:10px;font-size:13px}.chips span{padding:5px 10px;border-radius:9px;background:var(--fawn)}.chips .send{margin-left:auto;background:var(--acc);color:var(--on);font-weight:700}
+#strip{position:absolute;left:8px;bottom:calc(100% - 4px);height:108px;pointer-events:none}#strip,.cats canvas{image-rendering:pixelated;color:light-dark(#8a6a50,transparent);border:0 solid light-dark(transparent,#8f7059);caret-color:light-dark(#5c4434,#f6ecdf)}[data-skin=pink] #strip,[data-skin=pink] .cats canvas{border-color:light-dark(transparent,#a98170)}
+#boop{position:absolute;left:8px;bottom:100%;width:64px;height:62px;padding:0;border:0;background:none;border-radius:14px;cursor:pointer}
+.say{position:absolute;left:0;bottom:calc(100% + 9px);font-size:14px;color:var(--dim);padding:3px 9px 3px 4px;white-space:nowrap}
+.work{background:linear-gradient(in oklab to right,var(--bg),var(--fawn) 36px);padding-left:22px;display:flex;flex-direction:column}.tabs{display:flex;gap:16px;padding:0 16px;height:58px;align-items:center;color:var(--dim)}.tabs b{color:var(--ink)}
+.files{padding:2px 8px 12px;display:grid;gap:1px}.files div{display:flex;gap:8px;padding:6px 8px;border-radius:8px}.files div:first-child{background:var(--card)}.files span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.files em{font-style:normal;color:var(--ok)}.files del{text-decoration:none;color:var(--bad)}
+.diff{font:13px/1.65 "Geist Mono",ui-monospace,monospace;padding:12px 0;overflow:auto;white-space:pre;flex:1}.diff div{padding:0 14px;width:max-content;min-width:100%}.diff .a{background:color-mix(in srgb,var(--ok) 15%,var(--card))}.diff .d{background:color-mix(in srgb,var(--bad) 17%,var(--card))}
+.work .btns{padding:14px;margin:0}
+.fresh{display:none!important}.win.first{grid-template-columns:228px minmax(0,1fr)}.win.first .work,.win.first .had{display:none}.win.first .fresh{display:flex!important}
+.win.first .mid header,.win.first .talk>*,.win.first .box{width:100%;max-width:660px;margin-inline:auto}.win.first .talk{padding-top:34px}
+.hello h3{font-size:28px}.hello p{margin-top:8px;max-width:56ch}.prov{display:grid;gap:10px}
+.pv{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;min-height:66px;padding:11px 14px;border-radius:14px;background:var(--card);box-shadow:0 1px 0 var(--line),0 10px 26px -18px #0007}
+.pv>i{font-style:normal;font-weight:700;min-width:104px;text-align:center;padding:3px 11px;border-radius:99px;background:var(--c);color:var(--card)}.pv>div:first-of-type{flex:1 1 210px}.pv small{display:block;font-size:14px;color:var(--dim)}.pv code{font-size:13px;overflow-wrap:anywhere}
+.pv .btns{margin:0}.pv button{font:600 14px Figtree,system-ui,sans-serif;color:inherit;border:0;background:none;cursor:pointer;min-height:38px}.pv button.go{color:var(--on);background:var(--acc)}.pv .yes{color:var(--ok);font-weight:700}
+@container(max-width:1040px){.win,.win.first{grid-template-columns:200px minmax(0,1fr)}.work{display:none}.mid{padding-inline:34px 18px}}
+@container(max-width:620px){.win,.win.first{grid-template-columns:minmax(0,1fr);height:auto}.sb{display:none}.mid{padding-inline:16px;background:none}.talk{overflow:visible;padding-bottom:96px}.say{white-space:normal;max-width:34cqw;line-height:1.25}}
+/* nav */
+.scroll{overflow-x:auto}.nav{display:flex;gap:6px;padding-block:12px}.nav a{flex:none;color:var(--ink);text-decoration:none;font-weight:600;font-size:15px;padding:11px 14px;border-radius:12px}.nav a:hover{background:var(--fawn)}
+/* bars */
+.bars{display:grid;gap:12px}.bars>div{display:grid;grid-template-columns:1fr auto;gap:4px 12px;font-weight:600}.bars u{grid-column:1/-1;text-decoration:none;display:block;height:26px;border-radius:7px;background:color-mix(in srgb,var(--ink) 24%,transparent)}.bars .us{color:var(--acc)}.bars .us u{background:var(--acc)}
+.bars+h3,.small+h3{margin-top:36px}h3+.bars,h3+.fall{margin-top:14px}
+.fall{display:grid;gap:7px;font-size:15px}.fall div{display:grid;grid-template-columns:minmax(0,11em) minmax(0,1fr) 4em;gap:12px;align-items:center}.fall u{display:block;height:16px;border-radius:5px;background:var(--acc);text-decoration:none}.fall div:last-child u{background:none;box-shadow:inset 0 0 0 2px var(--acc)}.fall span:last-child{text-align:right;font-variant-numeric:tabular-nums}
+table{border-collapse:collapse;width:100%;font-size:16px}th,td{text-align:start;vertical-align:top;padding:12px 18px 12px 0;border-bottom:1px solid var(--line)}th{font-weight:600;color:var(--dim)}td:first-child{font-weight:600}
+.goal td:nth-child(2){white-space:nowrap;color:var(--acc);font:600 20px/1.2 Gabarito,Figtree,sans-serif}
+@media(max-width:600px){.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--dim);font:500 14px/1.6 Figtree,sans-serif}}
+/* coats */
+.coats{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:20px}
+.mini{background:var(--bg);color:var(--ink);border-radius:16px;overflow:hidden;box-shadow:0 0 0 1px var(--line),0 16px 36px -22px #0008}
+.mini .m{display:grid;grid-template-columns:58px 1fr;height:216px}.mini .s{background:var(--pt);padding:12px 9px;display:grid;gap:8px;align-content:start}.mini .s i{height:8px;border-radius:9px;background:color-mix(in srgb,var(--ptink) 30%,transparent)}.mini .s i:nth-child(2){background:var(--ptacc)}
+.mini .c{padding:14px 14px 14px 26px;background:linear-gradient(in oklab to right,var(--pt),var(--mid) 9px,var(--bg) 25px);display:grid;gap:9px;align-content:start;font-size:13px}.mini .c .me{padding:6px 11px}.mini .lane{padding:8px 11px;gap:0;border-radius:10px}.mini .box{margin:4px 0 0;padding:9px 11px;display:flex;justify-content:space-between;align-items:center}.mini .b{padding:4px 10px}
+.mini h3{padding:14px 14px 0;font-size:18px}.sw{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;padding:10px 14px 14px;font-size:13px}.sw i{display:block;height:34px;border-radius:9px;box-shadow:inset 0 0 0 1px var(--line);margin-bottom:3px}.sw small{font:13px "Geist Mono",ui-monospace,monospace;color:var(--dim);letter-spacing:-.04em}
+.warm{background:var(--pt);color:var(--ptink);border-radius:18px;padding:16px;display:grid;gap:6px}.warm div{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:14px;padding:13px 16px;border-radius:12px;font-weight:600}.warm span+span{font-weight:500}.type{display:grid;gap:22px}.type p:first-child{font:600 clamp(34px,5vw,58px)/1 Gabarito,sans-serif}.type div p+p{margin-top:4px}
+/* cat */
+.cats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:44px 28px}.cats canvas{width:224px;height:184px;display:block;margin:0 0 14px -12px}.cats p{font-size:16px;margin-top:6px}
+@media(max-width:1060px){.cats{grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr))}}@media(max-width:560px){.cats{grid-template-columns:repeat(2,minmax(0,1fr));gap:32px 14px}.cats canvas{width:168px;height:138px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+.list{margin:12px 0 0;padding-left:1.15em;display:grid;gap:9px}.list li::marker{color:var(--acc)}
+/* flow */
+.flow{display:grid;grid-template-columns:minmax(0,1fr) 34px minmax(0,1.15fr) 34px minmax(0,1.15fr) 34px minmax(0,1fr);align-items:center}
+.flow>i{height:3px;background:var(--ink);position:relative}.flow>i::after{content:"";position:absolute;right:0;top:-5px;border:6.5px solid transparent;border-left:10px solid var(--ink);border-right:0}
+.n{border-radius:14px;padding:16px;background:var(--card);box-shadow:inset 0 0 0 1px var(--line)}.n p{font-size:15px;margin-top:6px}.n.new{background:var(--acc);color:var(--on);box-shadow:none}.col{display:grid;gap:14px}
+@media(max-width:900px){.flow{grid-template-columns:minmax(0,1fr)}.flow>i{height:26px;width:3px;margin-left:28px}.flow>i::after{right:-5px;top:auto;bottom:-1px;border:6.5px solid transparent;border-top:10px solid var(--ink);border-bottom:0}}
+.steps{list-style:none;margin-bottom:0;padding:0}.steps li{display:grid;grid-template-columns:minmax(0,15em) minmax(0,1fr);gap:4px 32px;padding:18px 0;border-top:1px solid var(--line)}.steps h3+p{max-width:none}
+@media(max-width:700px){.steps li{grid-template-columns:minmax(0,1fr)}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head><body>
+
+<section class="band hero"><div class="in">
+<div class="top"><div><h1>Ringo for desktop</h1>
+<p>One native Mac window for Claude, Codex and the rest of your agents. It draws straight to the graphics chip with no browser inside, and it comes in two coats: Siamese, the default, and Pink.</p>
+<p class="small">Design proposal, 23 December 2026. Nothing here is built yet.</p></div>
+<div class="pick"><div class="seg" id="skins" role="group" aria-label="Coat"><button data-v="siamese">Siamese</button><button data-v="pink">Pink</button></div><div class="seg" id="modes" role="group" aria-label="Time of day"><button data-v="light">Day</button><button data-v="dark">Night</button></div></div></div>
+<div class="seg mo" id="moments" role="group" aria-label="What is happening in the app"><button data-v="first">First launch</button><button data-v="work">Agents working</button><button data-v="ask">One needs you</button><button data-v="limit">A plan runs out</button><button data-v="done">Work is checked</button><button data-v="idle">Nothing running</button></div>
+<div class="app"><div class="win" id="win">
+<div class="sb"><div class="tl"><i></i><i></i><i></i></div>
+<div class="r"><span>New thread</span><kbd>⌘N</kbd></div><div class="r"><span>Find anything</span><kbd>⌘K</kbd></div>
+<div class="r fresh"><span>Open a folder</span><kbd>⌘O</kbd></div>
+<div class="r p had">pocket-recipes</div>
+<div class="r on had"><i class="dot" id="sdot"></i><span>Offline sync for recipes</span></div><div class="r w1 had"><i class="dot ok"></i><span>Dark mode in settings</span></div><div class="r had"><i class="dot"></i><span>Fix the flaky login test</span></div>
+<div class="r p had">weather-station</div>
+<div class="r w2 had" id="other"><i class="dot run"></i><span>Read the sensor over BLE</span></div><div class="r had"><i class="dot"></i><span>Explain the parser</span></div>
+<div class="plans" id="plans"></div></div>
+<div class="mid"><header><b id="ttl"></b><span id="branch"></span></header><div class="talk" id="talk"></div><div class="box"><div class="say" id="say"></div><canvas id="strip" aria-hidden="true"></canvas><button id="boop" aria-label="Boop Ringo"></button><div id="box"></div></div></div>
+<div class="work"><div class="tabs"><b>Changes</b><span>Receipt</span><span>Terminal</span></div>
+<div class="files"><div><span>src/sync/queue.ts</span><em>+48</em><del>−6</del></div><div><span>src/db.ts</span><em>+12</em><del>−3</del></div><div><span>tests/sync.test.ts</span><em>+64</em><del>−0</del></div></div>
+<div class="diff" id="diff"></div><div class="btns"><span class="b">Undo turn</span><span class="b">Comment</span></div></div>
+</div></div>
+<p class="small cap" style="margin-top:16px">Mock-up with a made-up project and numbers. The buttons above it work: change the coat, the time of day and what’s going on. In First launch, the Sign in and Install buttons play out too. Click Ringo for a boop.</p>
+</div></section>
+
+<div class="band" style="padding-block:18px 0"><nav class="in scroll nav" aria-label="Sections"><a href="#agents">Your agents</a><a href="#speed">Speed</a><a href="#look">The look</a><a href="#cat">The cat</a><a href="#artist">For the artist</a><a href="#moves">What carries over</a><a href="#how">How it works</a><a href="#order">Build order</a><a href="#decide">Still open</a></nav></div>
+
+<section class="band sidebg" id="agents"><div class="in"><h2>Your agents are ready before you ask</h2>
+<p style="margin-top:14px">The first launch is one screen, and it’s already filled in. Ringo looks for the agents on your Mac and checks who’s signed in while the window opens. If one is ready, just start typing.</p>
+<table class="stack gap"><thead><tr><th>What Ringo finds</th><th>What you see</th><th>What one click does</th></tr></thead><tbody>
+<tr><td>Signed in</td><td>Ready, with the name of your plan</td><td>Nothing to do</td></tr>
+<tr><td>Installed, signed out</td><td>Sign in</td><td>Opens the provider’s own page in your browser. When you finish, the row turns ready and Ringo comes back to the front</td></tr>
+<tr><td>Not installed</td><td>Install</td><td>Shows the provider’s own install command, runs it when you say yes, then goes straight on to signing in</td></tr>
+<tr><td>A local model</td><td>Optional</td><td>Lets you pick one. It’s never chosen for you</td></tr>
+<tr><td>Something Ringo doesn’t know</td><td>Add</td><td>Takes the command you start it with. It works in its own copy of your project, as it does today</td></tr>
+</tbody></table>
+<div class="three gap"><div><h3>You can type first</h3><p>Send a message to an agent you haven’t connected and it waits. It goes out the moment you’ve signed in, and comes back to the message box if you cancel. It never goes to a different provider instead.</p></div>
+<div><h3>It asks where it matters</h3><p>The <code>@</code> list shows providers you haven’t connected, each with a Connect button. If a plan runs out and nobody can take over, Ringo offers to connect someone. If a sign-in expires halfway, the thread keeps your message and asks you to sign in again.</p></div>
+<div><h3>Ringo never sees your login</h3><p>There’s no box for a password, code or key. Codex and Antigravity have a sign-in made for apps. Claude is different: Anthropic <a href="https://code.claude.com/docs/en/legal-and-compliance">doesn’t let other apps offer its login</a>, so Ringo opens the official Claude Code program and you sign in there.</p></div></div>
+<p class="small gap">macOS doesn’t tell an app opened from the Dock where your terminal keeps its tools. Looking only where macOS points, none of the four agents on the test Mac was found, so Ringo asks your terminal’s settings instead. That took 38 ms, and checking each sign-in took 15 to 65 ms. The terminal and the window share one list, so agents you’ve already set up in the terminal are there from the start.</p>
+</div></section>
+
+<section class="band" id="speed"><div class="in two">
+<div><h2>The others each carry a browser. Ringo won’t.</h2>
+<div class="gap"><p>Claude, ChatGPT with Codex, and T3 Code all ship their own copy of Chromium. The browser alone is 230 to 377 MB of each app before an agent does anything.</p>
+<p>Ringo draws with gpui, the Rust toolkit behind the Zed editor, from its own fork. The engine and the window are one process, with no server between them.</p></div>
+<h3 class="gap">Where the speed comes from</h3>
+<ul class="list"><li><b>Agents start while you type.</b> The first key you press will wake the agent’s process, where today it wakes when you send. Codex takes about 0.4 s to start in Ringo’s own timing, so that wait hides behind your typing. It uses no tokens.</li><li><b>One draw per frame.</b> Three agents can stream at once. Their text is merged, so the screen updates at most once per refresh.</li><li><b>Only what’s on screen is laid out.</b> In gpui’s own benchmark, a frame of a streaming reply took 0.5 ms of processor time in a thread of 24 messages, and the same in one of 10,000.</li><li><b>Still means still.</b> With nothing running, the app draws no frames at all on macOS 14 or later. Even the cursor stops blinking after a few seconds.</li></ul>
+<h3 class="gap">What it can’t speed up</h3>
+<p style="margin-top:8px">The model. When Ringo timed short questions on 30 October, about 4.5 of 5.9 seconds was the model answering. A better window can hide most of the other 1.4 seconds, not the 4.5.</p></div>
+<div><h3>Memory in use, MB</h3><div class="bars" id="mem"></div>
+<h3>Size on disk, MB</h3><div class="bars" id="disk"></div>
+<p class="small" style="margin-top:16px">Measured on an M4 Pro on 22 and 23 December 2026. The Ringo rows are goals. This shows scale and is not a fair race. T3 Code was running an agent, and its figure is the middle of seven readings between 1,035 and 1,116 MB. Claude and ChatGPT sat in the background and were read once. ChatGPT’s figure leaves out 216 MB for the agent processes it bundles. The terminal version of Ringo is a 5.7 MB program today.</p>
+<h3>One frame at 120 Hz: 8.3 ms to spend</h3><div class="fall" id="fall"></div>
+<p class="small" style="margin-top:12px">This is a budget. In gpui’s benchmark, 99 of 100 streaming frames needed under 1 ms for layout and drawing and under 2.6 ms on the graphics chip. Formatted replies will cost more than its plain ones.</p></div>
+</div>
+<div class="in gap"><h3 style="margin-bottom:10px">A release that misses one of these doesn’t ship</h3>
+<table class="stack goal"><thead><tr><th>What you feel</th><th>Goal</th><th>How it’s checked</th></tr></thead><tbody>
+<tr><td>Opening the app, ready to type</td><td>under 250 ms</td><td>Middle of 20 cold starts, plus the first start after an update. Graphics code ships ready-made, because preparing it on the spot took 201 ms</td></tr>
+<tr><td>Knowing which agents are ready</td><td>under 250 ms</td><td>From the window appearing to every provider row filled in, on a Mac opened from the Dock. The window never waits for it</td></tr>
+<tr><td>A key press reaching the screen</td><td>under 16 ms</td><td>99 of 100 presses, while three recorded agent streams play back. Slow-motion video confirms it before a release</td></tr>
+<tr><td>Switching to a 10,000-entry thread</td><td>under 50 ms</td><td>Click to first full frame, reading the end of the thread from disk. Drawing it took about 3 ms in the benchmark</td></tr>
+<tr><td>Scrolling that thread</td><td>120 fps</td><td>99 of 100 frames inside 8.3 ms, once more with VoiceOver on</td></tr>
+<tr><td>Battery while it sits open</td><td>under 1% CPU</td><td>30 s idle and focused, fewer than 5 wake-ups a second. Hidden: under 0.2% and no graphics work</td></tr>
+<tr><td>Memory with ten threads open</td><td>under 150 MB</td><td>The app alone. Agent processes are counted and shown separately</td></tr>
+<tr><td>Download on disk</td><td>under 40 MB</td><td>Size of the finished app bundle</td></tr>
+</tbody></table>
+<p class="small" style="margin-top:14px">The idle limits are already Ringo’s rule in <code>docs/architecture/IDLE-EFFICIENCY.md</code>.</p></div></section>
+
+<section class="band sidebg" id="look"><div class="in"><div class="two"><div><h2>The window wears Ringo’s coat</h2>
+<div class="gap"><p>A Siamese cat is a map of its own warmth. Fur stays cream where the skin is warm and turns dark where it’s cool: the ears, face, paws and tail.</p>
+<p>The app follows the same rule. The conversation is the light, warm middle, and the window darkens toward its edges in a soft blend, with no lines between panes. A thread glows while an agent is on it and darkens the longer you leave it. You see what’s fresh before you read a word.</p></div></div>
+<div class="warm" aria-label="How a thread darkens as it cools"><div style="background:var(--open);color:var(--ink)"><span>Offline sync for recipes</span><span>open now</span></div><div style="background:var(--w2)"><span>Read the sensor over BLE</span><span>agent running</span></div><div style="background:var(--w1)"><span>Dark mode in settings</span><span>today</span></div><div><span>Fix the flaky login test</span><span>last week</span></div></div></div>
+<h3 class="gap" style="margin-bottom:6px">Two coats, each with a day and a night</h3>
+<p>Both grow from the palettes already in the terminal app. Pink day is new. The app opens in Siamese, and Pink is one click away in Settings. Every text colour reads at 4.5:1 or better on the surfaces it’s used on.</p>
+<div class="coats gap" id="coats" style="margin-top:22px"></div>
+<div class="three gap"><div><h3>The accent means alive</h3><p>Sapphire in Siamese and hot pink in Pink mark a running agent, your cursor and the one button to press next. Nothing decorative gets it, so a glance at the sidebar tells you what’s moving.</p></div>
+<div><h3>Each agent keeps its colour</h3><p>Claude is clay and Codex is mint in both coats. When work passes from one to the other, you see the colour change in the thread. Names always sit beside colours, so nothing depends on colour alone.</p></div>
+<div><h3>Motion ends</h3><p>Presses take 120 ms, panes 180 ms, then the app is still. Ringo walks only while an agent works. Streaming text appears without fades. The Mac’s Reduce Motion setting turns all of it off.</p></div></div>
+<div class="type gap"><div><p>Offline sync for recipes</p><p class="small">Gabarito for thread titles and big moments. Rounded and a little cheeky, like the cat.</p></div>
+<div class="two" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))"><div><p style="font:500 21px/1.4 Figtree,sans-serif">Saved recipes wait in a queue and go out when the phone reconnects.</p><p class="small">Figtree for everything you read or press: 15 px in threads, 13 px at the smallest.</p></div><div><p style="font:400 18px/1.5 'Geist Mono',monospace">await db.queue.add(r)</p><p class="small">Geist Mono for code, diffs and commands. All three fonts are free to bundle.</p></div></div></div>
+</div></section>
+
+<section class="band field" id="cat" style="--from:var(--fawn)"><div class="in"><h2>Ringo walks along the message box, and nowhere else</h2>
+<p style="margin-top:14px">She is the status light. One look at her tells you whether to wait, answer or read. She’s about 60 pixels tall and drawn from photos of the real Ringo: seal-point ears, mask, stockings and tail, cream everywhere else. Keeping her to one strip is what stops the app feeling like a toy.</p>
+<div class="cats gap" id="cats"></div>
+<p class="gap">She moves while an agent works, about ten steps a second. Each step redraws the window, and a change that small took 0.5 ms of processor time in gpui’s benchmark. Once she has asked, sulked or curled up, she holds still and the app stops drawing until something happens. Reduce Motion turns her into a still picture.</p>
+<p>Her eyes stay blue in both coats, because they’re hers. The terminal’s 73 waiting lines, such as “chasing a laser pointer”, come along beside her, and one setting hides her completely.</p>
+</div></section>
+
+<section class="band" id="artist"><div class="in"><h2>What the artist needs</h2>
+<p style="margin-top:14px">An artist is drawing the app icon, so this proposal leaves it open. The pixel Ringo on this page is a stand-in, based on her photos and a pixel portrait of her. If the artist would like to draw her too, their version replaces it.</p>
+<div class="three gap"><div><h3>The app icon</h3><ul class="list"><li>1024 × 1024, with the background and the cat on separate transparent layers.</li><li>If it’s pixel art, draw on a 64 × 64 grid. It scales up exactly 16 times, so every pixel stays square.</li><li>Square corners. macOS cuts the rounded shape itself.</li><li>A normal, a dark and a single-colour version, since people can switch their Mac to any of them.</li><li>Ears and eyes that still read at 16 px. Check that size first.</li><li>A Pink version, for the Dock while Pink is on.</li></ul></div>
+<div><h3>If they draw Ringo too</h3><ul class="list"><li>One transparent PNG sheet of 48 × 38 pixel cells, with her paws on the same row in every cell.</li><li>Facing right. The app mirrors her when she turns round.</li><li>Eight frames for the walk, and one to three for each other pose shown above.</li><li>About 20 colours. The stand-in’s browns come from the pixel portrait, with brighter eyes so they read this small.</li><li>A menu bar shape: one flat colour, no detail, readable at 18 px.</li></ul></div>
+<div><h3>Agree on this first</h3><p>The Ringo repositories are public under Apache 2.0, which lets anyone reuse what’s inside. Settle in writing, with the artist, whether the art falls under that or stays theirs with permission for Ringo to use it. The proposal is to keep it separate, with its own notice and a credit in the About window.</p></div></div>
+</div></section>
+
+<section class="band sidebg" id="moves"><div class="in"><h2>Nothing you do in the terminal gets lost</h2>
+<table class="stack gap"><thead><tr><th>You want to</th><th>Terminal today</th><th>In the window</th></tr></thead><tbody>
+<tr><td>Pick who answers</td><td><code>@claude</code>, <code>@codex</code></td><td>Type <code>@</code>, or press the name under the message box</td></tr>
+<tr><td>Set two agents on it</td><td><code>@claude @codex TASK</code></td><td>Two lanes side by side, each in its own copy. Keep the one you like</td></tr>
+<tr><td>Review and accept work</td><td><code>/diff</code>, <code>/apply</code>, <code>/drop</code></td><td>The Changes pane, with a comment on any line going back to the agent</td></tr>
+<tr><td>Limit what agents may do</td><td><code>/mode</code>, Shift-Tab</td><td>The same three modes and keys, always visible under the box. Full access is still typed each time and never remembered</td></tr>
+<tr><td>Take something back</td><td><code>/undo</code></td><td>Undo on the last turn that changed a file, then the one before it</td></tr>
+<tr><td>Know it’s really done</td><td><code>ringo check</code></td><td>A Done tag on the thread that lists what passed: your checks, and another vendor’s review if you turned it on</td></tr>
+<tr><td>Keep going past a limit</td><td><code>/handoff</code></td><td>One button, offered the moment a plan runs out</td></tr>
+<tr><td>Hear them argue</td><td><code>/discuss</code></td><td>A thread where agents answer each other and you can cut in</td></tr>
+<tr><td>Everything else</td><td>slash commands</td><td>The same commands, by <code>/</code> or ⌘K</td></tr>
+</tbody></table>
+<div class="two gap"><div><h3>What it borrows</h3><p style="margin-top:8px">Projects, threads in their own work copies and line comments on changes, as in the <a href="https://developers.openai.com/codex/app/features">Codex app</a>. Panes you can rearrange, as in <a href="https://claude.com/blog/claude-code-desktop-redesign">Claude’s desktop app</a>. Several vendors through your own sign-ins, as in <a href="https://github.com/pingdotgg/t3code">T3 Code</a>.</p></div>
+<div><h3>What makes it Ringo</h3><p style="margin-top:8px">Agents from different vendors share one conversation. A handover carries Ringo’s own record of your messages, the steps and the files, with no model call to write it. And “done” is decided by code, from your checks and any second vendor’s review, not by the agent that did the work.</p></div></div>
+</div></section>
+
+<section class="band" id="how"><div class="in"><h2>One engine, two faces</h2>
+<p style="margin-top:14px">The terminal and the window run the same engine, so a fix in one reaches both.</p>
+<div class="flow gap"><div class="n"><h3>Agents</h3><p>Claude, Codex, Antigravity and local models, each as its own official program with your own sign-in.</p></div><i></i>
+<div class="n"><h3>Engine</h3><p>Exists today as <code>ringo_cli</code>. Runs agents, keeps them warm, and writes their output to disk.</p></div><i></i>
+<div class="n new"><h3>Conversation core</h3><p>New. One owner per thread for the queue, questions, limits, handovers and reviews, which sit inside the terminal’s drawing code today.</p></div><i></i>
+<div class="col"><div class="n"><h3>Terminal</h3><p>Same screens as today.</p></div><div class="n"><h3>Window</h3><p>gpui, drawing with Metal.</p></div></div></div>
+<div class="three gap"><div><h3>From agent to screen</h3><p>Each agent’s output is saved first. The core then gives the window one complete picture: the last 64 entries and the state around them. If a newer picture is ready before the window has looked, it replaces the old one, so unread pictures can’t pile up. In a small test, 3 million words in 2.3 seconds became about 280 pictures and no text was lost.</p></div>
+<div><h3>Long threads</h3><p>Only rows on screen are laid out, and text that hasn’t changed isn’t shaped again. A long reply is cut into blocks of 4 KB or less, and only the last one is still open. Finished entries go to disk and are read back as you scroll: ten threads of 10,000 entries at 2 KB each would be 200 MB, more than the whole memory goal.</p></div>
+<div><h3>Several projects</h3><p>Each open thread has its own engine and its own background thread, so a slow one can’t freeze the window. They share one limit on running agents and one reading of your plan limits. Two threads never edit the same folder at once: the second waits or gets its own copy. Closing a window doesn’t stop its agents. Quitting the app does, after asking.</p></div></div>
+<div class="two gap"><div><h3>If it crashes</h3><p style="margin-top:8px">What you send is saved before the engine sees it. After a restart you get back the draft, the lines still waiting, an open handover offer and the reply up to its last finished part. The turn that was running is marked interrupted, and waiting lines don’t start until you say so. Today a crash loses the draft, the queue and the offer.</p></div>
+<div><h3>Getting the core out of the terminal code</h3><p style="margin-top:8px"><code>cli/src/tui.rs</code> is 12,528 lines and mixes decisions with drawing. It comes apart in ten small moves, each leaving the terminal working. Tests for what happens when a turn ends come first, because today nothing tests the step that offers a handover. Every move is listed in <code>docs/architecture/DESKTOP-APP.md</code>.</p></div></div>
+</div></section>
+
+<section class="band sidebg" id="order"><div class="in"><h2>Prove the speed first, then make it lovely</h2>
+<ol class="steps gap"><li><h3>Speed proof</h3><p>Drawing plain text is already measured and fast. What’s left is a real window playing back three recorded agents while someone types: key press to screen, launch, formatted text, scrolling with VoiceOver on, and battery. If formatted text is what misses, replies stream plain and get their formatting when they finish. If plain text misses too, the project stops there.</p></li>
+<li><h3>The shared core</h3><p>The ten moves out of the terminal code. The terminal gets the crash recovery first, before there is any window.</p></li>
+<li><h3>One good thread</h3><p>First launch with your providers, both coats, the message box, live replies, permission questions and undo, with one agent.</p></li>
+<li><h3>Every day</h3><p>Projects, many threads, the Changes pane, ⌘K and plan limits. This is where you could stop opening the terminal.</p></li>
+<li><h3>Only in Ringo</h3><p>Side-by-side lanes, handovers and the Done tag.</p></li>
+<li><h3>Finish</h3><p>The artist’s icon, Ringo’s full set of poses, notifications, a menu bar item, and a signed app that updates itself.</p></li></ol>
+<div class="two gap"><div><h3>Left out of the first version</h3><ul class="list"><li>Windows and Linux. gpui supports both, so the door stays open.</li><li>A built-in web preview. It can be added later as one pane without putting a browser under the whole app.</li><li>Editing code, which is Ringo-IDE’s job.</li><li>A phone app, voice and a theme editor. Midnight and Mono can follow from the terminal.</li></ul></div>
+<div><h3>What could go wrong</h3><ul class="list"><li><b>A crash loses the running turn.</b> The window and the engine are one process. You get your lines and most of the reply so far, not the rest of the turn. The agent’s own process may keep running for a while, so the thread warns you before anything starts again.</li><li><b>Text is the hidden work.</b> gpui has no text selection, no formatted-text view and no multi-line message box that handles every language. All three have to be built. With VoiceOver on, gpui also stops reusing drawn views.</li><li><b>gpui is not at 1.0.</b> Updates can break things, so Ringo pins one version. Building it needs the full Xcode, not just the command line tools. Ringo’s own screens stay out of the fork so updates remain small.</li><li><b>The core is the slow part.</b> Untangling the terminal code is likely more work than drawing the window. That’s a guess, not an estimate.</li></ul></div></div>
+</div></section>
+
+<section class="band edge" id="decide"><div class="in"><h2>Two decisions still open</h2>
+<div class="three gap" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr))"><div><h3>Should people be able to paste an API key?</h3><p>The proposal is not at first. Ringo runs on plans you already pay for, and today it removes keys so a turn can’t quietly bill one. The cost is that anyone who only has a key can’t use Claude or Codex here.</p></div>
+<div><h3>Is it Mac only to begin with?</h3><p>The proposal is yes. One platform makes the speed goals honest and ships sooner. The cost is that anyone on Windows or Linux waits on the terminal version.</p></div></div>
+</div></section>
+
+<script>
+{
+const $=i=>document.getElementById(i),R=document.documentElement;
+const Ringo=(()=>{
+const W=48,H=38,G=36; // one sprite cell; paws end on row G
+const P={k:'#130c0a',d:'#26160f',b:'#3d281c',m:'#5f4532',f:'#a2876e',u:'#bca288',t:'#d3b7a0',c:'#efdfc9',w:'#fff8ec',e:'#4a9ae6',E:'#2a68a8',h:'#ffffff',g:'#4a4240',r:'#f04438',R:'#ffb3a8',p:'#ff6fa9',s:'#8d929b',S:'#767b85',x:'#23252a',y:'#e9a530',B:'#e9a530',A:'#b5740f'};
+const light='ftcwu',GRAD='cufmmbbdk';
+// Left half of the head. Column 10 is the centre line, the right half is mirrored.
+const EARS=['kk........','kdk.......','kmdkk.....','kmmbdk....','kmmmbdkk..','.kmmbbdktc','.kkmmbdtcc'],
+FLAT=['..........','..........','..........','..........','..........','.....ttccc','.kkkddtccw'],
+FACE=['..kbdutcfb','..dbtcwfbd','..btcwcfdd','..ucccfbdk','..tcfbddkk','..fubddddk','..mfbddddk','...mbbdgdk','....mbbggg','......mbbb'],
+FACE_FLAT=['kmmmbdtcfb','.kkkbcwfbd',...FACE.slice(2)];
+const make=()=>Array.from({length:H},()=>Array(W).fill('.'));
+const put=(g,x,y,c)=>{x=Math.round(x);y=Math.round(y);if(c!=='.'&&g[y]&&x>=0&&x<W)g[y][x]=c};
+const run=(g,x0,x1,y,c)=>{for(let x=Math.round(x0);x<=Math.round(x1);x++)put(g,x,y,c)};
+const EYE={open:['.ee.','eeee','eeee','.EE.'],shut:['dddd','tdtd','dtdd','dddd'],happy:['dddd','dtdd','tdtd','dddd'],low:['kkkk','kkkk','ekke','.EE.'],mad:['kkdd','ekkd','ekke','.EE.'],wide:['eeee','ekke','ekke','eEEe']};
+function head(g,x,y,{eyes='open',look=0,flat=0}={}){
+ [...(flat?FLAT:EARS),...(flat?FACE_FLAT:FACE)].forEach((r,j)=>{for(let i=0;i<10;i++){put(g,x+i,y+j,r[i]);put(g,x+18-i,y+j,r[i])}});
+ for(const s of[0,1]){const ex=x+(s?11:4),ey=y+9;
+  EYE[eyes].forEach((r,j)=>[...r].forEach((c,i)=>put(g,ex+(s?i:3-i),ey+j,c)));
+  if(eyes==='open')for(const j of[1,2]){put(g,ex+1+look,ey+j,'k');put(g,ex+2+look,ey+j,'k')}
+  if(eyes==='open'||eyes==='wide')put(g,ex+2+(eyes==='open'?look:0),ey+1,'h')}}
+function limb(g,x0,y0,x1,y1,{from=0,far=0,w=3}={}){const n=Math.max(Math.abs(x1-x0),Math.abs(y1-y0)),flat=Math.abs(x1-x0)>Math.abs(y1-y0);
+ for(let j=0;j<=n;j++){const u=j/n;let i=Math.min(8,from+Math.round(u*(8-from)));if(far)i=Math.min(8,i+2);const x=x0+(x1-x0)*u,y=y0+(y1-y0)*u;for(let k=0;k<w;k++)flat?put(g,x,y+k,GRAD[i]):put(g,x+k,y,GRAD[i])}}
+const leg=(g,x,y0,dx,lift,far)=>{limb(g,x,y0,x+dx,G-lift,{far});run(g,x+dx,x+dx+3,G-lift,'k')};
+function tail(g,x,y,pts){let px=x,py=y;const all=pts.reduce((n,[a,b])=>n+Math.max(Math.abs(a),Math.abs(b)),0);let q=0;for(const[dx,dy]of pts){const n=Math.max(Math.abs(dx),Math.abs(dy));for(let k=0;k<n;k++,q++){px+=dx/n;py+=dy/n;const u=q/all,c=u<.12?'m':u<.3?'b':u<.75?'d':'k';for(const[a,b]of[[0,0],[1,0],[0,1],[1,1]])put(g,px+a,py+b,c)}}}
+// side view of the body: a rounded rump, a slight dip in the back, a tucked belly
+function body(g,x,y,len=21,h=10,arch=0){for(let i=0;i<=len;i++){const u=i/len;const top=y+(i<1?4:i<2?2:i<4?1:0)+(arch?-Math.round(arch*Math.sin(u*Math.PI)):(u>.35&&u<.7?1:0));const bot=y+h-(i<1?4:i<2?2:0)-(u>.2&&u<.55?1:0)-(i>len-1?2:0);
+ for(let j=top;j<=bot;j++){const d=j-top,r=bot-j;put(g,x+i,j,i<1?'f':d<2?'f':d<3?'u':d<4?'t':r<2&&i>3?'w':'c')}}}
+const wave=(t,p)=>Math.sin(t*2*Math.PI/p),sway=(t,p)=>Math.round(wave(t,p));
+const blink=(t,p=29)=>t%p===p-1?'shut':'open';
+const pose={
+ walk(g,t){const a=t%8/8*2*Math.PI,b=t%4===2?1:0,f=o=>[Math.round(3*Math.cos(a+o)),Math.max(0,Math.round(-2.4*Math.sin(a+o)))];
+  tail(g,8,20-b,[[-3,-2],[-2,-3],[0,-5],[2+sway(t,8),-3]]);
+  leg(g,13,24,...f(Math.PI),1);leg(g,26,24,...f(0),1);body(g,8,18-b);leg(g,9,24-b,...f(0));leg(g,22,24-b,...f(Math.PI));
+  head(g,21,6-b,{look:1,eyes:blink(t,33)})},
+ stand(g,t){tail(g,8,20,[[-3,-2],[-2,-3],[0,-5],[1+sway(t,10),-3]]);leg(g,13,24,0,0,1);leg(g,26,24,0,0,1);body(g,8,18);leg(g,9,24,0,0);leg(g,22,24,0,0);head(g,21,6,{look:sway(t,24),eyes:blink(t)})},
+ crouch(g,t){const w=t%2;tail(g,7,23,[[-3,-3],[-1,-4],[w?2:-2,-3]]);leg(g,12,29,0,0,1);body(g,7+w,21,20,12);leg(g,8+w,28,0,0);head(g,20,19,{look:1,eyes:'wide'});limb(g,33,G-1,41,G-1,{from:4,w:2})},
+ leap(g){tail(g,8,20,[[-4,-1],[-3,0],[-2,2]]);limb(g,12,24,4,30,{far:1});limb(g,28,22,38,24,{far:1});body(g,8,17,22,9);limb(g,11,23,2,27);limb(g,27,24,37,28);head(g,20,5,{look:1,eyes:'wide'})},
+ sit(g,t,o={}){const x=13;tail(g,x+15,G-2,[[4,0],[3,-2],[1,-4],[sway(t,14),-2]]);
+  for(let j=0;j<17;j++){const y=G-16+j,a=Math.max(0,5-Math.round(j*.5)),x0=x+a,x1=x+18-a;run(g,x0,x1,y,'c');for(const[q,c]of[[0,'f'],[1,j>3?'f':'u'],[2,'u'],[3,'t']]){put(g,x0+q,y,c);put(g,x1-q,y,c)}if(j>1&&j<12)run(g,x+7,x+11,y,'w')}
+  for(const s of[0,1]){run(g,x+(s?13:0),x+(s?18:5),G,'k');run(g,x+(s?14:1),x+(s?17:4),G-1,'d')}
+  limb(g,x+5,G-10,x+5,G);run(g,x+4,x+7,G,'k');if(!o.paw){limb(g,x+11,G-10,x+11,G);run(g,x+11,x+14,G,'k')}
+  head(g,x,G-29+(o.hy||0),{look:o.look??Math.round(wave(t,40)*.8),eyes:o.eyes||blink(t),flat:o.flat});
+  if(o.paw){const u=t%6<3?0:1;limb(g,x+14,G-11,x+20+u,G-18-u);for(let i=0;i<4;i++)run(g,x+19+u,x+22+u,G-21-u+i,i?'k':'d');put(g,x+20+u,G-19-u,'R');put(g,x+21+u,G-19-u,'R')}},
+ loaf(g,t){const x=10,a=[7,5,4,3,2,1,1,0,0,0,0,0,1];tail(g,x+20,G-9,[[5,1]]);for(let j=0;j<13;j++){const y=G-12+j;for(let i=a[j];i<=24-a[j];i++)put(g,x+i,y,i===a[j]||j<2?'f':j<3||i<a[j]+2?'u':j<4?'t':j>9?'w':'c')}
+  for(let i=0;i<17;i++){const c=i<2?'b':i>13?'k':'d';put(g,x+1+i,G-1,c);put(g,x+1+i,G,c)}head(g,x+9,G-20,{eyes:t%40<30?'happy':'open'});run(g,x+20,x+26,G-1,'d');run(g,x+20,x+28,G,'k')},
+ sleep(g){const x=8;tail(g,x+1,G-1,[[-7,0],[-1,-2]]);head(g,x+17,G-16,{eyes:'shut'});const a=[8,6,4,3,2,2,1,1,1,0,0,0,0,0,0],e=[6,4,3,2,1,1,0,0,0,0,0,0,0,1,1];
+  for(let j=0;j<15;j++)for(let i=a[j];i<=22-e[j];i++){const k=(i+Math.round(j*.5))%7;put(g,x+i,G-14+j,k<2?'x':j===0||i===a[j]?'S':k===6?'S':'s')}
+  run(g,x+20,x+25,G-1,'d');run(g,x+20,x+27,G,'k')},
+ ask(g,t){pose.sit(g,t,{paw:1,look:0})},
+ hungry(g,t){const d=t%30<20;pose.sit(g,t,{eyes:d?'low':'open',hy:d?1:0,look:d?0:-1})},
+ happy(g,t){pose.sit(g,t,{eyes:'happy'})},
+ upset(g){tail(g,8,G-4,[[-3,2],[-4,1]]);body(g,7,23,22,11,2);leg(g,9,29,0,0);head(g,20,18,{flat:1,eyes:'mad'});run(g,24,30,G-1,'d');run(g,24,31,G,'k')},
+ boop(g,t){pose.sit(g,t,{eyes:'happy',hy:1})}
+};
+const EXTRA={heart:['.pp.pp.','ppRpppp','ppppppp','.ppppp.','..ppp..','...p...'],q:['.yyy.','yy.yy','...yy','..yy.','.....','..yy.'],bowl:['AAAAAAAAAAAA','xxxxxxxxxxxx','.BBBBBBBBBB.','.BBhBBhBBBB.','..BBBBBBBB..'],z:['www','..w','.w.','www'],bang:['rr','rr','rr','..','rr']};
+const frame=(name,t=0)=>{const g=make();pose[name](g,t);return g};
+// pale fur gets a fawn edge by day, dark fur gets a lighter edge by night
+function outline(g,day,night){const o=[];for(let y=0;y<=G;y++)for(let x=0;x<W;x++)if(g[y][x]==='.'){let l=0,d=0;for(const[a,b]of[[1,0],[-1,0],[0,1],[0,-1]]){const c=g[y+b]?.[x+a];if(c&&c!=='.'&&!'xsS'.includes(c))light.includes(c)?l=1:d=1}if(l&&day)o.push([x,y,day]);else if(d&&night)o.push([x,y,night])}return o}
+function paint(ctx,g,ox,oy,{flip=0,day='',night=''}={}){const dot=(x,y,c)=>{ctx.fillStyle=c;ctx.fillRect(ox+(flip?W-1-x:x),oy+y,1,1)};for(const[x,y,c]of outline(g,day,night))dot(x,y,c);g.forEach((r,y)=>r.forEach((c,x)=>P[c]&&dot(x,y,P[c])))}
+const extra=(ctx,n,x,y,ink)=>EXTRA[n].forEach((r,j)=>[...r].forEach((c,i)=>{if(P[c]){ctx.fillStyle=ink||P[c];ctx.fillRect(x+i,y+j,1,1)}}));
+function act(ctx,k,t,x,y,rim){const at=(n,dy=0,flip=0)=>paint(ctx,frame(n,t),x,y+dy,{...rim,flip}),ex=(n,dx,dy,ink)=>extra(ctx,n,x+dx,y+dy,ink);
+ if(k==='ask'){at('ask');ex('q',39,3-(t%12<6?0:1))}
+ else if(k==='bowl'){at('hungry',0,1);ex('bowl',36,G-4)}
+ else if(k==='hop')at('happy',-Math.round(Math.abs(Math.sin(t*Math.PI/8))*6));
+ else if(k==='upset'){at('upset');ex('bang',42,11)}
+ else if(k==='sleep'){at('sleep');ex('z',42,11,rim.ink);ex('z',46,5,rim.ink)}
+ else if(k==='boop'){at('boop');if(t%30<16)ex('heart',34,8-Math.floor(t%30/2))}
+ else if(k==='hunt'){const n=t%30;if(n<16){at('crouch');laser(ctx,x+47+(n%4<2?0:1),y+G-1)}else if(n<22){at('leap',-Math.round(Math.sin((n-15)/7*Math.PI)*5));laser(ctx,x+47,y+G-1)}else at('stand')}
+ else at(k)}
+const laser=(ctx,x,y)=>{ctx.fillStyle=P.r+'55';ctx.fillRect(x-1,y,4,2);ctx.fillRect(x,y-1,2,4);ctx.fillStyle=P.r;ctx.fillRect(x,y,2,2)};
+return{W,H,G,frame,paint,act,laser}})();
+const step=(t,a,d)=>`<div class="st">${t}${a?` <em>+${a}</em>`:''}${d?` <del>−${d}</del>`:''}</div>`;
+const lane=(who,meta,body)=>`<div class="lane" style="--c:var(--${who.toLowerCase()})"><div class="who"><i>${who}</i><span>${meta}</span></div>${body}</div>`;
+const chips=(n,b)=>`<div class="chips"><span>@ ${n}</span><span>Ask first</span><span>Standard</span><span class="send">${b}</span></div>`;
+const claudeWork=step('Read 6 files, searched 4 times')+step('Edited src/sync/queue.ts',48,6)+step('Edited src/db.ts',12,3);
+const before='<div class="me">What happens to a recipe saved with no signal?</div><div>It’s lost. <code>save()</code> calls the server straight away and drops the recipe if that fails. Nothing tells the person.</div>';
+// First launch: what each provider's row says in each state. Everything here is pretend; nothing is installed or signed in.
+const PV={claude:{n:'Claude',c:'claude',ready:'Claude Code is here and signed in. Max plan.'},
+codex:{n:'Codex',c:'codex',out:'Installed. Use the ChatGPT plan you already have.',wait:'Finish on OpenAI’s page in your browser. This row updates by itself.',ready:'Signed in with ChatGPT. Plus plan.'},
+agy:{n:'Antigravity',c:'dim',none:'Not on this Mac yet.',out:'Installed. Use your Google account.',ask:'This runs Google’s own installer:<br><code>curl -fsSL https://antigravity.google/cli/install.sh | bash</code>',inst:'Installing. Sign-in comes next.',wait:'Finish on Google’s page in your browser. This row updates by itself.',ready:'Installed and signed in with Google.'}};
+const ACT={out:[['wait','Sign in',1]],none:[['ask','Install']],ask:[['inst','Run it',1],['none','Not now']],wait:[['out','Cancel']],inst:[['none','Cancel']]};
+let pv={},ptimer={};
+const row=k=>{const v=PV[k],st=pv[k];return `<i>${v.n}</i><div>${st==='ready'?'<span class="yes">Ready</span>':''}<small>${v[st]}</small></div><div class="btns">${(ACT[st]||[]).map(([to,t,go])=>`<button class="b${go?' go':''}" data-p="${k}" data-to="${to}">${t}</button>`).join('')}</div>`};
+const go=(k,to)=>{clearTimeout(ptimer[k]);pv[k]=to;const e=document.querySelector(`[data-row=${k}]`);if(!e)return;const had=e.contains(document.activeElement);e.innerHTML=row(k);if(had)(e.querySelector('button')||e).focus();
+const next={wait:'ready',inst:'wait'}[to];if(next)ptimer[k]=setTimeout(()=>go(k,next),2200);
+if(to==='ready'){if(k==='codex')plans([100,100]);C.mood='done';C.st='';C.still=false;calm.matches?pose():play()}};
+const fresh=()=>{Object.values(ptimer).forEach(clearTimeout);pv={claude:'ready',codex:'out',agy:'none'};return `<div class="hello"><h3>Here’s who’s on this Mac</h3><p>Ringo uses the plans you already pay for. Each provider signs you in on its own page, and Ringo never sees a password or key.</p></div><div class="prov" aria-live="polite">${Object.keys(PV).map(k=>`<div class="pv" data-row="${k}" tabindex="-1" style="--c:var(--${PV[k].c})">${row(k)}</div>`).join('')}<div class="pv" style="--c:var(--dim)"><i>Others</i><div><small>Grok, a local model, or any agent you start with a command.</small></div><div class="btns"><span class="b">Add</span></div></div></div>`};
+const M={
+first:{dot:'',say:'nice to meet you',plan:[100,null],talk:fresh,box:`<div class="ph">Ask Claude something, or open a folder</div>${chips('Claude','Send')}`},
+work:{dot:'run',say:'chasing a laser pointer',plan:[62,81],talk:before+`<div class="me"><b>@Claude</b> add offline sync for saved recipes. <b>@Codex</b> write the tests while Claude works.</div><div class="lanes">${lane('Claude','1m 12s',claudeWork+'<div>Saved recipes now go into a queue on the phone first. When it’s back online, the queue <i class="caret"></i></div>')}${lane('Codex','48s',step('Read 3 files')+step('Created tests/sync.test.ts',64)+step('Running npm test')+'<div>Two of the five tests cover a recipe saved offline and sent later. <i class="caret"></i></div>')}</div>`,box:`<div class="ph">Add to what Claude is doing</div>${chips('Claude','Stop')}`},
+ask:{dot:'ask',say:'needs your answer',plan:[58,81],talk:before+`<div class="me"><b>@Claude</b> add offline sync for saved recipes.</div>${lane('Claude','waiting for you',step('Read 6 files, searched 4 times')+'<div>The queue needs somewhere to live on the phone. A small, well-used package handles that, so I’d like to add it instead of writing my own storage.</div>')}`,box:`<div class="t">Claude wants to run a command</div><div class="ph" style="margin-top:6px"><code>npm install idb</code><br>It uses the network and adds a package to this project.</div><div class="btns" style="margin-top:12px"><span class="b go">Yes, this once<kbd>1</kbd></span><span class="b">Yes, this session<kbd>2</kbd></span><span class="b">No<kbd>3</kbd></span></div>`},
+limit:{dot:'ask',say:'Claude is out until 3:40',plan:[0,81],talk:`<div class="me"><b>@Claude</b> add offline sync for saved recipes.</div>${lane('Claude','stopped at its limit',claudeWork+'<div>The queue is finished. Next is sending it when the phone reconnects.</div>')}${lane('Codex','ready','<div>Codex has 81% of its five-hour limit left. It would get your messages, Claude’s steps and the changed files, and start with the reconnect.</div><div class="btns"><span class="b go">Hand to Codex</span><span class="b">Wait for Claude</span></div>')}`,box:`<div class="ph">Message Codex</div>${chips('Codex','Send')}`},
+done:{dot:'ok',say:'checked and done',plan:[54,76],talk:`<div class="me"><b>@Claude</b> add offline sync for saved recipes. <b>@Codex</b> write the tests while Claude works.</div>${lane('Claude','3m 05s','<div>Offline sync is in. A saved recipe waits on the phone and goes out when it reconnects, in the order you saved them.</div>'+step('Changed 3 files',124,9))}<div class="tagrow"><div class="tag">Done</div><ul><li><b>5 of 5 tests passed</b></li><li>Lint passed</li><li>Codex reviewed it: no defects</li><li class="st">41k tokens for the review</li></ul></div><div class="btns"><span class="b go">Commit</span><span class="b">Open receipt</span><span class="b">Undo turn</span></div>`,box:`<div class="ph">What’s next?</div>${chips('Claude','Send')}`},
+idle:{dot:'',say:'asleep',plan:[100,92],talk:before+`<div class="me"><b>@Claude</b> add offline sync for saved recipes.</div>${lane('Claude','yesterday','<div>Offline sync is in. A saved recipe waits on the phone and goes out when it reconnects, in the order you saved them.</div>'+step('Changed 3 files',124,9)+step('Committed to main'))}`,box:`<div class="ph">Message Claude</div>${chips('Claude','Send')}`}};
+// Ringo on the message box: one low-resolution strip, two screen pixels per art pixel
+const calm=matchMedia('(prefers-reduced-motion:reduce)'),strip=$('strip'),sx=strip.getContext('2d'),SH=54;
+const rim=c=>{const s=getComputedStyle(c);return{day:s.color,night:s.borderTopColor,ink:s.caretColor}};
+const C={x:-1,dir:1,mood:'work',st:'sit',t:0,n:20,dot:null,hops:0,boop:0,still:false,seen:true};
+const pick=(a,b)=>Math.round(a+Math.random()*(b-a)),hi=()=>strip.width-Ringo.W-6,lo=()=>Math.min(hi(),Math.ceil(($('say').offsetWidth)/2)-2);
+const to=(st,n)=>{C.st=st;C.t=0;C.n=n};
+const newDot=()=>{const a=lo()+6,b=hi()+Ringo.W-4,c=C.x+Ringo.W/2;let x=pick(a,b);if(Math.abs(x-c)<30)x=c-a>b-c?a:b;C.dot=x};
+const show=(k,t,dy=0,flip=C.dir<0?1:0)=>{sx.clearRect(0,0,strip.width,SH);const m=rim(strip),x=Math.round(C.x),y=SH-Ringo.H;if(['walk','stand','crouch','leap','sit','loaf'].includes(k))Ringo.paint(sx,Ringo.frame(k,t),x,y+dy,{...m,flip});else Ringo.act(sx,k,t,x,y,m);
+if(C.dot!==null&&C.mood==='work')Ringo.laser(sx,Math.round(C.dot),SH-3);$('boop').style.transform=`translateX(${x*2+18}px)`};
+const walkTo=x=>{const d=x-C.x;if(Math.abs(d)<2){C.x=x;return true}C.dir=Math.sign(d);C.x+=C.dir*1.5;show('walk',C.t);return false};
+const SETTLE={first:['sit',1],ask:['ask',36],limit:['bowl',50],idle:['sleep',1]};
+function tick(){C.t++;
+if(C.boop){C.boop--;show('boop',16-C.boop);return}
+if(C.mood!=='work'){C.dot=null;C.dir=1;if(C.st!=='rest')to('rest',0);
+ if(C.mood==='done'){C.t<24?show('hop',C.t):show('loaf',1);if(C.t>=24)rest();return}
+ const[k,n]=SETTLE[C.mood];show(k,C.t%28);if(C.t>=n){show(k,k==='bowl'?21:1);rest()}return}
+if(C.st==='sit'){show(C.n>50?'loaf':'sit',C.t);if(C.t>C.n){C.hops=pick(2,3);newDot();to('chase',0)}return}
+if(C.st==='chase'){const c=C.x+Ringo.W/2,d=C.dot-c;C.dir=Math.sign(d)||1;const goal=Math.max(lo(),Math.min(hi(),C.x+d-C.dir*30));if(C.t<4){show('stand',C.t);return}if(Math.abs(d)<=32||walkTo(goal))to('crouch',9);return}
+if(C.st==='crouch'){if(C.t%3===0)C.dot+=C.t%2?1:-1;show('crouch',C.t);if(C.t>=C.n)to('leap',6);return}
+if(C.st==='leap'){C.x=Math.max(lo(),Math.min(hi(),C.x+C.dir*3));show('leap',C.t,-Math.round(Math.sin(C.t/7*Math.PI)*7));if(C.t>=C.n){if(--C.hops>0){newDot();to('chase',0)}else{C.dot=null;to('sit',pick(25,75))}}}}
+let timer=0;const play=()=>{const on=C.seen&&!C.still&&!document.hidden&&!calm.matches;if(on&&!timer)timer=setInterval(tick,100);if(!on&&timer){clearInterval(timer);timer=0}};
+const rest=()=>{C.still=true;play()};
+const pose=()=>{C.x=hi();C.dir=1;C.dot=null;const k={first:'sit',work:'sit',ask:'ask',limit:'bowl',done:'loaf',idle:'sleep'}[C.mood];show(k,1)};
+function enter(k){C.mood=k;C.still=false;C.boop=0;C.dot=null;to('sit',14);if(C.x<0)C.x=hi()-30;C.x=Math.max(lo(),Math.min(hi(),C.x));calm.matches?pose():tick();play()}
+$('boop').onclick=()=>{C.boop=16;if(calm.matches){show('boop',4);C.boop=0;return}if(C.still){C.still=false;to('again',0)}play()};
+new ResizeObserver(()=>{const w=Math.max(60,Math.floor((strip.parentNode.clientWidth-16)/2));if(w===strip.width)return;strip.width=w;strip.height=SH;strip.style.width=w*2+'px';C.x=Math.max(lo(),Math.min(hi(),C.x<0?hi()-30:C.x));C.still||calm.matches?settle():show('sit',1)}).observe(strip.parentNode);
+const settle=()=>{if(C.mood==='work')return pose();C.dir=1;show({first:'sit',ask:'ask',limit:'bowl',done:'loaf',idle:'sleep'}[C.mood],C.mood==='limit'?21:1)};
+const press=(g,v)=>$(g).querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.v===v));
+const plans=p=>$('plans').innerHTML=[['Claude','claude'],['Codex','codex']].map(([n,c],i)=>p[i]===null?'':`<div><b>${n}</b><span>${p[i]}% left</span><div class="bar"><i style="width:${p[i]}%;background:var(--${c})"></i></div></div>`).join('');
+$('talk').addEventListener('click',e=>{const b=e.target.closest('[data-p]');if(b)go(b.dataset.p,b.dataset.to)});
+const moment=k=>{const m=M[k],f=k==='first';$('win').classList.toggle('first',f);$('ttl').textContent=f?'Welcome to Ringo':'Offline sync for recipes';$('branch').textContent=f?'':'main';$('sdot').className='dot '+m.dot;$('talk').innerHTML=f?m.talk():m.talk;$('box').innerHTML=m.box;$('say').textContent=m.say;$('other').className=(k==='idle'?'r w1':'r w2')+' had';$('other').firstChild.className=k==='idle'?'dot':'dot run';enter(k);
+plans(m.plan);press('moments',k)};
+$('diff').innerHTML=[[' ','export async function save(r) {'],['d','  await api.put(r.id, r)'],['a','  await db.queue.add(r)'],['a','  if (navigator.onLine) flush()'],[' ','}'],[' ',''],['a','export async function flush() {'],['a','  const all = await db.queue.all()'],['a','  for (const r of all) {'],['a','    await api.put(r.id, r)'],['a','    await db.queue.remove(r.id)'],['a','  }'],['a','}']].map(([k,t])=>`<div class="${k.trim()}">${k==='a'?'+':k==='d'?'−':' '} ${t.replace(/</g,'&lt;')}</div>`).join('');
+const bars=(i,d)=>$(i).innerHTML=d.map(([n,v])=>`<div class="${n==='Ringo, goal'?'us':''}"><span>${n}</span><span>${n==='Ringo, goal'?'under ':''}${v.toLocaleString('en-US')}</span><u style="width:${v/d[0][1]*100}%"></u></div>`).join('');
+bars('mem',[['T3 Code',1062],['ChatGPT with Codex',1034],['Claude',693],['Ringo, goal',150]]);
+bars('disk',[['ChatGPT with Codex',1580],['Claude',685],['T3 Code',598],['Ringo, goal',40]]);
+let at=0;$('fall').innerHTML=[['Your key press',.5],['Agent updates',1],['Layout and drawing',2.5],['Graphics chip',3],['Spare',1.3]].map(([n,v])=>{const h=`<div><span>${n}</span><span><u style="margin-left:${at/8.3*100}%;width:${v/8.3*100}%"></u></span><span>${v.toFixed(1)} ms</span></div>`;at+=v;return h}).join('');
+const hex={siamese:{light:['3d2d26','fffaf2','33251e','1f62a8'],dark:['15100d','2b211c','f6ecdf','7cc0ff']},pink:{light:['ff9cc8','fff6fa','4a1c33','b5165b'],dark:['1e0915','38162b','ffe9f1','ff9ac7']}};
+$('coats').innerHTML=[['siamese','dark','Siamese night'],['siamese','light','Siamese day'],['pink','dark','Pink night'],['pink','light','Pink day']].map(([s,m,n])=>`<div class="mini" data-skin="${s}" style="color-scheme:${m}"><div class="m"><div class="s"><i></i><i></i><i></i><i></i></div><div class="c"><div class="me">Make it <b>pretty</b></div><div class="lane" style="--c:var(--claude)"><div class="who"><i>Claude</i></div></div><div class="lane" style="--c:var(--codex)"><div class="who"><i>Codex</i></div></div><div class="box"><span class="ph">Message</span><span class="b go">Send</span></div></div></div><h3>${n}</h3><div class="sw">${['Edge','Middle','Ink','Accent'].map((l,i)=>`<div><i style="background:#${hex[s][m][i]}"></i>${l}<br><small>${hex[s][m][i]}</small></div>`).join('')}</div></div>`).join('');
+const ACTS=[['walk','Strolling','Agents are working. She wanders along the box.'],['hunt','Hunting','Still working. She stalks a laser dot, then pounces.'],['ask','Asking','An agent needs your answer. Paw up until you give one.'],['bowl','Empty bowl','A plan has run out. She waits beside it.'],['done','Pleased','Checks passed. Three hops, then she loafs.'],['upset','Ears flat','Something failed. The reason is in the thread.'],['sleep','Asleep','Nothing is running. Under her blanket, one still picture.'],['boop','Booped','You clicked her. That’s all it does.']];
+$('cats').innerHTML=ACTS.map(([k,t,p])=>`<div><canvas width="56" height="46" role="img" aria-label="Ringo, ${t.toLowerCase()}"></canvas><h3>${t}</h3><p>${p}</p></div>`).join('');
+const cells=[...$('cats').querySelectorAll('canvas')];let ct=1,ctimer=0,cseen=false;
+const cells1=()=>cells.forEach((c,i)=>{const x=c.getContext('2d'),k=ACTS[i][0];x.clearRect(0,0,56,46);Ringo.act(x,k==='done'?(ct%80<24?'hop':'loaf'):k,k==='done'&&ct%80>=24?ct%80:ct,2,8,rim(c))});
+const cplay=()=>{const on=cseen&&!document.hidden&&!calm.matches;if(on&&!ctimer)ctimer=setInterval(()=>{ct++;cells1()},100);if(!on&&ctimer){clearInterval(ctimer);ctimer=0}};
+new IntersectionObserver(e=>{cseen=e.at(-1).isIntersecting;cplay()}).observe($('cats'));new IntersectionObserver(e=>{C.seen=e.at(-1).isIntersecting;play()}).observe(strip);
+const repaint=()=>{cells1();if(C.still||calm.matches)settle()};
+document.addEventListener('visibilitychange',()=>{play();cplay()});calm.addEventListener('change',()=>{play();cplay();repaint()});
+const save=(k,v)=>{try{localStorage.setItem(k,v)}catch{}},load=k=>{try{return localStorage.getItem(k)}catch{return null}};
+const skin=v=>{R.dataset.skin=v;press('skins',v);repaint()};
+let mode=load('ringo-mode');const dark=matchMedia('(prefers-color-scheme:dark)');
+const paint=()=>{R.style.colorScheme=mode||'';press('modes',mode||R.dataset.theme||(dark.matches?'dark':'light'));repaint()};
+$('skins').onclick=e=>{const v=e.target.dataset.v;if(v){skin(v);save('ringo-skin',v)}};
+$('modes').onclick=e=>{const v=e.target.dataset.v;if(v){mode=v;save('ringo-mode',v);paint()}};
+$('moments').onclick=e=>{const v=e.target.dataset.v;if(v)moment(v)};
+dark.addEventListener('change',paint);const themeWatch=new MutationObserver(paint);themeWatch.observe(R,{attributes:true,attributeFilter:['data-theme']});
+skin(load('ringo-skin')==='pink'?'pink':'siamese');paint();moment('work');
+}
+</script>
+</body></html>

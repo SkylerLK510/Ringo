@@ -73,7 +73,7 @@ When adding visual craft to the GUI, weigh these specific tradeoffs before shipp
 | Smooth transitions & micro-interactions | Continuous `requestAnimationFrame` loops or always-running spring physics ticks | Event-driven CSS/native transitions that run strictly during interaction and settle to 0 FPS once complete |
 | Live previews / embedded views | Rendering hidden tabs, collapsed panels, or occluded windows in the background | Pause rendering on `visibilitychange`, panel collapse, and OS occlusion events (`NSWindowDidChangeOcclusionStateNotification` on macOS) |
 | Live session state in UI | Renderer-side `setInterval` polling over IPC | Event-driven push from the Rust core; zero renderer timers when idle |
-| Native vs. web shell overhead | Unbounded Chromium/Electron helper processes per panel | Prefer a lightweight native or Tauri/WKWebView shell sharing one Rust backend; if using WebView, enforce single-window compositing budgets above |
+| Native vs. web shell overhead | Unbounded Chromium/Electron helper processes per panel | Native gpui window with the Rust engine in the same process ([desktop app](DESKTOP-APP.md)); no web view |
 
 ### Verification Gate for GUI PRs
 
