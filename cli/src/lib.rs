@@ -5007,25 +5007,32 @@ impl Session {
             self.jobs[id - 1].unchanged = true;
         }
         if let Some(from) = self.jobs[id - 1].continued_from {
+            let mut holder = id;
             if self.jobs[id - 1].status != Status::Done {
-                // a failed follow-up gives the copy back, so /apply and /commit still reach the finished work
-                let wt = self.jobs[id - 1].worktree.take();
-                let base = self.jobs[id - 1].base.clone();
-                self.jobs[from - 1].worktree = wt;
-                self.jobs[from - 1].base = base.or(self.jobs[from - 1].base.clone());
-                self.jobs[from - 1].continued_by = None;
-                for note in &mut self.jobs[id - 1].notes {
-                    note.sent = false;
+                // A failed follow-up gives the copy back, so /apply and /commit still reach the finished work. What it
+                // edited before it failed is in there too, and the conversation's total has grown.
+                holder = from;
+                let ended = &mut self.jobs[id - 1];
+                let (wt, so_far, touched) = (ended.worktree.take(), ended.so_far, ended.touched.clone());
+                let (pushed_remote, pr, notes) = (ended.pushed_remote.clone(), ended.pr.clone(), ended.notes.clone());
+                let job = &mut self.jobs[from - 1];
+                job.worktree = wt;
+                job.continued_by = None;
+                job.so_far = so_far;
+                job.touched.extend(touched);
+                job.pushed_remote = pushed_remote.or(job.pushed_remote.take());
+                job.pr = pr.or(job.pr.take());
+                // its own notes were not answered and stay unsent; those written while the follow-up ran come after
+                job.notes.extend(notes.into_iter().skip(job.notes.len()));
+                if let Err(e) = copy_patch::save_notes(&job.dir, &job.notes) {
+                    let dir = job.dir.display().to_string();
+                    self.record_diagnostic("notes", format!("could not save {dir}: {e}"));
                 }
-            } else {
-                let changed = self.jobs[id - 1].changed.clone();
-                let applied = &mut self.jobs[id - 1].applied;
-                for path in changed {
-                    applied.files.remove(&path);
-                    applied.file_hashes.remove(&path);
-                    applied.hunks.remove(&path);
-                }
-                applied.applied_all = false;
+            }
+            // never "all applied" or "unchanged" on the word of the turn before: each file's hash says what is left
+            self.jobs[holder - 1].applied.reopen_for_followup();
+            if holder == from && self.jobs[from - 1].unchanged {
+                self.jobs[from - 1].unchanged = self.diff(from).is_ok_and(|patch| patch.is_empty());
             }
         }
         // A turn in the owner's folder, stopped or not: what it changed there, for its last line and /undo.
@@ -5846,8 +5853,9 @@ impl Session {
                                 // more than once: a line the owner sent while it worked ends in a result of its own. A
                                 // helper that is asked more goes on with a conversation that has a total already
                                 Kind::Agent { agent, write }
-                                    if (so_far || write || job.helper.is_some())
-                                        && matches!(agent.spec().adapter, Adapter::Codex | Adapter::Agy) =>
+                                    if so_far
+                                        || (write || job.helper.is_some())
+                                            && matches!(agent.spec().adapter, Adapter::Codex | Adapter::Agy) =>
                                 {
                                     let before = job.so_far;
                                     if t.total() >= before.total() {

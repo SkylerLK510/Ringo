@@ -461,23 +461,13 @@ pub fn prepare_commit_plan(
 /// and creates `refs/heads/ringo/NAME` atomically with `git update-ref`.
 pub fn execute_commit_plan(repo: &Path, plan: &CommitPlan) -> Result<String, String> {
     let repo_s = repo.to_string_lossy().into_owned();
-    let out = run_external(
-        "git",
-        &[
-            "-C",
-            &repo_s,
-            "commit-tree",
-            &plan.commit_tree,
-            "-p",
-            &plan.head_then,
-            "-m",
-            &plan.message,
-        ],
-        repo,
-        DEFAULT_TIMEOUT,
-        false,
-    )
-    .map_err(|e| format!("git commit-tree: {e}"))?;
+    let mut args = vec!["-C", &repo_s, "commit-tree"];
+    // unlike `git commit`, `commit-tree` does not look at this setting itself
+    if git(repo, &["config", "--type=bool", "--get", "commit.gpgSign"]).is_ok_and(|v| v.trim() == "true") {
+        args.push("-S");
+    }
+    args.extend([&plan.commit_tree, "-p", &plan.head_then, "-m", &plan.message]);
+    let out = run_external("git", &args, repo, DEFAULT_TIMEOUT, false).map_err(|e| format!("git commit-tree: {e}"))?;
     if out.code != Some(0) {
         return Err(format!(
             "git commit-tree failed: {}",
@@ -989,7 +979,12 @@ pub fn fetch_failed_runs(repo: &Path, head: &str) -> Result<Vec<FailedRun>, Stri
     let val = parse_json_strict(&out.stdout, out.stdout_truncated, "gh run list")?;
     let arr = val.as_array().ok_or("gh run list JSON must be an array")?;
     let mut failed = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for item in arr {
+        // newest first: a workflow that ran again since has its older failure behind it
+        if !seen.insert(item["name"].as_str().unwrap_or("").to_string()) {
+            continue;
+        }
         let conclusion = item["conclusion"].as_str().unwrap_or("");
         if matches!(
             conclusion,

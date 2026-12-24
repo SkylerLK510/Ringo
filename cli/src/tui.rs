@@ -3615,10 +3615,13 @@ impl App {
                             continue;
                         };
                         match self.s.launch_copy_followup(job_id, agent, &prompt) {
-                            Ok(new_id) => self.say(format!(
-                                "  sent failed logs/comments from #{job_id} to {} in the same copy as #{new_id}",
-                                agent.name()
-                            )),
+                            Ok(new_id) => {
+                                self.keep();
+                                self.say(format!(
+                                    "  sent failed logs/comments from #{job_id} to {} in the same copy as #{new_id}",
+                                    agent.name()
+                                ));
+                            }
                             Err(e) => self.say(format!("  /pr #{job_id} fix: {e}")),
                         }
                     }

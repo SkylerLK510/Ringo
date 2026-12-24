@@ -455,6 +455,18 @@ fn dirty_start_commit_excludes_uncommitted_work_skips_hooks_and_keeps_owner_stat
     // Existing branch refused.
     assert!(s.prepare_commit(id, Some("clean-feat")).is_err());
 
+    // The owner's signing setting is followed: a commit that cannot be signed is not made unsigned.
+    let gpg = root.join("no-gpg");
+    fs::write(&gpg, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&gpg, fs::Permissions::from_mode(0o755)).unwrap();
+    git_cmd(&repo, &["config", "gpg.program", &gpg.to_string_lossy()]);
+    git_cmd(&repo, &["config", "commit.gpgSign", "true"]);
+    let signed = s.prepare_commit(id, Some("signed")).unwrap();
+    let refused = s.execute_commit(&signed).unwrap_err();
+    assert!(refused.contains("sign"), "{refused}");
+    assert!(s.prepare_commit(id, Some("signed")).is_ok(), "no branch was made");
+    git_cmd(&repo, &["config", "--unset", "commit.gpgSign"]);
+
     // Restart preserves branch/commit!
     let kept = s.keep(None).unwrap();
     let mut s2 = Session::with_state(&repo, &root.join("state2")).unwrap();
@@ -600,7 +612,7 @@ case "$1 $2" in
     exit 8
     ;;
   "run list")
-    echo '[{"databaseId":99,"name":"CI","status":"completed","conclusion":"failure"}]'
+    echo '[{"databaseId":99,"name":"CI","status":"completed","conclusion":"failure"},{"databaseId":98,"name":"CI","status":"completed","conclusion":"failure"},{"databaseId":97,"name":"Lint","status":"completed","conclusion":"success"},{"databaseId":96,"name":"Lint","status":"completed","conclusion":"failure"}]'
     exit 0
     ;;
   "run view")
@@ -647,7 +659,8 @@ exit 1
     assert_eq!(status.checks[1].bucket, CheckBucket::Other("custom_bucket".into()));
 
     let (runs, logs) = fetch_failed_logs(&repo, "ringo/feat").unwrap();
-    assert_eq!(runs.len(), 1);
+    let ids: Vec<u64> = runs.iter().map(|r| r.database_id).collect();
+    assert_eq!(ids, [99], "only the newest run of each workflow counts");
     assert!(logs.contains("boom failure line"));
 
     let comments = fetch_review_comments(&repo, 7).unwrap();
@@ -881,4 +894,69 @@ fn review_regressions_followup_applied_hash_symlink_image_and_notes() {
     recovered.go_on(&kept);
     assert_eq!(recovered.restored_copies, vec![1]);
     assert_eq!(recovered.job(1).unwrap().status, Status::Cancelled);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_followup_gives_the_copy_back_with_what_it_edited_still_unapplied() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = temp_dir("failed-followup");
+    let repo = root.join("repo");
+    init_repo(&repo);
+    let mut s = Session::with_state(&repo, &root.join("state")).unwrap();
+    let (id, wt, _) = make_copy_job(&mut s, &repo, "first task");
+    s.jobs[id - 1].unchanged = false;
+    fs::write(wt.join("target.txt"), "v1\n").unwrap();
+    s.apply(id).unwrap();
+    assert!(s.job(id).unwrap().is_fully_applied());
+    s.add_note(id, "target.txt", 1, "make it v2").unwrap();
+
+    // The agent edits the copy, then dies before it finishes.
+    let agent = Agent::from_name("codex").unwrap();
+    let dying = root.join("dying-codex.sh");
+    fs::write(
+        &dying,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{"userAgent":"codex-cli/0.167.0"}}' ;;
+    *'"method":"thread/'*) printf '%s\n' '{"id":2,"result":{"thread":{"id":"thread-copy-1"}}}' ;;
+    *'"method":"turn/start"'*) echo v2 > "$DYING_COPY/target.txt"; exit 1 ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&dying, fs::Permissions::from_mode(0o755)).unwrap();
+    unsafe { std::env::set_var("DYING_COPY", &wt) };
+    s.programs.insert(agent, dying);
+    let next = s.send_notes(id).unwrap();
+    s.add_note(next, "target.txt", 1, "written meanwhile").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while s.job(next).unwrap().running() {
+        assert!(std::time::Instant::now() < deadline);
+        let _ = s.pump();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(s.job(next).unwrap().status, Status::Failed(_)));
+    assert_eq!(fs::read_to_string(wt.join("target.txt")).unwrap(), "v2\n");
+
+    assert!(s.job(next).unwrap().worktree.is_none());
+    assert_eq!(s.job(id).unwrap().worktree.as_deref(), Some(wt.as_path()));
+    let notes: Vec<(String, bool)> = s
+        .list_notes(id)
+        .unwrap()
+        .into_iter()
+        .map(|n| (n.text, n.sent))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            ("make it v2".to_string(), false),
+            ("written meanwhile".to_string(), false)
+        ]
+    );
+    assert!(s.waiting_copies().iter().any(|(n, _)| *n == id));
+    assert!(s.drop_worktree(id).is_err(), "the edit it left was never applied");
+    assert!(wt.is_dir());
 }
