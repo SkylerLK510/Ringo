@@ -63,3 +63,23 @@ was fixed in Python, by giving each call's private Codex home the owner's cached
 - A review of a submodule bump to a commit the repository lacks no longer fails.
 - Trace folders are private from the moment they are created.
 - Codex's setup call is killed with everything it started.
+
+## Dual-runtime boundary & cutover readiness
+
+The six ported runtime modules (`context`, `pipelines`, `findings`, `backends`, `harness`, `workflow`) remain in
+both `src/*.py` and `cli/src/rt/*.rs` intentionally while the parity and release gates remain active. Removing
+`src/*.py` prematurely would break `tests/native_gate.py`, `cli/tests/gate_*.rs`, Windows fallback, and release
+bundle verification (`RELEASE_RUNTIME`).
+
+Cutover checklist before retiring Python pipeline execution paths:
+- **Parity gate (`tests/native_gate.py` & `cli/tests/gate_*.rs`)**: Passing byte-for-byte across all 24 offline
+  review/design/work tasks; keep `src/*.py` frozen as the reference oracle until cutover.
+- **Python AST symbols**: `cli/src/rt/context.rs` still invokes `python3` for `.py` symbol extraction to avoid
+  CPython AST drift; decide whether to keep that single subprocess call or freeze a verified Rust parser.
+- **Windows support**: Native runtime cutover currently targets macOS/Linux; Windows still dispatches to the
+  Python runtime until Windows process-group and release-gate parity are verified.
+- **Release bundle inventory**: `cli/src/updates.rs` (`RELEASE_RUNTIME` / `RELEASE_REQUIRED_RUNTIME`) and
+  `src/releases.py` still validate Python runtime files in staged release bundles; both must transition together
+  in a single versioned release format bump.
+- **Research & evaluation scripts**: `evaluate.py`, `improve.py`, `evalplus_study.py`, `shadow_labels.py`, and
+  `releases.py` are out of scope for Rust porting and remain Python permanently.

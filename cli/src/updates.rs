@@ -1335,8 +1335,23 @@ pub fn install(exe: &Path, new: &Path) -> Result<(), String> {
 
 /// Removes versions past the three newest that no open shell has used for three days: each open shell marks its own
 /// (`.used`) when it opens and at every hourly check. A version built from source is a worktree of `repo`, left alone
-/// when there is none to remove it from.
+/// when there is none to remove it from. Also sweeps sibling `<commit>.lock` files for removed or orphaned versions
+/// and stale `unpack-*` / `*.old-*` leftovers from interrupted updates.
 fn prune(repo: Option<&Path>, install: &Path) {
+    prune_with_orphan_age(repo, install, BUILD_LIMIT);
+}
+
+fn is_commit_dir_name(name: &str) -> bool {
+    name.len() >= 40 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn lock_sibling(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+fn prune_with_orphan_age(repo: Option<&Path>, install: &Path, max_orphan_age: Duration) {
     let age = |p: &Path| {
         fs::metadata(p)
             .and_then(|m| m.modified())
@@ -1347,7 +1362,11 @@ fn prune(repo: Option<&Path>, install: &Path) {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.file_name().len() >= 40 && e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter(|e| {
+            let name = e.file_name();
+            let lossy = name.to_string_lossy();
+            is_commit_dir_name(&lossy) && e.file_type().is_ok_and(|t| t.is_dir())
+        })
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     versions.sort_by_key(|v| std::cmp::Reverse(v.0));
@@ -1357,6 +1376,32 @@ fn prune(repo: Option<&Path>, install: &Path) {
                 let _ = fs::remove_dir_all(&dir); // unpacked from a release archive, not a worktree
             } else if let Some(repo) = repo {
                 let _ = git(repo, &["worktree", "remove", "--force", &dir.to_string_lossy()]);
+            }
+            if !dir.exists() {
+                let _ = fs::remove_file(lock_sibling(&dir));
+            }
+        }
+    }
+    // Sweep orphaned `<commit>.lock` files (whose version directory no longer exists) and stale
+    // `unpack-*` / `*.old-*` directories left behind by interrupted unpacks or renames.
+    for entry in fs::read_dir(install).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let lossy = name.to_string_lossy();
+        let path = entry.path();
+        if let Some(stem) = lossy.strip_suffix(".lock")
+            && is_commit_dir_name(stem)
+        {
+            if !install.join(stem).exists() && age(&path).is_none_or(|a| a >= max_orphan_age) {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        let is_stale_temp = lossy.starts_with("unpack-") || lossy.contains(".old-");
+        if is_stale_temp && age(&path).is_none_or(|a| a >= max_orphan_age) {
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
             }
         }
     }
@@ -3357,6 +3402,77 @@ print(rid)
         .unwrap();
         handle.join().unwrap();
         assert_eq!(got.commit, new_sha);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_removes_old_versions_sibling_locks_and_stale_temp_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "ringo-prune-test-{}-{}",
+            std::process::id(),
+            ringo_cli::task::request_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Create 5 fake unpacked commit dirs with distinct mtimes + sibling .lock files.
+        let shas: Vec<String> = ['1', '2', '3', '4', '5']
+            .iter()
+            .map(|c| c.to_string().repeat(40))
+            .collect();
+        for (idx, sha) in shas.iter().enumerate() {
+            let vdir = dir.join(sha);
+            fs::create_dir_all(&vdir).unwrap();
+            fs::write(lock_sibling(&vdir), b"").unwrap();
+            // Sleep briefly so filesystem mtimes are strictly ordered (oldest = 111..., newest = 555...).
+            if idx < shas.len() - 1 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        // Orphaned commit lock (no matching dir) and stale unpack / .old leftovers.
+        let orphan_sha = "a".repeat(40);
+        let orphan_lock = dir.join(format!("{orphan_sha}.lock"));
+        fs::write(&orphan_lock, b"").unwrap();
+        let stale_unpack = dir.join("unpack-deadbee-123");
+        fs::create_dir_all(&stale_unpack).unwrap();
+        let stale_old = dir.join(format!("{}.old-456", "b".repeat(40)));
+        fs::create_dir_all(&stale_old).unwrap();
+
+        // With a high max_orphan_age (BUILD_LIMIT), the 2 oldest versions and their sibling locks are pruned,
+        // while brand-new orphan locks / temp dirs (potentially in flight) are spared.
+        prune_with_orphan_age(None, &dir, BUILD_LIMIT);
+        assert!(!dir.join(&shas[0]).exists(), "oldest version should be pruned");
+        assert!(
+            !lock_sibling(&dir.join(&shas[0])).exists(),
+            "pruned version's lock should be removed"
+        );
+        assert!(!dir.join(&shas[1]).exists(), "second oldest version should be pruned");
+        assert!(
+            !lock_sibling(&dir.join(&shas[1])).exists(),
+            "second pruned version's lock should be removed"
+        );
+        for kept in &shas[2..] {
+            assert!(dir.join(kept).exists(), "3 newest versions must remain");
+            assert!(
+                lock_sibling(&dir.join(kept)).exists(),
+                "kept version's lock must remain"
+            );
+        }
+        assert!(orphan_lock.exists(), "fresh orphan lock should wait until BUILD_LIMIT");
+        assert!(stale_unpack.exists(), "fresh unpack dir should wait until BUILD_LIMIT");
+        assert!(stale_old.exists(), "fresh .old dir should wait until BUILD_LIMIT");
+
+        // Once past max_orphan_age, orphaned commit locks and temp leftovers are swept cleanly.
+        prune_with_orphan_age(None, &dir, Duration::ZERO);
+        assert!(!orphan_lock.exists(), "aged orphan lock should be swept");
+        assert!(!stale_unpack.exists(), "aged unpack dir should be swept");
+        assert!(!stale_old.exists(), "aged .old dir should be swept");
+        for kept in &shas[2..] {
+            assert!(dir.join(kept).exists(), "kept versions must still remain");
+            assert!(
+                lock_sibling(&dir.join(kept)).exists(),
+                "kept version locks must still remain"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

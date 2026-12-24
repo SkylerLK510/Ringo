@@ -15,7 +15,11 @@ All paths below are relative to `cli/src/`.
 | Path | Responsibility |
 | --- | --- |
 | `main.rs` | CLI entry point dispatching interactive shell, pipelines, `check`, `doctor`, `env`, `connect` and updates |
-| `lib.rs` | `Session` conductor, agent registry, permission rules, job lifecycle and handoff framing |
+| `lib.rs` | `Session` conductor, job lifecycle, turn dispatch, and handoff framing |
+| `registry.rs` | Agent specifications, custom instruction loading, and live-unregisterable agent registry |
+| `permissions.rs` | Always-ask rules, command-path normalization, remote-rewrite detection, and permission matching |
+| `error.rs` | Typed turn-failure classification (`TurnFailureKind`) and structured runtime errors (`RingoError`) |
+| `trace_bridge.rs` | Traceability v2 SHA-256 span bridge for subscription-backed and plain agent turns |
 | `peer_handoff.rs` | Per-recipient queues, sign-in checks, read-only questions and editable handoffs |
 | `adapter.rs` | Unified adapter protocol and capability contract |
 | `agent_command.rs` | Per-adapter command-line construction and environment hygiene |
@@ -37,10 +41,12 @@ All paths below are relative to `cli/src/`.
 | Path | Responsibility |
 | --- | --- |
 | `tui.rs` | Full-screen `ratatui` shell loop, viewport, input and status bars |
+| `tui/bg.rs` | Unified `mpsc` background worker event bus (`BgBus` / `BgEvent`) with panic capture |
 | `tui/commands.rs` | Slash-command registry, completion menu and input parser |
 | `tui/legacy.rs` | State migration across executable upgrades |
 | `tui/markdown.rs` | Incremental Markdown layout and terminal-column wrapping |
 | `tui/talk.rs` | Multi-agent `/discuss` state machine |
+| `tui/tasks.rs` | Headless `/task` workflow orchestration, durable progress rendering, and ultra reviewer selection |
 | `highlight.rs` | Zero-dependency syntax and diff highlighter |
 | `theme.rs` | Terminal color palettes (default: `siamese`) |
 | `mascot.txt` | Terminal mascot art embedded in the shell |
