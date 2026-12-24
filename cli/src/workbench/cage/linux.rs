@@ -149,7 +149,7 @@ pub fn arguments(root: &Path, private: &Path, access: &Access) -> Vec<String> {
         }
         let seen = visible(&sight.rules()[..i], path);
         match open {
-            true if writable.contains(path) || temp_dirs.contains(path) => m.bind("--bind", path),
+            true if writable.contains(path) || temp_dirs.contains(path) && path != root => m.bind("--bind", path),
             // the folder worked in may lie in one that is written
             true if path.exists() && (!seen || path == root || m.covers.iter().any(|c| path.starts_with(c))) => {
                 m.bind("--ro-bind", path)
