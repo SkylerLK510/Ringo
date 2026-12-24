@@ -1,7 +1,16 @@
 """Read a private bench_live_tools run. No model calls, task names or file contents."""
 import argparse
 import json
+import math
 from pathlib import Path
+
+# Claude's own file, search and shell tools, as cli/src/parse/claude.rs names them.
+CLAUDE_TOOLS = ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "NotebookRead", "Grep", "Glob", "Bash")
+
+
+def number(value):
+    """Whether a row reports a usable count: not missing, a flag, NaN or infinite."""
+    return isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def observed_tools(state):
@@ -24,19 +33,21 @@ def observed_tools(state):
                     if (item.get("type"), item.get("server"), item.get("tool")) == ("mcpToolCall", "ringo_work", "do"):
                         seen.add("do")
                 message = event.get("message")
-                if event.get("type") == "assistant" and isinstance(message, dict):
+                # Claude marks what a subagent does with the call that started it. Only the main turn counts here.
+                if (event.get("type") == "assistant" and event.get("parent_tool_use_id") is None
+                        and isinstance(message, dict)):
                     content = message.get("content")
                     for block in content if isinstance(content, list) else ():
                         if isinstance(block, dict) and block.get("type") == "tool_use":
                             if block.get("name") == "mcp__ringo_work__do":
                                 seen.add("do")
-                            elif block.get("name") in ("Read", "Edit", "Write", "Grep", "Glob", "Bash"):
+                            elif block.get("name") in CLAUDE_TOOLS:
                                 seen.add("native")
     return seen
 
 
 def load_run(folder):
-    plan = json.loads((folder / "plan.json").read_text())
+    plan = json.loads((folder / "plan.json").read_text(encoding="utf-8"))
     rows = {}
     for index, expected in enumerate(plan["rows"]):
         key = tuple(expected[k] for k in ("provider", "model_id", "task", "repeat", "arm"))
@@ -44,15 +55,17 @@ def load_run(folder):
             raise ValueError(f"duplicate scheduled turn at {index}")
         path = folder / f"{index}.json"
         try:
-            row = json.loads(path.read_text()) if path.is_file() else dict(expected)
+            row = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
         except (json.JSONDecodeError, UnicodeError):
+            row = None
+        if not isinstance(row, dict):
             # A kill during save can leave a partial record. Never score it.
             row = dict(expected)
         if any(row.get(k) != v for k, v in expected.items()):
             raise ValueError(f"turn {index} differs from the plan")
         row["access"] = plan["inputs"][expected["task"]]["access"]
         row["observed"] = observed_tools(folder / str(index) / "state")
-        if row.get("do_calls", 0) > 0:
+        if number(row.get("do_calls")) and row["do_calls"] > 0:
             row["observed"].add("do")
         rows[key] = row
     return rows
@@ -60,13 +73,15 @@ def load_run(folder):
 
 def metrics(rows):
     passed = sum(r["verified"] for r in rows)
-    out = dict(passed=passed, denied_turns=sum(r["denied"] > 0 for r in rows),
-               observed_do_turns=sum("do" in r["observed"] for r in rows),
+    out = dict(passed=passed, observed_do_turns=sum("do" in r["observed"] for r in rows),
                observed_native_turns=sum("native" in r["observed"] for r in rows),
                mixed_turns=sum(len(r["observed"]) == 2 for r in rows))
+    denied = [r.get("denied") for r in rows]
+    if all(number(v) for v in denied):
+        out["denied_turns"] = sum(v > 0 for v in denied)
     for name in ("tokens", "seconds", "calls"):
         values = [r.get(name) for r in rows]
-        if values and all(isinstance(v, (float, int)) and v > 0 for v in values):
+        if values and all(number(v) and v > 0 for v in values):
             total = sum(values)
             out[name] = round(total, 3)
             if passed:
@@ -93,6 +108,9 @@ def compare(rows, reference, candidate):
             and r.get("done") and not r.get("timeout") and not r.get("error") for r in (a, b))]
         report.append(dict(provider=provider, model=model, access=access, planned=len(keys),
                            paired=len(valid), incomplete=len(keys) - len(valid),
+                           timeouts={arm: sum(bool(pair[i] and pair[i].get("timeout")) for pair in pairs)
+                                     for i, arm in enumerate((reference, candidate))},
+                           offer_unconfirmed=sum(any("offered" not in r for r in pair) for pair in valid),
                            wins=sum(b["verified"] and not a["verified"] for a, b in valid),
                            losses=sum(a["verified"] and not b["verified"] for a, b in valid),
                            arms={arm: metrics([pair[i] for pair in valid])

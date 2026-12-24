@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.bench_outcomes import compare, load_run
+from scripts.bench_outcomes import CLAUDE_TOOLS, compare, load_run
 
 
 class Outcomes(unittest.TestCase):
@@ -63,6 +63,72 @@ class Outcomes(unittest.TestCase):
         blocks = [dict(type="tool_use", name=name) for name in ("Bash", "mcp__ringo_work__do")]
         path.write_text(json.dumps(dict(type="assistant", message=dict(content=blocks))))
         self.assertEqual(self.report()["arms"]["additive"]["mixed_turns"], 1)
+
+    def events(self, *events):
+        path = self.root / "0/state/shell/session/jobs/1/events.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(map(json.dumps, events)))
+        return self.report()["arms"]["additive"]
+
+    def used(self, name, **event):
+        return dict(type="assistant", message=dict(content=[dict(type="tool_use", name=name)]), **event)
+
+    def test_a_subagents_tools_are_not_the_main_turns(self):
+        arm = self.events(self.used("Bash", parent_tool_use_id="toolu_1"),
+                          self.used("mcp__ringo_work__do", parent_tool_use_id="toolu_1"))
+        self.assertEqual((arm["observed_native_turns"], arm["observed_do_turns"]), (0, 0))
+        arm = self.events(self.used("Bash", parent_tool_use_id=None))
+        self.assertEqual(arm["observed_native_turns"], 1)
+
+    def test_every_claude_file_tool_counts_as_native(self):
+        self.assertLessEqual({"MultiEdit", "NotebookEdit", "NotebookRead"}, set(CLAUDE_TOOLS))
+        for name in CLAUDE_TOOLS:
+            with self.subTest(name=name):
+                self.assertEqual(self.events(self.used(name))["observed_native_turns"], 1)
+        self.assertEqual(self.events(self.used("WebSearch"))["observed_native_turns"], 0)
+
+    def test_a_record_that_is_not_an_object_is_incomplete(self):
+        for text in ("null", "[]", "3"):
+            with self.subTest(text=text):
+                (self.root / "0.json").write_text(text)
+                self.assertEqual(self.report()["incomplete"], 1)
+
+    def test_files_are_read_as_utf8(self):
+        (self.root / "0.json").write_bytes(
+            json.dumps(dict(self.rows[0], done=True, model="m", verified=True, denied=0, tokens=15,
+                            status="fertig – ü"), ensure_ascii=False).encode())
+        self.assertEqual(self.report()["incomplete"], 0)
+
+    def test_do_calls_that_are_not_a_count_are_no_evidence(self):
+        for value, seen in ((None, 0), (True, 0), (0, 0), (2, 1)):
+            with self.subTest(value=value):
+                self.save(0, dict(self.rows[0], done=True, model="m", verified=True, denied=0, do_calls=value))
+                self.assertEqual(self.report()["arms"]["additive"]["observed_do_turns"], seen)
+
+    def test_unknown_denials_are_left_out(self):
+        for row in ({}, {"denied": None}, {"denied": True}):
+            with self.subTest(row=row):
+                self.save(0, dict(self.rows[0], done=True, model="m", verified=True, **row))
+                result = self.report()
+                self.assertEqual(result["incomplete"], 0)
+                self.assertNotIn("denied_turns", result["arms"]["additive"])
+                self.assertEqual(result["arms"]["strict"]["denied_turns"], 1)
+
+    def test_flags_and_infinite_values_are_not_totals(self):
+        for value in (True, float("inf"), float("nan"), "15", None):
+            with self.subTest(value=value):
+                self.save(0, dict(self.rows[0], done=True, model="m", verified=True, denied=0,
+                                  tokens=value, seconds=value, calls=value))
+                self.assertFalse({"tokens", "seconds", "calls"} & set(self.report()["arms"]["additive"]))
+
+    def test_says_why_a_pair_is_not_confirmed(self):
+        self.assertEqual(self.report()["offer_unconfirmed"], 2)
+        for i in (0, 1):
+            self.save(i, dict(self.rows[i], done=True, model="m", verified=True, denied=0, offered=self.rows[i]["arm"]))
+        self.save(3, dict(self.rows[3], timeout=True))
+        result = self.report()
+        self.assertEqual((result["offer_unconfirmed"], result["incomplete"]), (0, 1))
+        self.assertEqual(result["timeouts"], {"additive": 0, "strict": 1})
 
     def test_unknown_tokens(self):
         self.save(0, dict(self.rows[0], done=True, model="m", verified=False, tokens=0, denied=0))
