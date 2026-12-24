@@ -262,7 +262,7 @@ Not covered:
 | `show TARGET...` | A file (its outline when it is long), a picture (PNG, JPEG, GIF, WebP, up to 3.5 MB a reply), a PDF (`a.pdf`, `a.pdf:3-5` for pages), a folder, `path:10-40`, `path:1-9,40-60`, `path#name`, `path#a,b,c`, or only the name of a function or type |
 | `find TEXT [in PATH...]` | Literal text, or `/regex/`. Each hit comes with the function it is in. With <code>&#124; show</code> at the end, those functions are printed |
 | `refs NAME [in PATH...]` | Where a name is declared and what uses it, code before tests before prose |
-| `edit TARGET OLD ==> NEW` | Changes one place. `TARGET` narrows it to a file, a symbol or lines |
+| `edit TARGET OLD ==> NEW` | Changes one place. `TARGET` narrows it to a file, a symbol or lines. Indentation in front of both OLD and NEW is read as the line's own and is not added again |
 | `edit TARGET <<END` | The lines up to `END` replace the symbol or the lines named, or hold the old text, a line `==>` and the new text |
 | `after TARGET <<END`, `before TARGET <<END` | Inserts |
 | `write PATH <<END` | A new file, or a full rewrite |
