@@ -365,6 +365,7 @@ Every side gets its best case, so this compares tools, not models:
 With usage recording enabled, `ringo do --report` counts retries where consecutive
 calls in the same reader failed with byte-identical scripts and text replies.
 A success, changed input or output, picture, new reader or restarted process
-breaks the sequence. Only the boolean is logged. Older rows contribute no
+breaks the sequence. A note that a background command ended is not part of the
+reply compared. Only the boolean is logged. Older rows contribute no
 retries. Timing differences can hide retries, and a deliberate retry can match.
 This observation neither changes the reply nor stops a call or starts a model.

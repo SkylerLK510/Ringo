@@ -16,7 +16,9 @@ impl Place {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("ringo-kept-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("repo")).unwrap();
+        for sub in ["repo", "home"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
         Self(fs::canonicalize(dir).unwrap())
     }
 
@@ -30,6 +32,7 @@ impl Place {
             .arg(self.0.join("state"))
             .args(more)
             .env("RINGO_HOME", self.0.join("home"))
+            .env("RINGO_RELEASE_HOME", self.0.join("home"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -164,6 +167,28 @@ fn what_ended_in_the_background_is_told_with_the_next_call_whatever_it_is() {
         &["== start echo no such", "exit 1", "no such port"],
     );
     s.close();
+}
+
+/// What ended meanwhile is news beside a failed call, not another outcome of it.
+#[test]
+fn news_from_the_background_does_not_hide_a_repeated_failure() {
+    let p = Place::new("retry");
+    let mut s = p.server(&["--uses", "test"]);
+    s.call("start while [ ! -e go ]; do sleep 0.05; done; echo bye");
+    let first = s.call("show gone.rs");
+    assert!(!first.contains("is over"), "{first}");
+    fs::write(p.0.join("repo/go"), "").unwrap();
+    soon("it did not end", || p.0.join("state/kept/1/end.json").exists());
+    std::thread::sleep(Duration::from_millis(100));
+    let again = s.call("show gone.rs");
+    has(&again, &[&first, "== @1 is over"]);
+    s.close();
+    let log = fs::read_to_string(p.0.join("home/native-uses.jsonl")).unwrap();
+    let repeated: Vec<bool> = log
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["repeated_failure"] == true)
+        .collect();
+    assert_eq!(repeated, [false, false, true], "{log}");
 }
 
 #[test]

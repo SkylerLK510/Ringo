@@ -140,7 +140,8 @@ pub fn report(path: &Path) -> String {
             s.got / s.calls,
         ));
         if s.repeats > 0 {
-            out.push(format!("  consecutive identical failed calls: {} retries", s.repeats));
+            let word = if s.repeats == 1 { "retry" } else { "retries" };
+            out.push(format!("  consecutive identical failed calls: {} {word}", s.repeats));
         }
         if !s.failed.is_empty() {
             let part = |(name, n): (&String, &u64)| {

@@ -258,17 +258,18 @@ impl Workbench {
         self.granted = self.cfg.asked && gate::take_yes(self.state.dir(), script);
         self.commands.new_call();
         let mut reply = self.answer(script);
+        // Compare only adjacent calls in this reader. Persist neither content nor fingerprints. Taken before the news,
+        // which is about other commands and says how long they took.
+        let failure = (self.cfg.uses.is_some() && reply.failed && reply.images.is_empty()).then(|| {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            hash.update(script.len().to_le_bytes());
+            hash.update(script.as_bytes());
+            hash.update(reply.text.as_bytes());
+            <[u8; 32]>::from(hash.finalize())
+        });
         reply.text.push_str(&self.news());
         if let Some((path, agent)) = &self.cfg.uses {
-            // Compare only adjacent calls in this reader. Persist neither content nor fingerprints.
-            let failure = (reply.failed && reply.images.is_empty()).then(|| {
-                use sha2::{Digest, Sha256};
-                let mut hash = Sha256::new();
-                hash.update(script.len().to_le_bytes());
-                hash.update(script.as_bytes());
-                hash.update(reply.text.as_bytes());
-                <[u8; 32]>::from(hash.finalize())
-            });
             let repeated = failure.is_some() && self.previous_failure == failure;
             self.previous_failure = failure;
             uses::add(path, agent, script, &reply, started.elapsed(), repeated);
