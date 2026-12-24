@@ -72,6 +72,17 @@ nonzero. Two missing model names are flagged as unreported. Do not draw conclusi
 from incomplete runs or unconfirmed models. Inspect each loss, check permission
 parity, and use held-out tasks before making a default change.
 
+A comparison without incomplete pairs also has a `cost` object for each arm. It charges
+every graded attempt, failures included, to the passes. No passes or missing usage gives
+null per-pass estimates. The weights for input, cache reads, cache writes and output are
+1 / 0.05 / 2 / 5 input equivalents for claude-sonnet-5-6, with writes at the one-hour
+rate, and 250 / 25 / 250 / 1250 credits per million for gpt-6-astra. They are fixed
+assumptions for comparing arms on one model. They do not measure invoices or change
+runtime billing. Other models, and usage that does not add up to the turn's tokens, get
+no weighted estimate. Neither does a comparison where a Claude turn also used another
+model, for a subagent or a helper call: `usage_models` in each row lists what its tokens
+came from.
+
 If the driver itself hangs beyond the extra 30 seconds, scheduling stops. Remaining
 pairs count as incomplete. Check for surviving provider processes before restarting.
 

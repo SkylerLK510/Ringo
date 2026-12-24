@@ -55,6 +55,42 @@ class LiveTools(unittest.TestCase):
         self.assertEqual((result["wins"], result["losses"]), (1, 1))
         self.assertNotIn("tokens", result["baseline"])
 
+    def test_cost_charges_failures_and_requires_complete_usage(self):
+        row = dict(provider="claude", model="claude-sonnet-5-6", verified=True,
+                   usage_models=["claude-sonnet-5-6"], input=1, cache_read=20, cache_write=2, output=1, tokens=24)
+        failed = dict(row, verified=False)
+        cost = bench.cost_per_pass([row, failed])
+        self.assertEqual(cost["tokens_per_pass"], 48)
+        self.assertEqual(cost["weighted_per_pass"], 22)
+        self.assertIsNone(bench.cost_per_pass([failed])["tokens_per_pass"])
+        for change in (dict(tokens=0), dict(tokens=25), dict(model="unknown"), dict(output=None),
+                       dict(usage_models=[]), dict(usage_models=["claude-haiku-5-5", "claude-sonnet-5-6"])):
+            self.assertIsNone(bench.cost_per_pass([dict(row, **change)])["weighted_per_pass"])
+        codex = dict(row, provider="codex", model="gpt-6-astra")
+        self.assertEqual(bench.cost_per_pass([codex])["weighted_per_pass"], 0.0025)
+
+    def test_usage_models_names_every_model_a_turn_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shell/s/jobs/1/events.jsonl"
+            path.parent.mkdir(parents=True)
+            self.assertEqual(bench.usage_models(Path(tmp)), [])
+            path.write_text("\n".join([
+                '{"type":"assistant","message":{"content":"modelUsage"}}', '{"type":"result","modelUsage":',
+                json.dumps(dict(type="result", modelUsage={"a": {}, "earlier": {}},
+                                model_usage_since_last_result={"a": {}, "b": {}}))]))
+            self.assertEqual(bench.usage_models(Path(tmp)), ["a", "b"])
+
+    def test_cost_is_withheld_from_an_incomplete_comparison(self):
+        rows = [dict(provider="codex", arm=arm, task="x", repeat=i, model_id="m", model="m",
+                     verified=True, denied=0, tokens=10) for i in range(2) for arm in ("baseline", "choice")]
+        complete = bench.summarize(rows)["codex/choice"]
+        self.assertEqual(complete["choice"]["cost"]["tokens_per_pass"], 10)
+        del rows[0]["verified"]
+        partial = bench.summarize(rows)["codex/choice"]
+        self.assertEqual(partial["graded"], 1)
+        self.assertNotIn("cost", partial["baseline"])
+        self.assertNotIn("cost", partial["choice"])
+
     def test_same_substitution_in_both_arms_is_incomplete(self):
         rows = [dict(provider="codex", arm=arm, task="x", repeat=0, model_id="m",
                      model="fallback", verified=True, denied=0) for arm in ("baseline", "strict")]
