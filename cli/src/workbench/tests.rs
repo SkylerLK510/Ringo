@@ -1170,3 +1170,55 @@ fn a_name_that_is_inside_to_the_one_who_judges_is_inside_to_the_one_who_opens_it
         assert!(tree.relative(name) == judged && tree.is_outside(&judged), "{name}");
     }
 }
+
+#[test]
+fn repeated_failures_are_observed_without_retaining_scripts_or_changing_replies() {
+    let mut p = Place::new("repeats");
+    let log = p.dir.join("counts");
+    p.bench.cfg.uses = Some((log.clone(), "test".into()));
+    let a = "show missing_private_a.rs";
+    let b = "show missing_private_b.rs";
+    let first = p.bench.call(a);
+    assert!(first.failed);
+    assert_eq!(p.bench.call(a).text, first.text);
+    assert!(uses::report(&log).contains(": 1 retry\n"), "{}", uses::report(&log));
+    p.bench.call(b);
+    p.bench.call(a);
+    p.bench.call("show README.md");
+    p.bench.call(a);
+    p.bench.new_reader();
+    p.bench.call(a);
+    p.bench.call(a);
+    let data = fs::read_to_string(&log).unwrap();
+    assert!(!data.contains("missing_private"));
+    let flags = data
+        .lines()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            row["repeated_failure"].as_bool().unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(flags, [false, true, false, false, false, false, false, true]);
+    assert!(uses::report(&log).contains("2 retries"));
+}
+
+/// A picture is not compared, so a failed call that shows one neither is a retry nor lets the next one be.
+#[test]
+fn a_failure_with_a_picture_breaks_the_sequence() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut p = Place::new("repeats-picture");
+    fs::write(p.bench.root().join("shot.png"), STANDARD.decode(PIXEL).unwrap()).unwrap();
+    let log = p.dir.join("counts");
+    p.bench.cfg.uses = Some((log.clone(), "test".into()));
+    let (plain, picture) = ("show missing.rs", "show shot.png\nshow missing.rs");
+    for script in [plain, picture, picture, plain] {
+        let reply = p.bench.call(script);
+        assert!(
+            reply.failed && reply.images.is_empty() == (script == plain),
+            "{}",
+            reply.text
+        );
+    }
+    assert!(!fs::read_to_string(&log).unwrap().contains("\"repeated_failure\":true"));
+    assert!(!uses::report(&log).contains("identical failed"));
+}

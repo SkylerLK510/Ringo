@@ -94,3 +94,26 @@ Review those rows before interpreting a cost difference. Even
 positive reads on both sides can cover different amounts of the prompt. No
 pairs are removed from pass rates or overall costs. This observes provider
 behavior without changing the prompt, permissions or cache settings.
+
+## Compare any two scheduled arms offline
+
+`python3 scripts/bench_outcomes.py "$NEW_OUTPUT" additive strict` on a run
+made with `--candidate both` or `all` compares the second arm to the first by provider, requested model and read/write access.
+It requires confirmed model identities and complete grades on both sides.
+A missing or timed-out turn counts as incomplete and produces a nonzero exit.
+Inspect these first: `timeouts` counts them for each arm. `offer_unconfirmed` counts
+complete pairs from older runs that did not record which tools were offered. Resource totals cover complete pairs only and include
+incorrect answers. Per-pass figures divide those totals by passes in that arm.
+Zero passes or missing counts leave the corresponding ratios undefined.
+Observed do turns are a lower bound because absent telemetry cannot establish
+non-use. Denied turns can indicate unequal permissions, and are left out when a
+turn did not report them. This reads private
+local results without launching a provider or printing task names.
+
+The report also reads first-job provider events in the saved session. It
+counts turns with attempted Claude file/search/shell tools or Codex commands
+and file changes, and turns with workbench calls from either trace or usage
+records. A mixed turn contributes to both counts. What a Claude subagent does is not
+counted as the main turn's. Usage records do not say which of the two called, so for
+Claude only the events count. An attempt can be denied.
+Tool listings alone do not count. Missing or partial traces can undercount.
