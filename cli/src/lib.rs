@@ -1137,6 +1137,8 @@ pub struct Job {
     started_fresh: bool,
     /// Each model call's input side, in order (`Note::CallInput`): the fixed/carry/growth split of the usage record.
     call_inputs: Vec<u64>,
+    /// Reported cache reads and writes on the first Claude call, if both counts were available.
+    pub claude_opening_cache: Option<(u64, u64)>,
     /// The agent CLI's version, as it told it (Codex's initialize answer, Claude's system/init): the usage row's `cli_version`.
     cli_version: Option<String>,
     /// The wall-clock time the job started: `started` is monotonic and does not run while the computer sleeps, so
@@ -3659,6 +3661,7 @@ impl Session {
             first_base: None,
             started_fresh: false,
             call_inputs: Vec::new(),
+            claude_opening_cache: None,
             record_bytes: None,
             archive: None,
             wall_start: SystemTime::now(),
@@ -6324,6 +6327,10 @@ impl Session {
                         }
                         Note::Call => job.calls += 1,
                         Note::CallInput(n) => job.call_inputs.push(n),
+                        Note::ClaudeOpeningCache { read, write } if job.calls == 0 => {
+                            job.claude_opening_cache = read.zip(write);
+                        }
+                        Note::ClaudeOpeningCache { .. } => {}
                         Note::Touched(path) => {
                             let cwd = copy.clone().unwrap_or_else(|| self.repo.clone());
                             let path = Path::new(&path);

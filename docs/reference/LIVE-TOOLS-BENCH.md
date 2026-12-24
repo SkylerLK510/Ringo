@@ -75,6 +75,26 @@ parity, and use held-out tasks before making a default change.
 If the driver itself hangs beyond the extra 30 seconds, scheduling stops. Remaining
 pairs count as incomplete. Check for surviving provider processes before restarting.
 
+### Claude opening cache
+
+Rebuild both binaries. Each Claude row records `opening_cache.read` and
+`opening_cache.write` in tokens from the first observed main assistant message
+with usage. These counts are already included in turn usage. Never add them to
+the total. Missing counters produce null. Repeated blocks and helper calls do
+not count as new opening requests.
+
+The Claude summary reports measured and unknown pairs among the graded pairs.
+Both sides must have both counters to contribute. `zero_read` counts openings
+with no reported reuse. `one_sided_reuse` counts pairs with positive reads on
+only one side. For pairs where both read cached tokens,
+`median_write_delta_when_both_reused` reports the median of candidate writes
+minus reference writes in tokens. A positive value means more writes on the
+candidate. The median is null without overlap and omitted without measurements.
+Review those rows before interpreting a cost difference. Even
+positive reads on both sides can cover different amounts of the prompt. No
+pairs are removed from pass rates or overall costs. This observes provider
+behavior without changing the prompt, permissions or cache settings.
+
 ## Compare any two scheduled arms offline
 
 `python3 scripts/bench_outcomes.py "$NEW_OUTPUT" additive strict` on a run

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import random
 import shutil
+import statistics
 import subprocess
 import sys
 import time
@@ -128,6 +129,27 @@ def turn(folder, row, case, build, limit, identity):
         identity["access"] == "read" and (row["changed"] or row["ignored_created"]))
 
 
+def opening_cache(pairs, reference, arm):
+    """Describe the same graded pairs on both sides. Never treat missing counts as misses."""
+    def measured(row):
+        usage = row.get("opening_cache")
+        return isinstance(usage, dict) and all(
+            type(usage.get(k)) is int and usage[k] >= 0 for k in ("read", "write"))
+
+    observed = [(a["opening_cache"], b["opening_cache"]) for a, b in pairs if measured(a) and measured(b)]
+    result = dict(measured_pairs=len(observed), unknown_pairs=len(pairs) - len(observed))
+    if observed:
+        result["one_sided_reuse"] = sum((a["read"] > 0) != (b["read"] > 0) for a, b in observed)
+        deltas = [b["write"] - a["write"] for a, b in observed if a["read"] and b["read"]]
+        result["both_reused_pairs"] = len(deltas)
+        result["median_write_delta_when_both_reused"] = statistics.median(deltas) if deltas else None
+        for i, label in enumerate((reference, arm)):
+            result[label] = dict(read=sum(p[i]["read"] for p in observed),
+                                 write=sum(p[i]["write"] for p in observed),
+                                 zero_read=sum(p[i]["read"] == 0 for p in observed))
+    return result
+
+
 def summarize(rows):
     report = {}
     for provider in sorted({r["provider"] for r in rows}):
@@ -151,6 +173,8 @@ def summarize(rows):
                        model_unreported=sum(not a.get("model") for a, b in valid),
                        wins=sum(b["verified"] and not a["verified"] for a, b in valid),
                        losses=sum(a["verified"] and not b["verified"] for a, b in valid))
+            if provider == "claude":
+                out["opening_cache"] = opening_cache(valid, reference, arm)
             for n, label in enumerate((reference, arm)):
                 side = [p[n] for p in valid]
                 out[label] = {"passed": sum(r["verified"] for r in side)}

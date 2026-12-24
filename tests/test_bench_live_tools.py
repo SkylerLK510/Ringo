@@ -8,6 +8,28 @@ from scripts import bench_live_tools as bench
 
 
 class LiveTools(unittest.TestCase):
+    def test_opening_cache_uses_complete_matched_pairs_and_keeps_zero(self):
+        rows = [dict(provider="claude", arm=arm, task="x", repeat=i, model_id="m",
+                     model="m", verified=True, denied=0, opening_cache=dict(read=100, write=5))
+                for i in range(5) for arm in ("baseline", "choice")]
+        rows[1]["opening_cache"] = dict(read=0, write=105)
+        rows[2].pop("opening_cache")
+        rows[5]["opening_cache"] = dict(read=False, write=7)
+        rows[7]["model"] = "fallback"
+        result = bench.summarize(rows)["claude/choice"]["opening_cache"]
+        self.assertEqual((result["measured_pairs"], result["unknown_pairs"]), (2, 2))
+        self.assertEqual(result["one_sided_reuse"], 1)
+        self.assertEqual(result["both_reused_pairs"], 1)
+        self.assertEqual(result["median_write_delta_when_both_reused"], 0)
+        missing = bench.opening_cache([(rows[0], rows[1])], "baseline", "choice")
+        self.assertIsNone(missing["median_write_delta_when_both_reused"])
+        rows[9]["opening_cache"]["write"] = 8
+        self.assertEqual(bench.summarize(rows)["claude/choice"]["opening_cache"]
+                         ["median_write_delta_when_both_reused"], 3)
+        self.assertEqual(result["choice"], dict(read=100, write=110, zero_read=1))
+        self.assertEqual(result["baseline"], dict(read=200, write=10, zero_read=0))
+        self.assertEqual(bench.opening_cache([], "baseline", "choice"), dict(measured_pairs=0, unknown_pairs=0))
+
     def test_exact_turn_budget_and_rotation(self):
         suite = dict(tasks=["x", "y"], models={"claude": "a", "codex": "b"})
         arms = list(bench.MODES)
