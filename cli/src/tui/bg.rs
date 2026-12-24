@@ -6,10 +6,16 @@
 //! arrives as a structured error payload instead of leaking across a `JoinHandle`.
 
 use ringo_cli::Agent;
+use ringo_cli::copy_git::{CommitPlan, FailedRun, PrPlan, PrState, PrStatus, PushPlan};
 use ringo_cli::verify_gate::{GateRecord, VerificationGate};
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, Receiver, Sender};
+
+pub(super) enum PrPrepareOutcome {
+    Existing(Box<PrStatus>),
+    NeedConfirm(PrPlan),
+}
 
 pub(super) type ReleaseCheck = (String, Option<crate::updates::Release>, Option<String>);
 pub(super) type Pick = Result<(String, String), String>;
@@ -40,6 +46,53 @@ pub(super) enum BgEvent {
         job_id: usize,
         result: Result<Pick, String>,
     },
+    CommitExec {
+        job_id: usize,
+        branch: String,
+        result: Result<Result<(CommitPlan, String), String>, String>,
+    },
+    PushPrepare {
+        job_id: usize,
+        result: Result<Result<PushPlan, String>, String>,
+    },
+    PushExec {
+        job_id: usize,
+        remote: String,
+        result: Result<Result<String, String>, String>,
+    },
+    PrPrepare {
+        job_id: usize,
+        result: Result<Result<PrPrepareOutcome, String>, String>,
+    },
+    PrCreate {
+        job_id: usize,
+        result: Result<Result<(PrState, Box<PrStatus>), String>, String>,
+    },
+    PrStatus {
+        job_id: usize,
+        result: Result<Result<Box<PrStatus>, String>, String>,
+    },
+    PrLogs {
+        job_id: usize,
+        result: Result<Result<(Vec<FailedRun>, String), String>, String>,
+    },
+    PrFix {
+        job_id: usize,
+        result: Result<Result<(String, String), String>, String>,
+    },
+    PrRerunPrepare {
+        job_id: usize,
+        pr_number: u64,
+        result: Result<Result<Vec<FailedRun>, String>, String>,
+    },
+    PrRerunExec {
+        job_id: usize,
+        result: Result<Result<String, String>, String>,
+    },
+    PrWatchPoll {
+        job_id: usize,
+        result: Result<Result<Box<PrStatus>, String>, String>,
+    },
 }
 
 /// Owns the single `mpsc` channel and in-flight tracking for all TUI background workers.
@@ -52,6 +105,7 @@ pub(super) struct BgBus {
     plans_in_flight: usize,
     listing: Option<(Agent, bool)>,
     quota_job_id: Option<usize>,
+    git_ops_in_flight: usize,
 }
 
 impl BgBus {
@@ -66,6 +120,7 @@ impl BgBus {
             plans_in_flight: 0,
             listing: None,
             quota_job_id: None,
+            git_ops_in_flight: 0,
         }
     }
 
@@ -77,6 +132,7 @@ impl BgBus {
             || self.plans_in_flight > 0
             || self.listing.is_some()
             || self.quota_job_id.is_some()
+            || self.git_ops_in_flight > 0
     }
 
     pub(super) fn is_releasing(&self) -> bool {
@@ -184,6 +240,19 @@ impl BgBus {
         });
     }
 
+    pub(super) fn spawn_git_op<T: Send + 'static>(
+        &mut self,
+        f: impl FnOnce() -> T + Send + 'static,
+        wrap: impl FnOnce(Result<T, String>) -> BgEvent + Send + 'static,
+    ) {
+        self.git_ops_in_flight += 1;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = catch_worker(f);
+            let _ = tx.send(wrap(result));
+        });
+    }
+
     /// Drains all completed background worker events currently queued on the bus, updating in-flight state.
     pub(super) fn drain(&mut self) -> Vec<BgEvent> {
         let mut events = Vec::new();
@@ -237,6 +306,20 @@ impl BgBus {
                         self.quota_job_id = None;
                         events.push(BgEvent::Quota { job_id, result });
                     }
+                }
+                other @ (BgEvent::CommitExec { .. }
+                | BgEvent::PushPrepare { .. }
+                | BgEvent::PushExec { .. }
+                | BgEvent::PrPrepare { .. }
+                | BgEvent::PrCreate { .. }
+                | BgEvent::PrStatus { .. }
+                | BgEvent::PrLogs { .. }
+                | BgEvent::PrFix { .. }
+                | BgEvent::PrRerunPrepare { .. }
+                | BgEvent::PrRerunExec { .. }
+                | BgEvent::PrWatchPoll { .. }) => {
+                    self.git_ops_in_flight = self.git_ops_in_flight.saturating_sub(1);
+                    events.push(other);
                 }
             }
         }
