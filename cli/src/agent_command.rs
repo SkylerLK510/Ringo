@@ -1144,7 +1144,11 @@ impl Session {
             if !note.is_empty() {
                 note.push(' ');
             }
-            note.push_str("Choose per operation. Use do for symbol lookups or several known steps in one call. Use provider tools for a simple operation or capabilities missing here. Pause when the next step depends on a result.");
+            if adapter == Adapter::Claude {
+                note.push_str("Choose per operation. Use do for symbols or batching known steps, provider tools for simple or missing operations. Wait for dependencies. Keep replies concise and follow requested output formats exactly, without extra markup.");
+            } else {
+                note.push_str("Choose per operation. Use do for symbol lookups or several known steps in one call. Use provider tools for a simple operation or capabilities missing here. Pause when the next step depends on a result.");
+            }
         }
         if !note.is_empty() {
             args.extend(["--note".into(), note.trim_end().into()]);
