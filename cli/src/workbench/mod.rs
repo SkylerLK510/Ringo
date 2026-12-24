@@ -45,8 +45,8 @@ use tree::{File, Found, Tree};
 
 /// Starts the note under a command that failed in Ringo's sandbox.
 pub(crate) const WALLED: &str = "note: the sandbox may have refused it something";
-/// Bytes of one reply, about 7,000 tokens. A caller with a small window passes less.
-pub const DEFAULT_BUDGET: usize = 24 << 10;
+/// Bytes of one reply, about 16,000 tokens. A caller with a small window passes less.
+pub const DEFAULT_BUDGET: usize = 64 << 10;
 const LEAST_SHARE: usize = 1200;
 /// What a search is given before it is known what else wants room, and one that prints functions.
 const SEARCH: (usize, usize) = (3000, 8000);
@@ -495,9 +495,7 @@ impl Workbench {
 
     fn need_of(&self, tree: &Tree, addr: &Addr) -> usize {
         const UNKNOWN: usize = 4000;
-        let span = |f: &File, a: usize, b: usize| {
-            f.span(a, b.min(f.len())).len() + 6 * (b.min(f.len()).saturating_sub(a) + 1) + 200
-        };
+        let span = |f: &File, a: usize, b: usize| f.span(a, b.min(f.len())).len() + 200;
         if let Some(kept) = self.kept(tree, addr) {
             let (a, b) = addr.lines.unwrap_or((1, usize::MAX));
             return kept.map_or(200, |file| span(&file, a, b));
@@ -523,8 +521,12 @@ impl Workbench {
             (None, Some((a, b))) => span(&file, a, b),
             (None, None) => {
                 let whole = span(&file, 1, file.len());
-                // past the whole reply only its outline is sent
-                if whole > self.cfg.budget { view::OUTLINE } else { whole }
+                // past the single-file cap or reply budget only its outline is sent
+                if whole > self.cfg.budget.min(view::WHOLE_CAP) {
+                    view::OUTLINE
+                } else {
+                    whole
+                }
             }
         }
     }
@@ -789,8 +791,19 @@ impl Workbench {
         for step in steps {
             let done = match step {
                 Step::Edit { addr, change } => {
-                    self.region(tree, addr, &mut drafts, known, bases)
-                        .and_then(|(path, at)| {
+                    let resolved = self.region(tree, addr, &mut drafts, known, bases).or_else(|why| {
+                        // For text-matched swaps/patches, shifted line numbers need not refuse an unambiguous edit.
+                        if addr.lines.is_some()
+                            && why.starts_with("those lines changed since they were shown")
+                            && matches!(change, Change::Swap { .. } | Change::Patch(_))
+                        {
+                            let whole = Addr { lines: None, ..addr.clone() };
+                            self.region(tree, &whole, &mut drafts, known, bases).map_err(|_| why)
+                        } else {
+                            Err(why)
+                        }
+                    });
+                    resolved.and_then(|(path, at)| {
                             if let Some(why) = self.refuse_edit(&path) {
                                 return Err(why);
                             }

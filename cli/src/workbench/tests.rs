@@ -107,7 +107,7 @@ fn one_call_looks_changes_and_proves() {
         &r.text,
         &[
             "== src/lib.rs:1-5 load",
-            "2 pub fn load(path: &str) -> usize {",
+            "pub fn load(path: &str) -> usize {",
             "used by 13 Store::add, src/use.rs:2 go; 1 in tests",
             "== edited src/lib.rs +5 -1",
             "exit 0",
@@ -128,7 +128,7 @@ fn a_name_a_folder_a_range_and_a_typo() {
     let mut p = Place::new("show");
     has(
         &p.call("show Store"),
-        &["7 pub struct Store {", "11-15 impl Store: 12 add"],
+        &["pub struct Store {", "11-15 impl Store: 12 add"],
     );
     has(&p.call("show Store.add"), &["== src/lib.rs:12-14 Store::add"]);
     has(
@@ -137,7 +137,7 @@ fn a_name_a_folder_a_range_and_a_typo() {
     );
     has(
         &p.call("show lib.rs:3-4"),
-        &["== src/lib.rs:3-4 of 15 in load 2-5\n3     let size"],
+        &["== src/lib.rs:3-4 of 15 in load 2-5\n    let size"],
     );
     has(&p.call("show laod"), &["!! show laod", "close: load"]);
     has(&p.call("show src/lbi.rs"), &["close: src/lib.rs"]);
@@ -173,7 +173,7 @@ fn a_search_says_where_a_hit_is_and_tries_other_spellings() {
     has(&p.call(r"find /fn \w+\(path/ in src"), &["1 line in 1 file"]);
     has(&p.call("find let|drop in src/use.rs"), &["as a pattern: 2 lines"]);
     has(&p.call(r"find let\|drop in src/use.rs"), &["as a pattern: 2 lines"]);
-    has(&p.call("find drop | show"), &["== src/use.rs:1-4 go", "4 }"]);
+    has(&p.call("find drop | show"), &["== src/use.rs:1-4 go", "\n}\n"]);
     has(&p.call("find /(/ in src"), &["as plain text"]);
     has(&p.call("find absent_word"), &["nothing in 4 files"]);
     has(&p.call("find x in nowhere/"), &["no path 'nowhere/'"]);
@@ -464,13 +464,13 @@ fn a_failure_brings_its_source_and_the_whole_log_stays_at_hand() {
             "saved as @1",
             "… @1:",
             "== src/lib.rs:1-5 in load",
-            "4     size + 1",
+            "    size + 1",
         ],
     );
     assert!(r.text.len() < 4000, "{}", r.text.len());
     has(
         &p.call("show @1:500-501"),
-        &["500 row 500 of the log\n501 row 501 of the log"],
+        &["row 500 of the log\nrow 501 of the log"],
     );
     has(
         &p.call("find row 77 in @1"),
@@ -541,7 +541,7 @@ fn a_name_that_is_something_else_elsewhere_is_no_use() {
     p.put("NOTES.md", "# Notes\n\n## The first part (`one`)\n\ntext\n\n## Other\n");
     has(
         &p.call("show NOTES.md#\"the first part\""),
-        &["## The first part", "5 text"],
+        &["## The first part", "\ntext\n"],
     );
 }
 
@@ -567,7 +567,7 @@ fn numbers_go_on_meaning_the_lines_they_were_shown_on_over_many_calls() {
         .collect();
     assert_eq!(p.read("a.txt"), expected);
     // a new look gives new numbers, for the lines it shows
-    has(&p.call("show a.txt:50-52"), &["50 line 49", "51 LINE 50"]);
+    has(&p.call("show a.txt:50-52"), &["== a.txt:50-52 of", "line 49\nLINE 50"]);
     has(&p.call("edit a.txt:50 line ==> now"), &["+now 49"]);
     // the line after the last one shown is counted on from there, whatever was put in above
     p.put("b.txt", &lines);
@@ -1311,4 +1311,63 @@ fn a_failure_with_a_picture_breaks_the_sequence() {
     }
     assert!(!fs::read_to_string(&log).unwrap().contains("\"repeated_failure\":true"));
     assert!(!uses::report(&log).contains("identical failed"));
+}
+
+#[test]
+fn partial_overlap_elides_unchanged_lines_and_reasks_show_full() {
+    let mut p = Place::new("partial-overlap");
+    p.put(
+        "long.txt",
+        &(1..=80).map(|n| format!("words on line {n}\n")).collect::<String>(),
+    );
+    has(&p.call("show long.txt:10-40"), &["words on line 10", "words on line 40"]);
+    let wider = p.call("show long.txt:1-60");
+    has(
+        &wider,
+        &[
+            "words on line 1",
+            "… long.txt:10-40 unchanged (shown earlier)",
+            "words on line 41",
+            "words on line 60",
+        ],
+    );
+    assert!(!wider.contains("words on line 20"), "{wider}");
+    // asking a second time sends the full range
+    has(&p.call("show long.txt:1-60"), &["words on line 20"]);
+}
+
+#[test]
+fn stale_line_swap_falls_back_to_file_match() {
+    let mut p = Place::new("stale-swap");
+    let body: String = (1..=30).map(|n| format!("item_{n} = {n}\n")).collect();
+    p.put("items.py", &body);
+    p.call("show items.py");
+    // an external change edits line 10, making the old line 10 mapping stale
+    p.put("items.py", &body.replace("item_10 = 10\n", "item_10 = 999\n"));
+    let r = p.bench.call("edit items.py:10 item_10 = 999 ==> item_10 = 1000");
+    assert!(!r.failed, "{}", r.text);
+    assert!(p.read("items.py").contains("item_10 = 1000"));
+}
+
+#[test]
+fn large_file_outlines_while_multi_file_batch_shows_medium_files_whole() {
+    let mut p = Place::new("whole-cap");
+    // two ~12 KB files fit together inside DEFAULT_BUDGET (64 KB) and each is under WHOLE_CAP (36 KB)
+    let medium = |tag: &str| -> String {
+        (0..150)
+            .map(|n| format!("pub fn {tag}_{n}(x: usize) -> usize {{\n    x + {n}\n}}\n\n"))
+            .collect()
+    };
+    p.put("src/m1.rs", &medium("one"));
+    p.put("src/m2.rs", &medium("two"));
+    let both = p.call("show src/m1.rs src/m2.rs");
+    has(&both, &["one_149", "two_149"]);
+    assert!(!both.contains("too long to send whole"), "{both}");
+    // a ~45 KB file exceeds WHOLE_CAP (36 KB) and outlines when queried bare
+    let huge: String = (0..700)
+        .map(|n| format!("pub fn big_{n}(x: usize) -> usize {{\n    x + {n}\n}}\n\n"))
+        .collect();
+    p.put("src/huge.rs", &huge);
+    let outlined = p.call("show src/huge.rs");
+    has(&outlined, &["too long to send whole: its outline"]);
 }

@@ -366,13 +366,14 @@ pub fn apply(file: &File, region: &Region, change: &Change) -> Result<Edited, Re
             } else {
                 line_ends(old)
             };
+            let nearby = matches!(region, Region::Lines(..));
             let mut said = Vec::new();
-            swap(file, (from, to), (&old, new), *all, &mut sheet, &mut said)?;
+            swap(file, (from, to), (&old, new), *all, nearby, &mut sheet, &mut said)?;
             // on one line a model writes a line's end as `\n`, which means nothing in code, only inside its strings
             if let Some(broken) = broken(&sheet, new, file.lang) {
                 sheet = fresh();
                 said = vec!["`\\n` outside quotes was taken as the end of a line".into()];
-                swap(file, (from, to), (&old, &broken), *all, &mut sheet, &mut said)?;
+                swap(file, (from, to), (&old, &broken), *all, nearby, &mut sheet, &mut said)?;
             }
             notes.append(&mut said);
         }
@@ -594,6 +595,7 @@ fn swap(
     (from, to): (usize, usize),
     (old, new): (&str, &str),
     all: bool,
+    nearby: bool,
     sheet: &mut Sheet,
     notes: &mut Vec<String>,
 ) -> Result<(), Refused> {
@@ -650,6 +652,17 @@ fn swap(
         } else {
             find(1, file.len())
         };
+        if let [at] = there.as_slice()
+            && nearby
+            && *at + 3 >= from
+            && *at <= to + 3
+        {
+            let k = olds.iter().position(|l| !l.trim().is_empty()).unwrap_or(0);
+            let block = (!new.is_empty()).then(|| reindent(new, olds[k], file.line(at + k), notes));
+            sheet.put(file.span(*at, at + olds.len() - 1), block.as_deref());
+            notes.push(format!("applied at line {at} (outside {from}-{to})"));
+            return Ok(());
+        }
         return Err(match there.as_slice() {
             [at] => elsewhere(file, *at, olds.len()),
             _ => missing(file, from, to, old),
@@ -694,9 +707,15 @@ fn swap(
     let hits = matches(scoped.clone());
     if hits.is_empty()
         && scoped != whole
-        && let [(at, _)] = matches(whole).as_slice()
+        && let [(a, b)] = matches(whole).as_slice()
     {
-        return Err(elsewhere(file, file.line_at(*at), 1));
+        let line = file.line_at(*a);
+        if nearby && line + 3 >= from && line <= to + 3 {
+            sheet.swap(*a..*b, new);
+            notes.push(format!("applied at line {line} (outside {from}-{to})"));
+            return Ok(());
+        }
+        return Err(elsewhere(file, line, 1));
     }
     match hits.len() {
         0 => Err(missing(file, from, to, old)),
@@ -1367,5 +1386,27 @@ mod tests {
             r.hunks
         );
         assert_eq!((r.added, r.removed), (1000, 1000));
+    }
+
+    #[test]
+    fn nearby_line_range_auto_applies_within_three_lines_and_refuses_farther() {
+        // `a + 1` is on line 7 of RUST; line 4 is 3 lines away (allowed), line 3 is 4 lines away (refused)
+        let ok = edit("a.rs", RUST, "edit a.rs:4 a + 1 ==> a + 2").unwrap();
+        assert!(ok.text.contains("    a + 2\n}"), "{}", ok.text);
+        assert!(ok.notes.iter().any(|n| n.contains("applied at line 7")), "{:?}", ok.notes);
+
+        // Multi-line swap off by 2 lines (lines 4-5 asked as 6-7)
+        let multi = edit(
+            "a.rs",
+            RUST,
+            "edit a.rs:6-7 <<E\n    if a > 1 {\n        return a;\n==>\n    if a > 9 {\n        return a;\nE",
+        )
+        .unwrap();
+        assert!(multi.text.contains("    if a > 9 {"), "{}", multi.text);
+        assert!(multi.notes.iter().any(|n| n.contains("applied at line 4")), "{:?}", multi.notes);
+
+        // Line 3 is 4 lines away from line 7 -> still refused
+        let far = edit("a.rs", RUST, "edit a.rs:3 a + 1 ==> a + 2").unwrap_err();
+        assert!(far.contains("once, at a.rs:7 in add"), "{far}");
     }
 }

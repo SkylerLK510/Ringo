@@ -437,13 +437,45 @@ impl<'a> Tree<'a> {
                 return Some(Found::Dir(rel));
             }
         }
+        // Common layout guesses: `src/pkg/a.py` when the repo has `pkg/a.py`, or `tests/` vs `test/`.
+        if let Some(alt) = match rel.split_once('/') {
+            Some(("src" | "lib" | "pkg" | "app", rest)) if !rest.is_empty() => Some(rest.to_string()),
+            Some(("tests", rest)) if !rest.is_empty() => Some(format!("test/{rest}")),
+            Some(("test", rest)) if !rest.is_empty() => Some(format!("tests/{rest}")),
+            None if rel == "tests" => Some("test".into()),
+            None if rel == "test" => Some("tests".into()),
+            _ => None,
+        } && let Ok(full) = crate::local_agent::confine_path(self.root, &alt)
+        {
+            if full.is_file() {
+                return Some(Found::File(alt));
+            }
+            if full.is_dir() {
+                return Some(Found::Dir(alt));
+            }
+        }
         if !rel.contains(['/', '.']) {
             return None;
         }
         let tail = format!("/{rel}");
         let mut hits: Vec<String> = self.list().iter().filter(|f| f.ends_with(&tail)).cloned().collect();
         match hits.len() {
-            0 => None,
+            0 => {
+                if rel.contains('/') {
+                    let mid = format!("/{rel}/");
+                    let mut dirs: Vec<String> = self
+                        .list()
+                        .iter()
+                        .filter_map(|f| f.find(&mid).map(|i| f[..i + mid.len() - 1].to_string()))
+                        .collect();
+                    dirs.sort();
+                    dirs.dedup();
+                    if dirs.len() == 1 {
+                        return dirs.pop().map(Found::Dir);
+                    }
+                }
+                None
+            }
             1 => hits.pop().map(Found::File),
             _ => Some(Found::Many(hits)),
         }
@@ -822,6 +854,29 @@ mod tests {
             |path, _| Some(path.to_string()),
         );
         assert_eq!(scanned, vec!["public.txt".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_handles_guessed_prefixes_test_dir_swap_and_nested_dir() {
+        let dir = std::env::temp_dir().join(format!("ringo-tree-resolve-{}", crate::task::request_id()));
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        std::fs::create_dir_all(dir.join("test")).unwrap();
+        std::fs::create_dir_all(dir.join("apps/web/components")).unwrap();
+        std::fs::write(dir.join("pkg/app.py"), "x = 1\n").unwrap();
+        std::fs::write(dir.join("test/test_app.py"), "def test_x(): pass\n").unwrap();
+        std::fs::write(dir.join("apps/web/components/btn.ts"), "export const b = 1;\n").unwrap();
+        let root = canonical(&dir).unwrap();
+        let tree = Tree::new(&root, None);
+
+        // Guessed `src/` prefix stripped when `pkg/app.py` exists
+        assert!(matches!(tree.resolve("src/pkg/app.py"), Some(Found::File(p)) if p == "pkg/app.py"));
+        // `tests/` swapped to `test/`
+        assert!(matches!(tree.resolve("tests/test_app.py"), Some(Found::File(p)) if p == "test/test_app.py"));
+        assert!(matches!(tree.resolve("tests"), Some(Found::Dir(d)) if d == "test"));
+        // Unique nested directory suffix match
+        assert!(matches!(tree.resolve("web/components"), Some(Found::Dir(d)) if d == "apps/web/components"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -122,7 +122,7 @@ fn core(offer: Offer) -> String {
     );
     if write {
         out.push_str(
-            "edit TARGET OLD ==> NEW    or `edit TARGET <<END`: the lines up to END replace the target\n\
+            "edit TARGET OLD ==> NEW    or `edit TARGET <<END` (replaces target, or holds OLD, a line `==>`, NEW)\n\
              after TARGET <<END / before TARGET <<END / write PATH <<END / delete TARGET / move PATH PATH / undo\n",
         );
     }
@@ -142,7 +142,7 @@ fn core(offer: Offer) -> String {
         _ => "more                  the other steps\n",
     });
     out.push_str(if write {
-        "An edit answers with what it changed, so no `diff` or `show` after it. Line numbers stay the ones you were shown."
+        "An edit answers with what it changed, so no `diff` or `show` after it."
     } else {
         "Files are read here, not changed."
     });
