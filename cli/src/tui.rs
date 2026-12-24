@@ -21,9 +21,11 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 use ratatui::{DefaultTerminal, Frame, Terminal};
+#[cfg(test)]
 use ringo_cli::routing::Role;
-use ringo_cli::task::{Task, TaskUpdate};
-use ringo_cli::{Agent, Decision, JobUsage, Kind, Mode, Said, Session, Status, Tier, is_wsl, routing};
+#[cfg(test)]
+use ringo_cli::task::TaskUpdate;
+use ringo_cli::{Agent, Decision, JobUsage, Kind, Mode, Said, Session, Status, Tier, is_wsl};
 use std::collections::VecDeque;
 use std::io::stdout;
 use std::path::{Path, PathBuf};
@@ -32,14 +34,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
 
+mod bg;
 mod commands;
 mod legacy;
 mod talk;
+mod tasks;
+use bg::{BgBus, BgEvent, Pick, panic_message};
 use commands::menu;
 pub use commands::{Cmd, DevCmd, OwnAgent, TaskCmd, parse};
 #[cfg(test)]
 use talk::{TALK_ROUNDS, agreed};
 use talk::{Talk, TalkStep};
+use tasks::reviewer;
 mod markdown;
 use markdown::{FittedLines, cols, fit, markdown_cached, markdown_cached_parts};
 #[cfg(test)]
@@ -268,21 +274,8 @@ fn save_history(line: &str) -> Result<(), String> {
     writeln!(file, "{}", serde_json::json!(line)).map_err(|e| format!("could not append to {}: {e}", path.display()))
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic".to_string()
-    }
-}
-
 /// The names Claude Code takes for its models whatever the plan (its `--model` aliases); it has no list to read.
 const CLAUDE_MODELS: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
-
-/// An agent's list of models being read (/model), off the shell's own thread.
-type Listing = std::thread::JoinHandle<Result<Vec<ringo_cli::Model>, String>>;
 
 /// A time to come, roughly: 40 min, 4 h 49 min, 2 d 13 h.
 fn fmt_until(secs: u64) -> String {
@@ -386,61 +379,6 @@ fn plan_rows(agent: &str, style: Style, plan: &ringo_cli::Plan, t: &Theme) -> Ve
         }
     }));
     rows
-}
-
-/// One agent's plan, as read in the background.
-type PlanRead = (Agent, Result<ringo_cli::Plan, String>);
-
-/// Ultra's choice of reviewer: the backend and why it is not the session's (empty when it is), or why none can review.
-type Pick = Result<(String, String), String>;
-
-/// The backend ultra's review runs on, and why it is not the session's `backend` when it is not: that backend, unless
-/// its plan has a limit used up or its agent is not set up; then the other subscription's (codex-chatgpt and claude
-/// stand in for each other) when that one can take it. `read` gives an agent's plan, or None when it is not set up,
-/// and is asked only as far as needed. A plan that could not be read counts as having room: the review then says
-/// itself whether it ran. Err: why neither can review now.
-fn reviewer(
-    backend: &str,
-    read: impl Fn(ringo_cli::Adapter) -> Option<Result<ringo_cli::Plan, String>>,
-    now: u64,
-) -> Pick {
-    use ringo_cli::Adapter::{Claude, Codex};
-    let first = match backend {
-        "codex-chatgpt" | "codex" => Codex,
-        "claude" => Claude,
-        _ => return Ok((backend.to_string(), String::new())), // the owner's own command: which plan it bills is unknown
-    };
-    let (other, preset) = if first == Codex {
-        (Claude, "claude")
-    } else {
-        (Codex, "codex-chatgpt")
-    };
-    let cannot = |adapter| -> Option<String> {
-        let name = if adapter == Codex { "Codex" } else { "Claude" };
-        let Some(plan) = read(adapter) else {
-            return Some(format!("{name} is not set up"));
-        };
-        let full = plan
-            .ok()?
-            .windows
-            .into_iter()
-            .find(|w| w.percent >= 100.0 && w.resets.is_none_or(|r| r > now))?;
-        let reset = full
-            .resets
-            .map(|r| format!(", starts over in {}", fmt_until(r - now)))
-            .unwrap_or_default();
-        Some(format!(
-            "{name} is out ({} {:.0}% used{reset})",
-            full.name, full.percent
-        ))
-    };
-    let Some(why) = cannot(first) else {
-        return Ok((backend.to_string(), String::new()));
-    };
-    match cannot(other) {
-        None => Ok((preset.to_string(), why)),
-        Some(also) => Err(format!("{why} and {also}")),
-    }
 }
 
 pub use ringo_cli::parse::fmt_tokens;
@@ -1286,8 +1224,6 @@ type Mark = (usize, usize, usize);
 /// How many entries the conversation keeps on screen before the oldest go (all of it is saved when the shell ends).
 const KEEP: usize = 20_000;
 
-type ReleaseCheck = (String, Option<crate::updates::Release>, Option<String>);
-
 type CapabilityProbe = (
     PathBuf,
     Instant,
@@ -1381,32 +1317,15 @@ struct App {
     /// `/update check` asked for a fresh background check of Ringo and connected agents.
     recheck: bool,
     update_ringo_now: bool,
-    /// The pipelines' release being checked or approved in the background (updates::check_release_detailed), and a
-    /// checked one waiting for `/update approve`.
-    releasing: Option<std::thread::JoinHandle<ReleaseCheck>>,
+    /// Unified background worker event bus (release checks, /doctor, verification gate, plan limits,
+    /// /model listing, and ultra quota probes).
+    bg: BgBus,
+    /// Checked pipeline release waiting for `/update approve`.
     release: Option<crate::updates::Release>,
-    /// Background `/status` / `/doctor` probe so subscription/environment checks never block the UI thread.
-    doctor_job: Option<std::thread::JoinHandle<String>>,
-    /// Background post-turn verification gate so local checks and cross-vendor review never block the UI thread.
-    #[allow(clippy::type_complexity)]
-    verify_job: Option<(
-        usize,
-        usize,
-        Agent,
-        std::thread::JoinHandle<(
-            ringo_cli::verify_gate::VerificationGate,
-            ringo_cli::verify_gate::GateRecord,
-        )>,
-    )>,
     /// Tracks `(retry_job_id, root_turn_id)` so the gate's retry turns share the original root turn's block cap.
     verify_retry_root: Option<(usize, usize)>,
     /// The gate's retry while it waits in the queue: its task (Ringo's words, not the owner's) and its root turn.
     check_retry: Option<(String, usize)>,
-    /// Plan reads under way, one thread an agent, each with whether its answer goes into the conversation (/usage)
-    /// or only into `limits` (the side panel's gauges).
-    plans: Vec<(Agent, bool, std::thread::JoinHandle<PlanRead>)>,
-    /// /model's read of the models an agent's plan offers, under way (see `ringo_cli::models`).
-    listing: Option<(Agent, Listing, bool)>,
     /// The models Codex's plan offers, as last read: /model's list to pick from. `asked`: read once for that list.
     offered: Vec<ringo_cli::Model>,
     asked_models: bool,
@@ -1431,7 +1350,6 @@ struct App {
     /// Explicit task starts never schedule automatic review or repair turns.
     task_turns: std::collections::HashSet<usize>,
     /// Ultra: the plan read a turn here started (the turn, the read), then its answer (see `reviewer`).
-    quota: Option<(usize, std::thread::JoinHandle<Pick>)>,
     reviewer: Option<(usize, Pick)>,
     /// Keypress-gated limit-hit handoff offer: (limited_agent, next_agent, task). Never auto-starts.
     limit_offer: Option<(Agent, Agent, String)>,
@@ -1755,14 +1673,10 @@ impl App {
             update: false,
             recheck: false,
             update_ringo_now: false,
-            releasing: None,
+            bg: BgBus::new(),
             release: None,
-            doctor_job: None,
-            verify_job: None,
             verify_retry_root: None,
             check_retry: None,
-            plans: Vec::new(),
-            listing: None,
             offered: Vec::new(),
             asked_models: false,
             limits: Vec::new(),
@@ -1776,7 +1690,6 @@ impl App {
             auto_retry: None,
             auto_retry_fresh: true,
             task_turns: Default::default(),
-            quota: None,
             reviewer: None,
             limit_offer: None,
         }
@@ -2524,7 +2437,7 @@ impl App {
         });
         let Some((agent, task, line)) = free.and_then(|i| self.queue.remove(i)) else {
             if self.talking.is_none()
-                && self.verify_job.is_none()
+                && self.bg.verify_running().is_none()
                 && let Some(note) = self.s.dispatch_transfer(&self.agents)
             {
                 self.say(format!("  {note}"));
@@ -2572,7 +2485,7 @@ impl App {
     fn after_end(&mut self, id: usize) {
         // the side panel's gauges, read again after a turn when the last read is ten minutes old
         // ceiling: a plan used up mid-turn shows at the next turn's end; /usage reads it at once
-        if self.limits_at.is_some_and(|at| at.elapsed() > LIMITS_FRESH) && self.plans.is_empty() {
+        if self.limits_at.is_some_and(|at| at.elapsed() > LIMITS_FRESH) && !self.bg.has_plans_in_flight() {
             let asked = self.plan_agents();
             self.read_limits(&asked, false);
         }
@@ -2698,7 +2611,7 @@ impl App {
                 Some((retry_id, root)) if retry_id == id => root,
                 _ => id,
             };
-            if let Some((running, ..)) = &self.verify_job {
+            if let Some(running) = self.bg.verify_running() {
                 self.say(format!(
                     "  check: #{id} not checked: the check of #{running} still runs"
                 ));
@@ -2707,7 +2620,7 @@ impl App {
                 let repo = self.s.repo.clone();
                 let (author_model, author_cost_usd) = (job.model.clone(), job.cost_usd);
                 self.s.jobs[id - 1].activity = "check: running ringo check...".into();
-                let handle = std::thread::spawn(move || {
+                self.bg.spawn_verify(id, root_turn_id, agent, move || {
                     let rec = gate.evaluate(
                         ringo_cli::verify_gate::GateRequest {
                             root_turn_id,
@@ -2723,7 +2636,6 @@ impl App {
                     );
                     (gate, rec)
                 });
-                self.verify_job = Some((id, root_turn_id, agent, handle));
             }
         }
         if !is_ultra || !changed_any || self.revision_id == Some(id) {
@@ -2735,7 +2647,7 @@ impl App {
             ));
             return;
         }
-        self.quota_done();
+        self.drain_bg_events();
         // ceiling: a turn that ends before its plan read answers (a read takes about a second, a turn that edits
         // several) is reviewed on /backend unchecked.
         let (backend, why) = match self.reviewer.take_if(|(turn, _)| *turn == id) {
@@ -3286,8 +3198,7 @@ impl App {
             self.main = *next;
         }
         Ok(format!(
-            "  {name} is gone from Ringo; its instructions file is untouched. The name is free again once Ringo \
-                    restarts (/restart)"
+            "  {name} is gone from Ringo; its instructions file is untouched. The name is free to reuse right away"
         ))
     }
 
@@ -3296,11 +3207,8 @@ impl App {
     fn read_limits(&mut self, agents: &[Agent], said: bool) {
         for &agent in agents {
             let program = self.s.program(agent);
-            self.plans.push((
-                agent,
-                said,
-                std::thread::spawn(move || (agent, ringo_cli::plan(agent, &program))),
-            ));
+            self.bg
+                .spawn_plan(agent, said, move || (agent, ringo_cli::plan(agent, &program)));
         }
         self.limits_at = Some(Instant::now());
     }
@@ -3312,7 +3220,7 @@ impl App {
         if !crate::updates::releases_on() {
             return None;
         }
-        if self.releasing.is_some() {
+        if self.bg.is_releasing() {
             return Some("  the pipelines' release is still being checked; it reports here when done".into());
         }
         if self.s.hold.is_some() || self.s.running() > 0 || self.checking.is_some() {
@@ -3323,7 +3231,7 @@ impl App {
             );
         }
         self.s.hold = Some(CHECKING.into());
-        self.releasing = Some(std::thread::spawn(|| crate::updates::check_release_detailed(true)));
+        self.bg.spawn_release(|| crate::updates::check_release_detailed(true));
         Some(
             "  checking the pipelines' release against this Ringo: an offline speed check, no model calls, up to \
               3 minutes; jobs wait until it finishes"
@@ -3331,185 +3239,194 @@ impl App {
         )
     }
 
-    /// The pipelines' check or approval, once it has answered.
-    fn release_done(&mut self) -> bool {
-        if !self.releasing.as_ref().is_some_and(|h| h.is_finished()) {
+    /// Drains all completed background worker events from [`BgBus`] in one pass, replacing per-handle polling.
+    fn drain_bg_events(&mut self) -> bool {
+        let events = self.bg.drain();
+        if events.is_empty() {
             return false;
         }
-        let Some(handle) = self.releasing.take() else {
-            return false;
-        };
-        if self.s.hold.as_deref() == Some(CHECKING) {
-            self.s.hold = None;
-        }
-        match handle.join() {
-            Ok((line, ready, err)) => {
-                if let Some(err) = err {
-                    self.record_failure("release-check", err);
+        for event in events {
+            match event {
+                BgEvent::Release(result) => {
+                    if self.s.hold.as_deref() == Some(CHECKING) {
+                        self.s.hold = None;
+                    }
+                    match result {
+                        Ok((line, ready, err)) => {
+                            if let Some(err) = err {
+                                self.record_failure("release-check", err);
+                            }
+                            if !line.is_empty() {
+                                self.say(line);
+                            }
+                            self.release = ready;
+                        }
+                        Err(msg) => {
+                            self.record_failure("release-check", format!("background worker panicked: {msg}"));
+                            self.say(format!(
+                                "  the pipelines' release check failed unexpectedly (background worker panicked: {msg})"
+                            ));
+                            self.release = None;
+                        }
+                    }
                 }
-                if !line.is_empty() {
-                    self.say(line);
+                BgEvent::Doctor(result) => match result {
+                    Ok(report) => self.say(report),
+                    Err(msg) => {
+                        self.record_failure("doctor", format!("background check panicked: {msg}"));
+                        self.say(format!(
+                            "  /doctor failed unexpectedly (background check panicked: {msg})"
+                        ));
+                    }
+                },
+                BgEvent::Verify {
+                    job_id,
+                    root_turn_id,
+                    author,
+                    result,
+                } => match result {
+                    Ok(boxed) => {
+                        let (gate_state, record) = *boxed;
+                        self.s.verify_gate.merge_from(gate_state);
+                        let line = record.last_line();
+                        if let Some(job) = self.s.jobs.get_mut(job_id.saturating_sub(1)) {
+                            job.activity = line.clone();
+                        }
+                        self.say(format!("  {line}"));
+                        if matches!(
+                            record.verdict,
+                            ringo_cli::verify_gate::GateVerdict::Blocked
+                                | ringo_cli::verify_gate::GateVerdict::NeedsAttention
+                        ) && self.s.cancel_shared_transfer(job_id)
+                        {
+                            self.say(format!("  handoff from #{job_id} cancelled after failed verification"));
+                        }
+                        if record.verdict == ringo_cli::verify_gate::GateVerdict::Blocked {
+                            let prompt = record.retry_prompt();
+                            self.check_retry = Some((prompt.clone(), root_turn_id));
+                            self.queue.push_front((author, prompt.clone(), prompt));
+                        }
+                    }
+                    Err(msg) => {
+                        self.record_failure("check", format!("background verification gate panicked: {msg}"));
+                        self.say(format!("  verification gate failed unexpectedly: {msg}"));
+                    }
+                },
+                BgEvent::Plan {
+                    agent: expected_agent,
+                    said,
+                    result,
+                } => {
+                    let (agent, result) = match result {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            self.record_failure(
+                                "plan-limits",
+                                format!("{} plan check panicked: {msg}", expected_agent.name()),
+                            );
+                            if said {
+                                let (style, t) = (self.agent_style(expected_agent), self.theme);
+                                self.out.push(agent_head(
+                                    expected_agent.name(),
+                                    style,
+                                    &format!(" · plan check failed unexpectedly (background worker panicked: {msg})"),
+                                    &t,
+                                ));
+                                self.last = 0;
+                            }
+                            continue;
+                        }
+                    };
+                    if let Err(ref e) = result {
+                        self.record_failure("plan-limits", format!("{}: {e}", agent.name()));
+                    }
+                    let (style, t) = (self.agent_style(agent), self.theme);
+                    let (plan, why) = match result {
+                        Ok(plan) => (Some(plan), None),
+                        Err(e) => match (agent.spec().adapter, &self.s.claude_limits, &self.s.codex_limits) {
+                            (ringo_cli::Adapter::Claude, Some(info), _) => (
+                                Some(ringo_cli::claude_plan_from_event(info)),
+                                Some(format!(
+                                    "from this session's last claude turn; its own answer failed: {e}"
+                                )),
+                            ),
+                            (ringo_cli::Adapter::Codex, _, Some(snapshot)) => (
+                                Some(ringo_cli::codex_plan(&serde_json::json!({"rateLimits": snapshot}))),
+                                Some(format!(
+                                    "from this session's last codex turn; its own answer failed: {e}"
+                                )),
+                            ),
+                            _ => (None, Some(e)),
+                        },
+                    };
+                    if let Some(plan) = &plan {
+                        self.limits.retain(|(a, _)| *a != agent);
+                        self.limits.push((agent, plan.clone()));
+                        let order = |a: &Agent| self.agents.iter().position(|x| x == a);
+                        let mut limits = std::mem::take(&mut self.limits);
+                        limits.sort_by_key(|(a, _)| order(a));
+                        self.limits = limits;
+                    }
+                    if !said {
+                        continue;
+                    }
+                    match (plan, why) {
+                        (Some(plan), why) => {
+                            self.out.extend(plan_rows(agent.name(), style, &plan, &t));
+                            if let Some(why) = why {
+                                self.out.push(Out::Line(Line::styled(format!("    {why}"), t.dim), 4));
+                            }
+                        }
+                        (None, why) => self.out.push(agent_head(
+                            agent.name(),
+                            style,
+                            &format!(" · {}", why.unwrap_or_default()),
+                            &t,
+                        )),
+                    }
+                    self.last = 0;
                 }
-                self.release = ready;
-            }
-            Err(payload) => {
-                let msg = panic_message(payload.as_ref());
-                self.record_failure("release-check", format!("background worker panicked: {msg}"));
-                self.say(format!(
-                    "  the pipelines' release check failed unexpectedly (background worker panicked: {msg})"
-                ));
-                self.release = None;
+                BgEvent::Models { agent, said, result } => {
+                    let read = match result {
+                        Ok(r) => r,
+                        Err(msg) => Err(format!("background worker panicked: {msg}")),
+                    };
+                    match &read {
+                        Ok(models) if !models.is_empty() => self.offered = models.clone(),
+                        Ok(_) => {}
+                        Err(e) => self.record_failure("model-list", format!("{}: {e}", agent.name())),
+                    }
+                    if said {
+                        self.say_models(agent, read);
+                    }
+                }
+                BgEvent::Quota { job_id, result } => {
+                    let answer = match result {
+                        Ok(answer) => answer,
+                        Err(msg) => {
+                            self.record_failure(
+                                "ultra-quota",
+                                format!(
+                                    "job #{job_id} quota check panicked: {msg}; falling back to {}",
+                                    self.s.backend
+                                ),
+                            );
+                            Ok((self.s.backend.clone(), String::new()))
+                        }
+                    };
+                    if let Err(why) = &answer
+                        && self.s.job(job_id).is_ok_and(|j| j.running())
+                    {
+                        self.say(format!(
+                            "  ultra: {why}, so #{job_id}'s change will not be reviewed (Esc stops the turn)"
+                        ));
+                    }
+                    self.reviewer = Some((job_id, answer));
+                }
             }
         }
         true
     }
-
-    /// Background `/status` / `/doctor` probe result once finished.
-    fn doctor_done(&mut self) -> bool {
-        if !self.doctor_job.as_ref().is_some_and(|h| h.is_finished()) {
-            return false;
-        }
-        match self.doctor_job.take().map(|h| h.join()) {
-            Some(Ok(report)) => {
-                self.say(report);
-                true
-            }
-            Some(Err(payload)) => {
-                let msg = panic_message(payload.as_ref());
-                self.record_failure("doctor", format!("background check panicked: {msg}"));
-                self.say(format!(
-                    "  /doctor failed unexpectedly (background check panicked: {msg})"
-                ));
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Background post-turn verification gate completion; sends bounded retry feedback when `Blocked`.
-    fn verify_done(&mut self) -> bool {
-        if !self.verify_job.as_ref().is_some_and(|(_, _, _, h)| h.is_finished()) {
-            return false;
-        }
-        let Some((job_id, root_turn_id, author, handle)) = self.verify_job.take() else {
-            return false;
-        };
-        match handle.join() {
-            Ok((gate_state, record)) => {
-                self.s.verify_gate.merge_from(gate_state);
-                let line = record.last_line();
-                if let Some(job) = self.s.jobs.get_mut(job_id.saturating_sub(1)) {
-                    job.activity = line.clone();
-                }
-                self.say(format!("  {line}"));
-                if matches!(
-                    record.verdict,
-                    ringo_cli::verify_gate::GateVerdict::Blocked | ringo_cli::verify_gate::GateVerdict::NeedsAttention
-                ) && self.s.cancel_shared_transfer(job_id)
-                {
-                    self.say(format!("  handoff from #{job_id} cancelled after failed verification"));
-                }
-                if record.verdict == ringo_cli::verify_gate::GateVerdict::Blocked {
-                    // Ringo's own turn, queued like a review's revision: never steered into a running turn (its job
-                    // would carry no root), never echoed or recorded as the owner's words, and its own job keeps the
-                    // root turn's block count (`dispatch`)
-                    let prompt = record.retry_prompt();
-                    self.check_retry = Some((prompt.clone(), root_turn_id));
-                    self.queue.push_front((author, prompt.clone(), prompt));
-                }
-                true
-            }
-            Err(payload) => {
-                let msg = panic_message(payload.as_ref());
-                self.record_failure("check", format!("background verification gate panicked: {msg}"));
-                self.say(format!("  verification gate failed unexpectedly: {msg}"));
-                true
-            }
-        }
-    }
-
-    /// The plan reads that have answered: kept for the side panel, and as gauges in the conversation for /usage.
-    fn plans_done(&mut self) -> bool {
-        let (done, running): (Vec<_>, Vec<_>) = std::mem::take(&mut self.plans)
-            .into_iter()
-            .partition(|(_, _, h)| h.is_finished());
-        self.plans = running;
-        for (expected_agent, said, handle) in done {
-            let (agent, result) = match handle.join() {
-                Ok(v) => v,
-                Err(payload) => {
-                    let msg = panic_message(payload.as_ref());
-                    self.record_failure(
-                        "plan-limits",
-                        format!("{} plan check panicked: {msg}", expected_agent.name()),
-                    );
-                    if said {
-                        let (style, t) = (self.agent_style(expected_agent), self.theme);
-                        self.out.push(agent_head(
-                            expected_agent.name(),
-                            style,
-                            &format!(" · plan check failed unexpectedly (background worker panicked: {msg})"),
-                            &t,
-                        ));
-                        self.last = 0;
-                    }
-                    continue;
-                }
-            };
-            if let Err(ref e) = result {
-                self.record_failure("plan-limits", format!("{}: {e}", agent.name()));
-            }
-            let (style, t) = (self.agent_style(agent), self.theme);
-            // Claude's own answer is experimental: a turn's last rate-limit event, when there is one, stands in. For
-            // Codex the snapshot its turns' live rate-limit updates built does.
-            let (plan, why) = match result {
-                Ok(plan) => (Some(plan), None),
-                Err(e) => match (agent.spec().adapter, &self.s.claude_limits, &self.s.codex_limits) {
-                    (ringo_cli::Adapter::Claude, Some(info), _) => (
-                        Some(ringo_cli::claude_plan_from_event(info)),
-                        Some(format!(
-                            "from this session's last claude turn; its own answer failed: {e}"
-                        )),
-                    ),
-                    (ringo_cli::Adapter::Codex, _, Some(snapshot)) => (
-                        Some(ringo_cli::codex_plan(&serde_json::json!({"rateLimits": snapshot}))),
-                        Some(format!(
-                            "from this session's last codex turn; its own answer failed: {e}"
-                        )),
-                    ),
-                    _ => (None, Some(e)),
-                },
-            };
-            if let Some(plan) = &plan {
-                self.limits.retain(|(a, _)| *a != agent);
-                self.limits.push((agent, plan.clone()));
-                let order = |a: &Agent| self.agents.iter().position(|x| x == a);
-                let mut limits = std::mem::take(&mut self.limits);
-                limits.sort_by_key(|(a, _)| order(a));
-                self.limits = limits;
-            }
-            if !said {
-                continue;
-            }
-            match (plan, why) {
-                (Some(plan), why) => {
-                    self.out.extend(plan_rows(agent.name(), style, &plan, &t));
-                    if let Some(why) = why {
-                        self.out.push(Out::Line(Line::styled(format!("    {why}"), t.dim), 4));
-                    }
-                }
-                (None, why) => self.out.push(agent_head(
-                    agent.name(),
-                    style,
-                    &format!(" · {}", why.unwrap_or_default()),
-                    &t,
-                )),
-            }
-            self.last = 0;
-        }
-        self.plans.is_empty()
-    }
-
     /// The models an agent's turns can be given, for /model's list: Claude Code's aliases, or what Codex's plan
     /// offered when last read, each with what to say of it; `default` first.
     fn models_of(&self, agent: Agent) -> Vec<(String, String)> {
@@ -3639,7 +3556,7 @@ impl App {
 
     /// Reads what Codex's plan offers, once and unseen, when /model is being typed: its list needs the names.
     fn want_models(&mut self) {
-        if self.asked_models || self.listing.is_some() || !self.input.starts_with(&['/', 'm', 'o', 'd', 'e', 'l']) {
+        if self.asked_models || self.bg.is_listing() || !self.input.starts_with(&['/', 'm', 'o', 'd', 'e', 'l']) {
             return;
         }
         let codex = self
@@ -3650,35 +3567,9 @@ impl App {
         self.asked_models = true;
         if let Some(agent) = codex {
             let program = self.s.program(agent);
-            self.listing = Some((
-                agent,
-                std::thread::spawn(move || ringo_cli::models(agent, &program)),
-                false,
-            ));
+            self.bg
+                .spawn_models(agent, false, move || ringo_cli::models(agent, &program));
         }
-    }
-
-    /// /model's list of an agent's models, once it has answered.
-    fn models_done(&mut self) -> bool {
-        let Some((agent, read, said)) = self.listing.take_if(|(_, read, _)| read.is_finished()) else {
-            return false;
-        };
-        let read = match read.join() {
-            Ok(r) => r,
-            Err(payload) => Err(format!(
-                "background worker panicked: {}",
-                panic_message(payload.as_ref())
-            )),
-        };
-        match &read {
-            Ok(models) if !models.is_empty() => self.offered = models.clone(),
-            Ok(_) => {}
-            Err(e) => self.record_failure("model-list", format!("{}: {e}", agent.name())),
-        }
-        if said {
-            self.say_models(agent, read); // else it was read for the list under the input, which shows it
-        }
-        true
     }
 
     /// The models an agent's plan offers, into the conversation (/model).
@@ -3719,520 +3610,6 @@ impl App {
             )),
         }
         self.last = 0;
-    }
-
-    /// Ultra's plan read, once it has answered: which backend the turn's review will run on. When no plan has room,
-    /// the owner hears it while the turn still runs, so they can stop it.
-    fn quota_done(&mut self) -> bool {
-        let Some((id, read)) = self.quota.take_if(|(_, read)| read.is_finished()) else {
-            return false;
-        };
-        let answer = match read.join() {
-            Ok(answer) => answer,
-            Err(payload) => {
-                let msg = panic_message(payload.as_ref());
-                self.record_failure(
-                    "ultra-quota",
-                    format!(
-                        "job #{id} quota check panicked: {msg}; falling back to {}",
-                        self.s.backend
-                    ),
-                );
-                Ok((self.s.backend.clone(), String::new()))
-            }
-        };
-        if let Err(why) = &answer
-            && self.s.job(id).is_ok_and(|j| j.running())
-        {
-            self.say(format!(
-                "  ultra: {why}, so #{id}'s change will not be reviewed (Esc stops the turn)"
-            ));
-        }
-        self.reviewer = Some((id, answer));
-        true
-    }
-
-    /// Persistent owner tasks. Resume prepares a draft; start explicitly launches one assigned worker turn.
-    fn task(&mut self, command: TaskCmd) -> Result<Option<String>, String> {
-        let store = self.s.task_store()?;
-        let selected = || {
-            self.s
-                .selected_task
-                .clone()
-                .ok_or("no task selected: /task select ID, or /task create OBJECTIVE".to_string())
-        };
-        let load_selected = || store.load(&selected()?).map_err(|e| e.to_string());
-        let text = match command {
-            TaskCmd::List => {
-                let tasks = store.list().map_err(|e| e.to_string())?;
-                if tasks.is_empty() {
-                    "  no persistent tasks in this repository; /task create OBJECTIVE makes one (ordinary chat stays unchanged)".into()
-                } else {
-                    tasks
-                        .into_iter()
-                        .map(|task| {
-                            format!(
-                                "  {} · r{} · {}{}",
-                                task.id,
-                                task.revision,
-                                task.objective.text,
-                                if self.s.selected_task.as_deref() == Some(task.id.as_str()) {
-                                    " · selected"
-                                } else {
-                                    ""
-                                }
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }
-            }
-            TaskCmd::Create(objective) => {
-                let task = store
-                    .create(&ringo_cli::task::request_id(), &objective)
-                    .map_err(|e| e.to_string())?;
-                self.s.select_task(&task.id)?;
-                format!("  created and selected {}\n{}", task.id, task.concise_view())
-            }
-            TaskCmd::Inspect(id) => {
-                let id = id.map_or_else(selected, Ok)?;
-                store.load(&id).map_err(|e| e.to_string())?.concise_view()
-            }
-            TaskCmd::Select(id) => {
-                let task = self.s.select_task(&id)?;
-                format!("  selected {}\n{}", task.id, task.concise_view())
-            }
-            TaskCmd::Resume(id) => {
-                if !self.input.is_empty() {
-                    return Err("the input already holds a draft; send or clear it before /task resume".into());
-                }
-                let task = match id {
-                    Some(id) => self.s.select_task(&id)?,
-                    None => load_selected()?,
-                };
-                let next = task.next_action.as_ref().unwrap_or(&task.objective).text.clone();
-                self.input = next.chars().collect();
-                self.cursor = self.input.len();
-                format!(
-                    "  selected {} at revision {}; its next action (or objective) is in the input. Enter sends it through \
-                         the existing agent conversation; no agent was started. Worker: {}",
-                    task.id,
-                    task.revision,
-                    self.worker_line(&task)
-                )
-            }
-            TaskCmd::Start => {
-                if !self.input.is_empty() {
-                    return Err("the input already holds a draft; send or clear it before /task start".into());
-                }
-                let task = load_selected()?;
-                let effective = self
-                    .effective_assignment(&task, Role::Worker)?
-                    .ok_or("no worker assignment: /task assign worker AGENT [MODEL]")?;
-                if self.must_wait(effective.agent) {
-                    return Err(
-                        "worker must wait for queued work or the current review; retry /task start when it finishes"
-                            .into(),
-                    );
-                }
-                let capability = self.capability(effective.agent);
-                if let Some(problem) = capability.readiness.problem() {
-                    return Err(format!(
-                        "worker {} is unavailable: {problem}. No model call was started",
-                        effective.agent.name()
-                    ));
-                }
-                let prompt = task.next_action.as_ref().unwrap_or(&task.objective).text.clone();
-                let head = format!(
-                    "  starting worker {} · {} · one turn; no checks or review were started",
-                    effective.summary(),
-                    capability.summary()
-                );
-                let expanded = self.s.expand(&prompt)?;
-                self.s.peers.clear();
-                // the task's stored text, not a line the owner typed now: no owner words, so no ledger rule
-                self.s.owner_words = None;
-                let id = self.s.launch_agent_with_model(
-                    effective.agent,
-                    !effective.agent.spec().read,
-                    &expanded,
-                    effective.model.as_deref(),
-                )?;
-                self.task_turns.insert(id);
-                let note: Option<String> = (expanded != prompt).then(|| format!("  expanded task:\n{expanded}"));
-                format!("{head}{}", note.map(|n| format!("\n{n}")).unwrap_or_default())
-            }
-            TaskCmd::Assign { role, agent, model } => {
-                let before = load_selected()?;
-                let agent = self.set_up_agent(&agent)?;
-                if role != Role::Worker && !agent.spec().read {
-                    return Err(format!("{} does not support the {role} role", agent.name()));
-                }
-                if let Some(model) = &model
-                    && let Some(problem) = routing::model_problem(agent, model)
-                {
-                    return Err(problem);
-                }
-                let task = store
-                    .update(
-                        &before.id,
-                        before.revision,
-                        &ringo_cli::task::request_id(),
-                        TaskUpdate::Assign {
-                            role,
-                            agent: agent.name().into(),
-                            model,
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
-                let capability = self.capability(agent);
-                format!(
-                    "  assigned {role} to {}{} at revision {} · {}\n  /task progress shows the effective assignment",
-                    agent.name(),
-                    task.assignment(role)
-                        .and_then(|a| a.model.as_ref())
-                        .map(|m| format!("/{m}"))
-                        .unwrap_or_default(),
-                    task.revision,
-                    capability.summary()
-                )
-            }
-            TaskCmd::Unassign(role) => {
-                let before = load_selected()?;
-                let task = store
-                    .update(
-                        &before.id,
-                        before.revision,
-                        &ringo_cli::task::request_id(),
-                        TaskUpdate::Unassign(role),
-                    )
-                    .map_err(|e| e.to_string())?;
-                format!(
-                    "  {role} is unassigned at revision {}; no other role changes",
-                    task.revision
-                )
-            }
-            TaskCmd::Capabilities(agent) => {
-                let agents: Vec<Agent> = match agent {
-                    Some(name) => vec![self.set_up_agent(&name)?],
-                    None => self.agents.clone(),
-                };
-                let mut lines = Vec::new();
-                for agent in agents {
-                    lines.push(format!("  {}", self.capability(agent).summary()));
-                }
-                lines.push(format!(
-                    "  {}",
-                    routing::local_worker_capability(&self.s.ringo_home).summary()
-                ));
-                lines.join("\n")
-            }
-            TaskCmd::Progress => self.task_progress(&load_selected()?)?,
-            TaskCmd::CheckRun {
-                request,
-                seconds,
-                command,
-            } => {
-                let check = self
-                    .s
-                    .check_store()?
-                    .run(&load_selected()?, &request, seconds, &command)?;
-                format!(
-                    "  check {}: {} · zero model calls; /task progress shows results. Passing does not accept the task",
-                    check.id,
-                    self.s.check_store()?.status(&load_selected()?, &check)
-                )
-            }
-            TaskCmd::CheckCancel(id) => {
-                self.s.check_store()?.cancel(&load_selected()?, &id)?;
-                format!("  cancellation requested for {id}; /task progress shows the recorded outcome")
-            }
-            TaskCmd::Attach(job_id) => {
-                let before = load_selected()?;
-                let job = ringo_cli::task::JobRef::from_job(self.s.job(job_id)?).map_err(|e| e.to_string())?;
-                let task = store
-                    .attach(&before.id, before.revision, &ringo_cli::task::request_id(), job)
-                    .map_err(|e| e.to_string())?;
-                format!(
-                    "  attached agent job #{job_id} to {} at revision {}; its durable evidence references are stored",
-                    task.id, task.revision
-                )
-            }
-            TaskCmd::Graph { verb, arg } => {
-                let id = selected()?;
-                let task = store.load(&id).map_err(|e| e.to_string())?;
-                let task_dir = store.task_dir(&id).map_err(|e| e.to_string())?;
-                let orch = ringo_cli::orchestrate::Orchestrator::open(&self.s.repo, &task_dir)?;
-                match verb.as_str() {
-                    "load" => {
-                        let path = arg.ok_or("/task graph load PATH")?;
-                        let graph = orch.load_graph_file(std::path::Path::new(&path))?;
-                        store
-                            .bind_orchestration(
-                                &id,
-                                task.revision,
-                                &ringo_cli::task::request_id(),
-                                Some(ringo_cli::htn::graph_path(&task_dir).display().to_string()),
-                                task.active_worktrees.clone(),
-                                task.last_merge_receipt.clone(),
-                            )
-                            .map_err(|e| e.to_string())?;
-                        format!("  loaded {} graph nodes", graph.nodes.len())
-                    }
-                    "plan" | "status" => format!(
-                        "  {}",
-                        serde_json::to_string_pretty(&orch.status()?).map_err(|e| e.to_string())?
-                    ),
-                    "dispatch" => {
-                        let created = orch.dispatch()?;
-                        store
-                            .bind_orchestration(
-                                &id,
-                                task.revision,
-                                &ringo_cli::task::request_id(),
-                                task.htn_graph_path.clone(),
-                                orch.active_worktrees()?,
-                                task.last_merge_receipt.clone(),
-                            )
-                            .map_err(|e| e.to_string())?;
-                        let mut out = format!("  dispatched {} workers (no model call)", created.len());
-                        for record in created {
-                            out.push_str(&format!("\n  {} {}", record.node_id, record.path.display()));
-                        }
-                        out
-                    }
-                    "complete" => {
-                        let node = arg.ok_or("/task graph complete NODE")?;
-                        let report = orch.complete(&node, false)?;
-                        format!(
-                            "  {} {:?}{}",
-                            report.node_id,
-                            report.verdict,
-                            if report.hollow.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" · {}", report.hollow.join(", "))
-                            }
-                        )
-                    }
-                    "merge" => {
-                        let receipt = orch.merge()?;
-                        store
-                            .bind_orchestration(
-                                &id,
-                                task.revision,
-                                &ringo_cli::task::request_id(),
-                                task.htn_graph_path.clone(),
-                                task.active_worktrees.clone(),
-                                Some(receipt.clone()),
-                            )
-                            .map_err(|e| e.to_string())?;
-                        format!(
-                            "  merged {} -> {}",
-                            receipt.pre_merge_head_sha, receipt.merge_commit_sha
-                        )
-                    }
-                    "undo" => {
-                        let receipt = task.last_merge_receipt.clone().ok_or("no merge receipt on this task")?;
-                        orch.undo(&receipt)?;
-                        format!("  undid merge {}", receipt.merge_commit_sha)
-                    }
-                    "prune" => format!("  pruned {}", orch.prune()?),
-                    other => return Err(format!("unknown graph command {other}")),
-                }
-            }
-            TaskCmd::Update(update) => {
-                let before = load_selected()?;
-                let task = store
-                    .update(&before.id, before.revision, &ringo_cli::task::request_id(), update)
-                    .map_err(|e| e.to_string())?;
-                format!(
-                    "  updated {} to revision {}\n{}",
-                    task.id,
-                    task.revision,
-                    task.concise_view()
-                )
-            }
-        };
-        Ok(Some(text))
-    }
-
-    /// An agent named by this shell, set up here. Unknown or not set up is refused before anything is stored or run.
-    fn set_up_agent(&self, name: &str) -> Result<Agent, String> {
-        let agent = Agent::from_name(name).ok_or_else(|| {
-            format!(
-                "no agent {name}: the agents here are {}",
-                self.agents.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ")
-            )
-        })?;
-        if !self.agents.contains(&agent) {
-            return Err(format!("{} is not set up here; /setup adds it", agent.name()));
-        }
-        Ok(agent)
-    }
-
-    /// One agent's capability, from probes that make no model call (installed program, the agent's own sign-in
-    /// status). Called only by explicit commands, so a status command never holds up an ordinary turn.
-    fn capability(&self, agent: Agent) -> routing::Capability {
-        let program = self.s.program(agent);
-        let mut probes = self.capability_probes.borrow_mut();
-        let entry = probes
-            .entry(agent)
-            .or_insert_with(|| (PathBuf::new(), Instant::now(), std::sync::mpsc::channel().1, None));
-        if entry.0 != program || entry.1.elapsed() > Duration::from_secs(10) {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let path = program.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(ringo_cli::sign_in(agent, &path));
-            });
-            *entry = (program.clone(), Instant::now(), rx, None);
-        }
-        match entry.2.try_recv() {
-            Ok(answer) => entry.3 = Some(answer),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) if entry.3.is_none() => {
-                entry.3 = Some(ringo_cli::SignIn::No(
-                    "sign-in check failed unexpectedly (background worker disconnected)".into(),
-                ));
-            }
-            Err(_) => {}
-        }
-        let sign_in = entry.3.clone().unwrap_or_else(|| {
-            ringo_cli::SignIn::No("checking sign-in in background; retry this command shortly".into())
-        });
-        routing::agent_capability(
-            agent,
-            &program,
-            self.s.installed(agent),
-            &sign_in,
-            self.s.git,
-            self.s.mode == Mode::Read,
-        )
-    }
-
-    /// The assignment a role resolves to in this task, or None when the role is unassigned. An assigned agent that is
-    /// not set up here is an error, never a silent substitution.
-    fn effective_assignment(&self, task: &Task, role: Role) -> Result<Option<routing::Effective>, String> {
-        let Some(item) = task.assignment(role) else {
-            return Ok(None);
-        };
-        let agent = Agent::from_name(&item.agent)
-            .ok_or_else(|| format!("{role} names agent {:?}, which Ringo does not know", item.agent))?;
-        if !self.agents.contains(&agent) {
-            return Err(format!(
-                "{role} names {}, which is not set up here; /setup adds it",
-                agent.name()
-            ));
-        }
-        if role != Role::Worker && !agent.spec().read {
-            return Err(format!(
-                "{role}: {} is unavailable: adapter does not support this role",
-                agent.name()
-            ));
-        }
-        Ok(Some(routing::effective(
-            role,
-            agent,
-            item.model.as_deref(),
-            self.s.models.get(&agent).map(String::as_str),
-        )))
-    }
-
-    fn worker_line(&self, task: &Task) -> String {
-        match self.effective_assignment(task, Role::Worker) {
-            Ok(Some(effective)) => {
-                let capability = self.capability(effective.agent);
-                match capability.readiness.problem() {
-                    None => effective.summary(),
-                    Some(problem) => format!("{} (unavailable: {problem})", effective.summary()),
-                }
-            }
-            Ok(None) => "unassigned (/task assign worker AGENT [MODEL])".into(),
-            Err(why) => why,
-        }
-    }
-
-    /// One concise view of the task's real state. Checks and review are reported as not recorded rather than guessed:
-    /// this change stores assignments and reads durable job usage, and the check/review workflow is the next one.
-    fn task_progress(&self, task: &Task) -> Result<String, String> {
-        let mut out = vec![
-            format!(
-                "  task {} · revision {} · {}",
-                task.id,
-                task.revision,
-                task.repository.path.display()
-            ),
-            format!("  Objective: {}", task.objective.text),
-            "  Effective assignments:".into(),
-        ];
-        for role in Role::ALL {
-            out.push(match self.effective_assignment(task, role) {
-                Ok(Some(effective)) => {
-                    let capability = self.capability(effective.agent);
-                    match capability.readiness.problem() {
-                        None => format!(
-                            "    {role}: {} · available · usage {} · edit {}",
-                            effective.summary(),
-                            capability.usage.name(),
-                            capability.edit
-                        ),
-                        Some(problem) => format!("    {role}: {} · unavailable: {problem}", effective.summary()),
-                    }
-                }
-                Ok(None) => format!("    {role}: unassigned"),
-                Err(why) => format!("    {role}: {why}"),
-            });
-        }
-        out.push(format!(
-            "  Next action: {}",
-            task.next_action.as_ref().map_or("not set", |next| next.text.as_str())
-        ));
-        out.push("  Operations:".into());
-        if task.jobs.is_empty() {
-            out.push("    none attached (/task attach #N records an agent job's durable answer and evidence)".into());
-        }
-        for job in &task.jobs {
-            let state = match self.s.job_by_dir(&job.directory) {
-                Some(live) => status_label(&live.status),
-                None if job.status_at_attach == "running" => {
-                    "unknown (attached while running; no process evidence after restart)".into()
-                }
-                None => format!("{} (at attach)", job.status_at_attach),
-            };
-            let evidence = job
-                .evidence
-                .iter()
-                .map(|item| {
-                    let path = Path::new(&item.reference);
-                    let name = path
-                        .file_name()
-                        .map_or_else(|| item.reference.clone(), |n| n.to_string_lossy().into_owned());
-                    format!("{name} {}", if path.exists() { "present" } else { "missing" })
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push(format!(
-                "    #{} {} · {state} · {evidence} · {}",
-                job.shell_id,
-                job.agent,
-                usage_line(&self.s.job_usage(&job.directory))
-            ));
-        }
-        out.push("  Checks (passing does not accept the task):".into());
-        out.extend(self.s.check_store()?.progress(task));
-        out.push("  Review: none recorded (reviews stay /review until the next change)".into());
-        let mut actions: Vec<String> = Role::ALL
-            .iter()
-            .filter(|role| task.assignment(**role).is_none())
-            .map(|role| format!("choose a {role} assignment (/task assign {role} AGENT)"))
-            .collect();
-        if let Some((id, _)) = self.s.pending() {
-            actions.push(format!("answer #{id}'s waiting permission"));
-        }
-        if actions.is_empty() {
-            actions.push("none: /task start runs the worker's next action as one turn".into());
-        }
-        out.push(format!("  Owner action: {}", actions.join("; ")));
-        Ok(out.join("\n"))
     }
 
     fn turn(&mut self, agent: Agent, task: &str) -> Result<Option<String>, String> {
@@ -4287,26 +3664,23 @@ impl App {
                 .map(|a| (*a, self.s.program(*a)))
                 .collect();
             let (backend, limits) = (self.s.backend.clone(), self.s.claude_limits.clone());
-            self.quota = Some((
-                id,
-                std::thread::spawn(move || {
-                    let read = |adapter| {
-                        let (agent, program) = set_up.iter().find(|(a, _)| a.spec().adapter == adapter)?;
-                        // Claude's own answer is experimental: this session's last rate-limit event stands in, as in /usage
-                        Some(ringo_cli::plan(*agent, program).or_else(|e| match &limits {
-                            Some(info) if adapter == ringo_cli::Adapter::Claude => {
-                                Ok(ringo_cli::claude_plan_from_event(info))
-                            }
-                            _ => Err(e),
-                        }))
-                    };
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    reviewer(&backend, read, now)
-                }),
-            ));
+            self.bg.spawn_quota(id, move || {
+                let read = |adapter| {
+                    let (agent, program) = set_up.iter().find(|(a, _)| a.spec().adapter == adapter)?;
+                    // Claude's own answer is experimental: this session's last rate-limit event stands in, as in /usage
+                    Some(ringo_cli::plan(*agent, program).or_else(|e| match &limits {
+                        Some(info) if adapter == ringo_cli::Adapter::Claude => {
+                            Ok(ringo_cli::claude_plan_from_event(info))
+                        }
+                        _ => Err(e),
+                    }))
+                };
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                reviewer(&backend, read, now)
+            });
         }
         let (expanded_chars, task_chars) = (expanded.chars().count(), task.chars().count());
         Ok((expanded_chars != task_chars).then(|| {
@@ -4751,19 +4125,17 @@ impl App {
                     .iter()
                     .copied()
                     .find(|a| a.spec().adapter == ringo_cli::Adapter::Codex && self.s.installed(*a));
-                match (&mut self.listing, lists) {
-                    (Some((.., said)), _) => *said = true, // being read for the list under the input: shown when it is in
-                    (None, Some(agent)) if !self.offered.is_empty() => self.say_models(agent, Ok(self.offered.clone())),
-                    (None, Some(agent)) => {
+                if !self.bg.mark_listing_said()
+                    && let Some(agent) = lists
+                {
+                    if !self.offered.is_empty() {
+                        self.say_models(agent, Ok(self.offered.clone()));
+                    } else {
                         let program = self.s.program(agent);
                         self.asked_models = true;
-                        self.listing = Some((
-                            agent,
-                            std::thread::spawn(move || ringo_cli::models(agent, &program)),
-                            true,
-                        ));
+                        self.bg
+                            .spawn_models(agent, true, move || ringo_cli::models(agent, &program));
                     }
-                    (None, None) => {}
                 }
                 Some(format!(
                     "  to change one: /model and a space lists what to pick from, or name it (/model opus)\n  \
@@ -4858,7 +4230,7 @@ impl App {
                     None => Some(format!("  no theme {name}: {}", crate::theme::NAMES.join(", "))),
                 }
             }
-            Cmd::Update(None) if self.releasing.is_some() => {
+            Cmd::Update(None) if self.bg.is_releasing() => {
                 Some("  the pipelines' release is still being checked; it reports here when done".into())
             }
             Cmd::Update(None) => {
@@ -4907,16 +4279,15 @@ impl App {
                 commands::CheckCmd::Last => Some(self.s.verify_gate.last_report()),
             },
             Cmd::Doctor => {
-                if self.doctor_job.is_some() {
+                if self.bg.is_doctor_running() {
                     return Ok(Some(
                         "  subscription and environment check is already running...".into(),
                     ));
                 }
                 let (agents, repo, git) = (self.agents.clone(), self.s.repo.clone(), self.s.git);
                 let unknown_events = self.s.trace.unknown_event_summary();
-                self.doctor_job = Some(std::thread::spawn(move || {
-                    crate::doctor::shell_report(&agents, &repo, git, &unknown_events)
-                }));
+                self.bg
+                    .spawn_doctor(move || crate::doctor::shell_report(&agents, &repo, git, &unknown_events));
                 Some("  checking subscriptions, billing hygiene, and environment...".into())
             }
             Cmd::UpdateCheck => {
@@ -4932,11 +4303,11 @@ impl App {
                     .unwrap_or(false);
                 Some(crate::updates::format_status(&self.agents, &state, false, auto))
             }
-            Cmd::Approve if self.releasing.is_some() => Some("  the pipelines' release is still being checked".into()),
+            Cmd::Approve if self.bg.is_releasing() => Some("  the pipelines' release is still being checked".into()),
             Cmd::Approve => match self.release.take() {
                 None => Some("  nothing to approve: /update checks the pipelines' release first".into()),
                 Some(r) => {
-                    self.releasing = Some(std::thread::spawn(move || (crate::updates::approve(&r), None, None)));
+                    self.bg.spawn_release(move || (crate::updates::approve(&r), None, None));
                     Some("  moving the pipelines to the checked release".into())
                 }
             },
@@ -7024,7 +6395,7 @@ pub fn run(start: Start) -> ExitCode {
     app.auto_retry_fresh = saved.get("auto_retry_fresh").and_then(|v| v.as_bool()).unwrap_or(true);
     let asked = app.plan_agents();
     app.read_limits(&asked, false); // for the side panel's gauges
-    app.releasing = Some(std::thread::spawn(|| crate::updates::check_release_detailed(false))); // are the pipelines behind?
+    app.bg.spawn_release(|| crate::updates::check_release_detailed(false)); // are the pipelines behind?
     let (notes, news) = std::sync::mpsc::channel();
     let state = ringo_cli::state_root().join("engine-versions.json");
     let auto = saved.get("auto_update").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -7090,15 +6461,7 @@ pub fn run(start: Start) -> ExitCode {
         // while streaming, 25 ms while jobs or background workers are in flight, and deadline-driven up to
         // IDLE_POLL_MAX when idle (terminal input still wakes `event::poll` immediately).
         let now = Instant::now();
-        let active_work = app.s.running() > 0
-            || app.s.has_active_transfers()
-            || !app.plans.is_empty()
-            || app.listing.is_some()
-            || app.doctor_job.is_some()
-            || app.verify_job.is_some()
-            || app.releasing.is_some()
-            || app.quota.is_some()
-            || updating;
+        let active_work = app.s.running() > 0 || app.s.has_active_transfers() || app.bg.has_in_flight() || updating;
         let mood_deadline = app.ended_at.map(|(_, at)| at + MOOD).filter(|&deadline| deadline > now);
         let wait = next_poll_wait(
             now,
@@ -7179,7 +6542,7 @@ pub fn run(start: Start) -> ExitCode {
                 app.queue.push_front((agent, text.clone(), text));
             }
         }
-        dirty |= app.quota_done();
+        dirty |= app.drain_bg_events();
         // A job that just ended is seen before any waiting line starts: ultra's review holds the folder from there.
         app.feed();
         while let Some((ask, route)) = app.s.routed.pop_front() {
@@ -7187,14 +6550,7 @@ pub fn run(start: Start) -> ExitCode {
             dirty = true;
         }
         dirty |= app.dispatch();
-        if app.plans.iter().any(|(_, _, h)| h.is_finished()) {
-            app.plans_done();
-            dirty = true;
-        }
-        dirty |= app.release_done();
-        dirty |= app.models_done();
-        dirty |= app.doctor_done();
-        dirty |= app.verify_done();
+        dirty |= app.drain_bg_events();
         let asking = app.s.pending().map(|(_, p)| p.id.clone());
         if asking != app.asked.as_ref().map(|(id, _)| id.clone()) {
             app.asked = asking.map(|id| (id, Instant::now()));
@@ -9270,16 +8626,13 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         a.s.programs.insert(codex, std::env::current_exe().unwrap());
         a.run(Cmd::Model(None), "").unwrap();
         assert!(
-            a.listing.is_none() && screen(&mut a, 120, 24).join("\n").contains("gpt-small  the quick one"),
+            !a.bg.is_listing() && screen(&mut a, 120, 24).join("\n").contains("gpt-small  the quick one"),
             "said from what was read"
         );
-        a.listing = Some((codex, std::thread::spawn(|| Ok(Vec::new())), false));
+        a.bg.spawn_models(codex, false, || Ok(Vec::new()));
         a.run(Cmd::Model(None), "").unwrap();
-        assert!(
-            a.listing.as_ref().is_some_and(|(.., said)| *said),
-            "the read under way is the one shown"
-        );
-        a.listing = None;
+        assert!(a.bg.listing_said(), "the read under way is the one shown");
+        a.bg.clear_listing();
         a.s.programs.remove(&codex);
         a.main = Agent::from_name("grok").unwrap();
         // the list is read for Codex once, unseen, when /model is being typed (here no codex is installed to ask)
@@ -9410,7 +8763,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             "{rows:#?}"
         );
         assert!(
-            a.listing.is_none() && a.settings().contains("models claude opus (/model)"),
+            !a.bg.is_listing() && a.settings().contains("models claude opus (/model)"),
             "no codex here to ask for its list"
         );
         // a turn that fails on a chosen model says where the choice came from
@@ -9884,7 +9237,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             while a.reviewer.is_none() {
                 // the plans are read while the turn runs
                 assert!(Instant::now() < deadline, "the plan read did not answer");
-                a.quota_done();
+                a.drain_bg_events();
                 std::thread::sleep(Duration::from_millis(20));
             }
             let (id, answer) = a.reviewer.clone().unwrap();
@@ -9896,7 +9249,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
                     a.s.jobs.len()
                 );
                 a.s.pump();
-                a.quota_done();
+                a.drain_bg_events();
                 a.feed();
                 a.dispatch();
                 std::thread::sleep(Duration::from_millis(20));
@@ -11949,13 +11302,13 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         };
         a.limits.push((claude, cached.clone()));
 
-        a.doctor_job = Some(std::thread::spawn(|| panic!("boom doctor")));
+        a.bg.spawn_doctor(|| panic!("boom doctor"));
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !a.doctor_done() {
+        while !a.drain_bg_events() {
             assert!(Instant::now() < deadline, "doctor panic worker did not finish");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(a.doctor_job.is_none());
+        assert!(!a.bg.is_doctor_running());
         let out_text = a
             .out
             .iter()
@@ -11970,9 +11323,9 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             "expected doctor panic report in output: {out_text}"
         );
 
-        a.plans.push((claude, true, std::thread::spawn(|| panic!("boom plan"))));
+        a.bg.spawn_plan(claude, true, || panic!("boom plan"));
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !a.plans_done() {
+        while !a.drain_bg_events() {
             assert!(Instant::now() < deadline, "plan panic worker did not finish");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -12047,7 +11400,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let mut gate = ringo_cli::verify_gate::VerificationGate::default();
         (gate.enabled, gate.custom_command) = (true, Some("cargo test".into()));
         let changed = vec!["src/parse.rs".to_string()];
-        let handle = std::thread::spawn(move || {
+        a.bg.spawn_verify(1, 1, claude, move || {
             let rec = gate.evaluate(
                 ringo_cli::verify_gate::GateRequest {
                     root_turn_id: 1,
@@ -12068,11 +11421,11 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             );
             (gate, rec)
         });
-        while !handle.is_finished() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !a.drain_bg_events() {
+            assert!(Instant::now() < deadline, "verify worker did not finish");
             std::thread::sleep(Duration::from_millis(5));
         }
-        a.verify_job = Some((1, 1, claude, handle));
-        assert!(a.verify_done());
         let (retry, root) = a.check_retry.clone().expect("the retry waits in the queue");
         assert_eq!(root, 1);
         assert!(retry.contains("test parse ... FAILED"), "{retry}");
@@ -12180,53 +11533,39 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         );
 
         // 1. Background release check returns a quiet startup error (not printed in normal mode, recorded for /dev).
-        a.releasing = Some(std::thread::spawn(|| {
-            (String::new(), None, Some("release manifest offline".to_string()))
-        }));
-        while !a.release_done() {
+        a.bg.spawn_release(|| (String::new(), None, Some("release manifest offline".to_string())));
+        while !a.drain_bg_events() {
             std::thread::sleep(Duration::from_millis(5));
         }
 
         // 2. Background release check panics -> surfaced immediately AND recorded in /dev.
-        a.releasing = Some(std::thread::spawn(|| {
+        a.bg.spawn_release(|| {
             panic!("release worker exploded");
-        }));
-        while !a.release_done() {
+        });
+        while !a.drain_bg_events() {
             std::thread::sleep(Duration::from_millis(5));
         }
 
         // 3. Background ultra quota check panics -> recorded in /dev while keeping fallback backend.
-        a.quota = Some((
-            1,
-            std::thread::spawn(|| -> Pick {
-                panic!("quota worker exploded");
-            }),
-        ));
-        while !a.quota_done() {
+        a.bg.spawn_quota(1, || panic!("quota worker exploded"));
+        while !a.drain_bg_events() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(matches!(a.reviewer, Some((1, Ok(_)))));
 
         // 4. Background /model fetch fails silently when said == false -> recorded in /dev.
-        a.listing = Some((
-            codex,
-            std::thread::spawn(|| Err("codex models exited 1".to_string())),
-            false,
-        ));
-        while !a.models_done() {
+        a.bg.spawn_models(codex, false, || Err("codex models exited 1".to_string()));
+        while !a.drain_bg_events() {
             std::thread::sleep(Duration::from_millis(5));
         }
 
         // 5. Background side-panel plan refresh fails when said == false -> recorded in /dev.
-        a.plans.push((
-            claude,
-            false,
-            std::thread::spawn(move || (claude, Err("rate limit endpoint 503".to_string()))),
-        ));
-        while !a.plans.iter().all(|(_, _, h)| h.is_finished()) {
+        a.bg.spawn_plan(claude, false, move || {
+            (claude, Err("rate limit endpoint 503".to_string()))
+        });
+        while !a.drain_bg_events() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        a.plans_done();
 
         // Inspect via `/dev log`: every single failure is present with exact detail.
         let log = a.run(Cmd::Dev(DevCmd::Log), "/dev log").unwrap().unwrap();
