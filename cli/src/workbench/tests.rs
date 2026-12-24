@@ -641,6 +641,54 @@ fn a_number_whose_line_cannot_be_found_again_is_refused() {
 }
 
 #[test]
+fn a_one_line_edit_keeps_the_indentation_it_was_written_with() {
+    let mut p = Place::new("indent");
+    let before = "class T:\n    def t(self):\n        with a(Old):\n            go()\n";
+    // OLD and NEW as they stand in the file, a deeper and a shallower NEW, no indentation at all, a space miscounted
+    for (step, line) in [
+        (
+            "edit t.py         with a(Old): ==>         with a(New):",
+            "        with a(New):",
+        ),
+        (
+            "edit t.py:3         with a(Old): ==>         with a(New):",
+            "        with a(New):",
+        ),
+        (
+            "edit t.py all         with a(Old): ==>         with a(New):",
+            "        with a(New):",
+        ),
+        (
+            "edit t.py         with a(Old): ==>             with a(New):",
+            "            with a(New):",
+        ),
+        (
+            "edit t.py         with a(Old): ==>     with a(New):",
+            "    with a(New):",
+        ),
+        ("edit t.py with a(Old): ==> with a(New):", "        with a(New):"),
+        (
+            "edit t.py        with a(Old): ==>         with a(New):",
+            "        with a(New):",
+        ),
+        ("edit t.py a(Old) ==> a(New)", "        with a(New):"),
+    ] {
+        p.put("t.py", before);
+        p.call(step);
+        assert_eq!(p.read("t.py"), before.replace("        with a(Old):", line), "{step}");
+    }
+    p.put("t.py", "if a:\n   go()\n");
+    p.call("edit t.py    go() ==>     go()");
+    assert_eq!(p.read("t.py"), "if a:\n    go()\n");
+    p.put("t.go", "func f() {\n\tif a {\n\t}\n}\n");
+    p.call("edit t.go \tif a { ==> \tif b {");
+    assert_eq!(p.read("t.go"), "func f() {\n\tif b {\n\t}\n}\n");
+    p.put("t.go", "\told()\n\told()\n");
+    p.call("edit t.go all \told() ==> \tnew()");
+    assert_eq!(p.read("t.go"), "\tnew()\n\tnew()\n");
+}
+
+#[test]
 fn the_numbers_in_a_refusal_are_the_newest_ones() {
     let mut p = Place::new("refusal");
     p.put("n.txt", "a = 1\nb = 1\nc = 1\nd = 1\ne = 1\n");

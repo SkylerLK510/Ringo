@@ -991,11 +991,8 @@ impl<'a> Parser<'a> {
                 if old.is_empty() {
                     return bad("the text before ==> is empty; use `after` or `before` to insert");
                 }
-                Change::Swap {
-                    old: old.into(),
-                    new: new.into(),
-                    all,
-                }
+                let (old, new) = level(margin(head, inline), old, new);
+                Change::Swap { old, new, all }
             }
             _ => {
                 return bad(&format!(
@@ -1010,6 +1007,29 @@ impl<'a> Parser<'a> {
         };
         vec![Step::Edit { addr, change }]
     }
+}
+
+/// The spaces and tabs right before `tail`, with which `text` ends, less the space that ends the word before them.
+fn margin<'a>(text: &'a str, tail: &str) -> &'a str {
+    let before = text.trim_end().strip_suffix(tail).unwrap_or("");
+    let margin = &before[before.trim_end().len()..];
+    margin.strip_prefix(' ').unwrap_or(margin)
+}
+
+/// Both sides of `OLD ==> NEW` without the indentation they share. `margin` is what was already taken off OLD. NEW
+/// stands where OLD is found, behind the line's own indentation, so its own would come on top of that.
+fn level(margin: &str, old: &str, new: &str) -> (String, String) {
+    let indent = &new[..new.len() - new.trim_start_matches([' ', '\t']).len()];
+    let shared = margin.bytes().zip(indent.bytes()).take_while(|(a, b)| a == b).count();
+    if shared == 0 || new.len() == indent.len() {
+        return (old.into(), new.into());
+    }
+    // one space more or less is a miscount next to the word before it, unless the indentation is all that changes
+    let text = &new[indent.len()..];
+    if margin.len().abs_diff(indent.len()) == 1 && !margin.contains('\t') && !indent.contains('\t') && text != old {
+        return (old.into(), text.into());
+    }
+    (format!("{}{old}", &margin[shared..]), new[shared..].into())
 }
 
 /// The target a line starts with, and the rest. Quotes hold one together: `"a b.md":3`, `a.md#"Two words"`.
