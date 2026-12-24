@@ -92,7 +92,7 @@ const CACHES: [&str; 25] = [
 ];
 
 /// Folders for passing files, by the paths they really have.
-fn temporary() -> Vec<PathBuf> {
+pub(super) fn temporary() -> Vec<PathBuf> {
     let mut all: Vec<PathBuf> = match cfg!(target_os = "macos") {
         true => vec!["/private/tmp".into(), "/private/var/tmp".into()],
         false => vec!["/tmp".into(), "/var/tmp".into()],

@@ -9031,7 +9031,9 @@ sleep 10 & wait $!"#;
             s.allowed.insert("Edit(/opt/x/**)".into());
             assert!(judged(&s, Path::new("/opt/x")) && !judged(&s, Path::new("/opt/xy")));
             s.pump();
-            assert_eq!(access().write, [PathBuf::from("/opt/x"), other.clone()]);
+            let mut expected = vec![PathBuf::from("/opt/x"), other.clone()];
+            expected.sort();
+            assert_eq!(access().write, expected);
 
             // a switch down of the mode reaches the running turn; Codex's commands go on, without the network
             s.mode = Mode::Ask;
