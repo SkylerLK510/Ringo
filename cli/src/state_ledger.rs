@@ -759,10 +759,31 @@ fn opens_with<'a>(text: &'a str, word: &str) -> Option<&'a str> {
 }
 
 fn split_sentences(text: &str) -> Vec<&str> {
-    text.split(['\n', '.', ';'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect()
+    let mut out = Vec::new();
+    let mut start = 0;
+    let bytes = text.as_bytes();
+    for (idx, ch) in text.char_indices() {
+        let is_break = match ch {
+            '\n' | ';' => true,
+            '.' => {
+                let next = idx + 1;
+                next >= bytes.len() || text[next..].starts_with(char::is_whitespace)
+            }
+            _ => false,
+        };
+        if is_break {
+            let seg = text[start..idx].trim();
+            if !seg.is_empty() {
+                out.push(seg);
+            }
+            start = idx + ch.len_utf8();
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
 }
 
 pub(crate) fn classify_constraint(lower: &str) -> Option<ConstraintKind> {
@@ -1150,5 +1171,18 @@ mod tests {
         assert_eq!(xml_escape(r#"a&b<c>"d""#), "a&amp;b&lt;c&gt;&quot;d&quot;");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_sentences_preserves_filename_and_version_dots() {
+        let got = split_sentences("Never edit cli/src/state_ledger.rs. Always pin v1.2.3; keep tests green.");
+        assert_eq!(
+            got,
+            vec![
+                "Never edit cli/src/state_ledger.rs",
+                "Always pin v1.2.3",
+                "keep tests green"
+            ]
+        );
     }
 }

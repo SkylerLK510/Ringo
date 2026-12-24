@@ -40,7 +40,9 @@ impl Mounts {
         if m.is_dir() {
             self.put(&["--tmpfs", &name]);
             self.covers.insert(path.into());
-        } else if !m.is_symlink() {
+        } else if m.is_symlink() {
+            self.put(&["--symlink", "/dev/null", &name]);
+        } else {
             self.put(&["--ro-bind", "/dev/null", &name]);
         }
     }
@@ -70,7 +72,7 @@ fn env_files(near: &Path, root: &Path, mut left: usize) -> Vec<PathBuf> {
                 } else {
                     children.push(path);
                 }
-            } else if kind.is_file() && crate::workbench::sight::is_env(&name) {
+            } else if (kind.is_file() || kind.is_symlink()) && crate::workbench::sight::is_env(&name) {
                 out.push(path);
             }
         }
@@ -228,6 +230,30 @@ mod tests {
         }
         assert_eq!(env_files(&near, &root, 3), std::slice::from_ref(&other));
         assert_eq!(env_files(&near, &root, 4), [other.join(".env")]);
+        std::fs::remove_dir_all(near).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_env_files_in_siblings_are_discovered_and_covered() {
+        let near = std::env::temp_dir().join(format!("ringo-scan-link-{}", crate::task::request_id()));
+        let root = near.join("project");
+        let other = near.join("neighbor");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let target = other.join("secrets.txt");
+        std::fs::write(&target, "TOKEN=secret").unwrap();
+        let link = other.join(".env");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert_eq!(env_files(&near, &root, 20), [link.clone()]);
+
+        let mut m = Mounts {
+            out: Vec::new(),
+            covers: BTreeSet::new(),
+        };
+        m.cover(&link);
+        assert_eq!(m.out, ["--symlink", "/dev/null", &link.to_string_lossy()]);
         std::fs::remove_dir_all(near).unwrap();
     }
 }

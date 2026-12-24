@@ -1028,6 +1028,8 @@ pub struct Session {
     named: BTreeSet<PathBuf>,
     /// Rules the owner allowed for this session: answered at once, and given to every later Claude turn.
     pub allowed: BTreeSet<String>,
+    /// Unsandboxed (`run!` / `start!` / `term!`) command rules allowed for this session.
+    pub allowed_free: BTreeSet<String>,
     /// Plain lines the ask call answered with `ROUTE: <route>` (a task, not a question): (ask job, route), for the
     /// shell to start.
     pub routed: VecDeque<(usize, String)>,
@@ -1808,6 +1810,7 @@ impl Session {
             free_rules: free_rules(root),
             named: BTreeSet::new(),
             allowed: BTreeSet::new(),
+            allowed_free: BTreeSet::new(),
             routed: VecDeque::new(),
             owner_words: None,
             tx,
@@ -5763,7 +5766,11 @@ impl Session {
         };
         if decision == Decision::Session {
             match p.tool == parse::WORK {
-                true => self.allowed.extend(p.wants.rules()),
+                true => {
+                    let (kept, free) = p.wants.split_rules();
+                    self.allowed.extend(kept);
+                    self.allowed_free.extend(free);
+                }
                 false => {
                     self.allowed.insert(p.rule.clone());
                 }
@@ -5881,7 +5888,11 @@ impl Session {
         if by_cage {
             return Some("");
         }
-        let runs = |c: &gate::Asked| held && !c.free || gate::goes_ahead(&c.command, &rules);
+        let free_rules = self.free_command_rules();
+        let runs = |c: &gate::Asked| match c.free {
+            true => gate::goes_ahead(&c.command, &free_rules),
+            false => held || gate::goes_ahead(&c.command, &rules) || gate::goes_ahead(&c.command, &free_rules),
+        };
         let writes = |w: &String| held && cage::is_temporary(Path::new(w)) || gate::reaches(&rules, "Edit", w);
         let types = |t: &gate::Typing| caged(t) || t.rule().is_some_and(|rule| rules.contains(&rule));
         let reads = |r: &String| job.archive.as_deref() == Some(Path::new(r)) || gate::reaches(&rules, "Read", r);
@@ -5895,6 +5906,11 @@ impl Session {
     /// The rules that let something go ahead: the owner's own, and those allowed for this session.
     fn rules(&self) -> Vec<String> {
         self.free_rules.iter().chain(&self.allowed).cloned().collect()
+    }
+
+    /// Rules that allow unsandboxed (`run!` / `start!` / `term!`) commands for this session.
+    fn free_command_rules(&self) -> Vec<String> {
+        self.free_rules.iter().chain(&self.allowed_free).cloned().collect()
     }
 
     /// Whether any of these paths is the owner's own business (`workbench::sight`), and not opened to job `id`.
@@ -9031,7 +9047,30 @@ sleep 10 & wait $!"#;
             s.allowed.insert("Edit(/opt/x/**)".into());
             assert!(judged(&s, Path::new("/opt/x")) && !judged(&s, Path::new("/opt/xy")));
             s.pump();
-            assert_eq!(access().write, [PathBuf::from("/opt/x"), other.clone()]);
+            let mut got = access().write;
+            got.sort();
+            let mut expected = vec![PathBuf::from("/opt/x"), other.clone()];
+            expected.sort();
+            assert_eq!(got, expected);
+
+            // Approving a sandboxed `run` for the session must never auto-approve unsandboxed `run!`.
+            let mut ask_s = record_session();
+            (ask_s.native_strict, ask_s.mode) = (true, Mode::Ask);
+            let aid = ask_s.new_job(Kind::Agent { agent, write: true }, "x").unwrap();
+            ask_s.jobs[aid - 1].judged = true;
+            let send = |s: &mut Session, steps: &str| -> Option<String> {
+                let input = serde_json::json!({ "steps": steps });
+                let p = parse::work_permission("0".into(), &input, Path::new(""), None);
+                s.tx.send(Event::Note(aid, Note::Permission(p))).unwrap();
+                s.pump();
+                s.jobs[aid - 1].asks.back().map(|p| p.what.clone())
+            };
+            assert!(send(&mut ask_s, "run ls").is_some());
+            ask_s.decide(aid, Decision::Session).unwrap();
+            assert_eq!(send(&mut ask_s, "run ls"), None, "{name}: sandboxed run should reuse session grant");
+            assert!(send(&mut ask_s, "run! ls").is_some(), "{name}: sandboxed grant must NOT escalate to run!");
+            ask_s.decide(aid, Decision::Session).unwrap();
+            assert_eq!(send(&mut ask_s, "run! ls"), None, "{name}: explicit free session grant should allow run!");
 
             // a switch down of the mode reaches the running turn; Codex's commands go on, without the network
             s.mode = Mode::Ask;

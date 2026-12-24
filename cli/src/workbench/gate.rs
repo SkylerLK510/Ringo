@@ -204,29 +204,55 @@ impl Wants {
     /// The rules "allow for this session" adds. None at all when a part of the call has none: a yes to it would then
     /// allow less than was shown.
     pub fn rules(&self) -> Vec<String> {
-        let commands: Vec<String> = self.commands.iter().map(|c| c.command.clone()).collect();
-        let mut out = rules(&commands);
-        if out.is_empty() && !commands.is_empty() {
-            return out;
+        let (mut kept, free) = self.split_rules();
+        for rule in free {
+            if !kept.contains(&rule) {
+                kept.push(rule);
+            }
         }
+        kept
+    }
+
+    /// Splits "allow for this session" rules into `(sandboxed_and_other_rules, free_command_rules)` so approving a
+    /// sandboxed `run` command never escalates to an unsandboxed `run!` command. Returns empty vectors if any part
+    /// of the call cannot be expressed as a session rule.
+    pub fn split_rules(&self) -> (Vec<String>, Vec<String>) {
+        let all_commands: Vec<String> = self.commands.iter().map(|c| c.command.clone()).collect();
+        if !all_commands.is_empty() && rules(&all_commands).is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let caged: Vec<String> = self
+            .commands
+            .iter()
+            .filter(|c| !c.free)
+            .map(|c| c.command.clone())
+            .collect();
+        let free_cmds: Vec<String> = self
+            .commands
+            .iter()
+            .filter(|c| c.free)
+            .map(|c| c.command.clone())
+            .collect();
+        let mut kept = rules(&caged);
+        let free = rules(&free_cmds);
         for typing in &self.typing {
             match typing.rule() {
-                Some(rule) if !out.contains(&rule) => out.push(rule),
+                Some(rule) if !kept.contains(&rule) => kept.push(rule),
                 Some(_) => {}
-                None => return Vec::new(),
+                None => return (Vec::new(), Vec::new()),
             }
         }
         for (tool, paths) in [("Read", &self.reads), ("Edit", &self.writes)] {
             if paths.iter().any(|p| sight::is_too_wide(Path::new(p))) {
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             }
             for rule in paths.iter().map(|p| folder_rule(tool, p)) {
-                if !out.contains(&rule) {
-                    out.push(rule);
+                if !kept.contains(&rule) {
+                    kept.push(rule);
                 }
             }
         }
-        out
+        (kept, free)
     }
 }
 
