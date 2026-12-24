@@ -31,6 +31,21 @@ session launcher. Inspect provider settings for suppressed tools before attribut
 differences to guidance. A provider-specific
 replacement would require a separate implementation.
 
+## Two choice builds
+
+Use `--candidate choice --build REF --choice-build NEW` to compare two binary
+directories, both in choice mode. The arms are named reference and candidate. Each
+repeat schedules four fresh sessions per task and provider: one pair, then the same
+pair in reverse order. The seed picks which build leads first. Neighboring tasks
+alternate the leader, and each task switches it on the next repeat, so use an even
+number of repeats. The plan pins both sets of binaries.
+
+first.json and repeat.json report the two pairs separately, next to summary.json.
+They describe order only. Provider caches can already be warm or can expire between
+requests, so do not infer a cold cache from a fresh session. Look at the cache_read
+and cache_write totals instead. `bench_outcomes.py "$NEW_OUTPUT" reference candidate`
+reads these runs too.
+
 ## Private suite contract
 
 Create suite.json with a models object mapping claude and/or codex to explicit
@@ -75,14 +90,25 @@ parity, and use held-out tasks before making a default change.
 If the driver itself hangs beyond the extra 30 seconds, scheduling stops. Remaining
 pairs count as incomplete. Check for surviving provider processes before restarting.
 
-### Two choice builds
+## Compare any two scheduled arms offline
 
-Use `--candidate choice --build REF --choice-build NEW` to compare two binary
-directories with both tool families available. Each repeat schedules four fresh
-sessions per task and provider. A seed picks the first leader. Adjacent tasks alternate leaders and each task
-switches leader on successive repeats. Each pair is followed by its reverse.
-Use even repeats to balance positions per task. The plan pins both sets of binaries. Inspect first.json and repeat.json
-alongside summary.json and the individual cache_read and cache_write fields.
-First and repeat describe order only. Provider caches can already be warm or can
-expire between requests. Do not infer a cold cache from a fresh session.
-Dry runs print the exact turn budget before any live execution.
+`python3 scripts/bench_outcomes.py "$NEW_OUTPUT" additive strict` on a run
+made with `--candidate both` or `all` compares the second arm to the first by provider, requested model and read/write access.
+It requires confirmed model identities and complete grades on both sides.
+A missing or timed-out turn counts as incomplete and produces a nonzero exit.
+Inspect these first: `timeouts` counts them for each arm. `offer_unconfirmed` counts
+complete pairs from older runs that did not record which tools were offered. Resource totals cover complete pairs only and include
+incorrect answers. Per-pass figures divide those totals by passes in that arm.
+Zero passes or missing counts leave the corresponding ratios undefined.
+Observed do turns are a lower bound because absent telemetry cannot establish
+non-use. Denied turns can indicate unequal permissions, and are left out when a
+turn did not report them. This reads private
+local results without launching a provider or printing task names.
+
+The report also reads first-job provider events in the saved session. It
+counts turns with attempted Claude file/search/shell tools or Codex commands
+and file changes, and turns with workbench calls from either trace or usage
+records. A mixed turn contributes to both counts. What a Claude subagent does is not
+counted as the main turn's. Usage records do not say which of the two called, so for
+Claude only the events count. An attempt can be denied.
+Tool listings alone do not count. Missing or partial traces can undercount.

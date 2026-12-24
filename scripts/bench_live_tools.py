@@ -175,13 +175,13 @@ def summarize(rows):
             for n, label in enumerate((reference, arm)):
                 side = [p[n] for p in valid]
                 out[label] = {"passed": sum(r["verified"] for r in side)}
-                if reference == "reference" and side:
-                    for field in ("input", "cache_read", "cache_write", "output"):
-                        if all(type(r.get(field)) is int and r[field] >= 0 for r in side):
-                            out[label][field] = sum(r[field] for r in side)
                 for k in ("tokens", "calls", "seconds", "denied"):
                     if side and (k == "denied" or all(r.get(k) for r in side)):
                         out[label][k] = round(sum(r[k] for r in side), 3)
+                if reference == "reference" and side:
+                    for k in ("input", "cache_read", "cache_write", "output"):
+                        if all(type(r.get(k)) is int and r[k] >= 0 for r in side):
+                            out[label][k] = sum(r[k] for r in side)
             label = arm if reference == "baseline" else f"{arm}-vs-{reference}"
             report[f"{provider}/{label}"] = out
     return report
