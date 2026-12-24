@@ -31,6 +31,21 @@ session launcher. Inspect provider settings for suppressed tools before attribut
 differences to guidance. A provider-specific
 replacement would require a separate implementation.
 
+## Two choice builds
+
+Use `--candidate choice --build REF --choice-build NEW` to compare two binary
+directories, both in choice mode. The arms are named reference and candidate. Each
+repeat schedules four fresh sessions per task and provider: one pair, then the same
+pair in reverse order. The seed picks which build leads first. Neighboring tasks
+alternate the leader, and each task switches it on the next repeat, so use an even
+number of repeats. The plan pins both sets of binaries.
+
+first.json and repeat.json report the two pairs separately, next to summary.json.
+They describe order only. Provider caches can already be warm or can expire between
+requests, so do not infer a cold cache from a fresh session. Look at the cache_read
+and cache_write totals instead. `bench_outcomes.py "$NEW_OUTPUT" reference candidate`
+reads these runs too.
+
 ## Private suite contract
 
 Create suite.json with a models object mapping claude and/or codex to explicit

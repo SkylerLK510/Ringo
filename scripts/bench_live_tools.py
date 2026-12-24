@@ -56,6 +56,24 @@ def schedule(suite, arms, repeats, seed):
                     yield dict(task=task, repeat=i, provider=provider, model_id=model, arm=arm)
 
 
+def choice_trials(suite, repeats, seed):
+    """Mirror randomized build order within each block of two fresh sessions per build."""
+    rng = random.Random(seed)
+    tasks = list(suite["tasks"])
+    rng.shuffle(tasks)
+    start = rng.randrange(2)
+    for i in range(repeats):
+        for index, task in enumerate(tasks):
+            for provider, model in sorted(suite["models"].items()):
+                order = ["reference", "candidate"]
+                if (index + i + start) % 2:
+                    order.reverse()
+                for phase, sequence in enumerate((order, order[::-1])):
+                    for arm in sequence:
+                        yield dict(task=task, repeat=2*i + phase, provider=provider, model_id=model,
+                                   arm=arm, phase=("first", "repeat")[phase])
+
+
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args], timeout=30, stderr=subprocess.PIPE)
 
@@ -82,7 +100,8 @@ def binaries_for(build):
 
 def turn(folder, row, case, build, limit, identity):
     base = prepare(folder, case / "source", identity["files"])
-    env = dict(os.environ, RINGO_NATIVE_TOOLS=MODES[row["arm"]],
+    mode = "choice" if row["arm"] in ("reference", "candidate") else row["arm"]
+    env = dict(os.environ, RINGO_NATIVE_TOOLS=MODES[mode],
                RINGO_RELEASE_HOME=str(folder / "state"))
     start = time.monotonic()
     with (folder / "driver.log").open("wb") as log:
@@ -97,7 +116,7 @@ def turn(folder, row, case, build, limit, identity):
     row["seconds"] = round(time.monotonic() - start, 3)
     result.check_returncode()
     data = json.loads(result.stdout)
-    if data.get("offered") != row["arm"]:
+    if data.get("offered") != mode:
         raise ValueError("driver did not confirm requested tools (check settings and rebuild both binaries)")
     tree = Path(data.pop("tree")).resolve()
     if not tree.is_relative_to(folder):
@@ -158,6 +177,8 @@ def summarize(rows):
         group = [r for r in rows if r["provider"] == provider]
         modes = {r["arm"] for r in group}
         comparisons = [("baseline", arm) for arm in sorted(modes - {"baseline"})] if "baseline" in modes else []
+        if {"reference", "candidate"} <= modes:
+            comparisons.append(("reference", "candidate"))
         if {"choice", "additive"} <= modes:
             comparisons.append(("additive", "choice"))
         for reference, arm in comparisons:
@@ -185,6 +206,10 @@ def summarize(rows):
                 for k in ("tokens", "calls", "seconds", "denied"):
                     if side and (k == "denied" or all(r.get(k) for r in side)):
                         out[label][k] = round(sum(r[k] for r in side), 3)
+                if reference == "reference" and side:
+                    for k in ("input", "cache_read", "cache_write", "output"):
+                        if all(type(r.get(k)) is int and r[k] >= 0 for r in side):
+                            out[label][k] = sum(r[k] for r in side)
             label = arm if reference == "baseline" else f"{arm}-vs-{reference}"
             report[f"{provider}/{label}"] = out
     return report
@@ -238,6 +263,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--build", type=Path, default=Path("cli/target/release"))
     parser.add_argument("--candidate", choices=["strict", "additive", "choice", "both", "all"], default="additive")
+    parser.add_argument("--choice-build", type=Path, help="compare two choice builds in mirrored blocks")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--seconds", type=int, default=180)
@@ -268,13 +294,20 @@ def main():
     if args.candidate == "all":
         arms = list(MODES)
     rows = list(schedule(suite, arms, args.repeat, args.seed))
+    builds = {arm: build for arm in arms}
+    if args.choice_build:
+        if args.candidate != "choice":
+            parser.error("--choice-build requires --candidate choice")
+        builds = {"reference": build, "candidate": args.choice_build.resolve()}
+        rows = list(choice_trials(suite, args.repeat, args.seed))
     print(f"{len(rows)} scheduled turns, {args.seconds}s each", flush=True)
     if not args.live:
         return
-    binaries = binaries_for(build)
+    binaries = {p for directory in builds.values() for p in binaries_for(directory)}
     hashes = {str(p): digest(p) for p in binaries}
     output.mkdir(mode=0o700, parents=True)
     save(output / "plan.json", dict(rows=rows, inputs=identities, binaries=hashes,
+                                    builds={k: str(v) for k, v in builds.items()},
                                     seconds=args.seconds, seed=args.seed))
     for index, row in enumerate(rows):
         case = root / row["task"]
@@ -285,7 +318,7 @@ def main():
                 or digest(case / "grade.py") != identity["grader"]):
             raise ValueError("benchmark inputs changed")
         try:
-            turn(folder, row, case, build, args.seconds, identity)
+            turn(folder, row, case, builds[row["arm"]], args.seconds, identity)
         except (OSError, ValueError, subprocess.SubprocessError, KeyError) as exc:
             row["error"] = str(exc)
         save(output / f"{index}.json", row)
@@ -294,6 +327,10 @@ def main():
             print("Driver hung. Stopping schedule. Check for surviving provider processes.", file=sys.stderr)
             break
     report = summarize(rows)
+    if args.choice_build:
+        for phase in ("first", "repeat"):
+            subset = [r for r in rows if r["phase"] == phase]
+            save(output / f"{phase}.json", summarize(subset))
     save(output / "summary.json", report)
     print(json.dumps(report, indent=2))
     return int(any(r["planned"] != r["graded"] for r in report.values()))

@@ -13,6 +13,11 @@ def number(value):
     return isinstance(value, (float, int)) and not isinstance(value, bool) and abs(value) <= sys.float_info.max
 
 
+def offer(arm):
+    """The tools an arm offers. A two-build run compares its builds in choice mode."""
+    return "choice" if arm in ("reference", "candidate") else arm
+
+
 def observed_tools(state):
     """Positive evidence only. Count attempted tool families once per main turn."""
     seen = set()
@@ -111,8 +116,8 @@ def compare(rows, reference, candidate):
     for (provider, model, access), keys in sorted(groups.items()):
         pairs = [(rows.get((*k, reference)), rows.get((*k, candidate))) for k in sorted(keys)]
         valid = [(a, b) for a, b in pairs if all(
-            r and r.get("model") == model and r.get("offered", r["arm"]) == r["arm"] and isinstance(r.get("verified"), bool)
-            and r.get("done") and not r.get("timeout") and not r.get("error") for r in (a, b))]
+            r and r.get("model") == model and r.get("offered", offer(r["arm"])) == offer(r["arm"])
+            and isinstance(r.get("verified"), bool) and r.get("done") and not r.get("timeout") and not r.get("error") for r in (a, b))]
         report.append(dict(provider=provider, model=model, access=access, planned=len(keys),
                            paired=len(valid), incomplete=len(keys) - len(valid),
                            timeouts={arm: sum(bool(pair[i] and pair[i].get("timeout")) for pair in pairs)
