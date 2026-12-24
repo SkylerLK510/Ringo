@@ -11,13 +11,13 @@ class LiveTools(unittest.TestCase):
     def test_exact_turn_budget_and_rotation(self):
         suite = dict(tasks=["x", "y"], models={"claude": "a", "codex": "b"})
         arms = list(bench.MODES)
-        rows = list(bench.schedule(suite, arms, 3, 5))
-        self.assertEqual(len(rows), 36)
-        self.assertEqual(rows, list(bench.schedule(suite, arms, 3, 5)))
+        rows = list(bench.schedule(suite, arms, len(arms), 5))
+        self.assertEqual(len(rows), 64)
+        self.assertEqual(rows, list(bench.schedule(suite, arms, len(arms), 5)))
         for provider in suite["models"]:
             for task in suite["tasks"]:
                 orders = [r["arm"] for r in rows if r["provider"] == provider and r["task"] == task]
-                self.assertEqual(set(orders[::3]), set(arms))
+                self.assertEqual(set(orders[::len(arms)]), set(arms))
 
     def test_compare_only_matched_pairs(self):
         rows = []
@@ -38,9 +38,48 @@ class LiveTools(unittest.TestCase):
                      model="fallback", verified=True, denied=0) for arm in ("baseline", "strict")]
         self.assertEqual(bench.summarize(rows)["codex/strict"]["incomplete"], 1)
 
+    def test_choice_pairs_directly_with_additive(self):
+        rows = [dict(provider="codex", arm=arm, task="x", repeat=i, model_id="m",
+                     model="m", verified=arm == "choice", denied=0)
+                for i in range(2) for arm in ("baseline", "additive", "choice")]
+        del rows[1]["verified"]
+        result = bench.summarize(rows)["codex/choice-vs-additive"]
+        self.assertEqual((result["wins"], result["incomplete"]), (1, 1))
+        self.assertIn("additive", result)
+
+    def test_summary_without_a_baseline(self):
+        rows = [dict(provider="codex", arm=arm, task="x", repeat=0, model_id="m",
+                     model="m", verified=True, denied=0) for arm in ("additive", "choice")]
+        report = bench.summarize(rows)
+        self.assertEqual(list(report), ["codex/choice-vs-additive"])
+        self.assertEqual(report["codex/choice-vs-additive"]["graded"], 1)
+
+    def test_a_turn_missing_on_either_side_is_incomplete(self):
+        rows = [dict(provider="codex", arm=arm, task="x", repeat=i, model_id="m",
+                     model="m", verified=True, denied=0, timeout=i == 0)
+                for i in range(3) for arm in ("baseline", "choice")]
+        for gone, timeouts in ((0, {"baseline": 0, "choice": 1}), (1, {"baseline": 1, "choice": 0})):
+            result = bench.summarize(rows[:gone] + rows[gone + 1:])["codex/choice"]
+            self.assertEqual((result["planned"], result["graded"], result["incomplete"]), (3, 2, 1))
+            self.assertEqual(result["timeouts"], timeouts)
+
     def test_duplicate_task_rejected(self):
         with self.assertRaisesRegex(ValueError, "duplicate key"):
             json.loads('{"tasks":{"x":"read","x":"write"}}', object_pairs_hook=bench.unique_object)
+
+    def test_unconfirmed_offer_cannot_masquerade_as_choice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "prompt.txt").touch()
+            row = dict(provider="codex", model_id="m", arm="choice")
+            # an old driver says nothing; a new one can say that another mode was offered
+            for said in (b'{"done":true}', b'{"done":true,"offered":"additive"}', b'{"done":true,"offered":"baseline"}'):
+                with (self.subTest(said=said), patch.object(bench, "prepare"),
+                      patch.object(bench.subprocess, "run") as run):
+                    run.return_value.stdout = said
+                    with self.assertRaisesRegex(ValueError, "did not confirm"):
+                        bench.turn(root, row, root, root, 1, dict(access="read", files={}))
+                    self.assertEqual(run.call_count, 1)
 
     def test_outer_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -75,7 +114,8 @@ repo = pathlib.Path.cwd() / 'repo'
 assert (repo / 'file').read_text() == 'start'
 (repo / 'cache.bin').write_text('ignored')
 (repo / 'file').write_text(os.environ['RINGO_NATIVE_TOOLS'])
-print(json.dumps(dict(done=True, tree=str(repo), reply='', model='m', tokens=5, denied=0)))
+print(json.dumps(dict(offered='additive' if os.environ['RINGO_NATIVE_TOOLS']=='1' else 'baseline',
+                      done=True, tree=str(repo), reply='', model='m', tokens=5, denied=0)))
 """)
             # Windows cannot execute a Python fixture via its shebang.
             run = bench.subprocess.run

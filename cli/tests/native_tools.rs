@@ -25,15 +25,23 @@ impl Place {
 
     /// The arguments an agent was started with for one turn.
     fn args(&self, name: &str, mode: Mode, native: bool, resume: bool) -> Vec<String> {
-        self.launch(name, mode, native, false, resume).unwrap()
+        self.launch(name, mode, native, false, resume, false).unwrap()
     }
 
     /// The same in strict mode, or why the turn was refused.
     fn strict(&self, name: &str, mode: Mode) -> Result<Vec<String>, String> {
-        self.launch(name, mode, true, true, false)
+        self.launch(name, mode, true, true, false, false)
     }
 
-    fn launch(&self, name: &str, mode: Mode, native: bool, strict: bool, resume: bool) -> Result<Vec<String>, String> {
+    fn launch(
+        &self,
+        name: &str,
+        mode: Mode,
+        native: bool,
+        strict: bool,
+        resume: bool,
+        choice: bool,
+    ) -> Result<Vec<String>, String> {
         let fake = self
             .0
             .join("bin")
@@ -50,6 +58,7 @@ impl Place {
         }
         let mut session =
             Session::with_state_home(&self.0.join("repo"), &self.0.join("state"), &self.0.join("home")).unwrap();
+        session.native_choice = choice;
         (session.mode, session.native_tools, session.native_strict) = (mode, native, strict);
         (session.gateway_orchestrator, session.tools_mcp) = (false, false);
         let agent = Agent::from_name(if name == "logging" { "claude" } else { name }).unwrap();
@@ -630,4 +639,50 @@ fn a_read_only_handoff_opens_just_its_record_without_a_sandbox() {
         said.contains("handoff detail") && !said.contains("private neighbor"),
         "{said}"
     );
+}
+
+#[test]
+fn choice_guides_both_agents_without_replacing_their_tools() {
+    let place = Place::new("choice");
+    for name in ["codex", "logging"] {
+        let args = place.launch(name, Mode::Read, false, false, false, true).unwrap();
+        let server = if name == "logging" {
+            assert!(!args.iter().any(|a| a == "Grep" || a == "Glob"));
+            assert!(args.iter().any(|a| a == "Edit"));
+            let edit = place.launch(name, Mode::Ask, false, false, false, true).unwrap();
+            assert!(edit.iter().any(|a| a == "mcp__ringo_work__do"), "{edit:?}");
+            // a denied tool is an argument of its own after --disallowed-tools
+            assert!(edit.iter().any(|a| a == "--disallowed-tools"));
+            assert!(
+                !edit
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "Read" | "Bash" | "Grep" | "Glob" | "Edit" | "Write")),
+                "{edit:?}"
+            );
+            let cfg: Value = serde_json::from_str(after(&args, "--mcp-config")).unwrap();
+            strings(&cfg["mcpServers"]["ringo_work"]["args"])
+        } else {
+            let given = |args: &[String]| {
+                let raw = args.iter().find_map(|a| a.strip_prefix("mcp_servers.ringo_work.args="));
+                strings(&serde_json::from_str(raw.unwrap()).unwrap())
+            };
+            // a benchmark turn runs in ask mode: Codex keeps every setting it has without the tool, its shell included
+            let edit = place.launch(name, Mode::Ask, false, false, false, true).unwrap();
+            let settings = |args: &[String]| {
+                let own = args.iter().filter(|a| *a != "-c" && !a.contains("ringo_work"));
+                own.cloned().collect::<Vec<_>>()
+            };
+            assert_eq!(settings(&edit), settings(&place.args(name, Mode::Ask, false, false)));
+            let server = given(&edit);
+            assert!(server.iter().any(|a| a == "--edit"), "{server:?}");
+            assert!(after(&server, "--note").contains("Choose per operation"));
+            given(&args)
+        };
+        let (tool, _) = place.call(&server, "show f");
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.contains("Choose per operation") && description.contains("provider tools"));
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        let plain = place.args(name, Mode::Read, true, false);
+        assert!(!plain.iter().any(|a| a.contains("Choose per operation")));
+    }
 }

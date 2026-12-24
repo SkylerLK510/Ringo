@@ -57,6 +57,8 @@ impl Session {
 
     pub(super) fn prepare_agent_command(&mut self, request: CommandRequest<'_>) -> Result<PreparedCommand, String> {
         let native_tools = self.native_tools_args(&request)?;
+        self.jobs[request.id - 1].workbench_offered =
+            native_tools.is_some() && matches!(request.agent.spec().adapter, Adapter::Claude | Adapter::Codex);
         let strict = self.native_strict && native_tools.is_some();
         if strict && self.jobs[request.id - 1].helper.is_none() {
             let state = self.tool_state(request.id, request.agent, request.write);
@@ -520,7 +522,7 @@ impl Session {
                     // Harness-level override: blocks Claude web search & fetch regardless of user Claude settings.
                     deny.extend(["WebSearch", "WebFetch"]);
                 }
-                if native_tools.is_some() {
+                if native_tools.is_some() && !self.native_choice {
                     // the ones Ringo's own tool takes the place of: two ways to do one thing cost tokens in every call
                     deny.extend(
                         ["Edit", "Write", "Grep", "Glob"]
@@ -993,7 +995,10 @@ impl Session {
     /// Windows they wait as well ([`waits`]). The turn is refused where the tool cannot be given, rather than run on
     /// other tools unnoticed.
     fn native_tools_args(&self, request: &CommandRequest) -> Result<Option<Vec<String>>, String> {
-        if !self.native_tools || request.prompt.trim() == "/compact" || request.own_tools.is_some() {
+        if !(self.native_tools || self.native_choice)
+            || request.prompt.trim() == "/compact"
+            || request.own_tools.is_some()
+        {
             return Ok(None);
         }
         let adapter = request.agent.spec().adapter;
@@ -1134,6 +1139,12 @@ impl Session {
                 }
                 (false, false) => "Name files outside this folder by their full path.",
             });
+        }
+        if self.native_choice && !self.native_strict {
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str("Choose per operation. Use do for symbol lookups or several known steps in one call. Use provider tools for a simple operation or capabilities missing here. Pause when the next step depends on a result.");
         }
         if !note.is_empty() {
             args.extend(["--note".into(), note.trim_end().into()]);
