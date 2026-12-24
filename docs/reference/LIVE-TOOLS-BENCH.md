@@ -72,18 +72,37 @@ nonzero. Two missing model names are flagged as unreported. Do not draw conclusi
 from incomplete runs or unconfirmed models. Inspect each loss, check permission
 parity, and use held-out tasks before making a default change.
 
+A comparison without incomplete pairs also has a `cost` object for each arm. It charges
+every graded attempt, failures included, to the passes. No passes or missing usage gives
+null per-pass estimates. The weights for input, cache reads, cache writes and output are
+1 / 0.05 / 2 / 5 input equivalents for claude-sonnet-5-6, with writes at the one-hour
+rate, and 250 / 25 / 250 / 1250 credits per million for gpt-6-astra. They are fixed
+assumptions for comparing arms on one model. They do not measure invoices or change
+runtime billing. Other models, and usage that does not add up to the turn's tokens, get
+no weighted estimate.
+
 If the driver itself hangs beyond the extra 30 seconds, scheduling stops. Remaining
 pairs count as incomplete. Check for surviving provider processes before restarting.
 
-### Cost per verified pass
+## Compare any two scheduled arms offline
 
-Complete paired comparisons include a cost object for each arm. All graded attempts
-count toward usage, including failures. No passes or unavailable usage yields null
-per-pass estimates. Missing pairs suppress the cost object. Inspect coverage first.
+`python3 scripts/bench_outcomes.py "$NEW_OUTPUT" additive strict` on a run
+made with `--candidate both` or `all` compares the second arm to the first by provider, requested model and read/write access.
+It requires confirmed model identities and complete grades on both sides.
+A missing or timed-out turn counts as incomplete and produces a nonzero exit.
+Inspect these first: `timeouts` counts them for each arm. `offer_unconfirmed` counts
+complete pairs from older runs that did not record which tools were offered. Resource totals cover complete pairs only and include
+incorrect answers. Per-pass figures divide those totals by passes in that arm.
+Zero passes or missing counts leave the corresponding ratios undefined.
+Observed do turns are a lower bound because absent telemetry cannot establish
+non-use. Denied turns can indicate unequal permissions, and are left out when a
+turn did not report them. This reads private
+local results without launching a provider or printing task names.
 
-The fixed pilot weights in input, cache read, cache write and output order are
-1 / 0.05 / 2 / 5 input equivalents for claude-sonnet-5-6 and
-250 / 25 / 250 / 1250 estimated credits per million for gpt-6-astra.
-These are experimental assumptions for within-model comparisons. They do not
-measure invoices or change runtime billing. Unrecognized models and inconsistent
-usage totals suppress the weighted estimate.
+The report also reads first-job provider events in the saved session. It
+counts turns with attempted Claude file/search/shell tools or Codex commands
+and file changes, and turns with workbench calls from either trace or usage
+records. A mixed turn contributes to both counts. What a Claude subagent does is not
+counted as the main turn's. Usage records do not say which of the two called, so for
+Claude only the events count. An attempt can be denied.
+Tool listings alone do not count. Missing or partial traces can undercount.
