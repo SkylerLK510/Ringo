@@ -680,6 +680,7 @@ fn choice_guides_both_agents_without_replacing_their_tools() {
         };
         let (tool, _) = place.call(&server, "show f");
         let description = tool["description"].as_str().unwrap();
+        assert_eq!(description.contains("Batch independent reads"), name == "logging");
         assert!(description.contains("Choose per operation") && description.contains("provider tools"));
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         let plain = place.args(name, Mode::Read, true, false);
