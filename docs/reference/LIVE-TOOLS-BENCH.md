@@ -74,3 +74,16 @@ parity, and use held-out tasks before making a default change.
 
 If the driver itself hangs beyond the extra 30 seconds, scheduling stops. Remaining
 pairs count as incomplete. Check for surviving provider processes before restarting.
+
+### Cost per verified pass
+
+Complete paired comparisons include a cost object for each arm. All graded attempts
+count toward usage, including failures. No passes or unavailable usage yields null
+per-pass estimates. Missing pairs suppress the cost object. Inspect coverage first.
+
+The fixed pilot weights in input, cache read, cache write and output order are
+1 / 0.05 / 2 / 5 input equivalents for claude-sonnet-5-6 and
+250 / 25 / 250 / 1250 estimated credits per million for gpt-6-astra.
+These are experimental assumptions for within-model comparisons. They do not
+measure invoices or change runtime billing. Unrecognized models and inconsistent
+usage totals suppress the weighted estimate.

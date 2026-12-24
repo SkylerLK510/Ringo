@@ -128,6 +128,30 @@ def turn(folder, row, case, build, limit, identity):
         identity["access"] == "read" and (row["changed"] or row["ignored_created"]))
 
 
+def cost_per_pass(rows):
+    """Charge failed attempts too. Suppress estimates if any usage is missing."""
+    passed = sum(r.get("verified") is True for r in rows)
+    result = dict(attempts=len(rows), passed=passed, tokens_per_pass=None, weighted_per_pass=None)
+    keys = ("input", "cache_read", "cache_write", "output")
+    if not rows or any(type(r.get("tokens")) is not int or r["tokens"] <= 0 for r in rows):
+        return result
+    if passed:
+        result["tokens_per_pass"] = round(sum(r["tokens"] for r in rows) / passed, 3)
+    if any(any(type(r.get(k)) is not int or r[k] < 0 for k in keys)
+           or sum(r[k] for k in keys) != r["tokens"] for r in rows):
+        return result
+    result["usage"] = {k: sum(r[k] for r in rows) for k in keys}
+    # Fixed pilot assumptions, independent of the runtime billing tables.
+    rates = {("claude", "claude-sonnet-5-6"): ("input_equivalents", (20, 1, 40, 100), 20),
+             ("codex", "gpt-6-astra"): ("estimated_credits", (250, 25, 250, 1250), 1_000_000)}
+    models = {(r["provider"], r.get("model")) for r in rows}
+    if passed and len(models) == 1 and (rate := rates.get(next(iter(models)))):
+        unit, weights, divisor = rate
+        total = sum(result["usage"][k] * w for k, w in zip(keys, weights))
+        result.update(unit=unit, weighted_per_pass=round(total / (divisor * passed), 6))
+    return result
+
+
 def summarize(rows):
     report = {}
     for provider in sorted({r["provider"] for r in rows}):
@@ -154,6 +178,8 @@ def summarize(rows):
             for n, label in enumerate((reference, arm)):
                 side = [p[n] for p in valid]
                 out[label] = {"passed": sum(r["verified"] for r in side)}
+                if len(valid) == len(pairs):
+                    out[label]["cost"] = cost_per_pass(side)
                 for k in ("tokens", "calls", "seconds", "denied"):
                     if side and (k == "denied" or all(r.get(k) for r in side)):
                         out[label][k] = round(sum(r[k] for r in side), 3)

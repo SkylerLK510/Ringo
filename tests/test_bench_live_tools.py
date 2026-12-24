@@ -8,6 +8,19 @@ from scripts import bench_live_tools as bench
 
 
 class LiveTools(unittest.TestCase):
+    def test_cost_charges_failures_and_requires_complete_usage(self):
+        row = dict(provider="claude", model="claude-sonnet-5-6", verified=True,
+                   input=1, cache_read=20, cache_write=2, output=1, tokens=24)
+        failed = dict(row, verified=False)
+        cost = bench.cost_per_pass([row, failed])
+        self.assertEqual(cost["tokens_per_pass"], 48)
+        self.assertEqual(cost["weighted_per_pass"], 22)
+        self.assertIsNone(bench.cost_per_pass([failed])["tokens_per_pass"])
+        for change in (dict(tokens=0), dict(tokens=25), dict(model="unknown"), dict(output=None)):
+            self.assertIsNone(bench.cost_per_pass([dict(row, **change)])["weighted_per_pass"])
+        codex = dict(row, provider="codex", model="gpt-6-astra")
+        self.assertEqual(bench.cost_per_pass([codex])["weighted_per_pass"], 0.0025)
+
     def test_exact_turn_budget_and_rotation(self):
         suite = dict(tasks=["x", "y"], models={"claude": "a", "codex": "b"})
         arms = list(bench.MODES)
