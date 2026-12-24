@@ -88,7 +88,7 @@ class Outcomes(unittest.TestCase):
         self.assertEqual(self.events(self.used("WebSearch"))["observed_native_turns"], 0)
 
     def test_a_record_that_is_not_an_object_is_incomplete(self):
-        for text in ("null", "[]", "3"):
+        for text in ("null", "[]", "3", "{}", '{"done": false}'):
             with self.subTest(text=text):
                 (self.root / "0.json").write_text(text)
                 self.assertEqual(self.report()["incomplete"], 1)
@@ -115,11 +115,45 @@ class Outcomes(unittest.TestCase):
                 self.assertEqual(result["arms"]["strict"]["denied_turns"], 1)
 
     def test_flags_and_infinite_values_are_not_totals(self):
-        for value in (True, float("inf"), float("nan"), "15", None):
+        for value in (True, float("inf"), float("nan"), 10 ** 400, "15", None):
             with self.subTest(value=value):
                 self.save(0, dict(self.rows[0], done=True, model="m", verified=True, denied=0,
                                   tokens=value, seconds=value, calls=value))
                 self.assertFalse({"tokens", "seconds", "calls"} & set(self.report()["arms"]["additive"]))
+
+    def test_a_total_too_large_to_write_is_left_out(self):
+        for i in (0, 2):
+            self.save(i, dict(self.rows[i], done=True, model="m", verified=True, denied=0, tokens=1e308))
+        arms = self.report()["arms"]
+        self.assertNotIn("tokens", arms["additive"])
+        self.assertEqual(arms["strict"]["tokens"], 30)
+
+    def test_no_complete_pair_says_nothing_of_denials(self):
+        for i in (0, 2):
+            (self.root / f"{i}.json").unlink()
+        result = self.report()
+        self.assertEqual(result["paired"], 0)
+        self.assertNotIn("denied_turns", result["arms"]["strict"])
+
+    def test_claudes_usage_count_is_not_taken_for_the_main_turn(self):
+        path = self.root / "plan.json"
+        for provider, seen in (("claude", 0), ("codex", 1)):
+            rows = [dict(row, provider=provider) for row in self.rows]
+            path.write_text(json.dumps(dict(inputs={"private": {"access": "read"}}, rows=rows)))
+            for i, row in enumerate(rows):
+                self.save(i, dict(row, done=True, model="m", verified=True, denied=0, do_calls=int(i == 0)))
+            with self.subTest(provider=provider):
+                arm = self.events(self.used("Bash"), self.used("mcp__ringo_work__do", parent_tool_use_id="toolu_1"))
+                self.assertEqual((arm["observed_do_turns"], arm["mixed_turns"]), (seen, seen))
+
+    def test_a_plan_without_a_tasks_access_does_not_name_it(self):
+        for inputs in ({}, {"private": None}, {"private": {}}):
+            with self.subTest(inputs=inputs):
+                (self.root / "plan.json").write_text(json.dumps(dict(inputs=inputs, rows=self.rows)))
+                with self.assertRaisesRegex(ValueError, "no access for turn 0") as raised:
+                    self.report()
+                self.assertNotIn("private", str(raised.exception))
+                self.assertIsNone(raised.exception.__context__)
 
     def test_says_why_a_pair_is_not_confirmed(self):
         self.assertEqual(self.report()["offer_unconfirmed"], 2)

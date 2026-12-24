@@ -86,5 +86,6 @@ The report also reads first-job provider events in the saved session. It
 counts turns with attempted Claude file/search/shell tools or Codex commands
 and file changes, and turns with workbench calls from either trace or usage
 records. A mixed turn contributes to both counts. What a Claude subagent does is not
-counted as the main turn's. An attempt can be denied.
+counted as the main turn's. Usage records do not say which of the two called, so for
+Claude only the events count. An attempt can be denied.
 Tool listings alone do not count. Missing or partial traces can undercount.

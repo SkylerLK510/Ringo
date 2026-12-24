@@ -1,16 +1,16 @@
 """Read a private bench_live_tools run. No model calls, task names or file contents."""
 import argparse
 import json
-import math
 from pathlib import Path
+import sys
 
 # Claude's own file, search and shell tools, as cli/src/parse/claude.rs names them.
 CLAUDE_TOOLS = ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "NotebookRead", "Grep", "Glob", "Bash")
 
 
 def number(value):
-    """Whether a row reports a usable count: not missing, a flag, NaN or infinite."""
-    return isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)
+    """Whether a row reports a usable count: not missing, a flag, NaN, infinite or past what a float holds."""
+    return isinstance(value, (float, int)) and not isinstance(value, bool) and abs(value) <= sys.float_info.max
 
 
 def observed_tools(state):
@@ -58,14 +58,19 @@ def load_run(folder):
             row = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
         except (json.JSONDecodeError, UnicodeError):
             row = None
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or not expected.keys() <= row.keys():
             # A kill during save can leave a partial record. Never score it.
             row = dict(expected)
-        if any(row.get(k) != v for k, v in expected.items()):
+        if any(row[k] != v for k, v in expected.items()):
             raise ValueError(f"turn {index} differs from the plan")
-        row["access"] = plan["inputs"][expected["task"]]["access"]
+        # Errors name the turn's number. The name of a task is private.
+        task = plan["inputs"].get(expected["task"])
+        if not isinstance(task, dict) or task.get("access") not in ("read", "write"):
+            raise ValueError(f"the plan has no access for turn {index}")
+        row["access"] = task["access"]
         row["observed"] = observed_tools(folder / str(index) / "state")
-        if number(row.get("do_calls")) and row["do_calls"] > 0:
+        # Claude's subagents share the conversation's server, so its usage count does not say who called.
+        if row["provider"] != "claude" and number(row.get("do_calls")) and row["do_calls"] > 0:
             row["observed"].add("do")
         rows[key] = row
     return rows
@@ -77,12 +82,14 @@ def metrics(rows):
                observed_native_turns=sum("native" in r["observed"] for r in rows),
                mixed_turns=sum(len(r["observed"]) == 2 for r in rows))
     denied = [r.get("denied") for r in rows]
-    if all(number(v) for v in denied):
+    if denied and all(number(v) for v in denied):
         out["denied_turns"] = sum(v > 0 for v in denied)
     for name in ("tokens", "seconds", "calls"):
         values = [r.get(name) for r in rows]
         if values and all(number(v) and v > 0 for v in values):
             total = sum(values)
+            if not number(total):
+                continue
             out[name] = round(total, 3)
             if passed:
                 out[name + "_per_pass"] = round(total / passed, 3)
