@@ -77,7 +77,7 @@ What the tool may do is held to the mode, as in [strict mode](#strict-mode), wit
 | --- | --- | --- |
 | `ask`, `full` | None | Its own shell stays in Codex's sandbox and cannot ask you for more, as without the tool in `ask` |
 | `auto` | None | `do` stays in [Ringo's sandbox](#ringos-sandbox) and does not ask. Codex has one way to ask, and there it leads to its own reviewer, for its shell. What needs a yes goes through that shell |
-| No sandbox of Ringo's (Windows, some Linux) | None | `do` has no commands. Codex runs them in its shell |
+| No sandbox of Ringo's (Windows, some Linux) | None | `do` has no commands and no helpers. Codex runs commands in its shell and keeps its own subagents |
 
 Claude's own rules and hooks do not cover this tool. So Claude is not given it, and the turn's log says so, when a settings
 file (yours, the project's or the project's local one) has `ask` or `deny` rules, cannot be read, or has hooks in a turn
