@@ -74,13 +74,16 @@ fn env_files(near: &Path, root: &Path, mut left: usize) -> Vec<PathBuf> {
                 if !out.contains(&path) {
                     out.push(path);
                 }
-            } else if kind.is_symlink() && crate::workbench::sight::is_env(&name) {
-                if let Some(target) = crate::workbench::tree::real(&path)
-                    && !target.starts_with(root)
-                    && !out.contains(&target)
-                {
-                    out.push(target);
-                }
+            } else if kind.is_symlink()
+                && crate::workbench::sight::is_env(&name)
+                && let Some(target) = crate::workbench::tree::real(&path)
+                // a link to `/dev/null` blanks the file already, and one to a folder is no file of variables: a cover
+                // over either would take it away from every command
+                && target.is_file()
+                && !target.starts_with(root)
+                && !out.contains(&target)
+            {
+                out.push(target);
             }
         }
         for path in children {
@@ -259,6 +262,10 @@ mod tests {
         std::fs::write(&in_project, "OK=1").unwrap();
         std::os::unix::fs::symlink(&secret, other.join(".env")).unwrap();
         std::os::unix::fs::symlink(&in_project, other.join(".env.local")).unwrap();
+        // neither is a file to hide, and a cover would take the device or the folder from every command
+        std::os::unix::fs::symlink("/dev/null", other.join(".env.test")).unwrap();
+        std::os::unix::fs::symlink("/", other.join(".env.root")).unwrap();
+        std::os::unix::fs::symlink(near.join("gone"), other.join(".env.gone")).unwrap();
 
         let root_real = crate::workbench::tree::real(&root).unwrap();
         let secret_real = crate::workbench::tree::real(&secret).unwrap();
