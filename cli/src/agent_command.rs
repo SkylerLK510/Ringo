@@ -48,16 +48,275 @@ const REACH: &str = "What commands reach is the owner's choice: in a sandbox thi
     caches, with full access the whole machine. A reply says what was held back. Name files outside this folder by \
     their full path.";
 
-/// Short (~50-token) Bash-efficiency hint appended when `RINGO_NATIVE_TOOLS=cli` is active on edit turns.
-const CLI_TOOLS_HINT: &str = "Shell efficiency: batch independent reads/searches in one call. \
-    Prefer rg -n and sed -n 'A,Bp' over dumping whole large files with cat; check wc -l if unsure. \
-    Chain edit && quiet tests (e.g. pytest -q --tb=short) && git diff --stat in one call instead of a separate final git turn. \
+/// Dual-objective (~71-token) capability & shell-efficiency hint appended when `RINGO_NATIVE_TOOLS=cli` is active on edit turns.
+const CLI_TOOLS_HINT: &str = "Batch independent reads/searches. \
+    Trace callers and entrypoints with rg -n; check wc -l and read sed -n 'A,Bp' on large files (expand if needed) over cat. \
+    Chain edit && quiet targeted fail-fast tests, then full suite and end-to-end check && git diff --stat. \
     Keep final replies brief.";
 
 /// Read-only variant of `CLI_TOOLS_HINT` (used for Codex read-only turns; Claude read-only denies Bash).
-const CLI_TOOLS_READ_HINT: &str = "Shell efficiency: batch independent reads/searches in one call. \
-    Locate with rg -n, check size with wc -l, and read targeted slices with sed -n 'A,Bp'. \
-    Keep final replies brief.";
+const CLI_TOOLS_READ_HINT: &str = "Batch independent reads/searches. \
+    Trace callers and entrypoints with rg -n; check wc -l and read sed -n 'A,Bp' on large files (expand if needed). \
+    Keep answers concise.";
+
+const ORIENT_MAX_SCAN_ENTRIES: usize = 200;
+const ORIENT_MAX_TOP_ENTRIES: usize = 25;
+const ORIENT_MAX_PEEK_ENTRIES: usize = 12;
+const ORIENT_MAX_BYTES: usize = 500;
+const ORIENT_MAX_MANIFEST_READ: u64 = 8 * 1024;
+
+const ORIENT_IGNORED: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "vendor",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".tox",
+    ".next",
+    ".cache",
+    "coverage",
+    ".idea",
+    ".vscode",
+    ".DS_Store",
+];
+
+const ORIENT_PEEK_DIRS: &[&str] = &["src", "lib", "pkg", "crates", "tests", "test"];
+
+const ORIENT_MANIFESTS: &[&str] = &[
+    "Cargo.toml",
+    "go.mod",
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "pytest.ini",
+    "package.json",
+    "Makefile",
+    "CMakeLists.txt",
+    "Gemfile",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "mix.exs",
+    "composer.json",
+];
+
+fn sanitize_orient_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && c != '[' && c != ']')
+        .collect()
+}
+
+fn read_bounded_bytes(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn package_json_test_script(cwd: &Path) -> Option<String> {
+    let bytes = read_bounded_bytes(&cwd.join("package.json"), ORIENT_MAX_MANIFEST_READ)?;
+    let parsed: Value = serde_json::from_slice(&bytes).ok()?;
+    let script = parsed.get("scripts")?.get("test")?.as_str()?.trim();
+    if script.is_empty() {
+        return None;
+    }
+    let clean = sanitize_orient_token(script);
+    if clean.is_empty() {
+        return None;
+    }
+    let mut end = clean.len().min(60);
+    while !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end < clean.len() {
+        Some(format!("{}...", &clean[..end]))
+    } else {
+        Some(clean)
+    }
+}
+
+fn truncate_orient(body: &str, max_bytes: usize) -> String {
+    let wrapped = format!("[Repo layout: {body}]");
+    if wrapped.len() <= max_bytes {
+        return wrapped;
+    }
+    let prefix = "[Repo layout: ";
+    let suffix = "...]";
+    if max_bytes <= prefix.len() + suffix.len() {
+        return String::new();
+    }
+    let mut end = max_bytes - prefix.len() - suffix.len();
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{prefix}{}{suffix}", body[..end].trim_end())
+}
+
+/// Pure `std::fs` (<5ms, zero subprocesses) bounded repository orientation header for Turn 1 of CLI mode.
+/// Prepended to the first outbound user message (not the system prompt) so Anthropic's shared system-prompt
+/// cache stays 100% intact across repos while eliminating Turn-1 blind path guesses.
+pub(crate) fn repo_orientation(cwd: &Path) -> Option<String> {
+    let rd = fs::read_dir(cwd).ok()?;
+    let mut scanned = 0usize;
+    let mut has_repo_marker = false;
+    let mut top_dirs: Vec<String> = Vec::new();
+    let mut top_files: Vec<String> = Vec::new();
+    let mut manifest_names: Vec<String> = Vec::new();
+
+    for entry in rd.flatten() {
+        if scanned >= ORIENT_MAX_SCAN_ENTRIES {
+            break;
+        }
+        scanned += 1;
+        let os_name = entry.file_name();
+        let name = os_name.to_string_lossy();
+        if name == ".git" {
+            has_repo_marker = true;
+            continue;
+        }
+        if name.starts_with('.') || ORIENT_IGNORED.contains(&name.as_ref()) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let clean = sanitize_orient_token(&name);
+        if clean.is_empty() {
+            continue;
+        }
+        if ft.is_dir() {
+            top_dirs.push(clean);
+        } else if ft.is_file() {
+            if ORIENT_MANIFESTS.contains(&name.as_ref()) {
+                has_repo_marker = true;
+                manifest_names.push(clean.clone());
+            }
+            top_files.push(clean);
+        }
+    }
+
+    if !has_repo_marker || (top_dirs.is_empty() && top_files.is_empty()) {
+        return None;
+    }
+
+    top_dirs.sort();
+    top_files.sort();
+    manifest_names.sort();
+
+    let mut top_items: Vec<String> = top_dirs.iter().map(|d| format!("{d}/")).collect();
+    top_items.extend(top_files.iter().cloned());
+    let top_total = top_items.len();
+    top_items.truncate(ORIENT_MAX_TOP_ENTRIES);
+    if top_total > ORIENT_MAX_TOP_ENTRIES {
+        top_items.push(format!("+{}", top_total - ORIENT_MAX_TOP_ENTRIES));
+    }
+
+    let mut peeks: Vec<String> = Vec::new();
+    for dir_name in &top_dirs {
+        if !ORIENT_PEEK_DIRS.contains(&dir_name.as_str()) || scanned >= ORIENT_MAX_SCAN_ENTRIES {
+            continue;
+        }
+        let Ok(sub_rd) = fs::read_dir(cwd.join(dir_name)) else {
+            continue;
+        };
+        let mut sub_dirs: Vec<String> = Vec::new();
+        let mut sub_files: Vec<String> = Vec::new();
+        for entry in sub_rd.flatten() {
+            if scanned >= ORIENT_MAX_SCAN_ENTRIES {
+                break;
+            }
+            scanned += 1;
+            let os_name = entry.file_name();
+            let name = os_name.to_string_lossy();
+            if name.starts_with('.') || ORIENT_IGNORED.contains(&name.as_ref()) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let clean = sanitize_orient_token(&name);
+            if clean.is_empty() {
+                continue;
+            }
+            if ft.is_dir() {
+                sub_dirs.push(format!("{clean}/"));
+            } else if ft.is_file() {
+                sub_files.push(clean);
+            }
+        }
+        if sub_dirs.is_empty() && sub_files.is_empty() {
+            continue;
+        }
+        sub_dirs.sort();
+        sub_files.sort();
+        let mut sub_items = sub_dirs;
+        sub_items.extend(sub_files);
+        let sub_total = sub_items.len();
+        sub_items.truncate(ORIENT_MAX_PEEK_ENTRIES);
+        if sub_total > ORIENT_MAX_PEEK_ENTRIES {
+            sub_items.push(format!("+{}", sub_total - ORIENT_MAX_PEEK_ENTRIES));
+        }
+        peeks.push(format!("{dir_name}/: {}", sub_items.join(", ")));
+    }
+
+    let test_hint = if manifest_names.iter().any(|m| m == "package.json") {
+        package_json_test_script(cwd).map(|s| format!("npm test ({s})"))
+    } else if manifest_names.iter().any(|m| m == "Cargo.toml") {
+        Some("cargo test".to_string())
+    } else if manifest_names.iter().any(|m| m == "go.mod") {
+        Some("go test ./...".to_string())
+    } else if manifest_names
+        .iter()
+        .any(|m| m == "pyproject.toml" || m == "pytest.ini" || m == "setup.py" || m == "setup.cfg")
+    {
+        Some("pytest".to_string())
+    } else {
+        None
+    };
+
+    let mut sections = vec![top_items.join(", ")];
+    if !peeks.is_empty() {
+        sections.push(peeks.join("; "));
+    }
+    if let Some(hint) = test_hint {
+        sections.push(format!("test: {hint}"));
+    }
+
+    let out = truncate_orient(&sections.join(" | "), ORIENT_MAX_BYTES);
+    (!out.is_empty()).then_some(out)
+}
+
+fn prepend_orientation(content: &mut Value, header: &str) {
+    match content {
+        Value::String(text) => {
+            *text = format!("{header}\n\n{text}");
+        }
+        Value::Array(blocks) => {
+            for block in blocks.iter_mut() {
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = block.get("text").and_then(Value::as_str)
+                {
+                    block["text"] = Value::String(format!("{header}\n\n{text}"));
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
 fn prepend_path(cmd: &mut Command, dir: Option<&Path>) {
     let Some(dir) = dir.filter(|d| !d.as_os_str().is_empty()) else {
@@ -142,7 +401,7 @@ impl Session {
             resume,
             chosen_model,
             sent,
-            content,
+            mut content,
             own,
             own_model,
             own_tools,
@@ -150,6 +409,13 @@ impl Session {
             ws_in_prefix,
             raw_owner_turn,
         } = request;
+        if cli_tools
+            && resume.is_none()
+            && !prompt.trim_start().starts_with('/')
+            && let Some(layout) = repo_orientation(cwd)
+        {
+            prepend_orientation(&mut content, &layout);
+        }
         let spec = agent.spec();
         // Full access is the tool's: an agent whose commands do not pass through Ringo runs as in auto mode.
         let through_ringo = whole && matches!(spec.adapter, Adapter::Codex | Adapter::Claude);
@@ -1318,5 +1584,87 @@ impl Session {
             }
         }
         Ok(Some(args))
+    }
+}
+
+#[cfg(test)]
+mod orient_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "ringo-orient-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn repo_orientation_returns_none_for_non_repo_folder() {
+        let dir = tempdir("nonrepo");
+        fs::write(dir.join("notes.txt"), "hello").unwrap();
+        assert_eq!(repo_orientation(&dir), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_orientation_lists_top_peeks_skips_ignored_and_detects_package_json_test() {
+        let dir = tempdir("node");
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(dir.join("src/utils")).unwrap();
+        fs::write(dir.join("src/index.ts"), "").unwrap();
+        fs::write(dir.join("src/cli.ts"), "").unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","scripts":{"test":"vitest run"}}"#, 
+        )
+        .unwrap();
+        let out = repo_orientation(&dir).expect("expected orientation");
+        assert!(out.starts_with("[Repo layout: ") && out.ends_with(']'), "{out}");
+        assert!(out.len() <= ORIENT_MAX_BYTES, "len={}: {out}", out.len());
+        assert!(!out.contains("node_modules"), "should ignore node_modules: {out}");
+        assert!(out.contains("src/"), "missing src/: {out}");
+        assert!(out.contains("src/: utils/, cli.ts, index.ts"), "missing src peek: {out}");
+        assert!(out.contains("test: npm test (vitest run)"), "missing test hint: {out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_orientation_sanitizes_brackets_and_truncates_utf8_safely() {
+        let dir = tempdir("utf8");
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::write(dir.join("bad[name].rs"), "").unwrap();
+        for i in 0..30 {
+            fs::write(dir.join(format!("file_{i:02}_日本語_very_long_filename.rs")), "").unwrap();
+        }
+        let out = repo_orientation(&dir).expect("expected orientation");
+        assert!(out.len() <= ORIENT_MAX_BYTES, "len={}: {out}", out.len());
+        assert!(out.starts_with("[Repo layout: ") && out.ends_with(']'), "{out}");
+        assert!(!out.contains("bad[name]"), "brackets should be stripped: {out}");
+        assert!(out.contains("badname.rs"), "sanitized filename missing: {out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepend_orientation_handles_string_and_array_content() {
+        let mut s = serde_json::json!("fix bug");
+        prepend_orientation(&mut s, "[Repo layout: src/]");
+        assert_eq!(s, serde_json::json!("[Repo layout: src/]\n\nfix bug"));
+
+        let mut arr = serde_json::json!([
+            {"type": "text", "text": "fix bug"},
+            {"type": "localImage", "path": "/tmp/a.png"}
+        ]);
+        prepend_orientation(&mut arr, "[Repo layout: src/]");
+        assert_eq!(arr[0]["text"], "[Repo layout: src/]\n\nfix bug");
+        assert_eq!(arr[1]["type"], "localImage");
     }
 }

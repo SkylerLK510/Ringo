@@ -9119,6 +9119,12 @@ sleep 10 & wait $!"#;
             let dir = s.dir.join(format!("job-{name}"));
             fs::create_dir_all(&dir).unwrap();
             let cwd = s.repo.clone();
+            fs::write(cwd.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+            let content = if name == "claude" {
+                serde_json::json!("fix bug")
+            } else {
+                serde_json::json!([{"type": "text", "text": "fix bug"}])
+            };
             let prepared = s
                 .prepare_agent_command(agent_command::CommandRequest {
                     agent,
@@ -9132,7 +9138,7 @@ sleep 10 & wait $!"#;
                     resume: None,
                     chosen_model: None,
                     sent: "fix bug".into(),
-                    content: serde_json::json!("fix bug"),
+                    content,
                     own: None,
                     own_model: None,
                     own_tools: None,
@@ -9197,7 +9203,16 @@ sleep 10 & wait $!"#;
                     .position(|a| a == "--append-system-prompt-file")
                     .expect("expected --append-system-prompt-file");
                 let text = fs::read_to_string(&args[pos + 1]).unwrap();
-                assert!(text.contains("Shell efficiency:"), "hint missing: {text}");
+                assert!(text.contains("Batch independent reads/searches."), "hint missing: {text}");
+                assert!(
+                    !text.contains("[Repo layout:"),
+                    "repo layout must not enter cached system prompt: {text}"
+                );
+                let input = prepared.input.as_deref().unwrap_or_default();
+                assert!(
+                    input.contains("[Repo layout:"),
+                    "Turn-1 Claude message should carry repo orientation: {input}"
+                );
             } else {
                 assert!(
                     !args.iter().any(|a| a.contains("mcp_servers.ringo_work")),
@@ -9208,9 +9223,83 @@ sleep 10 & wait $!"#;
                     "cli mode should disable Codex subagents: {args:?}"
                 );
                 let input = prepared.input.as_deref().unwrap_or_default();
-                assert!(input.contains("Shell efficiency:"), "Codex hint missing: {input}");
+                assert!(
+                    input.contains("Batch independent reads/searches."),
+                    "Codex hint missing: {input}"
+                );
+                let turn_str = prepared.turn.as_ref().map(|v| v.to_string()).unwrap_or_default();
+                assert!(
+                    turn_str.contains("[Repo layout:"),
+                    "Turn-1 Codex turn/start should carry repo orientation: {turn_str}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn cli_mode_skips_repo_orientation_on_resume_and_slash_commands() {
+        let mut s = record_session();
+        (s.native_cli, s.mode) = (true, Mode::Auto);
+        let agent = Agent::from_name("claude").unwrap();
+        let id = s.new_job(Kind::Agent { agent, write: false }, "follow up").unwrap();
+        let dir = s.dir.join("job-resume");
+        fs::create_dir_all(&dir).unwrap();
+        let cwd = s.repo.clone();
+        fs::write(cwd.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+
+        let resumed = s
+            .prepare_agent_command(agent_command::CommandRequest {
+                agent,
+                id,
+                write: false,
+                edits: true,
+                connectors: false,
+                prompt: "follow up",
+                cwd: &cwd,
+                dir: &dir,
+                resume: Some("sess-123"),
+                chosen_model: None,
+                sent: "follow up".into(),
+                content: serde_json::json!("follow up"),
+                own: None,
+                own_model: None,
+                own_tools: None,
+                ws_ctx: None,
+                ws_in_prefix: false,
+                raw_owner_turn: true,
+            })
+            .unwrap();
+        assert!(
+            !resumed.input.as_deref().unwrap_or_default().contains("[Repo layout:"),
+            "resumed turn must not inject repo layout"
+        );
+
+        let slash = s
+            .prepare_agent_command(agent_command::CommandRequest {
+                agent,
+                id,
+                write: false,
+                edits: true,
+                connectors: false,
+                prompt: "/compact",
+                cwd: &cwd,
+                dir: &dir,
+                resume: None,
+                chosen_model: None,
+                sent: "/compact".into(),
+                content: serde_json::json!("/compact"),
+                own: None,
+                own_model: None,
+                own_tools: None,
+                ws_ctx: None,
+                ws_in_prefix: false,
+                raw_owner_turn: true,
+            })
+            .unwrap();
+        assert!(
+            !slash.input.as_deref().unwrap_or_default().contains("[Repo layout:"),
+            "slash command must not inject repo layout"
+        );
     }
 
     #[test]
