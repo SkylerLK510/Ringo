@@ -71,7 +71,16 @@ fn env_files(near: &Path, root: &Path, mut left: usize) -> Vec<PathBuf> {
                     children.push(path);
                 }
             } else if kind.is_file() && crate::workbench::sight::is_env(&name) {
-                out.push(path);
+                if !out.contains(&path) {
+                    out.push(path);
+                }
+            } else if kind.is_symlink() && crate::workbench::sight::is_env(&name) {
+                if let Some(target) = crate::workbench::tree::real(&path)
+                    && !target.starts_with(root)
+                    && !out.contains(&target)
+                {
+                    out.push(target);
+                }
             }
         }
         for path in children {
@@ -157,7 +166,10 @@ pub fn arguments(root: &Path, private: &Path, access: &Access) -> Vec<String> {
             _ => {}
         }
         if *open && Some(path) == sight.near.as_ref() {
-            env_files(path, root, 20_000).iter().for_each(|env| m.cover(env));
+            env_files(path, root, 20_000)
+                .iter()
+                .filter(|env| visible(&sight.rules()[..=i], env))
+                .for_each(|env| m.cover(env));
         }
     }
     let mut links = sight.links.clone();
@@ -228,6 +240,30 @@ mod tests {
         }
         assert_eq!(env_files(&near, &root, 3), std::slice::from_ref(&other));
         assert_eq!(env_files(&near, &root, 4), [other.join(".env")]);
+        std::fs::remove_dir_all(near).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_scan_covers_symlinked_env_targets_outside_the_project() {
+        let near = std::env::temp_dir().join(format!("ringo-scan-link-{}", crate::task::request_id()));
+        let root = near.join("project");
+        let other = near.join("neighbor");
+        let shared = near.join("shared");
+        for dir in [&root, &other, &shared] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let secret = shared.join("dev.conf");
+        std::fs::write(&secret, "API_KEY=secret").unwrap();
+        let in_project = root.join("local.conf");
+        std::fs::write(&in_project, "OK=1").unwrap();
+        std::os::unix::fs::symlink(&secret, other.join(".env")).unwrap();
+        std::os::unix::fs::symlink(&in_project, other.join(".env.local")).unwrap();
+
+        let root_real = crate::workbench::tree::real(&root).unwrap();
+        let secret_real = crate::workbench::tree::real(&secret).unwrap();
+        let covered = env_files(&near, &root_real, 100);
+        assert_eq!(covered, [secret_real]);
         std::fs::remove_dir_all(near).unwrap();
     }
 }
