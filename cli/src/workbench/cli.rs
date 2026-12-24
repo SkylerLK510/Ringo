@@ -27,6 +27,7 @@ reply. Starts no model. `ringo do` with no steps on a terminal lists them.
   --timeout N    Seconds to wait for a command (default 300); one that takes longer is stopped
   --owner PID    Let commands go on in the background instead, until this process is gone
   --mcp          Serve the tool over stdio MCP
+  --lean         Describe the read steps in fewer words
   --wrap JSON    Start each command through this program and its arguments, such as a sandbox (implies --run)
   --access FILE  Do no more than FILE says, which is read before each edit and command
   --sandbox FILE The same, and hold commands in Ringo's own sandbox (macOS, Linux; implies --run)
