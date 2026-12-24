@@ -93,7 +93,10 @@ fn starts_ringo(command: &str) -> bool {
 }
 
 fn refuse_secret(text: &str) -> Result<(), String> {
-    if looks_secret("ARG", text) || looks_secret(text, text) {
+    let keyish = text.starts_with("sk-")
+        || text.contains("sk-ant-")
+        || (text.len() > 40 && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    if keyish || looks_secret("ARG", text) || looks_secret(text, text) {
         return Err(
             "that looks like a secret. Put the name of a variable in the entry (`env`: [\"LINEAR_TOKEN\"]), not the value: arguments can be read by other programs on this machine"
                 .into(),

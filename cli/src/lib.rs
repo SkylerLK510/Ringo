@@ -4499,6 +4499,12 @@ impl Session {
         // A turn that ran into a limit is a row too, with nothing used: /usage says which limit was hit and when it ends.
         let mut usage_row = None;
         if job.counted || used.total() > 0 || unknown || job.limit.is_some() {
+            if let Kind::Agent { agent, .. } = job.kind
+                && agent.name() == "codex"
+                && job.counted
+            {
+                billing::add_spent("codex", used.total() as f64);
+            }
             let who = match job.kind {
                 Kind::Agent { agent, .. } => agent.name().to_string(),
                 Kind::Ringo { .. } => "ringo".into(),

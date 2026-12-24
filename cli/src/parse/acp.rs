@@ -160,10 +160,27 @@ impl Parser {
 
     fn acp_answer(&mut self, id: &Value, m: &Value) -> Vec<Note> {
         if let Some(e) = m.get("error") {
-            return self.fail(format!(
-                "acp: {}",
-                short(e.get("message").and_then(Value::as_str).unwrap_or("an error"), 200)
-            ));
+            let message = e.get("message").and_then(Value::as_str).unwrap_or("an error");
+            let code = e.get("code").and_then(Value::as_i64).unwrap_or(0);
+            if id.as_u64() == Some(SESSION_ID) && (code == -32000 || message.to_ascii_lowercase().contains("auth")) {
+                if let Some(method) = self.acp.auth_methods.iter().find(|m| {
+                    let m = m.to_ascii_lowercase();
+                    !m.contains("oauth") && !m.contains("login")
+                }) {
+                    self.acp.authed = false;
+                    self.writes.push(
+                        json!({"jsonrpc": "2.0", "id": AUTH_ID, "method": "authenticate",
+                               "params": {"methodId": method}})
+                        .to_string(),
+                    );
+                    return vec![Note::Log(format!("acp: signing in with {method}"))];
+                }
+                return self.fail(
+                    "acp: the agent needs a sign-in that Ringo does not take in a turn; sign in with the agent's own command"
+                        .into(),
+                );
+            }
+            return self.fail(format!("acp: {}", short(message, 200)));
         }
         let n = id.as_u64();
         if n == Some(INIT_ID) {
@@ -197,25 +214,19 @@ impl Parser {
             {
                 notes.push(Note::CliVersion(version.to_string()));
             }
-            if let Some(method) = self.acp.auth_methods.first() {
-                self.writes.push(
-                    json!({"jsonrpc": "2.0", "id": AUTH_ID, "method": "authenticate",
-                           "params": {"methodId": method}})
-                    .to_string(),
-                );
-            } else {
-                self.acp.authed = true;
-                self.acp_send_session();
-            }
+            // Try the session first. Authenticate only if the agent then says it must, and only with a
+            // method that does not open a browser or a terminal.
+            self.acp.authed = true;
+            self.acp_send_session();
             return notes;
         }
         if n == Some(AUTH_ID) {
             if !self.acp.init {
                 return self.fail("acp: authenticate was answered before initialize".into());
             }
-            if std::mem::replace(&mut self.acp.authed, true) {
-                return self.fail("acp: authenticate was answered twice".into());
-            }
+            self.acp.authed = true;
+            self.acp.session.clear();
+            self.acp.prompt_sent = false;
             self.acp_send_session();
             return Vec::new();
         }
