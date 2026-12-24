@@ -2,6 +2,18 @@
 import argparse
 import json
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from harness import WEIGHT_KEYS, WEIGHT_UNITS, weigh  # noqa: E402
+
+# Claude's own file, search and shell tools, as cli/src/parse/claude.rs names them.
+CLAUDE_TOOLS = ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "NotebookRead", "Grep", "Glob", "Bash")
+
+
+def number(value):
+    """Whether a row reports a usable count: not missing, a flag, NaN, infinite or past what a float holds."""
+    return isinstance(value, (float, int)) and not isinstance(value, bool) and abs(value) <= sys.float_info.max
 
 
 def observed_tools(state):
@@ -24,19 +36,33 @@ def observed_tools(state):
                     if (item.get("type"), item.get("server"), item.get("tool")) == ("mcpToolCall", "ringo_work", "do"):
                         seen.add("do")
                 message = event.get("message")
-                if event.get("type") == "assistant" and isinstance(message, dict):
+                # Claude marks what a subagent does with the call that started it. Only the main turn counts here.
+                if (event.get("type") == "assistant" and event.get("parent_tool_use_id") is None
+                        and isinstance(message, dict)):
                     content = message.get("content")
                     for block in content if isinstance(content, list) else ():
                         if isinstance(block, dict) and block.get("type") == "tool_use":
                             if block.get("name") == "mcp__ringo_work__do":
                                 seen.add("do")
-                            elif block.get("name") in ("Read", "Edit", "Write", "Grep", "Glob", "Bash"):
+                            elif block.get("name") in CLAUDE_TOOLS:
                                 seen.add("native")
     return seen
 
 
+def cost(row):
+    """(unit, amount) of a turn and its helpers at plan prices, or None when a model has no known price, a count is
+    missing, or the turns were paid for in two units."""
+    total, unit = 0, None
+    for part in row.get("usage") or [row]:
+        this, units, _ = weigh(f"cli:{part.get('provider')}", part.get("model"), part)
+        if units is None or unit not in (None, this) or not any(part[k] for k in WEIGHT_KEYS):
+            return None
+        total, unit = total + units, this
+    return unit, total / WEIGHT_UNITS[unit]
+
+
 def load_run(folder):
-    plan = json.loads((folder / "plan.json").read_text())
+    plan = json.loads((folder / "plan.json").read_text(encoding="utf-8"))
     rows = {}
     for index, expected in enumerate(plan["rows"]):
         key = tuple(expected[k] for k in ("provider", "model_id", "task", "repeat", "arm"))
@@ -44,30 +70,44 @@ def load_run(folder):
             raise ValueError(f"duplicate scheduled turn at {index}")
         path = folder / f"{index}.json"
         try:
-            row = json.loads(path.read_text()) if path.is_file() else dict(expected)
+            row = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
         except (json.JSONDecodeError, UnicodeError):
+            row = None
+        if not isinstance(row, dict) or not expected.keys() <= row.keys():
             # A kill during save can leave a partial record. Never score it.
             row = dict(expected)
-        if any(row.get(k) != v for k, v in expected.items()):
+        if any(row[k] != v for k, v in expected.items()):
             raise ValueError(f"turn {index} differs from the plan")
-        row["access"] = plan["inputs"][expected["task"]]["access"]
+        # Errors name the turn's number. The name of a task is private.
+        task = plan["inputs"].get(expected["task"])
+        if not isinstance(task, dict) or task.get("access") not in ("read", "write"):
+            raise ValueError(f"the plan has no access for turn {index}")
+        row["access"] = task["access"]
         row["observed"] = observed_tools(folder / str(index) / "state")
-        if row.get("do_calls", 0) > 0:
+        # Claude's subagents share the conversation's server, so its usage count does not say who called.
+        if row["provider"] != "claude" and number(row.get("do_calls")) and row["do_calls"] > 0:
             row["observed"].add("do")
+        priced = cost(row)
+        if priced:
+            row["cost_unit"], row["cost"] = priced
         rows[key] = row
     return rows
 
 
 def metrics(rows):
     passed = sum(r["verified"] for r in rows)
-    out = dict(passed=passed, denied_turns=sum(r["denied"] > 0 for r in rows),
-               observed_do_turns=sum("do" in r["observed"] for r in rows),
+    out = dict(passed=passed, observed_do_turns=sum("do" in r["observed"] for r in rows),
                observed_native_turns=sum("native" in r["observed"] for r in rows),
                mixed_turns=sum(len(r["observed"]) == 2 for r in rows))
-    for name in ("tokens", "seconds", "calls"):
+    denied = [r.get("denied") for r in rows]
+    if denied and all(number(v) for v in denied):
+        out["denied_turns"] = sum(v > 0 for v in denied)
+    for name in ("cost", "tokens", "seconds", "calls"):
         values = [r.get(name) for r in rows]
-        if values and all(isinstance(v, (float, int)) and v > 0 for v in values):
+        if values and all(number(v) and v > 0 for v in values):
             total = sum(values)
+            if not number(total):
+                continue
             out[name] = round(total, 3)
             if passed:
                 out[name + "_per_pass"] = round(total / passed, 3)
@@ -91,8 +131,13 @@ def compare(rows, reference, candidate):
         valid = [(a, b) for a, b in pairs if all(
             r and r.get("model") == model and r.get("offered", r["arm"]) == r["arm"] and isinstance(r.get("verified"), bool)
             and r.get("done") and not r.get("timeout") and not r.get("error") for r in (a, b))]
+        units = {r.get("cost_unit") for pair in valid for r in pair}
         report.append(dict(provider=provider, model=model, access=access, planned=len(keys),
+                           cost_unit=units.pop() if len(units) == 1 else None,
                            paired=len(valid), incomplete=len(keys) - len(valid),
+                           timeouts={arm: sum(bool(pair[i] and pair[i].get("timeout")) for pair in pairs)
+                                     for i, arm in enumerate((reference, candidate))},
+                           offer_unconfirmed=sum(any("offered" not in r for r in pair) for pair in valid),
                            wins=sum(b["verified"] and not a["verified"] for a, b in valid),
                            losses=sum(a["verified"] and not b["verified"] for a, b in valid),
                            arms={arm: metrics([pair[i] for pair in valid])

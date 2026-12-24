@@ -20,6 +20,8 @@ pub struct Offer<'a> {
     pub leave: bool,
     /// Agents that take tasks, the one that asks first.
     pub helpers: &'a [String],
+    /// The agent has file tools and a shell of its own beside this one.
+    pub beside: bool,
     /// What only the one who started the server knows: what its commands may reach, and which of the agent's own tools
     /// are off.
     pub note: &'a str,
@@ -97,6 +99,56 @@ pub fn steps(offer: Offer) -> String {
     out
 }
 
+/// The same for an agent that has tools of its own too. What it pays for here is a second set of tools in every
+/// request and a choice in every step, so this says which to take, names the steps that save rounds, and leaves the
+/// others to `more`.
+fn core(offer: Offer) -> String {
+    let Offer {
+        write, run, helpers, ..
+    } = offer;
+    let mut out = format!(
+        "Take this first to {} the files here, and your other tools for what it does not do. One call holds many steps, \
+         and each call sends the whole conversation again: send everything you can name now, one step per line. They run \
+         in order and share one reply. Text is literal: nothing is quoted or escaped.\n\
+         show TARGET...        file, folder, path:10-40, path#name, or just a function or type name\n\
+         find TEXT [in PATH...] [| show]    literal, or /regex/; `| show` prints the functions that match\n\
+         refs NAME             where it is declared and everything that uses it\n",
+        match (write, run) {
+            (true, true) => "read, search, change and test",
+            (true, false) => "read, search and change",
+            (false, true) => "read, search and run commands on",
+            _ => "read and search",
+        }
+    );
+    if write {
+        out.push_str(
+            "edit TARGET OLD ==> NEW    or `edit TARGET <<END`: the lines up to END replace the target\n\
+             after TARGET <<END / before TARGET <<END / write PATH <<END / delete TARGET / move PATH PATH / undo\n",
+        );
+    }
+    if run {
+        out.push_str("run COMMAND           shell; skipped if an edit above failed\n");
+    }
+    if !helpers.is_empty() {
+        out.push_str(
+            "agent TASK            a helper with a context of its own does it and reports back; several in a row work at once\n",
+        );
+    }
+    out.push_str(match (run, helpers.is_empty()) {
+        (true, false) => {
+            "more                  the other steps: background commands, terminals, saved output, PDFs, helpers that edit or are other models\n"
+        }
+        (true, true) => "more                  the other steps: background commands, terminals, saved output, PDFs\n",
+        _ => "more                  the other steps\n",
+    });
+    out.push_str(if write {
+        "An edit answers with what it changed, so no `diff` or `show` after it. Line numbers stay the ones you were shown."
+    } else {
+        "Files are read here, not changed."
+    });
+    out
+}
+
 /// A script that shows how a thought goes into one call.
 pub fn example(write: bool, run: bool) -> &'static str {
     match (write, run) {
@@ -111,7 +163,8 @@ pub fn example(write: bool, run: bool) -> &'static str {
 pub fn describe(offer: Offer) -> String {
     let gap = if offer.note.is_empty() { "" } else { "\n" };
     let example = example(offer.write, offer.run);
-    format!("{}{gap}{}\nExample:\n{example}", steps(offer), offer.note)
+    let steps = if offer.beside { core(offer) } else { steps(offer) };
+    format!("{steps}{gap}{}\nExample:\n{example}", offer.note)
 }
 
 pub fn tools(offer: Offer) -> Value {

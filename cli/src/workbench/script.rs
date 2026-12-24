@@ -103,6 +103,8 @@ pub enum Step {
     Agent(Brief),
     Diff,
     Undo,
+    /// Every step there is, for an agent that was told only the core ones.
+    More,
     /// A line that is not a step, and what to write instead.
     Bad(String),
 }
@@ -189,6 +191,7 @@ impl Step {
             Self::Stop(ids) => format!("stop{}", numbers(ids)),
             Self::Agent(brief) => brief.label(),
             Self::Diff => "diff".into(),
+            Self::More => "more".into(),
             Self::Undo => "undo".into(),
             Self::Bad(_) => "?".into(),
         }
@@ -346,6 +349,7 @@ const VERBS: &[(&str, &[&str])] = &[
     ("stop", &[]),
     ("agent", &["subagent", "helper", "delegate"]),
     ("diff", &[]),
+    ("more", &["help"]),
     ("undo", &["revert"]),
 ];
 
@@ -489,6 +493,7 @@ pub fn parse(script: &str) -> Vec<Step> {
                 None => Step::Bad("write it as: stop @N".into()),
             },
             Some("diff") => Step::Diff,
+            Some("more") => Step::More,
             Some("undo") => Step::Undo,
             Some("move") => match words(rest).as_slice() {
                 [from, to] => Step::Move {

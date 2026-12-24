@@ -733,6 +733,7 @@ fn describe(write: bool, run: bool, note: &str) -> String {
         leave,
         note,
         helpers: &[],
+        beside: false,
     })
 }
 
@@ -775,6 +776,47 @@ fn the_tool_says_only_what_a_turn_can_do_and_stays_short() {
             "{example}"
         );
     }
+}
+
+#[test]
+fn beside_other_tools_the_steps_are_few_and_the_rest_is_there_for_the_asking() {
+    let names = ["claude".to_string(), "codex".to_string()];
+    let offer = |beside| mcp::Offer {
+        write: true,
+        run: true,
+        keep: true,
+        leave: true,
+        helpers: &names,
+        beside,
+        note: "",
+    };
+    let (few, all) = (mcp::describe(offer(true)), mcp::describe(offer(false)));
+    assert!(
+        few.len() < 1500 && 3 * few.len() < 2 * all.len(),
+        "{} {}",
+        few.len(),
+        all.len()
+    );
+    has(
+        &few,
+        &[
+            "\nshow TARGET",
+            "\nrefs NAME",
+            "\nedit TARGET",
+            "\nrun COMMAND",
+            "\nagent TASK",
+        ],
+    );
+    assert!(!few.contains("press [@N]") && !few.contains("run! COMMAND"), "{few}");
+    // each line of it is a step the full list has too, and `more` is how to get that list
+    for line in few.lines().filter(|l| l.contains("  ") && !l.starts_with("    ")) {
+        let word = line.split(' ').next().unwrap();
+        assert!(word == "more" || all.contains(&format!("\n{word} ")), "{line}");
+    }
+    let mut p = place("more", |cfg| cfg.beside = true);
+    let said = p.call("more\nshow load");
+    has(&said, &["\ndiff ", "used by 13 Store::add"]);
+    assert!(p.call("help").contains("\ndiff "));
 }
 
 #[test]

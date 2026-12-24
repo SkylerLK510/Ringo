@@ -372,9 +372,10 @@ impl Workbench {
         if hidden.is_empty() && !SIGNS.iter().any(|s| output.contains(s)) {
             return String::new();
         }
-        let way = match self.cfg.asked {
-            true => "; if it has to, `run! COMMAND` asks the owner to let it run outside",
-            false => "",
+        let way = match (self.cfg.asked, self.cfg.beside && self.cfg.write) {
+            (true, _) => "; if it has to, `run! COMMAND` asks the owner to let it run outside",
+            (false, true) => "; if it has to, your own shell can ask for more",
+            (false, false) => "",
         };
         match hidden.is_empty() {
             true => format!("{WALLED}{way}\n"),

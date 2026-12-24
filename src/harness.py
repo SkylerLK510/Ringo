@@ -265,11 +265,19 @@ PAID_STATUSES = ('ok', 'malformed', 'error')  # every attempt is paid for, a fai
 # docs/reference/TOKEN-USAGE.md "Cost-weighted usage (W) and the ledger".
 WEIGHT_KEYS = ('input', 'cache_read', 'cache_write', 'output')
 WEIGHT_UNITS = {'codex_credits': 4_000_000, 'claude_weighted_tokens': 40}   # divisor; dict order = report order
-CODEX_CREDITS = {   # quarter-credits per million tokens; docs/research/EXPERIMENTS.md "Cost" (lines 24-25)
+CODEX_CREDITS = {   # quarter-credits per million tokens; docs/reference/TOKEN-USAGE.md names the source
+    'gpt-6.3-astra': {'input': 800, 'cache_read': 40, 'cache_write': 800, 'output': 4000},   # 200 / 10 / 200 / 1000
+    'gpt-6.2-astra': {'input': 800, 'cache_read': 40, 'cache_write': 800, 'output': 4000},   # 200 / 10 / 200 / 1000
+    'gpt-6-astra': {'input': 1000, 'cache_read': 100, 'cache_write': 1000, 'output': 5000},  # 250 / 25 / 250 / 1250
+    'gpt-6.2-sol': {'input': 200, 'cache_read': 10, 'cache_write': 200, 'output': 1000},  # 50 / 2.5 / 50 / 250
     'gpt-6.1-sol': {'input': 200, 'cache_read': 10, 'cache_write': 200, 'output': 1000},  # 50 / 2.5 / 50 / 250
+    'gpt-6-sol': {'input': 200, 'cache_read': 20, 'cache_write': 200, 'output': 1000},    # 50 / 5 / 50 / 250
+    'gpt-6.1-terra': {'input': 100, 'cache_read': 5, 'cache_write': 100, 'output': 500},  # 25 / 1.25 / 25 / 125
     'gpt-6-luna': {'input': 10, 'cache_read': 1, 'cache_write': 10, 'output': 50},        # 2.5 / 0.25 / 2.5 / 12.5
 }
 CLAUDE_WEIGHTS = {  # fortieths of uncached input: 1 / (0.05|0.025|0.10) / 2.0 / 5
+    'claude-opus-5-6': {'input': 40, 'cache_read': 2, 'cache_write': 80, 'output': 200},
+    'claude-sonnet-5-6': {'input': 40, 'cache_read': 2, 'cache_write': 80, 'output': 200},
     'claude-opus-5-5': {'input': 40, 'cache_read': 2, 'cache_write': 80, 'output': 200},
     'claude-sonnet-5-5': {'input': 40, 'cache_read': 2, 'cache_write': 80, 'output': 200},
     'claude-fable-5-1': {'input': 40, 'cache_read': 1, 'cache_write': 80, 'output': 200},

@@ -15,6 +15,8 @@ pub enum Lang {
     Classy,
     C,
     Ruby,
+    /// OCaml, and OxCaml, which is OCaml with modes and layouts written into its types.
+    Ocaml,
     Shell,
     Markdown,
     Toml,
@@ -26,13 +28,15 @@ impl Lang {
     pub fn of(path: &str) -> Self {
         let name = path.rsplit('/').next().unwrap_or(path);
         match name.rsplit_once('.').map_or("", |(_, ext)| ext) {
-            "rs" => Self::Rust,
+            // Rattle's files are written in Rust's syntax
+            "rs" | "rt" => Self::Rust,
             "py" | "pyi" => Self::Python,
             "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte" => Self::Js,
             "go" => Self::Go,
             "java" | "cs" | "kt" | "kts" | "swift" | "scala" | "dart" | "php" => Self::Classy,
             "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "m" | "mm" => Self::C,
             "rb" => Self::Ruby,
+            "ml" | "mli" => Self::Ocaml,
             "sh" | "bash" | "zsh" => Self::Shell,
             "md" | "mdx" | "markdown" => Self::Markdown,
             "toml" | "ini" | "cfg" => Self::Toml,
@@ -47,7 +51,7 @@ impl Lang {
     }
 
     pub fn is_code(self) -> bool {
-        self.braces() || matches!(self, Self::Python | Self::Ruby | Self::Shell)
+        self.braces() || matches!(self, Self::Python | Self::Ruby | Self::Ocaml | Self::Shell)
     }
 
     /// A statement can end at the end of its line, with no semicolon.
@@ -96,7 +100,11 @@ pub fn mask(text: &str, lang: Lang) -> Vec<u8> {
         let end = if slash && rest.starts_with(b"//") {
             line_end(src, i)
         } else if slash && rest.starts_with(b"/*") {
-            block_comment(src, i, matches!(lang, Lang::Rust | Lang::Classy))
+            block_comment(src, i, [b"/*", b"*/"], matches!(lang, Lang::Rust | Lang::Classy))
+        } else if lang == Lang::Ocaml && rest.starts_with(b"(*") && !rest.starts_with(b"(*)") {
+            block_comment(src, i, [b"(*", b"*)"], true)
+        } else if lang == Lang::Ocaml && b == b'{' {
+            quoted_string(src, i)
         } else if hash && b == b'#' && (lang != Lang::Shell || i == 0 || src[i - 1].is_ascii_whitespace()) {
             line_end(src, i)
         } else if b == b'"' || (b == b'\'' && matches!(lang, Lang::Python | Lang::Js | Lang::Ruby | Lang::Shell)) {
@@ -104,10 +112,10 @@ pub fn mask(text: &str, lang: Lang) -> Vec<u8> {
             if matches!(lang, Lang::Python | Lang::Classy) && rest.starts_with(&triple) {
                 find(src, i + 3, &triple).map_or(src.len(), |at| at + 3)
             } else {
-                let many_lines = matches!(lang, Lang::Rust | Lang::Shell | Lang::Ruby);
+                let many_lines = matches!(lang, Lang::Rust | Lang::Shell | Lang::Ruby | Lang::Ocaml);
                 quoted(src, i, b, many_lines, !(lang == Lang::Shell && b == b'\''))
             }
-        } else if b == b'\'' {
+        } else if b == b'\'' && !(lang == Lang::Ocaml && word_before(src, i)) {
             char_literal(src, i)
         } else if lang == Lang::Rust && matches!(b, b'r' | b'b') && !word_before(src, i) {
             raw_string(src, i)
@@ -163,25 +171,40 @@ fn word_before(src: &[u8], i: usize) -> bool {
     i > 0 && (src[i - 1].is_ascii_alphanumeric() || src[i - 1] == b'_')
 }
 
-fn block_comment(src: &[u8], from: usize, nests: bool) -> usize {
+fn block_comment(src: &[u8], from: usize, [open, close]: [&[u8; 2]; 2], nests: bool) -> usize {
     let (mut depth, mut i) = (0usize, from);
     while i + 1 < src.len() {
-        match &src[i..i + 2] {
-            b"/*" if nests || depth == 0 => {
-                depth += 1;
-                i += 2;
+        let two = &src[i..i + 2];
+        if two == open && (nests || depth == 0) {
+            depth += 1;
+            i += 2;
+        } else if two == close {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
             }
-            b"*/" => {
-                depth -= 1;
-                i += 2;
-                if depth == 0 {
-                    return i;
-                }
-            }
-            _ => i += 1,
+        } else {
+            i += 1;
         }
     }
     src.len()
+}
+
+/// OCaml's `{|…|}`, `{sql|…|sql}` and `{%sql|…|}`; `from` itself when this brace opens a record.
+fn quoted_string(src: &[u8], from: usize) -> usize {
+    let skip = |at: usize, more: fn(&u8) -> bool| at + src[at..].iter().take_while(|b| more(b)).count();
+    let mut id = from + 1;
+    if src.get(id) == Some(&b'%') {
+        id = skip(id, |b| b.is_ascii_alphanumeric() || b"%_.".contains(b));
+        id = skip(id, |b| *b == b' ');
+    }
+    let bar = skip(id, |b| b.is_ascii_lowercase() || *b == b'_');
+    if src.get(bar) != Some(&b'|') {
+        return from;
+    }
+    let close = [b"|", &src[id..bar], b"}"].concat();
+    find(src, bar + 1, &close).map_or(src.len(), |at| at + close.len())
 }
 
 fn quoted(src: &[u8], from: usize, quote: u8, many_lines: bool, escapes: bool) -> usize {
@@ -401,6 +424,23 @@ static RUBY: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         ("class", r"^\s*(?:class|module)\s+(\w+)"),
     ])
 });
+static OCAML: LazyLock<Vec<Rule>> = LazyLock::new(|| {
+    // what may stand between a keyword and the name: `let%map`, `let[@inline] rec`, OxCaml's `let mutable`
+    const WORD: &str = r"(?:%[\w.]+|\s*\[@+[^\]]*\])*\s+(?:(?:rec|nonrec|mutable|local_|inline|virtual|private)\s+)*";
+    // a type's parameters: `'a`, `+'a`, `('k, 'v)`, and OxCaml's `('a : any)`
+    const OF: &str = r"(?:(?:\([^)]*\)|\[[^\]]*\]|[+!-]*'\w+|_)\s+)?";
+    rules(&[
+        ("module", &format!(r"^\s*module{WORD}(?:type\s+)?([A-Z][\w']*)")),
+        ("class", &format!(r"^\s*class{WORD}(?:type\s+)?{OF}([a-z_][\w']*)")),
+        ("type", &format!(r"^\s*type{WORD}{OF}([a-z_][\w']*)")),
+        ("const", r"^\s*exception\s+(\w+)"),
+        ("const", r"^\s*(?:val|external)\s+(?:mutable\s+)?([a-z_][\w']*)"),
+        ("method", r"^\s*method!?\s+(?:(?:private|virtual)\s+)*([a-z_][\w']*)"),
+        ("function", &format!(r"^\s*let{WORD}\(?(?:local_\s+)?([a-z_][\w']*)")),
+        // of the kind of the one before it
+        ("and", &format!(r"^\s*and{WORD}{OF}\(?([A-Za-z_][\w']*)")),
+    ])
+});
 static SHELL: LazyLock<Vec<Rule>> =
     LazyLock::new(|| rules(&[("function", r"^\s*(?:function\s+([\w-]+)|([\w-]+)\s*\(\))")]));
 static TOML: LazyLock<Vec<Rule>> = LazyLock::new(|| rules(&[("section", r"^\[+([^\]]+)\]")]));
@@ -421,6 +461,7 @@ pub fn symbols(text: &str, masked: &[u8], lang: Lang) -> Vec<Symbol> {
         Lang::Classy => &CLASSY,
         Lang::C => &C,
         Lang::Ruby => &RUBY,
+        Lang::Ocaml => &OCAML,
         Lang::Shell => &SHELL,
         Lang::Toml => &TOML,
         Lang::Yaml => &YAML,
@@ -462,6 +503,9 @@ pub fn symbols(text: &str, masked: &[u8], lang: Lang) -> Vec<Symbol> {
                 }
                 "const" | "type" => !in_function,
                 "function" if lang == Lang::C => !in_function && !NOT_A_METHOD.contains(&name.as_str()),
+                "function" | "and" if lang == Lang::Ocaml => {
+                    !matches!(name.as_str(), "_" | "let" | "and") && is_member(&code, i)
+                }
                 _ => true,
             };
             // a pattern that runs to the end of the line has passed the bracket the body opens with
@@ -472,11 +516,16 @@ pub fn symbols(text: &str, masked: &[u8], lang: Lang) -> Vec<Symbol> {
                 .unwrap_or(name.end());
             ok.then(|| (rule.kind, name.as_str().to_string(), end))
         });
-        let Some((kind, name, match_end)) = hit else {
+        let Some((mut kind, name, match_end)) = hit else {
             continue;
         };
+        if kind == "and" {
+            let own = indent(line);
+            let before = found.iter().rev().find(|s| indent(code[s.line - 1]) == own);
+            kind = before.map_or("function", |s| s.kind);
+        }
         let end = match lang {
-            Lang::Python | Lang::Ruby | Lang::Yaml => indented_end(&lines, &code, i, lang),
+            Lang::Python | Lang::Ruby | Lang::Ocaml | Lang::Yaml => indented_end(&lines, &code, i, lang),
             Lang::Toml => (i + 1..code.len())
                 .find(|&j| code[j].starts_with('['))
                 .unwrap_or(code.len()),
@@ -490,7 +539,7 @@ pub fn symbols(text: &str, masked: &[u8], lang: Lang) -> Vec<Symbol> {
             continue;
         }
         let end = last_nonblank(&lines, i, end);
-        let (doc, attrs) = above(&lines, i, lang);
+        let (doc, attrs) = above(&lines, &code, i, lang);
         found.push(Symbol {
             name,
             kind,
@@ -567,6 +616,11 @@ fn indented_end(lines: &[&str], code: &[&str], at: usize, lang: Lang) -> usize {
     let mut end = at + 1;
     for j in at + 1..lines.len() {
         let blank = code[j].trim().is_empty();
+        if lang == Lang::Ocaml && !blank && indent(lines[j]) == own && goes_on(code[j].trim_start()) {
+            end = j + 1;
+            depth += brackets(code[j]);
+            continue;
+        }
         if depth <= 0 && !blank && indent(lines[j]) <= own {
             // Ruby closes with an `end` at the opening's own indent
             return if lang == Lang::Ruby && code[j].trim_start().starts_with("end") {
@@ -585,8 +639,41 @@ fn indented_end(lines: &[&str], code: &[&str], at: usize, lang: Lang) -> usize {
     end
 }
 
+/// Whether a line of OCaml belongs to the declaration above it though it is indented no further: the next case, the
+/// `end` of a module, an attribute.
+fn goes_on(line: &str) -> bool {
+    const SIGNS: [&str; 11] = ["|", ")", "]", "}", "=", ":", ";", "->", ">", "@@", "[@@"];
+    const WORDS: [&str; 10] = [
+        "end",
+        "in",
+        "with",
+        "then",
+        "else",
+        "done",
+        "struct",
+        "sig",
+        "object",
+        "constraint",
+    ];
+    let word = line.split(|c: char| !(c.is_alphanumeric() || c == '_')).next();
+    (SIGNS.iter().any(|s| line.starts_with(s)) && !line.starts_with("[@@@")) || word.is_some_and(|w| WORDS.contains(&w))
+}
+
+/// Whether a `let` on line `at` is a declaration of its file or module, and not local to an expression.
+fn is_member(code: &[&str], at: usize) -> bool {
+    let own = indent(code[at]);
+    let around = code[..at]
+        .iter()
+        .rev()
+        .find(|l| !l.trim().is_empty() && indent(l) < own);
+    around.is_none_or(|l| {
+        l.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|w| matches!(w, "struct" | "sig"))
+    })
+}
+
 /// Where the doc comment and the attributes above line `at` (0-based) start, 1-based.
-fn above(lines: &[&str], at: usize, lang: Lang) -> (usize, usize) {
+fn above(lines: &[&str], code: &[&str], at: usize, lang: Lang) -> (usize, usize) {
     let is_attr = |l: &str| match lang {
         Lang::Rust => l.starts_with("#[") || (l.ends_with(")]") && !l.starts_with("//")),
         Lang::Python | Lang::Js | Lang::Classy => l.starts_with('@'),
@@ -605,7 +692,9 @@ fn above(lines: &[&str], at: usize, lang: Lang) -> (usize, usize) {
         attrs -= 1;
     }
     let mut doc = attrs;
-    while doc > 0 && (is_doc(lines[doc - 1].trim()) || is_attr(lines[doc - 1].trim())) {
+    // an OCaml comment has no mark on each of its lines; they are the ones with text and no code
+    let is_note = |i: usize| lang == Lang::Ocaml && code[i].trim().is_empty() && !lines[i].trim().is_empty();
+    while doc > 0 && (is_note(doc - 1) || is_doc(lines[doc - 1].trim()) || is_attr(lines[doc - 1].trim())) {
         doc -= 1;
     }
     (doc + 1, attrs + 1)
@@ -842,6 +931,83 @@ static RE: LazyLock<Regex> = LazyLock::new(|| {
         );
         let all = symbols(md, md.as_bytes(), Lang::Markdown);
         assert_eq!(named(&all, "quick-start"), [1]);
+    }
+
+    #[test]
+    fn ocaml_oxcaml_and_rattle_are_read() {
+        let ml = r##"open Base
+
+(** A tree,
+    balanced. *)
+type 'a tree =
+| Leaf
+| Node of 'a tree * 'a * 'a tree
+[@@deriving sexp]
+
+and !+'a forest = 'a tree list
+
+let quote = '"' and f' = 'x'
+
+let[@tail_mod_cons] rec map f = function
+    [] -> []
+  | a :: l ->
+      let r = f a in
+      r :: map f l
+
+let init l (f @ local) =
+  if l = 0 then [||] (* (* let nested = *) let hidden = 1 *)
+  else
+    let res = {|let not_code = |} in
+    res
+
+module Make (Ord : S) : sig
+  val add : Ord.t -> unit
+end = struct
+  type ('k : any, 'v) t = { key : 'k; value : 'v }
+
+  let add x =
+    let y = x in
+    ignore y
+  and drop _ = ()
+end
+
+external get : ('a : any mod separable). ('a iarray[@local_opt]) -> int -> 'a
+  @@ portable = "%array_get"
+[@@layout_poly]
+
+let () =
+  let main = 1 in
+  exit main
+
+let last = 1
+"##;
+        let found = outline("a/list.ml", ml);
+        let want = [
+            row("tree", 5, 8),
+            row("forest", 10, 10),
+            row("quote", 12, 12),
+            row("map", 14, 18),
+            row("init", 20, 24),
+            row("Make", 26, 35),
+            row("Make.add", 27, 27),
+            row("Make.t", 29, 29),
+            row("Make.add", 31, 33),
+            row("Make.drop", 34, 34),
+            row("get", 37, 39),
+            row("last", 45, 45),
+        ];
+        assert_eq!(found, want);
+        let masked = mask(ml, Lang::Ocaml);
+        let symbols = symbols(ml, &masked, Lang::Ocaml);
+        assert_eq!((symbols[0].doc, symbols[0].kind, symbols[1].kind), (3, "type", "type"));
+        // Rattle is written in Rust's syntax
+        assert_eq!(
+            outline(
+                "src/error.rt",
+                "/// Why.\n#[derive(Debug, Drop)]\npub enum Error {\n    Other,\n}\nfn go() {}\n"
+            ),
+            [row("Error", 3, 5), row("go", 6, 6)]
+        );
     }
 
     #[test]

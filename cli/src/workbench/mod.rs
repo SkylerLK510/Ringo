@@ -86,6 +86,9 @@ pub struct Config {
     pub free_rules: Vec<String>,
     /// Told to the model with the steps: what commands may reach here.
     pub note: String,
+    /// The agent has file tools and a shell of its own beside this one: it is told the core steps, and the others when
+    /// it asks (`more`).
+    pub beside: bool,
     /// Where to add a line about each call (`uses`), and the agent named in it.
     pub uses: Option<(PathBuf, String)>,
     /// How long a call waits for a command. One that takes longer is killed, or goes on in the background when there
@@ -112,6 +115,7 @@ impl Config {
             keep: self.run && self.keeper.is_some(),
             leave: self.sandbox && self.asked,
             helpers: if self.keeper.is_some() { &self.helpers } else { &[] },
+            beside: self.beside,
             note: &self.note,
         }
     }
@@ -132,6 +136,7 @@ impl Config {
             sandbox: false,
             free_rules: Vec::new(),
             note: String::new(),
+            beside: false,
             uses: None,
             timeout: Duration::from_secs(300),
             keeper: None,
@@ -352,6 +357,7 @@ impl Workbench {
                 }
                 Step::Find { .. } | Step::Refs { .. } => self.search(&tree, &steps[i], share),
                 Step::Diff => self.diff(&tree, share),
+                Step::More => Ok(mcp::steps(self.cfg.offer()) + "\n"),
                 Step::Undo => {
                     let undone = self.undo(&mut reply.events);
                     tree.refresh();

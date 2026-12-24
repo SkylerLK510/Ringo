@@ -487,8 +487,8 @@ pub enum Mode {
     /// Agents look but do not touch: no edits, no commands, no connectors.
     Read,
     /// The commands of Ringo's own tool (`workbench`) run at once and unsandboxed; only an always-ask rule still
-    /// waits for the owner. The agents' own tools stay locked (`RINGO_NATIVE_TOOLS=strict`), so the access is
-    /// Ringo's to give and to take back. An agent whose commands do not pass through Ringo runs as in `Auto`.
+    /// waits for the owner. The agents' own tools get no more than in `Auto`, so the access is Ringo's to give and to
+    /// take back. An agent whose commands do not pass through Ringo runs as in `Auto`.
     Full,
 }
 
@@ -768,7 +768,7 @@ pub(crate) fn stderr_tail(path: &Path) -> String {
 }
 
 /// Claude Code tools that act outside the agent's turn, denied in every Claude turn Ringo starts.
-pub const OUT_OF_TURN_TOOLS: [&str; 15] = [
+pub const OUT_OF_TURN_TOOLS: [&str; 16] = [
     "CronCreate",
     "CronDelete",
     "CronList",
@@ -781,6 +781,7 @@ pub const OUT_OF_TURN_TOOLS: [&str; 15] = [
     "ExitWorktree",
     "DesignSync",
     "ReportFindings",
+    "SavePlugin",
     "Workflow",
     "ListAgents",
     "SendMessage",
@@ -800,8 +801,8 @@ const ALLOWED: &str = "allowed (this session)";
 const FULL_ACCESS: &str = "allowed (full access)";
 
 /// Full access is Ringo's own tool's: without it an agent would need its own shell unlocked, out of Ringo's hands.
-pub const FULL_NEEDS_STRICT: &str = "full mode gives commands to Ringo's own tool, so that tool has to be the only one: \
-    start Ringo with RINGO_NATIVE_TOOLS=strict, then /mode full";
+pub const FULL_NEEDS_TOOL: &str = "full mode gives commands to Ringo's own tool, so that tool has to be on: \
+    start Ringo with RINGO_NATIVE_TOOLS=1, then /mode full";
 
 /// Where a shell command could start (the line's start, after whitespace or `;&|()`$`).
 fn command_boundary(c: Option<char>) -> bool {
@@ -1618,9 +1619,11 @@ pub struct Session {
     /// the session opens, as `RINGO_CONTEXT_MCP` is fixed for the process.
     pub tools_mcp: bool,
     /// Opt-in (`RINGO_NATIVE_TOOLS=1`): Claude, Codex and the local worker get Ringo's own file tool (`workbench`).
-    /// Off, every agent is started and told exactly as without it.
+    /// Off, every agent is started and told exactly as without it. Alone (`additive`, for comparisons) it is the
+    /// tool without commands of its own, in place of some of Claude's.
     pub native_tools: bool,
-    /// Add decision guidance alongside provider tools, without changing the permissions or local worker.
+    /// What `RINGO_NATIVE_TOOLS=1` gives Claude and Codex, and `choice` them alone: the tool with all its steps, under
+    /// Ringo's checks, beside the file tools and the shell they have.
     pub native_choice: bool,
     /// `RINGO_NATIVE_TOOLS=strict`: and nothing else for files and commands. Claude is started without its built-in
     /// tools and Codex without its shell and with a sandbox its own edits cannot leave a mark in.
@@ -2277,6 +2280,8 @@ impl Session {
             .unwrap_or_else(|| home.join(".codex"));
         let configured_mcps = base_prompt::discover_configured_mcps(&home, &codex_home, &repo);
         let verify_gate = verify_gate::VerificationGate::load(&repo);
+        let [native_tools, native_choice, native_strict] =
+            native_tools(&std::env::var("RINGO_NATIVE_TOOLS").unwrap_or_default());
         Ok(Session {
             repo,
             git: project.is_some(),
@@ -2370,9 +2375,9 @@ impl Session {
             task_validators: HashMap::new(),
             gateway_orchestrator: gateway::orchestrator::enabled(),
             tools_mcp: env_flag("RINGO_TOOLS_MCP"),
-            native_tools: env_flag("RINGO_NATIVE_TOOLS") || native_strict(),
-            native_strict: native_strict(),
-            native_choice: std::env::var("RINGO_NATIVE_TOOLS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("choice")),
+            native_tools,
+            native_choice,
+            native_strict,
             background: Vec::new(),
             background_at: None,
             background_news: Vec::new(),
@@ -3763,8 +3768,8 @@ impl Session {
                 "read mode: agents do not edit. /mode ask (or Shift-Tab) lets @{name}! edit its own copy"
             ));
         }
-        if self.mode == Mode::Full && !self.native_strict {
-            return Err(FULL_NEEDS_STRICT.into());
+        if self.mode == Mode::Full && !self.has_full() {
+            return Err(FULL_NEEDS_TOOL.into());
         }
         if !write && let Some(busy) = self.busy_for(agent) {
             return Err(format!(
@@ -3797,7 +3802,7 @@ impl Session {
         // Peer questions and generated prompts can also use By::Owner. Only
         // text captured at the owner's input may open a path for this session.
         if owners
-            && self.native_strict
+            && self.has_full()
             && let Some(words) = owner_words.as_deref()
         {
             self.named.extend(workbench::sight::named_in(words));
@@ -6084,7 +6089,7 @@ impl Session {
                             false,
                             "refused (this turn was not started so that Codex may ask)",
                         );
-                    } else if self.native_strict && p.tool == parse::WORK && p.wants.is_empty() {
+                    } else if self.has_full() && p.tool == parse::WORK && p.wants.is_empty() {
                         // looking, and edits the tool holds to the workspace: nothing to ask, and its steps are logged
                         self.send_answer(id, &p, true);
                     } else if let Some(said) = self.may(id, &p) {
@@ -6626,7 +6631,7 @@ impl Session {
         if p.tool != parse::WORK {
             return self.allowed.contains(&p.rule).then_some(ALLOWED);
         }
-        if !self.native_strict && p.wants.is_empty() {
+        if !self.has_full() && p.wants.is_empty() {
             return None;
         }
         use workbench::{cage, gate};
@@ -6676,10 +6681,15 @@ impl Session {
         !paths.iter().all(open)
     }
 
-    /// Whether a turn's commands run in Ringo's own sandbox: in strict mode where there is one, unless the owner sees
+    /// Whether there is a tool of Ringo's that full access can be given to.
+    pub fn has_full(&self) -> bool {
+        self.native_strict || self.native_choice
+    }
+
+    /// Whether a turn's commands run in Ringo's own sandbox: with the whole tool, where there is one, unless the owner sees
     /// each command (Claude in ask mode) or gave full access.
     fn caged(&self, adapter: Adapter, edits: bool) -> bool {
-        self.native_strict
+        self.has_full()
             && matches!(adapter, Adapter::Claude | Adapter::Codex)
             && !(edits && self.mode == Mode::Full)
             && !(edits && adapter == Adapter::Claude && !self.mode.acts())
@@ -7237,13 +7247,21 @@ pub enum SignIn {
 /// environment. Reads the agent's own status command; no model call is made.
 /// A boolean environment switch: `1`, `true`, `yes` or `on`.
 fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    std::env::var(name).is_ok_and(|v| is_on(&v))
 }
 
-fn native_strict() -> bool {
-    std::env::var("RINGO_NATIVE_TOOLS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("strict"))
+fn is_on(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+/// What a value of `RINGO_NATIVE_TOOLS` turns on: `Session::native_tools`, `native_choice` and `native_strict`.
+fn native_tools(value: &str) -> [bool; 3] {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "strict" => [true, false, true],
+        "choice" => [false, true, false],
+        "additive" => [true, false, false],
+        other => [is_on(other), is_on(other), false],
+    }
 }
 
 pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
@@ -9825,8 +9843,25 @@ sleep 10 & wait $!"#;
         let claude = Agent::from_name("claude").unwrap();
         s.programs
             .insert(claude, std::env::current_exe().expect("a program that exists"));
-        assert_eq!(s.launch_agent(claude, false, "x").unwrap_err(), FULL_NEEDS_STRICT);
+        assert_eq!(s.launch_agent(claude, false, "x").unwrap_err(), FULL_NEEDS_TOOL);
         assert!(s.jobs.is_empty());
+    }
+
+    #[test]
+    fn the_tools_setting_has_a_standard_and_two_for_comparison() {
+        for on in ["1", "true", "YES", " on "] {
+            assert_eq!(
+                native_tools(on),
+                [true, true, false],
+                "{on}: the whole tool beside the agents' own"
+            );
+        }
+        assert_eq!(native_tools("choice"), [false, true, false]);
+        assert_eq!(native_tools("additive"), [true, false, false]);
+        assert_eq!(native_tools("Strict"), [true, false, true]);
+        for off in ["", "0", "off", "no", "strictly"] {
+            assert_eq!(native_tools(off), [false; 3], "{off}");
+        }
     }
 
     #[test]

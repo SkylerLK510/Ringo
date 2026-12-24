@@ -18,21 +18,20 @@ END
 run pytest -q tests/test_parse.py
 ```
 
-**Status: experimental, off by default.** It has been compared offline only (see [Measuring it](#measuring-it)). How
-well a live model uses it, and what that saves on a real task, is not measured yet.
+**Status: experimental, off by default.** It has been compared offline (see [Measuring it](#measuring-it)). What the
+standard mode below saves on a real task is not measured yet.
 
 ## Turning it on
 
-Claude Code file rules and hooks do not cover this MCP tool. Ringo keeps Claude’s built-in tools when it detects permissions or hooks in user or project settings. Leave the feature off if you rely on managed policies or custom settings outside those files.
+Start Ringo with `RINGO_NATIVE_TOOLS` set. Without it no agent is given the tool.
 
-- **In the shell**: start Ringo with `RINGO_NATIVE_TOOLS=1` (`true`, `yes` and `on` work too). Claude and Codex then get
-  the tool as the MCP server `ringo_work`, and `@ollama` gets it in place of its older JSON tools. Without the variable
-  every agent is started with exactly the arguments and prompts it had before.
-- **Let the model choose with guidance**: `RINGO_NATIVE_TOOLS=choice` keeps Claude and Codex's existing tools
-  and adds a short note to the MCP description. It suggests batching known steps or looking up symbols with
-  `do`, using provider tools for simple or unsupported operations, and waiting for evidence before deciding
-  dependent steps. The model picks each time. The local worker, permission checks and default stay unchanged.
-- **As the only tool**: `RINGO_NATIVE_TOOLS=strict` ([below](#strict-mode)).
+| Value | Claude and Codex | `@ollama` |
+| --- | --- | --- |
+| `1` (`true`, `yes`, `on`) | **The standard.** Their own tools, and all of `do` beside them ([below](#beside-an-agents-own-tools)) | `do` in place of its older JSON tools |
+| `choice` | The same as `1` | Its older tools |
+| `strict` | `do` and nothing else ([Strict mode](#strict-mode)). For testing | `do` |
+| `additive` | The file steps of `do`, in place of some of Claude's tools. What `1` was before, kept for comparisons | `do` |
+
 - **By hand, or from any agent that has a shell**: `ringo do`, which works whatever the variable says.
 - **In another MCP client**: `ringo do --mcp`, with `--edit` and `--run` when it may change files or run commands.
 
@@ -46,9 +45,47 @@ EOF
 
 `ringo do` starts no model.
 
+## Beside an agent's own tools
+
+Two sets of tools can cost more than one: both are described in every request, and each step begins with a choice. So the
+standard mode gives everything and says it in few words.
+
+- **The agents keep their own tools, but for their subagents.** Claude has `Read`, `Edit`, `Write`, `Bash`, its search and
+  the web, and Codex its shell, `apply_patch` and the web. Claude's `Agent` tool with its `Explore` and `Plan` types is
+  off, and so are Codex's agents that write to each other. [Helpers](#helpers) take their place.
+- **`do` is described in about 1.5 KB.** It names the steps that save rounds. The step `more` prints the others when they
+  are needed: background commands, terminals, saved output, PDFs, helpers that edit or are other models.
+- **The description is the same in `ask`, `auto` and `full` mode.** Tools are at the front of what a provider caches. With
+  other words after Shift-Tab, the whole conversation would be paid for in full again.
+- **The owner's plugins are off** in turns that load neither connectors nor skills, as they are without the tool. Their
+  agents would be described in every request.
+
+The first request of a turn that edits, recorded with a local stand-in for each API (Claude Code 2.1.357, Codex 0.179.0;
+characters, no model):
+
+| | Without the tool | Standard | |
+| --- | --- | --- | --- |
+| Claude, in all | 26,494 | 21,297 | 20% less |
+| Claude, the part each new conversation writes to the cache | 4,514 | 2,976 | 34% less |
+| Codex, in all | 56,866 | 50,279 | 12% less |
+
+That is the size of a request. It does not say how many requests a task takes.
+
+What the tool may do is held to the mode, as in [strict mode](#strict-mode), with these differences:
+
+| | Claude | Codex |
+| --- | --- | --- |
+| `ask`, `full` | None | Its own shell stays in Codex's sandbox and cannot ask you for more, as without the tool in `ask` |
+| `auto` | None | `do` stays in [Ringo's sandbox](#ringos-sandbox) and does not ask. Codex has one way to ask, and there it leads to its own reviewer, for its shell. What needs a yes goes through that shell |
+| No sandbox of Ringo's (Windows, some Linux) | None | `do` has no commands. Codex runs them in its shell |
+
+Claude's own rules and hooks do not cover this tool. So Claude is not given it, and the turn's log says so, when a settings
+file (yours, the project's or the project's local one) has `ask` or `deny` rules, cannot be read, or has hooks in a turn
+that loads them. `allow` rules do not matter. Managed settings are not looked at: leave the tool off if you rely on those.
+
 ## Strict mode
 
-With `1` or `choice`, Claude keeps `Bash` and Codex its shell, and a model that can choose tends to choose what it knows. With
+For testing the tool on its own. Beside its own tools a model tends to choose what it knows. With
 `RINGO_NATIVE_TOOLS=strict` there is nothing to choose: files, commands and helpers go through `do`, and that is held by
 how each CLI is started and not by asking the model.
 
@@ -82,7 +119,7 @@ opens that project to commands in the sandbox too.
   for the note itself: a call that has none is held to what the mode lets through at the moment it runs. A yes opens what
   the call names, and not what a link in the project leads to.
 - A turn that cannot be held to this is refused, with the reason, and not run on other tools: a Claude settings file
-  with permission rules or hooks.
+  with `ask` or `deny` rules, or with hooks in a turn that loads them.
 - Not covered: a specialist whose file lists its own tools keeps those, and Antigravity cannot be given the tool.
 - Codex gives an MCP server only a dozen variables of its environment. Ringo names the rest, so that a command finds your
   SSH agent and toolchains. Outside full access it leaves out what looks like a secret: a name with `KEY`, `SECRET`,
@@ -199,8 +236,9 @@ Not in a turn of `@ollama` or Antigravity, though Claude and Codex can ask those
 ## Full access
 
 `/mode full` lets the commands of both agents run at once, with no sandbox, on the whole machine and the network. The
-access is given to `do`, not to Claude or Codex: their own tools stay off as in every strict turn, so each command
-passes through Ringo, which decides about it.
+access is given to `do`, not to Claude or Codex. Their own tools get no more than before: Claude's as in `auto` mode,
+Codex's in its sandbox, and none in strict mode. So each command with full access passes through Ringo, which decides
+about it.
 
 | | In full mode |
 | --- | --- |
@@ -211,8 +249,8 @@ passes through Ringo, which decides about it.
 | Connectors and other MCP servers | As in auto mode for Claude. For Codex, a tool of another server that needs a yes waits for you |
 | Record | Every command, and what let it through, in `actions.jsonl` in the session's state folder |
 
-- It needs `RINGO_NATIVE_TOOLS=strict`. Without it `/mode full` changes nothing and says so: the agent's own shell would
-  have to be unlocked, and what that runs Ringo cannot stop.
+- It needs the tool: `RINGO_NATIVE_TOOLS=1`, `choice` or `strict`. Without it `/mode full` changes nothing and says so:
+  the agent's own shell would have to be unlocked, and what that runs Ringo cannot stop.
 - It is typed each time. Shift-Tab does not reach it, it is not saved, and a new shell starts in the mode used before it.
 - It can be taken back in the middle of a turn: after Shift-Tab or `/mode ask`, a running turn's next command waits for
   you, unless you allowed that command for this session. A command that already runs goes on (Esc stops the turn), but
@@ -236,8 +274,8 @@ before each turn, so it keeps a copy of a place when a turn is let into it:
 - the files and folders that a command outside the sandbox names (`cp a ~/x/b`, `cd ../other && make`), redirections
   included. In a Git project that is the whole project.
 
-Without strict mode that is what Ringo is asked about: Claude's `Edit`, `Write` and `Bash` calls that wait for a yes, or
-that you allowed for the session. What Claude and Codex do outside without asking is not kept.
+Of what Claude does with its own tools, that is what Ringo is asked about: `Edit`, `Write` and `Bash` calls that wait for a
+yes, or that you allowed for the session. What Claude and Codex do outside without asking is not kept.
 
 Before anything is put back, all of it is checked. If one of the files was changed since, nothing is undone, and the reply
 names it. The turn's last line and `/undo` list what changed outside.
@@ -273,10 +311,14 @@ Not covered:
 | `type [@N] TEXT`, `type [@N] <<END` | [Types](#typing-into-a-program) into what `start` or `term` runs |
 | `term COMMAND`, `press [@N] KEY...` | The same in a real terminal, with any key |
 | `run! COMMAND`, `start! COMMAND`, `term! COMMAND` | The same outside [Ringo's sandbox](#ringos-sandbox), once you say yes |
-| `agent TASK`, `agent! TASK`, `agent @NAME TASK`, `agent @N TASK` | [Helpers](#helpers), in strict mode |
+| `agent TASK`, `agent! TASK`, `agent @NAME TASK`, `agent @N TASK` | [Helpers](#helpers), not with `additive` |
+| `more` | Prints the steps that the short description leaves out |
 
 A PDF is sent as its text, page by page. A page with little text on it, such as a scan, comes as a picture, up to three in
 a reply. On macOS the system reads it, in the sandbox. Elsewhere `pdftotext` and `pdftoppm` (poppler) have to be there.
+
+Among the languages whose functions and types it knows by name are OCaml and OxCaml (`.ml`, `.mli`; not what is defined
+inside a function) and Rattle (`.rt`, read by the rules for Rust, whose syntax it has).
 
 The parser also accepts what models already write: `*** Begin Patch` envelopes, unified diffs, SEARCH/REPLACE blocks,
 and `cat`, `rg`, `grep` and `sed -n 10,20p` as steps.
@@ -301,12 +343,12 @@ and `cat`, `rg`, `grep` and `sed -n 10,20p` as steps.
 ## What it may touch
 
 - `show`, `find`, `refs` and `diff` stay inside the folder. What Git ignores is left out unless its path is named.
-- In strict mode a file outside is reached by its full path, or by one that starts with `~/` or `../`
+- Except with `additive`, a file outside is reached by its full path, or by one that starts with `~/` or `../`
   ([when it waits for you](#strict-mode)). On Windows that is `C:/x` or `/c/x`, not a network share. The step `undo` and
   [`/undo`](#undo-outside-the-project) both cover it.
 - Edits need `--edit`. They stay inside the folder otherwise, never follow a link out of it, never touch `.git`, and are refused
   for a path an always-ask rule names. In the shell a turn gets `--edit` exactly when it may edit.
-- Commands need `--run`, or `--allow RULE` for each kind of command. Through the shell, when not in strict mode:
+- Commands need `--run`, or `--allow RULE` for each kind of command. Through the shell, with `additive`, and for `@ollama` always:
 
   | Agent | `run` |
   | --- | --- |
@@ -314,8 +356,7 @@ and `cat`, `rg`, `grep` and `sed -n 10,20p` as steps.
   | Codex | Never: the server is outside Codex's sandbox, so Codex uses its own shell |
   | `@ollama` | As its `run_command`: auto mode with `RINGO_LOCAL_COMMANDS=1` |
 
-- With `1`, Claude's `Grep` and `Glob` are taken away, and `Edit` and `Write` in a turn that edits, so that one
-  set of tools does the work. `Read` stays (images, PDFs, notebooks), and so does `Bash`.
+- With `additive`, Claude's `Grep` and `Glob` are taken away, and `Edit` and `Write` in a turn that edits.
 - Mounting the server takes Claude's read turns out of `--safe-mode`, as any MCP server does.
 
 ## How it is used
@@ -331,7 +372,7 @@ with step names and sizes, never code, paths, commands or search text. It stops 
   `features.code_mode.direct_only_tool_namespaces`, so that it is described in every request. A Codex that does not know
   that setting refuses to start with the tool on.
 
-- Without strict mode, Claude's own subagents share the conversation's server, and with it the memory of what was shown.
+- With `additive`, Claude's own subagents share the conversation's server, and with it the memory of what was shown.
   After one edited, `show` again before going by line numbers. Ringo's helpers each have their own.
 - A file is compared with what was read right before it is replaced, not locked: a change another program makes in that
   same moment can still be lost.

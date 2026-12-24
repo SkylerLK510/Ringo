@@ -2277,8 +2277,8 @@ impl App {
     /// Sets the mode for the turns started from now on (a running turn keeps its own), and saves it. Full mode is this
     /// shell's alone and never saved.
     fn set_mode(&mut self, mode: Mode) -> String {
-        if mode == Mode::Full && !self.s.native_strict {
-            return format!("  mode stays {}: {}", self.s.mode.name(), ringo_cli::FULL_NEEDS_STRICT);
+        if mode == Mode::Full && !self.s.has_full() {
+            return format!("  mode stays {}: {}", self.s.mode.name(), ringo_cli::FULL_NEEDS_TOOL);
         }
         let ends = self.s.mode == Mode::Full && mode != Mode::Full;
         self.s.mode = mode;
@@ -11407,7 +11407,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let mut a = app(&["claude", "codex"]);
         let was = a.s.mode;
         let said = a.set_mode(Mode::Full);
-        assert!(a.s.mode == was && said.contains("RINGO_NATIVE_TOOLS=strict"), "{said}");
+        assert!(a.s.mode == was && said.contains("RINGO_NATIVE_TOOLS=1"), "{said}");
         a.s.native_strict = true;
         let said = a.set_mode(Mode::Full);
         assert!(a.s.mode == Mode::Full && said.contains("this shell only"), "{said}");
