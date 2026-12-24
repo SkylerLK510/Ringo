@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-struct Place(PathBuf);
+struct Place(PathBuf, bool);
 
 impl Place {
     fn new(tag: &str) -> Self {
@@ -20,7 +20,7 @@ impl Place {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
         fs::write(dir.join("repo/calc.py"), "def f(x):\n    return x + 1\n").unwrap();
-        Self(fs::canonicalize(dir).unwrap())
+        Self(fs::canonicalize(dir).unwrap(), false)
     }
 
     /// The arguments an agent was started with for one turn.
@@ -59,6 +59,7 @@ impl Place {
         let mut session =
             Session::with_state_home(&self.0.join("repo"), &self.0.join("state"), &self.0.join("home")).unwrap();
         session.native_choice = choice;
+        session.adaptive_do = self.1;
         (session.mode, session.native_tools, session.native_strict) = (mode, native, strict);
         (session.gateway_orchestrator, session.tools_mcp) = (false, false);
         let agent = Agent::from_name(if name == "logging" { "claude" } else { name }).unwrap();
@@ -685,4 +686,41 @@ fn choice_guides_both_agents_without_replacing_their_tools() {
         let plain = place.args(name, Mode::Read, true, false);
         assert!(!plain.iter().any(|a| a.contains("Choose per operation")));
     }
+}
+
+#[test]
+fn adaptive_claude_choice_defers_only_instructions() {
+    let mut place = Place::new("adaptive");
+    let server = |args: &[String]| {
+        let cfg: Value = serde_json::from_str(after(args, "--mcp-config")).unwrap();
+        strings(&cfg["mcpServers"]["ringo_work"]["args"])
+    };
+    for mode in [Mode::Read, Mode::Ask] {
+        place.1 = false;
+        let default = server(&place.launch("logging", mode, false, false, false, true).unwrap());
+        assert!(!default.iter().any(|a| a == "--adaptive-do"));
+        let (original, _) = place.call(&default, "show f");
+        place.1 = true;
+        let adaptive = server(&place.launch("logging", mode, false, false, false, true).unwrap());
+        assert!(adaptive.iter().any(|a| a == "--adaptive-do"));
+        let (mut tool, help) = place.call(&adaptive, "");
+        let short = tool["description"].as_str().unwrap();
+        assert!(short.contains("empty steps") && short.contains("Choose per operation"));
+        assert_eq!(short.contains("edit TARGET"), mode == Mode::Ask);
+        assert_eq!(help.contains("delete TARGET"), mode == Mode::Ask);
+        assert!(short.len() < help.len());
+        tool["description"] = Value::String(help);
+        assert_eq!(original, tool);
+        assert!(place.call(&adaptive, "show f").1.contains("return x + 1"));
+    }
+    let codex = place.launch("codex", Mode::Read, false, false, false, true).unwrap();
+    let additive = place.args("logging", Mode::Read, true, false);
+    let strict = place.strict("logging", Mode::Read).unwrap();
+    assert!(
+        codex
+            .iter()
+            .chain(&additive)
+            .chain(&strict)
+            .all(|a| !a.contains("--adaptive-do"))
+    );
 }

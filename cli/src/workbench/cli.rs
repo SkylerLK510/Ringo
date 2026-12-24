@@ -27,6 +27,7 @@ reply. Starts no model. `ringo do` with no steps on a terminal lists them.
   --timeout N    Seconds to wait for a command (default 300); one that takes longer is stopped
   --owner PID    Let commands go on in the background instead, until this process is gone
   --mcp          Serve the tool over stdio MCP
+  --adaptive-do  Advertise short MCP instructions and return full help on empty steps
   --wrap JSON    Start each command through this program and its arguments, such as a sandbox (implies --run)
   --access FILE  Do no more than FILE says, which is read before each edit and command
   --sandbox FILE The same, and hold commands in Ringo's own sandbox (macOS, Linux; implies --run)
@@ -71,6 +72,7 @@ fn parse(args: &[OsString]) -> Result<Option<Options>, String> {
             "--edit" => o.cfg.write = true,
             "--run" => o.cfg.run = true,
             "--mcp" => o.mcp = true,
+            "--adaptive-do" => o.cfg.adaptive_do = true,
             "--allow" => {
                 let rule = value()?.to_string_lossy().into_owned();
                 o.cfg.allow_rules.get_or_insert_default().push(rule);

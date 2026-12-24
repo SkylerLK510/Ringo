@@ -1141,6 +1141,9 @@ impl Session {
             });
         }
         if self.native_choice && !self.native_strict {
+            if adapter == Adapter::Claude && self.adaptive_do {
+                args.push("--adaptive-do".into());
+            }
             if !note.is_empty() {
                 note.push(' ');
             }

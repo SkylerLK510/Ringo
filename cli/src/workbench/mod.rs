@@ -86,6 +86,8 @@ pub struct Config {
     pub free_rules: Vec<String>,
     /// Told to the model with the steps: what commands may reach here.
     pub note: String,
+    /// Advertise a short MCP description without changing the full help or allowed steps.
+    pub adaptive_do: bool,
     /// Where to add a line about each call (`uses`), and the agent named in it.
     pub uses: Option<(PathBuf, String)>,
     /// How long a call waits for a command. One that takes longer is killed, or goes on in the background when there
@@ -132,6 +134,7 @@ impl Config {
             sandbox: false,
             free_rules: Vec::new(),
             note: String::new(),
+            adaptive_do: false,
             uses: None,
             timeout: Duration::from_secs(300),
             keeper: None,

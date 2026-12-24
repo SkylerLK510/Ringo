@@ -114,11 +114,38 @@ pub fn describe(offer: Offer) -> String {
     format!("{}{gap}{}\nExample:\n{example}", steps(offer), offer.note)
 }
 
+// Keep the advertised schema stable. An empty script already returns describe(offer),
+// including examples and only the commands this particular server allows.
+fn quick_reference(offer: Offer) -> String {
+    let mut text = String::from(
+        "Local files. One literal step per line, in order. show PATH... (or path:10-40, path#name, symbol), \
+         find TEXT [in PATH] [| show], refs NAME, diff.",
+    );
+    if offer.write {
+        text.push_str(" edit TARGET OLD ==> NEW (unique match), write PATH <<END (body then END alone).");
+    } else {
+        text.push_str(" Files are read here, not changed.");
+    }
+    if offer.run {
+        text.push_str(" run COMMAND.");
+    }
+    text.push_str(" Send empty steps (\"\") for all syntax and examples.");
+    if !offer.note.is_empty() {
+        text.push(' ');
+        text.push_str(offer.note);
+    }
+    text
+}
+
 pub fn tools(offer: Offer) -> Value {
+    listed_tools(offer, false)
+}
+
+fn listed_tools(offer: Offer, adaptive: bool) -> Value {
     let Offer { write, run, .. } = offer;
     json!({"tools": [{
         "name": TOOL,
-        "description": describe(offer),
+        "description": if adaptive { quick_reference(offer) } else { describe(offer) },
         "inputSchema": {
             "type": "object",
             "required": ["steps"],
@@ -149,7 +176,7 @@ pub fn serve(bench: &mut Workbench, input: impl BufRead, mut output: impl Write)
                 "serverInfo": {"name": SERVER, "version": env!("CARGO_PKG_VERSION")}
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(tools(bench.cfg.offer())),
+            "tools/list" => Ok(listed_tools(bench.cfg.offer(), bench.cfg.adaptive_do)),
             "tools/call" if msg["params"]["name"] == TOOL => {
                 let reply = bench.call(&gate::steps_of(&msg["params"]["arguments"]));
                 let mut content = vec![json!({"type": "text", "text": reply.text})];

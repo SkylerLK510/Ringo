@@ -32,6 +32,12 @@ Claude Code file rules and hooks do not cover this MCP tool. Ringo keeps Claudeâ
   and adds a short note to the MCP description. It suggests batching known steps or looking up symbols with
   `do`, using provider tools for simple or unsupported operations, and waiting for evidence before deciding
   dependent steps. The model picks each time. The local worker, permission checks and default stay unchanged.
+- **Load syntax on demand (experimental)**. Set `RINGO_ADAPTIVE_DO=1` together with
+  `RINGO_NATIVE_TOOLS=choice` to give Claude a short reference for common operations.
+  Claude can pass `{"steps":""}` to `do` for the full syntax and examples allowed in this turn.
+  The tool stays available on every request with the same permissions and schema. A help
+  request costs a round trip. Leave the switch unset for the full description up front.
+  Other providers and modes ignore the switch.
 - **As the only tool**: `RINGO_NATIVE_TOOLS=strict` ([below](#strict-mode)).
 - **By hand, or from any agent that has a shell**: `ringo do`, which works whatever the variable says.
 - **In another MCP client**: `ringo do --mcp`, with `--edit` and `--run` when it may change files or run commands.

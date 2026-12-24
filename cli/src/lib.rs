@@ -1622,6 +1622,8 @@ pub struct Session {
     pub native_tools: bool,
     /// Add decision guidance alongside provider tools, without changing the permissions or local worker.
     pub native_choice: bool,
+    /// Offer short do instructions with the full reference on demand in Claude choice mode.
+    pub adaptive_do: bool,
     /// `RINGO_NATIVE_TOOLS=strict`: and nothing else for files and commands. Claude is started without its built-in
     /// tools and Codex without its shell and with a sandbox its own edits cannot leave a mark in.
     pub native_strict: bool,
@@ -2373,6 +2375,7 @@ impl Session {
             native_tools: env_flag("RINGO_NATIVE_TOOLS") || native_mode("strict"),
             native_strict: native_mode("strict"),
             native_choice: native_mode("choice"),
+            adaptive_do: env_flag("RINGO_ADAPTIVE_DO"),
             background: Vec::new(),
             background_at: None,
             background_news: Vec::new(),
