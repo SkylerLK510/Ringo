@@ -22,6 +22,25 @@ const STRIPPED_EXACT: &[&str] = &[
     "TYPESAFE_API_KEY",
 ];
 
+fn billing_doctor_line(clean_env: bool) -> String {
+    let api: Vec<&str> = ["claude", "codex"]
+        .into_iter()
+        .filter(|a| ringo_cli::billing::bills_api(a))
+        .collect();
+    if api.is_empty() {
+        if clean_env {
+            "  Billing   ✓ subscription-only (no API key or endpoint overrides in environment)".into()
+        } else {
+            "  Billing   ✓ subscription-only (Ringo strips keys from agent turns unless /billing chose a key)".into()
+        }
+    } else {
+        format!(
+            "  Billing   API key for {} (chosen with /billing; other agents stay on the plan)",
+            api.join(", ")
+        )
+    }
+}
+
 /// Returns the sorted names of any API-key or endpoint-override variables currently set in `vars`.
 pub fn overridden_env_vars<'a>(vars: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut found: Vec<String> = vars
@@ -401,12 +420,9 @@ pub fn shell_report(
         }
     }
     if overrides.is_empty() {
-        out.push("  Billing   ✓ subscription-only (no API key or endpoint overrides in environment)".into());
+        out.push(billing_doctor_line(true));
     } else {
-        out.push(format!(
-            "  Billing   ✓ subscription-only (Ringo strips {} from agent turns)",
-            overrides.join(", ")
-        ));
+        out.push(billing_doctor_line(false));
     }
     if unknown_events.is_empty() {
         out.push("  Canary    ✓ 0 unknown vendor events in this session".into());
@@ -821,7 +837,12 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
             );
         }
     }
-    if overrides.is_empty() {
+    if ringo_cli::billing::bills_api("claude") || ringo_cli::billing::bills_api("codex") {
+        println!(
+            "  Billing:    {} API key for the agents chosen with /billing; others stay on the plan",
+            t.paint(t.warn, "!")
+        );
+    } else if overrides.is_empty() {
         println!(
             "  Billing:    {} subscription-only (no API key or endpoint overrides in environment)",
             t.paint(t.ok, "✓")

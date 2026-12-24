@@ -7,6 +7,7 @@ mod agent_command;
 pub mod awake;
 mod background;
 pub mod base_prompt;
+pub mod billing;
 pub mod blackboard_lock;
 pub mod context_policy;
 mod conversation_record;
@@ -22,6 +23,7 @@ pub mod imports;
 pub mod interface_digest;
 pub mod limits;
 pub mod local_agent;
+pub mod mcp_list;
 pub mod orchestrate;
 mod outside;
 pub mod parse;
@@ -1060,7 +1062,7 @@ pub struct Session {
     /// Exact byte breakdown of Ringo-appended base instructions per agent (`/context`).
     last_base_parts: HashMap<Agent, base_prompt::BaseBreakdown>,
     /// Locally configured MCP server names discovered once when the session opens.
-    configured_mcps: Vec<String>,
+    pub configured_mcps: Vec<String>,
     /// Whether Resume or Fresh decisions are observed (`decision_ledger`); off only for a matched check without them.
     pub observe_decisions: bool,
     /// Confirmed gateway `task_read` validators per `(agent, task_id)`, gated by thread continuity and delivery.
@@ -1545,12 +1547,27 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
 /// The agent child's environment: no API keys or endpoint overrides (subscription logins only), and RINGO_CHILD
 /// so an agent cannot start another shell; bounded reviews/designs remain available.
 fn agent_env(cmd: &mut Command) {
+    agent_env_for(cmd, None);
+}
+
+/// Strip every withheld variable, then give back the one key this agent was chosen to bill, if any.
+fn agent_env_for(cmd: &mut Command, agent: Option<&str>) {
     for (key, _) in std::env::vars_os() {
         if withheld(&key.to_string_lossy()) {
             cmd.env_remove(&key);
         }
     }
     cmd.env("RINGO_CHILD", "1");
+    if let Some(name) = agent
+        && let Some(var) = billing::key_var(name)
+        && let Ok(value) = std::env::var(var)
+        && !value.is_empty()
+    {
+        cmd.env(var, value);
+        if name == "claude" {
+            cmd.env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1");
+        }
+    }
 }
 
 /// Whether a variable is kept from every agent (`agent_env`).
@@ -2051,7 +2068,10 @@ impl Session {
     /// Whether `text` names an active (unpaused) built-in connector or configured MCP server.
     pub fn wants_connectors(&self, text: &str) -> bool {
         text.trim() != "/compact"
-            && base_prompt::names_connector_smart(text, &self.paused_connectors, &self.configured_mcps)
+            && (base_prompt::names_connector_smart(text, &self.paused_connectors, &self.configured_mcps)
+                || mcp_list::names()
+                    .iter()
+                    .any(|n| text.to_ascii_lowercase().contains(&n.to_ascii_lowercase())))
     }
 
     pub fn steer(&mut self, id: usize, text: &str) -> bool {
@@ -3176,6 +3196,15 @@ impl Session {
         // the owner's words are this launch's alone: one refused below never hands them to a later launch
         let owner_words = self.owner_words.take();
         let owner_typed = owner_words.as_deref() == Some(prompt);
+        if billing::typed_key(prompt) {
+            return Err(
+                "a key typed into the message box is refused; set the variable in the environment Ringo was started in"
+                    .into(),
+            );
+        }
+        if let Some(why) = billing::over_limit(agent.name()) {
+            return Err(why);
+        }
         if let Some(model) = model
             && let Some(problem) = routing::model_problem(agent, model)
         {
@@ -3567,6 +3596,7 @@ impl Session {
             job.fresh_thread = resume.is_none();
             job.sent_bytes = sent.len() as u64;
         }
+        let sent_for_acp = sent.clone();
         let agent_command::PreparedCommand {
             cmd,
             style,
@@ -3610,6 +3640,24 @@ impl Session {
             });
         let mut parser = Parser::new(style);
         parser.capture_commands = self.select_record;
+        if spec.adapter == Adapter::Claude {
+            parser = parser.expect_api_key(billing::claude_api());
+        }
+        if spec.adapter == Adapter::Acp {
+            let servers = mcp_list::for_turn(
+                prompt,
+                agent.name(),
+                self.mode == Mode::Read,
+                &self.paused_connectors,
+                &self.repo,
+            );
+            parser = parser.with_acp(
+                cwd.to_string_lossy().into_owned(),
+                sent_for_acp.clone(),
+                mcp_list::acp_servers(&servers),
+                resume.clone(),
+            );
+        }
         let parser = match turn {
             Some(turn) => parser.with_turn(turn),
             None => parser,
@@ -4056,7 +4104,7 @@ impl Session {
         // The stdin text, then until the turn's result Claude's answers from the owner and Codex's turn request;
         // None closes the pipe.
         let (lines, queued) = channel::<Option<String>>();
-        let keep_open = matches!(style, Style::Claude | Style::Codex);
+        let keep_open = matches!(style, Style::Claude | Style::Codex | Style::Acp);
         let mut closer = None;
         if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
             let _ = lines.send(Some(text));
@@ -5646,7 +5694,12 @@ impl Session {
                                 job.first_unknown_event = Some(kind);
                             }
                         }
-                        Note::CostUsd(usd) => job.cost_usd = Some(job.cost_usd.unwrap_or(0.0) + usd),
+                        Note::CostUsd(usd) => {
+                            job.cost_usd = Some(job.cost_usd.unwrap_or(0.0) + usd);
+                            if let Kind::Agent { agent, .. } = job.kind {
+                                billing::add_spent(agent.name(), usd);
+                            }
+                        }
                         Note::Permission(_) | Note::Unserved(_) => {} // handled above
                     }
                     if let Some(touched) = helped
@@ -5736,19 +5789,30 @@ impl Session {
         self.jobs.iter().find_map(|j| j.asks.front().map(|p| (j.id, p)))
     }
 
+    /// The id of job `id`'s oldest waiting action, if it has one.
+    pub fn waiting_id(&self, id: usize) -> Option<String> {
+        self.jobs
+            .get(id.wrapping_sub(1))
+            .and_then(|j| j.asks.front())
+            .map(|p| p.id.clone())
+    }
+
     /// How many actions wait on the owner, across every job.
     pub fn waiting(&self) -> usize {
         self.jobs.iter().map(|j| j.asks.len()).sum()
     }
 
-    /// The owner's answer to job `id`'s oldest waiting action. "This session" adds its rule to the session's allowed
-    /// rules and answers every other waiting action with the same rule too.
-    pub fn decide(&mut self, id: usize, decision: Decision) -> Result<String, String> {
-        let p = self
-            .jobs
-            .get_mut(id.wrapping_sub(1))
-            .and_then(|j| j.asks.pop_front())
-            .ok_or(format!("#{id} is not waiting for an answer"))?;
+    /// The owner's answer to job `id`'s waiting action `request` (`Permission::id`). Does nothing when that one is
+    /// gone. "This session" adds its rule to the session's allowed rules and answers every other waiting action with
+    /// the same rule too.
+    pub fn decide(&mut self, id: usize, request: &str, decision: Decision) -> Result<String, String> {
+        let Some(job) = self.jobs.get_mut(id.wrapping_sub(1)) else {
+            return Ok(format!("#{id} is not waiting for an answer"));
+        };
+        let Some(at) = job.asks.iter().position(|p| p.id == request) else {
+            return Ok(String::new());
+        };
+        let p = job.asks.remove(at).expect("the ask was found");
         // An always-ask action is allowed one at a time: "this session" counts as once for it.
         // Nor is there a "this session" for a call no rule describes (`gate::rules`).
         let decision = if decision == Decision::Session && (self.always_asks(&p) || p.rule.is_empty()) {
@@ -5986,6 +6050,12 @@ impl Session {
     }
 
     fn send_answer(&self, id: usize, p: &Permission, allow: bool) {
+        if matches!(self.jobs[id - 1].kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Acp) {
+            if let Some(input) = &self.jobs[id - 1].input {
+                let _ = input.send(Some(format!("{}\n", parse::acp_permission_answer(p, allow))));
+            }
+            return;
+        }
         if matches!(self.jobs[id - 1].kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Codex) {
             // Codex's id is a number or a string, kept as its JSON (`Parser::codex`)
             let request: serde_json::Value = serde_json::from_str(&p.id).unwrap_or_default();
@@ -6064,6 +6134,11 @@ impl Session {
             .collect()
     }
 
+    /// Ends this agent's warm process, as a billing change must.
+    pub fn end_warm(&mut self, agent: Agent) {
+        let _ = self.warm.recycle(agent, "billing changed");
+    }
+
     pub fn kill(&mut self, id: usize) -> Result<(), String> {
         let job = self.job(id)?;
         let pid = job
@@ -6071,6 +6146,23 @@ impl Session {
             .filter(|_| job.running())
             .ok_or(format!("#{id} is not running"))?;
         job.request_cancel();
+        if matches!(job.kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Acp)
+            && let Some(session) = job.task_thread.clone()
+            && let Some(input) = &job.input
+        {
+            let _ = input.send(Some(format!(
+                "{}\n",
+                serde_json::json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}})
+            )));
+            let asks: Vec<String> = job.asks.iter().map(|p| p.id.clone()).collect();
+            for id in asks {
+                let request: serde_json::Value = serde_json::from_str(&id).unwrap_or_default();
+                let _ = input.send(Some(format!(
+                    "{}\n",
+                    serde_json::json!({"jsonrpc": "2.0", "id": request, "result": {"outcome": {"outcome": "cancelled"}}})
+                )));
+            }
+        }
         stop_group(pid, Duration::from_secs(3), matches!(job.kind, Kind::Ringo { .. }));
         Ok(())
     }
@@ -6495,7 +6587,7 @@ pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
     };
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null());
-    agent_env(&mut cmd);
+    agent_env_for(&mut cmd, Some(agent.name()));
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     {
@@ -6523,7 +6615,10 @@ pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
         String::from_utf8_lossy(&out.stderr)
     );
     match adapter {
-        Adapter::Codex if out.status.success() && text.contains("ChatGPT") => SignIn::Yes("ChatGPT".into()),
+        Adapter::Codex if out.status.success() && text.contains("ChatGPT") && !billing::codex_api() => {
+            SignIn::Yes("ChatGPT".into())
+        }
+        Adapter::Codex if billing::codex_api() => SignIn::Yes("API key".into()),
         Adapter::Codex if out.status.success() => SignIn::No(format!("{} (Ringo uses the ChatGPT login)", text.trim())),
         Adapter::Claude => {
             let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
@@ -6538,6 +6633,10 @@ pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
                         .map(|s| format!(", {s}"))
                         .unwrap_or_default()
                 )),
+                (Some(true), Some("api_key")) if billing::claude_api() => SignIn::Yes("API key".into()),
+                (Some(true), Some(method)) if method != "claude.ai" && billing::claude_api() => {
+                    SignIn::Yes(method.to_string())
+                }
                 (Some(true), Some(method)) => {
                     SignIn::No(format!("signed in with {method}; Ringo uses the claude.ai login"))
                 }
@@ -6698,7 +6797,7 @@ pub fn plan(agent: Agent, program: &Path) -> Result<Plan, String> {
             }
             Ok(codex_plan(&v["result"]))
         }
-        Adapter::Agy | Adapter::Local | Adapter::Plain => Err("reports no plan usage".into()),
+        Adapter::Agy | Adapter::Local | Adapter::Plain | Adapter::Acp => Err("reports no plan usage".into()),
     }
 }
 
@@ -8784,21 +8883,25 @@ sleep 10 & wait $!"#;
             (p.what.as_str(), p.rule.as_str()),
             ("run cargo test --locked a", "Bash(cargo test:*)")
         );
-        s.decide(id, Decision::Session).unwrap();
+        s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Session)
+            .unwrap();
         assert_eq!(answered(), [allow("test"), allow("again")]);
         // a call goes ahead only when every command in it may
         let (_, p) = s.pending().unwrap();
         assert_eq!(p.what, "run cargo test b\nrun rm -r out");
-        s.decide(id, Decision::Deny).unwrap();
+        s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Deny)
+            .unwrap();
         assert_eq!(answered(), [("other".to_string(), "deny".to_string())]);
 
         // a rule with a `*` in it would allow more than was shown, so the yes is for this once
         ask(&mut s, "wild", "run ls *");
-        s.decide(id, Decision::Session).unwrap();
+        s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Session)
+            .unwrap();
         assert_eq!(answered(), [allow("wild")]);
         ask(&mut s, "wider", "run ls /private");
         assert_eq!((answered().len(), s.waiting()), (0, 1));
-        s.decide(id, Decision::Deny).unwrap();
+        s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Deny)
+            .unwrap();
         answered();
 
         // an always-ask command waits each time, however it is wrapped and whatever was allowed
@@ -8808,7 +8911,8 @@ sleep 10 & wait $!"#;
         for steps in ["run git push --force", "show a\nrun true && /usr/bin/sudo ls"] {
             ask(&mut s, "always", steps);
             assert_eq!((answered().len(), s.waiting()), (0, 1), "{steps}");
-            s.decide(id, Decision::Session).unwrap();
+            s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Session)
+                .unwrap();
             assert_eq!(answered(), [allow("always")]);
         }
     }
@@ -8889,25 +8993,29 @@ sleep 10 & wait $!"#;
             for _ in 0..2 {
                 ask(&mut s, id, "run ls\nrun /usr/bin/sudo ls");
                 assert_eq!((said(&answers).len(), s.waiting()), (0, 1), "{name}");
-                s.decide(id, Decision::Session).unwrap();
+                s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Session)
+                    .unwrap();
                 assert_eq!(said(&answers), [true]);
                 assert!(yes("run ls\nrun /usr/bin/sudo ls") && !yes("run ls\nrun /usr/bin/sudo ls"));
             }
             ask(&mut s, id, "run git push --force");
-            s.decide(id, Decision::Deny).unwrap();
+            s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Deny)
+                .unwrap();
             assert!(said(&answers) == [false] && !yes("run git push --force"), "{name}");
 
             // taken back while it runs: its next command waits
             s.mode = Mode::Ask;
             ask(&mut s, id, "run make");
             assert_eq!((said(&answers).len(), s.waiting()), (0, 1), "{name}");
-            s.decide(id, Decision::Deny).unwrap();
+            s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Deny)
+                .unwrap();
             assert!(said(&answers) == [false] && !unasked(&s, id));
 
             s.mode = Mode::Read;
             ask(&mut s, id, "show ~/.ssh/id_rsa");
             assert_eq!((said(&answers).len(), s.waiting()), (0, 1), "{name}");
-            s.decide(id, Decision::Deny).unwrap();
+            s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Deny)
+                .unwrap();
             assert_eq!(said(&answers), [false]);
 
             // a turn that was started with less is not raised; one of Codex's that was not to ask is refused
@@ -8979,7 +9087,8 @@ sleep 10 & wait $!"#;
                 let said = ask(&mut s, steps).unwrap_or_else(|| panic!("{name}: {steps} went ahead"));
                 assert!(said.contains(what), "{name}: {said}");
                 assert!(s.jobs[id - 1].activity.contains("waiting for you"));
-                s.decide(id, Decision::Deny).unwrap();
+                s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Deny)
+                    .unwrap();
             }
 
             // what the owner names in a message is theirs to show, except for keys
@@ -8987,7 +9096,8 @@ sleep 10 & wait $!"#;
             s.named.insert(home.join("no-such.pdf"));
             assert_eq!(ask(&mut s, "show ~/no-such.pdf"), None, "{name}");
             assert!(ask(&mut s, "find key in ~/.aws").is_some());
-            s.decide(id, Decision::Deny).unwrap();
+            s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Deny)
+                .unwrap();
 
             // typing goes ahead into a program held as this turn is; into others with a yes, once or for the session
             let state = s.dir.join("typed-state");
@@ -9039,7 +9149,8 @@ sleep 10 & wait $!"#;
             assert!(access().edit && !access().net);
             assert_eq!(ask(&mut s, "run make").is_some(), name == "claude");
             if name == "claude" {
-                s.decide(id, Decision::Deny).unwrap();
+                s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Deny)
+                    .unwrap();
             }
             // in read mode there is nothing to ask: the tool holds the turn to looking, by the word it reads
             s.mode = Mode::Read;
@@ -9051,7 +9162,8 @@ sleep 10 & wait $!"#;
             assert!(!access().edit && !access().unasked && access().write.is_empty());
             // except what an always-ask rule names
             assert!(ask(&mut s, "run sudo ls").is_some(), "{name}");
-            s.decide(id, Decision::Deny).unwrap();
+            s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Deny)
+                .unwrap();
             assert!(!typed(&s, "type @1 sudo ls").0 && typed(&s, "type @1 ls").0);
         }
     }

@@ -173,6 +173,9 @@ impl Parser {
                     turn: turn.to_string(),
                 }];
             }
+            if id.as_u64() == Some(4) {
+                return Vec::new();
+            }
             if id.as_u64() != Some(1) {
                 return self.fail(format!("codex: an answer to a request never made (id {id})"));
             }

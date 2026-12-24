@@ -20,6 +20,9 @@ pub enum Adapter {
     Local,
     /// Any other program: its own command line, the reply as plain text, write turns only.
     Plain,
+    /// Agent Client Protocol: JSON-RPC over the agent's stdin and stdout. Write turns in a copy only, until a
+    /// version is shown to hold a read-only mode.
+    Acp,
 }
 
 /// One agent Ringo can drive.
@@ -228,7 +231,7 @@ impl Spec {
         }
         let adapter_name = text("adapter").unwrap_or_else(|| "plain".to_string());
         let adapter = Adapter::from_name(&adapter_name)
-            .ok_or_else(|| format!("{name}: no adapter `{adapter_name}` (codex, claude, agy, local or plain)"))?;
+            .ok_or_else(|| format!("{name}: no adapter `{adapter_name}` (codex, claude, agy, local, acp or plain)"))?;
         let read = v.get("read").and_then(|b| b.as_bool()).unwrap_or(false);
         let instructions = text("instructions").filter(|p| !p.trim().is_empty());
         let skills = v.get("skills").and_then(|b| b.as_bool()).unwrap_or(false);

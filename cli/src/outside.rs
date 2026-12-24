@@ -1042,7 +1042,8 @@ mod tests {
             p.1.tx.send(Event::Note(id, Note::Permission(asked))).unwrap();
             p.1.pump();
             assert_eq!(p.1.waiting(), 1, "{tool}");
-            p.1.decide(id, yes).unwrap();
+            let request = p.1.waiting_id(id).unwrap_or_default();
+            p.1.decide(id, &request, yes).unwrap();
         };
         let dir = tree::spelled(&p.0);
         ask(&mut p, "Edit", "file_path", format!("{dir}/other/b"), Decision::Once);

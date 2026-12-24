@@ -2757,6 +2757,9 @@ impl App {
         let mut session: BTreeMap<String, u64> = BTreeMap::new();
         for job in &self.s.jobs {
             let who = match job.kind {
+                Kind::Agent { agent, .. } if ringo_cli::billing::bills_api(agent.name()) => {
+                    format!("{} API", agent.name())
+                }
                 Kind::Agent { agent, .. } => agent.name().to_string(),
                 Kind::Ringo { .. } => "ringo".into(),
             };
@@ -4339,6 +4342,19 @@ impl App {
                 self.setup = true;
                 None
             }
+            Cmd::Mcp(args) => Some(
+                ringo_cli::mcp_list::handle(&args, &self.s.repo, &self.s.paused_connectors, &self.s.configured_mcps)
+                    .map(|t| format!("  {}", t.replace('\n', "\n  ")))?,
+            ),
+            Cmd::Billing(args) => {
+                let said = ringo_cli::billing::handle(&args)?;
+                if (args.split_whitespace().nth(1) == Some("api") || args.split_whitespace().nth(1) == Some("plan"))
+                    && let Some(agent) = args.split_whitespace().next().and_then(Agent::from_name)
+                {
+                    self.s.end_warm(agent);
+                }
+                Some(format!("  {}", said.replace('\n', "\n  ")))
+            }
             Cmd::Connect(args) => {
                 let out = crate::connect::handle_shell(&args, &mut self.access, &self.s.repo)?;
                 self.s.web_access = self.access.web_access;
@@ -4715,7 +4731,8 @@ impl App {
         };
         if let Some(i) = chosen {
             // the job's own lines say what was answered
-            if let Err(e) = self.s.decide(id, choices[i].0) {
+            let request = p.id.clone();
+            if let Err(e) = self.s.decide(id, &request, choices[i].0) {
                 self.say(format!("  #{id}: {e}"));
             }
             self.choice = 0;
@@ -5654,6 +5671,11 @@ impl App {
         self.input_mark_w = live.mark_w;
         // the head: the mark and the folder; the mode and the session's tokens at the right
         let (mode, tokens) = (self.s.mode.name(), fmt_tokens(self.s.tokens()));
+        let api = if ringo_cli::billing::bills_api(self.main.name()) {
+            "API · "
+        } else {
+            ""
+        };
         let tier = match self.s.tier {
             Tier::Standard => String::new(),
             t => format!("{} · ", t.name()),
@@ -5678,8 +5700,8 @@ impl App {
             tier.clone()
         };
         let right = [
-            format!("{mode} mode · {tier}{tokens} tokens "),
-            format!("{mode} · {tier}{tokens} "),
+            format!("{api}{mode} mode · {tier}{tokens} tokens "),
+            format!("{api}{mode} · {tier}{tokens} "),
             format!("{} ", last.trim_end_matches(['·', ' '])),
             String::new(),
         ]

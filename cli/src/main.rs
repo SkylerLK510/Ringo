@@ -61,6 +61,8 @@ const KNOWN_COMMANDS: &[&str] = &[
     "setup",
     "login",
     "connect",
+    "mcp",
+    "billing",
     "env",
     "workspace",
     "doctor",
@@ -168,6 +170,41 @@ fn main() -> ExitCode {
         }
         Some("setup") => setup::run_cli(&args[1..]),
         Some("connect") => connect::run_cli(&args[1..]),
+        Some("mcp") => {
+            let rest = args[1..]
+                .iter()
+                .map(|a| a.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let repo = std::env::current_dir().unwrap_or_default();
+            match ringo_cli::mcp_list::handle(&rest, &repo, &[], &[]) {
+                Ok(text) => {
+                    println!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("ringo mcp: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Some("billing") => {
+            let rest = args[1..]
+                .iter()
+                .map(|a| a.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
+            match ringo_cli::billing::handle(&rest) {
+                Ok(text) => {
+                    println!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("ringo billing: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         Some("env" | "workspace") => run_env_cli(&args[1..]),
         Some("doctor" | "status") => doctor::run_cli(&args[1..]),
         Some("update") => updates::run_cli(&args[1..]),

@@ -23,7 +23,8 @@ fn main() -> Result<(), String> {
     while s.job(id)?.running() {
         s.pump();
         while let Some((pending, _)) = s.pending() {
-            s.decide(pending, Decision::Deny)?;
+            let request = s.waiting_id(pending).unwrap_or_default();
+            s.decide(pending, &request, Decision::Deny)?;
             denied += 1;
         }
         if s.job(id)?.running() && s.job(id)?.age() >= limit {

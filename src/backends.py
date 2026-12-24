@@ -662,9 +662,20 @@ def _peek(f):
         return own.read(RAW_PEEK)
 
 
-def child_env(subscription_auth=False):
+def _billing_api(agent):
+    """Whether the owner chose an API key for this agent. Missing or unreadable billing stays on the plan."""
+    root = os.environ.get('RINGO_RELEASE_HOME') or os.path.join(os.path.expanduser('~'), '.local/share/ringo')
+    try:
+        data = json.loads(Path(root, 'billing.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    return (data.get('agents') or {}).get(agent, {}).get('mode') == 'api'
+
+
+def child_env(subscription_auth=False, agent=None):
     """The environment a backend command gets: the caller's without the TypeSafe key; with subscription_auth also
-    without every *API_KEY variable and the endpoint and token overrides, so the CLI's own login is used."""
+    without every *API_KEY variable and the endpoint and token overrides, so the CLI's own login is used.
+    RINGO_FOLLOW_BILLING lets /check and reviews keep the one key the owner chose for that agent."""
     env = {k: v for k, v in os.environ.items() if k != 'TYPESAFE_API_KEY'}
     env.update(RINGO_CHILD='1', RINGO_PIPELINE_CHILD='1')
     if subscription_auth:
@@ -673,6 +684,11 @@ def child_env(subscription_auth=False):
             'OPENAI_IDENTITY_TOKEN_FILE', 'OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID',
             # Claude's endpoint override and its cloud-provider switches would also move a call off the login
             'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX'}}
+        if os.environ.get('RINGO_FOLLOW_BILLING') == '1' and agent == 'claude' and _billing_api('claude'):
+            key = os.environ.get('ANTHROPIC_API_KEY')
+            if key:
+                env['ANTHROPIC_API_KEY'] = key
+                env['CLAUDE_CODE_SUBPROCESS_ENV_SCRUB'] = '1'
     return env
 
 
@@ -687,7 +703,11 @@ def run_isolated(argv, prompt, timeout_s, *, subscription_auth=False, codex_home
     (see _wait); the call is never killed at it. A failure (JudgeError), a stop (Stopped) or a timeout
     (TimeoutExpired, .limit True) carries the stdout written so far as .stdout."""
     # ceiling: stdout is read whole; a command that floods it fills disk and memory
-    env = child_env(subscription_auth)
+    agent = None
+    if argv:
+        name = Path(argv[0]).name.lower()
+        agent = 'claude' if 'claude' in name else 'codex' if 'codex' in name else None
+    env = child_env(subscription_auth, agent)
     # Output goes to files, not pipes, so the wait ends when the command exits, even if something it
     # started still holds stdout open; whatever it started is then killed with its session.
     # stdin is a file too, so a long wait is plain slices of proc.wait() with nothing left to write.

@@ -1109,6 +1109,15 @@ pub fn run_isolated(argv: &[String], prompt: &str, timeout_s: f64, kw: Isolated)
         env.push(("RINGO_PIPELINE_CHILD".into(), "1".into()));
         if kw.subscription_auth {
             env.retain(|(k, _)| !scrubbed(k));
+            if std::env::var("RINGO_FOLLOW_BILLING").ok().as_deref() == Some("1")
+                && argv.first().is_some_and(|a| a.to_ascii_lowercase().contains("claude"))
+                && crate::billing::claude_api()
+                && let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
+                && !key.is_empty()
+            {
+                env.push(("ANTHROPIC_API_KEY".into(), key.into()));
+                env.push(("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB".into(), "1".into()));
+            }
         }
         let tmp = py::mkdtemp("council-judge-")?;
         let inside = isolated_call(&tmp, argv, prompt, timeout_s, &kw, env);

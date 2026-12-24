@@ -9,7 +9,7 @@ allows and what it was measured to cost, is [docs/reference/SHELL.md](../referen
    `/undo` works, the project's own instructions load, and the agent does not have to search for what you mean.
 2. Type `ringo`.
 3. The first time, Ringo looks for the AI coding agents on your computer (Claude Code, Codex, Antigravity) and helps
-   you sign in to them. It uses your own subscription logins, never API keys.
+   you sign in to them. It uses your own subscription logins by default. `/billing` can bill an API key for Claude or Codex when you choose that; it is never a fallback.
 4. Ringo fills the window. The conversation is at the top, you type in the box at the bottom, and the line under the
    box shows the folder, the mode, which agent you are talking to, and how many tokens you have used.
 
@@ -432,7 +432,9 @@ after every turn, so a crash loses at most the turn it cut short.
 | `/connect [NAME\|web yes\|no]` | manage connected services (GitHub, Git, ClickUp...) and web access yes/no |
 | `/check auto on\|review\|off` | run `ringo check` after each turn that edits files, for this project (off by default). `on` runs the project's checks only (0 model calls); `review` also has a model from another vendor review a passing change (paid, at most $0.50 and 300 s a review). A failed check or review defects go back to the agent, at most twice a turn; anything Ringo can't decide is reported to you, not the agent |
 | `/check last` | inspect the last verification gate verdict, its receipt, and the review summary |
-| `/doctor` | check connected subscriptions, subscription-only billing hygiene, unknown vendor event canary, and Python/git readiness |
+| `/mcp` | one MCP list for every agent; a project server stays off until you say yes |
+| `/billing` | what each agent bills; `/billing claude api DOLLARS` after a yes that says each turn then costs money |
+| `/doctor` | check connected subscriptions, billing hygiene, unknown vendor event canary, and Python/git readiness |
 | `/status` | alias for `/doctor` |
 | `/env [COMMAND]` | manage workspace targets and select prompt context. Agent processes run in the local project or job worktree |
 | `/dev` | toggle prompt-assembly diagnostics |

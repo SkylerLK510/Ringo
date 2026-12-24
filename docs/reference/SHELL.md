@@ -56,8 +56,8 @@ Set up: codex, claude. Next time just type ringo.
 For each agent Ringo checks it is installed (and prints the official install command if not) and signed in, using
 the agent's own status command, which makes no model call: `codex login status`, `claude auth status`. When an
 agent is not signed in, Ringo runs that agent's own sign-in (`codex login`, `claude auth login`, or the browser
-sign-in `grok` and `agy` open on their first start) in your terminal. Ringo uses subscription logins only: it removes API-key variables from every
-agent it starts, forces Codex's ChatGPT login, and stops a Claude turn that reports an API key. `/setup` in the
+sign-in `grok` and `agy` open on their first start) in your terminal. Ringo uses subscription logins by default: it removes API-key variables from every
+agent it starts, forces Codex's ChatGPT login, and stops a Claude turn that reports an API key. `/billing claude api` or `/billing codex api` is the owner's choice for that agent, never a fallback. `/setup` in the
 shell, or `ringo setup`, adds another agent later. The experimental local agent `ollama` is listed but never set up
 unless you type its name ([what it does](LOCAL-WORKER.md#the-experimental-ollama-agent-ollama)).
 
@@ -426,7 +426,9 @@ renamed `resumed.json`, so one conversation is listed once. /restart goes throug
 | `/discuss TOPIC`, `/discuss`, `/discuss @A @B TOPIC` | the agents talk it over among themselves, one at a time, while you read (see [The agents' talk](#the-agents-talk)); alone, the last turn |
 | `/agent`, `/agent add NAME FILE [codex] [skills]`, `/agent remove NAME` | your own agents (see [Agents of your own](#agents-of-your-own)): a file of standing instructions makes Claude or Codex a specialist under its own name, talked to as `@NAME` |
 | `/model`, `/model NAME`, `/model AGENT NAME` | which model each agent's turns run on (see [Models](#models)): alone, who runs on what and the models your Codex plan offers; with a space after it, a list to pick from; with a name, that model for the agent it belongs to, from its next turn and remembered (`/model AGENT default`: its own again) |
-| `/usage` | this session's tokens by agent, the last 24 hours and 7 days from `usage.jsonl`, and each plan's limits as Claude and Codex report them (no model call) |
+| `/usage` | this session's tokens by agent, the last 24 hours and 7 days from `usage.jsonl`, and each plan's limits as Claude and Codex report them (no model call). Tokens billed to an API key stay apart from the plan's |
+| `/mcp`, `/mcp add NAME COMMAND...`, `/mcp add NAME URL`, `/mcp remove NAME`, `/mcp on\|off NAME [@agent]` | one MCP list for every agent, kept in Ringo's state. A server a project suggests stays off until you say yes to that command. No secret value goes in the file or in arguments |
+| `/billing`, `/billing AGENT api LIMIT`, `/billing AGENT plan` | what each agent bills. The subscription stays the default. A key is used only for Claude or Codex after you choose it, never as a fallback |
 | `/review #N` | Ringo reviews job N's change (a copy's, or a turn's here from its before and after), with its task as the change description |
 | `/review BASE [HEAD]` | Ringo reviews `BASE...HEAD` of the repository |
 | `/design TEXT` | Ringo's one-call design pipeline on `TEXT` |

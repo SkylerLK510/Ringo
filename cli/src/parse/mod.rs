@@ -4,6 +4,7 @@
 //! turn succeeded. They fail closed: a line that is not JSON, a failed turn, a missing completion record or an
 //! empty final reply makes the job fail, never succeed.
 
+mod acp;
 mod agy;
 mod claude;
 mod codex;
@@ -13,12 +14,14 @@ mod tests;
 mod trace;
 mod types;
 
+pub use acp::{initialize_line as acp_initialize, permission_answer as acp_permission_answer};
 pub use types::{
     FAILED, Note, Permission, RESUME_GONE, ReasoningScope, STARTED, STEER_ID, StepKind, StepMeta, StepStatus, Style,
     Thought, Tokens, UNFINISHED, sanitize_event_type,
 };
 
 use crate::limits::{self, Clock, Limit};
+use acp::AcpState;
 use agy::AgyState;
 use claude::ClaudeState;
 use codex::CodexState;
@@ -171,6 +174,31 @@ impl StreamDialect for PlainDialect {
     }
 }
 
+struct AcpDialect;
+impl StreamDialect for AcpDialect {
+    fn style(&self) -> Style {
+        Style::Acp
+    }
+    fn adapter_label(&self) -> &'static str {
+        "acp"
+    }
+    fn parse_event(&self, parser: &mut Parser, event: &Value) -> Vec<Note> {
+        parser.acp(event)
+    }
+    fn leftover_notes(&self, parser: &mut Parser) -> Vec<Note> {
+        parser.end_thinking().into_iter().collect()
+    }
+    fn validate_finish(&self, completed: u32, reply_empty: bool) -> Result<(), String> {
+        if completed != 1 {
+            Err("no stopReason".into())
+        } else if reply_empty {
+            Err("no final reply".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 struct TraceDialect;
 impl StreamDialect for TraceDialect {
     fn style(&self) -> Style {
@@ -196,15 +224,17 @@ static AGY_DIALECT: AgyDialect = AgyDialect;
 static LOCAL_DIALECT: LocalDialect = LocalDialect;
 static PLAIN_DIALECT: PlainDialect = PlainDialect;
 static TRACE_DIALECT: TraceDialect = TraceDialect;
+static ACP_DIALECT: AcpDialect = AcpDialect;
 
 impl Style {
-    pub const ALL: [Style; 6] = [
+    pub const ALL: [Style; 7] = [
         Style::Codex,
         Style::Claude,
         Style::Agy,
         Style::Local,
         Style::Plain,
         Style::Trace,
+        Style::Acp,
     ];
 
     pub(super) fn dialect(self) -> &'static dyn StreamDialect {
@@ -215,6 +245,7 @@ impl Style {
             Style::Local => &LOCAL_DIALECT,
             Style::Plain => &PLAIN_DIALECT,
             Style::Trace => &TRACE_DIALECT,
+            Style::Acp => &ACP_DIALECT,
         }
     }
 }
@@ -249,6 +280,10 @@ pub struct Parser {
     codex: CodexState,
     claude: ClaudeState,
     agy: AgyState,
+    acp: AcpState,
+    /// When set, a Claude turn that should bill the plan fails if it reports a key, and one that should bill a
+    /// key fails if it reports the plan.
+    expect_api_key: Option<bool>,
 }
 
 pub(super) fn u(v: &Value, key: &str) -> u64 {
@@ -751,7 +786,31 @@ impl Parser {
             codex: CodexState::default(),
             claude: ClaudeState::default(),
             agy: AgyState::default(),
+            acp: AcpState::default(),
+            expect_api_key: None,
         }
+    }
+
+    /// ACP: the folder, the prompt, the MCP servers for this turn, and a session to resume when there is one.
+    pub fn with_acp(
+        mut self,
+        cwd: String,
+        prompt: String,
+        mcp_servers: serde_json::Value,
+        resume: Option<String>,
+    ) -> Parser {
+        self.acp = AcpState::start(cwd, prompt, mcp_servers, resume);
+        self
+    }
+
+    /// Claude: whether this turn must report an API key (`true`) or the plan (`false`).
+    pub fn expect_api_key(mut self, expect: bool) -> Parser {
+        self.expect_api_key = Some(expect);
+        self
+    }
+
+    pub fn expects_api_key(&self) -> Option<bool> {
+        self.expect_api_key
     }
 
     /// A Codex parser that sends `turn` (a turn/start request without its threadId) once the thread is known.

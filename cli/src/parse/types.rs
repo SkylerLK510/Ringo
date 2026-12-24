@@ -324,4 +324,6 @@ pub enum Style {
     Plain,
     /// A Ringo trace.jsonl, read as it grows.
     Trace,
+    /// Agent Client Protocol JSON-RPC messages.
+    Acp,
 }

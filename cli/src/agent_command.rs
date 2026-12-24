@@ -160,6 +160,16 @@ impl Session {
                 // for the API (codex-cli 0.165.0: a new turn in each mode, and a resumed one). The thread's settings
                 // go in thread/start or thread/resume; turn/start follows once the thread's id is known.
                 cmd.arg("app-server");
+                let owner_mcp = mcp_list::for_turn(
+                    prompt,
+                    agent.name(),
+                    self.mode == Mode::Read,
+                    &self.paused_connectors,
+                    &self.repo,
+                );
+                for arg in mcp_list::codex_args(&owner_mcp) {
+                    cmd.arg(arg);
+                }
                 // The means to ask another agent here in the middle of the turn, as Claude's turn is given them
                 // (`serve_asks`): one MCP server in Codex's settings, for this run only. The values are TOML, and a
                 // JSON string or list of strings reads as the same TOML.
@@ -295,12 +305,16 @@ impl Session {
                 if !self.web_access {
                     cmd.args(["-c", "web_search=\"disabled\""]);
                 }
-                cmd.args([
-                    "-c",
-                    "forced_login_method=\"chatgpt\"",
-                    "-c",
-                    "model_provider=\"openai\"",
-                ]);
+                if billing::codex_api() {
+                    cmd.args(["-c", "cli_auth_credentials_store=\"ephemeral\""]);
+                } else {
+                    cmd.args([
+                        "-c",
+                        "forced_login_method=\"chatgpt\"",
+                        "-c",
+                        "model_provider=\"openai\"",
+                    ]);
+                }
                 // Codex cannot stop to ask here, so the ask tool and its mode instructions go, and analytics (its
                 // upload delays the exit by about 0.33 s). Plugins and apps (documents, browser and computer-use
                 // skills, a computer-use tool that acts outside the sandbox) load only for a task that names a
@@ -413,10 +427,21 @@ impl Session {
                 if judged {
                     hello["params"]["capabilities"] = serde_json::json!({"experimentalApi": true});
                 }
-                input = Some(format!(
-                    "{hello}\n{}\n{thread_req}\n",
-                    serde_json::json!({"method": "initialized"})
-                ));
+                let mut start = format!("{hello}\n{}\n", serde_json::json!({"method": "initialized"}));
+                if billing::codex_api() {
+                    let key = std::env::var("OPENAI_API_KEY")
+                        .ok()
+                        .filter(|v| !v.is_empty())
+                        .or_else(|| std::env::var("CODEX_API_KEY").ok().filter(|v| !v.is_empty()))
+                        .unwrap_or_default();
+                    start.push_str(&format!(
+                        "{}\n",
+                        serde_json::json!({"id": 4, "method": "account/login/start",
+                                           "params": {"type": "apiKey", "apiKey": key}})
+                    ));
+                }
+                start.push_str(&format!("{thread_req}\n"));
+                input = Some(start);
                 warm_payload = Some(format!("{thread_req}\n"));
                 // The effort goes with every turn, as well as in `-c` above. turn/start takes `effort` ("Override the
                 // reasoning effort for this turn and subsequent turns", codex-cli 0.170.0's schema), and it sticks:
@@ -572,6 +597,20 @@ impl Session {
                     Vec::new()
                 };
                 let mut mcp_servers = serde_json::Map::new();
+                let owner_mcp = mcp_list::for_turn(
+                    prompt,
+                    agent.name(),
+                    self.mode == Mode::Read,
+                    &self.paused_connectors,
+                    &self.repo,
+                );
+                if let Some(cfg) = mcp_list::claude_config(&owner_mcp)
+                    && let Some(map) = cfg.get("mcpServers").and_then(|v| v.as_object())
+                {
+                    for (name, spec) in map {
+                        mcp_servers.insert(name.clone(), spec.clone());
+                    }
+                }
                 if can_ask {
                     let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
                     args.extend(others.iter().map(|a| a.name().to_string()));
@@ -649,8 +688,23 @@ impl Session {
                     }
                 }
                 if !mcp_servers.is_empty() {
-                    cmd.arg("--mcp-config")
-                        .arg(serde_json::json!({"mcpServers": mcp_servers}).to_string());
+                    let cfg = serde_json::json!({"mcpServers": mcp_servers}).to_string();
+                    let secret = owner_mcp.iter().any(|(_, s)| !s.env.is_empty());
+                    if secret {
+                        let path = dir.join("mcp-config.json");
+                        if std::fs::write(&path, &cfg).is_ok() {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                            }
+                            cmd.arg("--mcp-config").arg(&path);
+                        } else {
+                            cmd.arg("--mcp-config").arg(cfg);
+                        }
+                    } else {
+                        cmd.arg("--mcp-config").arg(cfg);
+                    }
                     if resume.is_some() {
                         cmd.env("MCP_CONNECTION_NONBLOCKING", "0");
                     }
@@ -959,6 +1013,13 @@ impl Session {
                 input = Some(sent.clone());
                 Style::Local
             }
+            Adapter::Acp => {
+                for arg in &spec.args {
+                    cmd.arg(arg.replace("{cwd}", &cwd.to_string_lossy()));
+                }
+                input = Some(format!("{}\n", parse::acp_initialize()));
+                Style::Acp
+            }
             Adapter::Plain => {
                 // The entry's own command line, e.g. grok's documented headless flags (docs.x.ai/build/cli/
                 // headless-scripting; unverified here). Grok's --always-approve runs every tool call unsandboxed
@@ -974,7 +1035,7 @@ impl Session {
             }
         };
         cmd.current_dir(cwd);
-        agent_env(&mut cmd);
+        agent_env_for(&mut cmd, Some(agent.name()));
         Ok(PreparedCommand {
             cmd,
             style,

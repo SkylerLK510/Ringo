@@ -441,7 +441,13 @@ pub fn choose_auto_agent(
     repo: Option<&str>,
     task_kind: &str,
 ) -> AutoDecision {
-    let candidates: Vec<Agent> = available.iter().copied().filter(|a| !exhausted.contains(a)).collect();
+    let plan_can = available.iter().any(|a| !crate::billing::bills_api(a.name()));
+    let candidates: Vec<Agent> = available
+        .iter()
+        .copied()
+        .filter(|a| !exhausted.contains(a))
+        .filter(|a| !plan_can || !crate::billing::bills_api(a.name()))
+        .collect();
     if candidates.is_empty() {
         return AutoDecision {
             agent: default_agent,

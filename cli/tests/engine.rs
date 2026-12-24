@@ -1542,7 +1542,7 @@ fn ask_mode_sends_each_permission_request_to_the_owner() {
         "the whole request is in the job's log: {log:?}"
     );
     assert!(
-        s.decide(id, Decision::Session)
+        s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Session)
             .unwrap()
             .starts_with("you allowed for this session")
     );
@@ -1592,14 +1592,19 @@ fn ask_mode_sends_each_permission_request_to_the_owner() {
     let mut s = session(&r, agent("claude"), &claude);
     let id = s.launch_agent(agent("claude"), true, "open a PR").unwrap();
     wait_for_ask(&mut s);
-    assert!(s.decide(id, Decision::Deny).unwrap().starts_with("you declined"));
+    assert!(
+        s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Deny)
+            .unwrap()
+            .starts_with("you declined")
+    );
     wait_for_ask(&mut s);
-    s.decide(id, Decision::Once).unwrap();
+    s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Once)
+        .unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
     let a = answers(&claude);
     assert_eq!(a[0]["response"]["response"]["behavior"], "deny");
     assert_eq!(a[1]["response"]["response"]["behavior"], "allow");
-    assert!(s.allowed.is_empty() && s.decide(id, Decision::Once).is_err());
+    assert!(s.allowed.is_empty() && s.decide(id, "gone", Decision::Once).unwrap().is_empty());
 }
 
 /// A follow-up to a turn that called a connector keeps the connectors although it names none ("and the overdue
@@ -1858,13 +1863,15 @@ fn always_ask_actions_reach_the_owner_every_time() {
     let (_, p) = s.pending().unwrap();
     assert!(s.always_asks(p), "`sudo` after `&&` is still sudo");
     assert_eq!(
-        s.decide(id, Decision::Session).unwrap(),
+        s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Session)
+            .unwrap(),
         "you allowed: Bash make && sudo -n true",
         "allowed once only"
     );
     assert!(s.allowed.is_empty());
     wait_for_ask(&mut s); // the same request asks again
-    s.decide(id, Decision::Deny).unwrap();
+    s.decide(id, &s.waiting_id(id).unwrap_or_default(), Decision::Deny)
+        .unwrap();
     assert_eq!(wait(&mut s, id), Status::Done);
     let a = answers(&claude);
     assert_eq!(

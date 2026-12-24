@@ -2466,3 +2466,71 @@ fn claude_opening_cache_is_the_first_main_message_only() {
     let missing = first.replace("123", "null");
     assert_eq!(opening(&[&missing, next]), [(Some(0), None)]);
 }
+
+#[test]
+fn acp_handshake_reply_and_unknown_protocol_fail_closed() {
+    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
+    let notes = p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}"#);
+    assert!(notes.iter().all(|n| !matches!(n, Note::Fail(_))));
+    let writes = p.take_writes();
+    assert!(writes.iter().any(|w| w.contains("session/new")), "{writes:?}");
+    p.line(r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1"}}"#);
+    let writes = p.take_writes();
+    assert!(writes.iter().any(|w| w.contains("session/prompt")), "{writes:?}");
+    p.line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello"}}}}"#);
+    p.line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#);
+    assert!(p.finish().is_ok(), "{:?}", p.finish());
+    assert_eq!(p.reply(), "hello");
+
+    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
+    let notes = p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2}}"#);
+    assert!(notes.iter().any(|n| matches!(n, Note::Fail(_))));
+}
+
+#[test]
+fn acp_refuses_file_services_and_never_picks_allow_always() {
+    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
+    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    let _ = p.take_writes();
+    p.line(r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1"}}"#);
+    let _ = p.take_writes();
+    p.line(r#"{"jsonrpc":"2.0","id":9,"method":"fs/read_text_file","params":{"path":"/tmp/x"}}"#);
+    let writes = p.take_writes();
+    assert!(writes.iter().any(|w| w.contains("method not found")), "{writes:?}");
+    let notes = p.line(r#"{"jsonrpc":"2.0","id":10,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"c","title":"write"},"options":[{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"once","name":"Once","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]}}"#);
+    let perm = notes.iter().find_map(|n| match n {
+        Note::Permission(p) => Some(p.clone()),
+        _ => None,
+    });
+    let perm = perm.expect("permission");
+    let allow = crate::parse::acp_permission_answer(&perm, true);
+    assert_eq!(allow["result"]["outcome"]["optionId"], "once");
+    let deny = crate::parse::acp_permission_answer(&perm, false);
+    assert_eq!(deny["result"]["outcome"]["optionId"], "no");
+}
+
+#[test]
+fn acp_missing_stop_reason_and_double_answer_fail() {
+    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
+    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    p.line(r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1"}}"#);
+    let notes = p.line(r#"{"jsonrpc":"2.0","id":4,"result":{}}"#);
+    assert!(notes.iter().any(|n| matches!(n, Note::Fail(_))));
+
+    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
+    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    let notes = p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    assert!(notes.iter().any(|n| matches!(n, Note::Fail(_))));
+}
+
+#[test]
+fn acp_unknown_update_is_skipped_and_usage_is_not_tokens() {
+    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
+    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    p.line(r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1"}}"#);
+    let notes = p.line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"brand_new_kind"}}}"#);
+    assert!(notes.iter().any(|n| matches!(n, Note::UnknownEvent(_))));
+    let notes = p.line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":10,"size":100}}}"#);
+    assert!(notes.iter().any(|n| matches!(n, Note::Context(10))));
+    assert!(notes.iter().all(|n| !matches!(n, Note::Tokens(_))));
+}
