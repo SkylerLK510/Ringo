@@ -73,6 +73,11 @@ class Outcomes(unittest.TestCase):
         self.assertIsNone(cost(dict(used, input=0)))
         claude = dict(used, provider="claude", model="claude-opus-5-5")
         self.assertIsNone(cost(dict(used, usage=[used, claude])))
+        # Claude's own subagents and helper calls may run on a model that is not the turn's.
+        for models, known in ((["claude-sonnet-5-6"], True), ([], False),
+                              (["claude-haiku-5-5", "claude-sonnet-5-6"], False)):
+            turn = dict(claude, model="claude-sonnet-5-6", usage_models=models)
+            self.assertEqual(cost(turn) is not None, known)
 
     def events(self, *events):
         path = self.root / "0/state/shell/session/jobs/1/events.jsonl"

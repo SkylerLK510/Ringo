@@ -16,6 +16,11 @@ def number(value):
     return isinstance(value, (float, int)) and not isinstance(value, bool) and abs(value) <= sys.float_info.max
 
 
+def offer(arm):
+    """The tools an arm offers. A two-build run compares its builds in choice mode."""
+    return "choice" if arm in ("reference", "candidate") else arm
+
+
 def observed_tools(state):
     """Positive evidence only. Count attempted tool families once per main turn."""
     seen = set()
@@ -51,9 +56,13 @@ def observed_tools(state):
 
 def cost(row):
     """(unit, amount) of a turn and its helpers at plan prices, or None when a model has no known price, a count is
-    missing, or the turns were paid for in two units."""
+    missing, the turns were paid for in two units, or Claude's tokens came from a model the turns do not name."""
     total, unit = 0, None
-    for part in row.get("usage") or [row]:
+    parts = row.get("usage") or [row]
+    named = {part.get("model") for part in parts if part.get("provider") == "claude"}
+    if "usage_models" in row and set(row["usage_models"]) != named:
+        return None
+    for part in parts:
         this, units, _ = weigh(f"cli:{part.get('provider')}", part.get("model"), part)
         if units is None or unit not in (None, this) or not any(part[k] for k in WEIGHT_KEYS):
             return None
@@ -129,8 +138,8 @@ def compare(rows, reference, candidate):
     for (provider, model, access), keys in sorted(groups.items()):
         pairs = [(rows.get((*k, reference)), rows.get((*k, candidate))) for k in sorted(keys)]
         valid = [(a, b) for a, b in pairs if all(
-            r and r.get("model") == model and r.get("offered", r["arm"]) == r["arm"] and isinstance(r.get("verified"), bool)
-            and r.get("done") and not r.get("timeout") and not r.get("error") for r in (a, b))]
+            r and r.get("model") == model and r.get("offered", offer(r["arm"])) == offer(r["arm"])
+            and isinstance(r.get("verified"), bool) and r.get("done") and not r.get("timeout") and not r.get("error") for r in (a, b))]
         units = {r.get("cost_unit") for pair in valid for r in pair}
         report.append(dict(provider=provider, model=model, access=access, planned=len(keys),
                            cost_unit=units.pop() if len(units) == 1 else None,

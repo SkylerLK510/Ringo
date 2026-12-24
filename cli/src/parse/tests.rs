@@ -2446,3 +2446,23 @@ fn only_successful_command_results_enter_opt_in_history() {
         }
     }
 }
+
+#[test]
+fn claude_opening_cache_is_the_first_main_message_only() {
+    let child = r#"{"type":"assistant","parent_tool_use_id":"p","message":{"id":"c","usage":{"cache_read_input_tokens":42,"cache_creation_input_tokens":20}}}"#;
+    let first = r#"{"type":"assistant","message":{"id":"a","usage":{"cache_read_input_tokens":0,"cache_creation_input_tokens":123}}}"#;
+    let next = r#"{"type":"assistant","message":{"id":"b","usage":{"cache_read_input_tokens":123,"cache_creation_input_tokens":7}}}"#;
+    let opening = |lines: &[&str]| {
+        run(Style::Claude, lines)
+            .1
+            .into_iter()
+            .filter_map(|n| match n {
+                Note::ClaudeOpeningCache { read, write } => Some((read, write)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(opening(&[child, first, first, next]), [(Some(0), Some(123))]);
+    let missing = first.replace("123", "null");
+    assert_eq!(opening(&[&missing, next]), [(Some(0), None)]);
+}

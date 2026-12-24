@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import random
 import shutil
+import statistics
 import subprocess
 import sys
 import time
@@ -64,6 +65,24 @@ def schedule(suite, arms, repeats, seed):
                     yield dict(task=task, repeat=i, provider=provider, model_id=model, arm=arm)
 
 
+def choice_trials(suite, repeats, seed):
+    """Mirror randomized build order within each block of two fresh sessions per build."""
+    rng = random.Random(seed)
+    tasks = list(suite["tasks"])
+    rng.shuffle(tasks)
+    start = rng.randrange(2)
+    for i in range(repeats):
+        for index, task in enumerate(tasks):
+            for provider, model in sorted(suite["models"].items()):
+                order = ["reference", "candidate"]
+                if (index + i + start) % 2:
+                    order.reverse()
+                for phase, sequence in enumerate((order, order[::-1])):
+                    for arm in sequence:
+                        yield dict(task=task, repeat=2*i + phase, provider=provider, model_id=model,
+                                   arm=arm, phase=("first", "repeat")[phase])
+
+
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args], timeout=30, stderr=subprocess.PIPE)
 
@@ -96,7 +115,8 @@ def binaries_for(build):
 def turn(folder, row, case, build, limit, identity, mode="ask", warm=False):
     """One turn, run and graded. One that warms only fills the provider's cache with what an arm sends first."""
     base = prepare(folder, case / "source", identity["files"])
-    env = dict(clean_env(os.environ), RINGO_NATIVE_TOOLS=MODES[row["arm"]],
+    offered = "choice" if row["arm"] in ("reference", "candidate") else row["arm"]
+    env = dict(clean_env(os.environ), RINGO_NATIVE_TOOLS=MODES[offered],
                RINGO_RELEASE_HOME=str(folder / "state"))
     start = time.monotonic()
     with (folder / "driver.log").open("wb") as log:
@@ -111,7 +131,7 @@ def turn(folder, row, case, build, limit, identity, mode="ask", warm=False):
     row["seconds"] = round(time.monotonic() - start, 3)
     result.check_returncode()
     data = json.loads(result.stdout)
-    if data.get("offered") != row["arm"]:
+    if data.get("offered") != offered:
         raise ValueError("driver did not confirm requested tools (check settings and rebuild both binaries)")
     tree = Path(data.pop("tree")).resolve()
     if not tree.is_relative_to(folder):
@@ -121,6 +141,8 @@ def turn(folder, row, case, build, limit, identity, mode="ask", warm=False):
     row.update(data)
     if warm:
         return
+    if row["provider"] == "claude":
+        row["usage_models"] = usage_models(folder / "state")
     usage = folder / "state/native-uses.jsonl"
     if usage.exists():
         events = [json.loads(line) for line in usage.read_text().splitlines()]
@@ -145,12 +167,35 @@ def turn(folder, row, case, build, limit, identity, mode="ask", warm=False):
         identity["access"] == "read" and (row["changed"] or row["ignored_created"]))
 
 
+def opening_cache(pairs, reference, arm):
+    """Describe the same graded pairs on both sides. Never treat missing counts as misses."""
+    def measured(row):
+        usage = row.get("opening_cache")
+        return isinstance(usage, dict) and all(
+            type(usage.get(k)) is int and usage[k] >= 0 for k in ("read", "write"))
+
+    observed = [(a["opening_cache"], b["opening_cache"]) for a, b in pairs if measured(a) and measured(b)]
+    result = dict(measured_pairs=len(observed), unknown_pairs=len(pairs) - len(observed))
+    if observed:
+        result["one_sided_reuse"] = sum((a["read"] > 0) != (b["read"] > 0) for a, b in observed)
+        deltas = [b["write"] - a["write"] for a, b in observed if a["read"] and b["read"]]
+        result["both_reused_pairs"] = len(deltas)
+        result["median_write_delta_when_both_reused"] = statistics.median(deltas) if deltas else None
+        for i, label in enumerate((reference, arm)):
+            result[label] = dict(read=sum(p[i]["read"] for p in observed),
+                                 write=sum(p[i]["write"] for p in observed),
+                                 zero_read=sum(p[i]["read"] == 0 for p in observed))
+    return result
+
+
 def summarize(rows):
     report = {}
     for provider in sorted({r["provider"] for r in rows}):
         group = [r for r in rows if r["provider"] == provider]
         modes = {r["arm"] for r in group}
         comparisons = [("baseline", arm) for arm in sorted(modes - {"baseline"})] if "baseline" in modes else []
+        if {"reference", "candidate"} <= modes:
+            comparisons.append(("reference", "candidate"))
         if {"choice", "additive"} <= modes:
             comparisons.append(("additive", "choice"))
         for reference, arm in comparisons:
@@ -168,15 +213,67 @@ def summarize(rows):
                        model_unreported=sum(not a.get("model") for a, b in valid),
                        wins=sum(b["verified"] and not a["verified"] for a, b in valid),
                        losses=sum(a["verified"] and not b["verified"] for a, b in valid))
+            if provider == "claude":
+                out["opening_cache"] = opening_cache(valid, reference, arm)
             for n, label in enumerate((reference, arm)):
                 side = [p[n] for p in valid]
                 out[label] = {"passed": sum(r["verified"] for r in side)}
+                if len(valid) == len(pairs):
+                    out[label]["cost"] = cost_per_pass(side)
                 for k in ("tokens", "calls", "seconds", "denied"):
                     if side and (k == "denied" or all(r.get(k) for r in side)):
                         out[label][k] = round(sum(r[k] for r in side), 3)
+                if reference == "reference" and side:
+                    for k in ("input", "cache_read", "cache_write", "output"):
+                        if all(type(r.get(k)) is int and r[k] >= 0 for r in side):
+                            out[label][k] = sum(r[k] for r in side)
             label = arm if reference == "baseline" else f"{arm}-vs-{reference}"
             report[f"{provider}/{label}"] = out
     return report
+
+
+def usage_models(state):
+    """The models behind a Claude turn's tokens, which include its subagents, helper calls and Ringo's helpers."""
+    models = set()
+    for path in state.glob("shell/*/jobs/*/events.jsonl"):
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if '"modelUsage"' in line or '"model_usage_since_last_result"' in line:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(event, dict) and event.get("type") == "result":
+                    used = event.get("model_usage_since_last_result") or event.get("modelUsage")
+                    models.update(used if isinstance(used, dict) else ())
+    return sorted(models)
+
+
+def cost_per_pass(rows):
+    """Charge failed attempts too. Suppress estimates if any usage is missing."""
+    passed = sum(r.get("verified") is True for r in rows)
+    result = dict(attempts=len(rows), passed=passed, tokens_per_pass=None, weighted_per_pass=None)
+    keys = ("input", "cache_read", "cache_write", "output")
+    if not rows or any(type(r.get("tokens")) is not int or r["tokens"] <= 0 for r in rows):
+        return result
+    if passed:
+        result["tokens_per_pass"] = round(sum(r["tokens"] for r in rows) / passed, 3)
+    if any(any(type(r.get(k)) is not int or r[k] < 0 for k in keys)
+           or sum(r[k] for k in keys) != r["tokens"] for r in rows):
+        return result
+    result["usage"] = {k: sum(r[k] for r in rows) for k in keys}
+    # Fixed pilot assumptions, independent of the runtime billing tables.
+    rates = {("claude", "claude-sonnet-5-6"): ("input_equivalents", (20, 1, 40, 100), 20),
+             ("codex", "gpt-6-astra"): ("estimated_credits", (250, 25, 250, 1250), 1_000_000)}
+    models = {(r["provider"], r.get("model")) for r in rows}
+    # One model's weights say nothing about tokens another model used, or may have used.
+    mixed = any(r["provider"] == "claude" and r.get("usage_models") != [r.get("model")]
+                or any((u.get("provider"), u.get("model")) != (r["provider"], r.get("model")) for u in r.get("usage", ()))
+                for r in rows)
+    if passed and not mixed and len(models) == 1 and (rate := rates.get(next(iter(models)))):
+        unit, weights, divisor = rate
+        total = sum(result["usage"][k] * w for k, w in zip(keys, weights))
+        result.update(unit=unit, weighted_per_pass=round(total / (divisor * passed), 6))
+    return result
 
 
 def main():
@@ -185,6 +282,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--build", type=Path, default=Path("cli/target/release"))
     parser.add_argument("--candidate", choices=["strict", "additive", "choice", "both", "all"], default="additive")
+    parser.add_argument("--choice-build", type=Path, help="compare two choice builds in mirrored blocks")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--seconds", type=int, default=180)
@@ -217,6 +315,12 @@ def main():
     if args.candidate == "all":
         arms = list(MODES)
     rows = list(schedule(suite, arms, args.repeat, args.seed))
+    builds = {arm: build for arm in arms}
+    if args.choice_build:
+        if args.candidate != "choice":
+            parser.error("--choice-build requires --candidate choice")
+        builds = {"reference": build, "candidate": args.choice_build.resolve()}
+        rows = list(choice_trials(suite, args.repeat, args.seed))
     # The first request of an arm writes its tools to the cache, which costs Claude 40 times what reading them does: more
     # than any difference between two arms of a small suite. So each arm has an unscored turn first.
     warmers = []
@@ -226,10 +330,11 @@ def main():
     print(f"{len(rows)} scheduled turns and {len(warmers)} to warm the cache, {args.seconds}s each", flush=True)
     if not args.live:
         return
-    binaries = binaries_for(build)
+    binaries = {p for directory in builds.values() for p in binaries_for(directory)}
     hashes = {str(p): digest(p) for p in binaries}
     output.mkdir(mode=0o700, parents=True)
     save(output / "plan.json", dict(rows=rows, inputs=identities, binaries=hashes,
+                                    builds={k: str(v) for k, v in builds.items()},
                                     seconds=args.seconds, seed=args.seed, mode=args.mode))
     for index, row in [*((f"warm-{i}", w) for i, w in enumerate(warmers)), *enumerate(rows)]:
         case = root / row["task"]
@@ -240,7 +345,7 @@ def main():
                 or digest(case / "grade.py") != identity["grader"]):
             raise ValueError("benchmark inputs changed")
         try:
-            turn(folder, row, case, build, args.seconds, identity, args.mode, row.get("warm", False))
+            turn(folder, row, case, builds[row["arm"]], args.seconds, identity, args.mode, row.get("warm", False))
         except (OSError, ValueError, subprocess.SubprocessError, KeyError) as exc:
             row["error"] = str(exc)
         save(output / f"{index}.json", row)
@@ -250,6 +355,10 @@ def main():
             print("Driver hung. Stopping schedule. Check for surviving provider processes.", file=sys.stderr)
             break
     report = summarize(rows)
+    if args.choice_build:
+        for phase in ("first", "repeat"):
+            subset = [r for r in rows if r["phase"] == phase]
+            save(output / f"{phase}.json", summarize(subset))
     save(output / "summary.json", report)
     print(json.dumps(report, indent=2))
     return int(any(r["planned"] != r["graded"] for r in report.values()))

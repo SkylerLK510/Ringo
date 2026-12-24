@@ -5,9 +5,32 @@ import unittest
 from unittest.mock import patch
 
 from scripts import bench_live_tools as bench
+from scripts.bench_outcomes import compare, load_run
 
 
 class LiveTools(unittest.TestCase):
+    def test_opening_cache_uses_complete_matched_pairs_and_keeps_zero(self):
+        rows = [dict(provider="claude", arm=arm, task="x", repeat=i, model_id="m",
+                     model="m", verified=True, denied=0, opening_cache=dict(read=100, write=5))
+                for i in range(5) for arm in ("baseline", "choice")]
+        rows[1]["opening_cache"] = dict(read=0, write=105)
+        rows[2].pop("opening_cache")
+        rows[5]["opening_cache"] = dict(read=False, write=7)
+        rows[7]["model"] = "fallback"
+        result = bench.summarize(rows)["claude/choice"]["opening_cache"]
+        self.assertEqual((result["measured_pairs"], result["unknown_pairs"]), (2, 2))
+        self.assertEqual(result["one_sided_reuse"], 1)
+        self.assertEqual(result["both_reused_pairs"], 1)
+        self.assertEqual(result["median_write_delta_when_both_reused"], 0)
+        missing = bench.opening_cache([(rows[0], rows[1])], "baseline", "choice")
+        self.assertIsNone(missing["median_write_delta_when_both_reused"])
+        rows[9]["opening_cache"]["write"] = 8
+        self.assertEqual(bench.summarize(rows)["claude/choice"]["opening_cache"]
+                         ["median_write_delta_when_both_reused"], 3)
+        self.assertEqual(result["choice"], dict(read=100, write=110, zero_read=1))
+        self.assertEqual(result["baseline"], dict(read=200, write=10, zero_read=0))
+        self.assertEqual(bench.opening_cache([], "baseline", "choice"), dict(measured_pairs=0, unknown_pairs=0))
+
     def test_exact_turn_budget_and_rotation(self):
         suite = dict(tasks=["x", "y"], models={"claude": "a", "codex": "b"})
         arms = list(bench.MODES)
@@ -33,6 +56,49 @@ class LiveTools(unittest.TestCase):
         self.assertEqual((result["wins"], result["losses"]), (1, 1))
         self.assertNotIn("tokens", result["baseline"])
 
+    def test_cost_charges_failures_and_requires_complete_usage(self):
+        row = dict(provider="claude", model="claude-sonnet-5-6", verified=True,
+                   usage_models=["claude-sonnet-5-6"], input=1, cache_read=20, cache_write=2, output=1, tokens=24)
+        failed = dict(row, verified=False)
+        cost = bench.cost_per_pass([row, failed])
+        self.assertEqual(cost["tokens_per_pass"], 48)
+        self.assertEqual(cost["weighted_per_pass"], 22)
+        self.assertIsNone(bench.cost_per_pass([failed])["tokens_per_pass"])
+        for change in (dict(tokens=0), dict(tokens=25), dict(model="unknown"), dict(output=None),
+                       dict(usage_models=[]), dict(usage_models=["claude-haiku-5-5", "claude-sonnet-5-6"])):
+            self.assertIsNone(bench.cost_per_pass([dict(row, **change)])["weighted_per_pass"])
+        codex = dict(row, provider="codex", model="gpt-6-astra")
+        self.assertEqual(bench.cost_per_pass([codex])["weighted_per_pass"], 0.0025)
+        for model, known in (("gpt-6-astra", True), ("gpt-6-sol", False)):
+            helped = dict(codex, usage=[dict(provider="codex", model="gpt-6-astra"), dict(provider="codex", model=model)])
+            self.assertEqual(bench.cost_per_pass([helped])["weighted_per_pass"] is not None, known)
+
+    def test_usage_models_names_every_model_a_turn_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shell/s/jobs/1/events.jsonl"
+            path.parent.mkdir(parents=True)
+            self.assertEqual(bench.usage_models(Path(tmp)), [])
+            path.write_text("\n".join([
+                '{"type":"assistant","message":{"content":"modelUsage"}}', '{"type":"result","modelUsage":',
+                json.dumps(dict(type="result", modelUsage={"a": {}, "earlier": {}},
+                                model_usage_since_last_result={"a": {}, "b": {}}))]))
+            self.assertEqual(bench.usage_models(Path(tmp)), ["a", "b"])
+            helper = path.parents[1] / "2/events.jsonl"
+            helper.parent.mkdir()
+            helper.write_text(json.dumps(dict(type="result", modelUsage={"c": {}})))
+            self.assertEqual(bench.usage_models(Path(tmp)), ["a", "b", "c"])
+
+    def test_cost_is_withheld_from_an_incomplete_comparison(self):
+        rows = [dict(provider="codex", arm=arm, task="x", repeat=i, model_id="m", model="m",
+                     verified=True, denied=0, tokens=10) for i in range(2) for arm in ("baseline", "choice")]
+        complete = bench.summarize(rows)["codex/choice"]
+        self.assertEqual(complete["choice"]["cost"]["tokens_per_pass"], 10)
+        del rows[0]["verified"]
+        partial = bench.summarize(rows)["codex/choice"]
+        self.assertEqual(partial["graded"], 1)
+        self.assertNotIn("cost", partial["baseline"])
+        self.assertNotIn("cost", partial["choice"])
+
     def test_same_substitution_in_both_arms_is_incomplete(self):
         rows = [dict(provider="codex", arm=arm, task="x", repeat=0, model_id="m",
                      model="fallback", verified=True, denied=0) for arm in ("baseline", "strict")]
@@ -46,6 +112,24 @@ class LiveTools(unittest.TestCase):
         result = bench.summarize(rows)["codex/choice-vs-additive"]
         self.assertEqual((result["wins"], result["incomplete"]), (1, 1))
         self.assertIn("additive", result)
+
+    def test_choice_trials_reverse_order_and_pair_by_phase(self):
+        suite = dict(tasks=["a", "b"], models={"claude": "m"})
+        rows = list(bench.choice_trials(suite, 2, 7))
+        self.assertEqual(len(rows), 16)
+        self.assertEqual(rows, list(bench.choice_trials(suite, 2, 7)))
+        for i in range(0, len(rows), 4):
+            block = rows[i:i+4]
+            self.assertEqual([r["arm"] for r in block], [r["arm"] for r in reversed(block)])
+            self.assertEqual([r["phase"] for r in block], ["first"]*2 + ["repeat"]*2)
+        self.assertNotEqual(rows[0]["arm"], rows[4]["arm"])
+        self.assertNotEqual(rows[0]["arm"], rows[8]["arm"])
+        for row in rows:
+            row.update(model="m", verified=True, denied=0, cache_read=0, cache_write=5)
+        pair = bench.summarize(rows)["claude/candidate-vs-reference"]
+        self.assertEqual(pair["graded"], 8)
+        self.assertEqual(pair["reference"]["cache_read"], 0)
+        self.assertEqual(pair["candidate"]["cache_write"], 40)
 
     def test_summary_without_a_baseline(self):
         rows = [dict(provider="codex", arm=arm, task="x", repeat=0, model_id="m",
@@ -62,6 +146,45 @@ class LiveTools(unittest.TestCase):
             result = bench.summarize(rows[:gone] + rows[gone + 1:])["codex/choice"]
             self.assertEqual((result["planned"], result["graded"], result["incomplete"]), (3, 2, 1))
             self.assertEqual(result["timeouts"], timeouts)
+
+    def test_two_builds_run_in_choice_mode_and_stay_readable_offline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            case = root / "suite/x"
+            (case / "source").mkdir(parents=True)
+            (case / "source/file").write_text("start")
+            (case / "prompt.txt").write_text("placeholder")
+            (case / "grade.py").write_text("from pathlib import Path\n"
+                                           "raise SystemExit(int(Path('file').read_text() != 'new choice'))")
+            bench.save(root / "suite/suite.json", dict(tasks={"x": "write"}, models={"codex": "m"}))
+            for name in ("old", "new"):
+                driver, binary = bench.binaries_for(root / name)
+                driver.parent.mkdir(parents=True)
+                binary.write_text(name)
+                driver.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, sys
+repo, mode = pathlib.Path.cwd() / 'repo', os.environ['RINGO_NATIVE_TOOLS']
+(repo / 'file').write_text(pathlib.Path(sys.argv[1]).read_text() + ' ' + mode)
+print(json.dumps(dict(offered=mode, done=True, tree=str(repo), reply='', model='m', tokens=5, denied=0)))
+""")
+            run = bench.subprocess.run
+
+            def launch(argv, *args, **kwargs):
+                # Windows cannot execute a Python fixture via its shebang.
+                python = [bench.sys.executable] if str(argv[0]).startswith(str(root)) else []
+                return run([*python, *argv], *args, **kwargs)
+
+            out = root / "run"
+            argv = ["bench", str(root / "suite"), str(out), "--candidate", "choice", "--live",
+                    "--build", str(root / "old"), "--choice-build", str(root / "new")]
+            with patch("sys.argv", argv), patch.object(bench.subprocess, "run", launch):
+                self.assertEqual(bench.main(), 0)
+            for name, pairs in (("first", 1), ("repeat", 1), ("summary", 2)):
+                report = json.loads((out / f"{name}.json").read_text())["codex/candidate-vs-reference"]
+                self.assertEqual((report["graded"], report["wins"]), (pairs, pairs))
+            self.assertEqual(len(json.loads((out / "plan.json").read_text())["binaries"]), 4)
+            offline = compare(load_run(out), "reference", "candidate")[0]
+            self.assertEqual((offline["paired"], offline["incomplete"], offline["wins"]), (2, 0, 2))
 
     def test_duplicate_task_rejected(self):
         with self.assertRaisesRegex(ValueError, "duplicate key"):

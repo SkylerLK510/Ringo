@@ -32,6 +32,21 @@ session launcher. Inspect provider settings for suppressed tools before attribut
 differences to guidance. A provider-specific
 replacement would require a separate implementation.
 
+## Two choice builds
+
+Use `--candidate choice --build REF --choice-build NEW` to compare two binary
+directories, both in choice mode. The arms are named reference and candidate. Each
+repeat schedules four fresh sessions per task and provider: one pair, then the same
+pair in reverse order. The seed picks which build leads first. Neighboring tasks
+alternate the leader, and each task switches it on the next repeat, so use an even
+number of repeats. The plan pins both sets of binaries.
+
+first.json and repeat.json report the two pairs separately, next to summary.json.
+They describe order only. Provider caches can already be warm or can expire between
+requests, so do not infer a cold cache from a fresh session. Look at the cache_read
+and cache_write totals instead. `bench_outcomes.py "$NEW_OUTPUT" reference candidate`
+reads these runs too.
+
 ## Private suite contract
 
 Create suite.json with a models object mapping claude and/or codex to explicit
@@ -84,8 +99,39 @@ nonzero. Two missing model names are flagged as unreported. Do not draw conclusi
 from incomplete runs or unconfirmed models. Inspect each loss, check permission
 parity, and use held-out tasks before making a default change.
 
+A comparison without incomplete pairs also has a `cost` object for each arm. It charges
+every graded attempt, failures included, to the passes. No passes or missing usage gives
+null per-pass estimates. The weights for input, cache reads, cache writes and output are
+1 / 0.05 / 2 / 5 input equivalents for claude-sonnet-5-6, with writes at the one-hour
+rate, and 250 / 25 / 250 / 1250 credits per million for gpt-6-astra. They are fixed
+assumptions for comparing arms on one model. They do not measure invoices or change
+runtime billing. Other models, and usage that does not add up to the turn's tokens, get
+no weighted estimate. Neither does a comparison where a turn also used another model,
+for a subagent, a helper call or one of Ringo's helpers: `usage_models` in each Claude row
+lists what its tokens came from, and `usage` has the tokens of each of Ringo's turns.
+
 If the driver itself hangs beyond the extra 30 seconds, scheduling stops. Remaining
 pairs count as incomplete. Check for surviving provider processes before restarting.
+
+### Claude opening cache
+
+Rebuild both binaries. Each Claude row records `opening_cache.read` and
+`opening_cache.write` in tokens from the first observed main assistant message
+with usage. These counts are already included in turn usage. Never add them to
+the total. Missing counters produce null. Repeated blocks and helper calls do
+not count as new opening requests.
+
+The Claude summary reports measured and unknown pairs among the graded pairs.
+Both sides must have both counters to contribute. `zero_read` counts openings
+with no reported reuse. `one_sided_reuse` counts pairs with positive reads on
+only one side. For pairs where both read cached tokens,
+`median_write_delta_when_both_reused` reports the median of candidate writes
+minus reference writes in tokens. A positive value means more writes on the
+candidate. The median is null without overlap and omitted without measurements.
+Review those rows before interpreting a cost difference. Even
+positive reads on both sides can cover different amounts of the prompt. No
+pairs are removed from pass rates or overall costs. This observes provider
+behavior without changing the prompt, permissions or cache settings.
 
 ## Compare any two scheduled arms offline
 
@@ -113,4 +159,6 @@ Tool listings alone do not count. Missing or partial traces can undercount.
 `cost` weighs each kind of token by what it costs on the plan, in the units of
 [cost-weighted usage](TOKEN-USAGE.md#cost-weighted-usage-w-and-the-ledger). Read it beside the
 raw tokens, as the two can disagree: a cached token is cheap to read and dear to write. It is
-left out when a model has no known price or a count is missing, and never compared across providers.
+left out when a model has no known price, a count is missing or Claude used a model that no turn
+names, and never compared across providers. Unlike the `cost` in summary.json it prices each of
+Ringo's helpers by its own model.
