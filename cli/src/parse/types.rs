@@ -216,6 +216,11 @@ pub enum Note {
     Call,
     /// One model call's input side: what it read, cached or not; the fixed/carry/growth split.
     CallInput(u64),
+    /// First top-level Claude request. Absent counters stay unknown.
+    ClaudeOpeningCache {
+        read: Option<u64>,
+        write: Option<u64>,
+    },
     /// The agent is editing this file (as the agent reported it, usually an absolute path).
     Touched(String),
     /// The agent read this file (as the agent reported it, usually an absolute path): the working set of the turn.

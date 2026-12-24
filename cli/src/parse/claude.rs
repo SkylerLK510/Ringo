@@ -15,6 +15,7 @@ pub(super) struct ClaudeState {
     pub(super) calls: Vec<(String, String, String, String)>,
     /// Claude's usage per API message so far (message id, usage): each id counts once.
     pub(super) seen: Vec<(String, Tokens)>,
+    opening_observed: bool,
     /// Claude reported a compaction (`/compact`), whose result may carry no text.
     pub(super) compacted: bool,
     /// The session model whose window is reported in the result.
@@ -228,6 +229,13 @@ impl Parser {
                         None => {
                             self.claude.seen.push((id.to_string(), t));
                             if parent.is_none() {
+                                if !self.claude.opening_observed {
+                                    self.claude.opening_observed = true;
+                                    notes.push(Note::ClaudeOpeningCache {
+                                        read: usage.get("cache_read_input_tokens").and_then(Value::as_u64),
+                                        write: usage.get("cache_creation_input_tokens").and_then(Value::as_u64),
+                                    });
+                                }
                                 notes.push(Note::Call);
                                 notes.push(Note::CallInput(t.input + t.cache_read + t.cache_write));
                             }
