@@ -1314,29 +1314,6 @@ fn a_failure_with_a_picture_breaks_the_sequence() {
 }
 
 #[test]
-fn partial_overlap_elides_unchanged_lines_and_reasks_show_full() {
-    let mut p = Place::new("partial-overlap");
-    p.put(
-        "long.txt",
-        &(1..=80).map(|n| format!("words on line {n}\n")).collect::<String>(),
-    );
-    has(&p.call("show long.txt:10-40"), &["words on line 10", "words on line 40"]);
-    let wider = p.call("show long.txt:1-60");
-    has(
-        &wider,
-        &[
-            "words on line 1",
-            "… long.txt:10-40 unchanged (shown earlier)",
-            "words on line 41",
-            "words on line 60",
-        ],
-    );
-    assert!(!wider.contains("words on line 20"), "{wider}");
-    // asking a second time sends the full range
-    has(&p.call("show long.txt:1-60"), &["words on line 20"]);
-}
-
-#[test]
 fn stale_line_swap_falls_back_to_file_match() {
     let mut p = Place::new("stale-swap");
     let body: String = (1..=30).map(|n| format!("item_{n} = {n}\n")).collect();

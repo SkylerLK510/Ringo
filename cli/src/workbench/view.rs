@@ -12,8 +12,8 @@ use std::sync::Arc;
 /// Characters of one source line that are shown.
 const WIDE: usize = 320;
 /// A stretch this long, shown again unchanged within `RECENT` calls, is answered with a pointer to it.
-const REPEAT: usize = 15;
-const RECENT: u64 = 24;
+const REPEAT: usize = 40;
+const RECENT: u64 = 12;
 /// A function longer than `LONG` lines is not printed whole for a hit in it, only `NEAR` lines each way.
 const LONG: usize = 90;
 const NEAR: usize = 14;
@@ -457,72 +457,31 @@ impl Workbench {
         head + &outline(file, &all, left)
     }
 
-    /// Lines of a file under a header, or a pointer to unchanged spans already sent recently.
+    /// Lines of a file under a header, or a pointer to them when they went into this conversation a moment ago.
     fn stretch(&mut self, file: &File, head: String, a: usize, b: usize, room: usize) -> String {
         if !self.measuring && b + 1 >= a + REPEAT {
             let hash = self.state.keep(&file.text);
             let told = (hash.clone(), a, b);
-            let mut overlaps: Vec<(usize, usize, u64)> = self
-                .recent
-                .get(&(file.path.clone(), hash))
-                .into_iter()
-                .flatten()
-                .filter(|(_, _, call)| *call < self.call && call + RECENT >= self.call)
-                .filter_map(|&(x, y, call)| {
-                    let lo = x.max(a);
-                    let hi = y.min(b);
-                    (lo <= hi).then_some((lo, hi, call))
-                })
-                .collect();
-            if !overlaps.is_empty() {
-                overlaps.sort_by_key(|&(lo, hi, _)| (lo, hi));
-                let mut merged: Vec<(usize, usize, u64)> = Vec::new();
-                for (lo, hi, call) in overlaps {
-                    match merged.last_mut() {
-                        Some((_, end, last_call)) if lo <= *end + 1 => {
-                            *end = (*end).max(hi);
-                            *last_call = (*last_call).max(call);
-                        }
-                        _ => merged.push((lo, hi, call)),
-                    }
-                }
-                if let [(lo, hi, call)] = merged.as_slice()
-                    && *lo == a
-                    && *hi == b
-                {
-                    if self.told.insert(told.clone()) {
-                        let ago = self.call - *call;
-                        return format!(
-                            "{} — unchanged since you were shown it {ago} call{} ago; ask again to have it anyway\n",
-                            head.trim_end(),
-                            if ago == 1 { "" } else { "s" }
-                        );
-                    }
-                    self.told.remove(&told);
-                } else if merged.iter().any(|&(lo, hi, _)| hi + 1 >= lo + REPEAT) {
-                    if self.told.insert(told.clone()) {
-                        let mut out = head;
-                        let mut cur = a;
-                        for (lo, hi, _) in merged {
-                            if hi + 1 < lo + REPEAT {
-                                continue;
-                            }
-                            if cur < lo {
-                                let left = room.saturating_sub(out.len());
-                                out.push_str(&self.listing(file, cur, lo - 1, left));
-                            }
-                            out.push_str(&format!("… {}:{lo}-{hi} unchanged (shown earlier)\n", file.path));
-                            cur = hi + 1;
-                        }
-                        if cur <= b {
-                            let left = room.saturating_sub(out.len());
-                            out.push_str(&self.listing(file, cur, b, left));
-                        }
-                        return out;
-                    }
-                    self.told.remove(&told);
-                }
+            let seen = self.recent.get(&(file.path.clone(), hash)).and_then(|shown| {
+                let fresh = shown
+                    .iter()
+                    .filter(|(_, _, call)| *call < self.call && call + RECENT >= self.call);
+                fresh
+                    .filter(|(x, y, _)| *x <= a && b <= *y)
+                    .map(|(_, _, call)| *call)
+                    .max()
+            });
+            if let Some(call) = seen
+                && self.told.insert(told.clone())
+            {
+                let ago = self.call - call;
+                return format!(
+                    "{} — unchanged since you were shown it {ago} call{} ago; ask again to have it anyway\n",
+                    head.trim_end(),
+                    if ago == 1 { "" } else { "s" }
+                );
             }
+            self.told.remove(&told);
         }
         let left = room.saturating_sub(head.len());
         head + &self.listing(file, a, b, left)

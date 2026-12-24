@@ -1083,6 +1083,9 @@ pub struct Session {
     /// `RINGO_NATIVE_TOOLS=strict`: and nothing else for files and commands. Claude is started without its built-in
     /// tools and Codex without its shell and with a sandbox its own edits cannot leave a mark in.
     pub native_strict: bool,
+    /// `RINGO_NATIVE_TOOLS=cli`: zero-MCP mode. Keeps Claude in `--safe-mode`, exposes `ringo` on `PATH` with
+    /// `RINGO_DO_*` env defaults, trims dead `Agent` schema, and adds a short Bash-first optional hint.
+    pub native_cli: bool,
     /// Commands agents left running (`background`), as last looked at, and what is to be said of those that ended.
     background: Vec<Behind>,
     background_at: Option<Instant>,
@@ -1735,7 +1738,7 @@ impl Session {
             .unwrap_or_else(|| home.join(".codex"));
         let configured_mcps = base_prompt::discover_configured_mcps(&home, &codex_home, &repo);
         let verify_gate = verify_gate::VerificationGate::load(&repo);
-        let [native_tools, native_choice, native_strict] =
+        let [native_tools, native_choice, native_strict, native_cli] =
             native_tools(&std::env::var("RINGO_NATIVE_TOOLS").unwrap_or_default());
         Ok(Session {
             repo,
@@ -1833,6 +1836,7 @@ impl Session {
             native_tools,
             native_choice,
             native_strict,
+            native_cli,
             background: Vec::new(),
             background_at: None,
             background_news: Vec::new(),
@@ -6491,13 +6495,14 @@ fn is_on(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
-/// What a value of `RINGO_NATIVE_TOOLS` turns on: `Session::native_tools`, `native_choice` and `native_strict`.
-fn native_tools(value: &str) -> [bool; 3] {
+/// What a value of `RINGO_NATIVE_TOOLS` turns on: `Session::native_tools`, `native_choice`, `native_strict` and `native_cli`.
+fn native_tools(value: &str) -> [bool; 4] {
     match value.trim().to_ascii_lowercase().as_str() {
-        "strict" => [true, false, true],
-        "choice" => [false, true, false],
-        "additive" => [true, false, false],
-        other => [is_on(other), is_on(other), false],
+        "strict" => [true, false, true, false],
+        "choice" => [false, true, false, false],
+        "additive" => [true, false, false, false],
+        "cli" => [false, false, false, true],
+        other => [is_on(other), is_on(other), false, false],
     }
 }
 
@@ -9089,15 +9094,118 @@ sleep 10 & wait $!"#;
         for on in ["1", "true", "YES", " on "] {
             assert_eq!(
                 native_tools(on),
-                [true, true, false],
+                [true, true, false, false],
                 "{on}: the whole tool beside the agents' own"
             );
         }
-        assert_eq!(native_tools("choice"), [false, true, false]);
-        assert_eq!(native_tools("additive"), [true, false, false]);
-        assert_eq!(native_tools("Strict"), [true, false, true]);
+        assert_eq!(native_tools("choice"), [false, true, false, false]);
+        assert_eq!(native_tools("additive"), [true, false, false, false]);
+        assert_eq!(native_tools("Strict"), [true, false, true, false]);
+        assert_eq!(native_tools("cli"), [false, false, false, true]);
+        assert_eq!(native_tools(" CLI "), [false, false, false, true]);
         for off in ["", "0", "off", "no", "strictly"] {
-            assert_eq!(native_tools(off), [false; 3], "{off}");
+            assert_eq!(native_tools(off), [false; 4], "{off}");
+        }
+    }
+
+    #[test]
+    fn cli_mode_uses_safe_mode_sets_ringo_do_env_and_appends_short_hint() {
+        for name in ["claude", "codex"] {
+            let mut s = record_session();
+            (s.native_cli, s.mode) = (true, Mode::Auto);
+            s.asker = s.dir.join("bin/ringo");
+            let agent = Agent::from_name(name).unwrap();
+            let id = s.new_job(Kind::Agent { agent, write: false }, "fix bug").unwrap();
+            let dir = s.dir.join(format!("job-{name}"));
+            fs::create_dir_all(&dir).unwrap();
+            let cwd = s.repo.clone();
+            let prepared = s
+                .prepare_agent_command(agent_command::CommandRequest {
+                    agent,
+                    id,
+                    write: false,
+                    edits: true,
+                    connectors: false,
+                    prompt: "fix bug",
+                    cwd: &cwd,
+                    dir: &dir,
+                    resume: None,
+                    chosen_model: None,
+                    sent: "fix bug".into(),
+                    content: serde_json::json!("fix bug"),
+                    own: None,
+                    own_model: None,
+                    own_tools: None,
+                    ws_ctx: None,
+                    ws_in_prefix: false,
+                    raw_owner_turn: true,
+                })
+                .unwrap();
+            let args: Vec<String> = prepared
+                .cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let envs: HashMap<String, Option<String>> = prepared
+                .cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                envs.get("RINGO_DO_EDIT").and_then(|v| v.as_deref()),
+                Some("1"),
+                "{name}: RINGO_DO_EDIT"
+            );
+            assert_eq!(
+                envs.get("RINGO_DO_REPO").and_then(|v| v.as_deref()),
+                Some(cwd.to_string_lossy().as_ref()),
+                "{name}: RINGO_DO_REPO"
+            );
+            assert!(
+                envs.get("RINGO_DO_STATE").and_then(|v| v.as_deref()).is_some(),
+                "{name}: RINGO_DO_STATE"
+            );
+            let path = envs
+                .get("PATH")
+                .and_then(|v| v.as_deref())
+                .expect("PATH should be set in cli mode");
+            assert!(
+                path.starts_with(s.dir.join("bin").to_string_lossy().as_ref()),
+                "{name}: PATH={path}"
+            );
+            if name == "claude" {
+                assert!(args.iter().any(|a| a == "--safe-mode"), "expected --safe-mode: {args:?}");
+                assert!(
+                    !args.iter().any(|a| a == "--mcp-config"),
+                    "cli mode must not mount MCP: {args:?}"
+                );
+                assert!(
+                    args.iter().any(|a| a == "Agent"),
+                    "cli mode should deny Agent: {args:?}"
+                );
+                let pos = args
+                    .iter()
+                    .position(|a| a == "--append-system-prompt-file")
+                    .expect("expected --append-system-prompt-file");
+                let text = fs::read_to_string(&args[pos + 1]).unwrap();
+                assert!(text.contains("ringo do"), "hint missing: {text}");
+            } else {
+                assert!(
+                    !args.iter().any(|a| a.contains("mcp_servers.ringo_work")),
+                    "cli mode must not mount MCP: {args:?}"
+                );
+                assert!(
+                    args.iter().any(|a| a == "agents.enabled=false"),
+                    "cli mode should disable Codex subagents: {args:?}"
+                );
+                let input = prepared.input.as_deref().unwrap_or_default();
+                assert!(input.contains("ringo do"), "Codex hint missing: {input}");
+            }
         }
     }
 

@@ -48,6 +48,30 @@ const REACH: &str = "What commands reach is the owner's choice: in a sandbox thi
     caches, with full access the whole machine. A reply says what was held back. Name files outside this folder by \
     their full path.";
 
+/// Short (~70-token) Bash-first optional hint appended when `RINGO_NATIVE_TOOLS=cli` is active on edit turns.
+const CLI_TOOLS_HINT: &str = "Shell efficiency: batch related reads, searches, or test runs into one shell call \
+    instead of separate turns. For large files or symbol lookups, `ringo do` is on PATH (optional): \
+    `ringo do 'outline PATH'`, `ringo do 'show PATH#sym'`, `ringo do 'refs sym'`, `ringo do 'edit PATH#sym OLD ==> NEW'` \
+    (chainable with `&&` tests).";
+
+/// Read-only variant of `CLI_TOOLS_HINT` (used for Codex read-only turns; Claude read-only denies Bash).
+const CLI_TOOLS_READ_HINT: &str = "Shell efficiency: batch related reads or searches into one shell call \
+    instead of separate turns. For large files or symbol lookups, `ringo do` is on PATH (optional): \
+    `ringo do 'outline PATH'`, `ringo do 'show PATH#sym'`, `ringo do 'refs sym'`.";
+
+fn prepend_path(cmd: &mut Command, dir: Option<&Path>) {
+    let Some(dir) = dir.filter(|d| !d.as_os_str().is_empty()) else {
+        return;
+    };
+    let mut paths = vec![dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing).filter(|p| p != dir));
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        cmd.env("PATH", joined);
+    }
+}
+
 impl Session {
     /// Whether Ringo's tool has all its steps for this agent, commands and helpers too, under Ringo's own checks: in
     /// strict mode, where it is the only tool, and beside the agent's own ones. Codex keeps its shell there, so where
@@ -90,7 +114,15 @@ impl Session {
         self.jobs[request.id - 1].workbench_offered =
             native_tools.is_some() && matches!(request.agent.spec().adapter, Adapter::Claude | Adapter::Codex);
         let strict = self.native_strict && native_tools.is_some();
-        let whole = native_tools.is_some() && self.has_whole_tool(request.agent.spec().adapter);
+        let adapter = request.agent.spec().adapter;
+        let whole = native_tools.is_some() && self.has_whole_tool(adapter);
+        let cli_tools = self.native_cli
+            && native_tools.is_none()
+            && request.prompt.trim() != "/compact"
+            && request.own_tools.is_none()
+            && matches!(adapter, Adapter::Claude | Adapter::Codex)
+            && (request.edits || adapter == Adapter::Codex);
+        let cli_hint = cli_tools.then_some(if request.edits { CLI_TOOLS_HINT } else { CLI_TOOLS_READ_HINT });
         if whole && self.jobs[request.id - 1].helper.is_none() {
             let state = self.tool_state(request.id, request.agent, request.write);
             let tasks = workbench::helper::folder(&state);
@@ -320,6 +352,10 @@ impl Session {
                     let names = serde_json::json!(command_env(vars, full));
                     cmd.args(["-c", &format!("{server}.env_vars={names}")]);
                 }
+                if cli_tools {
+                    // Drop spawn_agent schema (~7.9 KB) while keeping Codex's native shell.
+                    cmd.args(["-c", "agents.enabled=false"]);
+                }
                 let auto = edits && self.mode.acts();
                 let net = auto && self.web_access;
                 if edits {
@@ -418,11 +454,17 @@ impl Session {
                 };
                 let ws_for_codex = ws_in_prefix.then_some(ws_ctx).flatten();
                 let told = self.codex_told_to_use_ringo().then_some(CODEX_IN_RINGO);
+                let dev_hint = match (told, cli_hint) {
+                    (Some(t), Some(h)) => Some(format!("{t}\n\n{h}")),
+                    (Some(t), None) => Some(t.to_string()),
+                    (None, Some(h)) => Some(h.to_string()),
+                    (None, None) => None,
+                };
                 if let Some(dev) = base_prompt::compose_codex_developer_instructions(
                     rules_for_codex.as_deref(),
                     own.as_deref(),
                     ws_for_codex,
-                    told,
+                    dev_hint.as_deref(),
                 ) {
                     thread["developerInstructions"] = dev.into();
                 }
@@ -558,7 +600,7 @@ impl Session {
                     // Harness-level override: blocks Claude web search & fetch regardless of user Claude settings.
                     deny.extend(["WebSearch", "WebFetch"]);
                 }
-                if whole && !strict {
+                if (whole && !strict) || cli_tools {
                     // Its helpers are turns the owner sees, and other agents too. The two ways to start one took 5.8 KB
                     // of a 26 KB request (Claude Code 2.1.357, measured against a local capture server).
                     deny.push("Agent");
@@ -831,12 +873,14 @@ impl Session {
                 let ws_bytes = ws_in_prefix.then(|| ws_ctx.map(|s| s.trim().as_bytes())).flatten();
                 breakdown.workspace_bytes = ws_bytes.map_or(0, |b| b.len());
                 self.last_base_parts.insert(agent, breakdown);
-                let append = match (rules, &own, doc, ws_bytes) {
-                    (None, None, doc, None) => doc,
-                    (Some(_), None, None, None) => Some(self.rules_path()),
-                    (None, Some(_), None, None) => Some(dir.join("agent.md")),
-                    // the owner's rules, then what makes this agent a specialist, then the project's own file, then active /env
-                    (rules, own, doc, ws_bytes) => {
+                let cli_bytes = cli_hint.map(str::as_bytes);
+                let append = match (rules, &own, doc, ws_bytes, cli_bytes) {
+                    (None, None, doc, None, None) => doc,
+                    (Some(_), None, None, None, None) => Some(self.rules_path()),
+                    (None, Some(_), None, None, None) => Some(dir.join("agent.md")),
+                    // the owner's rules, then what makes this agent a specialist, then the project's own file,
+                    // then active /env, then the optional CLI hint
+                    (rules, own, doc, ws_bytes, cli_bytes) => {
                         let both = dir.join("instructions.md");
                         let joined = doc.as_ref().map(fs::read).transpose().map(|text| {
                             [
@@ -844,6 +888,7 @@ impl Session {
                                 own.as_deref(),
                                 text.as_deref(),
                                 ws_bytes,
+                                cli_bytes,
                             ]
                             .into_iter()
                             .flatten()
@@ -1017,6 +1062,19 @@ impl Session {
         };
         cmd.current_dir(cwd);
         agent_env(&mut cmd);
+        if cli_tools {
+            let state = self.tool_state(id, agent, write);
+            if resume.is_none() {
+                workbench::forget(&state);
+            }
+            prepend_path(&mut cmd, self.asker.parent());
+            cmd.env("RINGO_DO_REPO", cwd).env("RINGO_DO_STATE", &state);
+            if edits {
+                cmd.env("RINGO_DO_EDIT", "1");
+            } else {
+                cmd.env_remove("RINGO_DO_EDIT");
+            }
+        }
         Ok(PreparedCommand {
             cmd,
             style,
