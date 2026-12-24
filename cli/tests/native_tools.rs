@@ -667,11 +667,11 @@ fn the_standard_mode_adds_the_whole_tool_and_keeps_the_agents_own() {
         for (mode, native) in [(Mode::Read, true), (Mode::Ask, true), (Mode::Auto, false)] {
             let args = place.launch(name, mode, native, false, false, true).unwrap();
             let has = |what: &str| args.iter().any(|a| a == what);
+            // without a sandbox of Ringo's, Codex runs commands in its own shell and keeps its own helpers
+            let whole = name == "logging" || cage::available();
             if name == "codex" {
-                assert!(
-                    !has("features.shell_tool=false") && has("agents.enabled=false"),
-                    "{args:?}"
-                );
+                assert!(!has("features.shell_tool=false"), "{args:?}");
+                assert_eq!(has("agents.enabled=false"), whole, "{args:?}");
                 assert!(!has("include_permissions_instructions=false"), "{args:?}");
             } else {
                 assert!(!has("--tools") && !has("--safe-mode"), "{args:?}");
@@ -685,22 +685,28 @@ fn the_standard_mode_adds_the_whole_tool_and_keeps_the_agents_own() {
             }
             let server = server_of(name, &args);
             assert!(server.iter().any(|a| a == "--beside"), "{server:?}");
-            if !cage::available() {
-                continue;
-            }
+            assert_eq!(server.iter().any(|a| a == "--helpers"), whole, "{server:?}");
             let (tool, said) = place.call(&server, "show f\nmore");
             let told = tool["description"].as_str().unwrap();
             // it is in every request beside the agent's own tools: half the size of the full list
-            assert!(told.starts_with("Take this first to read, search"), "{told}");
+            assert!(told.starts_with("Take this first to read"), "{told}");
             assert!(
                 told.len() < 2300 && !told.contains("press [@N]"),
                 "{} {told}",
                 told.len()
             );
             assert_eq!(told.contains("edit TARGET"), mode != Mode::Read, "{told}");
+            // of commands only what is so: a turn that looks has them in a sandbox or not at all
+            let runs = whole && (mode != Mode::Read || cage::available());
+            assert_eq!(told.contains("run COMMAND"), runs, "{told}");
+            assert_eq!(
+                told.contains("What commands reach"),
+                whole && mode != Mode::Read,
+                "{told}"
+            );
             // and the rest is there for the asking
             assert!(
-                said.contains("return x + 1") && said.contains("start COMMAND"),
+                said.contains("return x + 1") && said.contains("\ndiff ") && said.contains("start COMMAND") == runs,
                 "{said}"
             );
         }

@@ -1442,8 +1442,8 @@ impl Session {
     /// turn may: in a turn that edits, change files under `cwd`; commands only for Claude, and only those the owner has
     /// allowed for the session, since the server cannot ask and is outside Codex's sandbox.
     ///
-    /// Beside the agent's own tools (`--beside`) and in strict mode the tool has all its steps, commands too, and the
-    /// calls of a turn that edits are put to Ringo first (`--asked`, `is_judged`). They run in Ringo's own sandbox
+    /// Beside the agent's own tools (`--beside`) and in strict mode the tool has all its steps, commands too (but see
+    /// `has_whole_tool` for Codex without a sandbox), and the calls of a turn that edits are put to Ringo first (`--asked`, `is_judged`). They run in Ringo's own sandbox
     /// (`--sandbox`), except where the owner sees each one (Claude in ask mode) or gave full access. Where Ringo has no sandbox (Windows, a Linux without a
     /// working `bwrap`), Claude's wait for the owner and Codex's run in Codex's own (`--wrap`), as its shell would; on
     /// Windows they wait as well ([`waits`]). The turn is refused where the tool cannot be given, rather than run on
@@ -1478,7 +1478,8 @@ impl Session {
             request.agent.name().into(),
         ];
         let whole = self.has_whole_tool(adapter);
-        let beside = whole && !self.native_strict;
+        // Codex keeps its own tools where the tool has no commands too, so the few words do there as well
+        let beside = self.native_choice && !self.native_strict && matches!(adapter, Adapter::Claude | Adapter::Codex);
         let full = whole && request.edits && self.mode == Mode::Full;
         let codex = self.native_strict && adapter == Adapter::Codex;
         let caged = whole && self.caged(adapter, request.edits);
@@ -1573,7 +1574,7 @@ impl Session {
                 (false, false) => "Name files outside this folder by their full path.",
             });
         }
-        if beside && request.edits {
+        if beside && whole && request.edits {
             note = REACH.into();
         }
         if !note.is_empty() {
