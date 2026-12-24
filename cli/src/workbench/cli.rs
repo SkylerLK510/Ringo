@@ -71,6 +71,7 @@ fn parse(args: &[OsString]) -> Result<Option<Options>, String> {
             "--edit" => o.cfg.write = true,
             "--run" => o.cfg.run = true,
             "--mcp" => o.mcp = true,
+            "--lean" => o.cfg.lean = true,
             "--allow" => {
                 let rule = value()?.to_string_lossy().into_owned();
                 o.cfg.allow_rules.get_or_insert_default().push(rule);
@@ -173,6 +174,7 @@ pub fn run(args: &[OsString]) -> i32 {
                 leave: super::cage::available(),
                 helpers: &[],
                 note: "",
+                lean: false,
             };
             print!("{USAGE}\n{}\n", mcp::describe(all));
             return 0;

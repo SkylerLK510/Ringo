@@ -23,6 +23,7 @@ pub struct Offer<'a> {
     /// What only the one who started the server knows: what its commands may reach, and which of the agent's own tools
     /// are off.
     pub note: &'a str,
+    pub lean: bool,
 }
 
 /// The language, and only the steps this turn has. It is sent with every request, so each line has to earn its place.
@@ -35,14 +36,20 @@ pub fn steps(offer: Offer) -> String {
         helpers,
         ..
     } = offer;
-    let mut out = String::from(
+    let mut out = String::from(if offer.lean {
+        "Local files. Batch known steps. One literal step per line, in order, one reply. No quoting or escaping.\n\
+         show TARGET...  file (outline if long), image, PDF (a.pdf:3-5), folder, path:10-40, path#name or symbol\n\
+         find TEXT [in PATH...] [| show]  literal or /regex/, pipe to show matching functions\n\
+         refs NAME  declaration and uses\n\
+         diff  changes since last commit\n"
+    } else {
         "Work on the files here. Send a whole plan at once, one step per line; steps run in order and share one reply. \
          Text is literal: nothing is quoted or escaped.\n\
          show TARGET...        file (outline if long), picture, PDF (a.pdf:3-5 pages), folder, path:10-40, path#name, or just a function or type name\n\
          find TEXT [in PATH...] [| show]    literal, or /regex/; `| show` prints the functions that match\n\
          refs NAME             where it is declared and everything that uses it\n\
-         diff                  what differs from the last commit\n",
-    );
+         diff                  what differs from the last commit\n"
+    });
     if write {
         out.push_str(
             "edit TARGET OLD ==> NEW    change one place; TARGET narrows it (path, path#name, path:10-40)\n\

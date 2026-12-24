@@ -86,6 +86,7 @@ pub struct Config {
     pub free_rules: Vec<String>,
     /// Told to the model with the steps: what commands may reach here.
     pub note: String,
+    pub lean: bool,
     /// Where to add a line about each call (`uses`), and the agent named in it.
     pub uses: Option<(PathBuf, String)>,
     /// How long a call waits for a command. One that takes longer is killed, or goes on in the background when there
@@ -113,6 +114,7 @@ impl Config {
             leave: self.sandbox && self.asked,
             helpers: if self.keeper.is_some() { &self.helpers } else { &[] },
             note: &self.note,
+            lean: self.lean,
         }
     }
 
@@ -132,6 +134,7 @@ impl Config {
             sandbox: false,
             free_rules: Vec::new(),
             note: String::new(),
+            lean: false,
             uses: None,
             timeout: Duration::from_secs(300),
             keeper: None,
