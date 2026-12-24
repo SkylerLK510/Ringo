@@ -142,13 +142,14 @@ pub fn arguments(root: &Path, private: &Path, access: &Access) -> Vec<String> {
     if sight.rules().is_empty() {
         open_to_write(&mut m, &writable); // there is no home folder, so nothing is closed
     }
+    let temp_dirs = temporary();
     for (i, (path, open)) in sight.rules().iter().enumerate() {
         if i == sight.wide {
             open_to_write(&mut m, &later);
         }
         let seen = visible(&sight.rules()[..i], path);
         match open {
-            true if writable.contains(path) => m.bind("--bind", path),
+            true if writable.contains(path) || temp_dirs.contains(path) => m.bind("--bind", path),
             // the folder worked in may lie in one that is written
             true if path.exists() && (!seen || path == root || m.covers.iter().any(|c| path.starts_with(c))) => {
                 m.bind("--ro-bind", path)
