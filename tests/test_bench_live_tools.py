@@ -47,20 +47,39 @@ class LiveTools(unittest.TestCase):
         self.assertEqual((result["wins"], result["incomplete"]), (1, 1))
         self.assertIn("additive", result)
 
+    def test_summary_without_a_baseline(self):
+        rows = [dict(provider="codex", arm=arm, task="x", repeat=0, model_id="m",
+                     model="m", verified=True, denied=0) for arm in ("additive", "choice")]
+        report = bench.summarize(rows)
+        self.assertEqual(list(report), ["codex/choice-vs-additive"])
+        self.assertEqual(report["codex/choice-vs-additive"]["graded"], 1)
+
+    def test_a_turn_missing_on_either_side_is_incomplete(self):
+        rows = [dict(provider="codex", arm=arm, task="x", repeat=i, model_id="m",
+                     model="m", verified=True, denied=0, timeout=i == 0)
+                for i in range(3) for arm in ("baseline", "choice")]
+        for gone, timeouts in ((0, {"baseline": 0, "choice": 1}), (1, {"baseline": 1, "choice": 0})):
+            result = bench.summarize(rows[:gone] + rows[gone + 1:])["codex/choice"]
+            self.assertEqual((result["planned"], result["graded"], result["incomplete"]), (3, 2, 1))
+            self.assertEqual(result["timeouts"], timeouts)
+
     def test_duplicate_task_rejected(self):
         with self.assertRaisesRegex(ValueError, "duplicate key"):
             json.loads('{"tasks":{"x":"read","x":"write"}}', object_pairs_hook=bench.unique_object)
 
-    def test_old_driver_cannot_masquerade_as_choice(self):
+    def test_unconfirmed_offer_cannot_masquerade_as_choice(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "prompt.txt").touch()
             row = dict(provider="codex", model_id="m", arm="choice")
-            with patch.object(bench, "prepare"), patch.object(bench.subprocess, "run") as run:
-                run.return_value.stdout = b'{"done":true}'
-                with self.assertRaisesRegex(ValueError, "did not confirm"):
-                    bench.turn(root, row, root, root, 1, dict(access="read", files={}))
-                self.assertEqual(run.call_count, 1)
+            # an old driver says nothing; a new one can say that another mode was offered
+            for said in (b'{"done":true}', b'{"done":true,"offered":"additive"}', b'{"done":true,"offered":"baseline"}'):
+                with (self.subTest(said=said), patch.object(bench, "prepare"),
+                      patch.object(bench.subprocess, "run") as run):
+                    run.return_value.stdout = said
+                    with self.assertRaisesRegex(ValueError, "did not confirm"):
+                        bench.turn(root, row, root, root, 1, dict(access="read", files={}))
+                    self.assertEqual(run.call_count, 1)
 
     def test_outer_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:

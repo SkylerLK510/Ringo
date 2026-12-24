@@ -650,19 +650,33 @@ fn choice_guides_both_agents_without_replacing_their_tools() {
             assert!(!args.iter().any(|a| a == "Grep" || a == "Glob"));
             assert!(args.iter().any(|a| a == "Edit"));
             let edit = place.launch(name, Mode::Ask, false, false, false, true).unwrap();
+            assert!(edit.iter().any(|a| a == "mcp__ringo_work__do"), "{edit:?}");
+            // a denied tool is an argument of its own after --disallowed-tools
+            assert!(edit.iter().any(|a| a == "--disallowed-tools"));
             assert!(
                 !edit
                     .iter()
-                    .any(|a| matches!(a.as_str(), "Grep" | "Glob" | "Edit" | "Write"))
+                    .any(|a| matches!(a.as_str(), "Read" | "Bash" | "Grep" | "Glob" | "Edit" | "Write")),
+                "{edit:?}"
             );
             let cfg: Value = serde_json::from_str(after(&args, "--mcp-config")).unwrap();
             strings(&cfg["mcpServers"]["ringo_work"]["args"])
         } else {
-            let raw = args
-                .iter()
-                .find_map(|a| a.strip_prefix("mcp_servers.ringo_work.args="))
-                .unwrap();
-            strings(&serde_json::from_str(raw).unwrap())
+            let given = |args: &[String]| {
+                let raw = args.iter().find_map(|a| a.strip_prefix("mcp_servers.ringo_work.args="));
+                strings(&serde_json::from_str(raw.unwrap()).unwrap())
+            };
+            // a benchmark turn runs in ask mode: Codex keeps every setting it has without the tool, its shell included
+            let edit = place.launch(name, Mode::Ask, false, false, false, true).unwrap();
+            let settings = |args: &[String]| {
+                let own = args.iter().filter(|a| *a != "-c" && !a.contains("ringo_work"));
+                own.cloned().collect::<Vec<_>>()
+            };
+            assert_eq!(settings(&edit), settings(&place.args(name, Mode::Ask, false, false)));
+            let server = given(&edit);
+            assert!(server.iter().any(|a| a == "--edit"), "{server:?}");
+            assert!(after(&server, "--note").contains("Choose per operation"));
+            given(&args)
         };
         let (tool, _) = place.call(&server, "show f");
         let description = tool["description"].as_str().unwrap();

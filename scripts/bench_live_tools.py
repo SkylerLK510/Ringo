@@ -133,19 +133,20 @@ def summarize(rows):
     for provider in sorted({r["provider"] for r in rows}):
         group = [r for r in rows if r["provider"] == provider]
         modes = {r["arm"] for r in group}
-        comparisons = [("baseline", arm) for arm in sorted(modes - {"baseline"})]
+        comparisons = [("baseline", arm) for arm in sorted(modes - {"baseline"})] if "baseline" in modes else []
         if {"choice", "additive"} <= modes:
             comparisons.append(("additive", "choice"))
         for reference, arm in comparisons:
-            baseline = {(r["task"], r["repeat"]): r for r in group if r["arm"] == reference}
-            pairs = [(baseline[r["task"], r["repeat"]], r) for r in group if r["arm"] == arm]
-            valid = [(a, b) for a, b in pairs if all(
+            sides = [{(r["task"], r["repeat"]): r for r in group if r["arm"] == name} for name in (reference, arm)]
+            # A turn missing on either side is an incomplete pair, not an error or a silent omission.
+            pairs = [tuple(side.get(key) for side in sides) for key in sorted(sides[0].keys() | sides[1].keys())]
+            valid = [(a, b) for a, b in pairs if a and b and all(
                 "verified" in r and (not r.get("model") or r["model"] == r["model_id"])
                 for r in (a, b))
                      and a.get("model") == b.get("model")]
             out = dict(planned=len(pairs), graded=len(valid),
                        incomplete=len(pairs) - len(valid),
-                       timeouts={k: sum(bool(p[i].get("timeout")) for p in pairs)
+                       timeouts={k: sum(bool(p[i] and p[i].get("timeout")) for p in pairs)
                                  for i, k in enumerate((reference, arm))},
                        model_unreported=sum(not a.get("model") for a, b in valid),
                        wins=sum(b["verified"] and not a["verified"] for a, b in valid),

@@ -2370,9 +2370,9 @@ impl Session {
             task_validators: HashMap::new(),
             gateway_orchestrator: gateway::orchestrator::enabled(),
             tools_mcp: env_flag("RINGO_TOOLS_MCP"),
-            native_tools: env_flag("RINGO_NATIVE_TOOLS") || native_strict(),
-            native_strict: native_strict(),
-            native_choice: std::env::var("RINGO_NATIVE_TOOLS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("choice")),
+            native_tools: env_flag("RINGO_NATIVE_TOOLS") || native_mode("strict"),
+            native_strict: native_mode("strict"),
+            native_choice: native_mode("choice"),
             background: Vec::new(),
             background_at: None,
             background_news: Vec::new(),
@@ -7242,8 +7242,9 @@ fn env_flag(name: &str) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
-fn native_strict() -> bool {
-    std::env::var("RINGO_NATIVE_TOOLS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("strict"))
+/// Whether `RINGO_NATIVE_TOOLS` names this mode: `strict` or `choice`.
+fn native_mode(name: &str) -> bool {
+    std::env::var("RINGO_NATIVE_TOOLS").is_ok_and(|v| v.trim().eq_ignore_ascii_case(name))
 }
 
 pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
