@@ -35,7 +35,7 @@ class LiveTools(unittest.TestCase):
         suite = dict(tasks=["x", "y"], models={"claude": "a", "codex": "b"})
         arms = list(bench.MODES)
         rows = list(bench.schedule(suite, arms, len(arms), 5))
-        self.assertEqual(len(rows), 64)
+        self.assertEqual(len(rows), len(suite["tasks"]) * len(suite["models"]) * len(arms) * len(arms))
         self.assertEqual(rows, list(bench.schedule(suite, arms, len(arms), 5)))
         for provider in suite["models"]:
             for task in suite["tasks"]:
