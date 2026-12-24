@@ -74,3 +74,15 @@ parity, and use held-out tasks before making a default change.
 
 If the driver itself hangs beyond the extra 30 seconds, scheduling stops. Remaining
 pairs count as incomplete. Check for surviving provider processes before restarting.
+
+### Two choice builds
+
+Use `--candidate choice --build REF --choice-build NEW` to compare two binary
+directories with both tool families available. Each repeat schedules four fresh
+sessions per task and provider. A seed picks the first leader. Adjacent tasks alternate leaders and each task
+switches leader on successive repeats. Each pair is followed by its reverse.
+Use even repeats to balance positions per task. The plan pins both sets of binaries. Inspect first.json and repeat.json
+alongside summary.json and the individual cache_read and cache_write fields.
+First and repeat describe order only. Provider caches can already be warm or can
+expire between requests. Do not infer a cold cache from a fresh session.
+Dry runs print the exact turn budget before any live execution.

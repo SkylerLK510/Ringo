@@ -8,6 +8,24 @@ from scripts import bench_live_tools as bench
 
 
 class LiveTools(unittest.TestCase):
+    def test_choice_trials_reverse_order_and_pair_by_phase(self):
+        suite = dict(tasks=["a", "b"], models={"claude": "m"})
+        rows = list(bench.choice_trials(suite, 2, 7))
+        self.assertEqual(len(rows), 16)
+        self.assertEqual(rows, list(bench.choice_trials(suite, 2, 7)))
+        for i in range(0, len(rows), 4):
+            block = rows[i:i+4]
+            self.assertEqual([r["arm"] for r in block], [r["arm"] for r in reversed(block)])
+            self.assertEqual([r["phase"] for r in block], ["first"]*2 + ["repeat"]*2)
+        self.assertNotEqual(rows[0]["arm"], rows[4]["arm"])
+        self.assertNotEqual(rows[0]["arm"], rows[8]["arm"])
+        for row in rows:
+            row.update(model="m", verified=True, denied=0, cache_read=0, cache_write=5)
+        pair = bench.summarize(rows)["claude/candidate-vs-reference"]
+        self.assertEqual(pair["graded"], 8)
+        self.assertEqual(pair["reference"]["cache_read"], 0)
+        self.assertEqual(pair["candidate"]["cache_write"], 40)
+
     def test_exact_turn_budget_and_rotation(self):
         suite = dict(tasks=["x", "y"], models={"claude": "a", "codex": "b"})
         arms = list(bench.MODES)
