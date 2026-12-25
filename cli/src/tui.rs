@@ -1364,6 +1364,8 @@ struct App {
     started: Instant,
     /// The permission request on screen and when it appeared (answer keys wait ANSWER_GRACE after that).
     asked: Option<((usize, String), Instant)>,
+    /// What the side panel on screen says of the prompt cache, so its countdown moves with nothing else to draw.
+    drawn_cache: Option<String>,
     /// Agent updates found when the shell opened (None until that check reports), and `/update` asked for.
     pending: Option<Vec<crate::updates::Update>>,
     update: bool,
@@ -1781,6 +1783,7 @@ impl App {
             theme,
             started: Instant::now(),
             asked: None,
+            drawn_cache: None,
             pending: None,
             update: false,
             recheck: false,
@@ -6932,6 +6935,32 @@ impl App {
         (state, (self.started.elapsed().as_millis() / MASCOT_MS) as usize % n)
     }
 
+    /// What the side panel says of the prompt cache of the last turn in this folder. It changes once a minute while the
+    /// cache is warm and never once it is cold, so an idle shell does not keep drawing.
+    fn cache_line(&self) -> Option<(String, Style)> {
+        let t = &self.theme;
+        let mut turns = self.s.jobs.iter().rev();
+        let job = turns.find(|j| matches!(j.kind, Kind::Agent { write: false, .. }))?;
+        let Kind::Agent { agent, .. } = job.kind else {
+            return None;
+        };
+        if job.running() {
+            return None;
+        }
+        let cw = self.s.cache_warmth(agent)?;
+        if !cw.warm {
+            return Some(("cache cold".into(), t.dim));
+        }
+        let left = ringo_cli::format_cache_remaining(cw.remaining_s);
+        let style = if cw.remaining_s <= 300 { t.warn } else { t.ok };
+        Some((format!("cache warm · {left}"), style))
+    }
+
+    /// Whether the cache line on screen is out of date. False while no panel shows one.
+    fn cache_line_moved(&self) -> bool {
+        self.drawn_cache.is_some() && self.cache_line().map(|(text, _)| text) != self.drawn_cache
+    }
+
     /// The side panel: the cat, then what is going on, section by section, at most `height` rows of `width`.
     fn panel(&self, width: usize, height: usize) -> Vec<Line<'static>> {
         let t = &self.theme;
@@ -7059,19 +7088,7 @@ impl App {
             {
                 out.push(Line::styled(fit("next turn: compact (adaptive)"), t.ok));
             }
-            if !job.running()
-                && let Kind::Agent { agent, write: false } = job.kind
-                && let Some(cw) = self.s.cache_warmth(agent)
-            {
-                let (label, style) = if cw.warm {
-                    let style = if cw.remaining_s <= 300 { t.warn } else { t.ok };
-                    (
-                        format!("cache warm · {}", ringo_cli::format_cache_remaining(cw.remaining_s)),
-                        style,
-                    )
-                } else {
-                    (format!("cache cold · {}m idle", cw.idle_s / 60), t.dim)
-                };
+            if let Some((label, style)) = self.cache_line() {
                 out.push(Line::styled(fit(&label), style));
             }
             if let Kind::Agent { agent, .. } = job.kind
@@ -7261,6 +7278,7 @@ impl App {
             head,
         );
         self.drawn_look = self.look();
+        self.drawn_cache = self.cache_line().filter(|_| live.panel).map(|(text, _)| text);
         // the conversation, and the side panel beside it behind a bar
         let (view, split) = if live.panel {
             let [view, bar, side] =
@@ -8461,6 +8479,9 @@ pub fn run(start: Start) -> ExitCode {
         }
         if app.look() != app.drawn_look {
             dirty = true; // the cat's next frame, or its next state
+        }
+        if app.s.running() == 0 && app.cache_line_moved() {
+            dirty = true; // seen at the idle wake, at most IDLE_POLL_MAX late: it needs no wake of its own
         }
         if app.s.running() > 0 && tick.elapsed() >= Duration::from_millis(SPIN_MS as u64) {
             dirty = true; // the spinner and the running clocks
@@ -13181,6 +13202,53 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
             Some(pad.len() + 2),
             "at the fence's start, never inside it"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_cache_countdown_is_drawn_again_when_its_minute_passes_and_only_while_it_shows() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ringo-tui-cache-line-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (repo, state) = (dir.join("repo"), dir.join("state"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let claude = dir.join("claude");
+        std::fs::write(
+            &claude,
+            "#!/bin/sh\nhead -n 1 > /dev/null\n\
+             echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-1\",\"apiKeySource\":\"none\"}'\n\
+             echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"hi\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut a = App::new(
+            Session::with_state(&repo, &state).unwrap(),
+            vec![Agent::from_name("claude").unwrap()],
+            "repo".into(),
+            Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
+            Vec::new(),
+        );
+        a.s.programs.insert(a.main, claude);
+        assert_eq!(a.talk(a.main, "hello".into(), "hello".into()), Ok(None));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while a.s.running() > 0 {
+            assert!(Instant::now() < deadline, "the turn did not finish");
+            assert!(a.cache_line().is_none(), "nothing is said while the turn runs");
+            a.s.pump();
+            a.feed();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let rows = screen(&mut a, 120, 40);
+        assert!(rows.iter().any(|r| r.contains("cache warm · ")), "{rows:#?}");
+        assert!(!a.cache_line_moved(), "what was just drawn is up to date");
+        a.drawn_cache = Some("cache warm · 999m left".into()); // as drawn some minutes ago
+        assert!(a.cache_line_moved());
+        // too narrow for the side panel: nothing on screen to bring up to date
+        let rows = screen(&mut a, 60, 40);
+        assert!(!rows.iter().any(|r| r.contains("cache warm · ")), "{rows:#?}");
+        assert!(a.drawn_cache.is_none() && !a.cache_line_moved());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
