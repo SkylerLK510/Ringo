@@ -67,8 +67,9 @@ held as integers over a divisor so both runtimes add exactly the same numbers.
   inside `output`.
 - A `review`, `design`, `work` review, or `evaluate` arm on Claude whose plan has one pass, as the default plans do,
   sends its material without writing it to the cache (`DISABLE_PROMPT_CACHING=1`), because nothing reads it again. Its
-  tokens then count as `input` at 1, not as `cache_write` at 2. Plans of several passes still use the cache. Set the
-  variable yourself to decide.
+  tokens then count as `input` at 1, not as `cache_write` at 2. A pass asked a second time costs no more this way either
+  (1 + 1, against a write at 2 and a read). Plans of several passes still use the cache. Set the variable yourself to
+  decide: `0` keeps the cache on.
 - The model is matched exactly. For Codex, in a pipeline it is the one Ringo asked for (`--model`,
   `codex-chatgpt@MODEL`); a call on the CLI default names none. A shell row's model is the one the agent itself reports,
   when it reports one (Codex and Claude both do).
