@@ -315,7 +315,9 @@ impl Session {
                 state_ledger.active_constraints().len(),
                 state_ledger.superseded_constraints().len(),
             );
-            let _ = state_ledger.record_user_turn(id as u32, &words);
+            if let Err(e) = state_ledger.record_user_turn(id as u32, &words) {
+                notes.push(format!("a rule in this line may not be kept for later turns: {e}"));
+            }
             let after = (
                 state_ledger.active_constraints().len(),
                 state_ledger.superseded_constraints().len(),

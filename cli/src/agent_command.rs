@@ -926,6 +926,22 @@ impl Session {
                     }
                     let mut settings = serde_json::json!({"permissions": {"ask": ask},
                                                           "attribution": {"commit": "", "pr": ""}});
+                    // The only turns whose hooks run: every other one is in safe mode or has `disableAllHooks`.
+                    if !lean_asks
+                        && (spec.skills || connectors)
+                        && self.context_mode != context_policy::Mode::Off
+                        && let Err(e) = compaction_hooks::add_claude_hooks(
+                            &mut settings,
+                            &self.asker,
+                            &self.dir,
+                            &self.jobs[id - 1].dir,
+                            &self.repo,
+                            self.epoch_brief_enabled(spec.adapter),
+                            self.post_tool_fold,
+                        )
+                    {
+                        self.jobs[id - 1].push_log(format!("long output is not folded: {e}"));
+                    }
                     if lean_asks {
                         settings["disableAllHooks"] = true.into();
                         settings["enabledPlugins"] = self.no_plugins(cwd);
@@ -933,20 +949,6 @@ impl Session {
                         // Without a terminal Claude Code starts the servers of a project's .mcp.json and asks nobody. Those
                         // start only with the owner's yes (`/mcp on`), and Ringo gives them to the turn itself.
                         settings["disabledMcpjsonServers"] = mcp_list::suggested_names(cwd).into();
-                        // The only turns whose hooks run: every other one is in safe mode or has `disableAllHooks`.
-                        if self.context_mode != context_policy::Mode::Off
-                            && let Err(e) = compaction_hooks::add_claude_hooks(
-                                &mut settings,
-                                &self.asker,
-                                &self.dir,
-                                &self.jobs[id - 1].dir,
-                                &self.repo,
-                                self.epoch_brief_enabled(spec.adapter),
-                                self.post_tool_fold,
-                            )
-                        {
-                            self.jobs[id - 1].push_log(format!("long output is not folded: {e}"));
-                        }
                     }
                     cmd.arg("--settings").arg(settings.to_string());
                 } else if lean_asks {
