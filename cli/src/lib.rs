@@ -617,6 +617,10 @@ pub struct Job {
     call_inputs: Vec<u64>,
     /// Reported cache reads and writes on the first Claude call, if both counts were available.
     pub claude_opening_cache: Option<(u64, u64)>,
+    /// Idle gap (seconds) observed when this resumed turn started, for empirical cache-TTL learning.
+    opening_idle_s: Option<u64>,
+    /// Prior context fill (tokens) when this resumed turn started, for empirical cache-TTL learning.
+    opening_prior_fills: u64,
     /// The agent CLI's version, as it told it (Codex's initialize answer, Claude's system/init): the usage row's `cli_version`.
     cli_version: Option<String>,
     /// The wall-clock time the job started: `started` is monotonic and does not run while the computer sleeps, so
@@ -963,6 +967,9 @@ pub struct Session {
     reached_before: HashSet<Agent>,
     /// How full each agent's conversation is, in tokens, as its latest call read it (see `handoff`).
     context: HashMap<Agent, u64>,
+    /// Empirically learned prompt-cache TTL (seconds) per agent from observed resumed-turn hits/misses,
+    /// overriding the static default TTL when present and persisted in `resume.json`.
+    observed_cache_ttl: HashMap<Agent, u64>,
     /// Each agent's model window, as its CLI last reported it (`Note::Window`); kept across `/clear`, as it is the
     /// model's, not the conversation's.
     windows: HashMap<Agent, u64>,
@@ -1940,6 +1947,7 @@ impl Session {
             name: String::new(),
             reached_before: HashSet::new(),
             context: HashMap::new(),
+            observed_cache_ttl: HashMap::new(),
             windows: HashMap::new(),
             heard: HashMap::new(),
             handoff_at: HANDOFF_AT,
@@ -2439,6 +2447,19 @@ impl Session {
                 self.reasoning_so_far.insert((agent, thread), n);
             }
         }
+        // Empirically learned prompt-cache TTL per agent from earlier resumed turns.
+        let observed_ttls: Vec<(String, u64)> = kept
+            .get_mut("observed_cache_ttl")
+            .map(serde_json::Value::take)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        for (name, ttl) in observed_ttls {
+            if ttl >= context_policy::OBSERVED_TTL_MIN_IDLE_S
+                && let Some(agent) = Agent::from_name(&name)
+            {
+                self.observed_cache_ttl.insert(agent, ttl);
+            }
+        }
         // A conversation the provider compacted before the shell ended still owes the complete owner task state: the
         // pending refresh goes on with it (same thread, same usage), and every acknowledgement cursor of that agent on
         // it is removed again, so a cursor that survived (a failed removal, or one written back) is never resumed at
@@ -2729,10 +2750,17 @@ impl Session {
             .map(|(&agent, &w)| (agent.name(), w))
             .collect();
         windows.sort();
+        let mut observed_cache_ttl: Vec<(&str, u64)> = self
+            .observed_cache_ttl
+            .iter()
+            .map(|(&agent, &ttl)| (agent.name(), ttl))
+            .collect();
+        observed_cache_ttl.sort();
         let copies = self.kept_copies();
         let kept = serde_json::json!({"threads": self.threads(), "told": self.carry(), "records": self.carry_record(),
                                       "separate": self.separate, "reached": reached, "usage": usage,
                                       "reasoning": reasoning, "refresh": refresh,
+                                      "observed_cache_ttl": observed_cache_ttl,
                                       "windows": windows, "conversation": conversation, "folder": self.repo,
                                       "about": about, "name": self.name, "saved": saved, "task": self.selected_task, "trace": self.trace,
                                       "copies": copies});
@@ -2898,7 +2926,7 @@ impl Session {
             .collect();
         let last = mine.last();
         let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-        let ttl_s = agent.spec().adapter.protocol().cache_ttl_s();
+        let ttl_s = self.effective_cache_ttl_s(agent);
         let cold = idle_s.is_some_and(|i| i > ttl_s);
         let price = self.price_of(agent);
         // Estimate lean handoff record size without running git diff; bounded conservatively at 1.5k tokens if unknown.
@@ -2930,6 +2958,15 @@ impl Session {
             self.context_window(agent).unwrap_or(0),
             self.edit_tx_guard && last.is_some_and(|j| !j.touched.is_empty() && !j.ran),
         ))
+    }
+
+    /// Effective prompt-cache TTL for `agent` in seconds: uses empirically learned TTL from
+    /// resumed-turn cache telemetry when available, otherwise falls back to the adapter's default.
+    pub(crate) fn effective_cache_ttl_s(&self, agent: Agent) -> u64 {
+        self.observed_cache_ttl
+            .get(&agent)
+            .copied()
+            .unwrap_or_else(|| agent.spec().adapter.protocol().cache_ttl_s())
     }
 
     /// Whether Claude and Codex read turns get the session-scoped `ringo context-server` MCP tools. Opt-in with
@@ -2966,10 +3003,16 @@ impl Session {
                 .collect();
             let last = mine.last();
             let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-            let ttl_s = agent.spec().adapter.protocol().cache_ttl_s();
+            let ttl_s = self.effective_cache_ttl_s(agent);
+            let measured = if self.observed_cache_ttl.contains_key(&agent) {
+                format!(", ttl {}m measured", ttl_s / 60)
+            } else {
+                String::new()
+            };
             let warmth = match idle_s {
-                Some(i) if i > ttl_s => format!("cold ({}m idle)", i / 60),
-                Some(i) => format!("warm ({}m idle)", i / 60),
+                Some(i) if i > ttl_s => format!("cold ({}m idle{measured})", i / 60),
+                Some(i) => format!("warm ({}m idle{measured})", i / 60),
+                None if !measured.is_empty() => format!("— (ttl {}m measured)", ttl_s / 60),
                 None => "—".into(),
             };
             let base_parts = self.last_base_parts.get(&agent);
@@ -3196,6 +3239,7 @@ impl Session {
         self.reasoning_so_far.clear();
         self.usage_synced.clear();
         self.context.clear();
+        self.observed_cache_ttl.clear();
         self.heard.clear();
         self.told.clear();
         self.before.clear();
@@ -3473,6 +3517,8 @@ impl Session {
             started_fresh: false,
             call_inputs: Vec::new(),
             claude_opening_cache: None,
+            opening_idle_s: None,
+            opening_prior_fills: 0,
             record_bytes: None,
             archive: None,
             wall_start: SystemTime::now(),
@@ -4850,6 +4896,58 @@ impl Session {
             cache_write: job.tokens.cache_write + job.live.cache_write,
             output: job.tokens.output + job.live.output,
         };
+        // Learn empirical provider prompt-cache TTL from resumed-turn opening cache telemetry.
+        let ttl_update = if status == Status::Done
+            && !job.started_fresh
+            && let Kind::Agent { agent, write: false } = job.kind
+            && let Some(idle_s) = job.opening_idle_s
+        {
+            let (cache_read, uncached_input) = job
+                .claude_opening_cache
+                .unwrap_or((used.cache_read, used.input.saturating_add(used.cache_write)));
+            let default_ttl = agent.spec().adapter.protocol().cache_ttl_s();
+            let prior_obs = self.observed_cache_ttl.get(&agent).copied();
+            context_policy::update_observed_ttl(
+                default_ttl,
+                prior_obs,
+                idle_s,
+                cache_read,
+                uncached_input,
+                job.opening_prior_fills,
+            )
+            .map(|new_ttl| (agent, new_ttl, idle_s))
+        } else {
+            None
+        };
+        // Capture distinct failed steps / turn failure as witness-linked dead ends in StateLedger so
+        // future fresh handoffs never repeat the same failed command or approach.
+        let dead_ends: Vec<String> = if matches!(job.kind, Kind::Agent { write: false, .. }) {
+            let mut seen = BTreeSet::new();
+            let mut claims: Vec<String> = job
+                .steps
+                .iter()
+                .filter(|s| parse::StepMeta::from_display(s).is_failed())
+                .filter(|s| seen.insert(s.as_str()))
+                .take(3)
+                .map(|s| parse::short(s, 160))
+                .collect();
+            if let Status::Failed(why) = &status
+                && !why.trim().is_empty()
+            {
+                claims.push(format!("turn failed: {}", parse::short(why.trim(), 140)));
+            }
+            claims
+        } else {
+            Vec::new()
+        };
+        if let Some((agent, new_ttl, idle_s)) = ttl_update {
+            job.push_log(format!(
+                "ctx {}: updated measured cache TTL to {}s (after {}s idle)",
+                agent.name(),
+                new_ttl,
+                idle_s
+            ));
+        }
         // A job that finished without reporting a count used tokens nobody counted: recorded as unknown, not left
         // out. A reported zero delta is retained; a pipeline that made no call leaves no line.
         let called = match job.kind {
@@ -5083,6 +5181,16 @@ impl Session {
                     job.retry_fresh = true;
                 }
                 self.start_over(agent);
+            }
+        }
+        if let Some((agent, new_ttl, _)) = ttl_update {
+            self.observed_cache_ttl.insert(agent, new_ttl);
+        }
+        if !dead_ends.is_empty() {
+            let mut ledger = crate::state_ledger::StateLedger::load(&self.dir);
+            let witness = format!("turn:#{id}");
+            for claim in &dead_ends {
+                let _ = ledger.record_refuted(id as u32, claim, &witness);
             }
         }
         let job = &mut self.jobs[id - 1];
@@ -12511,5 +12619,155 @@ mod search_tests {
         assert!(found[0].matched.contains("parser"));
         assert_eq!(clean_shown(&found[0].name), "alpha]9;x");
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod compaction_capabilities_tests {
+    use super::*;
+
+    fn temp_repo(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ringo-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn observed_cache_ttl_learns_from_early_eviction_and_persists_across_restart() {
+        let dir = temp_repo("observed-ttl");
+        let codex = Agent::from_name("codex").unwrap();
+        let mut s = Session::new(&dir).unwrap();
+        s.threads.insert(codex, "t-codex".into());
+        s.context.insert(codex, 60_000);
+        let id = s
+            .add_job(
+                Kind::Agent {
+                    agent: codex,
+                    write: false,
+                },
+                "follow up",
+            )
+            .unwrap();
+        {
+            let job = &mut s.jobs[id - 1];
+            job.opening_idle_s = Some(900);
+            job.opening_prior_fills = 60_000;
+            job.tokens = Tokens {
+                input: 58_000,
+                cache_read: 2_000,
+                cache_write: 0,
+                output: 500,
+            };
+        }
+        s.end_with(id, Status::Done, "ok".into());
+        assert_eq!(s.effective_cache_ttl_s(codex), 870);
+        assert!(s.context_report(&[codex]).contains("measured"));
+
+        let kept_path = s.keep(None).unwrap();
+        let mut s2 = Session::new(&dir).unwrap();
+        assert!(s2.go_on(&kept_path).is_some());
+        assert_eq!(s2.effective_cache_ttl_s(codex), 870);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn end_with_records_failed_steps_as_dead_ends_and_renders_compact_pins() {
+        let dir = temp_repo("dead-ends");
+        let claude = Agent::from_name("claude").unwrap();
+        let mut s = Session::new(&dir).unwrap();
+        let id = s
+            .add_job(
+                Kind::Agent {
+                    agent: claude,
+                    write: false,
+                },
+                "try redis pooling",
+            )
+            .unwrap();
+        s.jobs[id - 1]
+            .steps
+            .push(format!("{}$ cargo test --features redis-pool · exit 101", parse::FAILED));
+        s.end_with(id, Status::Done, "failed to compile".into());
+
+        let ledger = crate::state_ledger::StateLedger::load(&s.dir);
+        assert_eq!(ledger.refuted_hypotheses().len(), 1);
+        assert_eq!(ledger.refuted_hypotheses()[0].witness_ref, format!("turn:#{id}"));
+        let pins = ledger.render_compact_pins(600);
+        assert!(pins.contains("<ringo_pins "), "{pins}");
+        assert!(pins.contains("redis-pool"), "{pins}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn omitted_turns_include_exact_archive_line_ranges() {
+        let dir = temp_repo("archive-index");
+        let claude = Agent::from_name("claude").unwrap();
+        let mut s = Session::new(&dir).unwrap();
+        for n in 1..=6 {
+            let id = s
+                .add_job(
+                    Kind::Agent {
+                        agent: claude,
+                        write: false,
+                    },
+                    &format!("task step {n}: investigate module_{n}"),
+                )
+                .unwrap();
+            fs::write(
+                s.jobs[id - 1].dir.join("reply.md"),
+                format!("Detailed findings for step {n}: {}", "x".repeat(1200)),
+            )
+            .unwrap();
+            s.jobs[id - 1].status = if n == 2 {
+                Status::Failed("exit 1".into())
+            } else {
+                Status::Done
+            };
+        }
+        let turns: Vec<&Job> = s.jobs.iter().collect();
+        let (inline, archive, complete) = s.record_within(&turns, 0, 4_000);
+        assert!(!complete, "expected older turns to be omitted");
+        assert!(
+            inline.contains("<archive_index "),
+            "expected <archive_index> in inline record:
+{inline}"
+        );
+        assert!(
+            inline.contains("#2 claude L") && inline.contains("[failed]"),
+            "expected failed turn #2 with line range in archive index:
+{inline}"
+        );
+        // Verify line number in <archive_index> actually points to `#2 ·` in `record.md`.
+        let archive_lines: Vec<&str> = archive.lines().collect();
+        let marker = inline
+            .lines()
+            .find(|l| l.starts_with("- #2 claude L"))
+            .expect("missing #2 archive index line");
+        let start: usize = marker
+            .split(" L")
+            .nth(1)
+            .unwrap()
+            .split("-L")
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            archive_lines[start - 1].starts_with("#2 ·"),
+            "line {start} in archive was: {:?}",
+            archive_lines[start - 1]
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -244,6 +244,41 @@ pub const CLAUDE_TTL_S: u64 = 3600;
 pub const CODEX_TTL_S: u64 = 1800;
 /// Assumed KV-cache lifetime of a local Ollama/llama.cpp slot, in seconds (default 5 min keep-alive).
 pub const LOCAL_TTL_S: u64 = 300;
+/// Minimum prior context fill (tokens) before a resumed turn's cache hit/miss telemetry updates observed TTL.
+pub const OBSERVED_TTL_MIN_FILLS: u64 = 8_000;
+/// Minimum idle gap (seconds) before a resumed turn's cache telemetry updates observed TTL.
+pub const OBSERVED_TTL_MIN_IDLE_S: u64 = 60;
+
+/// Learns an empirical prompt-cache TTL from observed resumed-turn cache hits/misses.
+/// - Early eviction (cache miss: `cache_read * 4 < prior_fills` and `uncached_input * 2 >= prior_fills`)
+///   while `idle_s < current_effective_ttl`: tightens observed TTL to `idle_s.saturating_sub(30).max(60)`.
+/// - Confirmed warm hit (`cache_read * 2 >= prior_fills`) past `current_effective_ttl`:
+///   relaxes observed TTL upward to `idle_s.min(default_ttl.saturating_mul(2))`.
+/// Returns `Some(new_ttl)` when the estimate changed, or `None` when unchanged.
+pub fn update_observed_ttl(
+    default_ttl: u64,
+    observed_ttl: Option<u64>,
+    idle_s: u64,
+    cache_read: u64,
+    uncached_input: u64,
+    prior_fills: u64,
+) -> Option<u64> {
+    if prior_fills < OBSERVED_TTL_MIN_FILLS || idle_s < OBSERVED_TTL_MIN_IDLE_S || default_ttl == 0 {
+        return None;
+    }
+    let current = observed_ttl.unwrap_or(default_ttl);
+    let missed = cache_read.saturating_mul(4) < prior_fills && uncached_input.saturating_mul(2) >= prior_fills;
+    if missed && idle_s < current {
+        let tightened = idle_s.saturating_sub(30).max(OBSERVED_TTL_MIN_IDLE_S);
+        return (tightened < current).then_some(tightened);
+    }
+    let hit = cache_read.saturating_mul(2) >= prior_fills;
+    if hit && idle_s > current {
+        let relaxed = idle_s.min(default_ttl.saturating_mul(2));
+        return (relaxed > current).then_some(relaxed);
+    }
+    None
+}
 /// Safety ceiling (85% of context window) above which even an open edit-without-test transaction
 /// yields to compaction to avoid hard context overflow.
 pub const EDIT_TX_SAFETY_PERCENT: u64 = 85;
@@ -1108,5 +1143,31 @@ mod tests {
         // With Opus 5.5's one-hour cache write at twice the input price, reading back a quarter of the carried
         // context costs more than five cached reads of all of it: warm, only the handoff threshold starts Claude fresh.
         assert_eq!(warm_record_room(900_000, 9_700, Price::CLAUDE), 0);
+    }
+
+    #[test]
+    fn observed_ttl_tightens_on_early_eviction_and_relaxes_on_warm_hit() {
+        // Early cache miss at 900s when default Codex TTL is 1800s -> tightens to 870s.
+        assert_eq!(
+            update_observed_ttl(CODEX_TTL_S, None, 900, 1_000, 45_000, 50_000),
+            Some(870)
+        );
+        // Floor at 60s even on a very early miss at 75s.
+        assert_eq!(
+            update_observed_ttl(CODEX_TTL_S, Some(870), 75, 0, 50_000, 50_000),
+            Some(60)
+        );
+        // Strong warm hit past tightened TTL relaxes upward (capped at 2 * default).
+        assert_eq!(
+            update_observed_ttl(CODEX_TTL_S, Some(870), 1_500, 42_000, 2_000, 50_000),
+            Some(1_500)
+        );
+        assert_eq!(
+            update_observed_ttl(CODEX_TTL_S, None, 5_000, 45_000, 1_000, 50_000),
+            Some(CODEX_TTL_S * 2)
+        );
+        // Small prior fills or tiny idle gaps are ignored.
+        assert_eq!(update_observed_ttl(CODEX_TTL_S, None, 900, 0, 5_000, 5_000), None);
+        assert_eq!(update_observed_ttl(CODEX_TTL_S, None, 30, 0, 50_000, 50_000), None);
     }
 }

@@ -477,7 +477,7 @@ impl Session {
                 .collect();
             let last = mine.last();
             let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-            let ttl_s = agent.spec().adapter.protocol().cache_ttl_s();
+            let ttl_s = self.effective_cache_ttl_s(agent);
             let open_edit_tx = self.edit_tx_guard && last.is_some_and(|j| !j.touched.is_empty() && !j.ran);
             let price = self.price_of(agent);
             let mut signals = context_policy::Signals {
@@ -651,6 +651,19 @@ impl Session {
                         &receipt.brief_sha256[..12.min(receipt.brief_sha256.len())]
                     ));
                 }
+            } else if candidate.fresh {
+                // Even when the full `<ringo_epoch_brief>` is off, pin active constraints and witness-linked
+                // dead ends / failed attempts in a compact bounded block so fresh handoffs never repeat them.
+                let pins = state_ledger.render_compact_pins(600);
+                if !pins.is_empty() {
+                    candidate.text = format!("{pins}\n\n{}", candidate.text);
+                    notes.push(format!(
+                        "ctx {}: pinned {} active constraint(s) and {} dead-end(s) into fresh handoff",
+                        agent.name(),
+                        state_ledger.active_constraints().len(),
+                        state_ledger.refuted_hypotheses().len()
+                    ));
+                }
             }
             match fs::write(&file, &candidate.whole) {
                 Ok(()) => {
@@ -678,6 +691,10 @@ impl Session {
         }
         if write_ok && picked.as_ref().is_some_and(|p| p.needs_archive) {
             self.jobs[id - 1].archive = Some(file.clone());
+        }
+        if resume.is_some() && !picked.as_ref().is_some_and(|p| p.fresh) {
+            self.jobs[id - 1].opening_idle_s = signals_seen.as_ref().and_then(|s| s.idle_s);
+            self.jobs[id - 1].opening_prior_fills = fills;
         }
         // Observed before anything of this turn is sent. A new conversation had nothing to resume, so there was no
         // decision to observe.
@@ -1314,6 +1331,17 @@ impl Session {
             }
             part
         };
+        let mut whole: Vec<String> = turns.iter().map(|j| render(j, true, true)).collect();
+        let whole_line_ranges: Vec<(usize, usize)> = {
+            let mut ranges = Vec::with_capacity(whole.len());
+            let mut line = 1usize;
+            for text in &whole {
+                let count = text.trim_end().lines().count().max(1);
+                ranges.push((line, line + count.saturating_sub(1)));
+                line += text.matches('\n').count() + 1;
+            }
+            ranges
+        };
         let is_whole = |i: usize, j: &Job| i + 1 == turns.len() || j.talk || asker(j).is_some();
         // Fill the inline record newest first within `limit`. With `pinned` the first turn is not a candidate (its
         // owner words are pinned by the caller), so the omission notice names #2 to #k and is followed by the owner's
@@ -1355,8 +1383,15 @@ impl Session {
                     }
                     let index_budget = spare.saturating_sub(charged).min(limit / 5).min(4_000);
                     let cov_index = self.trace.render_coverage_index(&omitted_ids, index_budget);
+                    let archive_budget = index_budget.saturating_sub(cov_index.len()).min(800);
+                    let archive_index = render_archive_line_index(
+                        &turns[first_idx..=i],
+                        &whole_line_ranges[first_idx..=i],
+                        archive_budget,
+                    );
                     omitted.push_str(&excerpts);
                     omitted.push_str(&cov_index);
+                    omitted.push_str(&archive_index);
                     kept.push(omitted);
                     kept_turn.push(None);
                     left_out = true;
@@ -1430,7 +1465,6 @@ impl Session {
             kept.push(line);
             kept_turn.push(None);
         }
-        let mut whole: Vec<String> = turns.iter().map(|j| render(j, true, true)).collect();
         let mut diff_cut = false;
         let mut change = None;
         // The change the turns made: from before the first to after the one that ended last (agents work side by
@@ -1543,6 +1577,49 @@ impl Session {
 
 /// Records at every turn of a recorded conversation, for `recordrun` (scripts/record_replay.py): `{"turns": [...],
 /// "budgets": [...], "arms": [...], "features": bool}` in, one line per record out. No agent runs.
+/// Renders a compact, bounded `<archive_index>` mapping omitted turns to their exact 1-based
+/// line ranges in `record.md`, so a fresh agent can read only the relevant slice in one tool call.
+fn render_archive_line_index(omitted: &[&Job], ranges: &[(usize, usize)], budget_bytes: usize) -> String {
+    if omitted.is_empty() || omitted.len() != ranges.len() || budget_bytes < 96 {
+        return String::new();
+    }
+    let header = "<archive_index note=\"exact line ranges in record.md\">\n";
+    let footer = "</archive_index>\n";
+    let mut out = String::from(header);
+    let mut used = header.len() + footer.len();
+    let mut shown = 0usize;
+    for (j, &(start, end)) in omitted.iter().zip(ranges) {
+        let status = match &j.status {
+            Status::Failed(_) => " [failed]",
+            Status::Cancelled => " [stopped]",
+            _ => "",
+        };
+        let who = match j.kind {
+            Kind::Agent { agent, .. } => agent.name(),
+            Kind::Ringo { .. } => "ringo",
+        };
+        let files = if !j.changed.is_empty() {
+            format!(" ({} changed)", j.changed.len())
+        } else if !j.read.is_empty() {
+            format!(" ({} read)", j.read.len())
+        } else {
+            String::new()
+        };
+        let line = format!("- #{} {who} L{}-L{}{status}{files}\n", j.id, start, end);
+        if used + line.len() > budget_bytes {
+            break;
+        }
+        out.push_str(&line);
+        used += line.len();
+        shown += 1;
+    }
+    if shown == 0 {
+        return String::new();
+    }
+    out.push_str(footer);
+    out
+}
+
 #[cfg(feature = "turnrun")]
 pub fn replay_records(job: &serde_json::Value, out: &mut dyn std::io::Write) -> Result<(), String> {
     use serde_json::{Value, json};
