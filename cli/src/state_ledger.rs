@@ -1,7 +1,8 @@
 //! Session-level Proof-Carrying State Ledger (PCSL), deterministic Epoch Brief renderer,
 //! and Epistemic Completeness Check (ECC) with signed SHA-256 receipts.
 //!
-//! Invariants enforced deterministically (zero LLM calls):
+//! Invariants enforced deterministically (zero LLM calls; the one thing a model adds, `slm_delta`'s quotes of an
+//! agent's reply, is listed as unchecked and touches nothing below):
 //! - **G1 / G2 (Trust Boundary & Monotonic Supersession):** Only the owner's own messages, recorded by the shell
 //!   (`Session::handoff`; not a question one agent relays to another, not the local worker's prompt), may add
 //!   or supersede constraints (`REQUIRE`, `FORBID`, `PROCESS`). Assistant or tool outputs can never
@@ -114,6 +115,11 @@ pub enum LedgerEvent {
         witness_ref: String,
         turn: u32,
     },
+    /// A word-for-word quote of an agent's reply. Nobody checked it.
+    AddAgentStatement {
+        quote: String,
+        turn: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,14 +161,19 @@ pub struct StateLedger {
     interface_contracts: Vec<(String, String, u32)>,
     concurrent_digests: Vec<(String, u32)>,
     rollout_distillates: Vec<(String, String, u32)>,
+    agent_statements: Vec<(String, u32)>,
 }
+
+/// How many agent statements a brief carries, the newest.
+const BRIEF_STATEMENTS: usize = 20;
 
 impl StateLedger {
     pub fn load(session_dir: &Path) -> Self {
         let path = session_dir.join("state_ledger.jsonl");
         let receipts_path = session_dir.join("compaction_receipts.jsonl");
         let mut ledger = Self::empty(path, receipts_path);
-        ledger.reload_from_disk();
+        // a file that cannot be read shows nothing here, and stops a write (`lock_for_write`)
+        let _ = ledger.reload_from_disk();
         ledger
     }
 
@@ -184,20 +195,23 @@ impl StateLedger {
             interface_contracts: Vec::new(),
             concurrent_digests: Vec::new(),
             rollout_distillates: Vec::new(),
+            agent_statements: Vec::new(),
         }
     }
 
-    fn reload_from_disk(&mut self) {
+    fn reload_from_disk(&mut self) -> io::Result<()> {
         self.constraints.clear();
         self.refuted.clear();
         self.files.clear();
         self.interface_contracts.clear();
         self.concurrent_digests.clear();
         self.rollout_distillates.clear();
+        self.agent_statements.clear();
         self.next_turn = 0;
         // Read bytes: a torn multibyte character in the last record must not hide the valid prefix.
-        let Ok(bytes) = fs::read(&self.path) else {
-            return;
+        let bytes = match fs::read(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            read => read?,
         };
         for line in bytes.split(|b| *b == b'\n') {
             if line.is_empty() {
@@ -213,6 +227,7 @@ impl StateLedger {
                 self.apply_event(ev);
             }
         }
+        Ok(())
     }
 
     pub fn event_count_on_disk(&self) -> usize {
@@ -244,6 +259,12 @@ impl StateLedger {
             && self.interface_contracts.is_empty()
             && self.concurrent_digests.is_empty()
             && self.rollout_distillates.is_empty()
+            && self.agent_statements.is_empty()
+    }
+
+    /// What agents said, each with its turn, oldest first.
+    pub fn agent_statements(&self) -> &[(String, u32)] {
+        &self.agent_statements
     }
 
     pub fn active_constraints(&self) -> Vec<&Constraint> {
@@ -329,6 +350,12 @@ impl StateLedger {
                 self.next_turn = self.next_turn.max(turn);
                 self.rollout_distillates.push((text, witness_ref, turn));
             }
+            LedgerEvent::AddAgentStatement { quote, turn } => {
+                self.next_turn = self.next_turn.max(turn);
+                if !self.agent_statements.iter().any(|(old, _)| old == &quote) {
+                    self.agent_statements.push((quote, turn));
+                }
+            }
         }
     }
 
@@ -366,19 +393,48 @@ impl StateLedger {
         Ok(())
     }
 
+    /// Takes the writer lock and reads what is on disk now. An event built while it is held counts its id from every
+    /// writer's entries, so two writers cannot give the same id and lose one. A ledger that cannot be read is not taken
+    /// for an empty one: its ids would be given again.
+    fn lock_for_write(&mut self) -> io::Result<crate::blackboard_lock::LockGuard> {
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing ledger directory"))?;
+        fs::create_dir_all(dir)?;
+        let guard = crate::blackboard_lock::acquire_blackboard_lock(dir)?;
+        self.reload_from_disk()?;
+        Ok(guard)
+    }
+
+    /// Records quotes of one reply, each once.
+    pub fn record_agent_statements(&mut self, turn: u32, quotes: &[&str]) -> io::Result<()> {
+        let _guard = self.lock_for_write()?;
+        for quote in quotes {
+            if !self.agent_statements.iter().any(|(old, _)| old == quote) {
+                self.append_under_lock(LedgerEvent::AddAgentStatement {
+                    quote: quote.to_string(),
+                    turn,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Reloads under `blackboard.lock`, then appends one event so concurrent writers cannot lose a line.
     pub fn append_event_locked(&mut self, dir: &Path, ev: LedgerEvent) -> io::Result<()> {
         let _guard = crate::blackboard_lock::acquire_blackboard_lock(dir)?;
         if self.path.parent() != Some(dir) {
             return Err(io::Error::other("wrong ledger directory"));
         }
-        self.reload_from_disk();
+        self.reload_from_disk()?;
         self.append_under_lock(ev)
     }
 
     /// Guardrails G1 & G2: deterministic extraction of user constraints and AGM supersession
     /// strictly from an authenticated user turn.
     pub fn record_user_turn(&mut self, turn: u32, user_text: &str) -> io::Result<()> {
+        let _guard = self.lock_for_write()?;
         let sentences = split_sentences(user_text);
         for sentence in sentences {
             let trimmed = sentence.trim();
@@ -398,7 +454,7 @@ impl StateLedger {
                     .map(|c| c.id.clone())
                     .collect();
                 for cid in to_supersede {
-                    self.append_event(LedgerEvent::SupersedeConstraint {
+                    self.append_under_lock(LedgerEvent::SupersedeConstraint {
                         id: cid,
                         by_turn: turn,
                         reason: truncate_chars(trimmed, 120),
@@ -419,7 +475,7 @@ impl StateLedger {
                 // A rule of the opposite kind on the same topic is kept beside the older one, not swapped in for
                 // it: both carry their turn, and the newer turn wins where they truly conflict.
                 let id = format!("C{}", self.constraints.len() + 1);
-                self.append_event(LedgerEvent::AddConstraint {
+                self.append_under_lock(LedgerEvent::AddConstraint {
                     id,
                     kind,
                     text: norm,
@@ -438,6 +494,7 @@ impl StateLedger {
         if claim.is_empty() || witness.is_empty() {
             return Err("Guardrail G3: refuted hypothesis requires both claim and non-empty witness_ref".into());
         }
+        let _guard = self.lock_for_write().map_err(|e| e.to_string())?;
         if self
             .refuted
             .iter()
@@ -446,7 +503,7 @@ impl StateLedger {
             return Ok(());
         }
         let id = format!("R{}", self.refuted.len() + 1);
-        self.append_event(LedgerEvent::AddRefuted {
+        self.append_under_lock(LedgerEvent::AddRefuted {
             id,
             claim: truncate_chars(claim, 200),
             witness_ref: truncate_chars(witness, 120),
@@ -605,6 +662,15 @@ impl StateLedger {
                 ));
             }
             xml.push_str("  </refuted_hypotheses>\n");
+        }
+
+        if !self.agent_statements.is_empty() {
+            xml.push_str("  <agent_statements note=\"said by the agent, not checked\">\n");
+            let older = self.agent_statements.len().saturating_sub(BRIEF_STATEMENTS);
+            for (quote, turn) in &self.agent_statements[older..] {
+                xml.push_str(&format!("    <said turn=\"{turn}\">{}</said>\n", xml_escape(quote)));
+            }
+            xml.push_str("  </agent_statements>\n");
         }
 
         if !freshness.is_empty() {
@@ -1178,5 +1244,43 @@ mod tests {
             split_sentences("\"Never push to main.\" Then (use ruff.) Wait... Read ../a.md"),
             vec!["\"Never push to main", "\" Then (use ruff", ") Wait", "Read ../a.md"]
         );
+    }
+
+    #[test]
+    fn a_ledger_that_cannot_be_read_is_not_written_as_if_it_were_empty() {
+        let dir = std::env::temp_dir().join(format!("ringo-ledger-unread-{}", crate::task::request_id()));
+        let file = dir.join("state_ledger.jsonl");
+        fs::create_dir_all(&file).unwrap(); // a folder in its place: reading it fails, and it is there
+        let mut ledger = StateLedger::load(&dir);
+        assert!(ledger.record_user_turn(1, "Never edit a.rs.").is_err());
+        assert!(ledger.active_constraints().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writers_that_loaded_before_each_other_wrote_give_new_ids_and_lose_nothing() {
+        let dir = std::env::temp_dir().join(format!("ringo-ledger-writers-{}", crate::task::request_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let writers: Vec<_> = (0..4).map(|n| (n, StateLedger::load(&dir))).collect();
+        std::thread::scope(|scope| {
+            for (n, mut ledger) in writers {
+                scope.spawn(move || {
+                    for i in 0..5 {
+                        ledger
+                            .record_user_turn(1, &format!("Never edit file {n}-{i}."))
+                            .unwrap();
+                        ledger
+                            .record_refuted(1, &format!("approach {n}-{i}"), "turn:1")
+                            .unwrap();
+                        ledger.record_agent_statements(1, &[&format!("said {n}-{i}")]).unwrap();
+                    }
+                });
+            }
+        });
+        let ledger = StateLedger::load(&dir);
+        assert_eq!(ledger.active_constraints().len(), 20);
+        assert_eq!(ledger.refuted_hypotheses().len(), 20);
+        assert_eq!(ledger.agent_statements().len(), 20);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

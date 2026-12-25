@@ -20,6 +20,9 @@ pub enum Adapter {
     Local,
     /// Any other program: its own command line, the reply as plain text, write turns only.
     Plain,
+    /// Agent Client Protocol: JSON-RPC over the agent's stdin and stdout. Write turns in a copy only, until a
+    /// version is shown to hold a read-only mode.
+    Acp,
 }
 
 /// One agent Ringo can drive.
@@ -228,13 +231,19 @@ impl Spec {
         }
         let adapter_name = text("adapter").unwrap_or_else(|| "plain".to_string());
         let adapter = Adapter::from_name(&adapter_name)
-            .ok_or_else(|| format!("{name}: no adapter `{adapter_name}` (codex, claude, agy, local or plain)"))?;
+            .ok_or_else(|| format!("{name}: no adapter `{adapter_name}` (codex, claude, agy, local, acp or plain)"))?;
         let read = v.get("read").and_then(|b| b.as_bool()).unwrap_or(false);
         let instructions = text("instructions").filter(|p| !p.trim().is_empty());
         let skills = v.get("skills").and_then(|b| b.as_bool()).unwrap_or(false);
         adapter
             .protocol()
             .validate_spec(&name, read, instructions.is_some(), skills)?;
+        let args = list("args")?;
+        if adapter == Adapter::Acp && args.iter().any(|a| a.contains("{prompt}")) {
+            return Err(format!(
+                "{name}: an ACP agent takes no {{prompt}} in \"args\": Ringo sends the prompt over its input"
+            ));
+        }
         let os = if cfg!(windows) { "windows" } else { "unix" };
         let installer = v
             .get("installer")
@@ -247,7 +256,7 @@ impl Spec {
             install: text("install").unwrap_or_default(),
             login: list("login")?,
             read,
-            args: list("args")?,
+            args,
             npm: text("npm"),
             self_update: text("self_update"),
             installer,
@@ -383,6 +392,13 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_acp_entry_with_a_prompt_in_its_arguments_is_refused_with_the_reason() {
+        let entry = serde_json::json!({"name": "a", "adapter": "acp", "args": ["run", "--say={prompt}"]});
+        let why = Spec::from_json(&entry, true).unwrap_err();
+        assert!(why.contains("{prompt}") && why.contains("over its input"), "{why}");
+    }
 
     #[test]
     fn custom_agent_can_be_unregistered_and_re_registered_live() {

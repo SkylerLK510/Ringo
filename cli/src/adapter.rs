@@ -128,7 +128,7 @@ pub trait AdapterProtocol: Send + Sync {
         let caps = self.capabilities();
         if read && !caps.supports_read_only {
             return Err(format!(
-                "{name}: Ringo cannot verify a read-only mode for a plain agent, so \"read\" must be false"
+                "{name}: Ringo cannot verify a read-only mode for such an agent, so \"read\" must be false"
             ));
         }
         if has_instructions && !caps.supports_instructions {
@@ -405,6 +405,65 @@ impl AdapterProtocol for LocalAdapter {
     }
 }
 
+/// Protocol implementation for Agent Client Protocol agents.
+pub struct AcpAdapter;
+
+impl AdapterProtocol for AcpAdapter {
+    fn kind(&self) -> Adapter {
+        Adapter::Acp
+    }
+
+    fn id(&self) -> &'static str {
+        "acp"
+    }
+
+    fn display_kind(&self) -> &'static str {
+        "an ACP agent"
+    }
+
+    fn capabilities(&self) -> AdapterCapabilities {
+        AdapterCapabilities {
+            supports_read_only: false,
+            supports_instructions: false,
+            supports_skills: false,
+            supports_ask_mode: true,
+            supports_adaptive_compaction: false,
+            supports_warm_pool: false,
+            supports_images: false,
+            supports_plan_limits: false,
+            set_up_by_default: false,
+            supports_session_reset_recycle: false,
+            emits_live_trace_spans: false,
+            default_epoch_brief: false,
+            native_tools_without_mcp: false,
+        }
+    }
+
+    fn cache_ttl_s(&self) -> u64 {
+        context_policy::CODEX_TTL_S
+    }
+
+    fn price_model(&self) -> context_policy::Price {
+        context_policy::Price::CODEX
+    }
+
+    fn surface_and_billing(&self) -> (&'static str, &'static str) {
+        ("acp", "unknown")
+    }
+
+    fn observation_mode(&self) -> &'static str {
+        "live"
+    }
+
+    fn usage_coverage(&self) -> UsageCoverage {
+        UsageCoverage::Unknown
+    }
+
+    fn map_effort(&self, _effort: Option<&'static str>) -> Option<&'static str> {
+        None
+    }
+}
+
 /// Protocol implementation for plain subprocess agents (e.g. Grok Build or custom plain CLIs).
 pub struct PlainAdapter;
 
@@ -469,15 +528,17 @@ static CLAUDE_ADAPTER: ClaudeAdapter = ClaudeAdapter;
 static AGY_ADAPTER: AgyAdapter = AgyAdapter;
 static LOCAL_ADAPTER: LocalAdapter = LocalAdapter;
 static PLAIN_ADAPTER: PlainAdapter = PlainAdapter;
+static ACP_ADAPTER: AcpAdapter = AcpAdapter;
 
 impl Adapter {
     /// All built-in adapter variants in canonical order.
-    pub const ALL: [Adapter; 5] = [
+    pub const ALL: [Adapter; 6] = [
         Adapter::Codex,
         Adapter::Claude,
         Adapter::Agy,
         Adapter::Local,
         Adapter::Plain,
+        Adapter::Acp,
     ];
 
     /// Parses an adapter name from `agents.json`.
@@ -488,6 +549,7 @@ impl Adapter {
             "agy" => Some(Adapter::Agy),
             "local" => Some(Adapter::Local),
             "plain" => Some(Adapter::Plain),
+            "acp" => Some(Adapter::Acp),
             _ => None,
         }
     }
@@ -500,6 +562,7 @@ impl Adapter {
             Adapter::Agy => &AGY_ADAPTER,
             Adapter::Local => &LOCAL_ADAPTER,
             Adapter::Plain => &PLAIN_ADAPTER,
+            Adapter::Acp => &ACP_ADAPTER,
         }
     }
 

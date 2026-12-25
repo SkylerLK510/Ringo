@@ -13,7 +13,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_LOCAL_HOST: &str = "127.0.0.1";
 pub const DEFAULT_LOCAL_PORT: u16 = 11434;
@@ -3062,12 +3062,71 @@ fn run_with_timeout(cmd: &str, cwd: &Path, limit: Duration) -> io::Result<(std::
 /// Minimal, zero-dependency HTTP/1.1 JSON POST client over `std::net::TcpStream` for local
 /// OpenAI-compatible inference servers (Ollama, llama.cpp, MLX, vLLM).
 pub fn http_post_json(endpoint: &LocalEndpoint, body: &Value) -> Result<Value, String> {
+    post_json(endpoint, body, None)
+}
+
+/// `http_post_json` with the whole call, connecting to last byte, ended after `limit`. Looking up a host's name comes on
+/// top: the system sets its own limit for that.
+pub(crate) fn http_post_json_within(endpoint: &LocalEndpoint, body: &Value, limit: Duration) -> Result<Value, String> {
+    post_json(endpoint, body, Some(Instant::now() + limit))
+}
+
+/// A stream whose reads all end at one deadline: a server that sends a byte at a time cannot stretch a call.
+struct Until {
+    stream: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl Read for Until {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(deadline) = self.deadline else {
+            return self.stream.read(buf);
+        };
+        let late = || io::Error::new(io::ErrorKind::TimedOut, "no answer within the time limit");
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(late());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf).map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => late(),
+            _ => e,
+        })
+    }
+}
+
+fn connect(host_port: &str, deadline: Option<Instant>) -> io::Result<TcpStream> {
+    let Some(deadline) = deadline else {
+        return TcpStream::connect(host_port);
+    };
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
+    for address in std::net::ToSocketAddrs::to_socket_addrs(host_port)? {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "no answer within the time limit",
+            ));
+        }
+        match TcpStream::connect_timeout(&address, left) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn post_json(endpoint: &LocalEndpoint, body: &Value, deadline: Option<Instant>) -> Result<Value, String> {
     let payload = serde_json::to_string(body).map_err(|e| format!("serialize request: {e}"))?;
 
-    let mut stream = TcpStream::connect(&endpoint.host_port)
+    let mut stream = connect(&endpoint.host_port, deadline)
         .map_err(|e| format!("could not connect to local model server at {}: {e}", endpoint.host_port))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let write_limit = deadline.map_or(Duration::from_secs(30), |d| {
+        d.saturating_duration_since(Instant::now())
+            .clamp(Duration::from_millis(1), Duration::from_secs(30))
+    });
+    let _ = stream.set_write_timeout(Some(write_limit));
 
     let req = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -3080,7 +3139,7 @@ pub fn http_post_json(endpoint: &LocalEndpoint, body: &Value) -> Result<Value, S
         .map_err(|e| format!("write HTTP request: {e}"))?;
     stream.flush().map_err(|e| format!("flush HTTP request: {e}"))?;
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(Until { stream, deadline });
     let mut status_line = String::new();
     reader
         .read_line(&mut status_line)

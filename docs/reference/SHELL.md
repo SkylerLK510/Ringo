@@ -56,10 +56,44 @@ Set up: codex, claude. Next time just type ringo.
 For each agent Ringo checks it is installed (and prints the official install command if not) and signed in, using
 the agent's own status command, which makes no model call: `codex login status`, `claude auth status`. When an
 agent is not signed in, Ringo runs that agent's own sign-in (`codex login`, `claude auth login`, or the browser
-sign-in `grok` and `agy` open on their first start) in your terminal. Ringo uses subscription logins only: it removes API-key variables from every
+sign-in `grok` and `agy` open on their first start) in your terminal. Unless you [choose otherwise](#an-api-key-in-place-of-a-plan)
+Ringo uses subscription logins only: it removes API-key variables from every
 agent it starts, forces Codex's ChatGPT login, and stops a Claude turn that reports an API key. `/setup` in the
 shell, or `ringo setup`, adds another agent later. The experimental local agent `ollama` is listed but never set up
 unless you type its name ([what it does](LOCAL-WORKER.md#the-experimental-ollama-agent-ollama)).
+
+### An API key in place of a plan
+
+Off unless you turn it on, for one agent at a time, and tried with Claude and Codex only. Set `ANTHROPIC_API_KEY` (for
+Codex, `OPENAI_API_KEY` or `CODEX_API_KEY`) before you start Ringo. Then `/billing claude api 5` says what that means and
+`/billing claude api 5 yes` does it: Claude's turns bill the key, up to 5 dollars a day. Codex's limit is in tokens, because
+Codex does not say what a turn costs. `/billing claude plan` goes back. The choice holds in every shell and project.
+
+- Ringo keeps the choice, the limit and the day's total in its state folder, and never the key. A line with a key in it is
+  not sent, and not kept in the history of what you typed.
+- An agent of your own made from a billed one (`/agent add`) bills the key too.
+- The key goes to that one agent. Codex gets it over its input and does not save it, so its ChatGPT login stays as it is.
+  Claude Code gets it in its environment and is told to keep it from its commands and MCP servers. It then also keeps other
+  variables that look like keys from them, so a server that needs one does not work in such a turn.
+- At the limit no turn starts, on the key or on the plan. Claude Code is also told what is left of the day, and stops a turn
+  there; a Codex turn that has started goes on. Turns that run at once each start with all that is left, so together they
+  can pass the limit.
+- What Claude's turns cost is its own estimate. Its total takes in the earlier turns of a conversation, so Ringo keeps the
+  last one and counts what each turn added. For a conversation it kept no total for, the whole is counted, and the turn's
+  log says that it may include earlier turns.
+- `/billing` also says how many turns of the day have a cost that is not known: those stopped or failed before the agent
+  said what they used, and any still running.
+- It is never a fallback. A plan that is used up does not lead to a key, `@auto` picks no agent that bills one, and other
+  agents cannot ask it or hand it a task. A turn that should bill the key and says that it uses the plan fails.
+- What uses an agent that bills a key bills it too, within the limit: your schedules, automatic retries, revisions after a
+  review, `/discuss`, and the helpers of its own turns.
+- `ringo check` and reviews with their usual backends stay on the plan. A review backend you name yourself as `codex`,
+  `codex:COMMAND` or `claude:COMMAND` uses a key in your environment, as it did without `/billing`, and is not counted
+  here. A schedule that runs with Ringo closed does not have the variable, so an agent that bills a key does not start
+  there.
+- A `billing.json` that cannot be read is not taken for the plan: Claude and Codex turns do not start, and `/billing` says
+  which file to fix or remove.
+- The footer shows `API`, and `/usage` counts those tokens apart.
 
 ### Agents Ringo does not ship
 
@@ -82,8 +116,32 @@ them there:
 Fields: `name` (letters, digits, `-`, `_`, `.`), `program` (default: the name; a path works), `args`, `company`,
 `install`, `login` (its sign-in arguments), `npm` (a package to check for updates), and `adapter`: `plain`
 (default), or `codex`, `claude` or `agy` for another install of one of those (say, a second Claude Code at another
-path), which then works in copies as that agent does, and in your folder too with `"read": true`. The agents Ringo ships are the same kind of entry,
-in `cli/src/agents.json`; how each protocol is spoken stays in code.
+path), which then works in copies as that agent does, and in your folder too with `"read": true`; or `acp`, for a program
+that speaks the Agent Client Protocol (below). The agents Ringo ships are the same kind of entry, in `cli/src/agents.json`;
+how each protocol is spoken stays in code.
+
+### An ACP agent
+
+A program that speaks the [Agent Client Protocol](https://agentclientprotocol.com) needs no parser of its own. Its `args`
+start that mode. They take no `{prompt}`, because the prompt goes over the program's input, and an entry with one is
+refused:
+
+```json
+{"agents": ["codex", "claude", "mybot"],
+ "custom": [{"name": "mybot", "adapter": "acp", "program": "my-agent", "args": ["acp"]}]}
+```
+
+- It works in its own copy of the folder. Its reply comes as it is written.
+- Each action it asks about is put to you, in auto mode as well, with the command or input, the text and the files that it
+  names. A very long part is cut, and says so.
+- The tokens it used are unknown, because the protocol does not tell them.
+- Sign it in with its own command. Ringo uses only a login that the agent saved (the method `cached_token`), never a key
+  or a browser.
+- It has 120 seconds from its start to take the prompt. After its answer, or after you stop it, it has 2 seconds to end by
+  itself before Ringo stops it.
+- When it cannot load the earlier conversation, it starts a new one and the turn says so.
+- A server of `/mcp` is named to it by the full path of its program. One whose program is not found is left out, and the
+  turn says so.
 
 ### Agents of your own
 
@@ -427,7 +485,9 @@ another folder says which folder it belongs to and does not change folder. `resu
 | `/discuss TOPIC`, `/discuss`, `/discuss @A @B TOPIC` | the agents talk it over among themselves, one at a time, while you read (see [The agents' talk](#the-agents-talk)); alone, the last turn |
 | `/agent`, `/agent add NAME FILE [codex] [skills]`, `/agent remove NAME` | your own agents (see [Agents of your own](#agents-of-your-own)): a file of standing instructions makes Claude or Codex a specialist under its own name, talked to as `@NAME` |
 | `/model`, `/model NAME`, `/model AGENT NAME` | which model each agent's turns run on (see [Models](#models)): alone, who runs on what and the models your Codex plan offers; with a space after it, a list to pick from; with a name, that model for the agent it belongs to, from its next turn and remembered (`/model AGENT default`: its own again) |
-| `/usage` | this session's tokens by agent, the last 24 hours and 7 days from `usage.jsonl`, and each plan's limits as Claude and Codex report them (no model call) |
+| `/usage` | this session's tokens by agent, the last 24 hours and 7 days from `usage.jsonl`, and each plan's limits as Claude and Codex report them (no model call). Tokens billed to an API key stay apart from the plan's |
+| `/mcp`, `/mcp add NAME [--env VARIABLE] COMMAND...`, `/mcp add NAME URL`, `/mcp remove NAME`, `/mcp on\|off NAME [@agent]` | one list of MCP servers for every agent (see Connectors under [Modes and permissions](#modes-and-permissions)); `ringo mcp` is the same |
+| `/billing`, `/billing AGENT api LIMIT [yes]`, `/billing AGENT plan` | what each agent bills: your plan, or [an API key](#an-api-key-in-place-of-a-plan) you chose for it; `ringo billing` is the same |
 | `/review #N` | Ringo reviews job N's change (a copy's, or a turn's here from its before and after), with its task as the change description |
 | `/review BASE [HEAD]` | Ringo reviews `BASE...HEAD` of the repository |
 | `/design TEXT` | Ringo's one-call design pipeline on `TEXT` |
@@ -575,6 +635,38 @@ read the whole workspace's 156 tasks due that week before asking for yours. Meas
 calls and 6), both listing the same 5 tasks; "what clickup tasks are overdue?" 146,950 and 128,328, the first
 answering for the whole workspace (49 tasks), the second for you (your 6, all in the first list, and one due that
 morning, which the first missed). The note itself is about 70 tokens.
+
+**One list of MCP servers.** `/mcp add linear --env LINEAR_TOKEN npx -y linear-mcp` (or an `https://` address) puts a
+server on Ringo's list, for Claude, Codex and ACP agents. A turn has it only when your line (or a schedule's text) has its
+name as a word, since each tool's description is read in every call; a follow-up names it again. No server of this list is
+loaded in read mode, for another agent's question, or for a helper that Ringo starts. A subagent that an agent runs inside
+its own turn can use what that turn has. Codex knows such a server as `ringo_x_NAME`, which keeps it apart from one of the
+same name in Codex's settings; a name that starts with `ringo_` is refused.
+
+- `--env` takes the *name* of a variable that is set where Ringo was started. Its value goes to the server and is never in
+  the list, an argument or a log. The agent can use all that the server can do. A Claude or Codex turn has the variable in
+  its environment, so its own commands can read it too; an ACP agent is sent it in the protocol, for the server. A variable
+  of a model's provider (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_API_KEY` and the like) is
+  refused, while `BRAVE_API_KEY` or `GOOGLE_MAPS_API_KEY` is not. So is a command or an address with what looks like a
+  secret in it. An address gets no headers, so a server that needs one is not for this list.
+- The list is for every project, so `/mcp add` takes whole paths only: it refuses `./server` or `node server.js`. A
+  program on your PATH is named alone.
+- A project can suggest servers in its `.mcp.json`. None starts by itself, and Ringo tells Claude Code, which would start
+  them, to leave them out (a turn goes without your connectors when that file cannot be read): `/mcp on NAME` shows the whole command and the
+  variables it asks for, with a code, and `/mcp on NAME CODE` says yes to exactly that, in that project. You are asked again
+  when the command, its variables, or what is in a file of the project that it or its arguments name has changed, as each
+  turn starts. **Not checked:** what those files load or run, a folder or a module that is named, and what a program such
+  as `npx` fetches. A named file that the server writes to changes each time, so it is asked about each time.
+- Ringo passes a server the variables set where it was started, not values written in `.mcp.json`. An entry whose `env`
+  holds anything but `""` or `"${NAME}"` with the same name is refused, and so is a `type` other than `stdio` or `http`.
+- Claude's tools from a server go through the same questions as its others. Codex can ask you only in a turn where Ringo's
+  own tool has its commands ([when that is](NATIVE-TOOLS.md)). In any other turn it uses only the tools that the server calls
+  read-only, and refuses the rest unless, in auto mode, its own reviewer lets one through.
+- What `/connect` pauses, `/mcp` does not turn on. `/mcp` also lists the names of the servers in Claude's and Codex's own
+  settings, and Ringo does not change those. Codex starts its own in every Codex turn, named or not, in read mode too.
+  Claude's are left out of a turn that has servers of this list and names no connector (`--strict-mcp-config`). A name that
+  is also a service's (`linear`), or that Claude's or Codex's settings hold, counts as naming a connector.
+  `agy`, `grok` and plain agents take no server from Ringo.
 
 **Checked live** (2026-10-31, Claude Code 2.1.316, codex-cli 0.165.0, one run each in a throwaway repository):
 
@@ -874,7 +966,7 @@ threads that can be resumed:
   that only just pays throws the conversation away for nothing) and at least 6,400 tokens. Revision 4 replaces the
   call-count forecast with a fixed per-call threshold. The 6,400 estimate comes from dividing the original 32,000-token
   margin by its baseline of five calls. The threshold drops to zero above `handoff_at` or once
-  idle time exceeds the assumed cache life (30 minutes for Codex, 1 hour for Claude, or 5 minutes when Claude Code's
+  idle time exceeds the assumed cache life (20 minutes for Codex, 1 hour for Claude, or 5 minutes when Claude Code's
   own variables ask for that; the agent's own resumed turns can shorten or lengthen it: see
   [TOKEN-USAGE.md](TOKEN-USAGE.md)). Worked, with B = 13k and
   R = 10k: f = 30k saves 12.75k - 10k = 2.75k a call, less than R, so the thread resumes; f = 40k saves 20.25k - 10k
@@ -1012,6 +1104,47 @@ the other ran a shell command (Claude's Bash, a Codex command that did more than
 file without saying so. The rest are named in its log and stay out of `/undo`, so one agent's undo never takes
 back the other's work. The limit: a file only a command wrote is left out, and an edit the other turn made just
 before this one ended may not be known yet.
+
+### Hooks in Claude turns
+
+Ringo can pass two Claude Code hooks to a turn with `--settings`. Claude Code runs `ringo compaction-hook` for them;
+you do not run it yourself. Both are off unless you set their variable.
+
+They work only in a Claude turn that loads your connectors: one whose task names a connector, or of a specialist with
+skills. Every other Claude turn, including every read-mode turn, runs in safe mode or with hooks turned off, and gets
+neither hook. Nor does any turn with `/compaction off`, and Codex and agy get neither.
+
+- **The brief after a compaction** (`RINGO_EPOCH_BRIEF=1`). When Claude compacts, the hook puts
+  `<ringo_epoch_brief>` back into its context: your rules and the rest of what the session's ledger holds. Claude
+  Code takes at most 10,000 characters from a hook, so a brief past 10,000 bytes is replaced by your rules alone.
+  Each rule is whole, the newest are kept first, and the text says how many older ones did not fit.
+- **Long command output** (`RINGO_POST_TOOL_FOLD_BYTES=N`, set before starting Ringo). When the stdout and stderr of
+  a `Bash` call pass `N` bytes, Claude is given their start, their end and the path of a file with the whole text,
+  which it can read in the same turn. Other tools are left as they are, and so is output Claude Code has already
+  saved to a file itself, and output that would not get shorter. The files are in `tool_spill/` in that turn's folder of
+  the session, readable by you only (on Unix); no other turn is let into them. A turn keeps the newest 100.
+
+A hook that fails exits with 1, which does not stop the agent: the output or the context stays as it was.
+
+### A local model's quotes
+
+Set `RINGO_SLM_DELTA_MODEL` to a model name and, after a turn of the conversation, Ringo asks that model to copy out
+of the agent's reply the sentences that record a decision or a failed approach. The model is sent the reply only (its
+first 12,000 bytes), never your message, and it cannot add, change or remove your rules.
+
+- A quote is kept only when it is in the reply word for word, on one line, from 8 non-space characters to 300 bytes. One
+  reply gives at most 20.
+- The brief lists the newest 20 under `agent_statements`, as said by the agent and not checked. The `@ollama` worker
+  always gets the brief. Claude and Codex get it with `RINGO_EPOCH_BRIEF=1`, or can read it with the `ringo_ctx`
+  tools (`RINGO_CONTEXT_MCP=1`). Otherwise the quotes are saved and no agent is shown them.
+- `RINGO_SLM_DELTA_ENDPOINT` is an OpenAI-compatible chat completions address over plain HTTP; the default is the
+  local Ollama's, `http://127.0.0.1:11434/v1/chat/completions`. As for the `@ollama` worker, an address on another
+  computer is refused unless `RINGO_LOCAL_ALLOW_REMOTE=1`.
+- One call runs at a time, for at most 60 seconds, and four replies can wait; a reply past that is skipped. Ringo does
+  not wait for the model when it closes. `/dev log` shows every failure, skipped reply and dropped quote.
+- Turns in a private copy, turns in separate lanes, `/compact`, and questions one agent asks another are not read.
+
+Whether these quotes make later turns better has not been measured.
 
 ## Tiers
 
