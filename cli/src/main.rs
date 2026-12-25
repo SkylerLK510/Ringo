@@ -119,6 +119,7 @@ fn main() -> ExitCode {
     let info = args.len() == 1 && matches!(command, Some("-h" | "--help" | "help" | "-V" | "--version" | "version"));
     let allowed = info
         || command == Some("ask-server")
+        || command == Some("compaction-hook")
         || command == Some("context-server")
         || command == Some("local-worker")
         || command == Some("tools")
@@ -198,6 +199,17 @@ fn main() -> ExitCode {
         Some("wait") => {
             let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
             ExitCode::from(ringo_cli::rt::wait::main(&rest) as u8)
+        }
+        // `ringo compaction-hook <mode> --session-dir DIR`: provider-native compaction & output-folding hook
+        Some("compaction-hook") => {
+            let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            match ringo_cli::compaction_hooks::run_cli(&rest, std::io::stdin().lock(), std::io::stdout().lock()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(why) => {
+                    eprintln!("compaction-hook: {why}");
+                    ExitCode::from(2)
+                }
+            }
         }
         // `ringo ask-server DIR PEER...`: serves one turn's asks of other agents; an agent's program runs it, not a person
         Some("ask-server") => {

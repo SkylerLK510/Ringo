@@ -46,7 +46,7 @@ impl LocalEndpoint {
         Self::parse_with_policy(raw, allow_remote)
     }
 
-    fn parse_with_policy(raw: &str, allow_remote: bool) -> Result<Self, String> {
+    pub(crate) fn parse_with_policy(raw: &str, allow_remote: bool) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
             return Err("local endpoint must not contain control characters or whitespace".into());

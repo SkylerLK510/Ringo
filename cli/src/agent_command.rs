@@ -693,6 +693,12 @@ impl Session {
                     let limit = self.compaction_window.map_or(1_000_000, |w| w - w.div_ceil(10));
                     cmd.args(["-c", &format!("model_auto_compact_token_limit={limit}")]);
                 }
+                if self.context_mode != context_policy::Mode::Off
+                    && !self.codex_sets("tool_output_token_limit")
+                    && let Some(cap) = compaction_hooks::env_positive_usize("RINGO_CODEX_TOOL_OUTPUT_TOKEN_LIMIT")
+                {
+                    cmd.args(["-c", &format!("tool_output_token_limit={cap}")]);
+                }
                 // strict: nothing Codex does by itself may write, and no reviewer may let it. Where the tool's calls are
                 // put to Ringo, no reviewer of Codex's may answer them instead.
                 let auto = auto && !strict && !judged;
@@ -915,10 +921,29 @@ impl Session {
                     if lean_asks {
                         settings["disableAllHooks"] = true.into();
                         settings["enabledPlugins"] = self.no_plugins(cwd);
+                    } else if self.context_mode != context_policy::Mode::Off {
+                        settings["hooks"] = compaction_hooks::claude_hooks_value(
+                            &self.asker,
+                            &self.dir,
+                            Some(&self.repo),
+                            compaction_hooks::env_positive_usize("RINGO_POST_TOOL_FOLD_BYTES"),
+                            compaction_hooks::env_positive_usize("RINGO_COMPACT_HOOK_MAX_BYTES"),
+                        );
                     }
                     cmd.arg("--settings").arg(settings.to_string());
                 } else if lean_asks {
                     let settings = serde_json::json!({"disableAllHooks": true, "enabledPlugins": self.no_plugins(cwd)});
+                    cmd.arg("--settings").arg(settings.to_string());
+                } else if self.context_mode != context_policy::Mode::Off {
+                    let settings = serde_json::json!({
+                        "hooks": compaction_hooks::claude_hooks_value(
+                            &self.asker,
+                            &self.dir,
+                            Some(&self.repo),
+                            compaction_hooks::env_positive_usize("RINGO_POST_TOOL_FOLD_BYTES"),
+                            compaction_hooks::env_positive_usize("RINGO_COMPACT_HOOK_MAX_BYTES"),
+                        )
+                    });
                     cmd.arg("--settings").arg(settings.to_string());
                 }
                 // The means to ask another agent here in the middle of the turn (`serve_asks`): tools served by

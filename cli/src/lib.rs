@@ -8,6 +8,7 @@ pub mod awake;
 mod background;
 pub mod base_prompt;
 pub mod blackboard_lock;
+pub mod compaction_hooks;
 pub mod context_policy;
 mod conversation_record;
 pub mod copy_git;
@@ -35,6 +36,7 @@ pub mod registry;
 pub mod routing;
 pub mod rt;
 pub mod session_evidence;
+pub mod slm_delta;
 pub mod state_file;
 pub mod state_ledger;
 pub mod task;
@@ -5240,6 +5242,14 @@ impl Session {
             && let Some(line) = self.learn_cache_ttl(id)
         {
             self.jobs[id - 1].push_log(line);
+        }
+        if status == Status::Done
+            && matches!(self.jobs[id - 1].kind, Kind::Agent { .. })
+            && self.jobs[id - 1].asked_by.is_none()
+        {
+            let owner_prompt = self.jobs[id - 1].title_full.clone();
+            let assistant_reply = self.jobs[id - 1].reply().to_string();
+            slm_delta::spawn_turn_delta_extraction(self.dir.clone(), id as u32, owner_prompt, assistant_reply);
         }
         let job = &mut self.jobs[id - 1];
         job.asks.clear(); // nobody is waiting for these answers any more
