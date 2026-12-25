@@ -191,6 +191,16 @@ impl Price {
         write_permille: 2_000,
         base_kept_percent: 70,
     };
+
+    /// `CLAUDE` with what a write costs at this cache lifetime: twice the input price for an hour, 1.25 times it for
+    /// five minutes.
+    pub fn claude(ttl_s: u64) -> Price {
+        let write_permille = if ttl_s <= CLAUDE_TTL_5M_S { 1_250 } else { 2_000 };
+        Price {
+            write_permille,
+            ..Price::CLAUDE
+        }
+    }
 }
 
 /// The calls over which a warm fresh start must pay for itself: the measured median of 5 calls a turn that revision 4's
@@ -242,26 +252,27 @@ pub fn could_start_fresh(fills: u64, base: Option<u64>, cold: bool, price: Price
 pub const CLAUDE_TTL_S: u64 = 3600;
 /// Short 5-minute prompt-cache lifetime for Claude when 5m caching is forced or configured via env.
 pub const CLAUDE_TTL_5M_S: u64 = 300;
-/// High-ceiling auto-compact backstop window for Claude Code when Ringo manages compaction
-/// between turns (adaptive/static without an explicit `/compaction` window). Claude Code caps
-/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` at the model's window, so normal turns stay under Ringo's
-/// between-turn policy while a runaway single turn still compacts mid-turn instead of overflowing.
+/// The auto-compact window Claude Code is given when Ringo manages compaction between turns (adaptive or static, with
+/// no `/compaction` window). Claude Code caps it at the model's own window, so only a single turn that nears the limit
+/// compacts mid-way, where with auto-compaction off it would stop with a context-limit error. Checked with Claude Code
+/// 2.1.357: a 1M model compacted a turn at 790k and not at 740k, a 200k model at 190k.
 pub const CLAUDE_ADAPTIVE_BACKSTOP_WINDOW: u64 = 800_000;
 /// Assumed prompt-cache lifetime of a Codex turn, in seconds (not documented by the provider).
 pub const CODEX_TTL_S: u64 = 1800;
 /// Assumed KV-cache lifetime of a local Ollama/llama.cpp slot, in seconds (default 5 min keep-alive).
 pub const LOCAL_TTL_S: u64 = 300;
 
-/// Effective Claude prompt-cache TTL in seconds, honoring `FORCE_PROMPT_CACHING_5M` and
-/// `CLAUDE_CODE_PROMPT_CACHE_TTL` when set.
+/// The prompt-cache lifetime Claude Code asks for in a subscription turn, in seconds, read from the environment as it
+/// reads it: `FORCE_PROMPT_CACHING_5M` first, then `CLAUDE_CODE_PROMPT_CACHE_TTL`, where only `5m` and `1h` count and
+/// anything else (`300`, `5M`) is ignored (checked with Claude Code 2.1.357). A `promptCacheTtl` in Claude's own
+/// settings, and its drop to five minutes once a plan's limit is used up, are not seen here.
 pub fn claude_ttl_s(ttl_env: Option<&str>, force_5m: Option<&str>) -> u64 {
-    if force_5m.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")) {
-        return CLAUDE_TTL_5M_S;
-    }
-    match ttl_env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("5m" | "300" | "300s") => CLAUDE_TTL_5M_S,
-        Some("1h" | "60m" | "3600" | "3600s") => CLAUDE_TTL_S,
-        _ => CLAUDE_TTL_S,
+    let forced =
+        force_5m.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    if forced || ttl_env == Some("5m") {
+        CLAUDE_TTL_5M_S
+    } else {
+        CLAUDE_TTL_S
     }
 }
 /// Safety ceiling (85% of context window) above which even an open edit-without-test transaction
@@ -1134,13 +1145,16 @@ mod tests {
     fn claude_ttl_honors_env_overrides() {
         assert_eq!(claude_ttl_s(None, None), CLAUDE_TTL_S);
         assert_eq!(claude_ttl_s(Some("1h"), None), CLAUDE_TTL_S);
-        assert_eq!(claude_ttl_s(Some("3600s"), None), CLAUDE_TTL_S);
         assert_eq!(claude_ttl_s(Some("5m"), None), CLAUDE_TTL_5M_S);
-        assert_eq!(claude_ttl_s(Some(" 300 "), None), CLAUDE_TTL_5M_S);
-        assert_eq!(claude_ttl_s(Some("300s"), None), CLAUDE_TTL_5M_S);
+        // Claude Code ignores these and keeps its one-hour default, so Ringo must not call its cache cold after five minutes
+        for ignored in ["300", "300s", "5M", "", "unknown"] {
+            assert_eq!(claude_ttl_s(Some(ignored), None), CLAUDE_TTL_S, "{ignored:?}");
+        }
         assert_eq!(claude_ttl_s(Some("1h"), Some("1")), CLAUDE_TTL_5M_S);
         assert_eq!(claude_ttl_s(None, Some("true")), CLAUDE_TTL_5M_S);
+        assert_eq!(claude_ttl_s(None, Some("on")), CLAUDE_TTL_5M_S);
         assert_eq!(claude_ttl_s(None, Some("0")), CLAUDE_TTL_S);
-        assert_eq!(claude_ttl_s(Some("unknown"), None), CLAUDE_TTL_S);
+        assert_eq!(Price::claude(CLAUDE_TTL_S), Price::CLAUDE);
+        assert_eq!(Price::claude(CLAUDE_TTL_5M_S).write_permille, 1_250);
     }
 }

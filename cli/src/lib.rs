@@ -2153,7 +2153,7 @@ impl Session {
                 context_policy::fmt_window(w),
                 context_policy::fmt_window(self.handoff_at)
             ),
-            // RINGO_CONTEXT=static, or an evaluation's policy: the size test alone, the agents' own compaction held off
+            // RINGO_CONTEXT=static, or an evaluation's policy: the size test alone, the agents' own compaction held back
             (Mode::Static, None) if self.handoff_pinned => format!(
                 "static: a conversation past {} starts fresh from Ringo's record",
                 fmt_k(self.handoff_at)
@@ -2454,9 +2454,10 @@ impl Session {
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
         for (name, secs) in last_turn_wall {
-            if let Some(agent) = Agent::from_name(&name).filter(|a| self.threads.contains_key(a)) {
-                self.last_turn_wall
-                    .insert(agent, std::time::UNIX_EPOCH + Duration::from_secs(secs));
+            if let Some(agent) = Agent::from_name(&name).filter(|a| self.threads.contains_key(a))
+                && let Some(ended) = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+            {
+                self.last_turn_wall.insert(agent, ended);
             }
         }
         // A conversation the provider compacted before the shell ended still owes the complete owner task state: the
@@ -12596,7 +12597,8 @@ mod compaction_gap_tests {
     fn claude_adaptive_mode_sets_backstop_window_instead_of_disabling_auto_compact() {
         let dir = temp_repo("claude-backstop");
         let mut s = Session::new(&dir).unwrap();
-        s.programs.insert(Agent::from_name("claude").unwrap(), PathBuf::from("/usr/bin/true"));
+        s.programs
+            .insert(Agent::from_name("claude").unwrap(), PathBuf::from("/usr/bin/true"));
         s.add_job(
             Kind::Agent {
                 agent: Agent::from_name("claude").unwrap(),
@@ -12678,7 +12680,8 @@ mod compaction_gap_tests {
         s.context_mode = context_policy::Mode::Adaptive;
         s.threads.insert(Agent::from_name("claude").unwrap(), "t-1".into());
         s.context.insert(Agent::from_name("claude").unwrap(), 90_000);
-        s.bases.insert(Agent::from_name("claude").unwrap(), VecDeque::from([10_000]));
+        s.bases
+            .insert(Agent::from_name("claude").unwrap(), VecDeque::from([10_000]));
         let id = s
             .add_job(
                 Kind::Agent {
@@ -12694,7 +12697,9 @@ mod compaction_gap_tests {
         job.elapsed = Some(Duration::from_secs(1));
         job.wall_end = Some(SystemTime::now() - Duration::from_secs(4_000));
 
-        let idle = s.idle_secs(Agent::from_name("claude").unwrap(), Some(&s.jobs[id - 1])).unwrap();
+        let idle = s
+            .idle_secs(Agent::from_name("claude").unwrap(), Some(&s.jobs[id - 1]))
+            .unwrap();
         assert!(idle >= 3_995, "expected wall-clock idle >= 3995s, got {idle}s");
         let verdict = s.adaptive_preview(Agent::from_name("claude").unwrap()).unwrap();
         assert_eq!(verdict.action, context_policy::Action::Fresh);
@@ -12709,21 +12714,26 @@ mod compaction_gap_tests {
         s.context_mode = context_policy::Mode::Adaptive;
         s.threads.insert(Agent::from_name("claude").unwrap(), "t-resume".into());
         s.context.insert(Agent::from_name("claude").unwrap(), 90_000);
-        s.last_turn_wall
-            .insert(Agent::from_name("claude").unwrap(), SystemTime::now() - Duration::from_secs(4_000));
+        s.last_turn_wall.insert(
+            Agent::from_name("claude").unwrap(),
+            SystemTime::now() - Duration::from_secs(4_000),
+        );
 
         let kept_path = s.keep(None).unwrap();
 
         let mut s2 = Session::new(&dir).unwrap();
         s2.context_mode = context_policy::Mode::Adaptive;
-        s2.bases.insert(Agent::from_name("claude").unwrap(), VecDeque::from([10_000]));
+        s2.bases
+            .insert(Agent::from_name("claude").unwrap(), VecDeque::from([10_000]));
         assert!(s2.go_on(&kept_path).is_some());
 
         let idle = s2.idle_secs(Agent::from_name("claude").unwrap(), None).unwrap();
         assert!(idle >= 3_990, "expected persisted wall idle >= 3990s, got {idle}s");
         let report = s2.context_report(&[Agent::from_name("claude").unwrap()]);
-        assert!(report.contains("cold ("), "expected cold cache in report, got:
-{report}");
+        assert!(
+            report.contains("cold ("),
+            "expected cold cache in report, got: {report}"
+        );
         let verdict = s2.adaptive_preview(Agent::from_name("claude").unwrap()).unwrap();
         assert_eq!(verdict.action, context_policy::Action::Fresh);
 

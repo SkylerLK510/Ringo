@@ -268,7 +268,7 @@ impl AdapterProtocol for ClaudeAdapter {
     }
 
     fn price_model(&self) -> context_policy::Price {
-        context_policy::Price::CLAUDE
+        context_policy::Price::claude(self.cache_ttl_s())
     }
 
     fn surface_and_billing(&self) -> (&'static str, &'static str) {
