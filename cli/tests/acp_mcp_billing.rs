@@ -80,10 +80,13 @@ env >> "$0.env"
 
 const CLAUDE: &str = r#"
 read -r line
+[ -n "$line" ] || exit 0
 case "$ANTHROPIC_API_KEY" in '') source=none ;; *) source=ANTHROPIC_API_KEY ;; esac
 echo '{"type":"system","subtype":"init","session_id":"s-1","apiKeySource":"'$source'"}'
+case "$line" in *DIE*) exit 1 ;; esac
 echo '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":10,"output_tokens":5}},"parent_tool_use_id":null}'
-echo '{"type":"result","subtype":"success","is_error":false,"result":"done","total_cost_usd":0.75}'
+cents=$(($(cat "$0.total" 2>/dev/null || echo 0) + 75)); echo $cents > "$0.total" # of the whole conversation, as Claude Code counts
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done","total_cost_usd":'$((cents / 100)).$((cents % 100 / 10))$((cents % 10))'}'
 "#;
 
 const CODEX: &str = r#"
@@ -157,6 +160,24 @@ impl Bench {
         id
     }
 
+    /// A later shell that goes on from the conversation kept in `file`.
+    fn go_on(&mut self, file: &Path) {
+        let mut s = Session::with_state(&self.s.repo, &self.state).unwrap();
+        s.mode = Mode::Auto;
+        s.programs = self.programs.iter().cloned().collect();
+        s.go_on(file).unwrap();
+        self.s = s;
+    }
+
+    fn may_include_earlier_turns(&self, id: usize) -> bool {
+        self.s
+            .job(id)
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l.contains("may include earlier turns"))
+    }
+
     /// What this agent's stand-in noted in `kind`, and nothing when it never ran.
     fn noted(&self, agent: Agent, kind: &str) -> String {
         let (_, program) = self.programs.iter().find(|(a, _)| *a == agent).unwrap();
@@ -211,7 +232,10 @@ fn a_key_goes_to_the_one_agent_it_was_chosen_for_and_the_days_limit_holds() {
     assert!(b.noted(codex, "login").is_empty() && b.noted(codex, "argv").contains(r#"forced_login_method="chatgpt""#));
 
     // asking is no yes
-    assert!(b.bill("claude api 1").contains("costs money"));
+    let asked = b.bill("claude api 1");
+    for said in ["costs money", "at once", "/agent add", "every shell and project"] {
+        assert!(asked.contains(said), "{said}: {asked}");
+    }
     assert!(!billing::bills_key(&b.state, claude));
     b.bill("claude api 1 yes");
     let id = b.turn(claude, false, "hi");
@@ -256,6 +280,83 @@ fn a_key_goes_to_the_one_agent_it_was_chosen_for_and_the_days_limit_holds() {
     let typed = format!("use {KEY_A}");
     b.s.owner_words = Some(typed.clone());
     assert!(b.s.launch_agent(codex, false, &typed).unwrap_err().contains("not sent"));
+}
+
+#[test]
+fn a_resumed_conversation_is_billed_only_what_each_turn_added() {
+    root();
+    let (claude, codex) = (agent("claude"), agent("codex"));
+    let mut b = Bench::new("cost", &[(claude, CLAUDE), (codex, CODEX)]);
+    // on the plan: the totals are kept all the same
+    b.turn(claude, false, "hi");
+    b.turn(codex, false, "hi");
+    let kept = b.s.keep(None).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
+    let file = |name: &str, without: &[&str]| {
+        let mut saved = saved.clone();
+        without.iter().for_each(|key| {
+            saved.as_object_mut().unwrap().remove(*key).expect("a kept total");
+        });
+        let path = root().join(name);
+        fs::write(&path, saved.to_string()).unwrap();
+        path
+    };
+    let (with, without) = (
+        file("cost-with.json", &[]),
+        file("cost-without.json", &["cost", "usage"]),
+    );
+    b.bill("claude api 10 yes");
+    b.bill("codex api 90000 yes");
+
+    b.go_on(&with);
+    let id = b.turn(claude, false, "hi");
+    assert!(!b.may_include_earlier_turns(id));
+    assert!(b.bill("").contains("$0.75 of $10.00"), "{}", b.bill(""));
+    assert_eq!(b.s.job(id).unwrap().cost_usd, Some(0.75));
+
+    // one that kept no total counts it whole, and says so: 2.25 of claude's, 2000 tokens of codex's
+    b.go_on(&without);
+    for a in [claude, codex] {
+        let id = b.turn(a, false, "hi");
+        assert!(b.may_include_earlier_turns(id), "{:?}", b.s.job(id).unwrap().log);
+    }
+    assert!(b.bill("").contains("$3.00 of $10.00"), "{}", b.bill(""));
+    assert!(b.bill("").contains("2000 tokens of 90000"), "{}", b.bill(""));
+
+    // a total below the one before is a new count
+    let (_, program) = &b.programs[0];
+    fs::remove_file(format!("{}.total", program.display())).unwrap();
+    b.turn(claude, false, "hi");
+    assert!(b.bill("").contains("$3.75 of $10.00"), "{}", b.bill(""));
+    assert!(!b.bill("").contains("not known"), "{}", b.bill(""));
+
+    // a turn that ends without saying what it cost stays in sight
+    let id = b.s.launch_agent(claude, false, "DIE").unwrap();
+    assert!(matches!(wait(&mut b.s, id), Status::Failed(_)));
+    assert!(b.bill("").contains("1 turn whose cost is not known"), "{}", b.bill(""));
+}
+
+#[test]
+fn asking_an_agent_its_version_gives_it_no_key() {
+    let bin = root().join("version-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let program = bin.join("claude");
+    fs::write(
+        &program,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then env > \"$0.env\"; echo '2.1.353 (Claude Code)'; fi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_ringo"))
+        .arg("doctor")
+        .current_dir(&bin)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("RINGO_RELEASE_HOME", root().join("version-state"))
+        .env_remove("RINGO_CHILD")
+        .output()
+        .unwrap();
+    let env = fs::read_to_string(bin.join("claude.env")).expect("its version was asked");
+    assert!(env.contains("RINGO_CHILD=1") && !env.contains("API_KEY"), "{env}");
 }
 
 #[test]

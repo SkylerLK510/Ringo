@@ -1038,6 +1038,9 @@ pub struct Session {
     start: usize,
     /// The running total each resumable conversation last reported, by agent and conversation id.
     usage_so_far: HashMap<(Agent, String), Tokens>,
+    /// What Claude Code last said each conversation had cost, in dollars: its total takes in the turns before, so a
+    /// turn's own cost is what it added.
+    cost_so_far: HashMap<(Agent, String), f64>,
     /// Thread-cumulative reasoning tokens last reported (Codex `reasoningOutputTokens`), same key as `usage_so_far`.
     reasoning_so_far: HashMap<(Agent, String), u64>,
     /// Conversations whose `usage_so_far` this process has actually observed a provider total for. A watermark
@@ -1750,7 +1753,7 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
 
 /// The agent child's environment: no API keys or endpoint overrides (subscription logins only), and RINGO_CHILD
 /// so an agent cannot start another shell; bounded reviews/designs remain available.
-fn agent_env(cmd: &mut Command) {
+pub fn agent_env(cmd: &mut Command) {
     for (key, _) in std::env::vars_os() {
         if withheld(&key.to_string_lossy()) {
             cmd.env_remove(&key);
@@ -1998,6 +2001,7 @@ impl Session {
             returned: Vec::new(),
             start: 1,
             usage_so_far: HashMap::new(),
+            cost_so_far: HashMap::new(),
             reasoning_so_far: HashMap::new(),
             usage_synced: HashSet::new(),
             mode: Mode::Ask,
@@ -2273,7 +2277,7 @@ impl Session {
     }
 
     pub fn steer(&mut self, id: usize, text: &str) -> bool {
-        if !self.steerable(id) {
+        if !self.steerable(id) || billing::typed_key(text) {
             return false;
         }
         let needs_connectors = self.wants_connectors(text);
@@ -2469,6 +2473,16 @@ impl Session {
                         output,
                     },
                 );
+            }
+        }
+        let costs: Vec<(String, String, f64)> = kept
+            .get_mut("cost")
+            .map(serde_json::Value::take)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        for (name, thread, cost) in costs {
+            if let Some(agent) = Agent::from_name(&name) {
+                self.cost_so_far.insert((agent, thread), cost);
             }
         }
         // Same watermark for Codex reasoning tokens, so a resumed thread's next turn counts only what it adds.
@@ -2817,13 +2831,23 @@ impl Session {
             .collect();
         last_turn_wall.sort();
         let copies = self.kept_copies();
+        // Claude's totals, for the conversations handed on and those of the copies
+        let mut cost: Vec<(&str, &str, f64)> = self
+            .cost_so_far
+            .iter()
+            .filter(|((agent, thread), _)| {
+                self.threads.get(agent) == Some(thread) || copies.iter().any(|c| c.task_thread.as_ref() == Some(thread))
+            })
+            .map(|((agent, thread), usd)| (agent.name(), thread.as_str(), *usd))
+            .collect();
+        cost.sort_by_key(|&(agent, thread, _)| (agent, thread));
         let kept = serde_json::json!({"threads": self.threads(), "told": self.carry(), "records": self.carry_record(),
                                       "separate": self.separate, "reached": reached, "usage": usage,
                                       "reasoning": reasoning, "refresh": refresh, "last_turn_wall": last_turn_wall,
                                       "observed_cache_ttl": observed_cache_ttl,
                                       "windows": windows, "conversation": conversation, "folder": self.repo,
                                       "about": about, "name": self.name, "saved": saved, "task": self.selected_task, "trace": self.trace,
-                                      "copies": copies});
+                                      "copies": copies, "cost": cost});
         let (path, part) = (self.dir.join(KEPT), self.dir.join(format!("{KEPT}.part")));
         // written whole, then renamed: a crash mid-write leaves the last one
         fs::write(&part, kept.to_string())
@@ -3759,11 +3783,7 @@ impl Session {
         let owner_words = self.owner_words.take();
         let owner_typed = owner_words.as_deref() == Some(prompt) && followup_from.is_none();
         if owner_words.as_deref().is_some_and(billing::typed_key) {
-            return Err(
-                "not sent: that looks like an API key, and an agent would keep it in its conversation. /billing takes a \
-                 key from the environment Ringo is started in"
-                    .into(),
-            );
+            return Err(billing::NOT_SENT.into());
         }
         let key = billing::for_turn(&self.root, agent)?;
         if let Some(model) = model
@@ -4242,6 +4262,22 @@ impl Session {
             job.fresh_thread = resume.is_none();
             job.sent_bytes = sent.len() as u64;
         }
+        if key.is_some()
+            && let Some(thread) = resume.clone()
+        {
+            let no_total = match spec.adapter {
+                Adapter::Claude => !self.cost_so_far.contains_key(&(agent, thread)),
+                _ if write => self.jobs[id - 1].so_far.total() == 0,
+                _ => !self.usage_so_far.contains_key(&(agent, thread)),
+            };
+            if no_total {
+                self.jobs[id - 1].push_log(
+                    "Ringo kept no total for this conversation, so what /billing counts for this turn may include \
+                     earlier turns"
+                        .into(),
+                );
+            }
+        }
         let acp_prompt = (spec.adapter == Adapter::Acp).then(|| sent.clone());
         let agent_command::PreparedCommand {
             cmd,
@@ -4316,7 +4352,8 @@ impl Session {
         // process kept for the next turn would go on using (`take_asks` reads only running jobs' folders).
         // A turn that mounts Track B's `ringo_tools` (opt-in) stays cold too: a warmed process keeps its original MCP
         // configuration, and the task grant and usage log it is bound to are this turn's.
-        // One that bills a key stays cold: a process of its own reports a cost that is this turn's alone.
+        // One that bills a key stays cold: its `--max-budget-usd` is for what one process spends, and no process that
+        // holds the key is to outlive its turn.
         let warm_eligible = !write
             && key.is_none()
             && !broker_active
@@ -4359,6 +4396,12 @@ impl Session {
             // the agent never got this turn's handoff, so its next turn is told those turns again
             self.roll_back_turn(id, agent, heard, untold);
             return Err(e);
+        }
+        if let Some(account) = self.jobs[id - 1].billed {
+            let turn = self.jobs[id - 1].dir.display().to_string();
+            if let Err(why) = billing::turn_started(&self.root, account, &turn) {
+                self.jobs[id - 1].push_log(format!("this turn is not counted in /billing: {why}"));
+            }
         }
         if let Some(from) = followup_from {
             // Ownership of the copy transfers to the new follow-up job only after spawn succeeds so COPIES, /quit,
@@ -5196,7 +5239,7 @@ impl Session {
                 _ => (used.total() > 0).then_some(used.total() as f64),
             };
             let kept = match cost {
-                Some(cost) => billing::add_spent(&self.root, account, cost),
+                Some(cost) => billing::turn_cost(&self.root, account, &job.dir.display().to_string(), cost),
                 None => Err("the agent did not say what it used".into()),
             };
             if let Err(why) = kept {
@@ -6496,7 +6539,25 @@ impl Session {
                                 job.first_unknown_event = Some(kind);
                             }
                         }
-                        Note::CostUsd(usd) => job.cost_usd = Some(job.cost_usd.unwrap_or(0.0) + usd),
+                        Note::CostUsd(total) => {
+                            if let Kind::Agent { agent, .. } = job.kind {
+                                let session = job.task_thread.clone().or_else(|| job.task_resume.clone());
+                                let before = [session.as_ref(), job.task_resume.as_ref()]
+                                    .into_iter()
+                                    .flatten()
+                                    .find_map(|s| self.cost_so_far.get(&(agent, s.clone())).copied())
+                                    .unwrap_or(0.0);
+                                // a session that crashed can report zero, which counts nothing
+                                if total > 0.0 || before == 0.0 {
+                                    // a total below the one before is a count that started again
+                                    let added = if total >= before { total - before } else { total };
+                                    job.cost_usd = Some(job.cost_usd.unwrap_or(0.0) + added);
+                                    if let Some(session) = session {
+                                        self.cost_so_far.insert((agent, session), total);
+                                    }
+                                }
+                            }
+                        }
                         Note::Permission(_) | Note::Unserved(_) => {} // handled above
                     }
                     if let Some(touched) = helped
@@ -13110,6 +13171,10 @@ sleep 10 & wait $!"#;
         assert!(s.steer(id, "what is in my jira sprint?"));
         let sent = rx.try_recv().unwrap().unwrap();
         assert!(sent.contains("jira"), "{sent}");
+
+        // A typed key never goes into a running turn.
+        assert!(!s.steer(id, &format!("use sk-ant-{}", "a1".repeat(20))));
+        assert!(rx.try_recv().is_err());
 
         // Once connectors are mounted on the running job, custom MCP steers go through directly.
         s.jobs[id - 1].connectors = true;

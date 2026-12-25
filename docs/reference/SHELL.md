@@ -67,20 +67,32 @@ unless you type its name ([what it does](LOCAL-WORKER.md#the-experimental-ollama
 Off unless you turn it on, for one agent at a time, and tried with Claude and Codex only. Set `ANTHROPIC_API_KEY` (for
 Codex, `OPENAI_API_KEY` or `CODEX_API_KEY`) before you start Ringo. Then `/billing claude api 5` says what that means and
 `/billing claude api 5 yes` does it: Claude's turns bill the key, up to 5 dollars a day. Codex's limit is in tokens, because
-Codex does not say what a turn costs. `/billing claude plan` goes back.
+Codex does not say what a turn costs. `/billing claude plan` goes back. The choice holds in every shell and project.
 
 - Ringo keeps the choice, the limit and the day's total in its state folder, and never the key. A line with a key in it is
-  not sent.
+  not sent, and not kept in the history of what you typed.
+- An agent of your own made from a billed one (`/agent add`) bills the key too.
 - The key goes to that one agent. Codex gets it over its input and does not save it, so its ChatGPT login stays as it is.
   Claude Code gets it in its environment and is told to keep it from its commands and MCP servers. It then also keeps other
   variables that look like keys from them, so a server that needs one does not work in such a turn.
 - At the limit no turn starts, on the key or on the plan. Claude Code is also told what is left of the day, and stops a turn
-  there; a Codex turn that has started goes on. What Claude's turns cost is its own estimate. A turn that ends before its
-  agent says what it used is not counted, and its log says so.
+  there; a Codex turn that has started goes on. Turns that run at once each start with all that is left, so together they
+  can pass the limit.
+- What Claude's turns cost is its own estimate. Its total takes in the earlier turns of a conversation, so Ringo keeps the
+  last one and counts what each turn added. For a conversation it kept no total for, the whole is counted, and the turn's
+  log says that it may include earlier turns.
+- `/billing` also says how many turns of the day have a cost that is not known: those stopped or failed before the agent
+  said what they used, and any still running.
 - It is never a fallback. A plan that is used up does not lead to a key, `@auto` picks no agent that bills one, and other
-  agents cannot ask it or give it a task. A turn that should bill the key and says that it uses the plan fails.
-- `ringo check` and reviews stay on the plan. A schedule that runs with Ringo closed does not have the variable, so an agent
-  that bills a key does not start there.
+  agents cannot ask it or hand it a task. A turn that should bill the key and says that it uses the plan fails.
+- What uses an agent that bills a key bills it too, within the limit: your schedules, automatic retries, revisions after a
+  review, `/discuss`, and the helpers of its own turns.
+- `ringo check` and reviews with their usual backends stay on the plan. A review backend you name yourself as `codex`,
+  `codex:COMMAND` or `claude:COMMAND` uses a key in your environment, as it did without `/billing`, and is not counted
+  here. A schedule that runs with Ringo closed does not have the variable, so an agent that bills a key does not start
+  there.
+- A `billing.json` that cannot be read is not taken for the plan: Claude and Codex turns do not start, and `/billing` says
+  which file to fix or remove.
 - The footer shows `API`, and `/usage` counts those tokens apart.
 
 ### Agents Ringo does not ship

@@ -4731,6 +4731,10 @@ impl App {
     fn submit(&mut self) {
         self.input_anchor = None;
         let line: String = self.input.iter().collect();
+        // before anything keeps or sends the line; it stays in the box, where the key can be taken out
+        if ringo_cli::billing::typed_key(&line) {
+            return self.say(format!("  {}", ringo_cli::billing::NOT_SENT));
+        }
         self.input.clear();
         self.cursor = 0;
         self.draft = None;
@@ -9825,6 +9829,27 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         a.s.shutdown();
         std::fs::remove_dir_all(repo).unwrap();
         std::fs::remove_file(fake).unwrap();
+    }
+
+    #[test]
+    fn a_typed_key_is_kept_nowhere_and_sent_to_no_one() {
+        let mut a = app(&["claude"]);
+        let key = format!("sk-ant-{}", "a1".repeat(20));
+        for command in ["", "/research ", "/design ", "@claude ", "/separate @claude "] {
+            let line = format!("{command}use {key}");
+            a.input = line.chars().collect();
+            a.cursor = a.input.len();
+            a.submit();
+            let said = a.out.iter().map(|o| format!("{o:?}")).collect::<String>();
+            assert!(said.contains("not sent") && !said.contains(&key), "{command}: {said}");
+            assert!(
+                a.history.is_empty() && a.queue.is_empty() && a.s.jobs.is_empty(),
+                "{command}"
+            );
+            // the line stays in the box, to take the key out of
+            assert_eq!(a.input.iter().collect::<String>(), line);
+        }
+        a.s.shutdown();
     }
 
     #[test]

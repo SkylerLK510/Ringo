@@ -189,6 +189,7 @@ fn installed_version(path: &Path, state_dir: &Path) -> Option<String> {
     ));
     let mut cmd = Command::new(path);
     cmd.arg("--version");
+    ringo_cli::agent_env(&mut cmd);
     let ok = bounded(cmd, &log, Duration::from_secs(10)) == Some(true);
     let text = fs::read_to_string(&log).unwrap_or_default();
     let _ = fs::remove_file(&log);
