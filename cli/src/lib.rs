@@ -5597,6 +5597,24 @@ impl Session {
                 self.told.entry(agent).or_insert(untold);
             }
         }
+        // A conversation turn's reply goes to the local model, when one is set up. Not a copy's or a helper's (they
+        // write nothing to the session's ledger), a lane's (the other agents must not hear it), a /compact's (no
+        // reply of the agent's own) or one from before /clear. A read-mode turn is a conversation turn too.
+        let job = &self.jobs[id - 1];
+        if status == Status::Done
+            && matches!(job.kind, Kind::Agent { write: false, .. })
+            && job.asked_by.is_none()
+            && job.lane.is_none()
+            && job.title_full.trim() != "/compact"
+            && id >= self.start
+            && job.helper.is_none()
+            && let Some(extractor) = &self.extractor
+            && let reply = job.reply()
+            && !reply.trim().is_empty()
+            && let Err(why) = extractor.submit(id as u32, reply)
+        {
+            self.record_diagnostic("slm-delta", why);
+        }
         // A resumed read turn whose saved session is gone, poisoned, or returned an empty `no final reply`
         // with zero work cannot recover by resuming the same session ID again (even across `/restart`).
         // Reset the agent's native session so the next turn starts fresh from Ringo's record.
@@ -5635,24 +5653,6 @@ impl Session {
             if let Some(line) = self.learn_cache_ttl(id) {
                 self.jobs[id - 1].push_log(line);
             }
-        }
-        // A conversation turn's reply goes to the local model, when one is set up. Not a copy's or a helper's (they
-        // write nothing to the session's ledger), a lane's (the other agents must not hear it), a /compact's (no
-        // reply of the agent's own) or one from before /clear. A read-mode turn is a conversation turn too.
-        let job = &self.jobs[id - 1];
-        if status == Status::Done
-            && matches!(job.kind, Kind::Agent { write: false, .. })
-            && job.asked_by.is_none()
-            && job.lane.is_none()
-            && job.title_full.trim() != "/compact"
-            && id >= self.start
-            && job.helper.is_none()
-            && let Some(extractor) = &self.extractor
-            && let reply = job.reply()
-            && !reply.trim().is_empty()
-            && let Err(why) = extractor.submit(id as u32, reply)
-        {
-            self.record_diagnostic("slm-delta", why);
         }
         let job = &mut self.jobs[id - 1];
         job.asks.clear(); // nobody is waiting for these answers any more
