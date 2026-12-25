@@ -1061,7 +1061,8 @@ main()
 );
 
 /// python_units of every (source, points) in one `python3` process (structured mode).
-pub fn python_units_many(requests: &[(&str, &BTreeSet<u64>)]) -> Result<Vec<Units>> {
+/// An exception is the answer of the source that raised it, and the last one: later sources are not looked at.
+pub fn python_units_many(requests: &[(&str, &BTreeSet<u64>)]) -> Result<Vec<Result<Units>>> {
     if requests.is_empty() {
         return Ok(Vec::new());
     }
@@ -1105,8 +1106,7 @@ pub fn python_units_many(requests: &[(&str, &BTreeSet<u64>)]) -> Result<Vec<Unit
         let Some(parsed) = parsed else {
             return Err(Error::os(format!("{name} could not run python_units ({status})")));
         };
-        let mut results = Vec::with_capacity(parsed.len());
-        for value in parsed {
+        let units = |value: &serde_json::Value| {
             if let Some(raised) = value.get("raised") {
                 let exc = raised[0].as_str().unwrap_or("Exception");
                 return Err(Error::new(
@@ -1115,8 +1115,7 @@ pub fn python_units_many(requests: &[(&str, &BTreeSet<u64>)]) -> Result<Vec<Unit
                 ));
             }
             if value.is_null() {
-                results.push(None);
-                continue;
+                return Ok(None);
             }
             let mut units = Vec::new();
             for item in value.as_array().into_iter().flatten() {
@@ -1125,15 +1124,27 @@ pub fn python_units_many(requests: &[(&str, &BTreeSet<u64>)]) -> Result<Vec<Unit
                 };
                 units.push((a, b, n.to_string()));
             }
-            results.push(Some(units));
-        }
-        Ok(results)
+            Ok(Some(units))
+        };
+        Ok(parsed.iter().map(units).collect())
     }
 }
 
 /// python_units of one source through `python3`.
 pub fn python_units(source: &str, points: &BTreeSet<u64>) -> Result<Units> {
-    Ok(python_units_many(&[(source, points)])?.pop().unwrap_or(None))
+    python_units_many(&[(source, points)])?.pop().unwrap_or(Ok(None))
+}
+
+/// The lines whose enclosing units structured mode asks for: the changed ones, and for a deletion the line above it,
+/// past blank lines (git may put the deleted lines after a blank one).
+fn unit_points(raw: &[&str], points: &BTreeSet<u64>, neighbors: &BTreeSet<u64>) -> BTreeSet<u64> {
+    let blank = |r: &str| r.trim_matches([' ', '\t', '\x0c']).is_empty();
+    let mut asked = points.clone();
+    for &n in neighbors {
+        let top = n.min(raw.len() as u64);
+        asked.insert((1..=top).rev().find(|&k| !blank(raw[(k - 1) as usize])).unwrap_or(n));
+    }
+    asked
 }
 
 /// Names on definition-like changed lines and in hunk headers, for any language.
@@ -2809,50 +2820,9 @@ fn _build(
     let mut wfiles: Vec<Wide> = Vec::new(); // windowed changed files, in change order
     let mut fallbacks: Vec<String> = Vec::new(); // structured mode: large changed files windowed without structure, and why
     let (mut compact_count, mut compact_saved) = (0, 0);
-    let mut preloaded_blobs: Option<Vec<Option<String>>> = None;
-    let mut precomputed_units: HashMap<usize, Units> = HashMap::new();
-    if windowed && structured {
-        let mut blobs = Vec::with_capacity(changed.len());
-        let mut py_inputs: Vec<(usize, BTreeSet<u64>)> = Vec::new();
-        let blank = |r: &str| r.trim_matches([' ', '\t', '\x0c']).is_empty();
-        for (idx, path) in changed.iter().enumerate() {
-            let text = blob(repo, &head_id, path, Some(objects))?;
-            let at = pair_of[path.as_str()];
-            if path.ends_with(".py")
-                && !kinds.contains_key(&at)
-                && !(compact && READMES.contains(&path.as_str()))
-                && let Some(ref src) = text
-                && src.len() > WHOLE_FILE as usize
-            {
-                let raw = line_rows(src);
-                let mut asked = points[&at].clone();
-                for &n in &neighbors[&at] {
-                    let top = n.min(raw.len() as u64);
-                    asked.insert((1..=top).rev().find(|&k| !blank(raw[(k - 1) as usize])).unwrap_or(n));
-                }
-                py_inputs.push((idx, asked));
-            }
-            blobs.push(text);
-        }
-        if !py_inputs.is_empty() {
-            let batch = {
-                let reqs: Vec<(&str, &BTreeSet<u64>)> = py_inputs
-                    .iter()
-                    .map(|(idx, asked)| (blobs[*idx].as_deref().expect("checked Some"), asked))
-                    .collect();
-                python_units_many(&reqs)?
-            };
-            for ((idx, _), units) in py_inputs.into_iter().zip(batch) {
-                precomputed_units.insert(idx, units);
-            }
-        }
-        preloaded_blobs = Some(blobs);
-    }
+    let mut units_of: Option<HashMap<usize, Result<Units>>> = None; // by place in `changed`, asked for in one go
     for (idx, path) in changed.iter().enumerate() {
-        let text = match preloaded_blobs.as_mut() {
-            Some(blobs) => blobs[idx].take(),
-            None => blob(repo, &head_id, path, Some(objects))?,
-        };
+        let text = blob(repo, &head_id, path, Some(objects))?;
         let label = format!("=== {path} (after the change) ===\n");
         let coverage = sections
             .get(path.as_str())
@@ -2884,7 +2854,34 @@ fn _build(
                 let at = pair_of[path.as_str()];
                 let mut units = None;
                 if structured && path.ends_with(".py") {
-                    units = precomputed_units.remove(&idx).unwrap_or(None);
+                    if units_of.is_none() {
+                        // Every large Python file from here on goes to one python3. A file that cannot be read ends the
+                        // list: its own turn in this loop reports it, after the errors of the files before it.
+                        let mut asked = vec![(idx, text.clone(), unit_points(&raw, &points[&at], &neighbors[&at]))];
+                        for (later, path) in changed.iter().enumerate().skip(idx + 1) {
+                            let at = pair_of[path.as_str()];
+                            if !path.ends_with(".py")
+                                || kinds.contains_key(&at)
+                                || (compact && READMES.contains(&path.as_str()))
+                            {
+                                continue;
+                            }
+                            let Ok(source) = blob(repo, &head_id, path, Some(objects)) else {
+                                break;
+                            };
+                            if let Some(source) = source.filter(|s| s.len() > WHOLE_FILE as usize) {
+                                let wanted = unit_points(&line_rows(&source), &points[&at], &neighbors[&at]);
+                                asked.push((later, source, wanted));
+                            }
+                        }
+                        let requests: Vec<_> = asked.iter().map(|(_, s, p)| (s.as_str(), p)).collect();
+                        let found = python_units_many(&requests)?;
+                        units_of = Some(asked.iter().map(|(n, ..)| *n).zip(found).collect());
+                    }
+                    units = units_of
+                        .as_mut()
+                        .and_then(|found| found.remove(&idx))
+                        .unwrap_or_else(|| Err(Error::os(format!("python_units gave no answer for {path}"))))?;
                     if units.is_none() {
                         let reason = if text.replace("\r\n", "").contains('\r') {
                             "lone CR makes AST and git line coordinates differ"
