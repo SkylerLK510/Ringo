@@ -1028,6 +1028,8 @@ pub struct Session {
     named: BTreeSet<PathBuf>,
     /// Rules the owner allowed for this session: answered at once, and given to every later Claude turn.
     pub allowed: BTreeSet<String>,
+    /// Command rules the owner explicitly allowed to run outside Ringo's sandbox (`run!`/`start!`/`term!`) this session.
+    pub allowed_free: BTreeSet<String>,
     /// Plain lines the ask call answered with `ROUTE: <route>` (a task, not a question): (ask job, route), for the
     /// shell to start.
     pub routed: VecDeque<(usize, String)>,
@@ -1808,6 +1810,7 @@ impl Session {
             free_rules: free_rules(root),
             named: BTreeSet::new(),
             allowed: BTreeSet::new(),
+            allowed_free: BTreeSet::new(),
             routed: VecDeque::new(),
             owner_words: None,
             tx,
@@ -5763,7 +5766,10 @@ impl Session {
         };
         if decision == Decision::Session {
             match p.tool == parse::WORK {
-                true => self.allowed.extend(p.wants.rules()),
+                true => {
+                    self.allowed.extend(p.wants.rules());
+                    self.allowed_free.extend(p.wants.free_command_rules());
+                }
                 false => {
                     self.allowed.insert(p.rule.clone());
                 }
@@ -5881,7 +5887,11 @@ impl Session {
         if by_cage {
             return Some("");
         }
-        let runs = |c: &gate::Asked| held && !c.free || gate::goes_ahead(&c.command, &rules);
+        let free_rules: Vec<String> = self.free_rules.iter().chain(&self.allowed_free).cloned().collect();
+        let runs = |c: &gate::Asked| match c.free {
+            true => gate::goes_ahead(&c.command, &free_rules),
+            false => held || gate::goes_ahead(&c.command, &rules),
+        };
         let writes = |w: &String| held && cage::is_temporary(Path::new(w)) || gate::reaches(&rules, "Edit", w);
         let types = |t: &gate::Typing| caged(t) || t.rule().is_some_and(|rule| rules.contains(&rule));
         let reads = |r: &String| job.archive.as_deref() == Some(Path::new(r)) || gate::reaches(&rules, "Read", r);
@@ -9056,6 +9066,55 @@ sleep 10 & wait $!"#;
             s.decide(id, Decision::Deny).unwrap();
             assert!(!typed(&s, "type @1 sudo ls").0 && typed(&s, "type @1 ls").0);
         }
+    }
+
+    /// Approving a sandboxed `run` for the session must never silently escalate to an unsandboxed `run!`.
+    #[cfg(unix)]
+    #[test]
+    fn session_approval_of_sandboxed_run_never_escalates_to_free_run() {
+        let mut s = record_session();
+        (s.native_strict, s.mode) = (true, Mode::Ask);
+        let agent = Agent::from_name("claude").unwrap();
+        let id = s.new_job(Kind::Agent { agent, write: false }, "x").unwrap();
+        let file = s.dir.join("access-escalation.json");
+        s.jobs[id - 1].judged = true;
+        s.jobs[id - 1].leave = Some(Leave {
+            file,
+            edit: true,
+            boxed: true,
+            access: Default::default(),
+        });
+        s.put_access(id, s.access(id)).unwrap();
+        let ask = |s: &mut Session, steps: &str| -> Option<String> {
+            let input = serde_json::json!({ "steps": steps });
+            let p = parse::work_permission("0".into(), &input, Path::new(""), None);
+            s.tx.send(Event::Note(id, Note::Permission(p))).unwrap();
+            s.pump();
+            s.jobs[id - 1].asks.back().map(|p| p.what.clone())
+        };
+
+        // 1. In Ask mode, approving sandboxed `run cargo test` for the session allows later `run cargo test`,
+        //    but `run! cargo test` (outside the sandbox) must still prompt.
+        assert!(ask(&mut s, "run cargo test").is_some());
+        s.decide(id, Decision::Session).unwrap();
+        assert_eq!(ask(&mut s, "run cargo test --lib"), None);
+        assert!(
+            ask(&mut s, "run! cargo test --lib").is_some(),
+            "session approval of sandboxed run must not auto-allow run!"
+        );
+        s.decide(id, Decision::Deny).unwrap();
+
+        // 2. In Auto mode, approving a mixed call (`run ls` + `run! docker ps`) for the session allows
+        //    `run! docker ps`, but must not allow `run! ls`.
+        s.mode = Mode::Auto;
+        assert!(ask(&mut s, "run ls\nrun! docker ps").is_some());
+        s.decide(id, Decision::Session).unwrap();
+        assert_eq!(ask(&mut s, "run! docker ps"), None);
+        assert!(
+            ask(&mut s, "run! ls").is_some(),
+            "mixed call session approval must not promote sandboxed `run ls` to `run! ls`"
+        );
+        s.decide(id, Decision::Deny).unwrap();
     }
 
     #[test]
