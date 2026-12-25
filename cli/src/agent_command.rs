@@ -338,6 +338,7 @@ impl Session {
                 // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy: raise Codex's
                 // native auto-compact ceiling so Codex does not compact natively on top of Ringo's handoff (unless
                 // the owner set model_auto_compact_token_limit in config.toml or disabled Ringo compaction).
+                // Codex clamps 1_000_000 to 90% of the model window (e.g. 450k on 500k), keeping a mid-turn safety backstop.
                 // A window the owner chose with /compaction is Codex's limit instead, at nine tenths of it: past Ringo's
                 // between-turn start at four fifths, so Codex compacts only a turn that outgrows the window mid-way.
                 if self.context_mode != context_policy::Mode::Off && !self.codex_sets("model_auto_compact_token_limit")
@@ -688,19 +689,20 @@ impl Session {
                     cmd.args(["--effort", effort]);
                 }
                 // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy rather than
-                // letting Claude Code auto-compact natively on top of Ringo's handoff (unless the owner opted in
+                // letting Claude Code auto-compact early on top of Ringo's handoff (unless the owner opted in
                 // via env or disabled Ringo compaction with RINGO_CONTEXT=off).
-                // A window the owner chose with /compaction is told to Claude Code as its own (autoCompactWindow),
-                // which it caps at what the model allows: Ringo starts the conversation fresh between turns at four
-                // fifths of it, and Claude compacts only a turn that outgrows the window mid-way.
+                // Always pass CLAUDE_CODE_AUTO_COMPACT_WINDOW (never DISABLE_AUTO_COMPACT=1) so a runaway single
+                // turn still has a mid-turn safety backstop instead of hitting a hard prompt-too-long error.
+                // Claude Code caps autoCompactWindow at what the model allows: with /compaction, Ringo starts fresh
+                // between turns at four fifths of the chosen window; without one, it uses CLAUDE_ADAPTIVE_BACKSTOP_WINDOW.
                 if self.context_mode != context_policy::Mode::Off
                     && std::env::var_os("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none()
                     && std::env::var_os("DISABLE_AUTO_COMPACT").is_none()
                 {
-                    match self.compaction_window {
-                        Some(window) => cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", window.to_string()),
-                        None => cmd.env("DISABLE_AUTO_COMPACT", "1"),
-                    };
+                    let window = self
+                        .compaction_window
+                        .unwrap_or(context_policy::CLAUDE_ADAPTIVE_BACKSTOP_WINDOW);
+                    cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", window.to_string());
                 }
                 if let Some(session) = resume {
                     cmd.args(["--resume", session]);

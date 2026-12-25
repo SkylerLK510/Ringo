@@ -238,12 +238,32 @@ pub fn could_start_fresh(fills: u64, base: Option<u64>, cold: bool, price: Price
     let best = fills.saturating_sub(base) * RHO_PERCENT_KEPT / 100;
     best > 0 && (cold || (best >= MIN_SAVING_PER_CALL && warm_margin(fills, base, 0, price) > 0))
 }
-/// Assumed prompt-cache lifetime of a Claude subscription turn, in seconds.
+/// Assumed prompt-cache lifetime of a Claude subscription turn (1-hour default), in seconds.
 pub const CLAUDE_TTL_S: u64 = 3600;
+/// Short 5-minute prompt-cache lifetime for Claude when 5m caching is forced or configured via env.
+pub const CLAUDE_TTL_5M_S: u64 = 300;
+/// High-ceiling auto-compact backstop window for Claude Code when Ringo manages compaction
+/// between turns (adaptive/static without an explicit `/compaction` window). Claude Code caps
+/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` at the model's window, so normal turns stay under Ringo's
+/// between-turn policy while a runaway single turn still compacts mid-turn instead of overflowing.
+pub const CLAUDE_ADAPTIVE_BACKSTOP_WINDOW: u64 = 800_000;
 /// Assumed prompt-cache lifetime of a Codex turn, in seconds (not documented by the provider).
 pub const CODEX_TTL_S: u64 = 1800;
 /// Assumed KV-cache lifetime of a local Ollama/llama.cpp slot, in seconds (default 5 min keep-alive).
 pub const LOCAL_TTL_S: u64 = 300;
+
+/// Effective Claude prompt-cache TTL in seconds, honoring `FORCE_PROMPT_CACHING_5M` and
+/// `CLAUDE_CODE_PROMPT_CACHE_TTL` when set.
+pub fn claude_ttl_s(ttl_env: Option<&str>, force_5m: Option<&str>) -> u64 {
+    if force_5m.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")) {
+        return CLAUDE_TTL_5M_S;
+    }
+    match ttl_env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("5m" | "300" | "300s") => CLAUDE_TTL_5M_S,
+        Some("1h" | "60m" | "3600" | "3600s") => CLAUDE_TTL_S,
+        _ => CLAUDE_TTL_S,
+    }
+}
 /// Safety ceiling (85% of context window) above which even an open edit-without-test transaction
 /// yields to compaction to avoid hard context overflow.
 pub const EDIT_TX_SAFETY_PERCENT: u64 = 85;
@@ -1108,5 +1128,19 @@ mod tests {
         // With Opus 5.5's one-hour cache write at twice the input price, reading back a quarter of the carried
         // context costs more than five cached reads of all of it: warm, only the handoff threshold starts Claude fresh.
         assert_eq!(warm_record_room(900_000, 9_700, Price::CLAUDE), 0);
+    }
+
+    #[test]
+    fn claude_ttl_honors_env_overrides() {
+        assert_eq!(claude_ttl_s(None, None), CLAUDE_TTL_S);
+        assert_eq!(claude_ttl_s(Some("1h"), None), CLAUDE_TTL_S);
+        assert_eq!(claude_ttl_s(Some("3600s"), None), CLAUDE_TTL_S);
+        assert_eq!(claude_ttl_s(Some("5m"), None), CLAUDE_TTL_5M_S);
+        assert_eq!(claude_ttl_s(Some(" 300 "), None), CLAUDE_TTL_5M_S);
+        assert_eq!(claude_ttl_s(Some("300s"), None), CLAUDE_TTL_5M_S);
+        assert_eq!(claude_ttl_s(Some("1h"), Some("1")), CLAUDE_TTL_5M_S);
+        assert_eq!(claude_ttl_s(None, Some("true")), CLAUDE_TTL_5M_S);
+        assert_eq!(claude_ttl_s(None, Some("0")), CLAUDE_TTL_S);
+        assert_eq!(claude_ttl_s(Some("unknown"), None), CLAUDE_TTL_S);
     }
 }

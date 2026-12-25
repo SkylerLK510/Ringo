@@ -622,6 +622,9 @@ pub struct Job {
     /// The wall-clock time the job started: `started` is monotonic and does not run while the computer sleeps, so
     /// the two clocks disagree by the length of a sleep (see `awake::slept_secs`).
     wall_start: SystemTime,
+    /// The wall-clock time the job ended: unlike `started.elapsed()`, this advances while the computer sleeps,
+    /// so prompt-cache idle detection stays accurate across Mac sleep.
+    wall_end: Option<SystemTime>,
     /// A turn that started fresh from Ringo's record: the inline handoff text and record.md, in bytes.
     record_bytes: Option<(u64, Option<u64>)>,
     /// Only an archive actually referenced in this turn's handoff can be read.
@@ -963,6 +966,9 @@ pub struct Session {
     reached_before: HashSet<Agent>,
     /// How full each agent's conversation is, in tokens, as its latest call read it (see `handoff`).
     context: HashMap<Agent, u64>,
+    /// Wall-clock end time of each agent's latest completed turn, persisted in `resume.json` so
+    /// cache-warmth / idle compaction stays accurate across `/restart` and `ringo --resume`.
+    last_turn_wall: HashMap<Agent, SystemTime>,
     /// Each agent's model window, as its CLI last reported it (`Note::Window`); kept across `/clear`, as it is the
     /// model's, not the conversation's.
     windows: HashMap<Agent, u64>,
@@ -1933,6 +1939,7 @@ impl Session {
             name: String::new(),
             reached_before: HashSet::new(),
             context: HashMap::new(),
+            last_turn_wall: HashMap::new(),
             windows: HashMap::new(),
             heard: HashMap::new(),
             handoff_at: HANDOFF_AT,
@@ -2431,6 +2438,19 @@ impl Session {
                 self.reasoning_so_far.insert((agent, thread), n);
             }
         }
+        // Wall-clock end time of each agent's last completed turn, so idle/cold-cache compaction survives
+        // `/restart` and `ringo --resume` instead of resetting `idle_s` to None.
+        let last_turn_wall: Vec<(String, u64)> = kept
+            .get_mut("last_turn_wall")
+            .map(serde_json::Value::take)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        for (name, secs) in last_turn_wall {
+            if let Some(agent) = Agent::from_name(&name).filter(|a| self.threads.contains_key(a)) {
+                self.last_turn_wall
+                    .insert(agent, std::time::UNIX_EPOCH + Duration::from_secs(secs));
+            }
+        }
         // A conversation the provider compacted before the shell ended still owes the complete owner task state: the
         // pending refresh goes on with it (same thread, same usage), and every acknowledgement cursor of that agent on
         // it is removed again, so a cursor that survived (a failed removal, or one written back) is never resumed at
@@ -2721,10 +2741,22 @@ impl Session {
             .map(|(&agent, &w)| (agent.name(), w))
             .collect();
         windows.sort();
+        let mut last_turn_wall: Vec<(&str, u64)> = self
+            .last_turn_wall
+            .iter()
+            .filter(|(agent, _)| self.threads.contains_key(agent))
+            .filter_map(|(&agent, &ended)| {
+                ended
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| (agent.name(), d.as_secs()))
+            })
+            .collect();
+        last_turn_wall.sort();
         let copies = self.kept_copies();
         let kept = serde_json::json!({"threads": self.threads(), "told": self.carry(), "records": self.carry_record(),
                                       "separate": self.separate, "reached": reached, "usage": usage,
-                                      "reasoning": reasoning, "refresh": refresh,
+                                      "reasoning": reasoning, "refresh": refresh, "last_turn_wall": last_turn_wall,
                                       "windows": windows, "conversation": conversation, "folder": self.repo,
                                       "about": about, "name": self.name, "saved": saved, "task": self.selected_task, "trace": self.trace,
                                       "copies": copies});
@@ -2780,6 +2812,7 @@ impl Session {
         self.reasoning_so_far.remove(&(agent, old.clone()));
         self.usage_synced.remove(&(agent, old));
         self.context.remove(&agent);
+        self.last_turn_wall.remove(&agent);
         self.task_validators.retain(|(a, _), _| *a != agent);
         true
     }
@@ -2889,7 +2922,7 @@ impl Session {
             .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
             .collect();
         let last = mine.last();
-        let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
+        let idle_s = self.idle_secs(agent, last.map(|j| **j));
         let ttl_s = agent.spec().adapter.protocol().cache_ttl_s();
         let cold = idle_s.is_some_and(|i| i > ttl_s);
         let price = self.price_of(agent);
@@ -2922,6 +2955,24 @@ impl Session {
             self.context_window(agent).unwrap_or(0),
             self.edit_tx_guard && last.is_some_and(|j| !j.touched.is_empty() && !j.ran),
         ))
+    }
+
+    /// Wall-clock seconds since `agent`'s last completed turn ended, surviving Mac sleep and `/restart`.
+    /// Prefers the in-session `Job::wall_end`, then persisted `last_turn_wall` from `resume.json`;
+    /// falls back to monotonic elapsed if `wall_end` is unset or the system wall clock moved backwards.
+    pub(crate) fn idle_secs(&self, agent: Agent, last: Option<&Job>) -> Option<u64> {
+        if last.is_some_and(|j| j.running()) {
+            return None;
+        }
+        let ended = last
+            .and_then(|j| j.wall_end)
+            .or_else(|| self.last_turn_wall.get(&agent).copied());
+        if let Some(ended) = ended
+            && let Ok(d) = SystemTime::now().duration_since(ended)
+        {
+            return Some(d.as_secs());
+        }
+        last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()))
     }
 
     /// Whether Claude and Codex read turns get the session-scoped `ringo context-server` MCP tools. Opt-in with
@@ -2957,7 +3008,7 @@ impl Session {
                 .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
                 .collect();
             let last = mine.last();
-            let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
+            let idle_s = self.idle_secs(agent, last.map(|j| **j));
             let ttl_s = agent.spec().adapter.protocol().cache_ttl_s();
             let warmth = match idle_s {
                 Some(i) if i > ttl_s => format!("cold ({}m idle)", i / 60),
@@ -3188,6 +3239,7 @@ impl Session {
         self.reasoning_so_far.clear();
         self.usage_synced.clear();
         self.context.clear();
+        self.last_turn_wall.clear();
         self.heard.clear();
         self.told.clear();
         self.before.clear();
@@ -3468,6 +3520,7 @@ impl Session {
             record_bytes: None,
             archive: None,
             wall_start: SystemTime::now(),
+            wall_end: None,
             cli_version: None,
             limit: None,
             rate_limits: None,
@@ -4808,8 +4861,15 @@ impl Session {
             Kind::Agent { agent, .. } => self.price_of(agent),
             _ => context_policy::Price::TOKENS,
         };
+        let now_wall = SystemTime::now();
+        if let Kind::Agent { agent, write: false } = self.jobs[id - 1].kind
+            && self.jobs[id - 1].title_full.trim() != "/compact"
+        {
+            self.last_turn_wall.insert(agent, now_wall);
+        }
         let job = &mut self.jobs[id - 1];
         job.elapsed = Some(job.started.elapsed());
+        job.wall_end = Some(now_wall);
         // The monotonic clock stops while the computer sleeps and the wall clock does not: a turn whose wall time ran
         // more than 60 s past its own elapsed time had the computer asleep under it, and a connection that broke then
         // is the sleep's doing, not the backend's.
@@ -12271,5 +12331,162 @@ mod search_tests {
         assert!(found[0].matched.contains("parser"));
         assert_eq!(clean_shown(&found[0].name), "alpha]9;x");
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod compaction_gap_tests {
+    use super::*;
+
+    fn temp_repo(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ringo-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn claude_adaptive_mode_sets_backstop_window_instead_of_disabling_auto_compact() {
+        let dir = temp_repo("claude-backstop");
+        let mut s = Session::new(&dir).unwrap();
+        s.programs.insert(Agent::from_name("claude").unwrap(), PathBuf::from("/usr/bin/true"));
+        s.add_job(
+            Kind::Agent {
+                agent: Agent::from_name("claude").unwrap(),
+                write: false,
+            },
+            "hello",
+        )
+        .unwrap();
+
+        let env_of = |s: &mut Session| -> HashMap<String, Option<String>> {
+            let prepared = s
+                .prepare_agent_command(agent_command::CommandRequest {
+                    agent: Agent::from_name("claude").unwrap(),
+                    id: 1,
+                    write: false,
+                    edits: false,
+                    connectors: false,
+                    prompt: "hello",
+                    cwd: &dir,
+                    dir: &dir,
+                    resume: None,
+                    chosen_model: None,
+                    sent: "hello".into(),
+                    content: serde_json::Value::Null,
+                    own: None,
+                    own_model: None,
+                    own_tools: None,
+                    ws_ctx: None,
+                    ws_in_prefix: false,
+                    raw_owner_turn: true,
+                })
+                .unwrap();
+            prepared
+                .cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+
+        // Adaptive mode without an explicit /compaction window passes the high-ceiling backstop, never DISABLE_AUTO_COMPACT=1.
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.compaction_window = None;
+        let envs = env_of(&mut s);
+        assert_eq!(
+            envs.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            Some(&Some(context_policy::CLAUDE_ADAPTIVE_BACKSTOP_WINDOW.to_string()))
+        );
+        assert!(!envs.contains_key("DISABLE_AUTO_COMPACT"));
+
+        // Explicit /compaction window still overrides the backstop.
+        s.context_mode = context_policy::Mode::Static;
+        s.compaction_window = Some(250_000);
+        let envs = env_of(&mut s);
+        assert_eq!(
+            envs.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            Some(&Some("250000".to_string()))
+        );
+        assert!(!envs.contains_key("DISABLE_AUTO_COMPACT"));
+
+        // Mode::Off leaves Claude Code's native auto-compact untouched.
+        s.context_mode = context_policy::Mode::Off;
+        s.compaction_window = None;
+        let envs = env_of(&mut s);
+        assert!(!envs.contains_key("CLAUDE_CODE_AUTO_COMPACT_WINDOW"));
+        assert!(!envs.contains_key("DISABLE_AUTO_COMPACT"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn idle_secs_detects_sleep_gap_from_wall_end_despite_fresh_monotonic_clock() {
+        let dir = temp_repo("sleep-idle");
+        let mut s = Session::new(&dir).unwrap();
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.threads.insert(Agent::from_name("claude").unwrap(), "t-1".into());
+        s.context.insert(Agent::from_name("claude").unwrap(), 90_000);
+        s.bases.insert(Agent::from_name("claude").unwrap(), VecDeque::from([10_000]));
+        let id = s
+            .add_job(
+                Kind::Agent {
+                    agent: Agent::from_name("claude").unwrap(),
+                    write: false,
+                },
+                "inspect repo",
+            )
+            .unwrap();
+        // Simulate Mac sleep: monotonic `started` is fresh, but wall-clock `wall_end` was 4000s (> 1h TTL) ago.
+        let job = &mut s.jobs[id - 1];
+        job.status = Status::Done;
+        job.elapsed = Some(Duration::from_secs(1));
+        job.wall_end = Some(SystemTime::now() - Duration::from_secs(4_000));
+
+        let idle = s.idle_secs(Agent::from_name("claude").unwrap(), Some(&s.jobs[id - 1])).unwrap();
+        assert!(idle >= 3_995, "expected wall-clock idle >= 3995s, got {idle}s");
+        let verdict = s.adaptive_preview(Agent::from_name("claude").unwrap()).unwrap();
+        assert_eq!(verdict.action, context_policy::Action::Fresh);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keep_and_go_on_preserve_last_turn_wall_across_restart() {
+        let dir = temp_repo("restart-idle");
+        let mut s = Session::new(&dir).unwrap();
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.threads.insert(Agent::from_name("claude").unwrap(), "t-resume".into());
+        s.context.insert(Agent::from_name("claude").unwrap(), 90_000);
+        s.last_turn_wall
+            .insert(Agent::from_name("claude").unwrap(), SystemTime::now() - Duration::from_secs(4_000));
+
+        let kept_path = s.keep(None).unwrap();
+
+        let mut s2 = Session::new(&dir).unwrap();
+        s2.context_mode = context_policy::Mode::Adaptive;
+        s2.bases.insert(Agent::from_name("claude").unwrap(), VecDeque::from([10_000]));
+        assert!(s2.go_on(&kept_path).is_some());
+
+        let idle = s2.idle_secs(Agent::from_name("claude").unwrap(), None).unwrap();
+        assert!(idle >= 3_990, "expected persisted wall idle >= 3990s, got {idle}s");
+        let report = s2.context_report(&[Agent::from_name("claude").unwrap()]);
+        assert!(report.contains("cold ("), "expected cold cache in report, got:
+{report}");
+        let verdict = s2.adaptive_preview(Agent::from_name("claude").unwrap()).unwrap();
+        assert_eq!(verdict.action, context_policy::Action::Fresh);
+
+        let _ = fs::remove_dir_all(dir);
     }
 }
