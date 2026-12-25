@@ -491,9 +491,22 @@ pub struct Backend {
     pub subscription_auth: Option<bool>,
     pub lean: Option<bool>,
     pub tools: Option<Vec<String>>,
+    /// Nothing will read this call's prompt again, so Claude does not write it to its cache (see for_plan).
+    pub uncached: bool,
 }
 
 impl Backend {
+    /// The backend for a run of `plan`. Claude Code writes every prompt to its cache, which on a subscription costs
+    /// twice the tokens' price. Passes share their material, so a plan of several reads it back. A plan of one never does.
+    pub fn for_plan(mut self, plan: &Value) -> Self {
+        let one = plan
+            .get("passes")
+            .and_then(Value::as_array)
+            .is_some_and(|p| p.len() == 1);
+        self.uncached = one && self.style == "claude";
+        self
+    }
+
     /// The dict, in backend()'s key order.
     pub fn to_value(&self) -> Value {
         let mut m = Map::new();
@@ -514,6 +527,9 @@ impl Backend {
                 "tools".into(),
                 Value::Array(t.iter().cloned().map(Value::String).collect()),
             );
+        }
+        if self.uncached {
+            m.insert("uncached".into(), Value::Bool(true));
         }
         Value::Object(m)
     }
@@ -2157,6 +2173,7 @@ pub fn backend(spec: &str) -> Result<Backend> {
         subscription_auth,
         lean,
         tools,
+        uncached: false,
     })
 }
 
@@ -2278,6 +2295,7 @@ pub fn call(
             codex_home: true,
             lean: backend.lean.unwrap_or(false),
             watch,
+            ..Isolated::default()
         };
         return match backends::run_isolated(&argv, &format!("{system}\n\n{message}"), timeout, kw) {
             Ok(output) => codex_reply(&output, &backend.name, &tools).map(|(t, u)| (t, Some(Value::Object(u)))),
@@ -2326,6 +2344,7 @@ pub fn call(
             timeout,
             Isolated {
                 subscription_auth,
+                uncached: backend.uncached,
                 watch,
                 ..Isolated::default()
             },
@@ -3211,6 +3230,7 @@ pub fn task(args: &mut Args, kind: &str, identity: &Value) -> i32 {
     // the whole task so far, its own work around the calls included
     backends::install_interrupt();
     let display = terminal::Guard::new(&run, &args.progress);
+    let b = b.for_plan(&plan);
     let ran = run_plan(
         &plan,
         &material,
@@ -4057,6 +4077,30 @@ mod tests {
         assert_eq!(group_thousands("-1234567"), "-1,234,567");
         assert_eq!(round_int(2.5).unwrap(), "2");
         assert_eq!(round_int(-0.4).unwrap(), "0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plan_of_one_pass_does_not_pay_to_cache_what_nothing_reads_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ringo-uncached-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("claude");
+        let body = "#!/bin/sh\ncat >/dev/null\nprintf '{\"result\":\"%s\",\"usage\":{}}' \"${DISABLE_PROMPT_CACHING-unset}\"\n";
+        std::fs::write(&exe, body).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let one = serde_json::json!({"passes": [{"id": "review"}]});
+        let two = serde_json::json!({"passes": [{"id": "find"}, {"id": "check"}]});
+        let claude = backend(&format!("claude:{}", exe.display())).unwrap();
+        // what the caller's own environment says is kept in both
+        let set = std::env::var("DISABLE_PROMPT_CACHING").ok();
+        for (plan, seen) in [(&one, "1"), (&two, "unset")] {
+            let seen = set.as_deref().unwrap_or(seen);
+            let (text, _) = call(&claude.clone().for_plan(plan), "sys", "msg", Num::Int(10), None, None).unwrap();
+            assert_eq!(text, seen);
+        }
+        assert!(!backend("codex-chatgpt").unwrap().for_plan(&one).uncached);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

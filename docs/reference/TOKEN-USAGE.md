@@ -65,6 +65,11 @@ held as integers over a divisor so both runtimes add exactly the same numbers.
   Fable / Mythos 5 models). The cache write uses the 1-hour figure (2.0, not the 5-minute 1.25) because the code already assumes a
   1-hour cache for Claude Code subscriptions (`CLAUDE_TTL_S = 3600` in the context policy). Reasoning tokens are already
   inside `output`.
+- A `review`, `design`, `work` review, or `evaluate` arm on Claude whose plan has one pass, as the default plans do,
+  sends its material without writing it to the cache (`DISABLE_PROMPT_CACHING=1`), because nothing reads it again. Its
+  tokens then count as `input` at 1, not as `cache_write` at 2. A pass asked a second time costs no more this way either
+  (1 + 1, against a write at 2 and a read). Plans of several passes still use the cache. Set the variable yourself to
+  decide: `0` keeps the cache on.
 - The model is matched exactly. For Codex, in a pipeline it is the one Ringo asked for (`--model`,
   `codex-chatgpt@MODEL`); a call on the CLI default names none. A shell row's model is the one the agent itself reports,
   when it reports one (Codex and Claude both do).
