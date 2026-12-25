@@ -45,17 +45,23 @@ held as integers over a divisor so both runtimes add exactly the same numbers.
 
 | Provider and model | Uncached input | Cached input (read) | Cache write | Output | Unit |
 |---|---|---|---|---|---|
-| Codex, GPT-6.1 Sol | 50 | 2.5 | 50 | 250 | credits per million tokens |
+| Codex, GPT-6.2 Astra, GPT-6.3 Astra | 200 | 10 | 200 | 1,000 | credits per million tokens |
+| Codex, GPT-6 Astra | 250 | 25 | 250 | 1,250 | credits per million tokens |
+| Codex, GPT-6.1 Sol, GPT-6.2 Sol | 50 | 2.5 | 50 | 250 | credits per million tokens |
+| Codex, GPT-6 Sol | 50 | 5 | 50 | 250 | credits per million tokens |
+| Codex, GPT-6.1 Terra | 25 | 1.25 | 25 | 125 | credits per million tokens |
 | Codex, GPT-6 Luna | 2.5 | 0.25 | 2.5 | 12.5 | credits per million tokens |
-| Claude Opus 5.5, Sonnet 5.5 | 1 | 0.05 | 2.0 | 5 | weighted tokens: multiples of the uncached input price |
+| Claude Opus 5.5–5.6, Sonnet 5.5–5.6 | 1 | 0.05 | 2.0 | 5 | weighted tokens: multiples of the uncached input price |
 | Claude Fable 5.1–5.2, Mythos 5.1–5.2 | 1 | 0.025 | 2.0 | 5 | weighted tokens: multiples of the uncached input price |
 | Claude Opus 4.5–4.8 / 5, Sonnet 4.5–4.6 / 5, Haiku 4.5 / 5.5, Fable 5, Mythos 5 | 1 | 0.10 | 2.0 | 5 | weighted tokens: multiples of the uncached input price |
 
-- The Codex rates are the published subscription credit rates in [EXPERIMENTS.md](../research/EXPERIMENTS.md) ("Cost"). OpenAI API
+- The Codex rates are the subscription credit rates OpenAI publishes on its
+  [Codex pricing page](https://learn.chatgpt.com/docs/pricing), read on 2026-12-23. OpenAI API
   docs publish cache-write tiers (`1.25×` for 30m and `2.5×` for 12h on GPT-5.6+), but Codex plan credit tables publish
   no separate cache-write credit rate, so a Codex `cache_write` (normally 0) is charged at the uncached credit rate.
-- The Claude weights are relative to each model's own uncached input price, with per-model cache-read multipliers
-  (`0.05×` on Opus 5.5 / Sonnet 5.5, `0.025×` on Fable / Mythos 5.1–5.2, and `0.10×` on earlier Opus/Sonnet, Haiku and
+- The Claude weights are relative to each model's own uncached input price
+  ([Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing), read on 2026-12-23), with per-model cache-read multipliers
+  (`0.05×` on Opus and Sonnet 5.5 and 5.6, `0.025×` on Fable / Mythos 5.1–5.2, and `0.10×` on earlier Opus/Sonnet, Haiku and
   Fable / Mythos 5 models). The cache write uses the 1-hour figure (2.0, not the 5-minute 1.25) because the code already assumes a
   1-hour cache for Claude Code subscriptions (`CLAUDE_TTL_S = 3600` in the context policy). Reasoning tokens are already
   inside `output`.

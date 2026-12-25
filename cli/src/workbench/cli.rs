@@ -34,6 +34,7 @@ reply. Starts no model. `ringo do` with no steps on a terminal lists them.
                  allowed has a note in --state
   --outside      Let steps name files outside the folder by their full path: read them, and with --asked edit them
   --record FILE  Offer the handoff archive by its exact path, leaving adjacent files private
+  --beside       The agent has file tools of its own too: list the core steps only, and the others at `more`
   --note TEXT    Tell the model this with the list of steps, such as what its commands may reach
   --uses NAME    Count this agent's calls for --report: step names and sizes, never code or paths
   --report       How agents have used the tool so far, and which steps failed them
@@ -51,6 +52,10 @@ struct Options {
 }
 
 fn parse(args: &[OsString]) -> Result<Option<Options>, String> {
+    parse_with_env(args, |k| std::env::var_os(k))
+}
+
+fn parse_with_env(args: &[OsString], env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Options>, String> {
     let mut o = Options {
         cfg: Config::read_only(PathBuf::new(), PathBuf::new()),
         state: None,
@@ -91,6 +96,7 @@ fn parse(args: &[OsString]) -> Result<Option<Options>, String> {
                 (o.cfg.sandbox, o.cfg.run) = (true, true);
             }
             "--outside" => o.cfg.outside = true,
+            "--beside" => o.cfg.beside = true,
             "--record" => {
                 let file = PathBuf::from(value()?);
                 o.cfg.kept = Some(std::sync::Arc::new(move |name| {
@@ -124,6 +130,25 @@ fn parse(args: &[OsString]) -> Result<Option<Options>, String> {
             }
             "-h" | "--help" => return Ok(None),
             other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    // Non-MCP CLI invocations inherit session defaults from RINGO_DO_* so an agent in Bash can run
+    // `ringo do 'show path#sym'` or `ringo do 'edit ...'` without repeating --edit/--repo/--state.
+    // Explicit flags always win, and --mcp stays strictly flag-driven.
+    if !o.mcp {
+        if !o.cfg.write
+            && env("RINGO_DO_EDIT")
+                .as_deref()
+                .and_then(|v| v.to_str())
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        {
+            o.cfg.write = true;
+        }
+        if repo.is_none() {
+            repo = env("RINGO_DO_REPO").filter(|v| !v.is_empty()).map(PathBuf::from);
+        }
+        if o.state.is_none() {
+            o.state = env("RINGO_DO_STATE").filter(|v| !v.is_empty()).map(PathBuf::from);
         }
     }
     o.cfg.budget = o.cfg.budget.clamp(2048, 16 * DEFAULT_BUDGET);
@@ -172,6 +197,7 @@ pub fn run(args: &[OsString]) -> i32 {
                 keep: true,
                 leave: super::cage::available(),
                 helpers: &[],
+                beside: false,
                 note: "",
             };
             print!("{USAGE}\n{}\n", mcp::describe(all));
@@ -240,5 +266,44 @@ fn script(steps: &[String]) -> Result<String, String> {
         }
         [first, ..] if first.contains(char::is_whitespace) => Ok(steps.join("\n")),
         words => Ok(words.join(" ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_inherits_ringo_do_env_defaults_and_flags_override() {
+        let cwd = std::env::current_dir().unwrap();
+        let state = cwd.join("state-from-env");
+        let env = |k: &str| match k {
+            "RINGO_DO_EDIT" => Some(OsString::from("1")),
+            "RINGO_DO_REPO" => Some(cwd.as_os_str().to_os_string()),
+            "RINGO_DO_STATE" => Some(state.as_os_str().to_os_string()),
+            _ => None,
+        };
+        let args: Vec<OsString> = vec!["show src/lib.rs".into()];
+        let opts = parse_with_env(&args, env).unwrap().unwrap();
+        assert!(opts.cfg.write);
+        assert_eq!(opts.cfg.root, std::fs::canonicalize(&cwd).unwrap());
+        assert_eq!(opts.state.as_deref(), Some(state.as_path()));
+        assert_eq!(opts.steps, vec!["show src/lib.rs"]);
+
+        // Explicit --state overrides RINGO_DO_STATE
+        let override_state = cwd.join("explicit-state");
+        let args = vec![
+            OsString::from("--state"),
+            override_state.as_os_str().to_os_string(),
+            OsString::from("show src/lib.rs"),
+        ];
+        let opts = parse_with_env(&args, env).unwrap().unwrap();
+        assert_eq!(opts.state.as_deref(), Some(override_state.as_path()));
+
+        // --mcp never inherits RINGO_DO_* env defaults
+        let args = vec![OsString::from("--mcp")];
+        let opts = parse_with_env(&args, env).unwrap().unwrap();
+        assert!(!opts.cfg.write);
+        assert!(opts.state.is_none());
     }
 }

@@ -107,7 +107,7 @@ fn one_call_looks_changes_and_proves() {
         &r.text,
         &[
             "== src/lib.rs:1-5 load",
-            "2 pub fn load(path: &str) -> usize {",
+            "pub fn load(path: &str) -> usize {",
             "used by 13 Store::add, src/use.rs:2 go; 1 in tests",
             "== edited src/lib.rs +5 -1",
             "exit 0",
@@ -128,7 +128,7 @@ fn a_name_a_folder_a_range_and_a_typo() {
     let mut p = Place::new("show");
     has(
         &p.call("show Store"),
-        &["7 pub struct Store {", "11-15 impl Store: 12 add"],
+        &["pub struct Store {", "11-15 impl Store: 12 add"],
     );
     has(&p.call("show Store.add"), &["== src/lib.rs:12-14 Store::add"]);
     has(
@@ -137,7 +137,7 @@ fn a_name_a_folder_a_range_and_a_typo() {
     );
     has(
         &p.call("show lib.rs:3-4"),
-        &["== src/lib.rs:3-4 of 15 in load 2-5\n3     let size"],
+        &["== src/lib.rs:3-4 of 15 in load 2-5\n    let size"],
     );
     has(&p.call("show laod"), &["!! show laod", "close: load"]);
     has(&p.call("show src/lbi.rs"), &["close: src/lib.rs"]);
@@ -173,7 +173,7 @@ fn a_search_says_where_a_hit_is_and_tries_other_spellings() {
     has(&p.call(r"find /fn \w+\(path/ in src"), &["1 line in 1 file"]);
     has(&p.call("find let|drop in src/use.rs"), &["as a pattern: 2 lines"]);
     has(&p.call(r"find let\|drop in src/use.rs"), &["as a pattern: 2 lines"]);
-    has(&p.call("find drop | show"), &["== src/use.rs:1-4 go", "4 }"]);
+    has(&p.call("find drop | show"), &["== src/use.rs:1-4 go", "\n}\n"]);
     has(&p.call("find /(/ in src"), &["as plain text"]);
     has(&p.call("find absent_word"), &["nothing in 4 files"]);
     has(&p.call("find x in nowhere/"), &["no path 'nowhere/'"]);
@@ -464,14 +464,11 @@ fn a_failure_brings_its_source_and_the_whole_log_stays_at_hand() {
             "saved as @1",
             "… @1:",
             "== src/lib.rs:1-5 in load",
-            "4     size + 1",
+            "    size + 1",
         ],
     );
     assert!(r.text.len() < 4000, "{}", r.text.len());
-    has(
-        &p.call("show @1:500-501"),
-        &["500 row 500 of the log\n501 row 501 of the log"],
-    );
+    has(&p.call("show @1:500-501"), &["row 500 of the log\nrow 501 of the log"]);
     has(
         &p.call("find row 77 in @1"),
         &["@1", "row 77 of the log", "row 777 of the log"],
@@ -541,7 +538,7 @@ fn a_name_that_is_something_else_elsewhere_is_no_use() {
     p.put("NOTES.md", "# Notes\n\n## The first part (`one`)\n\ntext\n\n## Other\n");
     has(
         &p.call("show NOTES.md#\"the first part\""),
-        &["## The first part", "5 text"],
+        &["## The first part", "\ntext\n"],
     );
 }
 
@@ -567,7 +564,7 @@ fn numbers_go_on_meaning_the_lines_they_were_shown_on_over_many_calls() {
         .collect();
     assert_eq!(p.read("a.txt"), expected);
     // a new look gives new numbers, for the lines it shows
-    has(&p.call("show a.txt:50-52"), &["50 line 49", "51 LINE 50"]);
+    has(&p.call("show a.txt:50-52"), &["== a.txt:50-52 of", "line 49\nLINE 50"]);
     has(&p.call("edit a.txt:50 line ==> now"), &["+now 49"]);
     // the line after the last one shown is counted on from there, whatever was put in above
     p.put("b.txt", &lines);
@@ -694,10 +691,10 @@ fn the_numbers_in_a_refusal_are_the_newest_ones() {
     p.put("n.txt", "a = 1\nb = 1\nc = 1\nd = 1\ne = 1\n");
     p.call("show n.txt");
     p.call("before n.txt:1 <<E\n0\n0\nE");
-    let r = p.call("edit n.txt:1 c = 1 ==> c = 2");
-    has(&r, &["at n.txt:5", "\n5 c = 1"]);
-    p.call("edit n.txt:5 <<E\nc = 2\nE");
-    assert_eq!(p.read("n.txt"), "0\n0\na = 1\nb = 1\nc = 2\nd = 1\ne = 1\n");
+    let r = p.call("edit n.txt:1 e = 1 ==> e = 2");
+    has(&r, &["at n.txt:7", "\n7 e = 1"]);
+    p.call("edit n.txt:7 <<E\ne = 2\nE");
+    assert_eq!(p.read("n.txt"), "0\n0\na = 1\nb = 1\nc = 1\nd = 1\ne = 2\n");
 }
 
 #[cfg(unix)]
@@ -781,6 +778,7 @@ fn describe(write: bool, run: bool, note: &str) -> String {
         leave,
         note,
         helpers: &[],
+        beside: false,
     })
 }
 
@@ -823,6 +821,47 @@ fn the_tool_says_only_what_a_turn_can_do_and_stays_short() {
             "{example}"
         );
     }
+}
+
+#[test]
+fn beside_other_tools_the_steps_are_few_and_the_rest_is_there_for_the_asking() {
+    let names = ["claude".to_string(), "codex".to_string()];
+    let offer = |beside| mcp::Offer {
+        write: true,
+        run: true,
+        keep: true,
+        leave: true,
+        helpers: &names,
+        beside,
+        note: "",
+    };
+    let (few, all) = (mcp::describe(offer(true)), mcp::describe(offer(false)));
+    assert!(
+        few.len() < 1500 && 3 * few.len() < 2 * all.len(),
+        "{} {}",
+        few.len(),
+        all.len()
+    );
+    has(
+        &few,
+        &[
+            "\nshow TARGET",
+            "\nrefs NAME",
+            "\nedit TARGET",
+            "\nrun COMMAND",
+            "\nagent TASK",
+        ],
+    );
+    assert!(!few.contains("press [@N]") && !few.contains("run! COMMAND"), "{few}");
+    // each line of it is a step the full list has too, and `more` is how to get that list
+    for line in few.lines().filter(|l| l.contains("  ") && !l.starts_with("    ")) {
+        let word = line.split(' ').next().unwrap();
+        assert!(word == "more" || all.contains(&format!("\n{word} ")), "{line}");
+    }
+    let mut p = place("more", |cfg| cfg.beside = true);
+    let said = p.call("more\nshow load");
+    has(&said, &["\ndiff ", "used by 13 Store::add"]);
+    assert!(p.call("help").contains("\ndiff "));
 }
 
 #[test]
@@ -1269,4 +1308,66 @@ fn a_failure_with_a_picture_breaks_the_sequence() {
     }
     assert!(!fs::read_to_string(&log).unwrap().contains("\"repeated_failure\":true"));
     assert!(!uses::report(&log).contains("identical failed"));
+}
+
+#[test]
+fn lines_changed_since_they_were_shown_are_not_looked_for_elsewhere() {
+    let mut p = Place::new("stale-swap");
+    p.put("a.py", "def a():\n    return 1\n\n\ndef b():\n    return 2\n");
+    p.call("show a.py");
+    // `a` now returns what `b` did, and the text the edit names stands only in `b`
+    let now = "def a():\n    return 3\n\n\ndef b():\n    return 1\n";
+    p.put("a.py", now);
+    let r = p.bench.call("edit a.py:2 return 1 ==> return 9");
+    assert!(r.failed, "{}", r.text);
+    has(&r.text, &["those lines changed since they were shown", "return 3"]);
+    assert_eq!(p.read("a.py"), now);
+    // the numbers that reply printed are good for the next edit
+    p.call("edit a.py:2 return 3 ==> return 9");
+    assert_eq!(p.read("a.py"), now.replace("return 3", "return 9"));
+}
+
+#[test]
+fn a_guessed_file_is_changed_only_where_its_text_matches() {
+    let mut p = Place::new("guessed");
+    p.put("tool.py", "x = 1\ny = 2\n");
+    for step in [
+        "delete src/tool.py",
+        "edit src/tool.py <<E\nz = 3\nE",
+        "after src/tool.py:1 <<E\nz = 3\nE",
+        "*** Begin Patch\n*** Update File: src/tool.py\n@@\n+z = 3\n*** End Patch",
+    ] {
+        has(&p.call(step), &["no file src/tool.py; if you mean tool.py"]);
+        assert_eq!(p.read("tool.py"), "x = 1\ny = 2\n", "{step}");
+    }
+    p.call("edit src/tool.py x = 1 ==> x = 5");
+    assert_eq!(p.read("tool.py"), "x = 5\ny = 2\n");
+    // a file called `test` is not the `tests` that was named
+    let _ = fs::remove_dir_all(p.dir.join("work/tests"));
+    p.put("test", "kept\n");
+    has(&p.call("delete tests"), &["no file tests; if you mean test"]);
+    assert_eq!(p.read("test"), "kept\n");
+}
+
+#[test]
+fn large_file_outlines_while_multi_file_batch_shows_medium_files_whole() {
+    let mut p = Place::new("whole-cap");
+    // two ~8 KB files fit together inside DEFAULT_BUDGET (24 KB)
+    let medium = |tag: &str| -> String {
+        (0..150)
+            .map(|n| format!("pub fn {tag}_{n}(x: usize) -> usize {{\n    x + {n}\n}}\n\n"))
+            .collect()
+    };
+    p.put("src/m1.rs", &medium("one"));
+    p.put("src/m2.rs", &medium("two"));
+    let both = p.call("show src/m1.rs src/m2.rs");
+    has(&both, &["one_149", "two_149"]);
+    assert!(!both.contains("too long to send whole"), "{both}");
+    // a ~33 KB file does not, and is outlined when no part of it is named
+    let huge: String = (0..700)
+        .map(|n| format!("pub fn big_{n}(x: usize) -> usize {{\n    x + {n}\n}}\n\n"))
+        .collect();
+    p.put("src/huge.rs", &huge);
+    let outlined = p.call("show src/huge.rs");
+    has(&outlined, &["too long to send whole: its outline"]);
 }

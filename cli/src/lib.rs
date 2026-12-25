@@ -66,7 +66,7 @@ use helpers::By;
 pub use helpers::Helper;
 use parse::{Note, Parser, Permission, Style, Tokens};
 pub use permissions::{
-    ALWAYS_ASK, Decision, FULL_NEEDS_STRICT, OUT_OF_TURN_TOOLS, always_asks, rewrites_remote, rule_covers,
+    ALWAYS_ASK, Decision, FULL_NEEDS_TOOL, OUT_OF_TURN_TOOLS, always_asks, rewrites_remote, rule_covers,
 };
 use permissions::{ask_rules, free_rules};
 #[cfg(test)]
@@ -172,8 +172,8 @@ pub enum Mode {
     /// Agents look but do not touch: no edits, no commands, no connectors.
     Read,
     /// The commands of Ringo's own tool (`workbench`) run at once and unsandboxed; only an always-ask rule still
-    /// waits for the owner. The agents' own tools stay locked (`RINGO_NATIVE_TOOLS=strict`), so the access is
-    /// Ringo's to give and to take back. An agent whose commands do not pass through Ringo runs as in `Auto`.
+    /// waits for the owner. The agents' own tools get no more than in `Auto`, so the access is Ringo's to give and to
+    /// take back. An agent whose commands do not pass through Ringo runs as in `Auto`.
     Full,
 }
 
@@ -1114,13 +1114,18 @@ pub struct Session {
     /// the session opens, as `RINGO_CONTEXT_MCP` is fixed for the process.
     pub tools_mcp: bool,
     /// Opt-in (`RINGO_NATIVE_TOOLS=1`): Claude, Codex and the local worker get Ringo's own file tool (`workbench`).
-    /// Off, every agent is started and told exactly as without it.
+    /// Off, every agent is started and told exactly as without it. Alone (`additive`, for comparisons) it is the
+    /// tool without commands of its own, in place of some of Claude's.
     pub native_tools: bool,
-    /// Add decision guidance alongside provider tools, without changing the permissions or local worker.
+    /// What `RINGO_NATIVE_TOOLS=1` gives Claude and Codex, and `choice` them alone: the tool with all its steps, under
+    /// Ringo's checks, beside the file tools and the shell they have.
     pub native_choice: bool,
     /// `RINGO_NATIVE_TOOLS=strict`: and nothing else for files and commands. Claude is started without its built-in
     /// tools and Codex without its shell and with a sandbox its own edits cannot leave a mark in.
     pub native_strict: bool,
+    /// `RINGO_NATIVE_TOOLS=cli`: zero-MCP mode. Keeps Claude in `--safe-mode`, exposes `ringo` on `PATH` with
+    /// `RINGO_DO_*` env defaults, trims dead `Agent` schema, and adds a short Bash-first optional hint.
+    pub native_cli: bool,
     /// Commands agents left running (`background`), as last looked at, and what is to be said of those that ended.
     background: Vec<Behind>,
     background_at: Option<Instant>,
@@ -1900,6 +1905,8 @@ impl Session {
             .unwrap_or_else(|| home.join(".codex"));
         let configured_mcps = base_prompt::discover_configured_mcps(&home, &codex_home, &repo);
         let verify_gate = verify_gate::VerificationGate::load(&repo);
+        let [native_tools, native_choice, native_strict, native_cli] =
+            native_tools(&std::env::var("RINGO_NATIVE_TOOLS").unwrap_or_default());
         Ok(Session {
             repo,
             git: project.is_some(),
@@ -1995,9 +2002,10 @@ impl Session {
             task_validators: HashMap::new(),
             gateway_orchestrator: gateway::orchestrator::enabled(),
             tools_mcp: env_flag("RINGO_TOOLS_MCP"),
-            native_tools: env_flag("RINGO_NATIVE_TOOLS") || native_mode("strict"),
-            native_strict: native_mode("strict"),
-            native_choice: native_mode("choice"),
+            native_tools,
+            native_choice,
+            native_strict,
+            native_cli,
             background: Vec::new(),
             background_at: None,
             background_news: Vec::new(),
@@ -3600,8 +3608,8 @@ impl Session {
                 "read mode: agents do not edit. /mode ask (or Shift-Tab) lets @{name}! edit its own copy"
             ));
         }
-        if self.mode == Mode::Full && !self.native_strict {
-            return Err(FULL_NEEDS_STRICT.into());
+        if self.mode == Mode::Full && !self.has_full() {
+            return Err(FULL_NEEDS_TOOL.into());
         }
         if !write && let Some(busy) = self.busy_for(agent) {
             return Err(format!(
@@ -3634,7 +3642,7 @@ impl Session {
         // Peer questions and generated prompts can also use By::Owner. Only
         // text captured at the owner's input may open a path for this session.
         if owners
-            && self.native_strict
+            && self.has_full()
             && let Some(words) = owner_words.as_deref()
         {
             self.named.extend(workbench::sight::named_in(words));
@@ -5792,7 +5800,7 @@ impl Session {
                             false,
                             "refused (this turn was not started so that Codex may ask)",
                         );
-                    } else if self.native_strict && p.tool == parse::WORK && p.wants.is_empty() {
+                    } else if self.has_full() && p.tool == parse::WORK && p.wants.is_empty() {
                         // looking, and edits the tool holds to the workspace: nothing to ask, and its steps are logged
                         self.send_answer(id, &p, true);
                     } else if let Some(said) = self.may(id, &p) {
@@ -6346,7 +6354,7 @@ impl Session {
         if p.tool != parse::WORK {
             return self.allowed.contains(&p.rule).then_some(ALLOWED);
         }
-        if !self.native_strict && p.wants.is_empty() {
+        if !self.has_full() && p.wants.is_empty() {
             return None;
         }
         use workbench::{cage, gate};
@@ -6400,10 +6408,15 @@ impl Session {
         !paths.iter().all(open)
     }
 
-    /// Whether a turn's commands run in Ringo's own sandbox: in strict mode where there is one, unless the owner sees
+    /// Whether there is a tool of Ringo's that full access can be given to.
+    pub fn has_full(&self) -> bool {
+        self.native_strict || self.native_choice
+    }
+
+    /// Whether a turn's commands run in Ringo's own sandbox: with the whole tool, where there is one, unless the owner sees
     /// each command (Claude in ask mode) or gave full access.
     fn caged(&self, adapter: Adapter, edits: bool) -> bool {
-        self.native_strict
+        self.has_full()
             && matches!(adapter, Adapter::Claude | Adapter::Codex)
             && !(edits && self.mode == Mode::Full)
             && !(edits && adapter == Adapter::Claude && !self.mode.acts())
@@ -7368,14 +7381,22 @@ pub enum SignIn {
 /// environment. Reads the agent's own status command; no model call is made.
 /// A boolean environment switch: `1`, `true`, `yes` or `on`.
 fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    std::env::var(name).is_ok_and(|v| is_on(&v))
 }
 
-/// Whether `RINGO_NATIVE_TOOLS` names this mode: `strict` or `choice`.
-fn native_mode(name: &str) -> bool {
-    std::env::var("RINGO_NATIVE_TOOLS").is_ok_and(|v| v.trim().eq_ignore_ascii_case(name))
+fn is_on(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+/// What a value of `RINGO_NATIVE_TOOLS` turns on: `Session::native_tools`, `native_choice`, `native_strict` and `native_cli`.
+fn native_tools(value: &str) -> [bool; 4] {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "strict" => [true, false, true, false],
+        "choice" => [false, true, false, false],
+        "additive" => [true, false, false, false],
+        "cli" => [false, false, false, true],
+        other => [is_on(other), is_on(other), false, false],
+    }
 }
 
 pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
@@ -10008,8 +10029,227 @@ sleep 10 & wait $!"#;
         let claude = Agent::from_name("claude").unwrap();
         s.programs
             .insert(claude, std::env::current_exe().expect("a program that exists"));
-        assert_eq!(s.launch_agent(claude, false, "x").unwrap_err(), FULL_NEEDS_STRICT);
+        assert_eq!(s.launch_agent(claude, false, "x").unwrap_err(), FULL_NEEDS_TOOL);
         assert!(s.jobs.is_empty());
+    }
+
+    #[test]
+    fn the_tools_setting_has_a_standard_and_two_for_comparison() {
+        for on in ["1", "true", "YES", " on "] {
+            assert_eq!(
+                native_tools(on),
+                [true, true, false, false],
+                "{on}: the whole tool beside the agents' own"
+            );
+        }
+        assert_eq!(native_tools("choice"), [false, true, false, false]);
+        assert_eq!(native_tools("additive"), [true, false, false, false]);
+        assert_eq!(native_tools("Strict"), [true, false, true, false]);
+        assert_eq!(native_tools("cli"), [false, false, false, true]);
+        assert_eq!(native_tools(" CLI "), [false, false, false, true]);
+        for off in ["", "0", "off", "no", "strictly"] {
+            assert_eq!(native_tools(off), [false; 4], "{off}");
+        }
+    }
+
+    #[test]
+    fn cli_mode_uses_safe_mode_sets_ringo_do_env_and_appends_short_hint() {
+        for name in ["claude", "codex"] {
+            let mut s = record_session();
+            (s.native_cli, s.mode) = (true, Mode::Auto);
+            s.asker = s.dir.join("bin/ringo");
+            let agent = Agent::from_name(name).unwrap();
+            let id = s.new_job(Kind::Agent { agent, write: false }, "fix bug").unwrap();
+            let dir = s.dir.join(format!("job-{name}"));
+            fs::create_dir_all(&dir).unwrap();
+            let cwd = s.repo.clone();
+            fs::write(cwd.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+            let content = if name == "claude" {
+                serde_json::json!("fix bug")
+            } else {
+                serde_json::json!([{"type": "text", "text": "fix bug"}])
+            };
+            let prepared = s
+                .prepare_agent_command(agent_command::CommandRequest {
+                    agent,
+                    id,
+                    write: false,
+                    edits: true,
+                    connectors: false,
+                    prompt: "fix bug",
+                    cwd: &cwd,
+                    dir: &dir,
+                    resume: None,
+                    chosen_model: None,
+                    sent: "fix bug".into(),
+                    content,
+                    own: None,
+                    own_model: None,
+                    own_tools: None,
+                    ws_ctx: None,
+                    ws_in_prefix: false,
+                    raw_owner_turn: true,
+                })
+                .unwrap();
+            let args: Vec<String> = prepared
+                .cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let envs: HashMap<String, Option<String>> = prepared
+                .cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                envs.get("RINGO_DO_EDIT").and_then(|v| v.as_deref()),
+                Some("1"),
+                "{name}: RINGO_DO_EDIT"
+            );
+            assert_eq!(
+                envs.get("RINGO_DO_REPO").and_then(|v| v.as_deref()),
+                Some(cwd.to_string_lossy().as_ref()),
+                "{name}: RINGO_DO_REPO"
+            );
+            assert!(
+                envs.get("RINGO_DO_STATE").and_then(|v| v.as_deref()).is_some(),
+                "{name}: RINGO_DO_STATE"
+            );
+            let path = envs
+                .get("PATH")
+                .and_then(|v| v.as_deref())
+                .expect("PATH should be set in cli mode");
+            assert!(
+                path.ends_with(s.dir.join("bin").to_string_lossy().as_ref()),
+                "{name}: PATH={path}"
+            );
+            if name == "claude" {
+                assert!(
+                    args.iter().any(|a| a == "--safe-mode"),
+                    "expected --safe-mode: {args:?}"
+                );
+                assert!(
+                    !args.iter().any(|a| a == "--mcp-config"),
+                    "cli mode must not mount MCP: {args:?}"
+                );
+                assert!(
+                    args.iter().any(|a| a == "Agent"),
+                    "cli mode should deny Agent: {args:?}"
+                );
+                assert!(
+                    args.iter().any(|a| a == "NotebookEdit") && args.iter().any(|a| a == "Monitor"),
+                    "cli mode should deny dead schemas: {args:?}"
+                );
+                let pos = args
+                    .iter()
+                    .position(|a| a == "--append-system-prompt-file")
+                    .expect("expected --append-system-prompt-file");
+                let text = fs::read_to_string(&args[pos + 1]).unwrap();
+                assert!(
+                    text.contains("Batch independent reads/searches."),
+                    "hint missing: {text}"
+                );
+                assert!(
+                    !text.contains("[Repo layout:"),
+                    "repo layout must not enter cached system prompt: {text}"
+                );
+                let input = prepared.input.as_deref().unwrap_or_default();
+                assert!(
+                    input.contains("[Repo layout:"),
+                    "Turn-1 Claude message should carry repo orientation: {input}"
+                );
+            } else {
+                assert!(
+                    !args.iter().any(|a| a.contains("mcp_servers.ringo_work")),
+                    "cli mode must not mount MCP: {args:?}"
+                );
+                assert!(
+                    args.iter().any(|a| a == "agents.enabled=false"),
+                    "cli mode should disable Codex subagents: {args:?}"
+                );
+                let input = prepared.input.as_deref().unwrap_or_default();
+                assert!(
+                    input.contains("Batch independent reads/searches."),
+                    "Codex hint missing: {input}"
+                );
+                let turn_str = prepared.turn.as_ref().map(|v| v.to_string()).unwrap_or_default();
+                assert!(
+                    turn_str.contains("[Repo layout:"),
+                    "Turn-1 Codex turn/start should carry repo orientation: {turn_str}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cli_mode_skips_repo_orientation_on_resume_and_slash_commands() {
+        let mut s = record_session();
+        (s.native_cli, s.mode) = (true, Mode::Auto);
+        let agent = Agent::from_name("claude").unwrap();
+        let id = s.new_job(Kind::Agent { agent, write: false }, "follow up").unwrap();
+        let dir = s.dir.join("job-resume");
+        fs::create_dir_all(&dir).unwrap();
+        let cwd = s.repo.clone();
+        fs::write(cwd.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+
+        let resumed = s
+            .prepare_agent_command(agent_command::CommandRequest {
+                agent,
+                id,
+                write: false,
+                edits: true,
+                connectors: false,
+                prompt: "follow up",
+                cwd: &cwd,
+                dir: &dir,
+                resume: Some("sess-123"),
+                chosen_model: None,
+                sent: "follow up".into(),
+                content: serde_json::json!("follow up"),
+                own: None,
+                own_model: None,
+                own_tools: None,
+                ws_ctx: None,
+                ws_in_prefix: false,
+                raw_owner_turn: true,
+            })
+            .unwrap();
+        assert!(
+            !resumed.input.as_deref().unwrap_or_default().contains("[Repo layout:"),
+            "resumed turn must not inject repo layout"
+        );
+
+        let slash = s
+            .prepare_agent_command(agent_command::CommandRequest {
+                agent,
+                id,
+                write: false,
+                edits: true,
+                connectors: false,
+                prompt: "/compact",
+                cwd: &cwd,
+                dir: &dir,
+                resume: None,
+                chosen_model: None,
+                sent: "/compact".into(),
+                content: serde_json::json!("/compact"),
+                own: None,
+                own_model: None,
+                own_tools: None,
+                ws_ctx: None,
+                ws_in_prefix: false,
+                raw_owner_turn: true,
+            })
+            .unwrap();
+        assert!(
+            !slash.input.as_deref().unwrap_or_default().contains("[Repo layout:"),
+            "slash command must not inject repo layout"
+        );
     }
 
     #[test]

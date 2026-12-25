@@ -11,7 +11,16 @@ import subprocess
 import sys
 import time
 
-MODES = {"baseline": "0", "additive": "1", "strict": "strict", "choice": "choice"}
+MODES = {"baseline": "0", "additive": "additive", "strict": "strict", "choice": "choice", "cli": "cli"}
+WARM = b"Reply with the one word ok. Use no tools."
+
+# What a program started by an agent inherits from it, and what the owner set for Ringo: either would change the arms.
+INHERITED = ("CLAUDE", "T3CODE", "RINGO_")
+LOGIN = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN")
+
+
+def clean_env(env):
+    return {k: v for k, v in env.items() if k in LOGIN or not k.startswith(INHERITED)}
 
 
 def unique_object(pairs):
@@ -82,6 +91,11 @@ def prepare(folder, source, expected):
     folder.mkdir()
     for name in ("home", "state"):
         (folder / name).mkdir()
+    # Claude reads its owner's settings wherever Ringo's home is, so Ringo has to see the same ones.
+    settings = Path.home() / ".claude/settings.json"
+    if settings.is_file():
+        (folder / "home/.claude").mkdir()
+        (folder / "home/.claude/settings.json").symlink_to(settings)
     repo = folder / "repo"
     shutil.copytree(source, repo)
     if snapshot(repo) != expected:
@@ -98,17 +112,18 @@ def binaries_for(build):
     return [build / "examples" / ("bench_turn" + suffix), build / ("ringo" + suffix)]
 
 
-def turn(folder, row, case, build, limit, identity):
+def turn(folder, row, case, build, limit, identity, mode="ask", warm=False):
+    """One turn, run and graded. One that warms only fills the provider's cache with what an arm sends first."""
     base = prepare(folder, case / "source", identity["files"])
-    mode = "choice" if row["arm"] in ("reference", "candidate") else row["arm"]
-    env = dict(os.environ, RINGO_NATIVE_TOOLS=MODES[mode],
+    offered = "choice" if row["arm"] in ("reference", "candidate") else row["arm"]
+    env = dict(clean_env(os.environ), RINGO_NATIVE_TOOLS=MODES[offered],
                RINGO_RELEASE_HOME=str(folder / "state"))
     start = time.monotonic()
     with (folder / "driver.log").open("wb") as log:
         try:
             result = subprocess.run([*binaries_for(build),
-                                     row["provider"], row["model_id"], str(limit), identity["access"]],
-                                    input=(case / "prompt.txt").read_bytes(), cwd=folder,
+                                     row["provider"], row["model_id"], str(limit), identity["access"], mode],
+                                    input=WARM if warm else (case / "prompt.txt").read_bytes(), cwd=folder,
                                     stdout=subprocess.PIPE, stderr=log, env=env, timeout=limit + 30)
         except subprocess.TimeoutExpired:
             row.update(timeout=True, driver_timeout=True)
@@ -116,7 +131,7 @@ def turn(folder, row, case, build, limit, identity):
     row["seconds"] = round(time.monotonic() - start, 3)
     result.check_returncode()
     data = json.loads(result.stdout)
-    if data.get("offered") != mode:
+    if data.get("offered") != offered:
         raise ValueError("driver did not confirm requested tools (check settings and rebuild both binaries)")
     tree = Path(data.pop("tree")).resolve()
     if not tree.is_relative_to(folder):
@@ -124,6 +139,8 @@ def turn(folder, row, case, build, limit, identity):
     reply = folder / "reply.txt"
     reply.write_text(data.pop("reply"))
     row.update(data)
+    if warm:
+        return
     if row["provider"] == "claude":
         row["usage_models"] = usage_models(folder / "state")
     usage = folder / "state/native-uses.jsonl"
@@ -216,9 +233,9 @@ def summarize(rows):
 
 
 def usage_models(state):
-    """The models behind a Claude turn's tokens, which include its subagents and helper calls."""
+    """The models behind a Claude turn's tokens, which include its subagents, helper calls and Ringo's helpers."""
     models = set()
-    for path in state.glob("shell/*/jobs/1/events.jsonl"):
+    for path in state.glob("shell/*/jobs/*/events.jsonl"):
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             if '"modelUsage"' in line or '"model_usage_since_last_result"' in line:
                 try:
@@ -249,7 +266,9 @@ def cost_per_pass(rows):
              ("codex", "gpt-6-astra"): ("estimated_credits", (250, 25, 250, 1250), 1_000_000)}
     models = {(r["provider"], r.get("model")) for r in rows}
     # One model's weights say nothing about tokens another model used, or may have used.
-    mixed = any(r["provider"] == "claude" and r.get("usage_models") != [r.get("model")] for r in rows)
+    mixed = any(r["provider"] == "claude" and r.get("usage_models") != [r.get("model")]
+                or any((u.get("provider"), u.get("model")) != (r["provider"], r.get("model")) for u in r.get("usage", ()))
+                for r in rows)
     if passed and not mixed and len(models) == 1 and (rate := rates.get(next(iter(models)))):
         unit, weights, divisor = rate
         total = sum(result["usage"][k] * w for k, w in zip(keys, weights))
@@ -262,11 +281,13 @@ def main():
     parser.add_argument("suite", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--build", type=Path, default=Path("cli/target/release"))
-    parser.add_argument("--candidate", choices=["strict", "additive", "choice", "both", "all"], default="additive")
+    parser.add_argument("--candidate", choices=["strict", "additive", "choice", "cli", "both", "all"], default="additive")
     parser.add_argument("--choice-build", type=Path, help="compare two choice builds in mirrored blocks")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--seconds", type=int, default=180)
+    parser.add_argument("--mode", choices=["ask", "auto"], default="ask",
+                        help="ask refuses every request; auto lets each provider's reviewer and sandbox decide")
     parser.add_argument("--live", action="store_true")
     args = parser.parse_args()
     root, output, build = (p.resolve() for p in (args.suite, args.output, args.build))
@@ -300,7 +321,13 @@ def main():
             parser.error("--choice-build requires --candidate choice")
         builds = {"reference": build, "candidate": args.choice_build.resolve()}
         rows = list(choice_trials(suite, args.repeat, args.seed))
-    print(f"{len(rows)} scheduled turns, {args.seconds}s each", flush=True)
+    # The first request of an arm writes its tools to the cache, which costs Claude 40 times what reading them does: more
+    # than any difference between two arms of a small suite. So each arm has an unscored turn first.
+    warmers = []
+    for row in rows:
+        if not any((w["provider"], w["arm"]) == (row["provider"], row["arm"]) for w in warmers):
+            warmers.append(dict(row, warm=True))
+    print(f"{len(rows)} scheduled turns and {len(warmers)} to warm the cache, {args.seconds}s each", flush=True)
     if not args.live:
         return
     binaries = {p for directory in builds.values() for p in binaries_for(directory)}
@@ -308,8 +335,8 @@ def main():
     output.mkdir(mode=0o700, parents=True)
     save(output / "plan.json", dict(rows=rows, inputs=identities, binaries=hashes,
                                     builds={k: str(v) for k, v in builds.items()},
-                                    seconds=args.seconds, seed=args.seed))
-    for index, row in enumerate(rows):
+                                    seconds=args.seconds, seed=args.seed, mode=args.mode))
+    for index, row in [*((f"warm-{i}", w) for i, w in enumerate(warmers)), *enumerate(rows)]:
         case = root / row["task"]
         identity = identities[row["task"]]
         folder = output / str(index)
@@ -318,11 +345,12 @@ def main():
                 or digest(case / "grade.py") != identity["grader"]):
             raise ValueError("benchmark inputs changed")
         try:
-            turn(folder, row, case, builds[row["arm"]], args.seconds, identity)
+            turn(folder, row, case, builds[row["arm"]], args.seconds, identity, args.mode, row.get("warm", False))
         except (OSError, ValueError, subprocess.SubprocessError, KeyError) as exc:
             row["error"] = str(exc)
         save(output / f"{index}.json", row)
-        print(index, row["provider"], row["arm"], row.get("verified", "incomplete"), flush=True)
+        said = "warmed" if row.get("warm") and row.get("done") else row.get("verified", "incomplete")
+        print(index, row["provider"], row["arm"], said, flush=True)
         if row.get("driver_timeout"):
             print("Driver hung. Stopping schedule. Check for surviving provider processes.", file=sys.stderr)
             break

@@ -526,10 +526,11 @@ One switch sets how far every agent may act without asking; it applies to the tu
 | `ask` (the default) | reads, and edits files in its folder (yours, or its copy), freely: Claude Code's accept-edits mode, in which plain file commands such as `mkdir` there run without asking; every other action waits for you: a command such as `curl`, `gh` or `npm`, a connector call, a file outside its folder | works inside its sandbox (`workspace-write`: edits in its folder, no network); it cannot stop to ask, so what the sandbox refuses fails |
 | `auto` | Claude Code's auto mode: it acts on its own and its safety review blocks what is dangerous; what that review blocks repeatedly, and what an always-ask rule names, waits for you | approvals `on-request` with Codex's own reviewer answering them (`approvalsReviewer: auto_review`, what `--approve-for-me` sets), and the network on in the sandbox, for git, gh and installs, on every turn, a resumed one too |
 | `read` | no edits, no commands, no connectors; `@agent!` is refused | read-only sandbox; `@agent!` is refused |
-| `full` | commands run at once with no sandbox, through Ringo's own tool only; an always-ask rule still waits for you. Needs `RINGO_NATIVE_TOOLS=strict` ([Full access](NATIVE-TOOLS.md#full-access)) | the same |
+| `full` | commands run at once with no sandbox, through Ringo's own tool only; an always-ask rule still waits for you. Needs `RINGO_NATIVE_TOOLS=1` ([Full access](NATIVE-TOOLS.md#full-access)) | the same |
 
-With `RINGO_NATIVE_TOOLS=strict` both agents work through Ringo's own tool, and the table in
-[Strict mode](NATIVE-TOOLS.md#strict-mode) holds instead: on macOS and Linux commands run in Ringo's sandbox, and Codex asks you too.
+With `RINGO_NATIVE_TOOLS=1` both agents have Ringo's own tool [beside theirs](NATIVE-TOOLS.md#beside-an-agents-own-tools).
+In `read` mode that tool may run commands on macOS and Linux, in Ringo's sandbox: they write nothing here and have no network.
+With `strict` they have nothing else, and the table in [Strict mode](NATIVE-TOOLS.md#strict-mode) holds instead: on macOS and Linux commands run in Ringo's sandbox, and Codex asks you too.
 
 When an agent waits, a box takes the place of the input and says in plain words what it wants (to run a command,
 open a web page, use a connector), shows the whole action, every line of a command included, and offers the answers:

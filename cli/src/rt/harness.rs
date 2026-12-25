@@ -48,11 +48,21 @@ pub const PAID_STATUSES: [&str; 3] = ["ok", "malformed", "error"];
 pub const WEIGHT_KEYS: [&str; 4] = ["input", "cache_read", "cache_write", "output"];
 /// (unit, divisor), in report order.
 pub const WEIGHT_UNITS: [(&str, i128); 2] = [("codex_credits", 4_000_000), ("claude_weighted_tokens", 40)];
-/// Quarter-credits per million tokens, in WEIGHT_KEYS order (docs/research/EXPERIMENTS.md "Cost").
-pub const CODEX_CREDITS: [(&str, [i128; 4]); 2] =
-    [("gpt-6.1-sol", [200, 10, 200, 1000]), ("gpt-6-luna", [10, 1, 10, 50])];
+/// Quarter-credits per million tokens, in WEIGHT_KEYS order (docs/reference/TOKEN-USAGE.md names the source).
+pub const CODEX_CREDITS: [(&str, [i128; 4]); 8] = [
+    ("gpt-6.3-astra", [800, 40, 800, 4000]),
+    ("gpt-6.2-astra", [800, 40, 800, 4000]),
+    ("gpt-6-astra", [1000, 100, 1000, 5000]),
+    ("gpt-6.2-sol", [200, 10, 200, 1000]),
+    ("gpt-6.1-sol", [200, 10, 200, 1000]),
+    ("gpt-6-sol", [200, 20, 200, 1000]),
+    ("gpt-6.1-terra", [100, 5, 100, 500]),
+    ("gpt-6-luna", [10, 1, 10, 50]),
+];
 /// Fortieths of uncached input: 1 / (0.05|0.025|0.10) / 2.0 / 5.
-pub const CLAUDE_WEIGHTS: [(&str, [i128; 4]); 18] = [
+pub const CLAUDE_WEIGHTS: [(&str, [i128; 4]); 20] = [
+    ("claude-opus-5-6", [40, 2, 80, 200]),
+    ("claude-sonnet-5-6", [40, 2, 80, 200]),
     ("claude-opus-5-5", [40, 2, 80, 200]),
     ("claude-sonnet-5-5", [40, 2, 80, 200]),
     ("claude-fable-5-1", [40, 1, 80, 200]),
