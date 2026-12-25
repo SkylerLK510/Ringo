@@ -19,6 +19,8 @@ pub(super) struct AcpState {
     pub(super) resume: Option<String>,
     pub(super) init: bool,
     pub(super) authed: bool,
+    pub(super) auth_in_flight: bool,
+    pub(super) tried_auth: Vec<String>,
     pub(super) session: String,
     pub(super) prompt_sent: bool,
     pub(super) prompt_acked: bool,
@@ -162,18 +164,34 @@ impl Parser {
         if let Some(e) = m.get("error") {
             let message = e.get("message").and_then(Value::as_str).unwrap_or("an error");
             let code = e.get("code").and_then(Value::as_i64).unwrap_or(0);
+            if id.as_u64() == Some(AUTH_ID) {
+                self.acp.auth_in_flight = false;
+            }
             if id.as_u64() == Some(SESSION_ID) && (code == -32000 || message.to_ascii_lowercase().contains("auth")) {
-                if let Some(method) = self.acp.auth_methods.iter().find(|m| {
-                    let m = m.to_ascii_lowercase();
-                    !m.contains("oauth") && !m.contains("login")
-                }) {
+                if let Some(method) = self
+                    .acp
+                    .auth_methods
+                    .iter()
+                    .find(|m| {
+                        let lower = m.to_ascii_lowercase();
+                        !lower.contains("oauth")
+                            && !lower.contains("login")
+                            && !self.acp.tried_auth.iter().any(|t| t == *m)
+                    })
+                    .cloned()
+                {
+                    self.acp.tried_auth.push(method.clone());
                     self.acp.authed = false;
+                    self.acp.auth_in_flight = true;
                     self.writes.push(
                         json!({"jsonrpc": "2.0", "id": AUTH_ID, "method": "authenticate",
                                "params": {"methodId": method}})
                         .to_string(),
                     );
                     return vec![Note::Log(format!("acp: signing in with {method}"))];
+                }
+                if !self.acp.tried_auth.is_empty() {
+                    return self.fail(format!("acp: authentication failed ({})", short(message, 200)));
                 }
                 return self.fail(
                     "acp: the agent needs a sign-in that Ringo does not take in a turn; sign in with the agent's own command"
@@ -223,6 +241,9 @@ impl Parser {
         if n == Some(AUTH_ID) {
             if !self.acp.init {
                 return self.fail("acp: authenticate was answered before initialize".into());
+            }
+            if !std::mem::replace(&mut self.acp.auth_in_flight, false) {
+                return self.fail("acp: authenticate was answered unexpectedly".into());
             }
             self.acp.authed = true;
             self.acp.session.clear();

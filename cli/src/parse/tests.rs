@@ -2534,3 +2534,65 @@ fn acp_unknown_update_is_skipped_and_usage_is_not_tokens() {
     assert!(notes.iter().any(|n| matches!(n, Note::Context(10))));
     assert!(notes.iter().all(|n| !matches!(n, Note::Tokens(_))));
 }
+
+#[test]
+fn acp_auth_retry_succeeds_once_and_does_not_loop_on_persistent_error() {
+    // 1. Lazy authenticate succeeds once and then session/new succeeds.
+    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
+    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"oauth-browser"},{"id":"api-key"}]}}"#);
+    let writes = p.take_writes();
+    assert!(writes.iter().any(|w| w.contains("session/new")), "{writes:?}");
+    let notes = p.line(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"auth required"}}"#);
+    assert!(notes.iter().all(|n| !matches!(n, Note::Fail(_))), "{notes:?}");
+    let writes = p.take_writes();
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0].contains("\"authenticate\"") && writes[0].contains("\"api-key\""), "{writes:?}");
+    p.line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
+    let writes = p.take_writes();
+    assert!(writes.iter().any(|w| w.contains("session/new")), "{writes:?}");
+    p.line(r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1"}}"#);
+    let writes = p.take_writes();
+    assert!(writes.iter().any(|w| w.contains("session/prompt")), "{writes:?}");
+
+    // 2. Persistent auth failure after trying all non-interactive methods must fail closed, never loop.
+    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
+    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"api-key"},{"id":"env-token"}]}}"#);
+    let _ = p.take_writes();
+    // First auth error tries api-key.
+    let notes = p.line(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"auth required"}}"#);
+    assert!(notes.iter().all(|n| !matches!(n, Note::Fail(_))));
+    assert!(p.take_writes()[0].contains("\"api-key\""));
+    p.line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
+    let _ = p.take_writes();
+    // Second auth error tries env-token.
+    let notes = p.line(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"still unauthorized"}}"#);
+    assert!(notes.iter().all(|n| !matches!(n, Note::Fail(_))));
+    assert!(p.take_writes()[0].contains("\"env-token\""));
+    p.line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
+    let _ = p.take_writes();
+    // Third auth error has no untried methods left -> must fail closed with zero further writes.
+    let notes = p.line(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"invalid key"}}"#);
+    assert!(notes.iter().any(|n| matches!(n, Note::Fail(_))), "{notes:?}");
+    assert!(p.take_writes().is_empty(), "must not retry authenticate in a loop");
+}
+
+#[test]
+fn acp_unexpected_or_duplicate_auth_answer_fails_closed() {
+    // Unexpected AUTH_ID answer when no authenticate was requested.
+    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
+    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"api-key"}]}}"#);
+    let _ = p.take_writes();
+    let notes = p.line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
+    assert!(notes.iter().any(|n| matches!(n, Note::Fail(_))), "{notes:?}");
+
+    // Duplicate AUTH_ID answer after a legitimate authenticate.
+    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
+    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"api-key"}]}}"#);
+    let _ = p.take_writes();
+    p.line(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"auth required"}}"#);
+    let _ = p.take_writes();
+    let ok = p.line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
+    assert!(ok.iter().all(|n| !matches!(n, Note::Fail(_))));
+    let dup = p.line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
+    assert!(dup.iter().any(|n| matches!(n, Note::Fail(_))), "{dup:?}");
+}
