@@ -3152,7 +3152,8 @@ impl Session {
 
     /// Guardrail for silent warm-resume cache busts (e.g. mid-thread prefix/plugin/tool-schema drift):
     /// when a resumed turn within the agent's effective TTL carries >= 10k tokens on the same model and
-    /// Call #1 hits < 50% of input (with uncached >= half of carried), records a `/dev` diagnostic.
+    /// Call #1 reads less than half of them from the cache (with uncached >= half of carried), records a `/dev`
+    /// diagnostic. The share is of what was carried, not of the whole call: a long new message is no lost cache.
     fn check_warm_cache_bust(&mut self, id: usize) -> Option<String> {
         let job = &self.jobs[id - 1];
         let Kind::Agent { agent, write: false } = job.kind else {
@@ -3180,10 +3181,10 @@ impl Session {
             return None;
         }
         let uncached = input.saturating_sub(read);
-        let hit_pct = (read.min(input) as f64 / input as f64) * 100.0;
-        if hit_pct >= 50.0 || uncached < carried / 2 {
+        if read.saturating_sub(base).saturating_mul(2) >= carried || uncached < carried / 2 {
             return None;
         }
+        let hit_pct = (read.min(input) as f64 / input as f64) * 100.0;
         let detail = format!(
             "{} warm resume cache bust at {}m{}s idle (ttl {}m): call #1 hit {:.1}% (read {}, write {}, carried {})",
             agent.name(),
@@ -3283,6 +3284,10 @@ impl Session {
                 String::new()
             };
             let warmth = match idle_s {
+                // how long this agent's cache lives is not known, so nothing is said of it
+                Some(i) if !agent.spec().adapter.capabilities().supports_adaptive_compaction => {
+                    format!("— ({}m idle)", i / 60)
+                }
                 Some(i) if i > ttl_s => format!("cold ({}m idle{measured})", i / 60),
                 Some(i) => format!(
                     "warm · {} ({}m idle{measured})",
@@ -12360,6 +12365,16 @@ sleep 10 & wait $!"#;
         job2.model = Some("claude-opus-5-5".into());
         s.end_with(id2, Status::Done, "ok".into());
         assert_eq!(s.diagnostics.len(), before_count);
+
+        // Nor must a new message longer than the conversation, all of which came from the cache.
+        let id3 = s.new_job(Kind::Agent { agent, write: false }, "a long paste").unwrap();
+        let job3 = &mut s.jobs[id3 - 1];
+        job3.opening_resumed = Some((60, 20_000, 10_000));
+        job3.opening_cache = Some((20_000, 30_000));
+        job3.call_inputs = vec![50_000];
+        job3.model = Some("claude-opus-5-5".into());
+        s.end_with(id3, Status::Done, "ok".into());
+        assert_eq!(s.diagnostics.len(), before_count);
     }
 
     #[test]
@@ -12386,6 +12401,8 @@ sleep 10 & wait $!"#;
         let (mut s, agent) = ctx_session("agy", 40_000);
         s.last_turn_wall.insert(agent, SystemTime::now());
         assert!(s.has_conversation(agent) && s.cache_warmth(agent).is_none());
+        let report = s.context_report(&[agent]);
+        assert!(report.contains("— (0m idle)") && !report.contains("warm ·"), "{report}");
     }
 
     #[test]
