@@ -368,12 +368,14 @@ fn is_public_key(path: &Path) -> bool {
 /// Whether a yes to this folder would be a yes to more than anybody has in mind: the home folder, one that holds it,
 /// or one of those where all of the owner's papers are.
 pub fn is_too_wide(folder: &Path) -> bool {
-    home().is_some_and(|home| {
-        home.starts_with(folder)
-            || folder
-                .strip_prefix(&home)
-                .is_ok_and(|p| PERSONAL.iter().any(|own| p == Path::new(own)))
-    })
+    home().is_some_and(|home| is_too_wide_below(&home, folder))
+}
+
+fn is_too_wide_below(home: &Path, folder: &Path) -> bool {
+    home.starts_with(folder)
+        || folder
+            .strip_prefix(home)
+            .is_ok_and(|p| PERSONAL.iter().any(|own| p == Path::new(own)))
 }
 
 /// The files and folders an owner names in a message of theirs, by full path. To name one is to say that it may be
@@ -499,6 +501,17 @@ impl Sight {
     }
 
     pub fn of(home: &Path, root: &Path, gits: &[PathBuf], own: &[PathBuf], access: &Access) -> Self {
+        Self::of_with_temps(home, root, gits, own, access, &super::cage::temporary())
+    }
+
+    fn of_with_temps(
+        home: &Path,
+        root: &Path,
+        gits: &[PathBuf],
+        own: &[PathBuf],
+        access: &Access,
+        temps: &[PathBuf],
+    ) -> Self {
         let mut out = Self::default();
         let below = |names: &[&str]| names.iter().map(|n| home.join(n)).collect::<Vec<_>>();
         out.rules.push((home.into(), false));
@@ -534,7 +547,15 @@ impl Sight {
         out.rules.extend(public.iter().map(|p| (p.clone(), true)));
         out.rules.extend(git_files(root).into_iter().map(|p| (p, true)));
 
-        let mut open: Vec<PathBuf> = vec![root.into()];
+        // A custom TMPDIR under home is already writable in `cage`; keep it readable too so `mktemp` and atomic
+        // writes work, without ever widening to home itself, personal folders, or secrets. It comes before the
+        // project: Linux mounts these in order, and a project in it must not turn writable for a turn that only looks.
+        let mut open: Vec<PathBuf> = temps
+            .iter()
+            .filter(|dir| dir.starts_with(home) && !is_too_wide_below(home, dir) && !secret_below(home, dir))
+            .cloned()
+            .collect();
+        open.push(root.into());
         open.extend(gits.iter().cloned());
         open.extend(
             access
@@ -712,5 +733,33 @@ mod tests {
         );
         assert_eq!(named_in(&text), [spaced, spec, code]);
         assert!(named_in("/ ~/ and/or a/b http://example.org/tmp").is_empty());
+    }
+
+    #[test]
+    fn a_temporary_folder_under_home_is_open_without_widening_to_home_or_secrets() {
+        let h = Home::new("tmpdir");
+        let scratch = h.0.join("runs/tmp");
+        let own_state = scratch.join("ringo-state");
+        std::fs::create_dir_all(&own_state).unwrap();
+        let temps = vec![scratch.clone(), h.0.clone(), h.0.join("Documents"), h.0.join(".ssh")];
+        let sight = Sight::of_with_temps(
+            &h.0,
+            &h.0.join("code/a"),
+            &[],
+            std::slice::from_ref(&own_state),
+            &Access::default(),
+            &temps,
+        );
+        assert!(sight.is_open(&scratch.join("file.tmp")));
+        assert!(!sight.is_open(&own_state.join("secret.json")));
+        assert!(!sight.is_open(&h.0.join("private.txt")));
+        assert!(!sight.is_open(&h.0.join("Documents/taxes.pdf")));
+        assert!(!sight.is_open(&h.0.join(".ssh/id_rsa")));
+
+        // a project in the temporary folder has its own rule after it, or Linux would lay the writable one on top
+        let project = scratch.join("project");
+        let sight = Sight::of_with_temps(&h.0, &project, &[], &[], &Access::default(), &temps);
+        let last = |path: &Path| sight.rules().iter().rposition(|(rule, _)| rule == path);
+        assert!(last(&scratch) < last(&project));
     }
 }

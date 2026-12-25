@@ -410,8 +410,9 @@ so earlier replies reflow at the current terminal width. Older text-only convers
 terminal: after every turn and at the end, the shell keeps what /restart hands on (each agent's conversation, the turns
 it has yet to hear, its size and Ringo's record, whether /separate is on, and which agent's last turn called a
 connector, so a follow-up keeps them) in `resume.json`, written whole and then renamed. The list shows the
-newest ten for this folder by the owner's latest message. Once the shell that went on keeps its own, the old file is
-renamed `resumed.json`, so one conversation is listed once. /restart goes through the same file. The manual, the step-by-step [user guide](../guides/USER-GUIDE.md), is not on screen until you ask for it: `/help` (or
+newest ten for this folder by the owner's latest message. `ringo --resume WORDS` and `/find WORDS` search the saved
+text of every project's conversations, newest first. `/name TEXT` names the present one. Choosing a conversation from
+another folder says which folder it belongs to and does not change folder. `resume.json` also keeps unapplied copies (folder, base commit, starting HEAD, agent, title, outcome, applied files/hunks, notes, branch, commit, pushed remote, PR, and copy conversation id) so finished copies survive `/restart` and `ringo --resume` with their previous number shown as `(was #N)` without being re-counted in `/usage` or added to agents' conversation records. `/quit` names waiting copies and reminds you that `ringo --resume` brings them back without blocking. A copy whose folder or base commit is gone is named once and left out. Older `resume.json` files without copies still open. The manual, the step-by-step [user guide](../guides/USER-GUIDE.md), is not on screen until you ask for it: `/help` (or
 `/usrman`) prints it into the conversation, followed by the settings in force, and `?` prints just its keys.
 
 | You type | What happens |
@@ -437,7 +438,16 @@ renamed `resumed.json`, so one conversation is listed once. /restart goes throug
 | `@codex! TASK` | Codex in its own copy of the folder (a git worktree of it as it is now, uncommitted changes included); nothing reaches your files until `/apply` |
 | `@codex @claude TASK`, `@all TASK` | the same task to several agents at once, each in its own copy, to compare |
 | `{#N}` inside a task | hands job N's reply (and its change) to the agent; the shell shows exactly what was added |
-| `/diff N`, `/apply N`, `/drop N` | see a copy's change, apply it to your files (uncommitted, onto what is there now), remove the copy |
+| `@src/lib.rs`, `@src/lib.rs:40-80`, `@src/`, `@diff` | point the agent at a file, some of its lines, a folder, or the uncommitted changes. The path is sent, not the text, unless a line range or a small diff asks for it. An agent's name wins over a file of the same name |
+| `/alerts off\|bell\|notify` | a bell or a notification when a turn ends or waits, only while the terminal is not focused (default `bell`; remembered) |
+| `/find WORDS`, `/name TEXT` | search saved conversations, or name this one |
+| `/diff N [PATH\|--all]` | list a copy's changed files with lines added and removed (renames appear as two rows naming each other), show one file's numbered hunks, or print the whole binary patch with `--all` |
+| `/apply N [PATH\|PATH:1,3 ...] [--allow-protected]` | apply all remaining changes, named files, or selected hunks from a copy (uncommitted, onto what is there now). Hunks apply to modified text files only; new, deleted, renamed, binary, and mode-changed files go whole. Guardrails check only what is being applied, and a failed check leaves the folder, index, and job unchanged |
+| `/note N [PATH:LINE TEXT\|send]` | keep line comments beside job N's copy (surviving restarts), list them, or send all unsent comments back as one turn in the same copy and same conversation |
+| `/commit N [NAME]` | show the commit message and branch (`ringo/NAME`, defaulting to a short form of the task), ask, then commit job N's change starting from the commit HEAD was on when the job began (excluding uncommitted work from then via `git merge-tree`; refusing conflicts), using your git name, email, and signing setting with no added trailer and no commit hooks run, without touching your index, files, branch, or stash |
+| `/push N` | show the remote, full refspec (`refs/heads/ringo/NAME:refs/heads/ringo/NAME`), and commits, ask, then push with `--no-verify` (never force, never the default branch) |
+| `/pr N [logs\|fix\|rerun\|watch]` | show title, text, and base, ask, then open a PR with `gh pr create --head --base --title --body-file` (or show its state, reviews, and JSON checks; exit code 8 means pending, unknown buckets count as neither pass nor fail); `logs` prints the tail of failed step logs; `fix` sends bounded untrusted logs and review comments back to the agent in the same copy without `{#N}` or `@file` expansion; `rerun` asks then reruns failed runs; `watch` polls from 30s up to 5m for at most 2 hours via the event loop's deadline (no merge command: merging stays on GitHub) |
+| `/drop N [--force]` | remove a copy; refuses when changes were not applied unless `--force` is given (an unchanged copy is removed at once) |
 | `/restart` | start the installed Ringo in this terminal, the conversations going on (applies an update; see Ringo's own updates) |
 | `/update`, `/update approve` | update the agents found out of date; when a release runs the pipelines, check this Ringo's against it offline, then move them on your approval (see The pipelines' release) |
 | `/show N`, `/kill N` (`claude@3` for a command an agent left in the background), `/copy`, `/backend SPEC`, `/theme NAME`, `/setup`, `/quit` | print a job's log (its last 2,000 lines; the whole stream is in its folder), stop it with everything it started, copy the last answer, set the backend for `/ask` and pipelines, change colours, add an agent, quit |
