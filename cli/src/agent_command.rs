@@ -1380,9 +1380,12 @@ impl Session {
             }
         }
         agent_env(&mut cmd);
-        // for the servers alone, and named in their entries: but the agent's own commands can read them too
-        for (var, value) in mcp_list::variables(servers) {
-            cmd.env(var, value);
+        // for the servers alone, and named in their entries: but the agent's own commands can read them too. An ACP agent
+        // is sent them in the protocol, so it needs none of them itself.
+        if spec.adapter != Adapter::Acp {
+            for (var, value) in mcp_list::variables(servers) {
+                cmd.env(var, value);
+            }
         }
         if let Some(key) = key.filter(|_| spec.adapter == Adapter::Claude) {
             key.give(&mut cmd);

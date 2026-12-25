@@ -80,13 +80,20 @@ fn connect(agent: Agent, t: &Theme) -> bool {
 /// A command line split into words the way a shell splits a simple one: quotes ('…' or "…") group words, a backslash
 /// outside single quotes keeps the next character as it is. No variables, globs or pipes: Ringo runs no shell.
 pub(crate) fn words(line: &str) -> Result<Vec<String>, String> {
+    split(line, cfg!(windows))
+}
+
+/// `windows`: a backslash is part of a path there, so it escapes only a `"`.
+fn split(line: &str, windows: bool) -> Result<Vec<String>, String> {
     let (mut out, mut word, mut quote, mut started) = (Vec::new(), String::new(), None, false);
     let mut chars = line.chars();
     while let Some(c) = chars.next() {
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
             (Some('\''), c) => word.push(c),
-            (_, '\\') => word.push(chars.next().ok_or("the command ends with a backslash")?),
+            (_, '\\') if !windows || chars.as_str().starts_with('"') => {
+                word.push(chars.next().ok_or("the command ends with a backslash")?)
+            }
             (Some(_), c) => word.push(c),
             (None, '\'' | '"') => quote = Some(c),
             (None, c) if c.is_whitespace() => {
@@ -387,7 +394,19 @@ mod tests {
             w("mytool --model 'My Model' -p {prompt}"),
             ["mytool", "--model", "My Model", "-p", "{prompt}"]
         );
-        assert_eq!(w(r#"a "it's" b\ c ''"#), ["a", "it's", "b c", ""]);
+        assert_eq!(
+            super::split(r#"a "it's" b\ c ''"#, false).unwrap(),
+            ["a", "it's", "b c", ""]
+        );
         assert!(super::words("a 'open").is_err());
+    }
+
+    #[test]
+    fn a_windows_path_keeps_its_backslashes() {
+        let line = r#"C:\tools\mcp.exe "\\host\My Files" say\"so\""#;
+        assert_eq!(
+            super::split(line, true).unwrap(),
+            [r"C:\tools\mcp.exe", r"\\host\My Files", r#"say"so""#]
+        );
     }
 }

@@ -594,24 +594,6 @@ again either. Your own hooks do run in these turns, as in your normal Claude Cod
 flags: a read-only Jira question asked before each of its two Jira calls
 and answered correctly (5 model calls, 18.5 s, 167,291 tokens, most of them cache reads).
 
-**One list of MCP servers.** `/mcp add linear --env LINEAR_TOKEN npx -y linear-mcp` (or an `https://` address) puts a
-server on Ringo's list, for Claude, Codex and ACP agents. A turn has it only when your line has its name as a word, since
-each tool's description is read in every call; a follow-up names it again. No server is loaded in read mode, for another
-agent's question, or for a helper.
-
-- `--env` takes the *name* of a variable that is set where Ringo was started. Its value goes to the server and is never in
-  the list, an argument or a log. The agent can use all that the server can do, and in that turn its own commands can read
-  the variable too. A key for a model (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`...) is refused, and so is a value that looks
-  like a secret. An address gets no headers, so a server that needs one is not for this list.
-- A project can suggest servers in its `.mcp.json`. None starts by itself: `/mcp on NAME` shows the whole command and the
-  variables it asks for, with a code, and `/mcp on NAME CODE` says yes to exactly that, in that project. When either changes,
-  you are asked again.
-- Claude's tools from a server go through the same questions as its others. Codex can ask you only in a turn where Ringo's
-  own tool has its commands ([when that is](NATIVE-TOOLS.md)). In any other turn it uses only the tools that the server calls
-  read-only, and refuses the rest unless, in auto mode, its own reviewer lets one through.
-- What `/connect` pauses, `/mcp` does not turn on. Servers in Claude's and Codex's own settings are listed as theirs and
-  left alone. `agy`, `grok` and plain agents take no server from Ringo.
-
 Such a turn also gets one note from Ringo after your message: load only the tools it needs (ToolSearch with at most
 5 results, since every loaded tool is re-read by each later call), and ask the service for only what answers it,
 filtered on its side (your own items unless you say otherwise, only the dates and fields needed). A Codex turn gets
@@ -621,6 +603,37 @@ read the whole workspace's 156 tasks due that week before asking for yours. Meas
 calls and 6), both listing the same 5 tasks; "what clickup tasks are overdue?" 146,950 and 128,328, the first
 answering for the whole workspace (49 tasks), the second for you (your 6, all in the first list, and one due that
 morning, which the first missed). The note itself is about 70 tokens.
+
+**One list of MCP servers.** `/mcp add linear --env LINEAR_TOKEN npx -y linear-mcp` (or an `https://` address) puts a
+server on Ringo's list, for Claude, Codex and ACP agents. A turn has it only when your line (or a schedule's text) has its
+name as a word, since each tool's description is read in every call; a follow-up names it again. No server of this list is
+loaded in read mode, for another agent's question, or for a helper that Ringo starts. A subagent that an agent runs inside
+its own turn can use what that turn has. Codex knows such a server as `ringo_x_NAME`, which keeps it apart from one of the
+same name in Codex's settings; a name that starts with `ringo_` is refused.
+
+- `--env` takes the *name* of a variable that is set where Ringo was started. Its value goes to the server and is never in
+  the list, an argument or a log. The agent can use all that the server can do. A Claude or Codex turn has the variable in
+  its environment, so its own commands can read it too; an ACP agent is sent it in the protocol, for the server. A variable
+  of a model's provider (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_API_KEY` and the like) is
+  refused, while `BRAVE_API_KEY` or `GOOGLE_MAPS_API_KEY` is not. So is a command or an address with what looks like a
+  secret in it. An address gets no headers, so a server that needs one is not for this list.
+- The list is for every project, so `/mcp add` takes whole paths only: it refuses `./server` or `node server.js`. A
+  program on your PATH is named alone.
+- A project can suggest servers in its `.mcp.json`. None starts by itself: `/mcp on NAME` shows the whole command and the
+  variables it asks for, with a code, and `/mcp on NAME CODE` says yes to exactly that, in that project. You are asked again
+  when the command, its variables, or what is in a file of the project that it or its arguments name has changed, as each
+  turn starts. **Not checked:** what those files load or run, a folder or a module that is named, and what a program such
+  as `npx` fetches. A named file that the server writes to changes each time, so it is asked about each time.
+- Ringo passes a server the variables set where it was started, not values written in `.mcp.json`. An entry whose `env`
+  holds anything but `""` or `"${NAME}"` with the same name is refused, and so is a `type` other than `stdio` or `http`.
+- Claude's tools from a server go through the same questions as its others. Codex can ask you only in a turn where Ringo's
+  own tool has its commands ([when that is](NATIVE-TOOLS.md)). In any other turn it uses only the tools that the server calls
+  read-only, and refuses the rest unless, in auto mode, its own reviewer lets one through.
+- What `/connect` pauses, `/mcp` does not turn on. `/mcp` also lists the names of the servers in Claude's and Codex's own
+  settings, and Ringo does not change those. Codex starts its own in every Codex turn, named or not, in read mode too.
+  Claude's are left out of a turn that has servers of this list and names no connector (`--strict-mcp-config`). A name that
+  is also a service's (`linear`), or that Claude's, Codex's or the project's settings hold, counts as naming a connector.
+  `agy`, `grok` and plain agents take no server from Ringo.
 
 **Checked live** (2026-10-31, Claude Code 2.1.316, codex-cli 0.165.0, one run each in a throwaway repository):
 

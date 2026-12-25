@@ -1940,7 +1940,7 @@ pub fn run_due_closed(run: &ClosedRun<'_>) -> Result<String, String> {
                     notes.push(msg);
                     continue;
                 }
-                let id = match session.launch_agent(agent, edit, &schedule.text) {
+                let id = match session.launch_scheduled_agent(agent, edit, &schedule.text, session.mode) {
                     Ok(id) => id,
                     Err(e) => {
                         let _ = finish_run(

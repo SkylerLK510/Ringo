@@ -1385,6 +1385,8 @@ struct App {
     revision_id: Option<usize>,
     /// One-shot fresh retry queued after a resumed turn failed with zero work due to a lost/poisoned session.
     auto_retry: Option<String>,
+    /// The servers of `/mcp` that the turn being retried had.
+    auto_retry_servers: String,
     /// Whether zero-work lost-session turns auto-retry once on a fresh session (opt-out via `auto_retry_fresh: false`).
     auto_retry_fresh: bool,
     /// Explicit task starts never schedule automatic review or repair turns.
@@ -1785,6 +1787,7 @@ impl App {
             revision: None,
             revision_id: None,
             auto_retry: None,
+            auto_retry_servers: String::new(),
             auto_retry_fresh: true,
             task_turns: Default::default(),
             reviewer: None,
@@ -3124,6 +3127,7 @@ impl App {
             && self.auto_retry.is_none()
         {
             let task = job.title_full.clone();
+            self.auto_retry_servers = job.servers.join(" ");
             self.say(format!(
                 "  retrying #{id} on a fresh {} session from Ringo's record",
                 agent.name()
@@ -4537,6 +4541,9 @@ impl App {
         // whom this turn may ask in the middle of its work: the agents set up here
         self.s.peers = self.agents.clone();
         self.s.owner_words = (!ringos_own).then_some(words);
+        if self.auto_retry.as_deref() == Some(task) {
+            self.s.retry_names = Some(self.auto_retry_servers.clone());
+        }
         // Only a failed owner turn with zero peer requests can retry with its original tools.
         let repair =
             self.revision.as_deref() == Some(task) || self.check_retry.as_ref().is_some_and(|(retry, _)| retry == task);
@@ -13076,7 +13083,9 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
             Vec::new(),
         );
-        a.s.programs.insert(a.main, claude);
+        a.s.programs.insert(a.main, claude.clone());
+        let add = ["add", "tracker", "npx", "tracker-mcp"].map(String::from);
+        ringo_cli::mcp_list::handle(&state, &repo, &[], &[], &add).unwrap();
 
         // Turn 1: establishes session.
         assert_eq!(a.talk(a.main, "hello".into(), "hello".into()), Ok(None));
@@ -13095,7 +13104,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let peer = Agent::from_name("codex").unwrap();
         a.agents.push(peer);
         a.s.programs.insert(peer, dir.join("claude"));
-        let message = "ask codex for a second opinion";
+        let message = "ask codex for a second opinion on the tracker";
         assert_eq!(a.talk(a.main, message.into(), message.into()), Ok(None));
         let deadline = Instant::now() + Duration::from_secs(15);
         while a.s.jobs.len() < 3 || a.s.running() > 0 || !a.queue.is_empty() {
@@ -13114,6 +13123,11 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert!(a.s.jobs[1].retry_fresh);
         assert_eq!(a.s.jobs[2].status, Status::Done);
         assert_eq!(a.s.jobs[2].reply(), "recovered fresh");
+        let argv = std::fs::read_to_string(format!("{}.argv", claude.display())).unwrap();
+        assert!(
+            argv.contains("tracker-mcp"),
+            "the retry has the server the line named: {argv}"
+        );
         assert!(a.s.jobs[1].can_ask && a.s.jobs[2].can_ask);
         assert!(a.auto_retry.is_none());
         let _ = std::fs::remove_dir_all(&dir);

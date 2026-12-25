@@ -74,15 +74,15 @@ machine this was written on, so whether each speaks ACP well enough is **not kno
 - Kept in Ringo's state (`mcp.json`), written with `state_file::lock` and `replace`.
 - A project can suggest servers in `.mcp.json`. **One from a project is off until the owner says yes** to that command, and
   is asked about again when it changes. A cloned project must not start a program. The yes repeats a code that stands for
-  the command, its arguments and its variables, and counts in that project alone.
-- Given to Claude with `--mcp-config`, to Codex with `-c mcp_servers.NAME...`, and to ACP agents in `mcpServers`.
+  the command, its arguments, its variables and the files of the project that they name, and counts in that project alone.
+- Given to Claude with `--mcp-config`, to Codex with `-c mcp_servers.ringo_x_NAME...`, and to ACP agents in `mcpServers`.
 - **No secret in the file or in arguments.** Arguments can be read by other programs on the machine. The entry names a
   variable (`"env": ["LINEAR_TOKEN"]`). A value that looks like a secret (`looks_secret`) is refused, with how to do it.
 - Say on the list that the *agent* can use what the server can do, and that the server sees the variable's value.
 - Load a server only when the line names it or its service, as connectors do now. Every tool's description is read on
   every call: a trivial turn took 16,567 tokens without connectors and 27,522 with them when last measured.
 - Mutating tools ask in ask mode. In read mode no server is loaded.
-- Names `ringo`, `ringo_ctx`, `ringo_tools` and `ringo_work` are taken. A server that would start `ringo` itself is
+- The name `ringo` and names that start with `ringo_` are taken. A server that would start `ringo` itself is
   refused, beside the `RINGO_CHILD` guard.
 - `/connect` stays the switch for services. When it says no, `/mcp` cannot say yes.
 - Servers in Claude's and Codex's own settings are listed as theirs, and Ringo does not edit them.

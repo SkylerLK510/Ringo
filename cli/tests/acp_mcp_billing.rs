@@ -283,13 +283,18 @@ fn a_named_server_reaches_each_agent_in_its_own_way_and_its_secret_no_file() {
         args.contains("search-mcp") && args.contains("${BRAVE_API_KEY}"),
         "{args}"
     );
+    // Claude has these servers and no others; Codex knows them by names of Ringo's own
+    assert!(b.noted(claude, "argv").contains("--strict-mcp-config"));
     let args = b.noted(codex, "argv");
     assert!(
-        args.contains(r#"mcp_servers.search.env_vars=["BRAVE_API_KEY"]"#),
+        args.contains(r#"mcp_servers.ringo_x_search.env_vars=["BRAVE_API_KEY","RINGO_CHILD"]"#)
+            && !args.contains("mcp_servers.search."),
         "{args}"
     );
     assert!(b.noted(claude, "env").contains(SEARCH_KEY) && b.noted(codex, "env").contains(SEARCH_KEY));
+    // an ACP agent is sent the value for the server, and has it nowhere else
     assert!(b.noted(bot, "session").contains(SEARCH_KEY) && !b.noted(bot, "session").contains(KEY_A));
+    assert!(b.noted(bot, "session").contains("RINGO_CHILD") && !b.noted(bot, "env").contains(SEARCH_KEY));
     assert_eq!(holding(&b.state, SEARCH_KEY), Vec::<PathBuf>::new());
 
     // read mode, a paused name, and words that are not the owner's give none

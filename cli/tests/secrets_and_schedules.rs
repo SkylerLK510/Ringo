@@ -671,9 +671,17 @@ fn with_ringo_closed_a_schedule_makes_exactly_its_calls_in_a_copy_and_says_no_fo
         turns.lines().last().unwrap().matches("WebFetch").count()
     };
     let with_web = web();
-    add("ask me", Cadence::Once, 1);
+    let server = ["add", "tracker", "npx", "tracker-mcp"].map(String::from);
+    ringo_cli::mcp_list::handle(&state, &repo, &[], &[], &server).unwrap();
+    add("ask me about tracker", Cadence::Once, 1);
     run(false);
     assert_ne!(web(), with_web, "the owner's web setting changes nothing");
+    // the schedule's text is the owner's words, so the server it names is there
+    let asked_with = fs::read_to_string(bin.join("turns")).unwrap();
+    assert!(
+        asked_with.lines().last().unwrap().contains("tracker-mcp"),
+        "{asked_with}"
+    );
     let answer = fs::read_to_string(bin.join("answer")).unwrap();
     assert!(answer.contains(r#""behavior":"deny""#), "{answer}");
     let store = load_store(&state).unwrap();

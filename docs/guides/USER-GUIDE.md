@@ -481,7 +481,7 @@ or a file name.
 | `/connect [NAME\|web yes\|no]` | manage connected services (GitHub, Git, ClickUp...) and web access yes/no |
 | `/check auto on\|review\|off` | run `ringo check` after each turn that edits files, for this project (off by default). `on` runs the project's checks only (0 model calls); `review` also has a model from another vendor review a passing change (paid, at most $0.50 and 300 s a review). A failed check or review defects go back to the agent, at most twice a turn; anything Ringo can't decide is reported to you, not the agent |
 | `/check last` | inspect the last verification gate verdict, its receipt, and the review summary |
-| `/mcp`, `/mcp add NAME COMMAND` | MCP servers for every agent, on one list. A turn gets one when your line names it. One that a project suggests starts only after you say yes to its command |
+| `/mcp`, `/mcp add NAME COMMAND` | MCP servers for Claude, Codex and ACP agents, on one list. A turn you start gets one when your line names it; helpers get none. One that a project suggests starts only after you say yes to its command |
 | `/billing` | what each agent bills: your plan, or an API key with a limit for each day, when you choose that |
 | `/doctor` | check connected subscriptions, billing hygiene, unknown vendor event canary, and Python/git readiness |
 | `/status` | alias for `/doctor` |

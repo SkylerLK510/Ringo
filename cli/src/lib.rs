@@ -533,7 +533,7 @@ pub struct Job {
     /// The places outside the project that the turn was let into; at its end, those it changed (`outside`).
     elsewhere: outside::Places,
     /// The servers of `/mcp` this turn was given, by name.
-    servers: Vec<String>,
+    pub servers: Vec<String>,
     /// The account whose API key this turn bills (`/billing`); None for the plan.
     pub billed: Option<&'static str>,
     /// True when this turn was launched by a schedule (open shell or closed-Ringo): cannot ask for secrets.
@@ -1104,6 +1104,9 @@ pub struct Session {
     /// these reach the owner-rules ledger (`handoff`); a launch takes them, so a launch they were not set for (an
     /// agent's ask, a launch refused before its handoff) adds no owner rule and takes none back.
     pub owner_words: Option<String>,
+    /// For a turn Ringo takes again by itself: the names of the servers of `/mcp` that the first one had. Its words are
+    /// not the owner's to the ledger, which has them already.
+    pub retry_names: Option<String>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     /// Holds the computer awake while a model call runs (`awake`); off in tests and with RINGO_KEEP_AWAKE=0.
@@ -2022,6 +2025,7 @@ impl Session {
             allowed_free: BTreeSet::new(),
             routed: VecDeque::new(),
             owner_words: None,
+            retry_names: None,
             tx,
             rx,
             awake: (!cfg!(test) && !awake::disabled(std::env::var("RINGO_KEEP_AWAKE").ok().as_deref()))
@@ -3758,6 +3762,10 @@ impl Session {
         // the owner's words are this launch's alone: one refused below never hands them to a later launch
         let owner_words = self.owner_words.take();
         let owner_typed = owner_words.as_deref() == Some(prompt) && followup_from.is_none();
+        let retry_names = self.retry_names.take();
+        // A schedule's text is the owner's words. A helper or peer in a closed run is marked scheduled too, and its
+        // prompt is an agent's.
+        let schedules_text = matches!(by, By::Scheduled);
         if owner_words.as_deref().is_some_and(billing::typed_key) {
             return Err(
                 "not sent: that looks like an API key, and an agent would keep it in its conversation. /billing takes a \
@@ -4000,9 +4008,9 @@ impl Session {
                 || (!write && self.paused_connectors.is_empty() && self.reached(agent, id)));
         // The servers of `/mcp` that the owner's own line names, or a schedule's. Not in read mode: Ringo cannot tell what
         // a server's tool does.
-        let line = match self.jobs[id - 1].scheduled {
+        let line = match schedules_text {
             true => Some(prompt),
-            false => owner_words.as_deref(),
+            false => owner_words.as_deref().or(retry_names.as_deref()),
         };
         let mut servers = match line.filter(|l| l.trim() != "/compact" && self.mode != Mode::Read) {
             Some(line) => mcp_list::for_turn(&self.root, &self.repo, &self.paused_connectors, agent, line),

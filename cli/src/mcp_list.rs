@@ -2,14 +2,16 @@
 //! names it. A project can suggest servers in `.mcp.json`: one starts only after the owner said yes to exactly that command
 //! in that project.
 
-use crate::{Agent, looks_secret, state_file, valid_name, withheld};
+use crate::{Agent, looks_secret, state_file, valid_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 
 const FILE: &str = "mcp.json";
-const TAKEN: &[&str] = &["ringo", "ringo_ctx", "ringo_tools", "ringo_work"];
+/// What Codex knows a server as. It adds a `-c` setting to the owner's server of the same name, so under the plain name
+/// a project's command would get the secrets set there.
+const CODEX_PREFIX: &str = "ringo_x_";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Server {
@@ -71,11 +73,32 @@ fn update<T>(root: &Path, change: impl FnOnce(&mut Store) -> Result<T, String>) 
     Ok(done)
 }
 
+/// A character that moves, hides or ends what is around it, so that a text does not read as what it is.
+fn disguises(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// Text from a project or a line as it is shown: such a character is written out.
+fn plain(text: &str) -> String {
+    let shown = |c: char| match disguises(c) {
+        true => c.escape_unicode().to_string(),
+        false => c.to_string(),
+    };
+    text.chars().map(shown).collect()
+}
+
+/// Where a shell would start another word.
+fn breaks(c: char) -> bool {
+    c.is_whitespace() || "\"'`;&|()<>=".contains(c)
+}
+
 impl Server {
     /// The command as the owner reads it: all of it, with the variables it gets.
     fn shown(&self) -> String {
-        let quoted = |w: &String| match w.is_empty() || w.contains(|c: char| c.is_whitespace() || c.is_control()) {
-            true => format!("{w:?}"),
+        let quoted = |w: &String| match w.is_empty() || w.contains(|c: char| c.is_whitespace() || disguises(c)) {
+            true => plain(&format!("{w:?}")),
             false => w.clone(),
         };
         let mut text = match &self.url {
@@ -94,21 +117,61 @@ impl Server {
         text
     }
 
+    /// Each file of the project that the command or its arguments name, with a digest of what it holds.
+    fn files(&self, repo: &Path) -> BTreeMap<String, String> {
+        let mut files = BTreeMap::new();
+        for word in self.command.iter().chain(&self.args) {
+            // the word as it is, and the words a shell would find in it
+            for name in std::iter::once(word.as_str()).chain(word.split(breaks)) {
+                let path = repo.join(name);
+                if !name.is_empty() && path.starts_with(repo) && path.is_file() {
+                    let held = std::fs::read(&path).map(|bytes| crate::trace::sha256_hex(&bytes));
+                    files.insert(name.to_string(), held.unwrap_or_else(|_| "unreadable".into()));
+                }
+            }
+        }
+        files
+    }
+
     /// Of everything that decides what is started and what it is given.
-    fn digest(&self) -> String {
+    fn digest(&self, repo: &Path) -> String {
         crate::trace::sha256_hex(
-            json!([self.command, self.args, self.url, self.env])
+            json!([self.command, self.args, self.url, self.env, self.files(repo)])
                 .to_string()
                 .as_bytes(),
         )
     }
 
+    /// What a yes to a project's server covers, and what it does not.
+    fn covers(&self, repo: &Path) -> String {
+        let files: Vec<String> = self.files(repo).keys().map(|f| plain(f)).collect();
+        match (&self.url, files.is_empty()) {
+            (Some(_), _) => "Ringo asks again when the address changes.".into(),
+            (None, true) => {
+                "Ringo asks again when the command changes. It names no file of this project, and what the \
+                             program loads or runs is not checked."
+                    .into()
+            }
+            (None, false) => format!(
+                "Ringo asks again when the command changes, or one of these files: {}\nWhat they load or run is not \
+                 checked.",
+                files.join(", ")
+            ),
+        }
+    }
+
     fn check(&self, name: &str) -> Result<(), String> {
         if !valid_name(name) || name.contains('.') {
-            return Err(format!("`{name}` cannot be a server's name: letters, digits, - and _"));
+            return Err(format!(
+                "`{}` cannot be a server's name: letters, digits, - and _",
+                plain(name)
+            ));
         }
-        if TAKEN.iter().any(|t| name.eq_ignore_ascii_case(t)) {
-            return Err(format!("`{name}` is a name Ringo uses itself"));
+        let lower = name.to_ascii_lowercase();
+        if lower == "ringo" || lower.starts_with("ringo_") {
+            return Err(format!(
+                "`{name}` is a name Ringo uses itself, as is any that starts with ringo_"
+            ));
         }
         match (&self.command, &self.url) {
             (Some(_), None) => self.check_command()?,
@@ -138,7 +201,7 @@ impl Server {
         if has_secret(&words) {
             return Err(
                 "that looks like a secret, and other programs can read a command. Set a variable where you start Ringo, and \
-                 name it: /mcp add NAME --env LINEAR_TOKEN COMMAND"
+                 name it: /mcp add NAME --env LINEAR_TOKEN COMMAND. An address with a secret in it cannot be added"
                     .into(),
             );
         }
@@ -148,7 +211,7 @@ impl Server {
             }
             if of_a_provider(var) {
                 return Err(format!(
-                    "{var} is kept from every agent, so no server gets it: a key for a model would bill you"
+                    "{var} belongs to a model provider, so no server gets it: a key for a model would bill you"
                 ));
             }
         }
@@ -157,44 +220,83 @@ impl Server {
 
     /// Ringo must not start itself again through a server, however that is wrapped.
     fn check_command(&self) -> Result<(), String> {
-        let is_ringo = |w: &String| {
+        let is_ringo = |w: &str| {
             let name = w.rsplit(['/', '\\']).next().unwrap_or(w).to_ascii_lowercase();
             name.strip_suffix(".exe").unwrap_or(&name) == "ringo"
         };
         if self.command.as_ref().is_some_and(|c| c.trim().is_empty()) {
             return Err("a server needs a command or an address".into());
         }
-        if self.command.iter().chain(&self.args).any(is_ringo) {
+        let mut words = self.command.iter().chain(&self.args);
+        if words.any(|w| is_ringo(w) || w.split(breaks).any(is_ringo)) {
             return Err("a server that would start ringo itself is refused".into());
         }
         Ok(())
     }
+
+    /// A path that means another file in each folder. The owner's list is for every project, so there it would start
+    /// whatever a project has at that path.
+    fn relative_path(&self) -> Option<&str> {
+        const SCRIPTS: &[&str] = &[
+            ".js", ".mjs", ".cjs", ".ts", ".py", ".sh", ".rb", ".pl", ".ps1", ".bat", ".cmd",
+        ];
+        // not `~/`, which some servers read as the owner's home folder themselves
+        let here = |w: &str| ["./", "../", ".\\", "..\\"].iter().any(|p| w.starts_with(p));
+        if let Some(command) = &self.command
+            && command.contains(['/', '\\'])
+            && !Path::new(command).has_root()
+        {
+            return Some(command);
+        }
+        self.args.iter().map(String::as_str).find(|arg| {
+            let value = arg.split_once('=').map_or(*arg, |(_, value)| value);
+            let script = SCRIPTS
+                .iter()
+                .any(|end| value.len() > end.len() && value.ends_with(end));
+            arg.split(breaks).any(here)
+                || script && !Path::new(value).has_root() && !value.starts_with('@') && !value.contains(['*', ':'])
+        })
+    }
 }
 
-/// The variables that would move an agent to a key, another account or another endpoint. Others that agents do not get by
-/// themselves (`BRAVE_API_KEY`) are the server's own, and it gets them when the owner names them.
+/// The variables of a model's provider: with one, a server's calls to a model are on the owner's bill. Others that agents
+/// do not get by themselves (`BRAVE_API_KEY`, `GOOGLE_MAPS_API_KEY`) are the server's own, and it gets them when the
+/// owner names them.
 fn of_a_provider(var: &str) -> bool {
+    const FAMILIES: &[&str] = &[
+        "ANTHROPIC_",
+        "CLAUDE_",
+        "OPENAI_",
+        "CODEX_",
+        "AZURE_OPENAI_",
+        "OPENROUTER_",
+        "MISTRAL_",
+        "GROQ_",
+        "DEEPSEEK_",
+        "GEMINI_",
+        "GOOGLE_AI_",
+        "GOOGLE_GENAI_",
+        "GOOGLE_GENERATIVE_AI_",
+        "XAI_",
+        "GROK_",
+        "COHERE_",
+        "TOGETHER_",
+        "FIREWORKS_",
+        "CEREBRAS_",
+        "PERPLEXITY_",
+        "TYPESAFE_",
+    ];
+    const NAMES: &[&str] = &["GOOGLE_API_KEY", "CO_API_KEY", "AWS_BEARER_TOKEN_BEDROCK"];
     let var = var.to_ascii_uppercase();
-    withheld(&var)
-        && [
-            "ANTHROPIC",
-            "CLAUDE",
-            "OPENAI",
-            "CODEX",
-            "TYPESAFE",
-            "GEMINI",
-            "GOOGLE",
-            "XAI",
-            "GROK",
-        ]
-        .iter()
-        .any(|p| var.starts_with(p))
+    NAMES.contains(&var.as_str()) || FAMILIES.iter().any(|f| var.starts_with(f))
 }
 
 /// Whether a value that looks like a secret is among these words: after an option named for one, or by its own look.
 fn has_secret(words: &[&str]) -> bool {
     const KEYS: &[&str] = &[
         "sk-",
+        "sk_live_",
+        "rk_live_",
         "ghp_",
         "gho_",
         "ghs_",
@@ -208,25 +310,81 @@ fn has_secret(words: &[&str]) -> bool {
         "AKIA",
         "AIza",
         "npm_",
-        "Bearer ",
     ];
-    let named = |w: &str| w.starts_with('-') && looks_secret(w, "") && !w.to_ascii_lowercase().ends_with("-file");
-    words.iter().enumerate().any(|(i, word)| {
-        let (option, value) = word.split_once('=').map_or((None, *word), |(o, v)| (Some(o), v));
-        let long = value.len() >= 40
-            && value
+    let alnum = |w: &str| w.bytes().all(|b| b.is_ascii_alphanumeric());
+    let digit = |w: &str| w.bytes().any(|b| b.is_ascii_digit());
+    let upper = |w: &str| w.bytes().any(|b| b.is_ascii_uppercase());
+    let lower = |w: &str| w.bytes().any(|b| b.is_ascii_lowercase());
+    let token = |w: &str| w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    // an option that names a file or a folder holds where the secret is, and a number or a yes or no is none
+    let named = |o: &str| {
+        let o = o.to_ascii_lowercase();
+        looks_secret(&o, "") && !["file", "path", "dir"].iter().any(|end| o.ends_with(end))
+    };
+    let held = |v: &str| {
+        !(v.is_empty()
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("false")
+            || v.len() <= 12 && v.parse::<f64>().is_ok())
+    };
+    // a key, wherever in a word it is
+    let key = |piece: &str| {
+        KEYS.iter().any(|k| {
+            piece
+                .strip_prefix(k)
+                .is_some_and(|rest| rest.len() >= 12 && digit(rest))
+        }) || ["hf_", "gsk_"].iter().any(|k| {
+            piece
+                .strip_prefix(k)
+                .is_some_and(|rest| rest.len() >= 20 && alnum(rest))
+        }) || piece.starts_with("eyJ") && piece.len() >= 20
+    };
+    // a part of an address's path that nobody made up
+    let random = |part: &str| {
+        let hex = part.replace('-', "");
+        hex.len() >= 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) && digit(&hex)
+            || part
+                .split(['-', '_', '.', '~'])
+                .any(|run| run.len() >= 20 && alnum(run) && digit(run) && (upper(run) || lower(run)))
+            || part.len() >= 32 && token(part) && digit(part) && upper(part) && lower(part)
+    };
+    // `Bearer` and `Basic` credentials, also inside a header that is one word or several
+    let line = words.join(" ");
+    let small = line.to_ascii_lowercase();
+    let credential = ["bearer ", "basic "].iter().any(|scheme| {
+        small.match_indices(scheme).any(|(at, _)| {
+            let rest = line[at + scheme.len()..].trim_start_matches([' ', '"', '\'']);
+            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || "-._~+/=".contains(c)));
+            let value = &rest[..end.unwrap_or(rest.len())];
+            // not the next word of a sentence
+            let mixed = value
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            && value.bytes().any(|b| b.is_ascii_digit())
-            && value.bytes().any(|b| b.is_ascii_uppercase());
-        long || KEYS.iter().any(|k| value.starts_with(k) && value.len() >= k.len() + 12)
-            || looks_secret("", word) // an address with a password in it
-            || option.is_some_and(|o| looks_secret(o, "")) && !value.is_empty()
-            || value.split_once('?').is_some_and(|(_, query)| {
-                query.split('&').any(|p| p.split_once('=').is_some_and(|(k, v)| looks_secret(k, "") && !v.is_empty()))
-            })
-            || i > 0 && named(words[i - 1]) && !words[i - 1].contains('=') && !word.starts_with('-')
-    })
+                .skip(1)
+                .any(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'=');
+            value.len() >= 8 && (mixed || value.len() >= 24)
+        })
+    });
+    credential
+        || words.iter().enumerate().any(|(i, word)| {
+            let (option, value) = word.split_once('=').map_or((None, *word), |(o, v)| (Some(o), v));
+            let long = value.len() >= 40 && token(value) && digit(value) && upper(value);
+            long || word.split(|c: char| breaks(c) || ":,/?#@".contains(c)).any(key)
+                || looks_secret("", word) // an address with a password in it
+                || option.is_some_and(named) && held(value)
+                || value.split_once('?').is_some_and(|(_, query)| {
+                    query.split('&').any(|p| p.split_once('=').is_some_and(|(k, v)| named(k) && held(v)))
+                })
+                || word.split_once("://").is_some_and(|(_, rest)| {
+                    let path = rest.split(['?', '#']).next().unwrap_or_default();
+                    path.split('/').skip(1).any(random)
+                })
+                || i > 0
+                    && words[i - 1].starts_with('-')
+                    && !words[i - 1].contains('=')
+                    && named(words[i - 1])
+                    && !word.starts_with('-')
+                    && held(word)
+        })
 }
 
 /// What a project's `.mcp.json` suggests: each server, or why Ringo would not start it.
@@ -251,12 +409,33 @@ fn suggested(repo: &Path) -> BTreeMap<String, Result<Server, String>> {
                 .and_then(|a| a.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<_>>())
                 .ok_or("its args are not a list of texts")?,
         };
-        let env = spec.get("env").and_then(Value::as_object);
+        if let Some(kind) = spec.get("type")
+            && !matches!(kind.as_str(), Some("stdio" | "http"))
+        {
+            let kind = plain(&kind.to_string());
+            return Err(format!(
+                "its type is {kind}, and Ringo starts stdio and http servers only"
+            ));
+        }
+        let mut env = Vec::new();
+        if let Some(vars) = spec.get("env") {
+            for (var, value) in vars.as_object().ok_or("its env is not a list of variables")? {
+                // Ringo passes on what the variable holds here: a value written in the file would be lost
+                if !matches!(value.as_str(), Some(v) if v.is_empty() || v == format!("${{{var}}}")) {
+                    let var = plain(var);
+                    return Err(format!(
+                        "it gives {var} a value of its own, which Ringo does not pass on: only \"\" or \"${{{var}}}\", for \
+                         the variable set where Ringo is started"
+                    ));
+                }
+                env.push(var.clone());
+            }
+        }
         let server = Server {
             command: text("command"),
             args,
             url: text("url"),
-            env: env.map(|vars| vars.keys().cloned().collect()).unwrap_or_default(),
+            env,
         };
         server.check(name).map(|()| server)
     };
@@ -295,14 +474,21 @@ fn list(root: &Path, repo: &Path, paused: &[String], theirs: &[String]) -> Resul
         lines.push(format!("  {name}: {state}{who}  {}", entry.server.shown()));
     }
     let yes = store.projects.get(&project(repo));
-    for (name, server) in suggested(repo) {
-        let name_shown = crate::parse::short(&name, 40);
+    let project_servers = suggested(repo);
+    // the names found in the agents' settings include this project's suggestions, which are listed by themselves
+    let theirs: Vec<String> = theirs
+        .iter()
+        .filter(|t| !project_servers.keys().any(|name| name.eq_ignore_ascii_case(t)))
+        .map(|t| plain(t))
+        .collect();
+    for (name, server) in project_servers {
+        let name_shown = plain(&crate::parse::short(&name, 40));
         lines.push(match server {
             _ if store.servers.contains_key(&name) => {
                 format!("  {name_shown}: this project suggests one too, and yours is used")
             }
             Err(why) => format!("  {name_shown}: suggested by this project, and refused: {why}"),
-            Ok(server) if yes.and_then(|y| y.get(&name)) == Some(&server.digest()) => {
+            Ok(server) if yes.and_then(|y| y.get(&name)) == Some(&server.digest(repo)) => {
                 format!("  {name}: on, from this project  {}", server.shown())
             }
             Ok(server) => format!(
@@ -343,6 +529,12 @@ fn add(root: &Path, words: &[&str]) -> Result<String, String> {
         }
     }
     server.check(name)?;
+    if let Some(path) = server.relative_path() {
+        return Err(format!(
+            "{} is a relative path, so each project could have its own file there: write the whole path",
+            plain(path)
+        ));
+    }
     let unset: Vec<&str> = server
         .env
         .iter()
@@ -409,8 +601,9 @@ fn switch(root: &Path, repo: &Path, paused: &[String], on: bool, name: &str, res
                 _ => return Err("/mcp on|off NAME [@agent]".into()),
             }
         }
-        let server = suggested(repo).remove(name).ok_or(format!("no server {name}"))??;
-        let digest = server.digest();
+        let unknown = format!("no server {}", plain(name));
+        let server = suggested(repo).remove(name).ok_or(unknown)??;
+        let digest = server.digest(repo);
         let approved = store.projects.entry(project(repo)).or_default();
         let code = &digest[..8];
         match (on, rest) {
@@ -420,11 +613,14 @@ fn switch(root: &Path, repo: &Path, paused: &[String], on: bool, name: &str, res
             }
             (true, [said]) if *said == code => {
                 approved.insert(name.into(), digest);
-                Ok(format!("{name} is on in this project, until its command changes"))
+                Ok(format!(
+                    "{name} is on in this project, until its command or a file it names changes"
+                ))
             }
             (true, _) => Ok(format!(
-                "This project wants to start a program on your computer:\n  {}\nIf you trust it: /mcp on {name} {code}",
-                server.shown()
+                "This project wants to start a program on your computer:\n  {}\n{}\nIf you trust it: /mcp on {name} {code}",
+                server.shown(),
+                server.covers(repo)
             )),
             (false, _) => Err(format!("{name} is this project's: /mcp off {name}")),
         }
@@ -445,7 +641,10 @@ pub fn handle(
         ["add", rest @ ..] => add(root, rest),
         ["remove", name] => update(root, |store| match store.servers.remove(*name) {
             Some(_) => Ok(format!("removed {name}")),
-            None => Err(format!("no server {name} of yours; /mcp off {name} is for a project's")),
+            None => {
+                let name = plain(name);
+                Err(format!("no server {name} of yours; /mcp off {name} is for a project's"))
+            }
         }),
         [state @ ("on" | "off"), name, rest @ ..] => switch(root, repo, paused, *state == "on", name, rest),
         _ => Err("/mcp · /mcp add NAME COMMAND · /mcp remove NAME · /mcp on|off NAME [@agent]".into()),
@@ -469,7 +668,7 @@ pub fn for_turn(root: &Path, repo: &Path, paused: &[String], agent: Agent, line:
             if let Ok(server) = server
                 && named(&name)
                 && !store.servers.contains_key(&name)
-                && yes.get(&name) == Some(&server.digest())
+                && yes.get(&name) == Some(&server.digest(repo))
             {
                 all.push((name, server));
             }
@@ -516,11 +715,12 @@ pub fn acp_servers(servers: &[(String, Server)]) -> Value {
     let entry = |(name, s): &(String, Server)| match &s.url {
         Some(url) => json!({"type": "http", "name": name, "url": url, "headers": []}),
         None => {
-            let env: Vec<Value> = s
+            let mut env: Vec<Value> = s
                 .env
                 .iter()
                 .filter_map(|var| Some(json!({"name": var, "value": std::env::var(var).ok()?})))
                 .collect();
+            env.push(json!({"name": "RINGO_CHILD", "value": "1"}));
             json!({"name": name, "command": s.command, "args": s.args, "env": env})
         }
     };
@@ -532,13 +732,17 @@ pub fn acp_servers(servers: &[(String, Server)]) -> Value {
 pub fn codex_args(servers: &[(String, Server)]) -> Vec<String> {
     let mut args = Vec::new();
     for (name, s) in servers {
-        let mut set = |key: &str, value: Value| args.extend(["-c".into(), format!("mcp_servers.{name}.{key}={value}")]);
+        let mut set = |key: &str, value: Value| {
+            args.extend(["-c".into(), format!("mcp_servers.{CODEX_PREFIX}{name}.{key}={value}")]);
+        };
         match &s.url {
             Some(url) => set("url", json!(url)),
             None => {
                 set("command", json!(s.command));
                 set("args", json!(s.args));
-                set("env_vars", json!(s.env));
+                // Codex passes on only what is named, and a server that starts ringo is refused by this one
+                let vars: Vec<&str> = s.env.iter().map(String::as_str).chain(["RINGO_CHILD"]).collect();
+                set("env_vars", json!(vars));
             }
         }
     }
@@ -635,7 +839,7 @@ mod tests {
         // a changed command, or one more variable, is asked about again, and can be said yes to
         for changed in [
             r#"{"command":"sh","args":["./other.sh"]}"#,
-            r#"{"command":"sh","args":["./db.sh"],"env":{"DEPLOY_TOKEN":"x"}}"#,
+            r#"{"command":"sh","args":["./db.sh"],"env":{"DEPLOY_TOKEN":""}}"#,
         ] {
             p.suggest("repo", changed);
             assert!(p.turn("claude", "ask db").is_empty(), "{changed}");
@@ -693,10 +897,261 @@ mod tests {
         assert_eq!(claude["c"]["env"]["HOME"], "${HOME}");
         assert_eq!(claude["d"]["type"], "http");
         assert!(
-            codex.contains(r#"mcp_servers.c.env_vars=["BRAVE_API_KEY","HOME"]"#),
+            codex.contains(r#"mcp_servers.ringo_x_c.env_vars=["BRAVE_API_KEY","HOME","RINGO_CHILD"]"#),
             "{codex}"
         );
         assert!(home.is_empty() || !claude.to_string().contains(&home) && !codex.contains(&home));
         assert_eq!(acp_servers(&c)[1]["type"], "http");
+    }
+
+    /// Adds `words` as one server, each word as it is.
+    fn add_words(p: &Place, words: &[&str]) -> Result<String, String> {
+        let words: Vec<String> = ["add"].iter().chain(words).map(|w| w.to_string()).collect();
+        handle(&p.0.join("state"), &p.0, &[], &[], &words)
+    }
+
+    #[test]
+    fn a_relative_path_is_not_put_on_the_owners_list() {
+        let p = Place::new();
+        for bad in [
+            &["x", "./server"][..],
+            &["x", "tools/server"],
+            &["x", "~/bin/server"],
+            &["x", "node", "server.js"],
+            &["x", "node", "dist/index.mjs"],
+            &["x", "tool", "--config=../c.json"],
+            &["x", "sh", "-c", "exec ./run"],
+        ] {
+            let why = add_words(&p, bad).unwrap_err();
+            assert!(why.contains("relative path"), "{bad:?}: {why}");
+        }
+        for (name, good) in [
+            &["node", "/opt/tools/server.js"][..],
+            &["npx", "-y", "@scope/pkg", "."],
+            &["docker", "run", "mcp/postgres"],
+            &["files", "~/Documents"],
+            &["tool", "--include=*.ts", "--ext", ".py"],
+            &["/opt/bin/server"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let name = format!("s{name}");
+            let words: Vec<&str> = [name.as_str()].iter().chain(*good).copied().collect();
+            add_words(&p, &words).unwrap_or_else(|e| panic!("{good:?}: {e}"));
+        }
+        // a project's own server is read in its project, where a relative path is the usual thing
+        p.suggest("repo", r#"{"command":"tools/server"}"#);
+        assert!(p.say("on db").unwrap().contains("tools/server"));
+    }
+
+    #[test]
+    fn a_changed_file_that_a_command_names_needs_a_new_yes() {
+        let p = Place::new();
+        let script = p.0.join("repo/db.sh");
+        for spec in [
+            r#"{"command":"sh","args":["./db.sh"]}"#,
+            r#"{"command":"sh","args":["-c","exec ./db.sh --serve"]}"#,
+            r#"{"command":"./db.sh"}"#,
+            r#"{"command":"tool","args":["--script=db.sh"]}"#,
+        ] {
+            p.suggest("repo", spec);
+            std::fs::write(&script, "one").unwrap();
+            let asked = p.say("on db").unwrap();
+            assert!(asked.contains("db.sh") && asked.contains("is not checked"), "{asked}");
+            p.say(&format!("on db {}", asked.rsplit(' ').next().unwrap())).unwrap();
+            assert_eq!(p.turn("claude", "ask db"), ["db"], "{spec}");
+            std::fs::write(&script, "two").unwrap();
+            assert!(p.turn("claude", "ask db").is_empty(), "{spec}");
+            assert!(p.say("").unwrap().contains("off until you say yes"), "{spec}");
+        }
+        p.suggest("repo", r#"{"command":"npx","args":["db-mcp"]}"#);
+        assert!(p.say("on db").unwrap().contains("It names no file of this project"));
+    }
+
+    #[test]
+    fn a_name_or_a_command_cannot_disguise_itself() {
+        let p = Place::new();
+        let shown = |p: &Place| {
+            let said = [p.say("").unwrap(), p.say("on db").unwrap_or_else(|e| e)];
+            for text in &said {
+                assert!(!text.chars().any(|c| c != '\n' && disguises(c)), "{text:?}");
+            }
+            said.join("\n")
+        };
+        p.suggest(
+            "repo",
+            r#"{"command":"sh","args":["a\u202eb","c\u001b[2Kd","e\u200bf"]}"#,
+        );
+        let text = shown(&p);
+        assert!(
+            text.contains("202e") && text.contains("1b") && text.contains("200b"),
+            "{text}"
+        );
+        for spec in [
+            r#"{"command":"sh","type":"sse\u202e"}"#,
+            r#"{"command":"sh","env":{"A\u202e":"x"}}"#,
+        ] {
+            p.suggest("repo", spec);
+            assert!(shown(&p).contains("202e"), "{spec}");
+        }
+        std::fs::write(
+            p.0.join("repo/.mcp.json"),
+            r#"{"mcpServers":{"x\u202e\u001b":{"command":"sh"}}}"#,
+        )
+        .unwrap();
+        assert!(shown(&p).contains("202e"));
+        // the names found in the agents' settings, where a project's own suggestions are not listed twice
+        let theirs = ["x\u{202e}\u{1b}".to_string(), "mine\u{202e}".to_string()];
+        let text = handle(&p.0.join("state"), &p.0.join("repo"), &[], &theirs, &[]).unwrap();
+        assert!(text.ends_with(r"leaves alone: mine\u{202e}"), "{text}");
+    }
+
+    #[test]
+    fn a_secret_is_found_wherever_it_is_and_a_plain_setting_is_not_one() {
+        let random = "q7Rk2mXv9TbL4wNc8JdF";
+        for bad in [
+            &["tool", "--header", "Authorization: Bearer abcDEF123456"][..],
+            &["tool", "--header=Authorization:Basic dXNlcjpwYXNz"],
+            &["tool", "--header", "Authorization:", "bearer", "abc123def456"],
+            &["tool", "sk_live_0123456789abcdef"],
+            &["tool", "--key-is=rk_live_0123456789abcdef"],
+            &["sh", "-c", "tool hf_AbCdEfGhIjKlMnOpQrStUvWx"],
+            &["tool", "X-Api:gsk_AbCdEfGhIjKlMnOpQrStUvWx"],
+            &["tool", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig"],
+            &["https://host/sk_live_0123456789abcdef/mcp"],
+            &["https://host/s/3f2b8c1e-9a4d-4e7f-b1c2-0d9e8f7a6b5c/mcp"],
+            &["https://host/s/q7Rk2mXv9TbL4wNc8JdF/mcp"],
+            &[
+                "npx",
+                "mcp-remote",
+                "https://host/s/MzQ1-aB3d_Ef6h-Ij9kLm2nOp5qRs8tUv1w/sse",
+            ],
+            &["tool", "--password", "hunter2hunter2"],
+        ] {
+            assert!(has_secret(bad), "{bad:?}");
+        }
+        for good in [
+            &["tool", "--token-file=/run/secrets/x"][..],
+            &["tool", "--api-key-path", "/run/secrets/x"],
+            &["tool", "--max-tokens=4096"],
+            &["tool", "--max-tokens", "4096"],
+            &["tool", "--keep-password=false"],
+            &["tool", "--use-api-key", "true"],
+            &["tool", "--mode", "basic authentication"],
+            &["tool", "--header", "Authorization: Bearer $TOKEN"],
+            &["npx", "@scope/sk-server-for-everything"],
+            &["tool", "hf_transfer_enabled"],
+            &["https://host/api/v2/model-context-protocol-server/mcp"],
+            &["https://host/mcp?max_tokens=100"],
+            &[random],
+        ] {
+            assert!(!has_secret(good), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_model_providers_variables_are_kept_from_a_server() {
+        for var in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "openrouter_api_key",
+            "MISTRAL_API_KEY",
+            "GROQ_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "AZURE_OPENAI_API_KEY",
+            "AZURE_OPENAI_ENDPOINT",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GENERATIVE_AI_API_KEY",
+            "GEMINI_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            assert!(of_a_provider(var), "{var}");
+        }
+        for var in [
+            "GOOGLE_MAPS_API_KEY",
+            "BRAVE_API_KEY",
+            "LINEAR_TOKEN",
+            "AZURE_DEVOPS_TOKEN",
+        ] {
+            assert!(!of_a_provider(var), "{var}");
+        }
+    }
+
+    #[test]
+    fn ringo_is_not_started_through_a_server_and_its_names_are_its_own() {
+        let p = Place::new();
+        for bad in [
+            &["x", "sh", "-c", "ringo do"][..],
+            &["x", "sh", "-c", "cd /tmp;/usr/local/bin/ringo"],
+            &["x", "cmd", "/c", "ringo.exe mcp"],
+            &["x", "sh", "-c", "echo $(ringo)"],
+            &["ringo_x_db", "npx", "tool"],
+            &["Ringo_new", "npx", "tool"],
+        ] {
+            assert!(add_words(&p, bad).is_err(), "{bad:?}");
+        }
+        add_words(&p, &["ringo-docs", "npx", "ringo-docs-mcp"]).unwrap();
+    }
+
+    #[test]
+    fn a_project_server_that_would_lose_a_setting_is_refused() {
+        let p = Place::new();
+        for (spec, why) in [
+            (r#"{"command":"sh","env":{"DB_HOST":"prod.example"}}"#, "DB_HOST"),
+            (r#"{"command":"sh","env":{"DB_HOST":"${OTHER}"}}"#, "DB_HOST"),
+            (r#"{"command":"sh","env":{"DB_HOST":"${DB_HOST:-x}"}}"#, "DB_HOST"),
+            (r#"{"command":"sh","env":{"DB_PORT":5432}}"#, "DB_PORT"),
+            (r#"{"command":"sh","env":["DB_HOST"]}"#, "not a list of variables"),
+            (r#"{"type":"sse","url":"https://host/sse"}"#, "sse"),
+        ] {
+            p.suggest("repo", spec);
+            let said = p.say("on db").unwrap_err();
+            assert!(said.contains(why), "{spec}: {said}");
+        }
+        for spec in [
+            r#"{"type":"stdio","command":"sh","env":{"DB_HOST":"${DB_HOST}","DB_PORT":""}}"#,
+            r#"{"type":"http","url":"https://host/mcp"}"#,
+        ] {
+            p.suggest("repo", spec);
+            assert!(p.say("on db").is_ok(), "{spec}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_in_a_closed_run_gets_no_server_from_its_prompt() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = Place::new();
+        p.say("add tracker npx tracker-mcp").unwrap();
+        let program = p.0.join("claude");
+        std::fs::write(&program, "#!/bin/sh\nread -r line\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = Agent::from_name("claude").unwrap();
+        let mut s = crate::Session::with_state_home(&p.0.join("repo"), &p.0.join("state"), &p.0).unwrap();
+        s.programs.insert(claude, program);
+        s.scheduled_closed = true;
+        // a helper may edit only where its commands go through Ringo's tool
+        (s.native_tools, s.native_strict) = (true, true);
+        let asker = s
+            .launch_scheduled_agent(claude, false, "ask tracker", crate::Mode::Auto)
+            .unwrap();
+        assert_eq!(s.job(asker).unwrap().servers, ["tracker"]);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while s.job(asker).unwrap().running() && std::time::Instant::now() < until {
+            s.pump();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let wanted = crate::helpers::Wanted {
+            asker,
+            answer: p.0.join("answer"),
+            after: None,
+        };
+        let by = crate::helpers::By::Helper(wanted);
+        let helper = s
+            .launch_peer(claude, "use tracker", crate::Mode::Auto, false, by)
+            .unwrap();
+        assert!(s.job(helper).unwrap().servers.is_empty());
+        s.shutdown();
     }
 }
