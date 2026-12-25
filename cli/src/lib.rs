@@ -10125,11 +10125,14 @@ sleep 10 & wait $!"#;
                 .and_then(|v| v.as_deref())
                 .expect("PATH should be set in cli mode");
             assert!(
-                path.starts_with(s.dir.join("bin").to_string_lossy().as_ref()),
+                path.ends_with(s.dir.join("bin").to_string_lossy().as_ref()),
                 "{name}: PATH={path}"
             );
             if name == "claude" {
-                assert!(args.iter().any(|a| a == "--safe-mode"), "expected --safe-mode: {args:?}");
+                assert!(
+                    args.iter().any(|a| a == "--safe-mode"),
+                    "expected --safe-mode: {args:?}"
+                );
                 assert!(
                     !args.iter().any(|a| a == "--mcp-config"),
                     "cli mode must not mount MCP: {args:?}"
@@ -10147,7 +10150,10 @@ sleep 10 & wait $!"#;
                     .position(|a| a == "--append-system-prompt-file")
                     .expect("expected --append-system-prompt-file");
                 let text = fs::read_to_string(&args[pos + 1]).unwrap();
-                assert!(text.contains("Batch independent reads/searches."), "hint missing: {text}");
+                assert!(
+                    text.contains("Batch independent reads/searches."),
+                    "hint missing: {text}"
+                );
                 assert!(
                     !text.contains("[Repo layout:"),
                     "repo layout must not enter cached system prompt: {text}"

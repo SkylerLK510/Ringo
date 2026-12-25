@@ -117,7 +117,7 @@ agent's settings.
 |---|---|
 | `ask` | read, and change files in this folder |
 | `auto` | act on their own; only what their safety review flags waits |
-| `read` | look only: no changes, no commands |
+| `read` | look only: no changes, no commands (with `RINGO_NATIVE_TOOLS=1` or `strict`, commands that can write nothing here and have no network) |
 | `full` | run any command on your machine, except those an always-ask rule names |
 
 Shift-Tab cycles the first three, `/mode ask|auto|read|full` sets one, and `/auto` turns auto on (never off: `/mode ask` does). A new mode

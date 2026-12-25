@@ -45,8 +45,10 @@ use tree::{File, Found, Tree};
 
 /// Starts the note under a command that failed in Ringo's sandbox.
 pub(crate) const WALLED: &str = "note: the sandbox may have refused it something";
-/// Bytes of one reply, about 16,000 tokens. A caller with a small window passes less.
-pub const DEFAULT_BUDGET: usize = 64 << 10;
+/// Bytes of one reply, about 7,000 tokens. A caller with a small window passes less. Lines asked for by name may take
+/// it to 8/5 of this, which has to stay under what the agents take: past 50,000 characters Claude Code puts a reply in
+/// a file and sends its path, and Codex cuts one at about 40 KB.
+pub const DEFAULT_BUDGET: usize = 24 << 10;
 const LEAST_SHARE: usize = 1200;
 /// What a search is given before it is known what else wants room, and one that prints functions.
 const SEARCH: (usize, usize) = (3000, 8000);
@@ -791,40 +793,40 @@ impl Workbench {
         for step in steps {
             let done = match step {
                 Step::Edit { addr, change } => {
-                    let resolved = self.region(tree, addr, &mut drafts, known, bases).or_else(|why| {
-                        // For text-matched swaps/patches, shifted line numbers need not refuse an unambiguous edit.
-                        if addr.lines.is_some()
-                            && why.starts_with("those lines changed since they were shown")
-                            && matches!(change, Change::Swap { .. } | Change::Patch(_))
-                        {
-                            let whole = Addr { lines: None, ..addr.clone() };
-                            self.region(tree, &whole, &mut drafts, known, bases).map_err(|_| why)
-                        } else {
-                            Err(why)
-                        }
-                    });
+                    let resolved = self.region(tree, addr, &mut drafts, known, bases);
                     resolved.and_then(|(path, at)| {
-                            if let Some(why) = self.refuse_edit(&path) {
-                                return Err(why);
+                        if let Some(why) = self.refuse_edit(&path) {
+                            return Err(why);
+                        }
+                        // Text that has to match proves a guessed file is the one meant. Nothing else does.
+                        let asked = tree.relative(&addr.name);
+                        let by_symbol = addr.symbol.is_none() && matches!(at, Region::Symbol(_));
+                        let proven = match change {
+                            Change::Swap { .. } => true,
+                            Change::Patch(hunks) => hunks.iter().any(|h| !h.old.is_empty()),
+                            _ => false,
+                        };
+                        if path != asked && !path.ends_with(&format!("/{asked}")) && !by_symbol && !proven {
+                            return Err(format!("no file {asked}; if you mean {path}, name it so"));
+                        }
+                        let draft = drafts.get_mut(&path).ok_or("no such file")?;
+                        if matches!((&at, change), (Region::File, Change::Delete)) {
+                            draft.after = None;
+                            return Ok(());
+                        }
+                        let file = File::new(&path, draft.after.clone().unwrap_or_default());
+                        let edited = edit::apply(&file, &at, change).map_err(|refused| {
+                            // the next edit may go by the numbers this answer prints
+                            for (a, b) in refused.lines {
+                                self.state.shown(&path, &file.text, a, b);
                             }
-                            let draft = drafts.get_mut(&path).ok_or("no such file")?;
-                            if matches!((&at, change), (Region::File, Change::Delete)) {
-                                draft.after = None;
-                                return Ok(());
-                            }
-                            let file = File::new(&path, draft.after.clone().unwrap_or_default());
-                            let edited = edit::apply(&file, &at, change).map_err(|refused| {
-                                // the next edit may go by the numbers this answer prints
-                                for (a, b) in refused.lines {
-                                    self.state.shown(&path, &file.text, a, b);
-                                }
-                                refused.why
-                            })?;
-                            notes.extend(edited.notes.into_iter().map(|n| (path.clone(), n)));
-                            draft.after = Some(edited.text);
-                            draft.cuts.extend(edited.cuts);
-                            Ok(())
-                        })
+                            refused.why
+                        })?;
+                        notes.extend(edited.notes.into_iter().map(|n| (path.clone(), n)));
+                        draft.after = Some(edited.text);
+                        draft.cuts.extend(edited.cuts);
+                        Ok(())
+                    })
                 }
                 Step::Write { path, text } => {
                     let path = tree.relative(path);

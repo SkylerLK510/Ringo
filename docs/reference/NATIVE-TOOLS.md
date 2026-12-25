@@ -29,6 +29,7 @@ Start Ringo with `RINGO_NATIVE_TOOLS` set. Without it no agent is given the tool
 | --- | --- | --- |
 | `1` (`true`, `yes`, `on`) | **The standard.** Their own tools, and all of `do` beside them ([below](#beside-an-agents-own-tools)) | `do` in place of its older JSON tools |
 | `choice` | The same as `1` | Its older tools |
+| `cli` | Their own tools alone, without the MCP server ([below](#without-the-mcp-server)). Experimental | Its older tools |
 | `strict` | `do` and nothing else ([Strict mode](#strict-mode)). For testing | `do` |
 | `additive` | The file steps of `do`, in place of some of Claude's tools. What `1` was before, kept for comparisons | `do` |
 
@@ -82,6 +83,24 @@ What the tool may do is held to the mode, as in [strict mode](#strict-mode), wit
 Claude's own rules and hooks do not cover this tool. So Claude is not given it, and the turn's log says so, when a settings
 file (yours, the project's or the project's local one) has `ask` or `deny` rules, cannot be read, or has hooks in a turn
 that loads them. `allow` rules do not matter. Managed settings are not looked at: leave the tool off if you rely on those.
+
+## Without the MCP server
+
+`RINGO_NATIVE_TOOLS=cli` gives Claude and Codex no tool of Ringo's in their requests. They keep their own, and:
+
+- Claude's `Agent`, `NotebookEdit`, `Monitor` and `McpTaskCheck` and Codex's subagents are off, so that they are not
+  described in every request.
+- A short hint is added to the instructions: read and search in batches, look at part of a large file, test before
+  answering.
+- The first message of a conversation starts with the names at the top of the project, 500 bytes at most.
+- `ringo do` is on the `PATH`, set to this folder. Claude may run it in its own shell, under that shell's permissions.
+  In Codex's sandbox it ends with an error and changes nothing, because it cannot write its state there.
+
+Claude's turns that only read are as without the setting. `/mode full` does not work with it.
+
+In a pilot of 12 tasks run once on each side (Claude Sonnet 5.6), it cost 14% less than Claude Code alone (95% interval 5
+to 22%), and both solved all 12. An earlier form of the tool looked cheaper in a small pilot too and then lost a larger
+test, so this one stays off by default until it is repeated.
 
 ## Strict mode
 
@@ -332,7 +351,10 @@ and `cat`, `rg`, `grep` and `sed -n 10,20p` as steps.
   edits are followed by an exact record; changes made by others by comparing the texts. When the line itself is gone
   the edit is refused, and the refusal shows the lines that are there now.
 - **An edit stays where it was sent.** Text that is not in the lines or the symbol named, but somewhere else in the
-  file, is not changed: the refusal says where it is.
+  file, is not changed: the refusal says where it is. Up to three lines off is let pass when the text stands once in the
+  file and in the same function, and the reply says so.
+- **A wrong path is not guessed at in a change.** Where there is no `src/a.py`, `show src/a.py` prints `a.py`. A change
+  goes there only when it names text that `a.py` holds.
 - **Good edits land though another fails.** The reply names the one to send again. A `run` after a failed edit is not
   started.
 - **Nothing is left out silently.** What does not fit is named by the address that shows it, and a step there was no

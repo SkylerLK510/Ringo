@@ -45,7 +45,8 @@ fn waits(adapter: Adapter) -> bool {
 /// mode: a tool's description is at the front of what the provider caches, so with another text a conversation would be
 /// paid for in full again after each change of the mode. What a mode holds back is said in the reply it held back.
 const REACH: &str = "What commands reach is the owner's choice: in a sandbox this folder, temporary ones and build \
-    caches, with full access the whole machine. A reply says what was held back. Name files outside this folder by \
+    caches, with full access the whole machine. One the owner approves may run without a sandbox. A reply says what \
+    was held back. Name files outside this folder by \
     their full path.";
 
 /// Dual-objective (~71-token) capability & shell-efficiency hint appended when `RINGO_NATIVE_TOOLS=cli` is active on edit turns.
@@ -318,14 +319,19 @@ fn prepend_orientation(content: &mut Value, header: &str) {
     }
 }
 
-fn prepend_path(cmd: &mut Command, dir: Option<&Path>) {
+/// Puts `ringo` on the command's `PATH`, behind what is there: Ringo's folder may hold other programs, and those of the
+/// owner's virtual environment come first.
+fn add_to_path(cmd: &mut Command, dir: Option<&Path>) {
     let Some(dir) = dir.filter(|d| !d.as_os_str().is_empty()) else {
         return;
     };
-    let mut paths = vec![dir.to_path_buf()];
-    if let Some(existing) = std::env::var_os("PATH") {
-        paths.extend(std::env::split_paths(&existing).filter(|p| p != dir));
+    let mut paths: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if paths.iter().any(|p| p == dir) {
+        return;
     }
+    paths.push(dir.to_path_buf());
     if let Ok(joined) = std::env::join_paths(paths) {
         cmd.env("PATH", joined);
     }
@@ -381,7 +387,11 @@ impl Session {
             && request.own_tools.is_none()
             && matches!(adapter, Adapter::Claude | Adapter::Codex)
             && (request.edits || adapter == Adapter::Codex);
-        let cli_hint = cli_tools.then_some(if request.edits { CLI_TOOLS_HINT } else { CLI_TOOLS_READ_HINT });
+        let cli_hint = cli_tools.then_some(if request.edits {
+            CLI_TOOLS_HINT
+        } else {
+            CLI_TOOLS_READ_HINT
+        });
         if whole && self.jobs[request.id - 1].helper.is_none() {
             let state = self.tool_state(request.id, request.agent, request.write);
             let tasks = workbench::helper::folder(&state);
@@ -1337,7 +1347,7 @@ impl Session {
             if resume.is_none() {
                 workbench::forget(&state);
             }
-            prepend_path(&mut cmd, self.asker.parent());
+            add_to_path(&mut cmd, self.asker.parent());
             cmd.env("RINGO_DO_REPO", cwd).env("RINGO_DO_STATE", &state);
             if edits {
                 cmd.env("RINGO_DO_EDIT", "1");
@@ -1623,7 +1633,7 @@ mod orient_tests {
         fs::write(dir.join("src/cli.ts"), "").unwrap();
         fs::write(
             dir.join("package.json"),
-            r#"{"name":"demo","scripts":{"test":"vitest run"}}"#, 
+            r#"{"name":"demo","scripts":{"test":"vitest run"}}"#,
         )
         .unwrap();
         let out = repo_orientation(&dir).expect("expected orientation");
@@ -1631,7 +1641,10 @@ mod orient_tests {
         assert!(out.len() <= ORIENT_MAX_BYTES, "len={}: {out}", out.len());
         assert!(!out.contains("node_modules"), "should ignore node_modules: {out}");
         assert!(out.contains("src/"), "missing src/: {out}");
-        assert!(out.contains("src/: utils/, cli.ts, index.ts"), "missing src peek: {out}");
+        assert!(
+            out.contains("src/: utils/, cli.ts, index.ts"),
+            "missing src peek: {out}"
+        );
         assert!(out.contains("test: npm test (vitest run)"), "missing test hint: {out}");
         let _ = fs::remove_dir_all(&dir);
     }

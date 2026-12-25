@@ -405,6 +405,23 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// What a path that leads nowhere may have meant: `src/pkg/a.py` where there is `pkg/a.py`, or `tests/` for `test/`.
+    fn guess(&self, rel: &str) -> Option<Found> {
+        let alt = match rel.split_once('/') {
+            Some(("src" | "lib" | "pkg" | "app", rest)) if !rest.is_empty() => rest.to_string(),
+            Some(("tests", rest)) if !rest.is_empty() => format!("test/{rest}"),
+            Some(("test", rest)) if !rest.is_empty() => format!("tests/{rest}"),
+            None if rel == "tests" => "test".into(),
+            None if rel == "test" => "tests".into(),
+            _ => return None,
+        };
+        let full = crate::local_agent::confine_path(self.root, &alt).ok()?;
+        if full.is_file() {
+            return Some(Found::File(alt));
+        }
+        full.is_dir().then_some(Found::Dir(alt))
+    }
+
     /// The file or folder a name means. A name that is not a path is looked for at the end of the listed ones, so
     /// `local_agent.rs` finds `cli/src/local_agent.rs` when there is only one.
     pub fn resolve(&self, name: &str) -> Option<Found> {
@@ -437,25 +454,8 @@ impl<'a> Tree<'a> {
                 return Some(Found::Dir(rel));
             }
         }
-        // Common layout guesses: `src/pkg/a.py` when the repo has `pkg/a.py`, or `tests/` vs `test/`.
-        if let Some(alt) = match rel.split_once('/') {
-            Some(("src" | "lib" | "pkg" | "app", rest)) if !rest.is_empty() => Some(rest.to_string()),
-            Some(("tests", rest)) if !rest.is_empty() => Some(format!("test/{rest}")),
-            Some(("test", rest)) if !rest.is_empty() => Some(format!("tests/{rest}")),
-            None if rel == "tests" => Some("test".into()),
-            None if rel == "test" => Some("tests".into()),
-            _ => None,
-        } && let Ok(full) = crate::local_agent::confine_path(self.root, &alt)
-        {
-            if full.is_file() {
-                return Some(Found::File(alt));
-            }
-            if full.is_dir() {
-                return Some(Found::Dir(alt));
-            }
-        }
         if !rel.contains(['/', '.']) {
-            return None;
+            return self.guess(&rel);
         }
         let tail = format!("/{rel}");
         let mut hits: Vec<String> = self.list().iter().filter(|f| f.ends_with(&tail)).cloned().collect();
@@ -474,7 +474,7 @@ impl<'a> Tree<'a> {
                         return dirs.pop().map(Found::Dir);
                     }
                 }
-                None
+                self.guess(&rel)
             }
             1 => hits.pop().map(Found::File),
             _ => Some(Found::Many(hits)),
@@ -874,6 +874,12 @@ mod tests {
         // `tests/` swapped to `test/`
         assert!(matches!(tree.resolve("tests/test_app.py"), Some(Found::File(p)) if p == "test/test_app.py"));
         assert!(matches!(tree.resolve("tests"), Some(Found::Dir(d)) if d == "test"));
+        // a file whose path ends in the name is a better match than a guess
+        std::fs::create_dir_all(dir.join("cli/src")).unwrap();
+        std::fs::write(dir.join("cli/src/main.py"), "").unwrap();
+        std::fs::write(dir.join("main.py"), "").unwrap();
+        let tree = Tree::new(&root, None);
+        assert!(matches!(tree.resolve("src/main.py"), Some(Found::File(p)) if p == "cli/src/main.py"));
         // Unique nested directory suffix match
         assert!(matches!(tree.resolve("web/components"), Some(Found::Dir(d)) if d == "apps/web/components"));
 

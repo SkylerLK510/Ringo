@@ -21,8 +21,8 @@ Python validates the inventory without starting a model. Use `--build DIR` to po
 to another build containing ringo and examples/bench_turn. Baseline disables
 Ringo native tools. Strict requests exclusive mode. Additive adds the file steps of do
 and takes some of Claude's file tools away. Use `--candidate both` for these three. Use
-`--candidate all` to include a fourth arm, choice: what `RINGO_NATIVE_TOOLS=1` gives, the
-provider's own tools and all of do with a short description. The provider's subagents are off
+`--candidate all` for all five: it adds cli, which is `RINGO_NATIVE_TOOLS=cli`, and choice, which is
+what `RINGO_NATIVE_TOOLS=1` gives, the provider's own tools and all of do with a short description. The provider's subagents are off
 there and do has helpers instead. So choice against additive measures several changes at once.
 The summary of that pair uses only matched tasks and repeats.
 Rebuild the example and binary together. An unconfirmed tool offer is incomplete.

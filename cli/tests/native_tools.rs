@@ -205,7 +205,7 @@ fn claude_is_given_the_tool_only_when_it_is_on_and_only_what_the_turn_may_do() {
         tool["annotations"]["readOnlyHint"] == true && !tool["description"].as_str().unwrap().contains("write PATH")
     );
     assert!(
-        said.contains("2     return x + 1") && said.contains("may read, not edit"),
+        said.contains("\n    return x + 1") && said.contains("may read, not edit"),
         "{said}"
     );
     assert!(

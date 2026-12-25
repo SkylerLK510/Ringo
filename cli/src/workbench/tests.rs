@@ -468,10 +468,7 @@ fn a_failure_brings_its_source_and_the_whole_log_stays_at_hand() {
         ],
     );
     assert!(r.text.len() < 4000, "{}", r.text.len());
-    has(
-        &p.call("show @1:500-501"),
-        &["row 500 of the log\nrow 501 of the log"],
-    );
+    has(&p.call("show @1:500-501"), &["row 500 of the log\nrow 501 of the log"]);
     has(
         &p.call("find row 77 in @1"),
         &["@1", "row 77 of the log", "row 777 of the log"],
@@ -694,10 +691,10 @@ fn the_numbers_in_a_refusal_are_the_newest_ones() {
     p.put("n.txt", "a = 1\nb = 1\nc = 1\nd = 1\ne = 1\n");
     p.call("show n.txt");
     p.call("before n.txt:1 <<E\n0\n0\nE");
-    let r = p.call("edit n.txt:1 c = 1 ==> c = 2");
-    has(&r, &["at n.txt:5", "\n5 c = 1"]);
-    p.call("edit n.txt:5 <<E\nc = 2\nE");
-    assert_eq!(p.read("n.txt"), "0\n0\na = 1\nb = 1\nc = 2\nd = 1\ne = 1\n");
+    let r = p.call("edit n.txt:1 e = 1 ==> e = 2");
+    has(&r, &["at n.txt:7", "\n7 e = 1"]);
+    p.call("edit n.txt:7 <<E\ne = 2\nE");
+    assert_eq!(p.read("n.txt"), "0\n0\na = 1\nb = 1\nc = 1\nd = 1\ne = 2\n");
 }
 
 #[cfg(unix)]
@@ -1314,22 +1311,48 @@ fn a_failure_with_a_picture_breaks_the_sequence() {
 }
 
 #[test]
-fn stale_line_swap_falls_back_to_file_match() {
+fn lines_changed_since_they_were_shown_are_not_looked_for_elsewhere() {
     let mut p = Place::new("stale-swap");
-    let body: String = (1..=30).map(|n| format!("item_{n} = {n}\n")).collect();
-    p.put("items.py", &body);
-    p.call("show items.py");
-    // an external change edits line 10, making the old line 10 mapping stale
-    p.put("items.py", &body.replace("item_10 = 10\n", "item_10 = 999\n"));
-    let r = p.bench.call("edit items.py:10 item_10 = 999 ==> item_10 = 1000");
-    assert!(!r.failed, "{}", r.text);
-    assert!(p.read("items.py").contains("item_10 = 1000"));
+    p.put("a.py", "def a():\n    return 1\n\n\ndef b():\n    return 2\n");
+    p.call("show a.py");
+    // `a` now returns what `b` did, and the text the edit names stands only in `b`
+    let now = "def a():\n    return 3\n\n\ndef b():\n    return 1\n";
+    p.put("a.py", now);
+    let r = p.bench.call("edit a.py:2 return 1 ==> return 9");
+    assert!(r.failed, "{}", r.text);
+    has(&r.text, &["those lines changed since they were shown", "return 3"]);
+    assert_eq!(p.read("a.py"), now);
+    // the numbers that reply printed are good for the next edit
+    p.call("edit a.py:2 return 3 ==> return 9");
+    assert_eq!(p.read("a.py"), now.replace("return 3", "return 9"));
+}
+
+#[test]
+fn a_guessed_file_is_changed_only_where_its_text_matches() {
+    let mut p = Place::new("guessed");
+    p.put("tool.py", "x = 1\ny = 2\n");
+    for step in [
+        "delete src/tool.py",
+        "edit src/tool.py <<E\nz = 3\nE",
+        "after src/tool.py:1 <<E\nz = 3\nE",
+        "*** Begin Patch\n*** Update File: src/tool.py\n@@\n+z = 3\n*** End Patch",
+    ] {
+        has(&p.call(step), &["no file src/tool.py; if you mean tool.py"]);
+        assert_eq!(p.read("tool.py"), "x = 1\ny = 2\n", "{step}");
+    }
+    p.call("edit src/tool.py x = 1 ==> x = 5");
+    assert_eq!(p.read("tool.py"), "x = 5\ny = 2\n");
+    // a file called `test` is not the `tests` that was named
+    let _ = fs::remove_dir_all(p.dir.join("work/tests"));
+    p.put("test", "kept\n");
+    has(&p.call("delete tests"), &["no file tests; if you mean test"]);
+    assert_eq!(p.read("test"), "kept\n");
 }
 
 #[test]
 fn large_file_outlines_while_multi_file_batch_shows_medium_files_whole() {
     let mut p = Place::new("whole-cap");
-    // two ~12 KB files fit together inside DEFAULT_BUDGET (64 KB) and each is under WHOLE_CAP (36 KB)
+    // two ~8 KB files fit together inside DEFAULT_BUDGET (24 KB)
     let medium = |tag: &str| -> String {
         (0..150)
             .map(|n| format!("pub fn {tag}_{n}(x: usize) -> usize {{\n    x + {n}\n}}\n\n"))
@@ -1340,7 +1363,7 @@ fn large_file_outlines_while_multi_file_batch_shows_medium_files_whole() {
     let both = p.call("show src/m1.rs src/m2.rs");
     has(&both, &["one_149", "two_149"]);
     assert!(!both.contains("too long to send whole"), "{both}");
-    // a ~45 KB file exceeds WHOLE_CAP (36 KB) and outlines when queried bare
+    // a ~33 KB file does not, and is outlined when no part of it is named
     let huge: String = (0..700)
         .map(|n| format!("pub fn big_{n}(x: usize) -> usize {{\n    x + {n}\n}}\n\n"))
         .collect();

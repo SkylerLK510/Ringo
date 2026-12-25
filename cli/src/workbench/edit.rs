@@ -601,6 +601,17 @@ fn swap(
 ) -> Result<(), Refused> {
     let whole = file.span(1, file.len());
     let scoped = file.span(from, to);
+    // A line number a little off is meant for the text next to it, but not for a neighbour's: the next function's
+    // `return None` is another one.
+    let beside = |first: usize, last: usize| {
+        let holder = code::enclosing(file.symbols(), first.clamp(from, to));
+        nearby
+            && first + 3 >= from
+            && first <= to + 3
+            && [first, last]
+                .iter()
+                .all(|&n| code::enclosing(file.symbols(), n) == holder)
+    };
     // text of several lines is whole lines first of all, so `x = 1` never matches inside `max = 10`
     if old.contains('\n') {
         let olds: Vec<&str> = old.split('\n').collect();
@@ -653,9 +664,7 @@ fn swap(
             find(1, file.len())
         };
         if let [at] = there.as_slice()
-            && nearby
-            && *at + 3 >= from
-            && *at <= to + 3
+            && beside(*at, *at + olds.len() - 1)
         {
             let k = olds.iter().position(|l| !l.trim().is_empty()).unwrap_or(0);
             let block = (!new.is_empty()).then(|| reindent(new, olds[k], file.line(at + k), notes));
@@ -668,22 +677,20 @@ fn swap(
             _ => missing(file, from, to, old),
         });
     }
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    // `id` is not the `id` in `width`
+    let stands_apart = |(a, b): (usize, usize)| {
+        !(word(old.chars().next()) && word(file.text[..a].chars().next_back())
+            || word(old.chars().next_back()) && word(file.text[b..].chars().next()))
+    };
     let matches = |range: std::ops::Range<usize>| -> Vec<(usize, usize)> {
         let hay = &file.text[range.clone()];
-        let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
         let hits: Vec<(usize, usize)> = hay
             .match_indices(old)
             .map(|(i, m)| (range.start + i, range.start + i + m.len()))
             .collect();
-        // `id` is not the `id` in `width`, unless that is the only one there is
-        let apart: Vec<(usize, usize)> = hits
-            .iter()
-            .copied()
-            .filter(|&(a, b)| {
-                !(word(old.chars().next()) && word(file.text[..a].chars().next_back())
-                    || word(old.chars().next_back()) && word(file.text[b..].chars().next()))
-            })
-            .collect();
+        // a part of a word counts only where no whole one is
+        let apart: Vec<(usize, usize)> = hits.iter().copied().filter(|&hit| stands_apart(hit)).collect();
         if !apart.is_empty() || !hits.is_empty() && all {
             return if apart.is_empty() { hits } else { apart };
         }
@@ -710,7 +717,7 @@ fn swap(
         && let [(a, b)] = matches(whole).as_slice()
     {
         let line = file.line_at(*a);
-        if nearby && line + 3 >= from && line <= to + 3 {
+        if beside(line, file.line_at(*b - 1)) && stands_apart((*a, *b)) {
             sheet.swap(*a..*b, new);
             notes.push(format!("applied at line {line} (outside {from}-{to})"));
             return Ok(());
@@ -1393,7 +1400,11 @@ mod tests {
         // `a + 1` is on line 7 of RUST; line 4 is 3 lines away (allowed), line 3 is 4 lines away (refused)
         let ok = edit("a.rs", RUST, "edit a.rs:4 a + 1 ==> a + 2").unwrap();
         assert!(ok.text.contains("    a + 2\n}"), "{}", ok.text);
-        assert!(ok.notes.iter().any(|n| n.contains("applied at line 7")), "{:?}", ok.notes);
+        assert!(
+            ok.notes.iter().any(|n| n.contains("applied at line 7")),
+            "{:?}",
+            ok.notes
+        );
 
         // Multi-line swap off by 2 lines (lines 4-5 asked as 6-7)
         let multi = edit(
@@ -1403,10 +1414,28 @@ mod tests {
         )
         .unwrap();
         assert!(multi.text.contains("    if a > 9 {"), "{}", multi.text);
-        assert!(multi.notes.iter().any(|n| n.contains("applied at line 4")), "{:?}", multi.notes);
+        assert!(
+            multi.notes.iter().any(|n| n.contains("applied at line 4")),
+            "{:?}",
+            multi.notes
+        );
 
         // Line 3 is 4 lines away from line 7 -> still refused
         let far = edit("a.rs", RUST, "edit a.rs:3 a + 1 ==> a + 2").unwrap_err();
         assert!(far.contains("once, at a.rs:7 in add"), "{far}");
+
+        // `let id = width` is two lines from the end of `add`, and in another function
+        let other = edit("a.rs", RUST, "edit a.rs:8 let id = width ==> let id = 0").unwrap_err();
+        assert!(other.contains("once, at a.rs:11 in max"), "{other}");
+        let other = edit(
+            "a.rs",
+            RUST,
+            "edit a.rs:8 <<E\n    let id = width;\n    id\n==>\n    0\nE",
+        )
+        .unwrap_err();
+        assert!(other.contains("in max"), "{other}");
+        // `wid` is there only as a part of `width`
+        let part = edit("b.txt", "one\ntwo\nwidth\n", "edit b.txt:1 wid ==> hei").unwrap_err();
+        assert!(part.contains("once, at b.txt:3"), "{part}");
     }
 }

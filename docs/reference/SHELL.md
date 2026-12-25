@@ -529,6 +529,7 @@ One switch sets how far every agent may act without asking; it applies to the tu
 | `full` | commands run at once with no sandbox, through Ringo's own tool only; an always-ask rule still waits for you. Needs `RINGO_NATIVE_TOOLS=1` ([Full access](NATIVE-TOOLS.md#full-access)) | the same |
 
 With `RINGO_NATIVE_TOOLS=1` both agents have Ringo's own tool [beside theirs](NATIVE-TOOLS.md#beside-an-agents-own-tools).
+In `read` mode that tool may run commands on macOS and Linux, in Ringo's sandbox: they write nothing here and have no network.
 With `strict` they have nothing else, and the table in [Strict mode](NATIVE-TOOLS.md#strict-mode) holds instead: on macOS and Linux commands run in Ringo's sandbox, and Codex asks you too.
 
 When an agent waits, a box takes the place of the input and says in plain words what it wants (to run a command,
