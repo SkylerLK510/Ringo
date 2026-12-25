@@ -1,7 +1,7 @@
 # Coding app parity plan
 
-**Status:** plan, 24 December 2026. Nothing here is built. Every claim about Ringo was checked against `main` at
-`a669e01`. What other coding apps offer comes from the earlier draft and was not checked again.
+**Status:** 24 December 2026. Files 1 and 2 are built, the rest is a plan. Every claim about Ringo was checked against
+`main` at `a669e01`, before either was built. What other coding apps offer comes from the earlier draft and was not checked again.
 
 The aim is for Ringo to cover the whole of a coding day, as T3 Code, Cursor, the Codex app and Claude Code Desktop do,
 while keeping what only Ringo has: several vendors' agents in one conversation, on the owner's own subscriptions, with
@@ -15,18 +15,18 @@ at, agreeing on a plan) and after it (reviewing part of a change, getting it to 
 
 | Gap | What Ringo has today | What is missing |
 | --- | --- | --- |
-| **A change cannot reach a pull request** | `/diff N`, `/apply N`, `/drop N`. An agent can run `git` and `gh` itself. `gh` is called only to sign in and to fetch releases | Commit, push, open a PR, read its checks and failing logs, answer its reviews |
-| **A change is taken whole or not at all** | `/diff N` prints the raw patch. `/apply N` applies all of it | A view by file, taking some files or hunks, and comments on a line that go back to the agent |
-| **Finished copies are lost on quit** | A copy (`@agent!`) is known only to the running shell. `/quit` and `/restart` warn about running work only | Copies that can be applied after a restart, and a warning. The files stay on disk, but no command reaches them |
-| **`/drop N` does not ask** | It runs `git worktree remove --force` | A question when the copy holds a change that was not applied |
-| **No way to point at a file** | `@` completes agents, `@auto` and `@all`. `{#N}` hands over a job's reply and change | `@file`, `@dir` and `@diff`, with completion |
+| **A change cannot reach a pull request** | `/diff N`, `/apply N`, `/drop N`. An agent can run `git` and `gh` itself. `gh` is called only to sign in and to fetch releases | **Built** (file 1): commit, push, open a PR, read its checks and failing logs, answer its reviews |
+| **A change is taken whole or not at all** | `/diff N` prints the raw patch. `/apply N` applies all of it | **Built** (file 1): a view by file, taking some files or hunks, and comments on a line that go back to the agent |
+| **Finished copies are lost on quit** | A copy (`@agent!`) is known only to the running shell. `/quit` and `/restart` warn about running work only | **Built** (file 1): copies that can be applied after a restart, and a warning. The files stay on disk, but no command reaches them |
+| **`/drop N` does not ask** | It runs `git worktree remove --force` | **Built** (file 1): a question when the copy holds a change that was not applied |
+| **No way to point at a file** | `@` completes agents, `@auto` and `@all`. `{#N}` hands over a job's reply and change | **Built** (file 2): `@file`, `@dir` and `@diff`, with completion |
 | **No going back in a conversation** | `/undo` for files, `/clear`, `/handoff` | Fork from an earlier turn, or edit a message and run it again |
 | **No plan to approve** | Read mode, and `/design` for one call. Claude's own plan tools are turned off because Ringo does not serve them | Plan, approve, then build, with the approved plan kept |
 | **Agents cannot ask a question with choices** | Permission prompts only. Claude's and Codex's question tools are turned off | One question card for every agent |
 | **Codex cannot ask for permission by default** | In ask mode it is told never to ask, so what its sandbox refuses fails. Its MCP tool approvals reach the owner, and in strict mode every call does | Its command and file approvals, brought to the owner |
-| **No sign that a turn ended or waits** | A row on screen | A terminal bell or notification |
-| **Finding an old conversation** | `ringo --resume` lists the newest ten for this folder | Search, names, and a view over all projects |
-| **Pasting a picture** | macOS only | Linux and Windows. `/attach PATH` works there |
+| **No sign that a turn ended or waits** | A row on screen | **Built** (file 2): a terminal bell or notification |
+| **Finding an old conversation** | `ringo --resume` lists the newest ten for this folder | **Built** (file 2): search, names, and a view over all projects |
+| **Pasting a picture** | macOS only | **Built** (file 2): Linux and Windows. `/attach PATH` worked there |
 | **`/env` does not run anything remotely** | It saves SSH, Docker and cloud targets and tells the agent about them | Running a turn there |
 | **Only Claude, Codex and agy have real adapters** | Grok and added agents give plain text, with no usage and no permission prompts | An [Agent Client Protocol](https://agentclientprotocol.com/) adapter |
 | **MCP servers are managed elsewhere** | `/connect` pauses known services and the web | Adding or removing a server once for every agent |

@@ -973,7 +973,13 @@ fn parse_task_update(tail: &str) -> Result<TaskUpdate, String> {
 
 /// One input line as a command. A line without `/` or `@` is for the agent the owner is talking to; @all means every
 /// set-up agent.
+#[cfg(test)]
 pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
+    parse_in(line, all, &std::env::current_dir().unwrap_or_default())
+}
+
+/// `parse`, with the project whose files a line may start by mentioning.
+pub fn parse_in(line: &str, all: &[Agent], repo: &std::path::Path) -> Result<Cmd, String> {
     let line = line.trim();
     if line == "?" {
         return Ok(Cmd::Keys);
@@ -1278,35 +1284,20 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             Some(name) => (name, true),
             None => (&word[1..], false),
         };
-        // An agent's name always wins. `@file` is a mention only when that path exists.
-        if name != "all" && name != "auto" && Agent::from_name(name).is_none() {
-            if write {
+        match (name, Agent::from_name(name)) {
+            ("all", _) => agents.extend(all.iter().map(|a| (*a, true))), // each in its own copy, to compare
+            (_, Some(agent)) => agents.push((agent, write)),
+            // An agent's name always wins. `@file` is a mention only when that path exists.
+            _ if name != "auto" && ringo_cli::mentions::starts_with_one(rest, repo) => break,
+            _ => {
                 let known: Vec<&str> = Agent::all().into_iter().map(|a| a.name()).collect();
                 return Err(format!(
                     "no agent {name}: {}, auto, or all (/setup adds one)",
                     known.join(", ")
                 ));
             }
-            break;
-        }
-        match name {
-            "all" => agents.extend(all.iter().map(|a| (*a, true))), // each in its own copy, to compare
-            _ => agents.push((Agent::from_name(name).expect("checked above"), write)),
         }
         rest = rest.trim_start()[word.len()..].trim_start();
-    }
-    if agents.is_empty() && line.starts_with('@') {
-        let word = line.split_whitespace().next().unwrap_or("");
-        let path = word.trim_start_matches('@').trim_matches(['"', '\'']);
-        let path = path.split(':').next().unwrap_or(path);
-        if path == "diff" || std::path::Path::new(path).exists() {
-            return Ok(Cmd::Talk(line.to_string()));
-        }
-        let known: Vec<&str> = Agent::all().into_iter().map(|a| a.name()).collect();
-        return Err(format!(
-            "no agent {path}: {}, auto, or all (/setup adds one)",
-            known.join(", ")
-        ));
     }
     if agents.is_empty() {
         return if rest.is_empty() {

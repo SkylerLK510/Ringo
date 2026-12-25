@@ -1066,6 +1066,8 @@ pub struct Session {
     named: BTreeSet<PathBuf>,
     /// Rules the owner allowed for this session: answered at once, and given to every later Claude turn.
     pub allowed: BTreeSet<String>,
+    /// Command rules the owner explicitly allowed to run outside Ringo's sandbox (`run!`/`start!`/`term!`) this session.
+    pub allowed_free: BTreeSet<String>,
     /// Plain lines the ask call answered with `ROUTE: <route>` (a task, not a question): (ask job, route), for the
     /// shell to start.
     pub routed: VecDeque<(usize, String)>,
@@ -1974,6 +1976,7 @@ impl Session {
             free_rules: free_rules(root),
             named: BTreeSet::new(),
             allowed: BTreeSet::new(),
+            allowed_free: BTreeSet::new(),
             routed: VecDeque::new(),
             owner_words: None,
             tx,
@@ -5093,25 +5096,32 @@ impl Session {
             self.jobs[id - 1].unchanged = true;
         }
         if let Some(from) = self.jobs[id - 1].continued_from {
+            let mut holder = id;
             if self.jobs[id - 1].status != Status::Done {
-                // a failed follow-up gives the copy back, so /apply and /commit still reach the finished work
-                let wt = self.jobs[id - 1].worktree.take();
-                let base = self.jobs[id - 1].base.clone();
-                self.jobs[from - 1].worktree = wt;
-                self.jobs[from - 1].base = base.or(self.jobs[from - 1].base.clone());
-                self.jobs[from - 1].continued_by = None;
-                for note in &mut self.jobs[id - 1].notes {
-                    note.sent = false;
+                // A failed follow-up gives the copy back, so /apply and /commit still reach the finished work. What it
+                // edited before it failed is in there too, and the conversation's total has grown.
+                holder = from;
+                let ended = &mut self.jobs[id - 1];
+                let (wt, so_far, touched) = (ended.worktree.take(), ended.so_far, ended.touched.clone());
+                let (pushed_remote, pr, notes) = (ended.pushed_remote.clone(), ended.pr.clone(), ended.notes.clone());
+                let job = &mut self.jobs[from - 1];
+                job.worktree = wt;
+                job.continued_by = None;
+                job.so_far = so_far;
+                job.touched.extend(touched);
+                job.pushed_remote = pushed_remote.or(job.pushed_remote.take());
+                job.pr = pr.or(job.pr.take());
+                // its own notes were not answered and stay unsent; those written while the follow-up ran come after
+                job.notes.extend(notes.into_iter().skip(job.notes.len()));
+                if let Err(e) = copy_patch::save_notes(&job.dir, &job.notes) {
+                    let dir = job.dir.display().to_string();
+                    self.record_diagnostic("notes", format!("could not save {dir}: {e}"));
                 }
-            } else {
-                let changed = self.jobs[id - 1].changed.clone();
-                let applied = &mut self.jobs[id - 1].applied;
-                for path in changed {
-                    applied.files.remove(&path);
-                    applied.file_hashes.remove(&path);
-                    applied.hunks.remove(&path);
-                }
-                applied.applied_all = false;
+            }
+            // never "all applied" or "unchanged" on the word of the turn before: each file's hash says what is left
+            self.jobs[holder - 1].applied.reopen_for_followup();
+            if holder == from && self.jobs[from - 1].unchanged {
+                self.jobs[from - 1].unchanged = self.diff(from).is_ok_and(|patch| patch.is_empty());
             }
         }
         // A turn in the owner's folder, stopped or not: what it changed there, for its last line and /undo.
@@ -5932,8 +5942,9 @@ impl Session {
                                 // more than once: a line the owner sent while it worked ends in a result of its own. A
                                 // helper that is asked more goes on with a conversation that has a total already
                                 Kind::Agent { agent, write }
-                                    if (so_far || write || job.helper.is_some())
-                                        && matches!(agent.spec().adapter, Adapter::Codex | Adapter::Agy) =>
+                                    if so_far
+                                        || (write || job.helper.is_some())
+                                            && matches!(agent.spec().adapter, Adapter::Codex | Adapter::Agy) =>
                                 {
                                     let before = job.so_far;
                                     if t.total() >= before.total() {
@@ -6236,7 +6247,10 @@ impl Session {
         };
         if decision == Decision::Session {
             match p.tool == parse::WORK {
-                true => self.allowed.extend(p.wants.rules()),
+                true => {
+                    self.allowed.extend(p.wants.rules());
+                    self.allowed_free.extend(p.wants.free_command_rules());
+                }
                 false => {
                     self.allowed.insert(p.rule.clone());
                 }
@@ -6354,7 +6368,11 @@ impl Session {
         if by_cage {
             return Some("");
         }
-        let runs = |c: &gate::Asked| held && !c.free || gate::goes_ahead(&c.command, &rules);
+        let free_rules: Vec<String> = self.free_rules.iter().chain(&self.allowed_free).cloned().collect();
+        let runs = |c: &gate::Asked| match c.free {
+            true => gate::goes_ahead(&c.command, &free_rules),
+            false => held || gate::goes_ahead(&c.command, &rules),
+        };
         let writes = |w: &String| held && cage::is_temporary(Path::new(w)) || gate::reaches(&rules, "Edit", w);
         let types = |t: &gate::Typing| caged(t) || t.rule().is_some_and(|rule| rules.contains(&rule));
         let reads = |r: &String| job.archive.as_deref() == Some(Path::new(r)) || gate::reaches(&rules, "Read", r);
@@ -7081,16 +7099,12 @@ impl Session {
         Ok(out)
     }
 
-    /// Mentions in the owner's own words, then `{#N}`. Text a mention or a handoff brought in is not scanned again.
-    pub fn expand_owner(&self, prompt: &str, agents: &[&str]) -> Result<(String, Option<String>), String> {
-        let mentioned = mentions::expand(prompt, &self.repo, self.git, agents)?;
-        let jobs = self.expand(prompt)?;
-        if mentioned.text == prompt {
-            return Ok((jobs, mentioned.note));
-        }
-        let appendix = mentioned.text.strip_prefix(prompt).unwrap_or("");
-        let mut text = jobs;
-        text.push_str(appendix);
+    /// `prompt` with `{#N}` inlined, then what the mentions in `words`, the owner's own part of it, add. Text a mention
+    /// or a handoff brought in is not scanned again.
+    pub fn expand_owner(&self, prompt: &str, words: &str, agents: &[&str]) -> Result<(String, Option<String>), String> {
+        let mentioned = mentions::expand(words, &self.repo, self.git, agents)?;
+        let mut text = self.expand(prompt)?;
+        text.push_str(mentioned.text.strip_prefix(words).unwrap_or(""));
         Ok((text, mentioned.note))
     }
 
@@ -9910,7 +9924,9 @@ sleep 10 & wait $!"#;
             s.allowed.insert("Edit(/opt/x/**)".into());
             assert!(judged(&s, Path::new("/opt/x")) && !judged(&s, Path::new("/opt/xy")));
             s.pump();
-            assert_eq!(access().write, [PathBuf::from("/opt/x"), other.clone()]);
+            let mut expected = vec![PathBuf::from("/opt/x"), other.clone()];
+            expected.sort();
+            assert_eq!(access().write, expected);
 
             // a switch down of the mode reaches the running turn; Codex's commands go on, without the network
             s.mode = Mode::Ask;
@@ -9933,6 +9949,55 @@ sleep 10 & wait $!"#;
             s.decide(id, Decision::Deny).unwrap();
             assert!(!typed(&s, "type @1 sudo ls").0 && typed(&s, "type @1 ls").0);
         }
+    }
+
+    /// Approving a sandboxed `run` for the session must never silently escalate to an unsandboxed `run!`.
+    #[cfg(unix)]
+    #[test]
+    fn session_approval_of_sandboxed_run_never_escalates_to_free_run() {
+        let mut s = record_session();
+        (s.native_strict, s.mode) = (true, Mode::Ask);
+        let agent = Agent::from_name("claude").unwrap();
+        let id = s.new_job(Kind::Agent { agent, write: false }, "x").unwrap();
+        let file = s.dir.join("access-escalation.json");
+        s.jobs[id - 1].judged = true;
+        s.jobs[id - 1].leave = Some(Leave {
+            file,
+            edit: true,
+            boxed: true,
+            access: Default::default(),
+        });
+        s.put_access(id, s.access(id)).unwrap();
+        let ask = |s: &mut Session, steps: &str| -> Option<String> {
+            let input = serde_json::json!({ "steps": steps });
+            let p = parse::work_permission("0".into(), &input, Path::new(""), None);
+            s.tx.send(Event::Note(id, Note::Permission(p))).unwrap();
+            s.pump();
+            s.jobs[id - 1].asks.back().map(|p| p.what.clone())
+        };
+
+        // 1. In Ask mode, approving sandboxed `run cargo test` for the session allows later `run cargo test`,
+        //    but `run! cargo test` (outside the sandbox) must still prompt.
+        assert!(ask(&mut s, "run cargo test").is_some());
+        s.decide(id, Decision::Session).unwrap();
+        assert_eq!(ask(&mut s, "run cargo test --lib"), None);
+        assert!(
+            ask(&mut s, "run! cargo test --lib").is_some(),
+            "session approval of sandboxed run must not auto-allow run!"
+        );
+        s.decide(id, Decision::Deny).unwrap();
+
+        // 2. In Auto mode, approving a mixed call (`run ls` + `run! docker ps`) for the session allows
+        //    `run! docker ps`, but must not allow `run! ls`.
+        s.mode = Mode::Auto;
+        assert!(ask(&mut s, "run ls\nrun! docker ps").is_some());
+        s.decide(id, Decision::Session).unwrap();
+        assert_eq!(ask(&mut s, "run! docker ps"), None);
+        assert!(
+            ask(&mut s, "run! ls").is_some(),
+            "mixed call session approval must not promote sandboxed `run ls` to `run! ls`"
+        );
+        s.decide(id, Decision::Deny).unwrap();
     }
 
     #[test]

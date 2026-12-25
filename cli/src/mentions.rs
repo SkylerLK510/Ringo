@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 
 /// Everything mentions add to one line stays under this.
 pub const MAX_ADDED: usize = 32 * 1024;
+/// A longer file is not read to its end to count its lines or find a range: the screen waits for this.
+const MAX_READ: usize = 32 * 1024 * 1024;
+/// The id of git's empty tree: what a repository without a commit is compared with.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// A folder listing names this many entries at most.
 const DIR_NAMES: usize = 200;
 
@@ -82,7 +86,7 @@ pub fn expand(prompt: &str, repo: &Path, git: bool, agents: &[&str]) -> Result<E
             note.push('\n');
         }
         note.push_str(&format!(
-            "  mentions left out (over {MAX_ADDED} bytes): {}",
+            "  mentions left out (too large to add): {}",
             left_out.join(", ")
         ));
     }
@@ -101,7 +105,7 @@ struct Piece {
 }
 
 fn is_agent(path: &str, agents: &[&str]) -> bool {
-    let name = path.strip_suffix('!').unwrap_or(path);
+    let name = path.trim_end_matches(PUNCT);
     name == "auto" || name == "all" || agents.contains(&name)
 }
 
@@ -221,11 +225,12 @@ fn read_token(prompt: &str, at: usize) -> Option<(Token, usize)> {
 }
 
 fn split_range(raw: &str) -> (String, Option<usize>, Option<usize>) {
-    let Some((path, range)) = raw.rsplit_once(':') else {
-        return (trim_punct(raw), None, None);
+    // a sentence can end right after the range: `@lib.rs:4-6,`
+    let Some((path, range)) = raw.trim_end_matches(PUNCT).rsplit_once(':') else {
+        return (raw.to_string(), None, None);
     };
     if path.is_empty() || range.is_empty() {
-        return (trim_punct(raw), None, None);
+        return (raw.to_string(), None, None);
     }
     if let Some((a, b)) = range.split_once('-') {
         if let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>())
@@ -239,30 +244,41 @@ fn split_range(raw: &str) -> (String, Option<usize>, Option<usize>) {
     {
         return (path.to_string(), Some(line), Some(line));
     }
-    (trim_punct(raw), None, None)
+    (raw.to_string(), None, None)
 }
 
+const PUNCT: [char; 11] = ['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"'];
+
 fn trim_punct(name: &str) -> String {
-    name.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"'])
-        .to_string()
+    name.trim_end_matches(PUNCT).to_string()
+}
+
+/// Whether `line` starts with a mention of something: `@diff`, or a file or folder in `repo`.
+pub fn starts_with_one(line: &str, repo: &Path) -> bool {
+    line.starts_with('@')
+        && read_token(line, 0).is_some_and(|(token, _)| is_diff(&token.path) || find(&token.path, repo).is_some())
+}
+
+fn is_diff(path: &str) -> bool {
+    path.trim_end_matches(PUNCT) == "diff"
+}
+
+/// What a mention names in the project, if it is there: the name and its path.
+fn find(named: &str, root: &Path) -> Option<(String, PathBuf)> {
+    [named.to_string(), trim_punct(named)]
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .map(|name| (name.clone(), root.join(name)))
+        .find(|(_, path)| path.exists() || path.is_symlink())
 }
 
 fn resolve(token: &Token, root: &Path, git: bool) -> Result<Option<Piece>, String> {
-    if token.path == "diff" {
+    if is_diff(&token.path) {
         return diff(root, git).map(Some);
     }
-    let mut named = token.path.clone();
-    let mut candidate = root.join(&named);
-    if !candidate.exists() && !candidate.is_symlink() {
-        let trimmed = trim_punct(&named);
-        if trimmed != named {
-            named = trimmed;
-            candidate = root.join(&named);
-        }
-    }
-    if !candidate.exists() && !candidate.is_symlink() {
+    let Some((named, candidate)) = find(&token.path, root) else {
         return Ok(None);
-    }
+    };
     let opened = open_checked(&candidate, root)?;
     if opened.secret {
         return Err(format!("{} is a secret file, so it cannot be mentioned", token.path));
@@ -311,11 +327,8 @@ fn open_checked(path: &Path, root: &Path) -> Result<OpenedFile, String> {
                     path.display()
                 ));
             }
-            let dummy = File::open(root)
-                .or_else(|_| File::open(path))
-                .map_err(|e| e.to_string())?;
             return Ok(OpenedFile {
-                file: dummy,
+                file: None,
                 real: real.clone(),
                 dir: true,
                 is_file: false,
@@ -345,7 +358,7 @@ fn open_checked(path: &Path, root: &Path) -> Result<OpenedFile, String> {
         ));
     }
     Ok(OpenedFile {
-        file,
+        file: Some(file),
         real: real.clone(),
         dir: meta.is_dir(),
         is_file: meta.is_file(),
@@ -354,7 +367,8 @@ fn open_checked(path: &Path, root: &Path) -> Result<OpenedFile, String> {
 }
 
 struct OpenedFile {
-    file: File,
+    /// None for a folder on Windows, which cannot be opened as a file.
+    file: Option<File>,
     real: PathBuf,
     dir: bool,
     is_file: bool,
@@ -373,6 +387,7 @@ fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     }
 }
 
+#[cfg_attr(windows, allow(unused_variables))]
 fn real_path(file: &File, fallback: &Path) -> Result<PathBuf, String> {
     #[cfg(target_os = "macos")]
     {
@@ -413,17 +428,21 @@ fn nested_git(path: &Path, root: &Path) -> bool {
     }
 }
 
-fn file_piece(mut opened: OpenedFile, token: &Token) -> Result<Option<Piece>, String> {
-    let lines = count_lines(&mut opened.file)?;
+fn file_piece(opened: OpenedFile, token: &Token) -> Result<Option<Piece>, String> {
+    let Some(mut file) = opened.file else { return Ok(None) };
+    let lines = match count_lines(&mut file)? {
+        (lines, true) => format!("{lines} lines"),
+        (lines, false) => format!("more than {lines} lines"),
+    };
     let shown = token.path.trim_start_matches("./");
     if let (Some(start), Some(end)) = (token.start, token.end) {
-        let Ok(text) = read_lines(&mut opened.file, start, end) else {
+        let Ok(text) = read_lines(&mut file, start, end) else {
             return Ok(Some(Piece {
                 label: format!("{shown}:{start}-{end}"),
                 body: String::new(),
             }));
         };
-        let body = format!("The owner means {shown} lines {start}-{end} ({lines} lines in the file):\n{text}")
+        let body = format!("The owner means {shown} lines {start}-{end} ({lines} in the file):\n{text}")
             .replace("[image:", "[image :");
         return Ok(Some(Piece {
             label: format!("{shown}:{start}-{end}"),
@@ -432,14 +451,16 @@ fn file_piece(mut opened: OpenedFile, token: &Token) -> Result<Option<Piece>, St
     }
     Ok(Some(Piece {
         label: shown.to_string(),
-        body: format!("The owner means {shown} ({lines} lines)."),
+        body: format!("The owner means {shown} ({lines})."),
     }))
 }
 
-fn count_lines(file: &mut File) -> Result<usize, String> {
+/// The lines in the file, and whether that is all of them.
+fn count_lines(file: &mut File) -> Result<(usize, bool), String> {
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let mut buf = [0u8; 8192];
     let mut lines = 0usize;
+    let mut read = 0usize;
     let mut last = b'\n';
     let mut any = false;
     loop {
@@ -450,11 +471,15 @@ fn count_lines(file: &mut File) -> Result<usize, String> {
         any = true;
         lines += buf[..n].iter().filter(|b| **b == b'\n').count();
         last = buf[n - 1];
+        read += n;
+        if read >= MAX_READ {
+            return Ok((lines, false));
+        }
     }
     if any && last != b'\n' {
         lines += 1;
     }
-    Ok(lines)
+    Ok((lines, true))
 }
 
 fn read_lines(file: &mut File, start: usize, end: usize) -> Result<String, String> {
@@ -499,10 +524,15 @@ fn read_lines_stream(file: &mut File, start: usize, end: usize) -> Result<String
     let mut cur = Vec::new();
     let mut out = String::new();
     let mut kept = 0usize;
+    let mut read = 0usize;
     loop {
         let n = file.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
+        }
+        read += n;
+        if read > MAX_READ {
+            return Err("too far into the file".into());
         }
         for &b in &buf[..n] {
             if b == b'\n' {
@@ -572,25 +602,33 @@ fn diff(root: &Path, git: bool) -> Result<Piece, String> {
     if !git {
         return Err("@diff needs a git project".into());
     }
-    let names = git_raw(root, &["diff", "--name-only", "-z", "HEAD"]).unwrap_or_default();
-    let mut allowed = Vec::new();
+    let born = git_raw(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
+    let base = if born { "HEAD" } else { EMPTY_TREE };
+    // `--no-renames`: a renamed file is listed under its old name too, so a secret one is left out by it
+    let names = git_raw(root, &["diff", "--no-renames", "--name-only", "-z", base])?;
     let mut skipped = Vec::new();
     for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
         let shown = String::from_utf8_lossy(name);
         if is_secret(&root.join(shown.as_ref())) {
             skipped.push(shown.into_owned());
-        } else {
-            allowed.push(shown.into_owned());
         }
     }
-    let mut diff_args = vec!["diff", "--no-ext-diff", "HEAD", "--"];
-    let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
-    diff_args.extend(allowed_refs.iter().copied());
-    let patch = if allowed.is_empty() {
-        Vec::new()
-    } else {
-        git_raw(root, &diff_args).unwrap_or_default()
-    };
+    // The secret files are named, not the rest: a long list of changed files would not fit in a command line.
+    let left_out: Vec<String> = skipped
+        .iter()
+        .map(|name| format!(":(top,exclude,literal){name}"))
+        .collect();
+    let mut diff_args = vec![
+        "diff",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        base,
+        "--",
+        ":/",
+    ];
+    diff_args.extend(left_out.iter().map(String::as_str));
+    let patch = git_raw(root, &diff_args)?;
     let untracked = git_raw(root, &["ls-files", "-z", "--others", "--exclude-standard"]).unwrap_or_default();
     let untracked = untracked
         .split(|b| *b == 0)
@@ -609,7 +647,7 @@ fn diff(root: &Path, git: bool) -> Result<Piece, String> {
         }
     } else {
         body.push_str("The owner means the uncommitted changes (too large to include whole):\n");
-        let stat = git_raw(root, &["diff", "--numstat", "HEAD"]).unwrap_or_default();
+        let stat = git_raw(root, &["diff", "--no-renames", "--numstat", base]).unwrap_or_default();
         body.push_str(&String::from_utf8_lossy(&stat));
         if !untracked.is_empty() {
             body.push_str("Untracked:\n");
@@ -741,6 +779,43 @@ mod tests {
         assert!(got.text.contains("line 4\nline 5\nline 6"));
         assert!(!got.text.contains("line 3\n"));
         assert!(!got.text.contains("line 7"));
+    }
+
+    #[test]
+    fn punctuation_after_a_mention_is_not_part_of_it() {
+        let r = repo("punct");
+        fs::write(r.join("lib.rs"), "one\ntwo\nthree\n").unwrap();
+        let got = expand("see @lib.rs:1-2, then stop", &r, false, &agents()).unwrap();
+        assert!(got.text.contains("lib.rs lines 1-2") && got.text.contains("one\ntwo"));
+        assert!(!got.text.contains("three"));
+        assert_eq!(
+            expand("ask @codex, now", &r, false, &agents()).unwrap().text,
+            "ask @codex, now"
+        );
+        // a name that ends so is found all the same
+        fs::write(r.join("Copy (1)"), "x\n").unwrap();
+        let got = expand("see @\"Copy (1)\"", &r, false, &agents()).unwrap();
+        assert!(got.text.contains("The owner means Copy (1) (1 lines)."), "{}", got.text);
+        // nothing is named: not the project's own folder
+        assert_eq!(expand("a @, b", &r, false, &agents()).unwrap().text, "a @, b");
+    }
+
+    #[test]
+    fn a_line_may_start_with_a_mention() {
+        let r = repo("starts");
+        fs::write(r.join("my file.rs"), "x\n").unwrap();
+        fs::write(r.join("lib.rs"), "x\n").unwrap();
+        for line in [
+            "@\"my file.rs\" explain",
+            "@lib.rs, explain",
+            "@lib.rs:1-1 explain",
+            "@diff ok?",
+        ] {
+            assert!(starts_with_one(line, &r), "{line}");
+        }
+        for line in ["@nobody explain", "@", "@, hi", "see @lib.rs"] {
+            assert!(!starts_with_one(line, &r), "{line}");
+        }
     }
 
     #[test]
@@ -894,10 +969,21 @@ mod tests {
         git(&["config", "user.name", "t"]);
         fs::write(r.join("a.rs"), "one\n").unwrap();
         git(&["add", "a.rs"]);
+        let unborn = expand("see @diff", &r, true, &agents()).unwrap();
+        assert!(unborn.text.contains("+one"), "{}", unborn.text);
         git(&["commit", "-m", "init"]);
         fs::write(r.join("a.rs"), "two\n").unwrap();
         let got = expand("see @diff", &r, true, &agents()).unwrap();
         assert!(got.text.contains("uncommitted"), "{}", got.text);
-        assert!(got.text.contains("two") || got.text.contains("a.rs"), "{}", got.text);
+        assert!(got.text.contains("-one\n+two"), "{}", got.text);
+        // a rename shows both names, so neither side hides behind the other
+        fs::write(r.join("a.rs"), "one\n").unwrap();
+        git(&["mv", "a.rs", "b.rs"]);
+        let moved = expand("see @diff", &r, true, &agents()).unwrap();
+        assert!(
+            moved.text.contains("--- a/a.rs") && moved.text.contains("+++ b/b.rs"),
+            "{}",
+            moved.text
+        );
     }
 }

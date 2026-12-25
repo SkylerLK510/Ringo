@@ -2,7 +2,7 @@
 
 [Back to the plan](../CODING-APP-PARITY-PLAN.md) · Next: [alerts and mentions](2-ALERTS-AND-MENTIONS.md)
 
-**Status:** not built. **Needs:** nothing first.
+**Status:** built. **Needs:** nothing first.
 
 **Goal:** work an agent finished is never lost, can be taken in parts, and reaches a pull request from inside Ringo.
 

@@ -76,12 +76,10 @@ pub fn should_alert(focus: Focus, event: Event, turn: Duration) -> bool {
     }
 }
 
-/// OSC 9 is documented by iTerm2 and known on a few other terminals. Elsewhere `notify` rings the bell.
-pub fn notify_known(term_program: Option<&str>, wt_session: bool) -> bool {
-    matches!(
-        term_program,
-        Some("iTerm.app" | "WezTerm" | "ghostty" | "Ghostty" | "vscode")
-    ) || wt_session
+/// OSC 9 is documented by iTerm2 and known on a few other terminals. Elsewhere, Windows Terminal and VS Code among
+/// them, it may show nothing at all, so `notify` rings the bell.
+pub fn notify_known(term_program: Option<&str>) -> bool {
+    matches!(term_program, Some("iTerm.app" | "WezTerm" | "ghostty" | "Ghostty"))
 }
 
 /// The bytes to write: a bell, or OSC 9 with the text. None when alerts are off.
@@ -123,10 +121,7 @@ pub fn emit(mode: Mode, text: &str) -> bool {
     if mode == Mode::Off || !std::io::stdout().is_terminal() {
         return false;
     }
-    let notify_ok = notify_known(
-        std::env::var("TERM_PROGRAM").ok().as_deref(),
-        std::env::var_os("WT_SESSION").is_some(),
-    );
+    let notify_ok = notify_known(std::env::var("TERM_PROGRAM").ok().as_deref());
     let Some(bytes) = sequence(mode, text, notify_ok) else {
         return false;
     };
@@ -192,9 +187,8 @@ mod tests {
         );
         assert_eq!(sequence(Mode::Notify, &msg, false).unwrap(), b"\x07");
         assert!(sequence(Mode::Off, &msg, true).is_none());
-        assert!(notify_known(Some("iTerm.app"), false));
-        assert!(!notify_known(Some("Apple_Terminal"), false));
-        assert!(notify_known(None, true));
+        assert!(notify_known(Some("iTerm.app")));
+        assert!(!notify_known(Some("Apple_Terminal")) && !notify_known(Some("vscode")) && !notify_known(None));
     }
 
     #[test]
