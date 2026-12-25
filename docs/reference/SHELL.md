@@ -105,11 +105,31 @@ Fields: `name` (letters, digits, `-`, `_`, `.`), `program` (default: the name; a
 `install`, `login` (its sign-in arguments), `npm` (a package to check for updates), and `adapter`: `plain`
 (default), or `codex`, `claude` or `agy` for another install of one of those (say, a second Claude Code at another
 path), which then works in copies as that agent does, and in your folder too with `"read": true`; or `acp`, for a program
-that speaks the [Agent Client Protocol](https://agentclientprotocol.com) (its `args` start that mode, and take no
-`{prompt}`). An ACP agent works in its own copy too. Its reply comes as it is written, each action it asks about is put to
-you, in auto mode as well, and the tokens it used stay unknown, because the protocol does not tell them. Ringo never signs
-it in with a key or in a browser: use the agent's own command for that. The agents Ringo ships are the same kind of entry,
-in `cli/src/agents.json`; how each protocol is spoken stays in code.
+that speaks the Agent Client Protocol (below). The agents Ringo ships are the same kind of entry, in `cli/src/agents.json`;
+how each protocol is spoken stays in code.
+
+### An ACP agent
+
+A program that speaks the [Agent Client Protocol](https://agentclientprotocol.com) needs no parser of its own. Its `args`
+start that mode. They take no `{prompt}`, because the prompt goes over the program's input, and an entry with one is
+refused:
+
+```json
+{"agents": ["codex", "claude", "mybot"],
+ "custom": [{"name": "mybot", "adapter": "acp", "program": "my-agent", "args": ["acp"]}]}
+```
+
+- It works in its own copy of the folder. Its reply comes as it is written.
+- Each action it asks about is put to you, in auto mode as well, with the command or input, the text and the files that it
+  names. A very long part is cut, and says so.
+- The tokens it used are unknown, because the protocol does not tell them.
+- Sign it in with its own command. Ringo uses only a login that the agent saved (the method `cached_token`), never a key
+  or a browser.
+- It has 120 seconds from its start to take the prompt. After its answer, or after you stop it, it has 2 seconds to end by
+  itself before Ringo stops it.
+- When it cannot load the earlier conversation, it starts a new one and the turn says so.
+- A server of `/mcp` is named to it by the full path of its program. One whose program is not found is left out, and the
+  turn says so.
 
 ### Agents of your own
 

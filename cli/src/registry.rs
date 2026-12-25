@@ -238,6 +238,12 @@ impl Spec {
         adapter
             .protocol()
             .validate_spec(&name, read, instructions.is_some(), skills)?;
+        let args = list("args")?;
+        if adapter == Adapter::Acp && args.iter().any(|a| a.contains("{prompt}")) {
+            return Err(format!(
+                "{name}: an ACP agent takes no {{prompt}} in \"args\": Ringo sends the prompt over its input"
+            ));
+        }
         let os = if cfg!(windows) { "windows" } else { "unix" };
         let installer = v
             .get("installer")
@@ -250,7 +256,7 @@ impl Spec {
             install: text("install").unwrap_or_default(),
             login: list("login")?,
             read,
-            args: list("args")?,
+            args,
             npm: text("npm"),
             self_update: text("self_update"),
             installer,
@@ -386,6 +392,13 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_acp_entry_with_a_prompt_in_its_arguments_is_refused_with_the_reason() {
+        let entry = serde_json::json!({"name": "a", "adapter": "acp", "args": ["run", "--say={prompt}"]});
+        let why = Spec::from_json(&entry, true).unwrap_err();
+        assert!(why.contains("{prompt}") && why.contains("over its input"), "{why}");
+    }
 
     #[test]
     fn custom_agent_can_be_unregistered_and_re_registered_live() {
