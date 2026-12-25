@@ -922,6 +922,7 @@ impl Session {
                             &mut settings,
                             &self.asker,
                             &self.dir,
+                            &self.jobs[id - 1].dir,
                             &self.repo,
                             brief,
                             self.post_tool_fold,

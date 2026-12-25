@@ -1029,8 +1029,8 @@ neither hook. Nor does any turn with `/compaction off`, and Codex and agy get ne
 - **Long command output** (`RINGO_POST_TOOL_FOLD_BYTES=N`, set before starting Ringo). When the stdout and stderr of
   a `Bash` call pass `N` bytes, Claude is given their start, their end and the path of a file with the whole text,
   which it can read in the same turn. Other tools are left as they are, and so is output Claude Code has already
-  saved to a file itself. The files are in `tool_spill/` in the session folder, readable by you only (on Unix). A
-  session keeps the newest 100.
+  saved to a file itself, and output that would not get shorter. The files are in `tool_spill/` in that turn's folder of
+  the session, readable by you only (on Unix); no other turn is let into them. A turn keeps the newest 100.
 
 A hook that fails exits with 1, which does not stop the agent: the output or the context stays as it was.
 
@@ -1040,7 +1040,8 @@ Set `RINGO_SLM_DELTA_MODEL` to a model name and, after a turn of the conversatio
 of the agent's reply the sentences that record a decision or a failed approach. The model is sent the reply only (its
 first 12,000 bytes), never your message, and it cannot add, change or remove your rules.
 
-- A quote is kept only when it is in the reply word for word, on one line, from 8 non-space characters to 300 bytes.
+- A quote is kept only when it is in the reply word for word, on one line, from 8 non-space characters to 300 bytes. One
+  reply gives at most 20.
 - The brief lists the newest 20 under `agent_statements`, as said by the agent and not checked. The `@ollama` worker
   always gets the brief. Claude and Codex get it with `RINGO_EPOCH_BRIEF=1`, or can read it with the `ringo_ctx`
   tools (`RINGO_CONTEXT_MCP=1`). Otherwise the quotes are saved and no agent is shown them.

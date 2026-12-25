@@ -2,7 +2,7 @@
 //! - `session-start-compact`: after a compaction (`SessionStart`, matcher `compact`) puts the owner's rules and the
 //!   rest of the session's `StateLedger` brief back into the context.
 //! - `post-tool-fold`: when a command's output (`PostToolUse`, matcher `Bash`) is longer than the owner's limit,
-//!   saves it whole under `<session_dir>/tool_spill/` and gives the agent its head, its tail and that path. Only
+//!   saves it whole under `tool_spill/` in the turn's own folder, which no other turn is let into, and gives the agent its head, its tail and that path. Only
 //!   `Bash`: `updatedToolOutput` must have the tool's own shape, and folding a `Read` would fold the saved file too.
 
 use crate::state_ledger::{StateLedger, xml_escape};
@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 /// The most Claude Code takes from a hook as context (10,000 characters; bytes are never fewer). Past it, the agent
 /// gets a file path and a short preview instead.
 const CONTEXT_BYTES: usize = 10_000;
-/// How many saved outputs a session keeps, the newest.
+/// How many saved outputs a turn keeps, the newest.
 const SPILL_FILES: usize = 100;
-const USAGE: &str = "usage: ringo compaction-hook session-start-compact --session-dir DIR [--repo DIR]\n       \
-                     ringo compaction-hook post-tool-fold --session-dir DIR --max-bytes N";
+const USAGE: &str = "usage: ringo compaction-hook session-start-compact --dir DIR [--repo DIR]\n       \
+                     ringo compaction-hook post-tool-fold --dir DIR --max-bytes N";
 
 /// A number of bytes as the owner or a hook command gave it. Empty or unset: none.
 pub fn fold_bytes(value: Option<&str>) -> Result<Option<usize>, String> {
@@ -37,31 +37,38 @@ pub fn add_claude_hooks(
     settings: &mut Value,
     asker: &Path,
     session_dir: &Path,
+    turn_dir: &Path,
     repo: &Path,
     brief: bool,
     fold: Option<usize>,
 ) -> io::Result<()> {
     // `args` makes Claude Code start the program itself, with no shell, so no path needs quoting on any system.
-    let hook = |matcher: &str, mode: &str, flag: &str, value: String| {
+    let hook = |matcher: &str, mode: &str, dir: &Path, flag: &str, value: String| {
         json!([{"matcher": matcher, "hooks": [{"type": "command", "command": asker,
-            "args": ["compaction-hook", mode, "--session-dir", session_dir, flag, value]}]}])
+            "args": ["compaction-hook", mode, "--dir", dir, flag, value]}]}])
     };
     if brief {
         let repo = repo.to_string_lossy().into_owned();
-        settings["hooks"]["SessionStart"] = hook("compact", "session-start-compact", "--repo", repo);
+        settings["hooks"]["SessionStart"] = hook("compact", "session-start-compact", session_dir, "--repo", repo);
     }
     if let Some(limit) = fold {
-        let spill = private_spill_dir(session_dir)?;
-        settings["hooks"]["PostToolUse"] = hook("Bash", "post-tool-fold", "--max-bytes", limit.to_string());
+        let spill = private_spill_dir(turn_dir)?;
+        settings["hooks"]["PostToolUse"] = hook("Bash", "post-tool-fold", turn_dir, "--max-bytes", limit.to_string());
         // the saved output is outside the turn's folder, and the agent must be able to read it in this same turn
         settings["permissions"]["additionalDirectories"] = json!([spill]);
     }
     Ok(())
 }
 
-fn private_spill_dir(session_dir: &Path) -> io::Result<PathBuf> {
-    let dir = session_dir.join("tool_spill");
+fn private_spill_dir(turn_dir: &Path) -> io::Result<PathBuf> {
+    let dir = turn_dir.join("tool_spill");
     fs::create_dir_all(&dir)?;
+    if fs::symlink_metadata(&dir)?.is_symlink() {
+        return Err(io::Error::other(format!(
+            "{} is a link to another folder",
+            dir.display()
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -117,7 +124,7 @@ pub fn handle_session_start_compact(session_dir: &Path, repo: Option<&Path>) -> 
 
 /// The `PostToolUse` answer: `{}` (the output stays as it is) unless it is a `Bash` result of the known shape whose
 /// stdout and stderr together pass `max_bytes`.
-pub fn handle_post_tool_fold(payload: &Value, session_dir: &Path, max_bytes: usize) -> io::Result<Value> {
+pub fn handle_post_tool_fold(payload: &Value, turn_dir: &Path, max_bytes: usize) -> io::Result<Value> {
     let response = &payload["tool_response"];
     let (Some(out), Some(err)) = (response["stdout"].as_str(), response["stderr"].as_str()) else {
         return Ok(json!({}));
@@ -134,11 +141,19 @@ pub fn handle_post_tool_fold(payload: &Value, session_dir: &Path, max_bytes: usi
     // stderr has at least half the limit, and what stdout leaves of it
     let err_budget = err.len().min((max_bytes / 2).max(max_bytes.saturating_sub(out.len())));
     let mut folded = response.clone();
+    let mut shorter = false;
     for (key, text, budget) in [("stdout", out, max_bytes - err_budget), ("stderr", err, err_budget)] {
         if text.len() > budget {
-            let path = archive_tool_output(session_dir, text)?;
-            folded[key] = fold_head_tail(text, budget, &path).into();
+            let path = archive_tool_output(turn_dir, text)?;
+            let part = fold_head_tail(text, budget, &path);
+            // the line that names the file can be longer than what it stands for
+            if part.len() < text.len() {
+                (folded[key], shorter) = (part.into(), true);
+            }
         }
+    }
+    if !shorter {
+        return Ok(json!({}));
     }
     Ok(json!({
         "hookSpecificOutput": {
@@ -148,8 +163,8 @@ pub fn handle_post_tool_fold(payload: &Value, session_dir: &Path, max_bytes: usi
     }))
 }
 
-fn archive_tool_output(session_dir: &Path, content: &str) -> io::Result<PathBuf> {
-    let spill_dir = private_spill_dir(session_dir)?;
+fn archive_tool_output(turn_dir: &Path, content: &str) -> io::Result<PathBuf> {
+    let spill_dir = private_spill_dir(turn_dir)?;
     let digest: String = Sha256::digest(content.as_bytes())
         .iter()
         .take(8)
@@ -167,7 +182,11 @@ fn prune(spill_dir: &Path, keep: &Path) -> io::Result<()> {
     let mut saved = Vec::new();
     for entry in fs::read_dir(spill_dir)? {
         let path = entry?.path();
-        if path != keep && path.extension().is_some_and(|e| e == "txt") {
+        let ours = path.extension().is_some_and(|e| e == "txt")
+            && path
+                .file_stem()
+                .is_some_and(|n| n.len() == 16 && n.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit));
+        if ours && path != keep {
             // another hook may have removed it since it was listed
             if let Ok(at) = fs::metadata(&path).and_then(|m| m.modified()) {
                 saved.push((at, path));
@@ -240,27 +259,27 @@ fn take_utf8_suffix_on_line(text: &str, max_bytes: usize) -> &str {
 /// `ringo compaction-hook <session-start-compact|post-tool-fold> ...`.
 pub fn run_cli(args: &[String], mut stdin: impl Read, mut stdout: impl Write) -> Result<(), String> {
     let (mode, rest) = args.split_first().ok_or(USAGE)?;
-    let (mut session_dir, mut repo, mut max_bytes) = (None, None, None);
+    let (mut dir, mut repo, mut max_bytes) = (None, None, None);
     let mut rest = rest.iter();
     while let Some(flag) = rest.next() {
         let value = rest.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
-            "--session-dir" => session_dir = Some(PathBuf::from(value)),
+            "--dir" => dir = Some(PathBuf::from(value)),
             "--repo" => repo = Some(PathBuf::from(value)),
             "--max-bytes" => max_bytes = fold_bytes(Some(value)).map_err(|e| format!("--max-bytes: {e}"))?,
             other => return Err(format!("unknown flag: {other}")),
         }
     }
-    let session_dir = session_dir.ok_or("missing --session-dir")?;
+    let dir = dir.ok_or("missing --dir")?;
 
     let response = match mode.as_str() {
-        "session-start-compact" => handle_session_start_compact(&session_dir, repo.as_deref()),
+        "session-start-compact" => handle_session_start_compact(&dir, repo.as_deref()),
         "post-tool-fold" => {
             let limit = max_bytes.ok_or("post-tool-fold needs --max-bytes")?;
             let mut raw = String::new();
             stdin.read_to_string(&mut raw).map_err(|e| format!("read stdin: {e}"))?;
             let payload = serde_json::from_str(&raw).map_err(|e| format!("parse hook JSON: {e}"))?;
-            handle_post_tool_fold(&payload, &session_dir, limit).map_err(|e| format!("post-tool-fold failed: {e}"))?
+            handle_post_tool_fold(&payload, &dir, limit).map_err(|e| format!("post-tool-fold failed: {e}"))?
         }
         _ => return Err(USAGE.into()),
     };
@@ -367,6 +386,29 @@ mod tests {
     }
 
     #[test]
+    fn output_is_never_replaced_by_something_longer() {
+        let dir = temp_dir("short");
+        let short = handle_post_tool_fold(&bash("eleven char", ""), &dir, 10).unwrap();
+        assert_eq!(short, json!({}));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_folder_is_refused_and_its_target_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("link");
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("tool_spill")).unwrap();
+        assert!(archive_tool_output(&dir, "output").is_err());
+        assert_eq!(fs::metadata(&elsewhere).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn output_of_another_shape_is_left_as_it_is() {
         let dir = temp_dir("shape");
         let big = lines(100);
@@ -391,10 +433,13 @@ mod tests {
     #[test]
     fn only_the_newest_saved_outputs_are_kept() {
         let dir = temp_dir("prune");
+        let other = private_spill_dir(&dir).unwrap().join("notes.txt");
+        fs::write(&other, "not Ringo's").unwrap();
         for i in 0..SPILL_FILES + 3 {
             archive_tool_output(&dir, &format!("output {i}")).unwrap();
         }
-        assert_eq!(fs::read_dir(dir.join("tool_spill")).unwrap().count(), SPILL_FILES);
+        assert_eq!(fs::read_dir(dir.join("tool_spill")).unwrap().count(), SPILL_FILES + 1);
+        assert!(other.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -404,9 +449,9 @@ mod tests {
         let asker = Path::new("/opt/my tools/ringo");
         let before = json!({"permissions": {"ask": []}});
         let mut settings = before.clone();
-        add_claude_hooks(&mut settings, asker, &dir, &dir, false, None).unwrap();
+        add_claude_hooks(&mut settings, asker, &dir, &dir.join("turn"), &dir, false, None).unwrap();
         assert_eq!(settings, before);
-        add_claude_hooks(&mut settings, asker, &dir, &dir, true, Some(16_000)).unwrap();
+        add_claude_hooks(&mut settings, asker, &dir, &dir.join("turn"), &dir, true, Some(16_000)).unwrap();
         let fold = &settings["hooks"]["PostToolUse"][0];
         assert_eq!(fold["matcher"], "Bash");
         assert_eq!(fold["hooks"][0]["command"], json!(asker));
@@ -415,8 +460,8 @@ mod tests {
             json!([
                 "compaction-hook",
                 "post-tool-fold",
-                "--session-dir",
-                dir,
+                "--dir",
+                dir.join("turn"),
                 "--max-bytes",
                 "16000"
             ])
@@ -424,7 +469,7 @@ mod tests {
         assert_eq!(settings["hooks"]["SessionStart"][0]["matcher"], "compact");
         assert_eq!(
             settings["permissions"]["additionalDirectories"],
-            json!([dir.join("tool_spill")])
+            json!([dir.join("turn").join("tool_spill")])
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -439,13 +484,13 @@ mod tests {
         let at = dir.to_str().unwrap();
         for bad in ["0", "16k", ""] {
             assert!(
-                run(&["post-tool-fold", "--session-dir", at, "--max-bytes", bad]).is_err(),
+                run(&["post-tool-fold", "--dir", at, "--max-bytes", bad]).is_err(),
                 "{bad}"
             );
         }
-        assert!(run(&["post-tool-fold", "--session-dir", at]).is_err());
-        assert!(run(&["post-tool-fold", "--session-dir"]).is_err());
-        assert!(run(&["post-tool-fold", "--session-dir", at, "--max-bytes", "10"]).is_ok());
+        assert!(run(&["post-tool-fold", "--dir", at]).is_err());
+        assert!(run(&["post-tool-fold", "--dir"]).is_err());
+        assert!(run(&["post-tool-fold", "--dir", at, "--max-bytes", "10"]).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }

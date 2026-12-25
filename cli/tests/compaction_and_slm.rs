@@ -127,7 +127,7 @@ fn only_a_claude_turn_that_runs_hooks_is_given_them() {
     turn(&mut s, "claude", false, "fix the retry loop");
     assert!(argv().contains("--safe-mode") && settings(&argv())["hooks"].is_null());
 
-    turn(&mut s, "claude", false, "what is in my Jira sprint?");
+    let id = turn(&mut s, "claude", false, "what is in my Jira sprint?");
     let with = settings(&argv());
     assert!(!argv().contains("--safe-mode"), "{}", argv());
     assert_eq!(with["hooks"]["SessionStart"][0]["matcher"], "compact");
@@ -136,7 +136,7 @@ fn only_a_claude_turn_that_runs_hooks_is_given_them() {
         with["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
         serde_json::json!(s.asker)
     );
-    let spill = s.dir.join("tool_spill");
+    let spill = s.job(id).unwrap().dir.join("tool_spill");
     assert_eq!(with["permissions"]["additionalDirectories"], serde_json::json!([spill]));
     assert_eq!(fs::metadata(&spill).unwrap().permissions().mode() & 0o777, 0o700);
 
@@ -156,7 +156,7 @@ fn the_hook_program_folds_and_fails_without_blocking() {
     fs::create_dir_all(&dir).unwrap();
     let run = |limit: &str, input: &str| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ringo"))
-            .args(["compaction-hook", "post-tool-fold", "--session-dir"])
+            .args(["compaction-hook", "post-tool-fold", "--dir"])
             .arg(&dir)
             .args(["--max-bytes", limit])
             .env("RINGO_CHILD", "1")

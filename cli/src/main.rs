@@ -207,7 +207,7 @@ fn main() -> ExitCode {
             let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
             ExitCode::from(ringo_cli::rt::wait::main(&rest) as u8)
         }
-        // `ringo compaction-hook <mode> --session-dir DIR`: a Claude Code hook; Claude Code runs it, not a person
+        // `ringo compaction-hook <mode> --dir DIR`: a Claude Code hook; Claude Code runs it, not a person
         Some("compaction-hook") => {
             let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
             match ringo_cli::compaction_hooks::run_cli(&rest, std::io::stdin().lock(), std::io::stdout().lock()) {

@@ -5342,9 +5342,11 @@ impl Session {
             && job.lane.is_none()
             && job.title_full.trim() != "/compact"
             && id >= self.start
-            && !job.reply().trim().is_empty()
+            && job.helper.is_none()
             && let Some(extractor) = &self.extractor
-            && let Err(why) = extractor.submit(id as u32, job.reply().to_string())
+            && let reply = job.reply()
+            && !reply.trim().is_empty()
+            && let Err(why) = extractor.submit(id as u32, reply)
         {
             self.record_diagnostic("slm-delta", why);
         }

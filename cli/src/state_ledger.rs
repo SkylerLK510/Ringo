@@ -172,7 +172,8 @@ impl StateLedger {
         let path = session_dir.join("state_ledger.jsonl");
         let receipts_path = session_dir.join("compaction_receipts.jsonl");
         let mut ledger = Self::empty(path, receipts_path);
-        ledger.reload_from_disk();
+        // a file that cannot be read shows nothing here, and stops a write (`lock_for_write`)
+        let _ = ledger.reload_from_disk();
         ledger
     }
 
@@ -198,7 +199,7 @@ impl StateLedger {
         }
     }
 
-    fn reload_from_disk(&mut self) {
+    fn reload_from_disk(&mut self) -> io::Result<()> {
         self.constraints.clear();
         self.refuted.clear();
         self.files.clear();
@@ -208,8 +209,9 @@ impl StateLedger {
         self.agent_statements.clear();
         self.next_turn = 0;
         // Read bytes: a torn multibyte character in the last record must not hide the valid prefix.
-        let Ok(bytes) = fs::read(&self.path) else {
-            return;
+        let bytes = match fs::read(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            read => read?,
         };
         for line in bytes.split(|b| *b == b'\n') {
             if line.is_empty() {
@@ -225,6 +227,7 @@ impl StateLedger {
                 self.apply_event(ev);
             }
         }
+        Ok(())
     }
 
     pub fn event_count_on_disk(&self) -> usize {
@@ -391,7 +394,8 @@ impl StateLedger {
     }
 
     /// Takes the writer lock and reads what is on disk now. An event built while it is held counts its id from every
-    /// writer's entries, so two writers cannot give the same id and lose one.
+    /// writer's entries, so two writers cannot give the same id and lose one. A ledger that cannot be read is not taken
+    /// for an empty one: its ids would be given again.
     fn lock_for_write(&mut self) -> io::Result<crate::blackboard_lock::LockGuard> {
         let dir = self
             .path
@@ -399,20 +403,22 @@ impl StateLedger {
             .ok_or_else(|| io::Error::other("missing ledger directory"))?;
         fs::create_dir_all(dir)?;
         let guard = crate::blackboard_lock::acquire_blackboard_lock(dir)?;
-        self.reload_from_disk();
+        self.reload_from_disk()?;
         Ok(guard)
     }
 
-    /// Records one quote of an agent's reply, once.
-    pub fn record_agent_statement(&mut self, turn: u32, quote: &str) -> io::Result<()> {
+    /// Records quotes of one reply, each once.
+    pub fn record_agent_statements(&mut self, turn: u32, quotes: &[&str]) -> io::Result<()> {
         let _guard = self.lock_for_write()?;
-        if self.agent_statements.iter().any(|(old, _)| old == quote) {
-            return Ok(());
+        for quote in quotes {
+            if !self.agent_statements.iter().any(|(old, _)| old == quote) {
+                self.append_under_lock(LedgerEvent::AddAgentStatement {
+                    quote: quote.to_string(),
+                    turn,
+                })?;
+            }
         }
-        self.append_under_lock(LedgerEvent::AddAgentStatement {
-            quote: quote.to_string(),
-            turn,
-        })
+        Ok(())
     }
 
     /// Reloads under `blackboard.lock`, then appends one event so concurrent writers cannot lose a line.
@@ -421,7 +427,7 @@ impl StateLedger {
         if self.path.parent() != Some(dir) {
             return Err(io::Error::other("wrong ledger directory"));
         }
-        self.reload_from_disk();
+        self.reload_from_disk()?;
         self.append_under_lock(ev)
     }
 
@@ -1241,6 +1247,17 @@ mod tests {
     }
 
     #[test]
+    fn a_ledger_that_cannot_be_read_is_not_written_as_if_it_were_empty() {
+        let dir = std::env::temp_dir().join(format!("ringo-ledger-unread-{}", crate::task::request_id()));
+        let file = dir.join("state_ledger.jsonl");
+        fs::create_dir_all(&file).unwrap(); // a folder in its place: reading it fails, and it is there
+        let mut ledger = StateLedger::load(&dir);
+        assert!(ledger.record_user_turn(1, "Never edit a.rs.").is_err());
+        assert!(ledger.active_constraints().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn writers_that_loaded_before_each_other_wrote_give_new_ids_and_lose_nothing() {
         let dir = std::env::temp_dir().join(format!("ringo-ledger-writers-{}", crate::task::request_id()));
         fs::create_dir_all(&dir).unwrap();
@@ -1255,7 +1272,7 @@ mod tests {
                         ledger
                             .record_refuted(1, &format!("approach {n}-{i}"), "turn:1")
                             .unwrap();
-                        ledger.record_agent_statement(1, &format!("said {n}-{i}")).unwrap();
+                        ledger.record_agent_statements(1, &[&format!("said {n}-{i}")]).unwrap();
                     }
                 });
             }

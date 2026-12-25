@@ -3065,7 +3065,8 @@ pub fn http_post_json(endpoint: &LocalEndpoint, body: &Value) -> Result<Value, S
     post_json(endpoint, body, None)
 }
 
-/// `http_post_json` with the whole call, connecting to last byte, ended after `limit`.
+/// `http_post_json` with the whole call, connecting to last byte, ended after `limit`. Looking up a host's name comes on
+/// top: the system sets its own limit for that.
 pub(crate) fn http_post_json_within(endpoint: &LocalEndpoint, body: &Value, limit: Duration) -> Result<Value, String> {
     post_json(endpoint, body, Some(Instant::now() + limit))
 }
@@ -3100,9 +3101,13 @@ fn connect(host_port: &str, deadline: Option<Instant>) -> io::Result<TcpStream> 
     };
     let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
     for address in std::net::ToSocketAddrs::to_socket_addrs(host_port)? {
-        let left = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1));
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "no answer within the time limit",
+            ));
+        }
         match TcpStream::connect_timeout(&address, left) {
             Ok(stream) => return Ok(stream),
             Err(e) => last = e,
@@ -3117,7 +3122,11 @@ fn post_json(endpoint: &LocalEndpoint, body: &Value, deadline: Option<Instant>) 
     let mut stream = connect(&endpoint.host_port, deadline)
         .map_err(|e| format!("could not connect to local model server at {}: {e}", endpoint.host_port))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let write_limit = deadline.map_or(Duration::from_secs(30), |d| {
+        d.saturating_duration_since(Instant::now())
+            .clamp(Duration::from_millis(1), Duration::from_secs(30))
+    });
+    let _ = stream.set_write_timeout(Some(write_limit));
 
     let req = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",

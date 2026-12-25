@@ -14,6 +14,8 @@ use std::time::Duration;
 const REPLY_BYTES: usize = 12_000;
 const MIN_QUOTE_NON_WS_CHARS: usize = 8;
 const MAX_QUOTE_BYTES: usize = 300;
+/// How many quotes of one reply are kept.
+const QUOTES: usize = 20;
 /// Replies that may wait for the one worker; one past them is skipped.
 const WAITING: usize = 4;
 const DEADLINE: Duration = Duration::from_secs(60);
@@ -70,8 +72,13 @@ impl Extractor {
         Ok(Self { replies, failures })
     }
 
-    /// Queues a reply without waiting.
-    pub fn submit(&self, turn: u32, reply: String) -> Result<(), String> {
+    /// Queues a reply, as much of it as the model is sent, without waiting.
+    pub fn submit(&self, turn: u32, mut reply: String) -> Result<(), String> {
+        let mut end = reply.len().min(REPLY_BYTES);
+        while !reply.is_char_boundary(end) {
+            end -= 1;
+        }
+        reply.truncate(end);
         self.replies
             .try_send((turn, reply))
             .map_err(|_| format!("turn #{turn}: skipped, the local model is still busy with earlier replies"))
@@ -134,36 +141,35 @@ fn extract(
     turn: u32,
     reply: &str,
 ) -> Result<(), String> {
-    let mut end = reply.len().min(REPLY_BYTES);
-    while !reply.is_char_boundary(end) {
-        end -= 1;
-    }
-    let sent = &reply[..end];
-    let response = http_post_json_within(endpoint, &request(model, sent), deadline)?;
-    record(session_dir, turn, sent, &parse_quotes(&response)?)
+    let response = http_post_json_within(endpoint, &request(model, reply), deadline)?;
+    record(session_dir, turn, reply, &parse_quotes(&response)?)
 }
 
 /// Keeps each quote that is one line of the reply, exactly; says how many were not.
 fn record(session_dir: &Path, turn: u32, reply: &str, quotes: &[String]) -> Result<(), String> {
-    let mut ledger = StateLedger::load(session_dir);
+    let mut kept: Vec<&str> = Vec::new();
     let mut dropped = 0;
     for quote in quotes.iter().map(|q| q.trim()) {
         if quote.chars().filter(|c| !c.is_whitespace()).count() < MIN_QUOTE_NON_WS_CHARS
             || quote.len() > MAX_QUOTE_BYTES
             || quote.contains('\n')
             || !reply.contains(quote)
+            || kept.len() == QUOTES
         {
             dropped += 1;
-            continue;
+        } else if !kept.contains(&quote) {
+            kept.push(quote);
         }
-        ledger
-            .record_agent_statement(turn, quote)
+    }
+    if !kept.is_empty() {
+        StateLedger::load(session_dir)
+            .record_agent_statements(turn, &kept)
             .map_err(|e| format!("cannot write the state ledger: {e}"))?;
     }
     match dropped {
         0 => Ok(()),
         n => Err(format!(
-            "{n} quote(s) dropped: too short, too long or not in the reply word for word"
+            "{n} quote(s) dropped: too short, too long, not in the reply word for word, or past the first {QUOTES}"
         )),
     }
 }
@@ -214,6 +220,17 @@ mod tests {
             brief.contains("<agent_statements note=\"said by the agent, not checked\">"),
             "{brief}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_reply_adds_a_bounded_number_of_quotes() {
+        let dir = temp_dir("many");
+        let reply: String = (0..50).map(|i| format!("Decision number {i:02}.\n")).collect();
+        let quotes: Vec<String> = reply.lines().chain(reply.lines()).map(String::from).collect();
+        let why = record(&dir, 1, &reply, &quotes).unwrap_err();
+        assert!(why.starts_with("80 quote(s) dropped"), "{why}");
+        assert_eq!(StateLedger::load(&dir).agent_statements().len(), QUOTES);
         let _ = fs::remove_dir_all(&dir);
     }
 
