@@ -12343,7 +12343,11 @@ sleep 10 & wait $!"#;
         assert_eq!(last["first_call_idle_s"], 97);
 
         // Verify warm cache-bust guardrail recorded diagnostic and dev log.
-        assert!(s.diagnostics.iter().any(|d| d.source == "cache-bust" && d.detail.contains("5.7%")));
+        assert!(
+            s.diagnostics
+                .iter()
+                .any(|d| d.source == "cache-bust" && d.detail.contains("5.7%"))
+        );
         assert!(s.jobs[id - 1].log.iter().any(|l| l.contains("dev cache-bust:")));
 
         // A healthy warm hit must NOT trigger another cache-bust diagnostic.
@@ -12370,8 +12374,10 @@ sleep 10 & wait $!"#;
         assert_eq!(format_cache_remaining(900), "15m left");
         assert_eq!(format_cache_remaining(45), "<1m left");
 
-        s.last_turn_wall
-            .insert(agent, SystemTime::now() - Duration::from_secs(context_policy::CODEX_TTL_S + 120));
+        s.last_turn_wall.insert(
+            agent,
+            SystemTime::now() - Duration::from_secs(context_policy::CODEX_TTL_S + 120),
+        );
         let cold = s.cache_warmth(agent).unwrap();
         assert!(!cold.warm);
         assert_eq!(cold.remaining_s, 0);
