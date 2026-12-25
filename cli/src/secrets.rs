@@ -175,6 +175,8 @@ pub fn resolve_ref_with(
         }
     };
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // A session of its own: a stop reaches everything it started, and the shell's terminal is not its to read.
+    crate::workbench::os::command(&mut cmd);
     let (mut child, group) = crate::workbench::os::spawn(&mut cmd).map_err(|e| match (secret_ref, e.kind()) {
         (SecretRef::OnePassword(_), std::io::ErrorKind::NotFound) => "1Password CLI (`op`) is not installed".into(),
         (SecretRef::Keychain { .. }, std::io::ErrorKind::NotFound) => "macOS `security` tool is not available".into(),
@@ -244,8 +246,11 @@ pub fn resolve_ref_with(
         thread::sleep(nap);
         nap = (nap * 2).min(Duration::from_millis(40));
     };
-    let _ = out_reader.join();
-    let _ = err_reader.join();
+    // What the tool left running (1Password keeps a helper) may hold the pipes open, so this waits only a moment.
+    let ended = Instant::now();
+    while !(out_reader.is_finished() && err_reader.is_finished()) && ended.elapsed() < Duration::from_secs(1) {
+        thread::sleep(Duration::from_millis(5));
+    }
     let mut stdout = std::mem::take(&mut *out_buf.lock().unwrap_or_else(|e| e.into_inner()));
     let stderr_bytes = std::mem::take(&mut *err_buf.lock().unwrap_or_else(|e| e.into_inner()));
     if !status.success() {
@@ -299,39 +304,36 @@ pub fn delivery_for(command: &str, name: &str) -> Delivery {
     if references_env_var(command, name) {
         return Delivery::Env;
     }
-    let normalized = crate::permissions::without_command_paths(command);
-    for segment in split_segments(&normalized) {
-        let words: Vec<&str> = segment.split_whitespace().collect();
-        let Some((program, args)) = strip_env_prefix(&words) else {
-            continue;
-        };
-        if args.iter().any(|w| {
-            let w = trim_quotes(w);
-            matches!(w, "--stdin" | "--password-stdin" | "--with-token")
-        }) {
+    for words in segments(command) {
+        if words
+            .iter()
+            .any(|w| matches!(*w, "--stdin" | "--password-stdin" | "--with-token"))
+            || sudo_reads_stdin(&words)
+        {
             return Delivery::Stdin;
-        }
-        if program == "sudo" {
-            let mut iter = args.iter();
-            while let Some(w) = iter.next() {
-                let w = trim_quotes(w);
-                if w == "--" {
-                    break;
-                }
-                if !w.starts_with('-') {
-                    break;
-                }
-                if matches!(w, "-u" | "-g" | "-p" | "-h" | "-C" | "-D" | "-r" | "-t" | "-U") {
-                    iter.next();
-                    continue;
-                }
-                if w == "--stdin" || (!w.starts_with("--") && w[1..].contains('S')) {
-                    return Delivery::Stdin;
-                }
-            }
         }
     }
     Delivery::Env
+}
+
+/// Whether these words start `sudo` with `-S`, whatever it then runs (`sudo -S sh -c ...` too).
+fn sudo_reads_stdin(words: &[&str]) -> bool {
+    let Some(at) = words.iter().position(|w| file_name(w) == "sudo") else {
+        return false;
+    };
+    let mut options = words[at + 1..].iter();
+    while let Some(w) = options.next() {
+        if !w.starts_with('-') || *w == "--" {
+            return false;
+        }
+        if *w == "--stdin" || (!w.starts_with("--") && w.contains('S')) {
+            return true;
+        }
+        if matches!(*w, "-u" | "-g" | "-p" | "-h" | "-C" | "-D" | "-r" | "-t" | "-U") {
+            options.next();
+        }
+    }
+    false
 }
 
 fn references_env_var(command: &str, name: &str) -> bool {
@@ -352,158 +354,75 @@ fn references_env_var(command: &str, name: &str) -> bool {
     false
 }
 
-/// Refuse commands that would sign in to a provider (including through wrappers like `sudo`, `sh -c`, `npx`, `timeout`,
-/// `nohup`, or `nice`). Ringo never holds a provider login; use `/setup`.
+/// Programs that talk to a model provider on a login or a key of their own, beside the agents set up in Ringo.
+const PROVIDER_PROGRAMS: &[&str] = &[
+    "claude",
+    "claude-code",
+    "codex",
+    "agy",
+    "grok",
+    "opencode",
+    "openai",
+    "gemini",
+    "gemini-cli",
+    "anthropic",
+    "cursor-agent",
+];
+
+/// Whether these words name such a program, and what follows its name.
+fn provider_args<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let agents: Vec<String> = crate::Agent::all()
+        .into_iter()
+        .map(|a| file_name(&a.spec().program).to_string())
+        .collect();
+    let at = words.iter().position(|w| {
+        // `@openai/codex@latest`, as `npx` takes it, is codex
+        let name = file_name(w);
+        let name = name.split_once('@').map_or(name, |(program, _)| program);
+        PROVIDER_PROGRAMS.contains(&name) || agents.iter().any(|a| a == name)
+    })?;
+    Some(&words[at + 1..])
+}
+
+/// Whether a command would sign in to a provider, however it is started (`sudo`, `sh -c`, `npx`, `timeout`, a path) and
+/// wherever its options stand. Ringo never holds a provider login; use `/setup`.
 pub fn is_provider_login(command: &str) -> bool {
-    is_provider_login_depth(command, 0)
+    segments(command).iter().any(|words| {
+        provider_args(words).is_some_and(|args| {
+            args.iter()
+                .any(|w| matches!(*w, "auth" | "login" | "signin" | "sign-in" | "setup-token"))
+        })
+    })
 }
 
-fn is_provider_login_depth(command: &str, depth: usize) -> bool {
-    if depth > 4 {
-        return false;
+/// Why this secret may not be given to this command, whatever the owner enters: a provider's login, or an API key for a
+/// model program, which would bill the key in place of the owner's plan.
+pub fn refusal(name: &str, command: &str) -> Option<&'static str> {
+    if is_provider_login(command) {
+        return Some("refused: Ringo never handles provider logins with --secret; use /setup instead");
     }
-    let normalized = crate::permissions::without_command_paths(command);
-    for segment in split_segments(&normalized) {
-        let words: Vec<&str> = segment.split_whitespace().collect();
-        let Some((program, args)) = strip_env_prefix(&words) else {
-            continue;
-        };
-        if matches!(program, "sh" | "bash" | "zsh" | "dash")
-            && let Some(pos) = args.iter().position(|w| trim_quotes(w) == "-c")
-            && pos + 1 < args.len()
-        {
-            let rest = args[pos + 1..].join(" ");
-            let inner = trim_quotes(&rest);
-            if is_provider_login_depth(inner, depth + 1) {
-                return true;
-            }
-        }
-        let sub = args
-            .iter()
-            .map(|w| trim_quotes(w))
-            .find(|w| !w.starts_with('-'))
-            .unwrap_or("");
-        let denied = match program {
-            "claude" => matches!(sub, "auth" | "login" | "setup-token"),
-            "codex" | "agy" | "grok" | "opencode" | "openai" | "gemini" => matches!(sub, "auth" | "login"),
-            "anthropic" => matches!(sub, "auth" | "login"),
-            _ => false,
-        };
-        if denied {
-            return true;
-        }
-    }
-    false
-}
-
-fn trim_quotes(w: &str) -> &str {
-    w.trim_matches(|c| c == '"' || c == '\'')
-}
-
-fn split_segments(command: &str) -> impl Iterator<Item = &str> {
-    command.split(|c: char| c == '\n' || ";&|()`$".contains(c))
-}
-
-/// Skip leading `VAR=val` assignments and common wrappers (`env`, `sudo`, `nohup`, `nice`, `timeout`, `npx`, etc.)
-/// to find the executable name and args.
-fn strip_env_prefix<'a>(words: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
-    let mut i = 0;
-    while i < words.len() {
-        let w = trim_quotes(words[i]);
-        if w == "env" {
-            i += 1;
-            while i < words.len() {
-                let next = trim_quotes(words[i]);
-                if next == "-u" {
-                    i += 2;
-                    continue;
-                }
-                if next.starts_with('-') || next.contains('=') {
-                    i += 1;
-                    continue;
-                }
-                break;
-            }
-            continue;
-        }
-        if matches!(
-            w,
-            "command" | "exec" | "nohup" | "nice" | "npx" | "bunx" | "pnpx" | "uvx"
-        ) {
-            i += 1;
-            while i < words.len() {
-                let next = trim_quotes(words[i]);
-                if next == "-n" && w == "nice" {
-                    i += 2;
-                    continue;
-                }
-                if next.starts_with('-') {
-                    i += 1;
-                    continue;
-                }
-                break;
-            }
-            continue;
-        }
-        if w == "timeout" {
-            i += 1;
-            while i < words.len() && trim_quotes(words[i]).starts_with('-') {
-                let next = trim_quotes(words[i]);
-                i += if matches!(next, "-s" | "-k") { 2 } else { 1 };
-            }
-            if i < words.len() {
-                i += 1;
-            }
-            continue;
-        }
-        if w == "sudo" {
-            let mut j = i + 1;
-            while j < words.len() {
-                let next = trim_quotes(words[j]);
-                if next == "--" {
-                    j += 1;
-                    break;
-                }
-                if matches!(next, "-u" | "-g" | "-p" | "-h" | "-C" | "-D" | "-r" | "-t" | "-U") {
-                    j += 2;
-                    continue;
-                }
-                if next.starts_with('-') {
-                    j += 1;
-                    continue;
-                }
-                break;
-            }
-            if j < words.len()
-                && matches!(
-                    trim_quotes(words[j]),
-                    "claude"
-                        | "codex"
-                        | "agy"
-                        | "grok"
-                        | "opencode"
-                        | "openai"
-                        | "gemini"
-                        | "anthropic"
-                        | "sh"
-                        | "bash"
-                        | "zsh"
-                )
-            {
-                i = j;
-                continue;
-            }
-            return Some((w, &words[i + 1..]));
-        }
-        if let Some((k, _)) = w.split_once('=')
-            && valid_secret_name(k)
-        {
-            i += 1;
-            continue;
-        }
-        return Some((w, &words[i + 1..]));
+    if crate::withheld(name) && segments(command).iter().any(|words| provider_args(words).is_some()) {
+        return Some("refused: this would give a model provider's program an API key to bill");
     }
     None
+}
+
+/// The commands in a line, each as its words without their quotes.
+fn segments(command: &str) -> Vec<Vec<&str>> {
+    command
+        .split(|c: char| "\n;&|()`".contains(c))
+        .map(|part| {
+            part.split_whitespace()
+                .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<&str>>()
+        })
+        .filter(|words| !words.is_empty())
+        .collect()
+}
+
+fn file_name(word: &str) -> &str {
+    word.rsplit(['/', '\\']).next().unwrap_or(word)
 }
 
 /// Streaming redactor that removes a secret in raw, base64, and URL-encoded forms, including across read boundaries.
@@ -559,6 +478,19 @@ impl Redactor {
         }
         zeroize_bytes(&mut with_nl);
         zeroize_bytes(&mut with_crlf);
+        // And as part of something longer that was encoded whole, as `curl -v -u me:$TOKEN` prints it: what comes
+        // before moves the value by 0, 1 or 2 bytes, and all but the characters it shares with others are its own.
+        for sample in [raw, trimmed] {
+            for shift in 0..3usize {
+                let mut moved = vec![0u8; shift];
+                moved.extend_from_slice(sample);
+                let own = [0, 2, 3][shift]..moved.len() * 8 / 6;
+                for encoded in [STANDARD_NO_PAD.encode(&moved), URL_SAFE_NO_PAD.encode(&moved)] {
+                    add(encoded.as_bytes().get(own.clone()).unwrap_or_default().to_vec());
+                }
+                zeroize_bytes(&mut moved);
+            }
+        }
 
         // URL-encoded forms: uppercase & lowercase percent encoding, and form-urlencoded (`+` for space).
         for sample in [raw, trimmed] {
@@ -603,13 +535,14 @@ impl Redactor {
         let len = self.buf.len();
         while i < len {
             let rest = &self.buf[i..];
+            // First whether more is to come: a short form can match the start of a longer one that is not all here yet.
+            if !eof && rest.len() < self.max_len && self.is_proper_prefix_of_any(rest) {
+                break;
+            }
             if let Some(needle_len) = self.match_prefix_needle(rest) {
                 out.extend_from_slice(REDACTED);
                 i += needle_len;
                 continue;
-            }
-            if !eof && rest.len() < self.max_len && self.is_proper_prefix_of_any(rest) {
-                break;
             }
             out.push(self.buf[i]);
             i += 1;
@@ -699,8 +632,8 @@ pub fn run_secret_command(
     if !valid_secret_name(name) {
         return Err(format!("invalid secret variable name `{name}`"));
     }
-    if is_provider_login(command) {
-        return Err("refused: Ringo never handles provider logins with --secret; use /setup instead".into());
+    if let Some(why) = refusal(name, command) {
+        return Err(why.into());
     }
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
@@ -921,10 +854,6 @@ impl SecretBroker {
         };
         let listener = UnixListener::bind(&socket).map_err(|e| format!("could not bind secret socket: {e}"))?;
         let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("could not configure secret socket: {e}"))?;
-
         let approved: Arc<Mutex<Option<ApprovedSecret>>> = Arc::new(Mutex::new(None));
         let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
@@ -933,17 +862,14 @@ impl SecretBroker {
         let stop = cancel.clone();
         let quit = done.clone();
         thread::spawn(move || {
-            while !quit.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        handle_broker_client(stream, &slot, &stop);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(15));
-                    }
-                    Err(_) => break,
+            // Waits without waking until the turn's tool calls, or `drop` does.
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                if quit.load(Ordering::SeqCst) {
+                    break;
                 }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                handle_broker_client(stream, &slot, &stop);
             }
             if let Ok(mut guard) = slot.lock() {
                 *guard = None;
@@ -983,6 +909,7 @@ impl Drop for SecretBroker {
     fn drop(&mut self) {
         self.done.store(true, Ordering::SeqCst);
         self.cancel();
+        let _ = std::os::unix::net::UnixStream::connect(&self.socket);
         let _ = std::fs::remove_file(&self.socket);
         if let Some(dir) = &self.temp_dir {
             let _ = std::fs::remove_dir_all(dir);
@@ -1011,7 +938,7 @@ fn handle_broker_client(
         }
     };
     let mut line = String::new();
-    if BufReader::new(&stream).read_line(&mut line).is_err() {
+    if BufReader::new((&stream).take(1 << 20)).read_line(&mut line).is_err() {
         return;
     }
     let Ok(req) = serde_json::from_str::<BrokerRequest>(&line) else {
@@ -1112,7 +1039,8 @@ mod tests {
         assert!(!is_provider_login(
             "curl -H 'Authorization: Bearer $TOK' https://example.com"
         ));
-        assert!(!is_provider_login("echo claude auth"));
+        // only names one, but what a line does with the words is not Ringo's to guess
+        assert!(is_provider_login("echo claude auth"));
     }
 
     #[test]
@@ -1132,6 +1060,124 @@ mod tests {
             Delivery::Env
         );
         assert_eq!(delivery_for("sudo ls", "PW"), Delivery::Env);
+    }
+
+    #[test]
+    fn sudo_gets_its_password_on_stdin_whatever_it_runs() {
+        for command in [
+            "sudo -S sh -c 'id; ls'",
+            "sudo -u root -S bash x.sh",
+            "FOO=1 /usr/bin/sudo -kS -p '' env ls",
+        ] {
+            assert_eq!(delivery_for(command, "PW"), Delivery::Stdin, "{command}");
+        }
+        for command in ["sudo ls -S", "sudo -u S ls", "ls -S"] {
+            assert_eq!(delivery_for(command, "PW"), Delivery::Env, "{command}");
+        }
+    }
+
+    #[test]
+    fn no_login_and_no_billed_key_for_a_model_program_however_it_is_started() {
+        for command in [
+            "claude --model opus auth login",
+            "codex -c a=b login",
+            "sudo npx -y @openai/codex@latest login --with-api-key",
+            "cd x && timeout 5 /opt/bin/claude setup-token",
+            "bash -lc \"claude auth login\"",
+            "npx @anthropic-ai/claude-code login",
+        ] {
+            assert!(is_provider_login(command), "{command}");
+        }
+        for command in [
+            "gh auth login --with-token",
+            "docker login --password-stdin",
+            "npm test",
+        ] {
+            assert!(refusal("TOKEN", command).is_none(), "{command}");
+        }
+        // the owner's own program may have the key; a model program would bill it
+        assert!(refusal("OPENAI_API_KEY", "npm test").is_none());
+        assert!(refusal("ANTHROPIC_API_KEY", "claude -p hi").is_some());
+        assert!(refusal("GITHUB_TOKEN", "claude -p hi").is_none());
+    }
+
+    #[test]
+    fn a_value_encoded_with_what_stands_around_it_is_hidden_too() {
+        for value in ["hunter2-token", "abcdef", "pässwört/+?=="] {
+            let secret = SecretValue::new(value).unwrap();
+            for before in ["", "a", "me", "me:", "user:", "longer-name:"] {
+                for after in ["", "x", "\n", " tail"] {
+                    let whole = format!("{before}{value}{after}");
+                    for shown in [STANDARD.encode(&whole), URL_SAFE.encode(&whole)] {
+                        let mut redactor = Redactor::new(&secret);
+                        let mut out = Vec::new();
+                        // a byte at a time: every split there can be
+                        for byte in format!("Authorization: Basic {shown}\n").bytes() {
+                            out.extend(redactor.push(&[byte]));
+                        }
+                        out.extend(redactor.finish());
+                        let out = String::from_utf8(out).unwrap();
+                        assert!(out.contains("[redacted]"), "{before:?} {after:?}: {out}");
+                        // what is left at the edges says less than the value's first or last character and a half
+                        let left = out.replace("Authorization: Basic ", "").replace("[redacted]", "");
+                        assert!(left.trim().len() + 6 <= shown.len(), "{before:?} {after:?}: {out}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broker_waits_without_polling_and_ends_with_its_turn() {
+        use std::os::unix::net::UnixStream;
+        let dir = std::env::temp_dir().join(format!("ringo-sec-end-{}", crate::task::request_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let broker = SecretBroker::start(&dir).unwrap();
+        let (socket, slot) = (broker.socket().to_path_buf(), Arc::downgrade(&broker.approved));
+        let started = Instant::now();
+        drop(broker);
+        while slot.strong_count() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "its thread is still there");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(UnixStream::connect(&socket).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_lookup_takes_what_the_tool_started_with_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ringo-sec-op-{}", crate::task::request_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let op = dir.join("op");
+        std::fs::write(&op, "#!/bin/sh\nsleep 60 &\necho $! > \"$0.child\"\nwait\n").unwrap();
+        std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let reference = SecretRef::OnePassword("op://v/i/f".into());
+        let said = resolve_ref_with(
+            &reference,
+            &op,
+            Path::new("/nonexistent"),
+            &AtomicBool::new(false),
+            Duration::from_millis(700),
+        );
+        assert!(said.unwrap_err().contains("timed out"));
+        let child: i32 = std::fs::read_to_string(dir.join("op.child"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let waited = Instant::now();
+        // SAFETY: signal 0 only asks.
+        while unsafe { libc::kill(child, 0) } == 0 {
+            assert!(
+                waited.elapsed() < Duration::from_secs(5),
+                "the tool's child outlived it"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -3685,7 +3685,7 @@ mod tests {
         );
         let result = messages.last().unwrap()["content"].as_str().unwrap();
         assert!(
-            result.contains("== edited src/a.py +1 -1") && result.contains("2     return {}"),
+            result.contains("== edited src/a.py +1 -1") && result.contains("    return {}"),
             "{result}"
         );
         assert!(!cfg!(unix) || result.contains("exit 0"), "{result}");
@@ -3708,7 +3708,7 @@ mod tests {
         );
         let last = sent[2]["messages"].to_string();
         assert!(
-            last.contains("```do\\nshow src/a.py\\n```") && last.contains("4     return []"),
+            last.contains("```do\\nshow src/a.py\\n```") && last.contains("    return []"),
             "{last}"
         );
 

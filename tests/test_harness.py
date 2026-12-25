@@ -73,6 +73,19 @@ class CallTest(unittest.TestCase):
             custom = {**harness.backend('claude:claude -p'), 'argv': [*exe, '-p']}
             self.assertEqual(harness.call(custom, 's', 'm', 30)[0], 'ANTHROPIC_API_KEY ANTHROPIC_BASE_URL CLAUDE_CODE_USE_BEDROCK KEEP')
 
+    def test_a_plan_of_one_pass_does_not_pay_to_cache_what_nothing_reads_again(self):
+        exe = self.fake_claude('import json, os, sys\nsys.stdin.read()\nprint(json.dumps({"usage": {}, "result": '
+                               'os.environ.get("DISABLE_PROMPT_CACHING", "unset")}))\n')
+        claude = {'name': 'c', 'argv': exe, 'style': 'claude'}
+        one, two = ({'passes': [{'id': n} for n in names]} for names in (['review'], ['find', 'check']))
+        for plan, parent, seen in ((one, {}, '1'), (two, {}, 'unset'), (one, {'DISABLE_PROMPT_CACHING': '0'}, '0')):
+            with mock.patch.dict(os.environ, parent):
+                if not parent:
+                    os.environ.pop('DISABLE_PROMPT_CACHING', None)
+                self.assertEqual(harness.call(harness.for_plan(claude, plan), 'sys', 'msg', 10)[0], seen)
+        codex = harness.backend('codex-chatgpt')
+        self.assertIs(harness.for_plan(codex, one), codex)
+
     def test_claude_errors_and_non_json_raise(self):
         bad = self.fake_claude('import json\nprint(json.dumps({"is_error": True, "result": "limit reached"}))\n')
         with self.assertRaisesRegex(backends.JudgeError, 'limit reached'):

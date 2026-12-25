@@ -166,7 +166,7 @@ pub fn wants(args: &Value, root: &Path, state: Option<&Path>) -> Wants {
             // each thing it does
             Step::Agent(_) => {}
             Step::Undo => undos += 1,
-            Step::Wait { .. } | Step::Stop(_) | Step::Diff | Step::Bad(_) => {}
+            Step::Wait { .. } | Step::Stop(_) | Step::Diff | Step::More | Step::Bad(_) => {}
         }
     }
     for path in state.map_or(Vec::new(), |dir| super::state::undone(dir, undos)) {
@@ -242,6 +242,21 @@ impl Wants {
             }
         }
         out
+    }
+
+    /// Command rules for steps that explicitly asked to run outside Ringo's sandbox (`free: true`).
+    /// Empty when `self.rules()` is empty so a call that cannot be allowed for the session grants no partial rules.
+    pub fn free_command_rules(&self) -> Vec<String> {
+        if self.rules().is_empty() {
+            return Vec::new();
+        }
+        let commands: Vec<String> = self
+            .commands
+            .iter()
+            .filter(|c| c.free)
+            .map(|c| c.command.clone())
+            .collect();
+        rules(&commands)
     }
 }
 
@@ -502,5 +517,16 @@ mod tests {
         assert!(goes_ahead("cargo test --release", &given));
         assert!(!goes_ahead("cargo test --release && rm x", &given));
         assert!(!goes_ahead("rm x", &given));
+
+        let mixed = wants(&json!("run cargo test\nrun! docker ps"), Path::new("/work"), None);
+        assert_eq!(mixed.rules(), ["Bash(cargo test:*)", "Bash(docker ps)"]);
+        assert_eq!(mixed.free_command_rules(), ["Bash(docker ps)"]);
+
+        let sandboxed_only = wants(&json!("run cargo test"), Path::new("/work"), None);
+        assert_eq!(sandboxed_only.rules(), ["Bash(cargo test:*)"]);
+        assert!(sandboxed_only.free_command_rules().is_empty());
+
+        let wild = wants(&json!("run ls *\nrun! docker ps"), Path::new("/work"), None);
+        assert!(wild.rules().is_empty() && wild.free_command_rules().is_empty());
     }
 }

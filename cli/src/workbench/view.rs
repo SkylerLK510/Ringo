@@ -19,6 +19,8 @@ const LONG: usize = 90;
 const NEAR: usize = 14;
 /// An outline longer than this says less of each symbol instead.
 pub(super) const OUTLINE: usize = 10 << 10;
+/// A single bare file past this many bytes is outlined rather than dumped whole.
+pub(super) const WHOLE_CAP: usize = 36 << 10;
 
 /// Bytes of pictures in one reply: the Messages API takes 5 MB of base64 an image, and base64 is a third longer.
 const MOST_PICTURE: usize = 3_500_000;
@@ -345,7 +347,7 @@ impl Workbench {
             }
         }
         let left = room.saturating_sub(used.len());
-        let size = file.span(s.doc, s.end).len() + 5 * (s.end - s.doc);
+        let size = file.span(s.doc, s.end).len();
         let members: Vec<usize> = (0..file.symbols().len())
             .filter(|&i| file.symbols()[i].parent == Some(hit))
             .collect();
@@ -440,8 +442,8 @@ impl Workbench {
         }
         let head = format!("== {} {n} lines\n", file.path);
         // a lockfile or a data file has long lines that are cut, so its size does not count against it
-        let size: usize = (1..=n).map(|i| file.line(i).len().min(WIDE) + 5).sum();
-        if size + head.len() <= room || file.symbols().len() < 3 {
+        let size: usize = (1..=n).map(|i| file.line(i).len().min(WIDE) + 1).sum();
+        if size + head.len() <= room.min(WHOLE_CAP) || file.symbols().len() < 3 {
             return self.stretch(file, head, 1, n, room);
         }
         let all: Vec<usize> = (0..file.symbols().len())
@@ -485,8 +487,8 @@ impl Workbench {
         head + &self.listing(file, a, b, left)
     }
 
-    /// `N code` lines, an empty line bare. Records them as shown, so an edit may go by their numbers. What does not
-    /// fit is named.
+    /// Clean source lines without per-line numbers. Records them as shown, so line-based edits stay anchored. What
+    /// does not fit is named.
     pub(super) fn listing(&mut self, file: &File, a: usize, b: usize, room: usize) -> String {
         let mut page = Page::new(room.max(200));
         let mut last = a;
@@ -495,7 +497,7 @@ impl Workbench {
             let fits = if line.is_empty() {
                 page.line("")
             } else {
-                page.line(&format!("{n} {}", clip(line, WIDE)))
+                page.line(&clip(line, WIDE))
             };
             if !fits {
                 break;

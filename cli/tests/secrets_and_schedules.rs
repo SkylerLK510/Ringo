@@ -520,3 +520,175 @@ fn ringo_schedule_cli_refused_under_ringo_child_and_pipeline_child() {
         );
     }
 }
+
+/// A claude that notes each turn it is given with its arguments and its environment, leaves a file where it works, and
+/// asks for leave to run a command when its task says so.
+#[cfg(unix)]
+const CLAUDE: &str = r#"#!/bin/sh
+case "$*" in *no-session-persistence*) exit 0 ;; *--input-format*) ;; *) echo '2.1.318 (Claude Code)'; exit 0 ;; esac
+read -r task
+here=$(dirname "$0")
+echo "turn $*" >> "$here/turns"
+env > "$here/env"
+echo made > made.txt
+echo '{"type":"system","subtype":"init","session_id":"s-closed","apiKeySource":"none"}'
+case "$task" in *"ask me"*)
+  echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"deploy --now"}}}'
+  read -r answer; echo "$answer" > "$here/answer" ;;
+esac
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"input_tokens":100,"output_tokens":5}}'
+"#;
+
+#[cfg(unix)]
+#[test]
+fn with_ringo_closed_a_schedule_makes_exactly_its_calls_in_a_copy_and_says_no_for_the_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_dir("closed");
+    let (repo, state, home, bin) = (
+        root.join("repo"),
+        root.join("state"),
+        root.join("home"),
+        root.join("bin"),
+    );
+    for dir in [&repo, &state, &home, &bin] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let repo = repo.canonicalize().unwrap();
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"]);
+        String::from_utf8(cmd.args(args).output().unwrap().stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    fs::write(repo.join("a.txt"), "the owner's own edit\n").unwrap();
+    let claude = bin.join("claude");
+    fs::write(&claude, CLAUDE).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let now = schedules::now_unix();
+    let add = |text: &str, cadence: Cadence, max_runs: u32| {
+        let s = Schedule {
+            id: 0,
+            repo: repo.clone(),
+            agent: "claude".into(),
+            text: text.into(),
+            ends_at: cadence.is_repeating().then_some(now + 86_400),
+            cadence,
+            mode: ScheduleMode::Ask,
+            status: ScheduleStatus::Active,
+            created_at: now,
+            due_at: now - 1,
+            max_runs,
+            runs_started: 0,
+            runs_finished: 0,
+            skipped: 0,
+            consecutive_failures: 0,
+            tokens_used: None,
+            tokens_partial: false,
+            last_fired_at: None,
+            last_note: None,
+            running_pid: None,
+            last_late: false,
+            saved_path: None,
+            agent_paths: BTreeMap::from([("claude".to_string(), claude.clone())]),
+            closed_timeout_secs: 60,
+        };
+        add_schedule(&state, s).unwrap().id
+    };
+    let run = |web_access: bool| {
+        schedules::run_due_closed(&schedules::ClosedRun {
+            state_root: &state,
+            home: &home,
+            exe: Path::new("ringo"),
+            web_access,
+            paused_connectors: Vec::new(),
+            by_timer: false,
+        })
+        .unwrap()
+    };
+    let turns = || {
+        fs::read_to_string(bin.join("turns"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+
+    // two runs and no more, however often the timer fires
+    let id = add("tidy up", Cadence::EverySecs { secs: 3600 }, 2);
+    for fired in 1..=4 {
+        run(true);
+        assert_eq!(turns(), fired.min(2));
+        schedules::with_store_mut(&state, |store| {
+            for s in store.schedules.iter_mut() {
+                (s.due_at, s.last_fired_at) = (now - 1, None);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let store = load_store(&state).unwrap();
+    let done = store.schedules.iter().find(|s| s.id == id).unwrap();
+    assert_eq!((done.status, done.runs_finished), (ScheduleStatus::Done, 2), "{done:?}");
+    assert!(done.tokens_used.is_some_and(|n| n >= 210), "{done:?}");
+
+    // the owner's folder is as it was, their edit in it; the work is in a copy each
+    assert_eq!(git(&["status", "--porcelain"]), " M a.txt\n");
+    assert_eq!(
+        fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "the owner's own edit\n"
+    );
+    assert_eq!(store.closed_runs.len(), 2);
+    for closed in &store.closed_runs {
+        let copy = closed.worktree.as_ref().unwrap();
+        assert!(
+            copy.join("made.txt").is_file() && !copy.starts_with(&repo),
+            "{closed:?}"
+        );
+    }
+    // the agent has the few variables a timer run keeps, and is told that it is Ringo's
+    let env = fs::read_to_string(bin.join("env")).unwrap();
+    assert!(
+        env.contains("RINGO_CHILD=1") && !env.contains("CARGO_MANIFEST_DIR"),
+        "{env}"
+    );
+
+    // nobody is there: the answer is no, and the next shell can say what was asked; the web is off where the owner has it so
+    // only then is each web tool named, as one that is not to be used
+    let web = || {
+        let turns = fs::read_to_string(bin.join("turns")).unwrap();
+        turns.lines().last().unwrap().matches("WebFetch").count()
+    };
+    let with_web = web();
+    add("ask me", Cadence::Once, 1);
+    run(false);
+    assert_ne!(web(), with_web, "the owner's web setting changes nothing");
+    let answer = fs::read_to_string(bin.join("answer")).unwrap();
+    assert!(answer.contains(r#""behavior":"deny""#), "{answer}");
+    let store = load_store(&state).unwrap();
+    let asked = store.closed_runs.last().unwrap().needed_you.clone();
+    assert!(asked.is_some_and(|what| what.contains("deploy --now")));
+
+    // a later shell takes such a copy up as one of its own, down to what /commit starts from
+    let mut s = Session::with_state_home(&repo, &state, &home).unwrap();
+    let closed = &store.closed_runs[0];
+    let agent = ringo_cli::Agent::from_name("claude").unwrap();
+    let id = s
+        .register_closed_copy(
+            agent,
+            "closed",
+            closed.worktree.clone().unwrap(),
+            closed.base.clone().unwrap(),
+            closed.job_dir.clone().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        s.jobs[id - 1].head_then.as_deref(),
+        Some(git(&["rev-parse", "HEAD"]).trim())
+    );
+    let _ = fs::remove_dir_all(&root);
+}

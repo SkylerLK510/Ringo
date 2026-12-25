@@ -216,8 +216,8 @@ pub enum Note {
     Call,
     /// One model call's input side: what it read, cached or not; the fixed/carry/growth split.
     CallInput(u64),
-    /// First top-level Claude request. Absent counters stay unknown.
-    ClaudeOpeningCache {
+    /// The turn's first top-level request, as Claude and Codex report it. Absent counters stay unknown.
+    OpeningCache {
         read: Option<u64>,
         write: Option<u64>,
     },

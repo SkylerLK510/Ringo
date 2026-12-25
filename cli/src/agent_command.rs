@@ -41,7 +41,320 @@ fn waits(adapter: Adapter) -> bool {
     adapter == Adapter::Claude || cfg!(windows) && adapter == Adapter::Codex
 }
 
+/// What is said of the tool's reach in a turn that edits, beside the agent's own tools. The same in ask, auto and full
+/// mode: a tool's description is at the front of what the provider caches, so with another text a conversation would be
+/// paid for in full again after each change of the mode. What a mode holds back is said in the reply it held back.
+const REACH: &str = "What commands reach is the owner's choice: in a sandbox this folder, temporary ones and build \
+    caches, with full access the whole machine. One the owner approves may run without a sandbox. A reply says what \
+    was held back. Name files outside this folder by \
+    their full path.";
+
+/// Dual-objective (~71-token) capability & shell-efficiency hint appended when `RINGO_NATIVE_TOOLS=cli` is active on edit turns.
+const CLI_TOOLS_HINT: &str = "Batch independent reads/searches. \
+    Trace callers and entrypoints with rg -n; check wc -l and read sed -n 'A,Bp' on large files (expand if needed) over cat. \
+    Chain edit && quiet targeted fail-fast tests, then full suite and end-to-end check && git diff --stat. \
+    Keep final replies brief.";
+
+/// Read-only variant of `CLI_TOOLS_HINT` (used for Codex read-only turns; Claude read-only denies Bash).
+const CLI_TOOLS_READ_HINT: &str = "Batch independent reads/searches. \
+    Trace callers and entrypoints with rg -n; check wc -l and read sed -n 'A,Bp' on large files (expand if needed). \
+    Keep answers concise.";
+
+const ORIENT_MAX_SCAN_ENTRIES: usize = 200;
+const ORIENT_MAX_TOP_ENTRIES: usize = 25;
+const ORIENT_MAX_PEEK_ENTRIES: usize = 12;
+const ORIENT_MAX_BYTES: usize = 500;
+const ORIENT_MAX_MANIFEST_READ: u64 = 8 * 1024;
+
+const ORIENT_IGNORED: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "vendor",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".tox",
+    ".next",
+    ".cache",
+    "coverage",
+    ".idea",
+    ".vscode",
+    ".DS_Store",
+];
+
+const ORIENT_PEEK_DIRS: &[&str] = &["src", "lib", "pkg", "crates", "tests", "test"];
+
+const ORIENT_MANIFESTS: &[&str] = &[
+    "Cargo.toml",
+    "go.mod",
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "pytest.ini",
+    "package.json",
+    "Makefile",
+    "CMakeLists.txt",
+    "Gemfile",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "mix.exs",
+    "composer.json",
+];
+
+fn sanitize_orient_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && c != '[' && c != ']')
+        .collect()
+}
+
+fn read_bounded_bytes(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn package_json_test_script(cwd: &Path) -> Option<String> {
+    let bytes = read_bounded_bytes(&cwd.join("package.json"), ORIENT_MAX_MANIFEST_READ)?;
+    let parsed: Value = serde_json::from_slice(&bytes).ok()?;
+    let script = parsed.get("scripts")?.get("test")?.as_str()?.trim();
+    if script.is_empty() {
+        return None;
+    }
+    let clean = sanitize_orient_token(script);
+    if clean.is_empty() {
+        return None;
+    }
+    let mut end = clean.len().min(60);
+    while !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end < clean.len() {
+        Some(format!("{}...", &clean[..end]))
+    } else {
+        Some(clean)
+    }
+}
+
+fn truncate_orient(body: &str, max_bytes: usize) -> String {
+    let wrapped = format!("[Repo layout: {body}]");
+    if wrapped.len() <= max_bytes {
+        return wrapped;
+    }
+    let prefix = "[Repo layout: ";
+    let suffix = "...]";
+    if max_bytes <= prefix.len() + suffix.len() {
+        return String::new();
+    }
+    let mut end = max_bytes - prefix.len() - suffix.len();
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{prefix}{}{suffix}", body[..end].trim_end())
+}
+
+/// Pure `std::fs` (<5ms, zero subprocesses) bounded repository orientation header for Turn 1 of CLI mode.
+/// Prepended to the first outbound user message (not the system prompt) so Anthropic's shared system-prompt
+/// cache stays 100% intact across repos while eliminating Turn-1 blind path guesses.
+pub(crate) fn repo_orientation(cwd: &Path) -> Option<String> {
+    let rd = fs::read_dir(cwd).ok()?;
+    let mut scanned = 0usize;
+    let mut has_repo_marker = false;
+    let mut top_dirs: Vec<String> = Vec::new();
+    let mut top_files: Vec<String> = Vec::new();
+    let mut manifest_names: Vec<String> = Vec::new();
+
+    for entry in rd.flatten() {
+        if scanned >= ORIENT_MAX_SCAN_ENTRIES {
+            break;
+        }
+        scanned += 1;
+        let os_name = entry.file_name();
+        let name = os_name.to_string_lossy();
+        if name == ".git" {
+            has_repo_marker = true;
+            continue;
+        }
+        if name.starts_with('.') || ORIENT_IGNORED.contains(&name.as_ref()) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let clean = sanitize_orient_token(&name);
+        if clean.is_empty() {
+            continue;
+        }
+        if ft.is_dir() {
+            top_dirs.push(clean);
+        } else if ft.is_file() {
+            if ORIENT_MANIFESTS.contains(&name.as_ref()) {
+                has_repo_marker = true;
+                manifest_names.push(clean.clone());
+            }
+            top_files.push(clean);
+        }
+    }
+
+    if !has_repo_marker || (top_dirs.is_empty() && top_files.is_empty()) {
+        return None;
+    }
+
+    top_dirs.sort();
+    top_files.sort();
+    manifest_names.sort();
+
+    let mut top_items: Vec<String> = top_dirs.iter().map(|d| format!("{d}/")).collect();
+    top_items.extend(top_files.iter().cloned());
+    let top_total = top_items.len();
+    top_items.truncate(ORIENT_MAX_TOP_ENTRIES);
+    if top_total > ORIENT_MAX_TOP_ENTRIES {
+        top_items.push(format!("+{}", top_total - ORIENT_MAX_TOP_ENTRIES));
+    }
+
+    let mut peeks: Vec<String> = Vec::new();
+    for dir_name in &top_dirs {
+        if !ORIENT_PEEK_DIRS.contains(&dir_name.as_str()) || scanned >= ORIENT_MAX_SCAN_ENTRIES {
+            continue;
+        }
+        let Ok(sub_rd) = fs::read_dir(cwd.join(dir_name)) else {
+            continue;
+        };
+        let mut sub_dirs: Vec<String> = Vec::new();
+        let mut sub_files: Vec<String> = Vec::new();
+        for entry in sub_rd.flatten() {
+            if scanned >= ORIENT_MAX_SCAN_ENTRIES {
+                break;
+            }
+            scanned += 1;
+            let os_name = entry.file_name();
+            let name = os_name.to_string_lossy();
+            if name.starts_with('.') || ORIENT_IGNORED.contains(&name.as_ref()) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let clean = sanitize_orient_token(&name);
+            if clean.is_empty() {
+                continue;
+            }
+            if ft.is_dir() {
+                sub_dirs.push(format!("{clean}/"));
+            } else if ft.is_file() {
+                sub_files.push(clean);
+            }
+        }
+        if sub_dirs.is_empty() && sub_files.is_empty() {
+            continue;
+        }
+        sub_dirs.sort();
+        sub_files.sort();
+        let mut sub_items = sub_dirs;
+        sub_items.extend(sub_files);
+        let sub_total = sub_items.len();
+        sub_items.truncate(ORIENT_MAX_PEEK_ENTRIES);
+        if sub_total > ORIENT_MAX_PEEK_ENTRIES {
+            sub_items.push(format!("+{}", sub_total - ORIENT_MAX_PEEK_ENTRIES));
+        }
+        peeks.push(format!("{dir_name}/: {}", sub_items.join(", ")));
+    }
+
+    let test_hint = if manifest_names.iter().any(|m| m == "package.json") {
+        package_json_test_script(cwd).map(|s| format!("npm test ({s})"))
+    } else if manifest_names.iter().any(|m| m == "Cargo.toml") {
+        Some("cargo test".to_string())
+    } else if manifest_names.iter().any(|m| m == "go.mod") {
+        Some("go test ./...".to_string())
+    } else if manifest_names
+        .iter()
+        .any(|m| m == "pyproject.toml" || m == "pytest.ini" || m == "setup.py" || m == "setup.cfg")
+    {
+        Some("pytest".to_string())
+    } else {
+        None
+    };
+
+    let mut sections = vec![top_items.join(", ")];
+    if !peeks.is_empty() {
+        sections.push(peeks.join("; "));
+    }
+    if let Some(hint) = test_hint {
+        sections.push(format!("test: {hint}"));
+    }
+
+    let out = truncate_orient(&sections.join(" | "), ORIENT_MAX_BYTES);
+    (!out.is_empty()).then_some(out)
+}
+
+fn prepend_orientation(content: &mut Value, header: &str) {
+    match content {
+        Value::String(text) => {
+            *text = format!("{header}\n\n{text}");
+        }
+        Value::Array(blocks) => {
+            for block in blocks.iter_mut() {
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = block.get("text").and_then(Value::as_str)
+                {
+                    block["text"] = Value::String(format!("{header}\n\n{text}"));
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Puts `ringo` on the command's `PATH`, behind what is there: Ringo's folder may hold other programs, and those of the
+/// owner's virtual environment come first.
+fn add_to_path(cmd: &mut Command, dir: Option<&Path>) {
+    let Some(dir) = dir.filter(|d| !d.as_os_str().is_empty()) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if paths.iter().any(|p| p == dir) {
+        return;
+    }
+    paths.push(dir.to_path_buf());
+    if let Ok(joined) = std::env::join_paths(paths) {
+        cmd.env("PATH", joined);
+    }
+}
+
 impl Session {
+    /// Whether Ringo's tool has all its steps for this agent, commands and helpers too, under Ringo's own checks: in
+    /// strict mode, where it is the only tool, and beside the agent's own ones. Codex keeps its shell there, so where
+    /// Ringo has no sandbox to hold a command in, the tool leaves commands to that shell.
+    fn has_whole_tool(&self, adapter: Adapter) -> bool {
+        self.native_strict
+            || self.native_choice
+                && (adapter == Adapter::Claude || adapter == Adapter::Codex && workbench::cage::available())
+    }
+
+    /// Whether each call of the tool is put to Ringo before it runs. Not Codex's in auto mode when it has its own shell
+    /// too: Codex sends either all its questions to Ringo or, as here, its shell's to its own reviewer. The tool then
+    /// does what Ringo's sandbox lets it, and what needs a yes is left to that shell.
+    fn is_judged(&self, adapter: Adapter, edits: bool, caged: bool) -> bool {
+        let own_reviewer = !self.native_strict && adapter == Adapter::Codex && self.mode == Mode::Auto;
+        edits && self.has_whole_tool(adapter) && !own_reviewer && (self.mode == Mode::Full || caged || waits(adapter))
+    }
+
     // Team mode keeps the peer tools available without a mention. Solo turns stay lean by default.
     fn turn_peers(&self, agent: Agent, write: bool, prompt: &str) -> Vec<Agent> {
         if write || prompt.trim() == "/compact" {
@@ -57,10 +370,29 @@ impl Session {
 
     pub(super) fn prepare_agent_command(&mut self, request: CommandRequest<'_>) -> Result<PreparedCommand, String> {
         let native_tools = self.native_tools_args(&request)?;
+        if native_tools.is_none()
+            && self.may_have_tool(&request)
+            && let Some(why) = self.claude_limits(&request)
+        {
+            self.jobs[request.id - 1].push_log(format!("Ringo's own tool is left out of this turn: {why}"));
+        }
         self.jobs[request.id - 1].workbench_offered =
             native_tools.is_some() && matches!(request.agent.spec().adapter, Adapter::Claude | Adapter::Codex);
         let strict = self.native_strict && native_tools.is_some();
-        if strict && self.jobs[request.id - 1].helper.is_none() {
+        let adapter = request.agent.spec().adapter;
+        let whole = native_tools.is_some() && self.has_whole_tool(adapter);
+        let cli_tools = self.native_cli
+            && native_tools.is_none()
+            && request.prompt.trim() != "/compact"
+            && request.own_tools.is_none()
+            && matches!(adapter, Adapter::Claude | Adapter::Codex)
+            && (request.edits || adapter == Adapter::Codex);
+        let cli_hint = cli_tools.then_some(if request.edits {
+            CLI_TOOLS_HINT
+        } else {
+            CLI_TOOLS_READ_HINT
+        });
+        if whole && self.jobs[request.id - 1].helper.is_none() {
             let state = self.tool_state(request.id, request.agent, request.write);
             let tasks = workbench::helper::folder(&state);
             self.drop_tasks(&tasks); // what a turn cut short left behind
@@ -79,7 +411,7 @@ impl Session {
             resume,
             chosen_model,
             sent,
-            content,
+            mut content,
             own,
             own_model,
             own_tools,
@@ -87,9 +419,16 @@ impl Session {
             ws_in_prefix,
             raw_owner_turn,
         } = request;
+        if cli_tools
+            && resume.is_none()
+            && !prompt.trim_start().starts_with('/')
+            && let Some(layout) = repo_orientation(cwd)
+        {
+            prepend_orientation(&mut content, &layout);
+        }
         let spec = agent.spec();
         // Full access is the tool's: an agent whose commands do not pass through Ringo runs as in auto mode.
-        let through_ringo = strict && matches!(spec.adapter, Adapter::Codex | Adapter::Claude);
+        let through_ringo = whole && matches!(spec.adapter, Adapter::Codex | Adapter::Claude);
         let full = through_ringo && edits && self.mode == Mode::Full;
         if edits && self.mode == Mode::Full && !full && prompt.trim() != "/compact" {
             self.jobs[id - 1].push_log(format!(
@@ -103,8 +442,8 @@ impl Session {
                 agent.name()
             ));
         }
-        let caged = strict && self.caged(spec.adapter, edits);
-        let judged = through_ringo && edits && (full || caged || waits(spec.adapter));
+        let caged = whole && self.caged(spec.adapter, edits);
+        let judged = through_ringo && self.is_judged(spec.adapter, edits, caged);
         self.jobs[id - 1].judged = judged;
         if through_ringo && (edits || caged) {
             self.jobs[id - 1].leave = Some(crate::Leave {
@@ -271,19 +610,27 @@ impl Session {
                     // and its commands, which have a sandbox of their own (in full mode none), are outside that. A call
                     // may wait for a command for many minutes, and Codex gives it one unless told.
                     cmd.args(["-c", "features.shell_tool=false", "-c", "features.view_image=false"]);
+                    // Its sleep is `wait` here.
+                    cmd.args(["-c", "features.sleep_tool=false"]);
+                    // Codex would tell the model that nothing here can be written, which is true of its own tools
+                    // only. What holds for the tool is in the tool's description (`--note`).
+                    cmd.args(["-c", "include_permissions_instructions=false"]);
+                }
+                if whole {
                     // Nor helpers of its own: those of Ringo's tool are turns the owner sees and can stop. This is the one
                     // setting that takes `spawn_agent` and what is said about it away, 7.9 KB of every request;
-                    // `features.multi_agent` does not (codex-cli 0.179.0). Its sleep is `wait` here.
-                    cmd.args(["-c", "agents.enabled=false", "-c", "features.sleep_tool=false"]);
+                    // `features.multi_agent` does not (codex-cli 0.179.0).
+                    cmd.args(["-c", "agents.enabled=false"]);
                     let server = format!("mcp_servers.{}", workbench::mcp::SERVER);
                     cmd.args(["-c", &format!("{server}.tool_timeout_sec=1800")]);
                     let vars = std::env::vars_os()
                         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())));
                     let names = serde_json::json!(command_env(vars, full));
                     cmd.args(["-c", &format!("{server}.env_vars={names}")]);
-                    // Codex would tell the model that nothing here can be written, which is true of its own tools
-                    // only. What holds for the tool is in the tool's description (`--note`).
-                    cmd.args(["-c", "include_permissions_instructions=false"]);
+                }
+                if cli_tools {
+                    // Drop spawn_agent schema (~7.9 KB) while keeping Codex's native shell.
+                    cmd.args(["-c", "agents.enabled=false"]);
                 }
                 let auto = edits && self.mode.acts();
                 let net = auto && self.web_access;
@@ -338,6 +685,7 @@ impl Session {
                 // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy: raise Codex's
                 // native auto-compact ceiling so Codex does not compact natively on top of Ringo's handoff (unless
                 // the owner set model_auto_compact_token_limit in config.toml or disabled Ringo compaction).
+                // Codex clamps 1_000_000 to 90% of the model window (e.g. 450k on 500k), keeping a mid-turn safety backstop.
                 // A window the owner chose with /compaction is Codex's limit instead, at nine tenths of it: past Ringo's
                 // between-turn start at four fifths, so Codex compacts only a turn that outgrows the window mid-way.
                 if self.context_mode != context_policy::Mode::Off && !self.codex_sets("model_auto_compact_token_limit")
@@ -345,8 +693,9 @@ impl Session {
                     let limit = self.compaction_window.map_or(1_000_000, |w| w - w.div_ceil(10));
                     cmd.args(["-c", &format!("model_auto_compact_token_limit={limit}")]);
                 }
-                // strict: nothing Codex does by itself may write, and no reviewer may let it
-                let auto = auto && !strict;
+                // strict: nothing Codex does by itself may write, and no reviewer may let it. Where the tool's calls are
+                // put to Ringo, no reviewer of Codex's may answer them instead.
+                let auto = auto && !strict && !judged;
                 let sandbox = if strict { "read-only" } else { sandbox };
                 let mut thread = serde_json::json!({"cwd": cwd, "sandbox": sandbox,
                                                     "approvalPolicy": if auto { "on-request" } else { "never" }});
@@ -382,11 +731,17 @@ impl Session {
                 };
                 let ws_for_codex = ws_in_prefix.then_some(ws_ctx).flatten();
                 let told = self.codex_told_to_use_ringo().then_some(CODEX_IN_RINGO);
+                let dev_hint = match (told, cli_hint) {
+                    (Some(t), Some(h)) => Some(format!("{t}\n\n{h}")),
+                    (Some(t), None) => Some(t.to_string()),
+                    (None, Some(h)) => Some(h.to_string()),
+                    (None, None) => None,
+                };
                 if let Some(dev) = base_prompt::compose_codex_developer_instructions(
                     rules_for_codex.as_deref(),
                     own.as_deref(),
                     ws_for_codex,
-                    told,
+                    dev_hint.as_deref(),
                 ) {
                     thread["developerInstructions"] = dev.into();
                 }
@@ -487,8 +842,8 @@ impl Session {
                         // (in the settings below), and no MCP server but the one given below. The owner's settings
                         // files still load, as they do in safe mode: their deny rules, model and effort are theirs
                         // to keep. Skipping those files (--setting-sources "") was 361 tokens leaner and dropped the
-                        // owner's own deny rules, so it was not taken. What is left over safe mode: the owner's
-                        // plugins and agent files load (one trivial turn: 10,655 tokens against 10,069).
+                        // owner's own deny rules, so it was not taken. The owner's plugins are turned off by name in
+                        // the settings below; what is left over safe mode is their agent files.
                         true => cmd
                             .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
                             .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
@@ -522,7 +877,15 @@ impl Session {
                     // Harness-level override: blocks Claude web search & fetch regardless of user Claude settings.
                     deny.extend(["WebSearch", "WebFetch"]);
                 }
-                if native_tools.is_some() && !self.native_choice {
+                if (whole && !strict) || cli_tools {
+                    // Its helpers are turns the owner sees, and other agents too. The two ways to start one took 5.8 KB
+                    // of a 26 KB request (Claude Code 2.1.357, measured against a local capture server).
+                    deny.push("Agent");
+                    if cli_tools {
+                        // Dead schemas in coding turns (0 uses across 48 benchmark runs); keeps Bash/Read/Edit/Write intact.
+                        deny.extend(["NotebookEdit", "Monitor", "McpTaskCheck"]);
+                    }
+                } else if native_tools.is_some() {
                     // the ones Ringo's own tool takes the place of: two ways to do one thing cost tokens in every call
                     deny.extend(
                         ["Edit", "Write", "Grep", "Glob"]
@@ -542,7 +905,7 @@ impl Session {
                     // from every turn: 626 bytes less a request (measured against a local capture server).
                     // Codex 0.165.0 adds none (codex_git_commit is removed and off) and agy has no such line.
                     let mut ask = self.always_ask.clone();
-                    if strict && edits {
+                    if judged {
                         // Every call comes to Ringo, in auto mode too: it answers at once unless a command needs the
                         // owner (`Session::may`). No model reviews it, so that costs no tokens.
                         ask.push(parse::WORK.into());
@@ -551,10 +914,12 @@ impl Session {
                                                           "attribution": {"commit": "", "pr": ""}});
                     if lean_asks {
                         settings["disableAllHooks"] = true.into();
+                        settings["enabledPlugins"] = self.no_plugins(cwd);
                     }
                     cmd.arg("--settings").arg(settings.to_string());
                 } else if lean_asks {
-                    cmd.arg("--settings").arg(r#"{"disableAllHooks":true}"#);
+                    let settings = serde_json::json!({"disableAllHooks": true, "enabledPlugins": self.no_plugins(cwd)});
+                    cmd.arg("--settings").arg(settings.to_string());
                 }
                 // The means to ask another agent here in the middle of the turn (`serve_asks`): tools served by
                 // this program from the turn's own folder, with permissions enforced by the host on dispatch.
@@ -644,7 +1009,7 @@ impl Session {
                         SERVER.into(),
                         serde_json::json!({"command": self.asker, "args": args, "alwaysLoad": true}),
                     );
-                    if !(strict && edits) {
+                    if !judged {
                         allowed.push(format!("mcp__{SERVER}__{TOOL}"));
                     }
                 }
@@ -688,19 +1053,20 @@ impl Session {
                     cmd.args(["--effort", effort]);
                 }
                 // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy rather than
-                // letting Claude Code auto-compact natively on top of Ringo's handoff (unless the owner opted in
+                // letting Claude Code auto-compact early on top of Ringo's handoff (unless the owner opted in
                 // via env or disabled Ringo compaction with RINGO_CONTEXT=off).
-                // A window the owner chose with /compaction is told to Claude Code as its own (autoCompactWindow),
-                // which it caps at what the model allows: Ringo starts the conversation fresh between turns at four
-                // fifths of it, and Claude compacts only a turn that outgrows the window mid-way.
+                // Always pass CLAUDE_CODE_AUTO_COMPACT_WINDOW (never DISABLE_AUTO_COMPACT=1) so a runaway single
+                // turn still has a mid-turn safety backstop instead of hitting a hard prompt-too-long error.
+                // Claude Code caps autoCompactWindow at what the model allows: with /compaction, Ringo starts fresh
+                // between turns at four fifths of the chosen window; without one, it uses CLAUDE_ADAPTIVE_BACKSTOP_WINDOW.
                 if self.context_mode != context_policy::Mode::Off
                     && std::env::var_os("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none()
                     && std::env::var_os("DISABLE_AUTO_COMPACT").is_none()
                 {
-                    match self.compaction_window {
-                        Some(window) => cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", window.to_string()),
-                        None => cmd.env("DISABLE_AUTO_COMPACT", "1"),
-                    };
+                    let window = self
+                        .compaction_window
+                        .unwrap_or(context_policy::CLAUDE_ADAPTIVE_BACKSTOP_WINDOW);
+                    cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", window.to_string());
                 }
                 if let Some(session) = resume {
                     cmd.args(["--resume", session]);
@@ -789,12 +1155,14 @@ impl Session {
                 let ws_bytes = ws_in_prefix.then(|| ws_ctx.map(|s| s.trim().as_bytes())).flatten();
                 breakdown.workspace_bytes = ws_bytes.map_or(0, |b| b.len());
                 self.last_base_parts.insert(agent, breakdown);
-                let append = match (rules, &own, doc, ws_bytes) {
-                    (None, None, doc, None) => doc,
-                    (Some(_), None, None, None) => Some(self.rules_path()),
-                    (None, Some(_), None, None) => Some(dir.join("agent.md")),
-                    // the owner's rules, then what makes this agent a specialist, then the project's own file, then active /env
-                    (rules, own, doc, ws_bytes) => {
+                let cli_bytes = cli_hint.map(str::as_bytes);
+                let append = match (rules, &own, doc, ws_bytes, cli_bytes) {
+                    (None, None, doc, None, None) => doc,
+                    (Some(_), None, None, None, None) => Some(self.rules_path()),
+                    (None, Some(_), None, None, None) => Some(dir.join("agent.md")),
+                    // the owner's rules, then what makes this agent a specialist, then the project's own file,
+                    // then active /env, then the optional CLI hint
+                    (rules, own, doc, ws_bytes, cli_bytes) => {
                         let both = dir.join("instructions.md");
                         let joined = doc.as_ref().map(fs::read).transpose().map(|text| {
                             [
@@ -802,6 +1170,7 @@ impl Session {
                                 own.as_deref(),
                                 text.as_deref(),
                                 ws_bytes,
+                                cli_bytes,
                             ]
                             .into_iter()
                             .flatten()
@@ -980,33 +1349,7 @@ impl Session {
                 .get_envs()
                 .map(|(k, v)| (k.to_os_string(), v.map(OsString::from)))
                 .collect();
-            let dummy = schedules::Schedule {
-                id: 0,
-                repo: cwd.to_path_buf(),
-                agent: String::new(),
-                text: String::new(),
-                cadence: schedules::Cadence::Once,
-                mode: schedules::ScheduleMode::Read,
-                status: schedules::ScheduleStatus::Active,
-                created_at: 0,
-                due_at: 0,
-                max_runs: 1,
-                ends_at: None,
-                runs_started: 0,
-                runs_finished: 0,
-                skipped: 0,
-                consecutive_failures: 0,
-                tokens_used: None,
-                tokens_partial: false,
-                last_fired_at: None,
-                last_note: None,
-                running_pid: None,
-                last_late: false,
-                saved_path: self.scheduled_path.clone(),
-                agent_paths: Default::default(),
-                closed_timeout_secs: schedules::DEFAULT_CLOSED_TIMEOUT_SECS,
-            };
-            schedules::apply_bare_env(&mut cmd, &dummy);
+            schedules::apply_bare_env(&mut cmd, self.scheduled_path.as_deref());
             for (k, v) in preserved {
                 if let Some(val) = v {
                     cmd.env(k, val);
@@ -1016,6 +1359,19 @@ impl Session {
             }
         }
         agent_env(&mut cmd);
+        if cli_tools {
+            let state = self.tool_state(id, agent, write);
+            if resume.is_none() {
+                workbench::forget(&state);
+            }
+            add_to_path(&mut cmd, self.asker.parent());
+            cmd.env("RINGO_DO_REPO", cwd).env("RINGO_DO_STATE", &state);
+            if edits {
+                cmd.env("RINGO_DO_EDIT", "1");
+            } else {
+                cmd.env_remove("RINGO_DO_EDIT");
+            }
+        }
         Ok(PreparedCommand {
             cmd,
             style,
@@ -1025,55 +1381,103 @@ impl Session {
         })
     }
 
+    /// The owner's plugins, each turned off for one turn. A turn with an MCP server cannot have `--safe-mode`, and
+    /// without it every plugin's agents are described in each request: 1.8 KB for one plugin with three of them.
+    fn no_plugins(&self, cwd: &Path) -> serde_json::Value {
+        let mut off = serde_json::Map::new();
+        for path in self.claude_settings(cwd) {
+            let config = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+            let config: serde_json::Value = config.unwrap_or_default();
+            let names = config.get("enabledPlugins").and_then(|p| p.as_object());
+            off.extend(
+                names
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, _)| (name.clone(), false.into())),
+            );
+        }
+        off.into()
+    }
+
+    /// The settings files Claude Code reads for a turn in this folder, the owner's first.
+    fn claude_settings(&self, cwd: &Path) -> [PathBuf; 3] {
+        let user = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.home.join(".claude"));
+        [
+            user.join("settings.json"),
+            cwd.join(".claude/settings.json"),
+            cwd.join(".claude/settings.local.json"),
+        ]
+    }
+
+    /// Whether this is a turn that Ringo's own tool is for.
+    fn may_have_tool(&self, request: &CommandRequest) -> bool {
+        (self.native_tools || self.native_choice) && request.prompt.trim() != "/compact" && request.own_tools.is_none()
+    }
+
+    /// What holds Claude's own tools back in this turn and would not hold Ringo's: `ask` and `deny` rules of the
+    /// owner's, and hooks where the turn loads them. A turn without the owner's connectors or skills runs with hooks
+    /// off, whichever tools it has, and an `allow` rule holds nothing back.
+    fn claude_limits(&self, request: &CommandRequest) -> Option<String> {
+        let spec = request.agent.spec();
+        if spec.adapter != Adapter::Claude {
+            return None;
+        }
+        let hooked = self.mode != Mode::Read && (spec.skills || request.connectors);
+        let filled = |v: Option<&serde_json::Value>| {
+            v.is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
+        };
+        self.claude_settings(request.cwd).iter().find_map(|path| {
+            let why = match std::fs::read(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(_) => "cannot be read and may hold rules",
+                Ok(bytes) => {
+                    let config = serde_json::from_slice::<serde_json::Value>(&bytes);
+                    match config.ok().filter(|c| c.is_object()) {
+                        None => "is not valid JSON and may hold rules",
+                        Some(config) => {
+                            let rules = config.get("permissions");
+                            let rule = |kind: &str| filled(rules.and_then(|r| r.get(kind)));
+                            let odd = rules.is_some_and(|r| !r.is_object() && !r.is_null());
+                            if odd || rule("ask") || rule("deny") {
+                                "has permission rules"
+                            } else if hooked && filled(config.get("hooks")) {
+                                "has hooks"
+                            } else {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            };
+            Some(format!("{} {why}, which it would not follow", path.display()))
+        })
+    }
+
     /// What starts Ringo's own file tool for one turn (`ringo do --mcp`), or nothing when it is off. It may do what the
     /// turn may: in a turn that edits, change files under `cwd`; commands only for Claude, and only those the owner has
     /// allowed for the session, since the server cannot ask and is outside Codex's sandbox.
     ///
-    /// In strict mode the agent has no shell of its own, so commands are the tool's, and every call of a turn that
-    /// edits is put to Ringo first (`--asked`). They run in Ringo's own sandbox (`--sandbox`), except where the owner
-    /// sees each one (Claude in ask mode) or gave full access. Where Ringo has no sandbox (Windows, a Linux without a
+    /// Beside the agent's own tools (`--beside`) and in strict mode the tool has all its steps, commands too (but see
+    /// `has_whole_tool` for Codex without a sandbox), and the calls of a turn that edits are put to Ringo first (`--asked`, `is_judged`). They run in Ringo's own sandbox
+    /// (`--sandbox`), except where the owner sees each one (Claude in ask mode) or gave full access. Where Ringo has no sandbox (Windows, a Linux without a
     /// working `bwrap`), Claude's wait for the owner and Codex's run in Codex's own (`--wrap`), as its shell would; on
     /// Windows they wait as well ([`waits`]). The turn is refused where the tool cannot be given, rather than run on
     /// other tools unnoticed.
     fn native_tools_args(&mut self, request: &CommandRequest) -> Result<Option<Vec<String>>, String> {
-        if !(self.native_tools || self.native_choice)
-            || request.prompt.trim() == "/compact"
-            || request.own_tools.is_some()
-        {
+        if !self.may_have_tool(request) {
             return Ok(None);
         }
         let adapter = request.agent.spec().adapter;
-        let without = |path: &Path, why: &str| match self.native_strict {
-            true => Err(format!(
-                "RINGO_NATIVE_TOOLS=strict: {} {why}, which Ringo's own tool would not follow. Remove them there, or set \
-                 RINGO_NATIVE_TOOLS=1 to let Claude keep its own tools in this project",
-                path.display()
-            )),
-            false => Ok(None),
-        };
-        // Claude's file-tool rules and hooks do not apply to a pre-approved MCP tool.
-        if adapter == Adapter::Claude {
-            let user = std::env::var_os("CLAUDE_CONFIG_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| self.home.join(".claude"));
-            let settings = [
-                user.join("settings.json"),
-                request.cwd.join(".claude/settings.json"),
-                request.cwd.join(".claude/settings.local.json"),
-            ];
-            for path in settings {
-                let bytes = match std::fs::read(&path) {
-                    Ok(bytes) => bytes,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => return without(&path, "cannot be read and may hold rules or hooks"),
-                };
-                let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                    return without(&path, "is not valid JSON and may hold rules or hooks");
-                };
-                if config.get("hooks").is_some() || config.get("permissions").is_some() {
-                    return without(&path, "has permission rules or hooks");
-                }
-            }
+        if let Some(why) = self.claude_limits(request) {
+            return match self.native_strict {
+                true => Err(format!(
+                    "RINGO_NATIVE_TOOLS=strict: {why}. Remove them there, or set RINGO_NATIVE_TOOLS=1 to let Claude keep \
+                     its own tools in this project"
+                )),
+                false => Ok(None),
+            };
         }
         let state = self.tool_state(request.id, request.agent, request.write);
         if request.resume.is_none() {
@@ -1090,13 +1494,19 @@ impl Session {
             "--uses".into(),
             request.agent.name().into(),
         ];
-        let full = self.native_strict && request.edits && self.mode == Mode::Full;
+        let whole = self.has_whole_tool(adapter);
+        // Codex keeps its own tools where the tool has no commands too, so the few words do there as well
+        let beside = self.native_choice && !self.native_strict && matches!(adapter, Adapter::Claude | Adapter::Codex);
+        let full = whole && request.edits && self.mode == Mode::Full;
         let codex = self.native_strict && adapter == Adapter::Codex;
-        let caged = self.caged(adapter, request.edits);
+        let caged = whole && self.caged(adapter, request.edits);
         // the calls Ringo's shell is asked about first
-        let judged = request.edits && self.native_strict && (full || caged || waits(adapter));
+        let judged = self.is_judged(adapter, request.edits, caged);
         args.extend(["--owner".into(), std::process::id().to_string()]);
-        if self.native_strict {
+        if beside {
+            args.push("--beside".into());
+        }
+        if whole {
             // what Claude Code's own shell waits at most; past it a command goes on in the background
             args.extend(["--timeout".into(), "600".into()]);
             // the agent's own way to start others is off, so these are its only ones; a helper has none
@@ -1105,7 +1515,7 @@ impl Session {
                 args.extend(["--helpers".into(), names.join(",")]);
             }
         }
-        if self.native_strict && (request.edits || caged) {
+        if whole && (request.edits || caged) {
             let file = self.access_file(request.agent, request.write, request.id);
             let how = if caged { "--sandbox" } else { "--access" };
             args.extend([how.into(), text(&file)]);
@@ -1163,7 +1573,7 @@ impl Session {
             ];
             args.extend(["--wrap".into(), serde_json::json!(wrap).to_string()]);
         }
-        if self.native_strict
+        if whole
             && !judged
             && !caged
             && let Some(file) = &self.jobs[request.id - 1].archive
@@ -1173,7 +1583,7 @@ impl Session {
         }
         if judged || caged {
             args.push("--outside".into());
-            note.push_str(match (full, request.edits) {
+            note.push_str(match (full, request.edits && judged) {
                 (true, _) => "Name files outside this folder by their full path.",
                 (false, true) => {
                     "Name files outside this folder by their full path; the owner is asked before they are changed."
@@ -1181,11 +1591,8 @@ impl Session {
                 (false, false) => "Name files outside this folder by their full path.",
             });
         }
-        if self.native_choice && !self.native_strict {
-            if !note.is_empty() {
-                note.push(' ');
-            }
-            note.push_str("Choose per operation. Use do for symbol lookups or several known steps in one call. Use provider tools for a simple operation or capabilities missing here. Pause when the next step depends on a result.");
+        if beside && whole && request.edits {
+            note = REACH.into();
         }
         if !note.is_empty() {
             args.extend(["--note".into(), note.trim_end().into()]);
@@ -1216,5 +1623,90 @@ impl Session {
             }
         }
         Ok(Some(args))
+    }
+}
+
+#[cfg(test)]
+mod orient_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "ringo-orient-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn repo_orientation_returns_none_for_non_repo_folder() {
+        let dir = tempdir("nonrepo");
+        fs::write(dir.join("notes.txt"), "hello").unwrap();
+        assert_eq!(repo_orientation(&dir), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_orientation_lists_top_peeks_skips_ignored_and_detects_package_json_test() {
+        let dir = tempdir("node");
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(dir.join("src/utils")).unwrap();
+        fs::write(dir.join("src/index.ts"), "").unwrap();
+        fs::write(dir.join("src/cli.ts"), "").unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","scripts":{"test":"vitest run"}}"#,
+        )
+        .unwrap();
+        let out = repo_orientation(&dir).expect("expected orientation");
+        assert!(out.starts_with("[Repo layout: ") && out.ends_with(']'), "{out}");
+        assert!(out.len() <= ORIENT_MAX_BYTES, "len={}: {out}", out.len());
+        assert!(!out.contains("node_modules"), "should ignore node_modules: {out}");
+        assert!(out.contains("src/"), "missing src/: {out}");
+        assert!(
+            out.contains("src/: utils/, cli.ts, index.ts"),
+            "missing src peek: {out}"
+        );
+        assert!(out.contains("test: npm test (vitest run)"), "missing test hint: {out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_orientation_sanitizes_brackets_and_truncates_utf8_safely() {
+        let dir = tempdir("utf8");
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::write(dir.join("bad[name].rs"), "").unwrap();
+        for i in 0..30 {
+            fs::write(dir.join(format!("file_{i:02}_日本語_very_long_filename.rs")), "").unwrap();
+        }
+        let out = repo_orientation(&dir).expect("expected orientation");
+        assert!(out.len() <= ORIENT_MAX_BYTES, "len={}: {out}", out.len());
+        assert!(out.starts_with("[Repo layout: ") && out.ends_with(']'), "{out}");
+        assert!(!out.contains("bad[name]"), "brackets should be stripped: {out}");
+        assert!(out.contains("badname.rs"), "sanitized filename missing: {out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepend_orientation_handles_string_and_array_content() {
+        let mut s = serde_json::json!("fix bug");
+        prepend_orientation(&mut s, "[Repo layout: src/]");
+        assert_eq!(s, serde_json::json!("[Repo layout: src/]\n\nfix bug"));
+
+        let mut arr = serde_json::json!([
+            {"type": "text", "text": "fix bug"},
+            {"type": "localImage", "path": "/tmp/a.png"}
+        ]);
+        prepend_orientation(&mut arr, "[Repo layout: src/]");
+        assert_eq!(arr[0]["text"], "[Repo layout: src/]\n\nfix bug");
+        assert_eq!(arr[1]["type"], "localImage");
     }
 }

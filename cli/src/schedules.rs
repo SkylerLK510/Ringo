@@ -1,8 +1,7 @@
 //! Schedules Ringo owns: one-shot (5.3), repeating with mandatory bounds (5.4), and closed-Ringo execution via the
-//! user's OS timer (5.5: launchd on macOS, systemd user timer on Linux, Task Scheduler on Windows).
+//! user's OS timer (5.5: launchd on macOS, a systemd user timer on Linux; on Windows Ringo has to be open).
 //!
-//! No thread sleeps waiting for schedules. Interactive shells query `next_due_instant` from `next_poll_wait`, and
-//! closed-Ringo runs start `ringo schedule run` once at the earliest due time, run what is due, re-arm, and exit.
+//! No thread sleeps waiting for schedules. An open shell gives `next_poll_wait` the next due time, and closed-Ringo runs start `ringo schedule run` once at the earliest due time, run what is due, re-arm, and exit.
 
 use crate::state_file;
 use crate::{Agent, Mode};
@@ -15,6 +14,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Maximum delay for which a missed schedule still runs once as "late".
 pub const LATE_WINDOW_SECS: i64 = 12 * 3600;
+/// A run that starts within this long of its time is on time: the system's timers know whole minutes only.
+pub const ON_TIME_SECS: i64 = 120;
+/// How many finished schedules, and how many results nobody looked at yet, are kept.
+const KEEP_FINISHED: usize = 20;
+const KEEP_CLOSED_RUNS: usize = 50;
 /// Default end bounds for repeating schedules (whichever comes first).
 pub const DEFAULT_MAX_RUNS: u32 = 10;
 pub const DEFAULT_MAX_DAYS: u32 = 7;
@@ -58,28 +62,29 @@ pub trait WallTz {
     fn local_at(&self, unix_secs: i64) -> LocalDateTime;
 }
 
-/// The operating system's current local timezone (`localtime_r` on Unix, UTC fallback elsewhere).
+/// The operating system's current local timezone (`localtime_r`, `localtime_s` on Windows).
 pub struct SystemTz;
 
 impl WallTz for SystemTz {
     fn local_at(&self, unix_secs: i64) -> LocalDateTime {
+        // SAFETY: `tm` holds only numbers (and on Unix a pointer that is not read), so all zeros is a value of it.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let t = unix_secs as libc::time_t;
+        // SAFETY: `t` and `tm` are valid local values, and both functions are thread-safe.
         #[cfg(unix)]
-        {
-            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-            let t = unix_secs as libc::time_t;
-            // SAFETY: `t` and `tm` are valid local stack values; `localtime_r` is thread-safe.
-            let res = unsafe { libc::localtime_r(&t, &mut tm) };
-            if !res.is_null() {
-                return LocalDateTime {
-                    year: tm.tm_year + 1900,
-                    month: (tm.tm_mon + 1) as u8,
-                    day: tm.tm_mday as u8,
-                    hour: tm.tm_hour as u8,
-                    minute: tm.tm_min as u8,
-                    second: tm.tm_sec.clamp(0, 59) as u8,
-                    weekday: tm.tm_wday as u8,
-                };
-            }
+        let known = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+        #[cfg(windows)]
+        let known = unsafe { libc::localtime_s(&mut tm, &t) == 0 };
+        if known {
+            return LocalDateTime {
+                year: tm.tm_year + 1900,
+                month: (tm.tm_mon + 1) as u8,
+                day: tm.tm_mday as u8,
+                hour: tm.tm_hour as u8,
+                minute: tm.tm_min as u8,
+                second: tm.tm_sec.clamp(0, 59) as u8,
+                weekday: tm.tm_wday as u8,
+            };
         }
         utc_from_unix(unix_secs)
     }
@@ -410,19 +415,24 @@ pub struct ClosedRunSummary {
     pub base: Option<String>,
     pub job_dir: Option<PathBuf>,
     pub tokens_used: Option<u64>,
-    #[serde(default)]
-    pub seen: bool,
 }
 
-/// What an agent may propose (5.4). Never becomes a schedule until the owner says yes to text, time, and end.
+/// What `/schedule check` was asked in: a timer starts Ringo in no folder and with a bare `PATH`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScheduleSuggestion {
-    pub agent: String,
-    pub text: String,
-    pub cadence: Cadence,
-    pub first_due_at: i64,
-    pub max_runs: u32,
-    pub ends_at: i64,
+pub struct CheckRequest {
+    pub repo: PathBuf,
+    pub saved_path: Option<String>,
+    pub agent_paths: BTreeMap<String, PathBuf>,
+}
+
+impl CheckRequest {
+    pub fn here(repo: &Path) -> Self {
+        Self {
+            repo: repo.to_path_buf(),
+            saved_path: std::env::var("PATH").ok(),
+            agent_paths: snapshot_agent_paths(),
+        }
+    }
 }
 
 /// Persisted store for all schedules on this machine (for one user).
@@ -440,6 +450,8 @@ pub struct ScheduleStore {
     pub check_timer_consent: bool,
     #[serde(default)]
     pub closed_timer_enabled: bool,
+    #[serde(default)]
+    pub check_request: Option<CheckRequest>,
 }
 
 pub fn store_path(state_root: &Path) -> PathBuf {
@@ -478,8 +490,11 @@ pub fn with_store_mut<T>(
     if store.next_id == 0 {
         store.next_id = store.schedules.iter().map(|s| s.id).max().unwrap_or(0) + 1;
     }
+    let before = serde_json::to_value(&store).ok();
     let out = f(&mut store)?;
-    save_store(state_root, &store)?;
+    if before.is_none() || serde_json::to_value(&store).ok() != before {
+        save_store(state_root, &store)?;
+    }
     Ok(out)
 }
 
@@ -514,7 +529,7 @@ pub fn evaluate_due(schedule: &Schedule, tz: &impl WallTz, now: i64) -> Option<(
         }
         next_future = schedule.cadence.next_after(tz, nf);
     }
-    if late_by == 0 {
+    if late_by <= ON_TIME_SECS {
         return Some((false, next_future));
     }
     // Within 12 hours, collapse one or more missed slots into a single late run (advancing to the next future slot).
@@ -524,24 +539,48 @@ pub fn evaluate_due(schedule: &Schedule, tz: &impl WallTz, now: i64) -> Option<(
     None
 }
 
-/// Check if a process is still alive (Unix `kill(pid, 0)`).
-pub fn pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        if pid == 0 {
-            return false;
-        }
-        // SAFETY: signal 0 checks process existence without sending a signal.
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        if rc == 0 {
-            return true;
-        }
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+/// The file a process that runs schedules holds locked while it is there. A number alone would not do: `/restart` keeps
+/// it, and after a reboot it is another program's.
+fn runner_lock_path(state_root: &Path, pid: u32) -> PathBuf {
+    state_root.join("schedule-runners").join(format!("{pid}.lock"))
+}
+
+/// Taken once by a process before it claims anything, and held for as long as it runs.
+pub fn acquire_runner_lock(state_root: &Path) -> Result<File, String> {
+    let path = runner_lock_path(state_root, std::process::id());
+    let said = |e: std::io::Error| format!("could not lock {}: {e}", path.display());
+    let file = open_lock(&path).map_err(said)?;
+    file.lock().map_err(said)?;
+    Ok(file)
+}
+
+/// Whether the process that claimed a run as `pid` is still there.
+pub fn runner_alive(state_root: &Path, pid: u32) -> bool {
+    let path = runner_lock_path(state_root, pid);
+    if !is_locked(&path) {
+        let _ = fs::remove_file(&path);
+        return false;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
+    true
+}
+
+fn open_lock(path: &Path) -> std::io::Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+/// Whether anyone holds this lock file. One that cannot be read counts as held: a run is then left alone.
+fn is_locked(path: &Path) -> bool {
+    match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file.try_lock().is_err(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
@@ -579,22 +618,7 @@ pub fn claim_next_due<Tz: WallTz>(
             if s.status == ScheduleStatus::Running {
                 let alive = s.running_pid.is_some_and(&alive_check);
                 if !alive {
-                    s.running_pid = None;
-                    if s.cadence.is_repeating() {
-                        // Do not re-run the interrupted slot, and do not kill future slots of a repeating schedule.
-                        s.last_note = Some(
-                            "interrupted (previous run ended before recording its result); skipped that slot".into(),
-                        );
-                        s.status = if s.is_expired(now) {
-                            ScheduleStatus::Done
-                        } else {
-                            ScheduleStatus::Active
-                        };
-                    } else {
-                        s.status = ScheduleStatus::Interrupted;
-                        s.last_note =
-                            Some("interrupted (previous run ended before recording its result); not run again".into());
-                    }
+                    interrupt(s, now);
                     outcomes.push(ClaimOutcome::Interrupted(s.id));
                 }
             }
@@ -702,6 +726,31 @@ pub fn claim_next_due<Tz: WallTz>(
     })
 }
 
+/// A run that ended without a result is not run again. A repeating schedule goes on with its next time.
+fn interrupt(s: &mut Schedule, now: i64) {
+    s.running_pid = None;
+    s.last_note = Some("interrupted (Ringo ended during the run); not run again".into());
+    s.status = if !s.cadence.is_repeating() {
+        ScheduleStatus::Interrupted
+    } else if s.is_expired(now) {
+        ScheduleStatus::Done
+    } else {
+        ScheduleStatus::Active
+    };
+}
+
+/// Records that a run ended with the shell it ran in.
+pub fn interrupt_run(state_root: &Path, id: u64) -> Result<(), String> {
+    with_store_mut(state_root, |store| {
+        for s in store.schedules.iter_mut().filter(|s| s.id == id) {
+            if s.status == ScheduleStatus::Running {
+                interrupt(s, now_unix());
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Release a schedule claim that was queued inside an open shell that exited cleanly before launching any agent process.
 pub fn release_unstarted_claim(state_root: &Path, id: u64) -> Result<(), String> {
     with_store_mut(state_root, |store| {
@@ -713,9 +762,9 @@ pub fn release_unstarted_claim(state_root: &Path, id: u64) -> Result<(), String>
             s.status = ScheduleStatus::Active;
             s.running_pid = None;
             s.runs_started = s.runs_started.saturating_sub(1);
-            if let Some(last) = s.last_fired_at.filter(|_| !s.cadence.is_repeating()) {
-                s.due_at = last;
-                s.last_fired_at = None;
+            // The time it was claimed for is still to be run, late, by whoever is there next.
+            if let Some(claimed) = s.last_fired_at.take() {
+                s.due_at = claimed;
             }
             s.last_note = Some("deferred (shell closed before launch)".into());
         }
@@ -723,11 +772,31 @@ pub fn release_unstarted_claim(state_root: &Path, id: u64) -> Result<(), String>
     })
 }
 
+/// How a started run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunEnd {
+    Done,
+    Failed,
+    /// The agent's plan was used up: skipped, and not a failure of the task's.
+    PlanLimit,
+}
+
+impl RunEnd {
+    pub fn of(job: &crate::Job) -> Self {
+        use crate::limits::LimitKind;
+        match (&job.status, &job.limit) {
+            (crate::Status::Done, _) => Self::Done,
+            (_, Some(limit)) if limit.kind == LimitKind::Usage => Self::PlanLimit,
+            _ => Self::Failed,
+        }
+    }
+}
+
 /// Record the outcome of a started schedule run under the lock.
 pub fn finish_run(
     state_root: &Path,
     id: u64,
-    succeeded: bool,
+    end: RunEnd,
     tokens: Option<u64>,
     note: Option<String>,
     now: i64,
@@ -739,25 +808,22 @@ pub fn finish_run(
         s.running_pid = None;
         s.runs_finished = s.runs_finished.saturating_add(1);
         s.add_tokens(tokens);
-        if succeeded {
-            s.consecutive_failures = 0;
-        } else {
-            s.consecutive_failures = s.consecutive_failures.saturating_add(1);
+        match end {
+            RunEnd::Done => s.consecutive_failures = 0,
+            RunEnd::Failed => s.consecutive_failures = s.consecutive_failures.saturating_add(1),
+            RunEnd::PlanLimit => s.skipped = s.skipped.saturating_add(1),
         }
         if let Some(n) = note {
             s.last_note = Some(n);
         } else {
-            s.last_note = Some(if succeeded {
-                if s.last_late {
-                    "done (late)".into()
-                } else {
-                    "done".into()
-                }
-            } else {
-                format!(
+            s.last_note = Some(match end {
+                RunEnd::Done if s.last_late => "done (late)".into(),
+                RunEnd::Done => "done".into(),
+                RunEnd::PlanLimit => "skipped: plan limit used up".into(),
+                RunEnd::Failed => format!(
                     "failed ({}/{MAX_CONSECUTIVE_FAILURES} in a row)",
                     s.consecutive_failures
-                )
+                ),
             });
         }
         if !s.cadence.is_repeating() {
@@ -784,11 +850,22 @@ pub fn add_schedule(state_root: &Path, mut schedule: Schedule) -> Result<Schedul
     if schedule.cadence.is_repeating() && schedule.ends_at.is_none() {
         return Err("repeating schedules must have an end date".into());
     }
-    // Never allow `full` mode on a schedule.
     schedule.saved_path = std::env::var("PATH").ok();
     with_store_mut(state_root, |store| {
         schedule.id = store.next_id;
         store.next_id += 1;
+        let open = |s: &Schedule| matches!(s.status, ScheduleStatus::Active | ScheduleStatus::Running);
+        let mut old = store
+            .schedules
+            .iter()
+            .filter(|s| !open(s))
+            .count()
+            .saturating_sub(KEEP_FINISHED);
+        store.schedules.retain(|s| {
+            let drop = old > 0 && !open(s);
+            old -= usize::from(drop);
+            !drop
+        });
         store.schedules.push(schedule.clone());
         Ok(schedule)
     })
@@ -831,53 +908,36 @@ pub fn snapshot_agent_paths() -> BTreeMap<String, PathBuf> {
 }
 
 fn find_on_path(program: &str) -> Option<PathBuf> {
+    find_on_path_in(program, std::env::var("PATH").ok().as_deref())
+}
+
+fn find_on_path_in(program: &str, path: Option<&str>) -> Option<PathBuf> {
     let p = Path::new(program);
     if p.is_absolute() && p.is_file() {
         return Some(p.to_path_buf());
     }
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let cand = dir.join(program);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+    std::env::split_paths(path?)
+        .map(|dir| dir.join(program))
+        .find(|p| p.is_file())
 }
 
-fn find_on_path_in(program: &str, path_override: Option<&str>) -> Option<PathBuf> {
-    let p = Path::new(program);
-    if p.is_absolute() && p.is_file() {
-        return Some(p.to_path_buf());
-    }
-    let path = path_override?;
-    for dir in std::env::split_paths(path) {
-        let cand = dir.join(program);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+/// When the next schedule of this folder is due.
+pub fn next_due_in(store: &ScheduleStore, repo: &Path) -> Option<i64> {
+    let due = |s: &&Schedule| s.repo_matches(repo) && s.status == ScheduleStatus::Active;
+    store.schedules.iter().filter(due).map(|s| s.due_at).min()
 }
 
-/// Earliest due active schedule for `repo` mapped to a monotonic `Instant` for `next_poll_wait`.
-pub fn next_due_instant(store: &ScheduleStore, repo: &Path, now_wall: i64, now_mono: Instant) -> Option<Instant> {
-    let earliest = store
-        .schedules
-        .iter()
-        .filter(|s| s.repo_matches(repo) && s.status == ScheduleStatus::Active)
-        .map(|s| s.due_at)
-        .min()?;
-    let delta = (earliest - now_wall).max(0) as u64;
-    Some(now_mono + Duration::from_secs(delta))
-}
-
-/// Earliest due active schedule across ALL folders (for arming the single OS timer).
+/// Earliest due time across all folders, for the single OS timer. A repeating schedule counts while it runs, by its next
+/// time: a shell that dies during a run would otherwise leave no timer behind.
 pub fn earliest_global_due(store: &ScheduleStore) -> Option<i64> {
     store
         .schedules
         .iter()
-        .filter(|s| s.status == ScheduleStatus::Active)
+        .filter(|s| match s.status {
+            ScheduleStatus::Active => true,
+            ScheduleStatus::Running => s.cadence.is_repeating() && !s.is_expired(s.due_at),
+            _ => false,
+        })
         .map(|s| s.due_at)
         .min()
 }
@@ -891,33 +951,14 @@ pub fn shell_lock_path(state_root: &Path, repo: &Path) -> PathBuf {
 /// Acquire a non-blocking shared lock marking that an interactive shell is open on `repo`.
 /// Shared locks allow multiple shells on the same folder to protect it until the last shell closes.
 pub fn acquire_shell_lock(state_root: &Path, repo: &Path) -> Option<File> {
-    let path = shell_lock_path(state_root, repo);
-    let parent = path.parent()?;
-    fs::create_dir_all(parent).ok()?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .ok()?;
+    let file = open_lock(&shell_lock_path(state_root, repo)).ok()?;
     file.try_lock_shared().ok()?;
     Some(file)
 }
 
 /// True if another process currently holds the open-shell lock for `repo`.
 pub fn is_shell_open(state_root: &Path, repo: &Path) -> bool {
-    let path = shell_lock_path(state_root, repo);
-    let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&path) else {
-        return false;
-    };
-    match file.try_lock() {
-        Ok(()) => {
-            let _ = file.unlock();
-            false
-        }
-        Err(_) => true,
-    }
+    is_locked(&shell_lock_path(state_root, repo))
 }
 
 /// Parse `/schedule ...` arguments (everything after `/schedule`).
@@ -1208,7 +1249,7 @@ pub fn format_list(store: &ScheduleStore, repo: &Path, tz: &impl WallTz) -> Stri
 pub enum TimerBackend {
     Launchd,
     SystemdUser,
-    TaskScheduler,
+    /// Windows too, until its Task Scheduler was tried for real.
     Unsupported,
 }
 
@@ -1217,7 +1258,6 @@ impl TimerBackend {
         match std::env::consts::OS {
             "macos" => Self::Launchd,
             "linux" => Self::SystemdUser,
-            "windows" => Self::TaskScheduler,
             _ => Self::Unsupported,
         }
     }
@@ -1231,16 +1271,16 @@ impl TimerBackend {
             }
             Self::SystemdUser => {
                 "Linux (systemd --user, Persistent=true): a missed time runs when the timer is back. Logging out stops it \
-                 unless lingering is on (run manually if you want it: `loginctl enable-linger $USER`). Never wakes a sleeping machine."
-            }
-            Self::TaskScheduler => {
-                "Windows (Task Scheduler): runs while signed in; signing out stops it. Under WSL, Windows ends an idle WSL. \
+                 unless lingering is on (run manually if you want it: `loginctl enable-linger $USER`). Under WSL it runs only while WSL does, and Windows ends an idle WSL. \
                  Never wakes a sleeping machine."
             }
-            Self::Unsupported => "Closed-Ringo schedules are not supported on this OS; keep Ringo open.",
+            Self::Unsupported => "schedules with Ringo closed are not supported on this system: keep Ringo open",
         }
     }
 }
+
+/// launchd's name for the one timer entry.
+const LAUNCHD_LABEL: &str = "com.ringo.schedule";
 
 /// Rendered OS timer file(s) to show the owner before consent and to write once agreed.
 pub fn render_timer_files(
@@ -1253,23 +1293,31 @@ pub fn render_timer_files(
 ) -> Vec<(PathBuf, String)> {
     let dt = tz.local_at(due_unix);
     let subarg = if is_check { "check-run" } else { "run" };
+    // Ringo's own state folder, where the owner moved it: the run has to find these schedules
+    let state_home = std::env::var("RINGO_RELEASE_HOME").ok();
     match backend {
         TimerBackend::Launchd => {
-            let path = home.join("Library/LaunchAgents/com.ringo.schedule.plist");
+            let path = home.join(format!("Library/LaunchAgents/{LAUNCHD_LABEL}.plist"));
+            let env = state_home.map_or(String::new(), |root| {
+                format!(
+                    "<key>EnvironmentVariables</key>\n<dict><key>RINGO_RELEASE_HOME</key><string>{}</string></dict>\n",
+                    xml_escape(&root)
+                )
+            });
             let exe = xml_escape(&ringo_exe.to_string_lossy());
             let content = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
                  <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
                  <plist version=\"1.0\">\n\
                  <dict>\n\
-                   <key>Label</key><string>com.ringo.schedule</string>\n\
+                   <key>Label</key><string>{LAUNCHD_LABEL}</string>\n\
                    <key>ProgramArguments</key>\n\
                    <array>\n\
                      <string>{exe}</string>\n\
                      <string>schedule</string>\n\
                      <string>{subarg}</string>\n\
                    </array>\n\
-                   <key>StartCalendarInterval</key>\n\
+                   {env}<key>StartCalendarInterval</key>\n\
                    <dict>\n\
                      <key>Month</key><integer>{}</integer>\n\
                      <key>Day</key><integer>{}</integer>\n\
@@ -1285,10 +1333,15 @@ pub fn render_timer_files(
         }
         TimerBackend::SystemdUser => {
             let dir = home.join(".config/systemd/user");
-            let exe = ringo_exe.to_string_lossy().replace('"', "\\\"");
+            // systemd reads `%` as the start of a name of its own
+            let quoted = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%");
+            let exe = quoted(&ringo_exe.to_string_lossy());
+            let env = state_home.map_or(String::new(), |root| {
+                format!("Environment=\"RINGO_RELEASE_HOME={}\"\n", quoted(&root))
+            });
             let service = format!(
                 "[Unit]\nDescription=Ringo scheduled run\n\n\
-                 [Service]\nType=oneshot\nExecStart=\"{exe}\" schedule {subarg}\n"
+                 [Service]\nType=oneshot\n{env}ExecStart=\"{exe}\" schedule {subarg}\n"
             );
             let timer = format!(
                 "[Unit]\nDescription=Ringo schedule timer\n\n\
@@ -1300,19 +1353,6 @@ pub fn render_timer_files(
                 (dir.join("ringo-schedule.service"), service),
                 (dir.join("ringo-schedule.timer"), timer),
             ]
-        }
-        TimerBackend::TaskScheduler => {
-            let path = home.join(".local/share/ringo/schedule-task.txt");
-            let content = format!(
-                "schtasks /Create /F /TN \"RingoSchedule\" /SC ONCE /SD {:02}/{:02}/{:04} /ST {:02}:{:02} /TR \"\\\"{}\\\" schedule {subarg}\"\n",
-                dt.month,
-                dt.day,
-                dt.year,
-                dt.hour,
-                dt.minute,
-                ringo_exe.to_string_lossy()
-            );
-            vec![(path, content)]
         }
         TimerBackend::Unsupported => Vec::new(),
     }
@@ -1334,13 +1374,12 @@ pub fn arm_time_for(due_unix: i64, now: i64) -> i64 {
     } else {
         due_unix + (60 - due_unix.rem_euclid(60))
     };
-    let next_minute = (now.div_euclid(60) + 1) * 60;
+    // a minute that begins while the entry is still being loaded is gone, and launchd would wait a year for the next
+    let next_minute = ((now + 15).div_euclid(60) + 1) * 60;
     rounded_due.max(next_minute)
 }
 
 /// Install or update the single per-user OS timer for `due_unix`. Removes it when `due_unix` is `None`.
-/// When `in_timer_job` is true on macOS, spawns a detached reload outside the running launchd job so `bootout`
-/// cannot terminate the job before `bootstrap` completes.
 pub fn sync_os_timer(
     backend: TimerBackend,
     home: &Path,
@@ -1376,78 +1415,74 @@ fn sync_os_timer_inner(
         state_file::replace(path, content.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     match backend {
-        TimerBackend::Launchd => {
-            let plist = &files[0].0;
-            let uid = current_uid();
-            let domain = format!("gui/{uid}");
-            if in_timer_job {
-                // Run bootout + bootstrap from a detached helper so launchd does not kill us mid-reload.
-                let plist_s = plist.to_string_lossy().replace('\'', "'\\''");
-                let script = format!(
-                    "sleep 1; launchctl bootout '{domain}' '{plist_s}' >/dev/null 2>&1; launchctl bootstrap '{domain}' '{plist_s}' >/dev/null 2>&1"
-                );
-                let _ = Command::new("/bin/sh")
-                    .args(["-c", &script])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-                return Ok(());
-            }
-            let _ = Command::new("launchctl")
-                .args(["bootout", &domain])
-                .arg(plist)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let status = Command::new("launchctl")
-                .args(["bootstrap", &domain])
-                .arg(plist)
-                .status()
-                .map_err(|e| format!("could not run launchctl: {e}"))?;
-            if !status.success() {
-                return Err("launchctl bootstrap failed".into());
-            }
-            Ok(())
-        }
+        TimerBackend::Launchd => launchctl(&files[0].0, true, in_timer_job),
         TimerBackend::SystemdUser => {
-            let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).status();
-            let status = Command::new("systemctl")
-                .args(["--user", "enable", "--now", "ringo-schedule.timer"])
-                .status()
-                .map_err(|e| format!("could not run systemctl: {e}"))?;
-            if !status.success() {
-                return Err("systemctl --user enable failed".into());
-            }
-            Ok(())
+            systemctl(&["daemon-reload"])?;
+            systemctl(&["enable", "ringo-schedule.timer"])?;
+            // `start` leaves a timer that is on already at its old time
+            systemctl(&["restart", "ringo-schedule.timer"])
         }
-        TimerBackend::TaskScheduler => {
-            let dt = tz.local_at(due);
-            let subarg = if is_check { "check-run" } else { "run" };
-            let status = Command::new("schtasks")
-                .args([
-                    "/Create",
-                    "/F",
-                    "/TN",
-                    "RingoSchedule",
-                    "/SC",
-                    "ONCE",
-                    "/SD",
-                    &format!("{:02}/{:02}/{:04}", dt.month, dt.day, dt.year),
-                    "/ST",
-                    &format!("{:02}:{:02}", dt.hour, dt.minute),
-                    "/TR",
-                    &format!("\"{}\" schedule {subarg}", ringo_exe.to_string_lossy()),
-                ])
-                .status()
-                .map_err(|e| format!("could not run schtasks: {e}"))?;
-            if !status.success() {
-                return Err("schtasks /Create failed".into());
-            }
-            Ok(())
-        }
-        TimerBackend::Unsupported => Err("unsupported OS".into()),
+        TimerBackend::Unsupported => Err(backend.disclosure().into()),
     }
+}
+
+/// Unloads the launchd entry by its name, then loads it again from its file or takes the file away. Unloading by the
+/// file's path fails once the file is gone, and leaves the entry in place until the owner logs out. launchd ends the
+/// job it unloads, and with a job whatever is left in the job's process group, so from inside a timer run a helper in a
+/// session of its own does this once the run is over.
+fn launchctl(plist: &Path, load: bool, in_timer_job: bool) -> Result<(), String> {
+    const SCRIPT: &str = r#"
+[ "$3" = 1 ] && sleep 1
+[ "$4" = 1 ] || rm -f "$2"
+launchctl bootout "$1" 2>/dev/null
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  if [ "$4" = 1 ]; then
+    launchctl bootstrap "${1%/*}" "$2" 2>/dev/null && exit 0
+  else
+    launchctl print "$1" >/dev/null 2>&1 || exit 0
+  fi
+  sleep 0.2
+done
+exit 1"#;
+    let flag = |on: bool| if on { "1" } else { "0" };
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", SCRIPT, "sh", &format!("gui/{}/{LAUNCHD_LABEL}", current_uid())])
+        .arg(plist)
+        .args([flag(in_timer_job), flag(load)])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let failed = |e| format!("could not run launchctl: {e}");
+    if in_timer_job {
+        return crate::workbench::os::spawn_apart(&mut cmd).map(drop).map_err(failed);
+    }
+    match cmd.status().map_err(failed)?.success() {
+        true => Ok(()),
+        false if load => Err(format!("launchd did not take {}", plist.display())),
+        false => Err(format!(
+            "launchd still has {LAUNCHD_LABEL}; `launchctl bootout gui/{}/{LAUNCHD_LABEL}` removes it",
+            current_uid()
+        )),
+    }
+}
+
+/// `systemctl --user`, its words kept off the shell's screen.
+fn systemctl(args: &[&str]) -> Result<(), String> {
+    let out = Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run systemctl: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    Err(format!(
+        "systemctl --user {}: {}",
+        args.join(" "),
+        crate::parse::short(said.trim(), 160)
+    ))
 }
 
 /// Remove the single per-user OS timer entry (used when last schedule ends, `/schedule closed off`, or uninstall).
@@ -1457,57 +1492,23 @@ pub fn remove_os_timer(backend: TimerBackend, home: &Path) -> Result<(), String>
 
 fn remove_os_timer_inner(backend: TimerBackend, home: &Path, in_timer_job: bool) -> Result<(), String> {
     match backend {
-        TimerBackend::Launchd => {
-            let plist = home.join("Library/LaunchAgents/com.ringo.schedule.plist");
-            let uid = current_uid();
-            if plist.exists() {
-                fs::remove_file(&plist).map_err(|e| format!("{}: {e}", plist.display()))?;
-            }
-            if in_timer_job {
-                let plist_s = plist.to_string_lossy().replace('\'', "'\\''");
-                let script = format!("sleep 1; launchctl bootout 'gui/{uid}' '{plist_s}' >/dev/null 2>&1");
-                let _ = Command::new("/bin/sh")
-                    .args(["-c", &script])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-            } else {
-                let _ = Command::new("launchctl")
-                    .args(["bootout", &format!("gui/{uid}")])
-                    .arg(&plist)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            Ok(())
-        }
+        TimerBackend::Launchd => launchctl(
+            &home.join(format!("Library/LaunchAgents/{LAUNCHD_LABEL}.plist")),
+            false,
+            in_timer_job,
+        ),
         TimerBackend::SystemdUser => {
-            let _ = Command::new("systemctl")
-                .args(["--user", "disable", "--now", "ringo-schedule.timer"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            for name in ["ringo-schedule.timer", "ringo-schedule.service"] {
-                let p = home.join(".config/systemd/user").join(name);
-                if p.exists() {
-                    fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-                }
+            let files =
+                ["ringo-schedule.timer", "ringo-schedule.service"].map(|n| home.join(".config/systemd/user").join(n));
+            if files.iter().all(|p| !p.exists()) {
+                return Ok(());
             }
-            let _ = Command::new("systemctl")
-                .args(["--user", "daemon-reload"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            Ok(())
-        }
-        TimerBackend::TaskScheduler => {
-            let _ = Command::new("schtasks")
-                .args(["/Delete", "/F", "/TN", "RingoSchedule"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            Ok(())
+            let off = systemctl(&["disable", "--now", "ringo-schedule.timer"]);
+            for p in files.iter().filter(|p| p.exists()) {
+                fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            }
+            let _ = systemctl(&["daemon-reload"]);
+            off
         }
         TimerBackend::Unsupported => Ok(()),
     }
@@ -1567,7 +1568,7 @@ pub fn notify_desktop(text: &str) {
 }
 
 /// Clean minimal environment for a closed-Ringo run (5.5): keeps saved `PATH` and essential OS vars, drops secrets.
-pub fn apply_bare_env(cmd: &mut Command, schedule: &Schedule) {
+pub fn apply_bare_env(cmd: &mut Command, saved_path: Option<&str>) {
     cmd.env_clear();
     for key in [
         "HOME",
@@ -1591,7 +1592,7 @@ pub fn apply_bare_env(cmd: &mut Command, schedule: &Schedule) {
             cmd.env(key, val);
         }
     }
-    if let Some(path) = &schedule.saved_path {
+    if let Some(path) = saved_path {
         cmd.env("PATH", path);
     } else if let Some(path) = std::env::var_os("PATH") {
         cmd.env("PATH", path);
@@ -1601,16 +1602,11 @@ pub fn apply_bare_env(cmd: &mut Command, schedule: &Schedule) {
 }
 
 /// Execute `/schedule check`'s zero-model-call probe (also invoked by the timer as `ringo schedule check-run`).
-/// Uses any saved `PATH` and `agent_paths` from stored schedules so minimal timer environments find installed agents.
+/// Looks where and with what `/schedule check` was asked (`CheckRequest`).
 pub fn run_check_probe(state_root: &Path, repo: &Path) -> Result<String, String> {
-    let store = load_store(state_root).unwrap_or_default();
-    let sample = store
-        .schedules
-        .iter()
-        .find(|s| s.repo_matches(repo))
-        .or_else(|| store.schedules.first());
-    let saved_path = sample.and_then(|s| s.saved_path.as_deref());
-    let agent_paths = sample.map(|s| &s.agent_paths);
+    let request = load_store(state_root)?.check_request;
+    let saved_path = request.as_ref().and_then(|r| r.saved_path.as_deref());
+    let agent_paths = request.as_ref().map(|r| &r.agent_paths);
     let readable = fs::read_dir(repo).is_ok();
     let git_ok = crate::snapshot::git(repo, &["rev-parse", "--is-inside-work-tree"]).is_ok();
     let mut agents_report = Vec::new();
@@ -1647,6 +1643,25 @@ pub fn run_check_probe(state_root: &Path, repo: &Path) -> Result<String, String>
     Ok(text)
 }
 
+/// The last `/schedule check` in a line, or none.
+pub fn check_line(state_root: &Path, tz: &impl WallTz) -> Option<String> {
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(check_path(state_root)).ok()?).ok()?;
+    let yes = |key: &str| if report[key] == true { "yes" } else { "NO" };
+    let agents: Vec<String> = report["agents"]
+        .as_array()?
+        .iter()
+        .filter(|a| a["status"] != "not installed")
+        .filter_map(|a| Some(format!("{} {}", a["agent"].as_str()?, a["status"].as_str()?)))
+        .collect();
+    Some(format!(
+        "  last check, {}: the timer started Ringo · folder can be read: {} · git runs: {} · {}",
+        fmt_local(tz, report["checked_at"].as_i64()?),
+        yes("folder_readable"),
+        yes("git_runs"),
+        agents.join(" · ")
+    ))
+}
+
 /// Re-arm or remove the OS timer based on current `ScheduleStore` state.
 pub fn rearm_timer_if_enabled(state_root: &Path, home: &Path, exe: &Path) -> Result<(), String> {
     rearm_timer_if_enabled_inner(state_root, home, exe, false)
@@ -1662,7 +1677,8 @@ fn rearm_timer_if_enabled_inner(state_root: &Path, home: &Path, exe: &Path, in_t
 }
 
 /// Standalone CLI entry point for `ringo schedule ...`.
-pub fn run_cli(args: &[String]) -> i32 {
+/// `web_access` and `paused_connectors` are the owner's settings, which a run with Ringo closed keeps to as a shell does.
+pub fn run_cli(args: &[String], web_access: bool, paused_connectors: Vec<String>) -> i32 {
     if let Err(msg) = refuse_if_nested() {
         eprintln!("ringo schedule: {msg}");
         return 2;
@@ -1678,7 +1694,14 @@ pub fn run_cli(args: &[String]) -> i32 {
         .unwrap_or_else(|_| PathBuf::from("."));
     let sub = args.first().map(String::as_str).unwrap_or("list");
     match sub {
-        "run" => match run_due_closed(&state_root, &home, &exe) {
+        "run" => match run_due_closed(&ClosedRun {
+            state_root: &state_root,
+            home: &home,
+            exe: &exe,
+            web_access,
+            paused_connectors,
+            by_timer: true,
+        }) {
             Ok(msg) => {
                 if !msg.is_empty() {
                     println!("{msg}");
@@ -1692,11 +1715,19 @@ pub fn run_cli(args: &[String]) -> i32 {
         },
         "check-run" => {
             let store = load_store(&state_root).unwrap_or_default();
-            let target = store.schedules.first().map(|s| s.repo.clone()).unwrap_or(repo);
-            match run_check_probe(&state_root, &target) {
+            if let Some(path) = store.check_request.as_ref().and_then(|r| r.saved_path.as_deref()) {
+                take_path(path);
+            }
+            let target = store.check_request.as_ref().map_or(repo, |r| r.repo.clone());
+            let checked = run_check_probe(&state_root, &target);
+            // the check took the one entry: the schedules get it back, or it goes
+            let armed = match store.closed_timer_enabled {
+                true => rearm_timer_if_enabled_inner(&state_root, &home, &exe, true),
+                false => remove_os_timer_inner(TimerBackend::current(), &home, true),
+            };
+            match checked.and_then(|text| armed.map(|()| text)) {
                 Ok(text) => {
                     println!("{text}");
-                    let _ = rearm_timer_if_enabled_inner(&state_root, &home, &exe, true);
                     0
                 }
                 Err(e) => {
@@ -1705,19 +1736,22 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
             }
         }
-        "closed" if args.get(1).map(String::as_str) == Some("off") => {
-            let _ = remove_os_timer(TimerBackend::current(), &home);
-            let _ = with_store_mut(&state_root, |store| {
-                store.closed_timer_enabled = false;
-                store.closed_timer_consent = false;
-                Ok(())
-            });
-            println!("closed-Ringo timer removed.");
-            0
-        }
+        "closed" if args.get(1).map(String::as_str) == Some("off") => match turn_closed_off(&state_root, &home) {
+            Ok(()) => {
+                println!("closed-Ringo timer removed.");
+                0
+            }
+            Err(e) => {
+                eprintln!("ringo schedule: {e}");
+                1
+            }
+        },
         "list" | "" => match load_store(&state_root) {
             Ok(store) => {
                 println!("{}", format_list(&store, &repo, &SystemTz));
+                if let Some(line) = check_line(&state_root, &SystemTz) {
+                    println!("{line}");
+                }
                 0
             }
             Err(e) => {
@@ -1743,17 +1777,58 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
         }
         _ => {
-            eprintln!("{SCHEDULE_USAGE}");
+            eprintln!("usage: ringo schedule [list | drop N | closed off] (/schedule in the shell makes them)");
             2
         }
     }
 }
 
+/// `closed off`: no run without an open shell from here on, also when the system's entry could not be taken away.
+pub fn turn_closed_off(state_root: &Path, home: &Path) -> Result<(), String> {
+    with_store_mut(state_root, |store| {
+        store.closed_timer_enabled = false;
+        store.closed_timer_consent = false;
+        store.check_timer_consent = false;
+        Ok(())
+    })?;
+    remove_os_timer(TimerBackend::current(), home)
+}
+
+/// Makes the `PATH` a schedule was made with this process's own: a timer's is bare, and `git` may need programs that are
+/// not on it. Only a timer run calls it, before it starts its first thread.
+fn take_path(path: &str) {
+    // SAFETY: no other thread is there yet to read the environment.
+    unsafe { std::env::set_var("PATH", path) };
+}
+
+/// What a run with Ringo closed works with.
+pub struct ClosedRun<'a> {
+    pub state_root: &'a Path,
+    pub home: &'a Path,
+    pub exe: &'a Path,
+    pub web_access: bool,
+    pub paused_connectors: Vec<String>,
+    /// The system's timer started this process for it, so it may notify the owner and set the timer again.
+    pub by_timer: bool,
+}
+
 /// Entry point invoked by the OS timer (`ringo schedule run`): runs due schedules whose folder has no open shell,
-/// always using a detached worktree copy for editing turns, declining any permission prompt, timing out after
+/// one a start, always using a detached worktree copy for editing turns, declining any permission prompt, timing out after
 /// `closed_timeout_secs`, sending a sanitized desktop notification, re-arming the single timer, and exiting.
-pub fn run_due_closed(state_root: &Path, home: &Path, exe: &Path) -> Result<String, String> {
+pub fn run_due_closed(run: &ClosedRun<'_>) -> Result<String, String> {
     refuse_if_nested()?;
+    let (state_root, home) = (run.state_root, run.home);
+    let store = load_store(state_root)?;
+    // `closed off` holds also where an entry was left behind
+    if run.by_timer && !store.closed_timer_enabled {
+        return remove_os_timer_inner(TimerBackend::current(), home, true).map(|()| String::new());
+    }
+    let _runner = acquire_runner_lock(state_root)?;
+    let notify = |agent: Agent, verb: &str, repo: &Path| {
+        if run.by_timer {
+            notify_desktop(&notification_text(agent.name(), verb, repo));
+        }
+    };
     let now = now_unix();
     let pid = std::process::id();
     let claimed = claim_next_due(
@@ -1766,7 +1841,7 @@ pub fn run_due_closed(state_root: &Path, home: &Path, exe: &Path) -> Result<Stri
         },
         |_| false,
         |repo| is_shell_open(state_root, repo),
-        pid_alive,
+        |pid| runner_alive(state_root, pid),
     )?;
     let mut notes = Vec::new();
     for outcome in claimed {
@@ -1774,24 +1849,45 @@ pub fn run_due_closed(state_root: &Path, home: &Path, exe: &Path) -> Result<Stri
             ClaimOutcome::Run { schedule, late } => {
                 let agent = Agent::from_name(&schedule.agent).ok_or_else(|| {
                     let msg = format!("unknown agent `{}`", schedule.agent);
-                    let _ = finish_run(state_root, schedule.id, false, None, Some(msg.clone()), now_unix());
+                    let _ = finish_run(
+                        state_root,
+                        schedule.id,
+                        RunEnd::Failed,
+                        None,
+                        Some(msg.clone()),
+                        now_unix(),
+                    );
                     msg
                 });
                 let Ok(agent) = agent else {
                     continue;
                 };
+                if run.by_timer
+                    && let Some(path) = &schedule.saved_path
+                {
+                    take_path(path);
+                }
                 // Open a fresh Session purely for this single closed run.
                 let mut session = match crate::Session::with_state_home(&schedule.repo, state_root, home) {
                     Ok(s) => s,
                     Err(e) => {
-                        let _ = finish_run(state_root, schedule.id, false, None, Some(e.clone()), now_unix());
-                        notify_desktop(&notification_text(agent.name(), "stopped", &schedule.repo));
+                        let _ = finish_run(
+                            state_root,
+                            schedule.id,
+                            RunEnd::Failed,
+                            None,
+                            Some(e.clone()),
+                            now_unix(),
+                        );
+                        notify(agent, "stopped", &schedule.repo);
                         continue;
                     }
                 };
                 // Enforce schedule mode (never `full`) and bare agent path snapshot.
                 session.mode = schedule.mode.to_session();
                 session.scheduled_closed = true;
+                session.web_access = run.web_access;
+                session.paused_connectors = run.paused_connectors.clone();
                 session.scheduled_path = schedule.saved_path.clone();
                 if let Some(full) = schedule.agent_paths.get(agent.name()) {
                     session.programs.insert(agent, full.clone());
@@ -1799,16 +1895,30 @@ pub fn run_due_closed(state_root: &Path, home: &Path, exe: &Path) -> Result<Stri
                 let edit = schedule.mode != ScheduleMode::Read;
                 if edit && !session.git {
                     let msg = "refused: closed-Ringo editing schedule requires a git repository (never edits the owner's folder directly)".to_string();
-                    let _ = finish_run(state_root, schedule.id, false, None, Some(msg.clone()), now_unix());
-                    notify_desktop(&notification_text(agent.name(), "stopped", &schedule.repo));
+                    let _ = finish_run(
+                        state_root,
+                        schedule.id,
+                        RunEnd::Failed,
+                        None,
+                        Some(msg.clone()),
+                        now_unix(),
+                    );
+                    notify(agent, "stopped", &schedule.repo);
                     notes.push(msg);
                     continue;
                 }
                 let id = match session.launch_agent(agent, edit, &schedule.text) {
                     Ok(id) => id,
                     Err(e) => {
-                        let _ = finish_run(state_root, schedule.id, false, None, Some(e.clone()), now_unix());
-                        notify_desktop(&notification_text(agent.name(), "stopped", &schedule.repo));
+                        let _ = finish_run(
+                            state_root,
+                            schedule.id,
+                            RunEnd::Failed,
+                            None,
+                            Some(e.clone()),
+                            now_unix(),
+                        );
+                        notify(agent, "stopped", &schedule.repo);
                         notes.push(e);
                         continue;
                     }
@@ -1838,7 +1948,8 @@ pub fn run_due_closed(state_root: &Path, home: &Path, exe: &Path) -> Result<Stri
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 let job = &session.jobs[id - 1];
-                let ok = !timed_out && job.status == crate::Status::Done;
+                let end = if timed_out { RunEnd::Failed } else { RunEnd::of(job) };
+                let ok = end == RunEnd::Done;
                 let total_tokens = job.tokens.total();
                 let tokens = (total_tokens > 0).then_some(total_tokens);
                 let status_label = if timed_out {
@@ -1847,6 +1958,8 @@ pub fn run_due_closed(state_root: &Path, home: &Path, exe: &Path) -> Result<Stri
                     "needed you".to_string()
                 } else if ok {
                     if late { "done (late)" } else { "done" }.to_string()
+                } else if end == RunEnd::PlanLimit {
+                    "skipped: plan limit used up".to_string()
                 } else {
                     "failed".to_string()
                 };
@@ -1867,13 +1980,14 @@ pub fn run_due_closed(state_root: &Path, home: &Path, exe: &Path) -> Result<Stri
                     base: job.base.clone(),
                     job_dir: Some(job.dir.clone()),
                     tokens_used: tokens,
-                    seen: false,
                 };
                 let _ = with_store_mut(state_root, |store| {
                     store.closed_runs.push(summary);
+                    let old = store.closed_runs.len().saturating_sub(KEEP_CLOSED_RUNS);
+                    store.closed_runs.drain(..old);
                     Ok(())
                 });
-                let _ = finish_run(state_root, schedule.id, ok, tokens, note, now_unix());
+                let _ = finish_run(state_root, schedule.id, end, tokens, note, now_unix());
                 let verb = if needed_you.is_some() {
                     "needs you"
                 } else if ok {
@@ -1881,13 +1995,15 @@ pub fn run_due_closed(state_root: &Path, home: &Path, exe: &Path) -> Result<Stri
                 } else {
                     "stopped"
                 };
-                notify_desktop(&notification_text(agent.name(), verb, &schedule.repo));
+                notify(agent, verb, &schedule.repo);
                 notes.push(format!("schedule #{}: {verb}", schedule.id));
             }
             other => notes.push(format!("{other:?}")),
         }
     }
-    let _ = rearm_timer_if_enabled_inner(state_root, home, exe, true);
+    if run.by_timer {
+        rearm_timer_if_enabled_inner(state_root, home, run.exe, true)?;
+    }
     Ok(notes.join("\n"))
 }
 
@@ -2110,7 +2226,7 @@ mod tests {
         .unwrap();
         assert!(matches!(ov.as_slice(), [ClaimOutcome::SkippedOverlap(_)]));
         // Finish run 1 with unknown tokens -> stays unknown
-        finish_run(&dir, s.id, true, None, None, t0 + 7300).unwrap();
+        finish_run(&dir, s.id, RunEnd::Done, None, None, t0 + 7300).unwrap();
         let after1 = load_store(&dir).unwrap();
         assert_eq!(after1.schedules[0].tokens_label(), "unknown");
 
@@ -2146,7 +2262,7 @@ mod tests {
         .unwrap();
         assert!(matches!(late.as_slice(), [ClaimOutcome::Run { late: true, .. }]));
         calls += 1;
-        finish_run(&dir, s.id, true, Some(500), None, t0 + 12_700).unwrap();
+        finish_run(&dir, s.id, RunEnd::Done, Some(500), None, t0 + 12_700).unwrap();
 
         // Run 3 (hits max_runs = 3)
         let r3 = claim_next_due(
@@ -2164,7 +2280,7 @@ mod tests {
         .unwrap();
         assert!(matches!(r3.as_slice(), [ClaimOutcome::Run { .. }]));
         calls += 1;
-        finish_run(&dir, s.id, true, Some(300), None, t0 + 14_500).unwrap();
+        finish_run(&dir, s.id, RunEnd::Done, Some(300), None, t0 + 14_500).unwrap();
 
         // Past max_runs -> 0 more calls ever
         let r4 = claim_next_due(
@@ -2287,7 +2403,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(c.len(), 1);
-            finish_run(&dir, s.id, false, None, None, t0 + i * 60 + 5).unwrap();
+            finish_run(&dir, s.id, RunEnd::Failed, None, None, t0 + i * 60 + 5).unwrap();
         }
         let st = load_store(&dir).unwrap();
         assert_eq!(st.schedules[0].status, ScheduleStatus::Stopped);
@@ -2319,6 +2435,179 @@ mod tests {
         assert_eq!(msg, "Ringo: claude needs you · my]9;badproj");
         assert!(!msg.contains('\x1b') && !msg.contains('\x07'));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn made(dir: &Path, spec: &str, now: i64) -> Schedule {
+        let repo = dir.join("proj");
+        fs::create_dir_all(&repo).unwrap();
+        let ScheduleSpec::Create {
+            cadence,
+            due_at,
+            text,
+            max_runs,
+            ends_at,
+            ..
+        } = parse_schedule_args(spec, &FakeDstTz, now).unwrap()
+        else {
+            panic!("{spec}");
+        };
+        let s = Schedule {
+            id: 0,
+            repo,
+            agent: "claude".into(),
+            text,
+            cadence,
+            mode: ScheduleMode::Ask,
+            status: ScheduleStatus::Active,
+            created_at: now,
+            due_at,
+            max_runs,
+            ends_at,
+            runs_started: 0,
+            runs_finished: 0,
+            skipped: 0,
+            consecutive_failures: 0,
+            tokens_used: None,
+            tokens_partial: false,
+            last_fired_at: None,
+            last_note: None,
+            running_pid: None,
+            last_late: false,
+            saved_path: None,
+            agent_paths: BTreeMap::new(),
+            closed_timeout_secs: DEFAULT_CLOSED_TIMEOUT_SECS,
+        };
+        add_schedule(dir, s).unwrap()
+    }
+
+    fn claimed(dir: &Path, now: i64) -> Vec<ClaimOutcome> {
+        let (repo_filter, tz, pid) = (None, &FakeDstTz, std::process::id());
+        let req = ClaimRequest {
+            repo_filter,
+            tz,
+            now,
+            pid,
+        };
+        claim_next_due(dir, req, |_| false, |_| false, |pid| runner_alive(dir, pid)).unwrap()
+    }
+
+    fn only(dir: &Path) -> Schedule {
+        load_store(dir).unwrap().schedules.pop().unwrap()
+    }
+
+    #[test]
+    fn a_run_is_its_process_own_only_while_that_holds_its_lock() {
+        let dir = std::env::temp_dir().join(format!("ringo-sched-own-{}", crate::task::request_id()));
+        let t0 = unix_from_utc_ymd_hm(2026, 6, 1, 12, 0);
+        made(&dir, "every 1h --runs 5 ping", t0);
+        // the number of this process is alive throughout, as it is after `/restart`
+        let lock = acquire_runner_lock(&dir).unwrap();
+        assert!(matches!(
+            claimed(&dir, t0 + 3600).as_slice(),
+            [ClaimOutcome::Run { late: false, .. }]
+        ));
+        assert!(matches!(
+            claimed(&dir, t0 + 7200).as_slice(),
+            [ClaimOutcome::SkippedOverlap(_)]
+        ));
+        drop(lock);
+        // the time after that is run, and the one that was cut short is not
+        let next = claimed(&dir, t0 + 10_800);
+        assert!(
+            matches!(
+                next.as_slice(),
+                [ClaimOutcome::Interrupted(_), ClaimOutcome::Run { .. }]
+            ),
+            "{next:?}"
+        );
+        assert_eq!(only(&dir).runs_started, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_time_given_back_is_still_run_and_the_timer_is_set_while_a_run_goes_on() {
+        let dir = std::env::temp_dir().join(format!("ringo-sched-back-{}", crate::task::request_id()));
+        let t0 = unix_from_utc_ymd_hm(2026, 6, 1, 12, 0);
+        let s = made(&dir, "every 1h --runs 5 ping", t0);
+        let _lock = acquire_runner_lock(&dir).unwrap();
+        // started by a timer that knows whole minutes: on time
+        assert!(matches!(
+            claimed(&dir, t0 + 3660).as_slice(),
+            [ClaimOutcome::Run { late: false, .. }]
+        ));
+        assert_eq!(earliest_global_due(&load_store(&dir).unwrap()), Some(t0 + 7200));
+        release_unstarted_claim(&dir, s.id).unwrap();
+        assert_eq!(only(&dir).runs_started, 0);
+        assert!(matches!(
+            claimed(&dir, t0 + 4500).as_slice(),
+            [ClaimOutcome::Run { late: true, .. }]
+        ));
+        assert_eq!((only(&dir).runs_started, only(&dir).due_at), (1, t0 + 3660 + 3600));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_used_up_plan_is_no_failure_and_the_store_stays_small() {
+        let dir = std::env::temp_dir().join(format!("ringo-sched-plan-{}", crate::task::request_id()));
+        let t0 = unix_from_utc_ymd_hm(2026, 6, 1, 12, 0);
+        let s = made(&dir, "every 1m --runs 9 ping", t0);
+        let _lock = acquire_runner_lock(&dir).unwrap();
+        for i in 1..=4 {
+            assert!(matches!(
+                claimed(&dir, t0 + i * 60).as_slice(),
+                [ClaimOutcome::Run { .. }]
+            ));
+            finish_run(&dir, s.id, RunEnd::PlanLimit, None, None, t0 + i * 60 + 1).unwrap();
+        }
+        let now = only(&dir);
+        assert_eq!(
+            (now.status, now.skipped, now.consecutive_failures),
+            (ScheduleStatus::Active, 4, 0)
+        );
+        assert!(now.last_note.unwrap().contains("plan limit"));
+
+        // nothing to do, nothing written
+        let written = || fs::metadata(store_path(&dir)).unwrap().modified().unwrap();
+        let before = written();
+        assert!(claimed(&dir, t0 + 241).is_empty());
+        assert_eq!(written(), before);
+
+        for _ in 0..KEEP_FINISHED + 5 {
+            let done = made(&dir, "in 1m x", t0);
+            finish_run(&dir, done.id, RunEnd::Done, Some(1), None, t0).unwrap();
+        }
+        let kept = load_store(&dir).unwrap().schedules;
+        assert_eq!(
+            kept.len(),
+            KEEP_FINISHED + 2,
+            "the finished ones, the last one made and the one that goes on"
+        );
+        assert!(kept.iter().any(|k| k.id == s.id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_timer_entry_is_never_set_for_a_minute_that_is_gone_once_it_is_loaded() {
+        assert_eq!(
+            arm_time_for(600, 1190),
+            1260,
+            "ten seconds before a minute begins is too close to it"
+        );
+        assert_eq!(arm_time_for(600, 1180), 1200);
+        let odd = Path::new("/home/me/100%/a \"b\"/ringo");
+        let unit = &render_timer_files(
+            TimerBackend::SystemdUser,
+            Path::new("/home/me"),
+            odd,
+            0,
+            &FakeDstTz,
+            false,
+        )[0]
+        .1;
+        assert!(
+            unit.contains(r#"ExecStart="/home/me/100%%/a \"b\"/ringo" schedule run"#),
+            "{unit}"
+        );
     }
 
     #[test]

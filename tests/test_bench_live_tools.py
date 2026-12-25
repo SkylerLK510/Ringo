@@ -35,7 +35,7 @@ class LiveTools(unittest.TestCase):
         suite = dict(tasks=["x", "y"], models={"claude": "a", "codex": "b"})
         arms = list(bench.MODES)
         rows = list(bench.schedule(suite, arms, len(arms), 5))
-        self.assertEqual(len(rows), 64)
+        self.assertEqual(len(rows), len(suite["tasks"]) * len(suite["models"]) * len(arms) * len(arms))
         self.assertEqual(rows, list(bench.schedule(suite, arms, len(arms), 5)))
         for provider in suite["models"]:
             for task in suite["tasks"]:
@@ -69,6 +69,9 @@ class LiveTools(unittest.TestCase):
             self.assertIsNone(bench.cost_per_pass([dict(row, **change)])["weighted_per_pass"])
         codex = dict(row, provider="codex", model="gpt-6-astra")
         self.assertEqual(bench.cost_per_pass([codex])["weighted_per_pass"], 0.0025)
+        for model, known in (("gpt-6-astra", True), ("gpt-6-sol", False)):
+            helped = dict(codex, usage=[dict(provider="codex", model="gpt-6-astra"), dict(provider="codex", model=model)])
+            self.assertEqual(bench.cost_per_pass([helped])["weighted_per_pass"] is not None, known)
 
     def test_usage_models_names_every_model_a_turn_used(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -80,6 +83,10 @@ class LiveTools(unittest.TestCase):
                 json.dumps(dict(type="result", modelUsage={"a": {}, "earlier": {}},
                                 model_usage_since_last_result={"a": {}, "b": {}}))]))
             self.assertEqual(bench.usage_models(Path(tmp)), ["a", "b"])
+            helper = path.parents[1] / "2/events.jsonl"
+            helper.parent.mkdir()
+            helper.write_text(json.dumps(dict(type="result", modelUsage={"c": {}})))
+            self.assertEqual(bench.usage_models(Path(tmp)), ["a", "b", "c"])
 
     def test_cost_is_withheld_from_an_incomplete_comparison(self):
         rows = [dict(provider="codex", arm=arm, task="x", repeat=i, model_id="m", model="m",
@@ -197,6 +204,23 @@ print(json.dumps(dict(offered=mode, done=True, tree=str(repo), reply='', model='
                         bench.turn(root, row, root, root, 1, dict(access="read", files={}))
                     self.assertEqual(run.call_count, 1)
 
+    def test_nothing_of_the_agent_that_started_it_reaches_the_driver(self):
+        env = dict(PATH="/bin", HOME="/h", CLAUDECODE="1", CLAUDE_EFFORT="high", T3CODE_X="1", RINGO_TEAM="1",
+                   CLAUDE_CONFIG_DIR="/c")
+        self.assertEqual(bench.clean_env(env), dict(PATH="/bin", HOME="/h", CLAUDE_CONFIG_DIR="/c"))
+
+    @unittest.skipIf(bench.os.name == "nt", "a link needs a privilege there")
+    def test_ringo_sees_the_settings_claude_will_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "source").mkdir()
+            (root / "source/file").write_text("x")
+            (root / ".claude").mkdir()
+            (root / ".claude/settings.json").write_text('{"enabledPlugins": {"p": true}}')
+            with patch.object(bench.Path, "home", return_value=root):
+                bench.prepare(root / "run", root / "source", bench.snapshot(root / "source"))
+            self.assertIn("enabledPlugins", (root / "run/home/.claude/settings.json").read_text())
+
     def test_outer_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -219,7 +243,7 @@ print(json.dumps(dict(offered=mode, done=True, tree=str(repo), reply='', model='
             (case / "source/.gitignore").write_text("cache.bin\n")
             (case / "prompt.txt").write_text("placeholder")
             (case / "grade.py").write_text("from pathlib import Path\n"
-                                           "raise SystemExit(int(Path('file').read_text() != '1'))")
+                                           "raise SystemExit(int(Path('file').read_text() != 'additive'))")
             bench.save(suite / "suite.json", dict(tasks={"x": "write"}, models={"codex": "m"}))
             (root / "examples").mkdir()
             driver, binary = bench.binaries_for(root)
@@ -230,7 +254,7 @@ repo = pathlib.Path.cwd() / 'repo'
 assert (repo / 'file').read_text() == 'start'
 (repo / 'cache.bin').write_text('ignored')
 (repo / 'file').write_text(os.environ['RINGO_NATIVE_TOOLS'])
-print(json.dumps(dict(offered='additive' if os.environ['RINGO_NATIVE_TOOLS']=='1' else 'baseline',
+print(json.dumps(dict(offered='additive' if os.environ['RINGO_NATIVE_TOOLS']=='additive' else 'baseline',
                       done=True, tree=str(repo), reply='', model='m', tokens=5, denied=0)))
 """)
             # Windows cannot execute a Python fixture via its shebang.
@@ -247,6 +271,11 @@ print(json.dumps(dict(offered='additive' if os.environ['RINGO_NATIVE_TOOLS']=='1
                 self.assertFalse(out.exists())
                 with patch("sys.argv", bench.sys.argv + ["--live"]), patch.object(bench.subprocess, "run", launch):
                     self.assertEqual(bench.main(), 0)
+            # an unscored turn an arm first, which no result counts
+            warm = [json.loads(p.read_text()) for p in sorted(out.glob("warm-*.json"))]
+            self.assertEqual(sorted(w["arm"] for w in warm), ["additive", "baseline"])
+            self.assertTrue(all(w["done"] and "verified" not in w for w in warm))
+            self.assertEqual(len(json.loads((out / "plan.json").read_text())["rows"]), 2)
             self.assertEqual(json.loads((out / "summary.json").read_text())["codex/additive"]["wins"], 1)
             self.assertEqual(json.loads((out / "1.json").read_text())["changed"], ["file"])
             self.assertEqual((case / "source/file").read_text(), "start")

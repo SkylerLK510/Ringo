@@ -262,11 +262,13 @@ impl AdapterProtocol for ClaudeAdapter {
     }
 
     fn cache_ttl_s(&self) -> u64 {
-        context_policy::CLAUDE_TTL_S
+        let ttl = std::env::var("CLAUDE_CODE_PROMPT_CACHE_TTL").ok();
+        let force_5m = std::env::var("FORCE_PROMPT_CACHING_5M").ok();
+        context_policy::claude_ttl_s(ttl.as_deref(), force_5m.as_deref())
     }
 
     fn price_model(&self) -> context_policy::Price {
-        context_policy::Price::CLAUDE
+        context_policy::Price::claude(self.cache_ttl_s())
     }
 
     fn surface_and_billing(&self) -> (&'static str, &'static str) {

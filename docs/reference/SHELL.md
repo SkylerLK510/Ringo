@@ -410,8 +410,9 @@ so earlier replies reflow at the current terminal width. Older text-only convers
 terminal: after every turn and at the end, the shell keeps what /restart hands on (each agent's conversation, the turns
 it has yet to hear, its size and Ringo's record, whether /separate is on, and which agent's last turn called a
 connector, so a follow-up keeps them) in `resume.json`, written whole and then renamed. The list shows the
-newest ten for this folder by the owner's latest message. Once the shell that went on keeps its own, the old file is
-renamed `resumed.json`, so one conversation is listed once. /restart goes through the same file. The manual, the step-by-step [user guide](../guides/USER-GUIDE.md), is not on screen until you ask for it: `/help` (or
+newest ten for this folder by the owner's latest message. `ringo --resume WORDS` and `/find WORDS` search the saved
+text of every project's conversations, newest first. `/name TEXT` names the present one. Choosing a conversation from
+another folder says which folder it belongs to and does not change folder. `resume.json` also keeps unapplied copies (folder, base commit, starting HEAD, agent, title, outcome, applied files/hunks, notes, branch, commit, pushed remote, PR, and copy conversation id) so finished copies survive `/restart` and `ringo --resume` with their previous number shown as `(was #N)` without being re-counted in `/usage` or added to agents' conversation records. `/quit` names waiting copies and reminds you that `ringo --resume` brings them back without blocking. A copy whose folder or base commit is gone is named once and left out. Older `resume.json` files without copies still open. The manual, the step-by-step [user guide](../guides/USER-GUIDE.md), is not on screen until you ask for it: `/help` (or
 `/usrman`) prints it into the conversation, followed by the settings in force, and `?` prints just its keys.
 
 | You type | What happens |
@@ -437,9 +438,18 @@ renamed `resumed.json`, so one conversation is listed once. /restart goes throug
 | `@codex! TASK` | Codex in its own copy of the folder (a git worktree of it as it is now, uncommitted changes included); nothing reaches your files until `/apply` |
 | `@codex @claude TASK`, `@all TASK` | the same task to several agents at once, each in its own copy, to compare |
 | `{#N}` inside a task | hands job N's reply (and its change) to the agent; the shell shows exactly what was added |
-| `/diff N`, `/apply N`, `/drop N` | see a copy's change, apply it to your files (uncommitted, onto what is there now), remove the copy |
+| `@src/lib.rs`, `@src/lib.rs:40-80`, `@src/`, `@diff` | point the agent at a file, some of its lines, a folder, or the uncommitted changes. The path is sent, not the text, unless a line range or a small diff asks for it. An agent's name wins over a file of the same name |
+| `/alerts off\|bell\|notify` | a bell or a notification when a turn ends or waits, only while the terminal is not focused (default `bell`; remembered) |
+| `/find WORDS`, `/name TEXT` | search saved conversations, or name this one |
+| `/diff N [PATH\|--all]` | list a copy's changed files with lines added and removed (renames appear as two rows naming each other), show one file's numbered hunks, or print the whole binary patch with `--all` |
+| `/apply N [PATH\|PATH:1,3 ...] [--allow-protected]` | apply all remaining changes, named files, or selected hunks from a copy (uncommitted, onto what is there now). Hunks apply to modified text files only; new, deleted, renamed, binary, and mode-changed files go whole. Guardrails check only what is being applied, and a failed check leaves the folder, index, and job unchanged |
+| `/note N [PATH:LINE TEXT\|send]` | keep line comments beside job N's copy (surviving restarts), list them, or send all unsent comments back as one turn in the same copy and same conversation |
+| `/commit N [NAME]` | show the commit message and branch (`ringo/NAME`, defaulting to a short form of the task), ask, then commit job N's change starting from the commit HEAD was on when the job began (excluding uncommitted work from then via `git merge-tree`; refusing conflicts), using your git name, email, and signing setting with no added trailer and no commit hooks run, without touching your index, files, branch, or stash |
+| `/push N` | show the remote, full refspec (`refs/heads/ringo/NAME:refs/heads/ringo/NAME`), and commits, ask, then push with `--no-verify` (never force, never the default branch) |
+| `/pr N [logs\|fix\|rerun\|watch]` | show title, text, and base, ask, then open a PR with `gh pr create --head --base --title --body-file` (or show its state, reviews, and JSON checks; exit code 8 means pending, unknown buckets count as neither pass nor fail); `logs` prints the tail of failed step logs; `fix` sends bounded untrusted logs and review comments back to the agent in the same copy without `{#N}` or `@file` expansion; `rerun` asks then reruns failed runs; `watch` polls from 30s up to 5m for at most 2 hours via the event loop's deadline (no merge command: merging stays on GitHub) |
+| `/drop N [--force]` | remove a copy; refuses when changes were not applied unless `--force` is given (an unchanged copy is removed at once) |
 | `/restart` | start the installed Ringo in this terminal, the conversations going on (applies an update; see Ringo's own updates) |
-| `/schedule ...` | schedule one-shot or bounded repeating tasks for this folder (`in`, `at`, `every`, `drop`, `closed on\|off`, `check`); never runs in `full` mode, and closed-Ringo editing runs use a detached copy |
+| `/schedule ...` | schedule one-shot or bounded repeating tasks for this folder (`in`, `at`, `every`, `drop`, `closed on\|off`, `check`); never runs in `full` mode, and closed-Ringo editing runs use a detached copy. [Guide](../guides/USER-GUIDE.md#secrets-and-schedules) |
 | `/update`, `/update approve` | update the agents found out of date; when a release runs the pipelines, check this Ringo's against it offline, then move them on your approval (see The pipelines' release) |
 | `/show N`, `/kill N` (`claude@3` for a command an agent left in the background), `/copy`, `/backend SPEC`, `/theme NAME`, `/setup`, `/quit` | print a job's log (its last 2,000 lines; the whole stream is in its folder), stop it with everything it started, copy the last answer, set the backend for `/ask` and pipelines, change colours, add an agent, quit |
 
@@ -517,10 +527,11 @@ One switch sets how far every agent may act without asking; it applies to the tu
 | `ask` (the default) | reads, and edits files in its folder (yours, or its copy), freely: Claude Code's accept-edits mode, in which plain file commands such as `mkdir` there run without asking; every other action waits for you: a command such as `curl`, `gh` or `npm`, a connector call, a file outside its folder | works inside its sandbox (`workspace-write`: edits in its folder, no network); it cannot stop to ask, so what the sandbox refuses fails |
 | `auto` | Claude Code's auto mode: it acts on its own and its safety review blocks what is dangerous; what that review blocks repeatedly, and what an always-ask rule names, waits for you | approvals `on-request` with Codex's own reviewer answering them (`approvalsReviewer: auto_review`, what `--approve-for-me` sets), and the network on in the sandbox, for git, gh and installs, on every turn, a resumed one too |
 | `read` | no edits, no commands, no connectors; `@agent!` is refused | read-only sandbox; `@agent!` is refused |
-| `full` | commands run at once with no sandbox, through Ringo's own tool only; an always-ask rule still waits for you. Needs `RINGO_NATIVE_TOOLS=strict` ([Full access](NATIVE-TOOLS.md#full-access)) | the same |
+| `full` | commands run at once with no sandbox, through Ringo's own tool only; an always-ask rule still waits for you. Needs `RINGO_NATIVE_TOOLS=1` ([Full access](NATIVE-TOOLS.md#full-access)) | the same |
 
-With `RINGO_NATIVE_TOOLS=strict` both agents work through Ringo's own tool, and the table in
-[Strict mode](NATIVE-TOOLS.md#strict-mode) holds instead: on macOS and Linux commands run in Ringo's sandbox, and Codex asks you too.
+With `RINGO_NATIVE_TOOLS=1` both agents have Ringo's own tool [beside theirs](NATIVE-TOOLS.md#beside-an-agents-own-tools).
+In `read` mode that tool may run commands on macOS and Linux, in Ringo's sandbox: they write nothing here and have no network.
+With `strict` they have nothing else, and the table in [Strict mode](NATIVE-TOOLS.md#strict-mode) holds instead: on macOS and Linux commands run in Ringo's sandbox, and Codex asks you too.
 
 When an agent waits, a box takes the place of the input and says in plain words what it wants (to run a command,
 open a web page, use a connector), shows the whole action, every line of a command included, and offers the answers:
@@ -844,11 +855,11 @@ that cutoff until it has measured the agent's base context.
 starts with the saved choice unless `RINGO_CONTEXT` is set. `adaptive` and `off` are the modes below. A window `W`
 from 200k to 1M (`/compaction 400k`; `Compaction::parse` reads `400k`, `1m`, `400000` and bare thousands as Claude
 Code does) is the static size test at `handoff_at = 4W/5`, so 200k gives the 160k default. It is also told to the
-agents: Claude Code gets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=W` in place of `DISABLE_AUTO_COMPACT=1`, and Codex
+agents: Claude Code gets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=W` in place of 800,000, and Codex
 `model_auto_compact_token_limit=9W/10` in place of 1,000,000. A turn that outgrows the window mid-way is then
 compacted by the agent instead of overflowing, and a window past the model's own is capped by the agent. An owner's
 own native setting still wins. `RINGO_CONTEXT=static` and an evaluation arm's `static` keep native compaction held
-off, so a matched evaluation is unchanged.
+back to the model's limit, so a matched evaluation differs only in a turn that would have failed there.
 
 `RINGO_CONTEXT`, read when the session opens, chooses how the between-turn decision is made for Codex and Claude
 threads that can be resumed:
@@ -863,7 +874,9 @@ threads that can be resumed:
   that only just pays throws the conversation away for nothing) and at least 6,400 tokens. Revision 4 replaces the
   call-count forecast with a fixed per-call threshold. The 6,400 estimate comes from dividing the original 32,000-token
   margin by its baseline of five calls. The threshold drops to zero above `handoff_at` or once
-  idle time exceeds the assumed cache life (30 minutes for Codex, 1 hour for Claude). Worked, with B = 13k and
+  idle time exceeds the assumed cache life (30 minutes for Codex, 1 hour for Claude, or 5 minutes when Claude Code's
+  own variables ask for that; the agent's own resumed turns can shorten or lengthen it: see
+  [TOKEN-USAGE.md](TOKEN-USAGE.md)). Worked, with B = 13k and
   R = 10k: f = 30k saves 12.75k - 10k = 2.75k a call, less than R, so the thread resumes; f = 40k saves 20.25k - 10k
   = 10.25k, at least R and the bar, so it starts fresh; with R = 2k, f = 23k saves 5.5k, at least R but under the bar,
   so it resumes while the cache is warm and starts fresh once it is cold. When only the record condition fails, the
@@ -874,7 +887,7 @@ threads that can be resumed:
   base less the share a new conversation still finds cached, the record and the quarter of the carried context the
   fresh agent reads back, each at `w`, then four calls of the smaller context at `r`. It starts fresh only when that
   is cheaper. The prices are `context_policy::Price`: Codex `r` 0.05, `w` 1 (a new Codex thread reads none of its
-  base from cache), Claude `r` 0.05, `w` 2.0 (the one-hour cache write; about 70% of the base is shared across
+  base from cache), Claude `r` 0.05, `w` 2.0 (the one-hour cache write; 1.25 for a five-minute one; about 70% of the base is shared across
   sessions). At these prices a warm thread under `handoff_at` resumes (`: cached tokens cost less than the rebuild`),
   and fresh starts come from a cold cache or the size. In ringo-bench's 2026-12-09 runs revision 4 started warm
   Codex threads fresh at 26-44k: 32% fewer tokens than Codex's own compaction, 14% more cost at list prices, all
@@ -968,8 +981,16 @@ drops the diff or the files-read line, and leaves the whole record as it was. Th
 in a long session the first turn, the owner's original request, was the first one left out. When any turn is left out, the
 inline record now starts with that first message from the owner, word for word up to 2,000 bytes (cut with the usual
 notice), then a line saying the rest of #1 is in the whole record, then the omission notice naming the range actually
-left out ("#2 to #k, n earlier turns"), then the newest turns. The pin comes out of the 60,000 bytes, not on top of
-them. A session whose turns all fit is unchanged byte for byte. (Unit-tested with synthetic 60-turn sessions; not
+left out ("#2 to #k, n earlier turns"), then the newest turns. Where there is room, an `<archive_index>` (at most 800
+bytes, the newest of the left-out turns first to stay) gives each left-out turn's line range in the whole record, so
+the agent can open those lines alone; an agent that cannot open the whole record gets none. The pin comes out of the 60,000 bytes, not on top of
+them. A session whose turns all fit is unchanged byte for byte.
+When a fresh start's record leaves something out, a `<ringo_pins>` block of at most 800 bytes stands before the record
+with what it does not tell: the owner's rules in force, each whole or not at all, and the commands whose last recorded
+run failed, with no later run that passed (searches and listings are not counted, as they fail when they find nothing).
+Its bytes count in the size the fresh start is judged by. An agent that gets the `<ringo_epoch_brief>` (the local
+worker, or any with `RINGO_EPOCH_BRIEF=1`) has the rules there and gets no pins. Neither block's effect on the answers
+is measured. (Unit-tested with synthetic 60-turn sessions; not
 measured on live conversations.) A brand-new conversation, and the record
 of turns an agent missed, get the lean form. How the richer record changes the answers is not measured, and no saving
 or quality gain is claimed for it.

@@ -10,6 +10,8 @@ pub mod base_prompt;
 pub mod blackboard_lock;
 pub mod context_policy;
 mod conversation_record;
+pub mod copy_git;
+pub mod copy_patch;
 pub mod decision_ledger;
 pub mod error;
 pub mod evidence;
@@ -41,7 +43,9 @@ pub mod task;
 pub mod task_assignment;
 pub mod task_check;
 
+pub mod alerts;
 pub mod images;
+pub mod mentions;
 pub mod snapshot;
 pub mod trace;
 mod trace_bridge;
@@ -58,12 +62,13 @@ pub mod workspace;
 pub use background::Behind;
 #[cfg(feature = "turnrun")]
 pub use conversation_record::replay_records;
+pub use copy_patch::{AppliedSet, ReviewNote};
 pub use error::{RingoError, TurnFailureKind, classify_turn_failure};
 use helpers::By;
 pub use helpers::Helper;
 use parse::{Note, Parser, Permission, Style, Tokens};
 pub use permissions::{
-    ALWAYS_ASK, Decision, FULL_NEEDS_STRICT, OUT_OF_TURN_TOOLS, always_asks, rewrites_remote, rule_covers,
+    ALWAYS_ASK, Decision, FULL_NEEDS_TOOL, OUT_OF_TURN_TOOLS, always_asks, rewrites_remote, rule_covers,
 };
 use permissions::{ask_rules, free_rules};
 #[cfg(test)]
@@ -127,6 +132,8 @@ impl<W: Write> EventLog<W> {
 const RECORD_BYTES: usize = 60_000;
 /// The most a fresh start's anchor takes of RECORD_BYTES: a pointer to the task assignment and one failure line.
 const ANCHOR_BYTES: usize = 2_048;
+/// The most `Session::handoff_pins` adds to a fresh start.
+const PINS_BYTES: usize = 800;
 /// The most of the owner's first message the inline record pins at its top when a long session leaves turn #1 out.
 const OWNER_PIN_BYTES: usize = 2_000;
 /// When a long session leaves turns out, the owner's words in them stay inline (a correction in a middle turn is
@@ -169,8 +176,8 @@ pub enum Mode {
     /// Agents look but do not touch: no edits, no commands, no connectors.
     Read,
     /// The commands of Ringo's own tool (`workbench`) run at once and unsandboxed; only an always-ask rule still
-    /// waits for the owner. The agents' own tools stay locked (`RINGO_NATIVE_TOOLS=strict`), so the access is
-    /// Ringo's to give and to take back. An agent whose commands do not pass through Ringo runs as in `Auto`.
+    /// waits for the owner. The agents' own tools get no more than in `Auto`, so the access is Ringo's to give and to
+    /// take back. An agent whose commands do not pass through Ringo runs as in `Auto`.
     Full,
 }
 
@@ -486,7 +493,26 @@ pub struct Job {
     pub dir: PathBuf,
     pub worktree: Option<PathBuf>,
     pub base: Option<String>,
-    pub applied: bool,
+    /// The commit `HEAD` pointed at when the job began (for copies and in-folder turns; used by `/commit`).
+    pub head_then: Option<String>,
+    pub applied: AppliedSet,
+    /// Restored from `resume.json` after `/restart` or `--resume`.
+    pub restored: bool,
+    /// The job's number in the shell before `/restart` or `--resume`.
+    pub was_id: Option<usize>,
+    /// Line-level review comments kept beside the job (`notes.json`).
+    pub notes: Vec<ReviewNote>,
+    /// Branch created by `/commit N [NAME]` (always `ringo/NAME`).
+    pub branch: Option<String>,
+    /// Commit OID created by `/commit N [NAME]`.
+    pub commit_sha: Option<String>,
+    /// Remote that `branch` was pushed to by `/push N`.
+    pub pushed_remote: Option<String>,
+    /// Pull request created or linked by `/pr N`.
+    pub pr: Option<copy_git::PrState>,
+    /// Links when a copy job is continued by `/note N send` or `/pr N fix`.
+    pub continued_from: Option<usize>,
+    pub continued_by: Option<usize>,
     /// A write job that finished without changing anything (an empty diff; its worktree is kept: a file git ignores,
     /// which the agent may have written, is not in the diff).
     pub unchanged: bool,
@@ -598,13 +624,19 @@ pub struct Job {
     started_fresh: bool,
     /// Each model call's input side, in order (`Note::CallInput`): the fixed/carry/growth split of the usage record.
     call_inputs: Vec<u64>,
-    /// Reported cache reads and writes on the first Claude call, if both counts were available.
-    pub claude_opening_cache: Option<(u64, u64)>,
+    /// Reported cache reads and writes on the turn's first call, if both counts were available.
+    pub opening_cache: Option<(u64, u64)>,
+    /// A resumed turn, as it started: how long the agent had been idle, how full its conversation was, and its
+    /// measured fixed base. What `learn_cache_ttl` reads the opening call against.
+    opening_resumed: Option<(u64, u64, u64)>,
     /// The agent CLI's version, as it told it (Codex's initialize answer, Claude's system/init): the usage row's `cli_version`.
     cli_version: Option<String>,
     /// The wall-clock time the job started: `started` is monotonic and does not run while the computer sleeps, so
     /// the two clocks disagree by the length of a sleep (see `awake::slept_secs`).
     wall_start: SystemTime,
+    /// The wall-clock time the job ended: unlike `started.elapsed()`, this advances while the computer sleeps,
+    /// so prompt-cache idle detection stays accurate across Mac sleep.
+    wall_end: Option<SystemTime>,
     /// A turn that started fresh from Ringo's record: the inline handoff text and record.md, in bytes.
     record_bytes: Option<(u64, Option<u64>)>,
     /// Only an archive actually referenced in this turn's handoff can be read.
@@ -709,6 +741,18 @@ impl Job {
 
     pub fn running(&self) -> bool {
         self.status == Status::Running
+    }
+
+    pub fn is_fully_applied(&self) -> bool {
+        self.applied.applied_all
+    }
+
+    pub fn has_unapplied_copy(&self) -> bool {
+        self.worktree.is_some() && !self.applied.applied_all && !self.unchanged
+    }
+
+    pub fn was_label(&self) -> String {
+        self.was_id.map_or(String::new(), |n| format!(" (was #{n})"))
     }
 
     fn keep_command(&mut self, command: &str) {
@@ -928,10 +972,18 @@ pub struct Session {
     pub source: Option<PathBuf>,
     /// The owner's latest message in the conversation it went on from: how `ringo --resume` lists it until a turn here.
     pub about: String,
+    /// `/name TEXT`: a name the owner gave this conversation, kept in `resume.json`.
+    pub name: String,
     /// The agents whose last turn in the conversation went on from called a connector: the next keeps them (`reached`).
     reached_before: HashSet<Agent>,
     /// How full each agent's conversation is, in tokens, as its latest call read it (see `handoff`).
     context: HashMap<Agent, u64>,
+    /// What resumed turns told of how long each agent's prompt cache really lives (`context_policy::learn_cache_ttl`),
+    /// kept in `resume.json`.
+    observed_cache_ttl: HashMap<Agent, context_policy::LearnedTtl>,
+    /// Wall-clock end time of each agent's latest completed turn, persisted in `resume.json` so
+    /// cache-warmth / idle compaction stays accurate across `/restart` and `ringo --resume`.
+    last_turn_wall: HashMap<Agent, SystemTime>,
     /// Each agent's model window, as its CLI last reported it (`Note::Window`); kept across `/clear`, as it is the
     /// model's, not the conversation's.
     windows: HashMap<Agent, u64>,
@@ -1035,6 +1087,8 @@ pub struct Session {
     named: BTreeSet<PathBuf>,
     /// Rules the owner allowed for this session: answered at once, and given to every later Claude turn.
     pub allowed: BTreeSet<String>,
+    /// Command rules the owner explicitly allowed to run outside Ringo's sandbox (`run!`/`start!`/`term!`) this session.
+    pub allowed_free: BTreeSet<String>,
     /// Plain lines the ask call answered with `ROUTE: <route>` (a task, not a question): (ask job, route), for the
     /// shell to start.
     pub routed: VecDeque<(usize, String)>,
@@ -1081,21 +1135,75 @@ pub struct Session {
     /// the session opens, as `RINGO_CONTEXT_MCP` is fixed for the process.
     pub tools_mcp: bool,
     /// Opt-in (`RINGO_NATIVE_TOOLS=1`): Claude, Codex and the local worker get Ringo's own file tool (`workbench`).
-    /// Off, every agent is started and told exactly as without it.
+    /// Off, every agent is started and told exactly as without it. Alone (`additive`, for comparisons) it is the
+    /// tool without commands of its own, in place of some of Claude's.
     pub native_tools: bool,
-    /// Add decision guidance alongside provider tools, without changing the permissions or local worker.
+    /// What `RINGO_NATIVE_TOOLS=1` gives Claude and Codex, and `choice` them alone: the tool with all its steps, under
+    /// Ringo's checks, beside the file tools and the shell they have.
     pub native_choice: bool,
     /// `RINGO_NATIVE_TOOLS=strict`: and nothing else for files and commands. Claude is started without its built-in
     /// tools and Codex without its shell and with a sandbox its own edits cannot leave a mark in.
     pub native_strict: bool,
+    /// The turn being started is a schedule's (`launch_scheduled_agent`).
+    starting_scheduled: bool,
     /// True when this `Session` is running a closed-Ringo scheduled turn (`ringo schedule run`): bare env, no secrets.
     pub scheduled_closed: bool,
     /// Snapshotted `PATH` for a closed-Ringo scheduled turn (5.5 bare env).
     pub scheduled_path: Option<String>,
+    /// `RINGO_NATIVE_TOOLS=cli`: zero-MCP mode. Keeps Claude in `--safe-mode`, exposes `ringo` on `PATH` with
+    /// `RINGO_DO_*` env defaults, trims dead `Agent` schema, and adds a short Bash-first optional hint.
+    pub native_cli: bool,
     /// Commands agents left running (`background`), as last looked at, and what is to be said of those that ended.
     background: Vec<Behind>,
     background_at: Option<Instant>,
     background_news: Vec<String>,
+    /// Copies listed in `resume.json` whose folder or base commit was gone (named once on startup).
+    pub restored_warnings: Vec<String>,
+    /// Job IDs of finished copies restored from `resume.json` on `go_on`.
+    pub restored_copies: Vec<usize>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+enum KeptStatus {
+    Done,
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct KeptCopy {
+    old_id: usize,
+    worktree: PathBuf,
+    base: String,
+    #[serde(default)]
+    head_then: Option<String>,
+    agent: String,
+    title: String,
+    #[serde(default)]
+    title_full: Option<String>,
+    status: KeptStatus,
+    #[serde(default)]
+    unchanged: bool,
+    #[serde(default)]
+    applied: AppliedSet,
+    #[serde(default)]
+    touched: Vec<String>,
+    #[serde(default)]
+    task_thread: Option<String>,
+    #[serde(default)]
+    so_far: Option<[u64; 4]>,
+    #[serde(default)]
+    job_dir: Option<PathBuf>,
+    #[serde(default)]
+    notes: Vec<ReviewNote>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    commit_sha: Option<String>,
+    #[serde(default)]
+    pushed_remote: Option<String>,
+    #[serde(default)]
+    pr: Option<copy_git::PrState>,
 }
 
 /// `RINGO_PROMPT_MAX_BYTES`: unset or empty is no ceiling; a positive whole number of bytes is the ceiling; anything
@@ -1281,6 +1389,86 @@ pub fn kept(root: &Path, folder: &Path) -> Vec<Kept> {
         .collect();
     all.sort_by_key(|k| std::cmp::Reverse(k.saved));
     all
+}
+
+/// A conversation found by `ringo --resume WORDS` or `/find WORDS`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub path: PathBuf,
+    pub folder: PathBuf,
+    pub saved: u64,
+    pub about: String,
+    pub name: String,
+    pub matched: String,
+}
+
+/// Search the saved text of every project's conversations, newest first. A damaged file is skipped and counted.
+pub fn search_kept(root: &Path, words: &str) -> (Vec<Found>, usize) {
+    let Ok(shells) = fs::read_dir(resolved(&root.join("shell"))) else {
+        return (Vec::new(), 0);
+    };
+    let needle = words.to_lowercase();
+    let mut damaged = 0usize;
+    let mut all = Vec::new();
+    for shell in shells.flatten() {
+        let dir = shell.path();
+        let path = dir.join(KEPT);
+        let kept: serde_json::Value = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(_) => {
+                    damaged += 1;
+                    continue;
+                }
+            },
+            Err(_) => continue,
+        };
+        let Some(folder) = kept["folder"].as_str().map(PathBuf::from) else {
+            damaged += 1;
+            continue;
+        };
+        let about = kept["about"].as_str().unwrap_or_default().to_string();
+        let name = kept["name"].as_str().unwrap_or_default().to_string();
+        let saved = kept["saved"].as_u64().unwrap_or(0);
+        let text_path = kept["conversation"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.join("conversation.txt"));
+        let text = match fs::read_to_string(&text_path) {
+            Ok(t) => t,
+            Err(_) if text_path.exists() => {
+                damaged += 1;
+                continue;
+            }
+            Err(_) => String::new(),
+        };
+        let hay = format!("{name}\n{about}\n{text}").to_lowercase();
+        if !needle.is_empty() && !hay.contains(&needle) {
+            continue;
+        }
+        let matched = text
+            .lines()
+            .chain(std::iter::once(name.as_str()))
+            .chain(std::iter::once(about.as_str()))
+            .find(|line| line.to_lowercase().contains(&needle))
+            .unwrap_or(about.as_str())
+            .to_string();
+        all.push(Found {
+            path,
+            folder,
+            saved,
+            about,
+            name,
+            matched,
+        });
+    }
+    all.sort_by_key(|k| std::cmp::Reverse(k.saved));
+    (all, damaged)
+}
+
+/// Strip control characters so a name or a matching line cannot move the cursor.
+pub fn clean_shown(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || *c == '\t').collect()
 }
 
 /// The strings in a JSON list (none if it is not one).
@@ -1744,6 +1932,8 @@ impl Session {
             .unwrap_or_else(|| home.join(".codex"));
         let configured_mcps = base_prompt::discover_configured_mcps(&home, &codex_home, &repo);
         let verify_gate = verify_gate::VerificationGate::load(&repo);
+        let [native_tools, native_choice, native_strict, native_cli] =
+            native_tools(&std::env::var("RINGO_NATIVE_TOOLS").unwrap_or_default());
         Ok(Session {
             repo,
             git: project.is_some(),
@@ -1774,8 +1964,11 @@ impl Session {
             before: HashMap::new(),
             source: None,
             about: String::new(),
+            name: String::new(),
             reached_before: HashSet::new(),
             context: HashMap::new(),
+            observed_cache_ttl: HashMap::new(),
+            last_turn_wall: HashMap::new(),
             windows: HashMap::new(),
             heard: HashMap::new(),
             handoff_at: HANDOFF_AT,
@@ -1819,6 +2012,7 @@ impl Session {
             free_rules: free_rules(root),
             named: BTreeSet::new(),
             allowed: BTreeSet::new(),
+            allowed_free: BTreeSet::new(),
             routed: VecDeque::new(),
             owner_words: None,
             tx,
@@ -1837,14 +2031,18 @@ impl Session {
             task_validators: HashMap::new(),
             gateway_orchestrator: gateway::orchestrator::enabled(),
             tools_mcp: env_flag("RINGO_TOOLS_MCP"),
-            native_tools: env_flag("RINGO_NATIVE_TOOLS") || native_mode("strict"),
-            native_strict: native_mode("strict"),
-            native_choice: native_mode("choice"),
+            native_tools,
+            native_choice,
+            native_strict,
+            native_cli,
+            starting_scheduled: false,
             scheduled_closed: false,
             scheduled_path: None,
             background: Vec::new(),
             background_at: None,
             background_news: Vec::new(),
+            restored_warnings: Vec::new(),
+            restored_copies: Vec::new(),
         })
     }
 
@@ -1980,7 +2178,7 @@ impl Session {
                 context_policy::fmt_window(w),
                 context_policy::fmt_window(self.handoff_at)
             ),
-            // RINGO_CONTEXT=static, or an evaluation's policy: the size test alone, the agents' own compaction held off
+            // RINGO_CONTEXT=static, or an evaluation's policy: the size test alone, the agents' own compaction held back
             (Mode::Static, None) if self.handoff_pinned => format!(
                 "static: a conversation past {} starts fresh from Ringo's record",
                 fmt_k(self.handoff_at)
@@ -2273,6 +2471,31 @@ impl Session {
                 self.reasoning_so_far.insert((agent, thread), n);
             }
         }
+        // What earlier resumed turns told of each agent's cache lifetime; one that is too old is not used.
+        let observed_ttls: Vec<(String, context_policy::LearnedTtl)> = kept
+            .get_mut("observed_cache_ttl")
+            .map(serde_json::Value::take)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        for (name, learned) in observed_ttls {
+            if let Some(agent) = Agent::from_name(&name) {
+                self.observed_cache_ttl.insert(agent, learned);
+            }
+        }
+        // Wall-clock end time of each agent's last completed turn, so idle/cold-cache compaction survives
+        // `/restart` and `ringo --resume` instead of resetting `idle_s` to None.
+        let last_turn_wall: Vec<(String, u64)> = kept
+            .get_mut("last_turn_wall")
+            .map(serde_json::Value::take)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        for (name, secs) in last_turn_wall {
+            if let Some(agent) = Agent::from_name(&name).filter(|a| self.threads.contains_key(a))
+                && let Some(ended) = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+            {
+                self.last_turn_wall.insert(agent, ended);
+            }
+        }
         // A conversation the provider compacted before the shell ended still owes the complete owner task state: the
         // pending refresh goes on with it (same thread, same usage), and every acknowledgement cursor of that agent on
         // it is removed again, so a cursor that survived (a failed removal, or one written back) is never resumed at
@@ -2316,6 +2539,7 @@ impl Session {
         self.trace = prior.next_epoch();
         self.source = Some(path.to_path_buf());
         self.about = kept["about"].as_str().unwrap_or_default().to_string();
+        self.name = kept["name"].as_str().unwrap_or_default().to_string();
         self.separate = kept["separate"].as_bool().unwrap_or(false);
         self.reached_before = list_names(&kept["reached"]).filter_map(Agent::from_name).collect();
         self.windows.clear();
@@ -2338,7 +2562,172 @@ impl Session {
         {
             self.selected_task_error = Some(why);
         }
+        self.restore_copies(kept.get_mut("copies").map(serde_json::Value::take));
         Some(kept)
+    }
+
+    fn restore_copies(&mut self, value: Option<serde_json::Value>) {
+        self.restored_warnings.clear();
+        self.restored_copies.clear();
+        let Some(value) = value else { return };
+        let copies: Vec<KeptCopy> = match serde_json::from_value(value) {
+            Ok(list) => list,
+            Err(e) => {
+                self.restored_warnings
+                    .push(format!("could not read saved copies from resume.json: {e}"));
+                return;
+            }
+        };
+        for entry in copies {
+            let Some(agent) = Agent::from_name(&entry.agent) else {
+                self.restored_warnings.push(format!(
+                    "left out copy #{} ({}): agent is no longer set up",
+                    entry.old_id, entry.agent
+                ));
+                continue;
+            };
+            if !entry.worktree.is_dir() {
+                self.restored_warnings.push(format!(
+                    "left out copy #{} ({}): folder is gone ({})",
+                    entry.old_id,
+                    entry.agent,
+                    entry.worktree.display()
+                ));
+                continue;
+            }
+            let base_ok = git(&self.repo, &["cat-file", "-e", &format!("{}^{{commit}}", entry.base)]).is_ok();
+            if !base_ok {
+                self.restored_warnings.push(format!(
+                    "left out copy #{} ({}): base commit {} is gone",
+                    entry.old_id,
+                    entry.agent,
+                    &entry.base[..entry.base.len().min(7)]
+                ));
+                continue;
+            }
+            let status = match entry.status {
+                KeptStatus::Done => Status::Done,
+                KeptStatus::Failed(msg) => Status::Failed(msg),
+                KeptStatus::Cancelled => Status::Cancelled,
+            };
+            let title_full = entry.title_full.unwrap_or_else(|| entry.title.clone());
+            let Ok(id) = self.add_job(Kind::Agent { agent, write: true }, &title_full) else {
+                continue;
+            };
+            let dir = match entry.job_dir.filter(|d| d.is_dir()) {
+                Some(existing) => {
+                    let _ = fs::remove_dir(&self.jobs[id - 1].dir);
+                    existing
+                }
+                None => self.jobs[id - 1].dir.clone(),
+            };
+            let mut notes = copy_patch::load_notes(&dir);
+            if notes.is_empty() && !entry.notes.is_empty() {
+                notes = entry.notes;
+                let _ = copy_patch::save_notes(&dir, &notes);
+            }
+            let head_then = entry.head_then.or_else(|| {
+                git(
+                    &self.repo,
+                    &["rev-parse", "--verify", "-q", &format!("{}^", entry.base)],
+                )
+                .ok()
+            });
+            let so_far = entry
+                .so_far
+                .map(|[input, cache_write, cache_read, output]| Tokens {
+                    input,
+                    cache_write,
+                    cache_read,
+                    output,
+                })
+                .unwrap_or_default();
+            let job = &mut self.jobs[id - 1];
+            job.title = entry.title;
+            job.title_full = title_full;
+            job.status = status;
+            job.elapsed = Some(Duration::ZERO);
+            job.dir = dir;
+            job.worktree = Some(entry.worktree);
+            job.base = Some(entry.base);
+            job.head_then = head_then;
+            job.applied = entry.applied;
+            job.unchanged = entry.unchanged;
+            job.touched = entry.touched.into_iter().collect();
+            job.restored = true;
+            job.was_id = Some(entry.old_id);
+            job.task_thread = entry.task_thread;
+            job.so_far = so_far;
+            job.notes = notes;
+            job.branch = entry.branch;
+            job.commit_sha = entry.commit_sha;
+            job.pushed_remote = entry.pushed_remote;
+            job.pr = entry.pr;
+            self.restored_copies.push(id);
+        }
+    }
+
+    fn kept_copies(&self) -> Vec<KeptCopy> {
+        self.jobs
+            .iter()
+            .filter(|j| {
+                j.worktree.is_some()
+                    && (j.running()
+                        || !j.is_fully_applied()
+                        || j.branch.is_some()
+                        || j.pr.is_some()
+                        || !j.notes.is_empty())
+            })
+            .filter_map(|j| {
+                let Kind::Agent { agent, write: true } = j.kind else {
+                    return None;
+                };
+                let (Some(wt), Some(base)) = (&j.worktree, &j.base) else {
+                    return None;
+                };
+                let status = match &j.status {
+                    Status::Done => KeptStatus::Done,
+                    Status::Failed(msg) => KeptStatus::Failed(msg.clone()),
+                    Status::Cancelled | Status::Running => KeptStatus::Cancelled,
+                };
+                let so_far = (j.so_far.total() > 0).then_some([
+                    j.so_far.input,
+                    j.so_far.cache_write,
+                    j.so_far.cache_read,
+                    j.so_far.output,
+                ]);
+                Some(KeptCopy {
+                    old_id: j.id,
+                    worktree: wt.clone(),
+                    base: base.clone(),
+                    head_then: j.head_then.clone(),
+                    agent: agent.name().to_string(),
+                    title: j.title.clone(),
+                    title_full: Some(j.title_full.clone()),
+                    status,
+                    unchanged: j.unchanged,
+                    applied: j.applied.clone(),
+                    touched: j.touched.iter().cloned().collect(),
+                    task_thread: j.task_thread.clone().or_else(|| j.task_resume.clone()),
+                    so_far,
+                    job_dir: Some(j.dir.clone()),
+                    notes: j.notes.clone(),
+                    branch: j.branch.clone(),
+                    commit_sha: j.commit_sha.clone(),
+                    pushed_remote: j.pushed_remote.clone(),
+                    pr: j.pr.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Finished copies that hold unapplied changes waiting for `/apply`, `/commit`, or `/drop --force`.
+    pub fn waiting_copies(&self) -> Vec<(usize, &Job)> {
+        self.jobs
+            .iter()
+            .filter(|j| !j.running() && j.has_unapplied_copy())
+            .map(|j| (j.id, j))
+            .collect()
     }
 
     /// Saves what a later shell goes on from, as /restart hands it on, with this folder and the owner's latest message
@@ -2397,11 +2786,32 @@ impl Session {
             .map(|(&agent, &w)| (agent.name(), w))
             .collect();
         windows.sort();
+        let mut observed_cache_ttl: Vec<(&str, context_policy::LearnedTtl)> = self
+            .observed_cache_ttl
+            .iter()
+            .map(|(&agent, &learned)| (agent.name(), learned))
+            .collect();
+        observed_cache_ttl.sort_by_key(|(name, _)| *name);
+        let mut last_turn_wall: Vec<(&str, u64)> = self
+            .last_turn_wall
+            .iter()
+            .filter(|(agent, _)| self.threads.contains_key(agent))
+            .filter_map(|(&agent, &ended)| {
+                ended
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| (agent.name(), d.as_secs()))
+            })
+            .collect();
+        last_turn_wall.sort();
+        let copies = self.kept_copies();
         let kept = serde_json::json!({"threads": self.threads(), "told": self.carry(), "records": self.carry_record(),
                                       "separate": self.separate, "reached": reached, "usage": usage,
-                                      "reasoning": reasoning, "refresh": refresh,
+                                      "reasoning": reasoning, "refresh": refresh, "last_turn_wall": last_turn_wall,
+                                      "observed_cache_ttl": observed_cache_ttl,
                                       "windows": windows, "conversation": conversation, "folder": self.repo,
-                                      "about": about, "saved": saved, "task": self.selected_task, "trace": self.trace});
+                                      "about": about, "name": self.name, "saved": saved, "task": self.selected_task, "trace": self.trace,
+                                      "copies": copies});
         let (path, part) = (self.dir.join(KEPT), self.dir.join(format!("{KEPT}.part")));
         // written whole, then renamed: a crash mid-write leaves the last one
         fs::write(&part, kept.to_string())
@@ -2454,6 +2864,7 @@ impl Session {
         self.reasoning_so_far.remove(&(agent, old.clone()));
         self.usage_synced.remove(&(agent, old));
         self.context.remove(&agent);
+        self.last_turn_wall.remove(&agent);
         self.task_validators.retain(|(a, _), _| *a != agent);
         true
     }
@@ -2563,8 +2974,8 @@ impl Session {
             .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
             .collect();
         let last = mine.last();
-        let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-        let ttl_s = agent.spec().adapter.protocol().cache_ttl_s();
+        let idle_s = self.idle_secs(agent, last.map(|j| **j));
+        let ttl_s = self.effective_cache_ttl_s(agent);
         let cold = idle_s.is_some_and(|i| i > ttl_s);
         let price = self.price_of(agent);
         // Estimate lean handoff record size without running git diff; bounded conservatively at 1.5k tokens if unknown.
@@ -2596,6 +3007,79 @@ impl Session {
             self.context_window(agent).unwrap_or(0),
             self.edit_tx_guard && last.is_some_and(|j| !j.touched.is_empty() && !j.ran),
         ))
+    }
+
+    /// How long `agent`'s prompt cache is taken to live, in seconds: as its own resumed turns showed lately, or else
+    /// the adapter's assumption.
+    pub(crate) fn effective_cache_ttl_s(&self, agent: Agent) -> u64 {
+        let default_s = agent.spec().adapter.protocol().cache_ttl_s();
+        self.observed_cache_ttl
+            .get(&agent)
+            .filter(|l| l.holds(default_s, limits::unix_now()))
+            .map_or(default_s, |l| l.ttl_s)
+    }
+
+    /// What the opening call of a resumed turn that finished says about how long the agent's cache lives. Only a call
+    /// that reported its cache counts, on the model the conversation was on before, is evidence. Returns a log line
+    /// when the lifetime in use changed.
+    fn learn_cache_ttl(&mut self, id: usize) -> Option<String> {
+        let job = &self.jobs[id - 1];
+        let Kind::Agent { agent, write: false } = job.kind else {
+            return None;
+        };
+        let (idle_s, prior_fills, base) = job.opening_resumed?;
+        let (read, _) = job.opening_cache?;
+        let input = *job.call_inputs.first()?;
+        if job.resume_lost {
+            return None;
+        }
+        let before = self.jobs[..id - 1]
+            .iter()
+            .rev()
+            .find(|j| j.lane == job.lane && matches!(j.kind, Kind::Agent { agent: a, write: false } if a == agent));
+        if before.is_some_and(|j| j.model.is_some() && job.model.is_some() && j.model != job.model) {
+            return None; // another model has a cache of its own
+        }
+        let sample = context_policy::CacheSample {
+            idle_s,
+            carried: prior_fills.saturating_sub(base),
+            read: read.saturating_sub(base),
+            uncached: input.saturating_sub(read),
+        };
+        let default_s = agent.spec().adapter.protocol().cache_ttl_s();
+        let was = self.effective_cache_ttl_s(agent);
+        let prior = self.observed_cache_ttl.get(&agent).copied();
+        match context_policy::learn_cache_ttl(prior, default_s, limits::unix_now(), sample) {
+            Some(learned) => self.observed_cache_ttl.insert(agent, learned),
+            None => self.observed_cache_ttl.remove(&agent),
+        };
+        let now = self.effective_cache_ttl_s(agent);
+        (now != was).then(|| {
+            format!(
+                "ctx {}: its cache is now taken to live {}m, not {}m, as its resumed turns showed",
+                agent.name(),
+                now / 60,
+                was / 60
+            )
+        })
+    }
+
+    /// Wall-clock seconds since `agent`'s last completed turn ended, surviving Mac sleep and `/restart`.
+    /// Prefers the in-session `Job::wall_end`, then persisted `last_turn_wall` from `resume.json`;
+    /// falls back to monotonic elapsed if `wall_end` is unset or the system wall clock moved backwards.
+    pub(crate) fn idle_secs(&self, agent: Agent, last: Option<&Job>) -> Option<u64> {
+        if last.is_some_and(|j| j.running()) {
+            return None;
+        }
+        let ended = last
+            .and_then(|j| j.wall_end)
+            .or_else(|| self.last_turn_wall.get(&agent).copied());
+        if let Some(ended) = ended
+            && let Ok(d) = SystemTime::now().duration_since(ended)
+        {
+            return Some(d.as_secs());
+        }
+        last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()))
     }
 
     /// Whether Claude and Codex read turns get the session-scoped `ringo context-server` MCP tools. Opt-in with
@@ -2631,11 +3115,17 @@ impl Session {
                 .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
                 .collect();
             let last = mine.last();
-            let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
-            let ttl_s = agent.spec().adapter.protocol().cache_ttl_s();
+            let idle_s = self.idle_secs(agent, last.map(|j| **j));
+            let ttl_s = self.effective_cache_ttl_s(agent);
+            let measured = if ttl_s != agent.spec().adapter.protocol().cache_ttl_s() {
+                format!(", ttl {}m measured", ttl_s / 60)
+            } else {
+                String::new()
+            };
             let warmth = match idle_s {
-                Some(i) if i > ttl_s => format!("cold ({}m idle)", i / 60),
-                Some(i) => format!("warm ({}m idle)", i / 60),
+                Some(i) if i > ttl_s => format!("cold ({}m idle{measured})", i / 60),
+                Some(i) => format!("warm ({}m idle{measured})", i / 60),
+                None if !measured.is_empty() => format!("— (ttl {}m measured)", ttl_s / 60),
                 None => "—".into(),
             };
             let base_parts = self.last_base_parts.get(&agent);
@@ -2862,6 +3352,8 @@ impl Session {
         self.reasoning_so_far.clear();
         self.usage_synced.clear();
         self.context.clear();
+        self.observed_cache_ttl.clear();
+        self.last_turn_wall.clear();
         self.heard.clear();
         self.told.clear();
         self.before.clear();
@@ -3079,7 +3571,17 @@ impl Session {
             dir,
             worktree: None,
             base: None,
-            applied: false,
+            head_then: None,
+            applied: AppliedSet::default(),
+            restored: false,
+            was_id: None,
+            notes: Vec::new(),
+            branch: None,
+            commit_sha: None,
+            pushed_remote: None,
+            pr: None,
+            continued_from: None,
+            continued_by: None,
             unchanged: false,
             touched: BTreeSet::new(),
             read: Vec::new(),
@@ -3089,7 +3591,7 @@ impl Session {
             undone: false,
             elsewhere: Default::default(),
             asks: VecDeque::new(),
-            scheduled: false,
+            scheduled: self.starting_scheduled || self.scheduled_closed,
             #[cfg(unix)]
             secret_broker: None,
             lane: None,
@@ -3131,10 +3633,12 @@ impl Session {
             first_base: None,
             started_fresh: false,
             call_inputs: Vec::new(),
-            claude_opening_cache: None,
+            opening_cache: None,
+            opening_resumed: None,
             record_bytes: None,
             archive: None,
             wall_start: SystemTime::now(),
+            wall_end: None,
             cli_version: None,
             limit: None,
             rate_limits: None,
@@ -3177,7 +3681,10 @@ impl Session {
         dir: PathBuf,
     ) -> Result<usize, String> {
         let id = self.new_job(Kind::Agent { agent, write: true }, title)?;
+        // what `/commit` and `/pr` start their branch from
+        let head_then = git(&self.repo, &["rev-parse", "--verify", "-q", &format!("{base}^")]).ok();
         let job = &mut self.jobs[id - 1];
+        job.head_then = head_then;
         job.status = Status::Done;
         job.elapsed = Some(Duration::ZERO);
         job.counted = true;
@@ -3197,13 +3704,12 @@ impl Session {
         mode: Mode,
     ) -> Result<usize, String> {
         let saved = self.mode;
-        let clamped = schedules::ScheduleMode::from_session(mode).to_session();
-        self.mode = clamped;
+        self.mode = schedules::ScheduleMode::from_session(mode).to_session();
+        self.starting_scheduled = true;
         let launched = self.launch_agent(agent, write, prompt);
+        self.starting_scheduled = false;
         self.mode = saved;
-        let id = launched?;
-        self.jobs[id - 1].scheduled = true;
-        Ok(id)
+        launched
     }
 
     /// One turn with an explicit model from a task assignment. The explicit model wins over the shell's /model choice;
@@ -3227,23 +3733,49 @@ impl Session {
         model: Option<&str>,
         by: By,
     ) -> Result<usize, String> {
-        // `write` is a conversation of its own, and for a helper no more than that: it works where its asker does
-        let copy = write && !matches!(by, By::Helper(_));
+        // `write` is a conversation of its own, and for a helper or follow-up no more than that: a helper works where
+        // its asker does, and a follow-up works in the existing copy it continues.
+        let (followup_from, mark_notes_sent) = match &by {
+            By::FollowUp { from, mark_notes_sent } => (Some(*from), *mark_notes_sent),
+            _ => (None, false),
+        };
+        let copy = write && !matches!(by, By::Helper(_) | By::FollowUp { .. });
+        let touches_copy = write && !matches!(by, By::Helper(_));
         // the owner's words are this launch's alone: one refused below never hands them to a later launch
         let owner_words = self.owner_words.take();
-        let owner_typed = owner_words.as_deref() == Some(prompt);
+        let owner_typed = owner_words.as_deref() == Some(prompt) && followup_from.is_none();
         if let Some(model) = model
             && let Some(problem) = routing::model_problem(agent, model)
         {
             return Err(problem);
         }
-        if copy && !self.git {
+        if touches_copy && !self.git {
             return Err(format!(
                 "@{}! edits in a private git worktree, so it needs a git project: start ringo inside one \
                                 (or run git init here). @{} without ! works in any folder",
                 agent.name(),
                 agent.name()
             ));
+        }
+        if let Some(from) = followup_from {
+            let prev = self.job(from)?;
+            if let Some(next) = prev.continued_by {
+                return Err(format!("#{from} continued as #{next}; use #{next}"));
+            }
+            if prev.running() {
+                return Err(format!(
+                    "#{from} is still running; wait for it to finish or /kill {from}"
+                ));
+            }
+            let Some(wt) = prev.worktree.as_ref() else {
+                return Err(format!("#{from} has no worktree to continue in"));
+            };
+            if !wt.is_dir() {
+                return Err(format!("#{from}'s copy folder is gone ({})", wt.display()));
+            }
+            if prev.base.is_none() {
+                return Err(format!("#{from} has no base commit"));
+            }
         }
         let (name, spec) = (agent.name(), agent.spec());
         // Only a built-in agent that cannot ask (grok, which runs with --always-approve) is refused here: an agent the
@@ -3255,7 +3787,12 @@ impl Session {
             return Err(err);
         }
         // Validate before creating a job or taking a snapshot. A failed attachment starts no model call.
-        let mut content = images::content(spec.adapter, prompt, prompt)?;
+        // Follow-up turns carry diff lines, notes, CI logs, or PR comments, so never scan them for `[image:...]`.
+        let mut content = if followup_from.is_some() {
+            serde_json::Value::String(prompt.to_string())
+        } else {
+            images::content(spec.adapter, prompt, prompt)?
+        };
         // With the trial broker the turn runs through this process (the client holds no provider program or
         // credentials; see the Claude branch below), so the provider's own program need not be installed here.
         #[cfg(feature = "turnrun")]
@@ -3271,13 +3808,13 @@ impl Session {
         if !spec.read && !write {
             return Err(format!("{name} works only in its own copy of the folder: use @{name}!"));
         }
-        if copy && self.mode == Mode::Read {
+        if touches_copy && self.mode == Mode::Read {
             return Err(format!(
                 "read mode: agents do not edit. /mode ask (or Shift-Tab) lets @{name}! edit its own copy"
             ));
         }
-        if self.mode == Mode::Full && !self.native_strict {
-            return Err(FULL_NEEDS_STRICT.into());
+        if self.mode == Mode::Full && !self.has_full() {
+            return Err(FULL_NEEDS_TOOL.into());
         }
         if !write && let Some(busy) = self.busy_for(agent) {
             return Err(format!(
@@ -3285,7 +3822,7 @@ impl Session {
             ));
         }
         // A turn in the owner's folder edits it, unless in read mode; a write turn edits its own copy.
-        let edits = copy || self.mode != Mode::Read;
+        let edits = touches_copy || self.mode != Mode::Read;
         // a specialist of the owner's: what makes it one, or no turn at all
         let (own, own_model, own_tools) = match own_file(spec)? {
             Some(file) => (Some(file.text), file.model, file.tools),
@@ -3310,11 +3847,12 @@ impl Session {
         // Peer questions and generated prompts can also use By::Owner. Only
         // text captured at the owner's input may open a path for this session.
         if owners
-            && self.native_strict
+            && self.has_full()
             && let Some(words) = owner_words.as_deref()
         {
             self.named.extend(workbench::sight::named_in(words));
         }
+        let mut followup_wt: Option<PathBuf> = None;
         let id = match by {
             By::Owner => self.new_job(kind, prompt)?,
             By::Handoff(from) => {
@@ -3332,6 +3870,22 @@ impl Session {
                 let job = &mut self.jobs[id - 1];
                 job.helper = Some(Helper::new(wanted.after));
                 job.asked_by = Some((wanted.asker, wanted.answer));
+                id
+            }
+            By::FollowUp { from, .. } => {
+                let prev_title = self.jobs[from - 1].title.clone();
+                let prev_title_full = self.jobs[from - 1].title_full.clone();
+                let id = self.new_job(kind, &prev_title_full)?;
+                let prev = &self.jobs[from - 1];
+                going_on = prev.task_thread.clone().or_else(|| prev.task_resume.clone());
+                followup_wt = prev.worktree.clone();
+                let so_far = prev.so_far;
+                let job = &mut self.jobs[id - 1];
+                job.title = prev_title;
+                job.title_full = prev_title_full;
+                job.so_far = so_far;
+                // Keep `worktree` on `from` until `spawn()` succeeds so early failures never leave two owners.
+                job.continued_from = Some(from);
                 id
             }
         };
@@ -3380,6 +3934,7 @@ impl Session {
             let job = &mut self.jobs[id - 1];
             job.worktree = Some(wt.clone());
             job.base = Some(base);
+            job.head_then = head;
             job.push_log(format!("its own copy of this folder as it is now (/show {id}: where)"));
             wt
         } else {
@@ -3387,12 +3942,21 @@ impl Session {
             if edits && !write && self.undoable() {
                 // Kept for /undo; a turn whose before cannot be taken still runs, without an undo. Taken anew even
                 // right behind another turn: an /undo or an edit of yours in between belongs to neither.
+                if self.git {
+                    self.jobs[id - 1].head_then = git(&self.repo, &["rev-parse", "--verify", "-q", "HEAD"]).ok();
+                }
                 match self.snapshot(&dir.join("index")) {
                     Ok(tree) => self.jobs[id - 1].before = Some(tree),
                     Err(e) => self.jobs[id - 1].push_log(format!("no /undo for this turn: {e}")),
                 }
             }
-            self.copy_of(id).unwrap_or_else(|| self.repo.clone())
+            if let Some(from) = followup_from {
+                self.jobs[id - 1].push_log(format!("continuing #{from} in its copy (/show {id}: where)"));
+            }
+            followup_wt
+                .clone()
+                .or_else(|| self.copy_of(id))
+                .unwrap_or_else(|| self.repo.clone())
         };
         let mut resume = if write {
             going_on
@@ -3727,6 +4291,49 @@ impl Session {
             // the agent never got this turn's handoff, so its next turn is told those turns again
             self.roll_back_turn(id, agent, heard, untold);
             return Err(e);
+        }
+        if let Some(from) = followup_from {
+            // Ownership of the copy transfers to the new follow-up job only after spawn succeeds so COPIES, /quit,
+            // overlaps, /drop, and resume.json never see two active owners for one worktree.
+            let (wt, base, head_then, mut applied, touched, branch, commit_sha, pushed_remote, pr, mut notes) = {
+                let prev = &mut self.jobs[from - 1];
+                prev.continued_by = Some(id);
+                (
+                    prev.worktree.take(),
+                    prev.base.clone(),
+                    prev.head_then.clone(),
+                    prev.applied.clone(),
+                    prev.touched.clone(),
+                    prev.branch.clone(),
+                    prev.commit_sha.clone(),
+                    prev.pushed_remote.clone(),
+                    prev.pr.clone(),
+                    prev.notes.clone(),
+                )
+            };
+            applied.reopen_for_followup();
+            if mark_notes_sent {
+                for note in &mut notes {
+                    note.sent = true;
+                }
+            }
+            let dir_new = {
+                let job = &mut self.jobs[id - 1];
+                job.worktree = wt;
+                job.base = base;
+                job.head_then = head_then;
+                job.applied = applied;
+                job.touched = touched;
+                job.branch = branch;
+                job.commit_sha = commit_sha;
+                job.pushed_remote = pushed_remote;
+                job.pr = pr;
+                job.notes = notes.clone();
+                job.dir.clone()
+            };
+            if let Err(e) = copy_patch::save_notes(&dir_new, &notes) {
+                self.record_diagnostic("notes", format!("could not save {}: {e}", dir_new.display()));
+            }
         }
         // A turn that starts can still fail before its agent reads a word (`end_with` gives these back then).
         let before = heard.unwrap_or_default();
@@ -4418,8 +5025,15 @@ impl Session {
             Kind::Agent { agent, .. } => self.price_of(agent),
             _ => context_policy::Price::TOKENS,
         };
+        let now_wall = SystemTime::now();
+        if let Kind::Agent { agent, write: false } = self.jobs[id - 1].kind
+            && self.jobs[id - 1].title_full.trim() != "/compact"
+        {
+            self.last_turn_wall.insert(agent, now_wall);
+        }
         let job = &mut self.jobs[id - 1];
         job.elapsed = Some(job.started.elapsed());
+        job.wall_end = Some(now_wall);
         // The monotonic clock stops while the computer sleeps and the wall clock does not: a turn whose wall time ran
         // more than 60 s past its own elapsed time had the computer asleep under it, and a connection that broke then
         // is the sleep's doing, not the backend's.
@@ -4687,6 +5301,11 @@ impl Session {
                 self.start_over(agent);
             }
         }
+        if status == Status::Done
+            && let Some(line) = self.learn_cache_ttl(id)
+        {
+            self.jobs[id - 1].push_log(line);
+        }
         let job = &mut self.jobs[id - 1];
         job.asks.clear(); // nobody is waiting for these answers any more
         job.input = None;
@@ -4704,6 +5323,35 @@ impl Session {
             && git(&wt, &["diff", "--cached", "--quiet", &base]).is_ok()
         {
             self.jobs[id - 1].unchanged = true;
+        }
+        if let Some(from) = self.jobs[id - 1].continued_from {
+            let mut holder = id;
+            if self.jobs[id - 1].status != Status::Done {
+                // A failed follow-up gives the copy back, so /apply and /commit still reach the finished work. What it
+                // edited before it failed is in there too, and the conversation's total has grown.
+                holder = from;
+                let ended = &mut self.jobs[id - 1];
+                let (wt, so_far, touched) = (ended.worktree.take(), ended.so_far, ended.touched.clone());
+                let (pushed_remote, pr, notes) = (ended.pushed_remote.clone(), ended.pr.clone(), ended.notes.clone());
+                let job = &mut self.jobs[from - 1];
+                job.worktree = wt;
+                job.continued_by = None;
+                job.so_far = so_far;
+                job.touched.extend(touched);
+                job.pushed_remote = pushed_remote.or(job.pushed_remote.take());
+                job.pr = pr.or(job.pr.take());
+                // its own notes were not answered and stay unsent; those written while the follow-up ran come after
+                job.notes.extend(notes.into_iter().skip(job.notes.len()));
+                if let Err(e) = copy_patch::save_notes(&job.dir, &job.notes) {
+                    let dir = job.dir.display().to_string();
+                    self.record_diagnostic("notes", format!("could not save {dir}: {e}"));
+                }
+            }
+            // never "all applied" or "unchanged" on the word of the turn before: each file's hash says what is left
+            self.jobs[holder - 1].applied.reopen_for_followup();
+            if holder == from && self.jobs[from - 1].unchanged {
+                self.jobs[from - 1].unchanged = self.diff(from).is_ok_and(|patch| patch.is_empty());
+            }
         }
         // A turn in the owner's folder, stopped or not: what it changed there, for its last line and /undo.
         if let Some(before) = self.jobs[id - 1].before.clone()
@@ -5378,13 +6026,13 @@ impl Session {
                         let total_steps = workbench::script::parse(&workbench::gate::steps_of(&p.input)).len();
                         let refuse = if total_steps != 1 || p.wants.secrets.len() != 1 {
                             Some("refused: a `run --secret` step must be the only step in its `do` call".to_string())
-                        } else if let Some(login) =
-                            p.wants.secrets.iter().find(|s| secrets::is_provider_login(&s.command))
+                        } else if let Some(why) = p
+                            .wants
+                            .secrets
+                            .iter()
+                            .find_map(|s| secrets::refusal(&s.name, &s.command))
                         {
-                            Some(format!(
-                                "refused: `{}` would sign in to a provider; Ringo never holds logins (use /setup)",
-                                login.command
-                            ))
+                            Some(why.into())
                         } else if self.mode == Mode::Read {
                             Some("refused: read mode cannot ask for secrets".into())
                         } else if job.helper.is_some() || job.asked_by.is_some() {
@@ -5409,14 +6057,20 @@ impl Session {
                             self.answer_secret_log(id, &p, &why);
                             self.send_answer(id, &p, false);
                         } else {
-                            let net = self.access(id).net;
+                            // without a sandbox nothing keeps the command from the network, whatever the settings say
+                            let boxed = self.jobs[id - 1].leave.as_ref().is_some_and(|l| l.boxed);
+                            let net = match (boxed, self.access(id).net) {
+                                (false, _) => "yes (it runs outside a sandbox)",
+                                (true, true) => "yes",
+                                (true, false) => "no",
+                            };
                             let ask = &p.wants.secrets[0];
-                            let why = ask.why.as_deref().unwrap_or("requested for this command");
+                            let why = ask.why.as_deref().unwrap_or("not said");
+                            // The command is last and on lines of its own, so that nothing in it passes for Ringo's words.
                             p.what = format!(
-                                "secret name: {}\ncommand: {}\nwhy: {why}\nnetwork: {}\nnote: value stays in memory only; transforms of it can still appear in output",
-                                ask.name,
-                                ask.command,
-                                if net { "yes" } else { "no" }
+                                "secret: {}\nwhy: {why}\nnetwork: {net}\nRingo hides the value from the output, but the command, \
+                                 or a script it runs, can still keep it, send it on or show it in another form.\ncommand:\n{}",
+                                ask.name, ask.command,
                             );
                             p.rule.clear();
                             let job = &mut self.jobs[id - 1];
@@ -5424,7 +6078,7 @@ impl Session {
                             job.activity = format!("waiting for secret: {}", ask.name);
                             job.asks.push_back(p);
                         }
-                    } else if self.native_strict && p.tool == parse::WORK && p.wants.is_empty() {
+                    } else if self.has_full() && p.tool == parse::WORK && p.wants.is_empty() {
                         // looking, and edits the tool holds to the workspace: nothing to ask, and its steps are logged
                         self.send_answer(id, &p, true);
                     } else if let Some(said) = self.may(id, &p) {
@@ -5573,9 +6227,9 @@ impl Session {
                                 // a job with a conversation of its own (a write job) can still report its total
                                 // more than once: a line the owner sent while it worked ends in a result of its own. A
                                 // helper that is asked more goes on with a conversation that has a total already
-                                Kind::Agent { agent, .. }
+                                Kind::Agent { agent, write }
                                     if so_far
-                                        || job.helper.is_some()
+                                        || (write || job.helper.is_some())
                                             && matches!(agent.spec().adapter, Adapter::Codex | Adapter::Agy) =>
                                 {
                                     let before = job.so_far;
@@ -5615,6 +6269,11 @@ impl Session {
                                     trusted = self.usage_synced.contains(&key);
                                     let before = self.usage_so_far.get(&key).copied().unwrap_or_default();
                                     t.since(before)
+                                }
+                                Kind::Agent { agent, write: true }
+                                    if matches!(agent.spec().adapter, Adapter::Codex) =>
+                                {
+                                    t.since(job.so_far)
                                 }
                                 _ => t,
                             };
@@ -5664,10 +6323,10 @@ impl Session {
                         }
                         Note::Call => job.calls += 1,
                         Note::CallInput(n) => job.call_inputs.push(n),
-                        Note::ClaudeOpeningCache { read, write } if job.calls == 0 => {
-                            job.claude_opening_cache = read.zip(write);
+                        Note::OpeningCache { read, write } if job.calls == 0 => {
+                            job.opening_cache = read.zip(write);
                         }
-                        Note::ClaudeOpeningCache { .. } => {}
+                        Note::OpeningCache { .. } => {}
                         Note::Touched(path) => {
                             let cwd = copy.clone().unwrap_or_else(|| self.repo.clone());
                             let path = Path::new(&path);
@@ -5892,7 +6551,10 @@ impl Session {
         };
         if decision == Decision::Session {
             match p.tool == parse::WORK {
-                true => self.allowed.extend(p.wants.rules()),
+                true => {
+                    self.allowed.extend(p.wants.rules());
+                    self.allowed_free.extend(p.wants.free_command_rules());
+                }
                 false => {
                     self.allowed.insert(p.rule.clone());
                 }
@@ -5952,10 +6614,10 @@ impl Session {
             .remove(pos)
             .ok_or_else(|| format!("#{id} is no longer waiting for that question"))?;
         let ask = &p.wants.secrets[0];
-        if secrets::is_provider_login(&ask.command) {
-            self.answer_secret_log(id, &p, "refused (provider login)");
+        if let Some(why) = secrets::refusal(&ask.name, &ask.command) {
+            self.answer_secret_log(id, &p, why);
             self.send_answer(id, &p, false);
-            return Err("refused: Ringo never handles provider logins with --secret; use /setup instead".into());
+            return Err(why.into());
         }
         let steps = workbench::gate::steps_of(&p.input);
         if workbench::script::parse(&steps).len() != 1 {
@@ -6072,11 +6734,21 @@ impl Session {
             Some(leave) if leave.boxed => {
                 leave.edit
                     && match claude {
-                        true => self.mode.acts(),
-                        false => self.mode != Mode::Read,
+                        true => self.mode_of(id).acts(),
+                        false => self.mode_of(id) != Mode::Read,
                     }
             }
-            _ => (job.launch_mode, self.mode) == (Mode::Full, Mode::Full),
+            _ => (job.launch_mode, self.mode_of(id)) == (Mode::Full, Mode::Full),
+        }
+    }
+
+    /// The mode job `id` is held to now. A scheduled turn never gets more than it was started with, also when the owner
+    /// moves the shell to a wider mode while it runs.
+    fn mode_of(&self, id: usize) -> Mode {
+        let job = &self.jobs[id - 1];
+        match job.scheduled {
+            true => peer_handoff::restrict(job.launch_mode, self.mode),
+            false => self.mode,
         }
     }
 
@@ -6089,7 +6761,7 @@ impl Session {
         }
         let job = &self.jobs[id - 1];
         if p.tool == parse::WORK
-            && self.mode == Mode::Read
+            && self.mode_of(id) == Mode::Read
             && job.leave.as_ref().is_some_and(|l| l.boxed || p.wants.reads.is_empty())
         {
             // the tool holds it to looking from here on, whatever it says, and refuses a change. What an always-ask
@@ -6104,7 +6776,7 @@ impl Session {
         if p.tool != parse::WORK {
             return self.allowed.contains(&p.rule).then_some(ALLOWED);
         }
-        if !self.native_strict && p.wants.is_empty() {
+        if !self.has_full() && p.wants.is_empty() {
             return None;
         }
         use workbench::{cage, gate};
@@ -6126,7 +6798,11 @@ impl Session {
         if by_cage {
             return Some("");
         }
-        let runs = |c: &gate::Asked| held && !c.free || gate::goes_ahead(&c.command, &rules);
+        let free_rules: Vec<String> = self.free_rules.iter().chain(&self.allowed_free).cloned().collect();
+        let runs = |c: &gate::Asked| match c.free {
+            true => gate::goes_ahead(&c.command, &free_rules),
+            false => held || gate::goes_ahead(&c.command, &rules),
+        };
         let writes = |w: &String| held && cage::is_temporary(Path::new(w)) || gate::reaches(&rules, "Edit", w);
         let types = |t: &gate::Typing| caged(t) || t.rule().is_some_and(|rule| rules.contains(&rule));
         let reads = |r: &String| job.archive.as_deref() == Some(Path::new(r)) || gate::reaches(&rules, "Read", r);
@@ -6154,10 +6830,15 @@ impl Session {
         !paths.iter().all(open)
     }
 
-    /// Whether a turn's commands run in Ringo's own sandbox: in strict mode where there is one, unless the owner sees
+    /// Whether there is a tool of Ringo's that full access can be given to.
+    pub fn has_full(&self) -> bool {
+        self.native_strict || self.native_choice
+    }
+
+    /// Whether a turn's commands run in Ringo's own sandbox: with the whole tool, where there is one, unless the owner sees
     /// each command (Claude in ask mode) or gave full access.
     fn caged(&self, adapter: Adapter, edits: bool) -> bool {
-        self.native_strict
+        self.has_full()
             && matches!(adapter, Adapter::Claude | Adapter::Codex)
             && !(edits && self.mode == Mode::Full)
             && !(edits && adapter == Adapter::Claude && !self.mode.acts())
@@ -6175,7 +6856,7 @@ impl Session {
     /// What job `id` may do now.
     fn access(&self, id: usize) -> workbench::cage::Access {
         let job = &self.jobs[id - 1];
-        let edit = job.leave.as_ref().is_some_and(|l| l.edit) && self.mode != Mode::Read;
+        let edit = job.leave.as_ref().is_some_and(|l| l.edit) && self.mode_of(id) != Mode::Read;
         let rules = self.rules();
         let mut read = workbench::gate::opened(&rules);
         read.extend(self.named.iter().cloned());
@@ -6191,7 +6872,7 @@ impl Session {
                 Vec::new()
             },
             read,
-            net: edit && job.launch_mode.acts() && self.mode.acts() && self.web_access,
+            net: edit && job.launch_mode.acts() && self.mode_of(id).acts() && self.web_access,
         }
     }
 
@@ -6306,17 +6987,25 @@ impl Session {
     }
 
     /// Other unapplied write jobs that edit the same files as job `id`: (job, shared files). Zero tokens: it is
-    /// the agents' own edit events, compared as they arrive.
+    /// the agents' own edit events, compared as they arrive. Uses `Job::applied` so files already taken no longer warn.
     pub fn overlaps(&self, id: usize) -> Vec<(usize, Vec<String>)> {
         let Ok(job) = self.job(id) else { return Vec::new() };
-        if job.worktree.is_none() || job.applied {
+        if job.worktree.is_none() || job.is_fully_applied() {
+            return Vec::new();
+        }
+        let mine: BTreeSet<&String> = job.touched.iter().filter(|f| !job.applied.is_file_applied(f)).collect();
+        if mine.is_empty() {
             return Vec::new();
         }
         self.jobs
             .iter()
-            .filter(|o| o.id != id && o.worktree.is_some() && !o.applied && o.status != Status::Cancelled)
+            .filter(|o| o.id != id && o.worktree.is_some() && !o.is_fully_applied() && o.status != Status::Cancelled)
             .filter_map(|o| {
-                let shared: Vec<String> = job.touched.intersection(&o.touched).cloned().collect();
+                let shared: Vec<String> = mine
+                    .iter()
+                    .filter(|f| o.touched.contains(**f) && !o.applied.is_file_applied(f))
+                    .map(|f| (*f).clone())
+                    .collect();
                 (!shared.is_empty()).then_some((o.id, shared))
             })
             .collect()
@@ -6339,23 +7028,71 @@ impl Session {
         Ok(())
     }
 
+    /// Refuses operations on a copy job whose ownership moved to a follow-up turn.
+    pub fn active_copy(&self, id: usize) -> Result<&Job, String> {
+        let job = self.job(id)?;
+        if let Some(next) = job.continued_by {
+            return Err(format!("#{id} continued as #{next}; use #{next}"));
+        }
+        Ok(job)
+    }
+
     /// The job's change against its base, untracked files included, as a binary patch (also saved in the job
     /// folder).
     pub fn diff(&self, id: usize) -> Result<String, String> {
-        let job = self.job(id)?;
+        let job = self.active_copy(id)?;
         let (Some(wt), Some(base)) = (&job.worktree, &job.base) else {
             return Err(format!("#{id} is not a write job with a worktree"));
         };
         git(wt, &["add", "-A"])?;
-        let patch = git_raw(wt, &["diff", "--cached", "--binary", base])?;
+        let patch = copy_patch::git_literal_raw(
+            wt,
+            &[
+                "diff",
+                "--cached",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--binary",
+                base,
+            ],
+        )?;
         fs::write(job.dir.join("change.patch"), &patch).map_err(|e| e.to_string())?;
         Ok(String::from_utf8_lossy(&patch).into_owned())
     }
 
-    /// Applies a finished write job's change to the owner's files. Nothing is staged or committed. The copy began
-    /// as the folder was, so the change applies onto it as it is, uncommitted changes and all; where the folder has
-    /// moved on (a commit since), a clean tree gets a three-way merge. Anything else that does not apply leaves both
-    /// the folder and the job as they were.
+    /// `/diff N`: list changed files with lines added/removed, rename cross-links, and applied markers.
+    pub fn diff_summary(&self, id: usize) -> Result<String, String> {
+        let job = self.active_copy(id)?;
+        let (Some(wt), Some(base)) = (&job.worktree, &job.base) else {
+            return Err(format!("#{id} is not a write job with a worktree"));
+        };
+        let entries = copy_patch::list_diff_files(wt, base)?;
+        Ok(copy_patch::format_file_list(id, &entries, &job.applied))
+    }
+
+    /// `/diff N PATH`: show one file's change with numbered hunks and persist the snapshot for `/apply N PATH:1,3`.
+    pub fn diff_file(&self, id: usize, path: &str) -> Result<String, String> {
+        let job = self.active_copy(id)?;
+        let (Some(wt), Some(base)) = (&job.worktree, &job.base) else {
+            return Err(format!("#{id} is not a write job with a worktree"));
+        };
+        let entry = copy_patch::load_file_entry(wt, base, path)?;
+        if entry.supports_hunks() {
+            let mut snaps = copy_patch::load_snapshots(&job.dir);
+            snaps.insert(
+                path.to_string(),
+                copy_patch::DiffSnapshot {
+                    patch_sha: copy_patch::patch_sha(&entry.raw_patch),
+                    hunks: entry.hunks.iter().map(|h| h.fingerprint.clone()).collect(),
+                },
+            );
+            copy_patch::save_snapshots(&job.dir, &snaps)?;
+        }
+        Ok(copy_patch::format_file_diff(id, &entry, &job.applied))
+    }
+
+    /// Applies all remaining unapplied parts of a finished write job's change to the owner's files.
     pub fn apply(&mut self, id: usize) -> Result<String, String> {
         self.apply_with_override(id, false)
     }
@@ -6363,74 +7100,408 @@ impl Session {
     /// Like `apply`, with an explicit `allow_protected` override for diffs that touch paths listed
     /// in `ringo.guardrails.json`.
     pub fn apply_with_override(&mut self, id: usize, allow_protected: bool) -> Result<String, String> {
-        let job = self.job(id)?;
-        if job.status != Status::Done {
-            return Err(format!("#{id} has not finished successfully"));
-        }
-        if job.applied {
-            return Err(format!("#{id} was already applied"));
-        }
+        self.apply_selection(id, &[], allow_protected)
+    }
+
+    /// Applies all remaining changes (`specs` empty), specific files (`PATH...`), or selected hunks (`PATH:1,3`).
+    /// Checks guardrails against only what is being applied, validates the patch before touching disk, and leaves
+    /// the folder, index, and job untouched on any refusal.
+    pub fn apply_selection(&mut self, id: usize, specs: &[String], allow_protected: bool) -> Result<String, String> {
+        let (wt, base, job_dir, applied_before) = {
+            let job = self.active_copy(id)?;
+            if job.status != Status::Done {
+                return Err(format!("#{id} has not finished successfully"));
+            }
+            if job.is_fully_applied() && specs.is_empty() {
+                return Err(format!("#{id} was already applied"));
+            }
+            let (Some(wt), Some(base)) = (&job.worktree, &job.base) else {
+                return Err(format!("#{id} is not a write job with a worktree"));
+            };
+            (wt.clone(), base.clone(), job.dir.clone(), job.applied.clone())
+        };
         self.idle(&format!("/apply {id}"))?;
-        let patch = self.diff(id)?;
-        if patch.is_empty() {
+
+        let entries = copy_patch::list_diff_files(&wt, &base)?;
+        if entries.is_empty() {
             return Err(format!("#{id} changed nothing"));
         }
-        if let Some(g) = guardrails::Guardrails::load(&self.repo)? {
-            let job = self.job(id)?;
-            if let (Some(wt), Some(base)) = (&job.worktree, &job.base) {
-                let raw = git_raw(
-                    wt,
-                    &[
-                        "-c",
-                        "core.quotepath=false",
-                        "diff",
-                        "--cached",
-                        "--no-renames",
-                        "--name-only",
-                        "-z",
-                        base,
-                    ],
-                )?;
-                let changed: Vec<String> = raw
-                    .split(|&b| b == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8_lossy(s).into_owned())
-                    .collect();
-                let hits = g.protected_hits(&changed);
-                if !hits.is_empty() && !allow_protected {
-                    return Err(format!(
-                        "guardrail blocked /apply #{id}: touches protected path(s): {}.\nInspect with /diff {id}, or run `/apply {id} --allow-protected` if intentional.",
-                        hits.join(", ")
-                    ));
+
+        let mut selected_patch: Vec<u8> = Vec::new();
+        let mut selected_paths: Vec<String> = Vec::new();
+        let mut apply_whole: Vec<(String, String)> = Vec::new();
+        let mut apply_hunks: Vec<(String, String, usize)> = Vec::new();
+        let selecting_all = specs.is_empty();
+
+        if selecting_all {
+            for entry in &entries {
+                if let Some(bytes) = copy_patch::build_remaining_hunk_patch(entry, &applied_before) {
+                    selected_patch.extend_from_slice(&bytes);
+                    selected_paths.push(entry.path.clone());
+                    apply_whole.push((entry.path.clone(), copy_patch::patch_sha(&entry.raw_patch)));
+                }
+            }
+            if selected_paths.is_empty() {
+                self.jobs[id - 1].applied.mark_all(
+                    entries
+                        .into_iter()
+                        .map(|e| (e.path, copy_patch::patch_sha(&e.raw_patch))),
+                );
+                return Err(format!("#{id} was already applied"));
+            }
+        } else {
+            let mut snaps = copy_patch::load_snapshots(&job_dir);
+            let mut seen_paths = BTreeSet::new();
+            for raw_spec in specs {
+                let (path, wanted_hunks) = copy_patch::parse_hunk_spec(raw_spec)?;
+                let entry = entries
+                    .iter()
+                    .find(|e| e.path == path)
+                    .ok_or_else(|| format!("#{id}: `{path}` is not changed in this copy"))?;
+                if applied_before.is_entry_applied(entry) {
+                    return Err(format!("#{id}: `{path}` was already applied"));
+                }
+                if !seen_paths.insert(path.clone()) {
+                    return Err(format!("#{id}: `{path}` was named more than once"));
+                }
+                match wanted_hunks {
+                    None => {
+                        let Some(bytes) = copy_patch::build_remaining_hunk_patch(entry, &applied_before) else {
+                            return Err(format!("#{id}: `{path}` was already applied"));
+                        };
+                        selected_patch.extend_from_slice(&bytes);
+                        selected_paths.push(path.clone());
+                        apply_whole.push((path, copy_patch::patch_sha(&entry.raw_patch)));
+                    }
+                    Some(indices) => {
+                        if !entry.supports_hunks() {
+                            let reason = entry.whole_reason().unwrap_or("whole file only");
+                            return Err(format!(
+                                "#{id}: `{path}` ({reason}) cannot be applied by hunk; apply it whole with `/apply {id} {path}`"
+                            ));
+                        }
+                        let live_sha = copy_patch::patch_sha(&entry.raw_patch);
+                        let stale = snaps.get(&path).is_none_or(|snap| snap.patch_sha != live_sha);
+                        if stale {
+                            snaps.insert(
+                                path.clone(),
+                                copy_patch::DiffSnapshot {
+                                    patch_sha: live_sha,
+                                    hunks: entry.hunks.iter().map(|h| h.fingerprint.clone()).collect(),
+                                },
+                            );
+                            let _ = copy_patch::save_snapshots(&job_dir, &snaps);
+                            let refreshed = copy_patch::format_file_diff(id, entry, &applied_before);
+                            return Err(format!(
+                                "the copy changed since `/diff {id} {path}` was shown (or it was not shown yet); nothing was applied. Showing it again:\n{refreshed}"
+                            ));
+                        }
+                        let (bytes, picked) = copy_patch::build_hunk_patch(&entry.raw_patch, &indices)?;
+                        for hunk in &picked {
+                            if applied_before.is_hunk_applied(&path, &hunk.fingerprint) {
+                                return Err(format!(
+                                    "#{id}: `{path}` hunk {} was already applied; nothing was applied",
+                                    hunk.index
+                                ));
+                            }
+                        }
+                        let total = entry.hunks.len();
+                        selected_patch.extend_from_slice(&bytes);
+                        selected_paths.push(path.clone());
+                        for hunk in picked {
+                            apply_hunks.push((path.clone(), hunk.fingerprint, total));
+                        }
+                    }
                 }
             }
         }
-        let file = self.job(id)?.dir.join("change.patch").to_string_lossy().into_owned();
-        if git(&self.repo, &["apply", "--check", &file]).is_ok() {
-            git(&self.repo, &["apply", &file])?;
-        } else if git(&self.repo, &["status", "--porcelain"])?.is_empty() {
-            git(&self.repo, &["apply", "--check", "--3way", &file])
-                .map_err(|e| format!("{e}\n#{id} is untouched; inspect it with /diff {id}"))?;
-            git(&self.repo, &["apply", "--3way", &file])?;
-        } else {
-            return Err(format!(
-                "your files changed where #{id} edits them, so nothing was applied; /diff {id} shows its \
-                                change (commit or stash yours and /apply {id} again for a three-way merge)"
-            ));
+
+        // Guardrails check ONLY what is being applied, not the whole change.
+        if let Some(g) = guardrails::Guardrails::load(&self.repo)? {
+            let hits = g.protected_hits(&selected_paths);
+            if !hits.is_empty() && !allow_protected {
+                return Err(format!(
+                    "guardrail blocked /apply #{id}: touches protected path(s): {}.\nInspect with /diff {id}, or run `/apply {id} --allow-protected` if intentional.",
+                    hits.join(", ")
+                ));
+            }
         }
-        self.jobs[id - 1].applied = true;
-        git(&self.repo, &["apply", "--stat", &file])
+
+        let tmp_patch = job_dir.join("apply.patch");
+        fs::write(&tmp_patch, &selected_patch).map_err(|e| e.to_string())?;
+        let file = tmp_patch.to_string_lossy().into_owned();
+        let stat_result = (|| -> Result<String, String> {
+            let use_3way = if git(&self.repo, &["apply", "--check", &file]).is_ok() {
+                false
+            } else if git(&self.repo, &["--no-optional-locks", "status", "--porcelain"])?.is_empty() {
+                git(&self.repo, &["apply", "--check", "--3way", &file])
+                    .map_err(|e| format!("{e}\n#{id} is untouched; inspect it with /diff {id}"))?;
+                true
+            } else {
+                return Err(format!(
+                    "your files changed where #{id} edits them, so nothing was applied; /diff {id} shows its \
+                                    change (commit or stash yours and /apply {id} again for a three-way merge)"
+                ));
+            };
+            let stat = git(&self.repo, &["apply", "--stat", &file])?;
+            if use_3way {
+                git(&self.repo, &["apply", "--3way", &file])?;
+            } else {
+                git(&self.repo, &["apply", &file])?;
+            }
+            Ok(stat)
+        })();
+        let _ = fs::remove_file(&tmp_patch);
+        let stat = stat_result?;
+
+        let applied = &mut self.jobs[id - 1].applied;
+        if selecting_all {
+            applied.mark_all(
+                entries
+                    .iter()
+                    .map(|e| (e.path.clone(), copy_patch::patch_sha(&e.raw_patch))),
+            );
+        } else {
+            for (p, sha) in apply_whole {
+                applied.mark_file_applied_with_sha(&p, sha);
+            }
+            for (p, fp, total) in apply_hunks {
+                applied.mark_hunk_applied(&p, fp, total);
+            }
+            if entries.iter().all(|e| applied.is_entry_applied(e)) {
+                applied.applied_all = true;
+            }
+        }
+        Ok(stat)
     }
 
-    /// Removes a finished write job's worktree (its folder and logs stay).
+    /// Removes a finished write job's worktree (its folder and logs stay). Refuses when changes were not applied
+    /// unless `force` is true; an unchanged copy goes at once.
     pub fn drop_worktree(&mut self, id: usize) -> Result<(), String> {
-        let job = self.job(id)?;
+        self.drop_worktree_with_force(id, false)
+    }
+
+    pub fn drop_worktree_with_force(&mut self, id: usize, force: bool) -> Result<(), String> {
+        let job = self.active_copy(id)?;
         if job.running() {
             return Err(format!("#{id} is running; /kill it first"));
         }
         let wt = job.worktree.clone().ok_or(format!("#{id} has no worktree"))?;
+        if !force && !job.unchanged && !job.is_fully_applied() {
+            let has_unapplied = match &job.base {
+                Some(base) if wt.is_dir() => {
+                    copy_patch::git_literal_raw(&wt, &["diff", "--no-renames", "--name-status", "-z", base])
+                        .and_then(|raw| copy_patch::parse_name_status_z(&raw))
+                        .map(|statuses| {
+                            statuses.iter().any(|(_, path)| {
+                                if !job.applied.is_file_applied(path) {
+                                    return true;
+                                }
+                                if let Some(saved_sha) = job.applied.file_hashes.get(path) {
+                                    let live = copy_patch::git_literal_raw(
+                                        &wt,
+                                        &[
+                                            "diff",
+                                            "--no-renames",
+                                            "--no-ext-diff",
+                                            "--no-textconv",
+                                            "--binary",
+                                            base,
+                                            "--",
+                                            path,
+                                        ],
+                                    );
+                                    return match live {
+                                        Ok(bytes) => &copy_patch::patch_sha(&bytes) != saved_sha,
+                                        Err(_) => true,
+                                    };
+                                }
+                                false
+                            })
+                        })
+                        .unwrap_or(true)
+                        || git(&wt, &["ls-files", "--others", "--exclude-standard"])
+                            .map(|u| !u.is_empty())
+                            .unwrap_or(true)
+                }
+                _ => true,
+            };
+            if has_unapplied {
+                return Err(format!(
+                    "#{id} has changes that were not applied; inspect with /diff {id}, apply with /apply {id}, or run /drop {id} --force to remove it"
+                ));
+            }
+        }
         git(&self.repo, &["worktree", "remove", "--force", &wt.to_string_lossy()])?;
         self.jobs[id - 1].worktree = None;
+        Ok(())
+    }
+
+    /// `/note N PATH:LINE TEXT`: saves a comment on a line of job N's change beside the job.
+    pub fn add_note(&mut self, id: usize, path: &str, line: usize, text: &str) -> Result<ReviewNote, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("note text cannot be empty".into());
+        }
+        let (wt, base, job_dir) = {
+            let job = self.active_copy(id)?;
+            let (Some(wt), Some(base)) = (&job.worktree, &job.base) else {
+                return Err(format!("#{id} is not a write job with a worktree"));
+            };
+            (wt.clone(), base.clone(), job.dir.clone())
+        };
+        let line_text = copy_patch::extract_line_from_patch(&wt, &base, path, line)?;
+        let note = ReviewNote {
+            path: path.to_string(),
+            line,
+            line_text,
+            text: text.to_string(),
+            sent: false,
+        };
+        let job = &mut self.jobs[id - 1];
+        job.notes.push(note.clone());
+        copy_patch::save_notes(&job_dir, &job.notes)?;
+        Ok(note)
+    }
+
+    /// `/note N`: returns all comments kept beside job N.
+    pub fn list_notes(&self, id: usize) -> Result<Vec<ReviewNote>, String> {
+        let job = self.active_copy(id)?;
+        Ok(job.notes.clone())
+    }
+
+    /// `/note N send`: sends all unsent notes in one turn in the same copy and same conversation.
+    pub fn send_notes(&mut self, id: usize) -> Result<usize, String> {
+        let (agent, unsent) = {
+            let job = self.active_copy(id)?;
+            let Kind::Agent { agent, write: true } = job.kind else {
+                return Err(format!("#{id} is not a write job"));
+            };
+            let unsent: Vec<ReviewNote> = job.notes.iter().filter(|n| !n.sent).cloned().collect();
+            (agent, unsent)
+        };
+        if unsent.is_empty() {
+            return Err(format!("#{id} has no unsent notes"));
+        }
+        let mut prompt = String::from(
+            "Please address these review comments in this copy. Each lists the file, line, line text from the change, and comment:\n",
+        );
+        for (i, n) in unsent.iter().enumerate() {
+            prompt.push_str(&format!(
+                "\n{}. {}:{}\n   Line: {}\n   Comment: {}\n",
+                i + 1,
+                n.path.replace("[image:", "[image :"),
+                n.line,
+                n.line_text.replace("[image:", "[image :"),
+                n.text.replace("[image:", "[image :")
+            ));
+        }
+        let new_id = self.launch_turn(
+            agent,
+            true,
+            &prompt,
+            None,
+            By::FollowUp {
+                from: id,
+                mark_notes_sent: true,
+            },
+        )?;
+        Ok(new_id)
+    }
+
+    /// Starts a follow-up turn in the same copy and same conversation as job `id`.
+    /// Never runs `{#N}`, `@file`, or `[image:...]` expansion on `prompt`, and leaves unsent `/note` comments intact.
+    pub fn launch_copy_followup(&mut self, id: usize, agent: Agent, prompt: &str) -> Result<usize, String> {
+        self.launch_turn(
+            agent,
+            true,
+            prompt,
+            None,
+            By::FollowUp {
+                from: id,
+                mark_notes_sent: false,
+            },
+        )
+    }
+
+    /// Prepares `/commit N [NAME]` without mutating the repo, index, branch, or stash.
+    pub fn prepare_commit(&self, id: usize, requested_name: Option<&str>) -> Result<copy_git::CommitPlan, String> {
+        if !self.git {
+            return Err("/commit needs a git project".into());
+        }
+        let job = self.active_copy(id)?;
+        if job.running() {
+            return Err(format!("#{id} is running; wait for it to finish"));
+        }
+        if job.status != Status::Done {
+            return Err(format!("#{id} has not finished successfully"));
+        }
+        let (head_then, base_tree, result_tree) = match (&job.worktree, &job.base, &job.before, &job.after) {
+            (Some(wt), Some(base), ..) => {
+                git(wt, &["add", "-A"])?;
+                let result_tree = git(wt, &["write-tree"])?;
+                let base_tree = git(&self.repo, &["rev-parse", "--verify", &format!("{base}^{{tree}}")])?;
+                let head_then = job
+                    .head_then
+                    .clone()
+                    .or_else(|| git(&self.repo, &["rev-parse", "--verify", "-q", &format!("{base}^")]).ok())
+                    .ok_or_else(|| format!("the folder had no commit when #{id} began"))?;
+                (head_then, base_tree, result_tree)
+            }
+            (_, _, Some(before), Some(after)) => {
+                let head_then = job
+                    .head_then
+                    .clone()
+                    .ok_or_else(|| format!("the folder's starting commit was not recorded for #{id}"))?;
+                (head_then, before.clone(), after.clone())
+            }
+            _ => {
+                return Err(format!(
+                    "#{id} has no recorded change (neither a copy nor a before/after snapshot)"
+                ));
+            }
+        };
+        copy_git::prepare_commit_plan(
+            &self.repo,
+            id,
+            &job.title_full,
+            requested_name,
+            &head_then,
+            &base_tree,
+            &result_tree,
+        )
+    }
+
+    /// Executes a previously shown `CommitPlan` without running any commit hooks.
+    pub fn execute_commit(&mut self, plan: &copy_git::CommitPlan) -> Result<String, String> {
+        let sha = copy_git::execute_commit_plan(&self.repo, plan)?;
+        self.record_committed(plan, sha)
+    }
+
+    /// Records a committed branch on job `plan.job_id`, clearing any stale push/PR linkage.
+    pub fn record_committed(&mut self, plan: &copy_git::CommitPlan, sha: String) -> Result<String, String> {
+        let _ = self.job(plan.job_id)?;
+        let job = &mut self.jobs[plan.job_id - 1];
+        job.branch = Some(plan.branch.clone());
+        job.commit_sha = Some(sha.clone());
+        job.pushed_remote = None;
+        job.pr = None;
+        Ok(copy_git::format_commit_result(plan, &sha))
+    }
+
+    /// Records the remote to which job `id`'s branch was pushed.
+    pub fn record_pushed(&mut self, id: usize, remote: String) -> Result<(), String> {
+        let job = self.job(id)?;
+        let _ = job;
+        self.jobs[id - 1].pushed_remote = Some(remote);
+        Ok(())
+    }
+
+    /// Records the pull request linked to job `id`.
+    pub fn record_pr(&mut self, id: usize, pr: copy_git::PrState) -> Result<(), String> {
+        let job = self.job(id)?;
+        let _ = job;
+        self.jobs[id - 1].pr = Some(pr);
         Ok(())
     }
 
@@ -6455,7 +7526,10 @@ impl Session {
                 ));
             }
             out.push_str(&rest[..start]);
-            out.push_str(&format!("\n--- reply of job #{n} ---\n{}\n", job.reply().trim_end()));
+            out.push_str(&format!(
+                "\n--- reply of job #{n} ---\n{}\n",
+                job.reply().trim_end().replace("[image:", "[image :")
+            ));
             // The change as text: a binary file is one "Binary files ... differ" line, not base85 the agent cannot
             // read (a 20 KB binary file was 19,546 tokens of it). /apply keeps the binary patch.
             let patch = match (&job.worktree, &job.base, &job.before, &job.after) {
@@ -6469,7 +7543,7 @@ impl Session {
             if let Some(patch) = patch.filter(|p| !p.is_empty()) {
                 out.push_str(&format!(
                     "--- change made by job #{n} ---\n{}\n",
-                    String::from_utf8_lossy(&patch)
+                    String::from_utf8_lossy(&patch).replace("[image:", "[image :")
                 ));
             }
             out.push_str("---\n");
@@ -6477,6 +7551,15 @@ impl Session {
         }
         out.push_str(rest);
         Ok(out)
+    }
+
+    /// `prompt` with `{#N}` inlined, then what the mentions in `words`, the owner's own part of it, add. Text a mention
+    /// or a handoff brought in is not scanned again.
+    pub fn expand_owner(&self, prompt: &str, words: &str, agents: &[&str]) -> Result<(String, Option<String>), String> {
+        let mentioned = mentions::expand(words, &self.repo, self.git, agents)?;
+        let mut text = self.expand(prompt)?;
+        text.push_str(mentioned.text.strip_prefix(words).unwrap_or(""));
+        Ok((text, mentioned.note))
     }
 
     /// Stops every running job (the shell is closing).
@@ -6739,14 +7822,22 @@ pub enum SignIn {
 /// environment. Reads the agent's own status command; no model call is made.
 /// A boolean environment switch: `1`, `true`, `yes` or `on`.
 fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    std::env::var(name).is_ok_and(|v| is_on(&v))
 }
 
-/// Whether `RINGO_NATIVE_TOOLS` names this mode: `strict` or `choice`.
-fn native_mode(name: &str) -> bool {
-    std::env::var("RINGO_NATIVE_TOOLS").is_ok_and(|v| v.trim().eq_ignore_ascii_case(name))
+fn is_on(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+/// What a value of `RINGO_NATIVE_TOOLS` turns on: `Session::native_tools`, `native_choice`, `native_strict` and `native_cli`.
+fn native_tools(value: &str) -> [bool; 4] {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "strict" => [true, false, true, false],
+        "choice" => [false, true, false, false],
+        "additive" => [true, false, false, false],
+        "cli" => [false, false, false, true],
+        other => [is_on(other), is_on(other), false, false],
+    }
 }
 
 pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
@@ -9306,7 +10397,9 @@ sleep 10 & wait $!"#;
             s.allowed.insert("Edit(/opt/x/**)".into());
             assert!(judged(&s, Path::new("/opt/x")) && !judged(&s, Path::new("/opt/xy")));
             s.pump();
-            assert_eq!(access().write, [PathBuf::from("/opt/x"), other.clone()]);
+            let mut expected = vec![PathBuf::from("/opt/x"), other.clone()];
+            expected.sort();
+            assert_eq!(access().write, expected);
 
             // a switch down of the mode reaches the running turn; Codex's commands go on, without the network
             s.mode = Mode::Ask;
@@ -9333,6 +10426,121 @@ sleep 10 & wait $!"#;
         }
     }
 
+    /// Approving a sandboxed `run` for the session must never silently escalate to an unsandboxed `run!`.
+    #[cfg(unix)]
+    #[test]
+    fn session_approval_of_sandboxed_run_never_escalates_to_free_run() {
+        let mut s = record_session();
+        (s.native_strict, s.mode) = (true, Mode::Ask);
+        let agent = Agent::from_name("claude").unwrap();
+        let id = s.new_job(Kind::Agent { agent, write: false }, "x").unwrap();
+        let file = s.dir.join("access-escalation.json");
+        s.jobs[id - 1].judged = true;
+        s.jobs[id - 1].leave = Some(Leave {
+            file,
+            edit: true,
+            boxed: true,
+            access: Default::default(),
+        });
+        s.put_access(id, s.access(id)).unwrap();
+        let ask = |s: &mut Session, steps: &str| -> Option<String> {
+            let input = serde_json::json!({ "steps": steps });
+            let p = parse::work_permission("0".into(), &input, Path::new(""), None);
+            s.tx.send(Event::Note(id, Note::Permission(p))).unwrap();
+            s.pump();
+            s.jobs[id - 1].asks.back().map(|p| p.what.clone())
+        };
+
+        // 1. In Ask mode, approving sandboxed `run cargo test` for the session allows later `run cargo test`,
+        //    but `run! cargo test` (outside the sandbox) must still prompt.
+        assert!(ask(&mut s, "run cargo test").is_some());
+        s.decide(id, "0", Decision::Session).unwrap();
+        assert_eq!(ask(&mut s, "run cargo test --lib"), None);
+        assert!(
+            ask(&mut s, "run! cargo test --lib").is_some(),
+            "session approval of sandboxed run must not auto-allow run!"
+        );
+        s.decide(id, "0", Decision::Deny).unwrap();
+
+        // 2. In Auto mode, approving a mixed call (`run ls` + `run! docker ps`) for the session allows
+        //    `run! docker ps`, but must not allow `run! ls`.
+        s.mode = Mode::Auto;
+        assert!(ask(&mut s, "run ls\nrun! docker ps").is_some());
+        s.decide(id, "0", Decision::Session).unwrap();
+        assert_eq!(ask(&mut s, "run! docker ps"), None);
+        assert!(
+            ask(&mut s, "run! ls").is_some(),
+            "mixed call session approval must not promote sandboxed `run ls` to `run! ls`"
+        );
+        s.decide(id, "0", Decision::Deny).unwrap();
+    }
+
+    #[test]
+    fn a_scheduled_turn_never_gets_more_than_it_was_started_with() {
+        let mut s = record_session();
+        (s.native_strict, s.native_tools) = (true, true);
+        s.max_jobs = 4;
+        let agent = Agent::from_name("claude").unwrap();
+        let mut turn = |started: Mode, scheduled: bool, boxed: bool| {
+            (s.mode, s.starting_scheduled) = (started, scheduled);
+            let id = s.new_job(Kind::Agent { agent, write: false }, "x").unwrap();
+            let file = s.dir.join(format!("access-{id}.json"));
+            s.jobs[id - 1].leave = Some(Leave {
+                file,
+                edit: true,
+                boxed,
+                access: Default::default(),
+            });
+            id
+        };
+        let (planned, owners) = (turn(Mode::Ask, true, true), turn(Mode::Ask, false, true));
+        let (planned_read, planned_auto) = (turn(Mode::Read, true, true), turn(Mode::Auto, true, true));
+        s.starting_scheduled = false;
+        // the owner widens the shell's mode while they run
+        for wider in [Mode::Auto, Mode::Full] {
+            s.mode = wider;
+            assert!(s.unasked(owners), "the owner's own turn follows the shell");
+            assert!(!s.unasked(planned) && !s.unasked(planned_read), "{}", wider.name());
+            assert!(s.unasked(planned_auto));
+            assert!(!s.access(planned).net && !s.access(planned_read).edit);
+        }
+        // and narrows it
+        s.mode = Mode::Read;
+        assert!(!s.unasked(planned_auto) && !s.access(planned_auto).edit);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_request_says_where_its_command_runs_and_ends_with_the_command() {
+        let mut s = record_session();
+        (s.native_strict, s.native_tools, s.mode) = (true, true, Mode::Ask);
+        let agent = Agent::from_name("claude").unwrap();
+        let mut asked = |boxed: bool, scheduled: bool| {
+            s.starting_scheduled = scheduled;
+            let id = s.new_job(Kind::Agent { agent, write: false }, "x").unwrap();
+            let state = s.dir.join(format!("secret-{id}"));
+            fs::create_dir_all(&state).unwrap();
+            s.jobs[id - 1].judged = true;
+            s.jobs[id - 1].secret_broker = Some(secrets::SecretBroker::start(&state).unwrap());
+            s.jobs[id - 1].leave = Some(Leave {
+                file: state.join("access.json"),
+                edit: true,
+                boxed,
+                access: Default::default(),
+            });
+            let input = serde_json::json!({"steps": "run --secret TOK: deploy <<EOF\nnetwork: no\nEOF"});
+            let p = parse::work_permission("0".into(), &input, Path::new(""), None);
+            s.tx.send(Event::Note(id, Note::Permission(p))).unwrap();
+            s.pump();
+            s.jobs[id - 1].asks.back().map(|p| p.what.clone())
+        };
+        let (free, held) = (asked(false, false).unwrap(), asked(true, false).unwrap());
+        assert!(free.contains("\nnetwork: yes (it runs outside a sandbox)\n"), "{free}");
+        assert!(held.contains("\nnetwork: no\n"), "{held}");
+        assert!(free.ends_with("\ncommand:\ndeploy <<EOF\nnetwork: no\nEOF"), "{free}");
+        assert_eq!(asked(true, true), None, "a schedule's turn cannot ask");
+    }
+
     #[test]
     fn full_mode_is_not_reached_by_a_key_a_setting_or_without_the_tool() {
         assert_eq!((Mode::from_name("full"), Mode::Full.next()), (None, Mode::Ask));
@@ -9341,8 +10549,227 @@ sleep 10 & wait $!"#;
         let claude = Agent::from_name("claude").unwrap();
         s.programs
             .insert(claude, std::env::current_exe().expect("a program that exists"));
-        assert_eq!(s.launch_agent(claude, false, "x").unwrap_err(), FULL_NEEDS_STRICT);
+        assert_eq!(s.launch_agent(claude, false, "x").unwrap_err(), FULL_NEEDS_TOOL);
         assert!(s.jobs.is_empty());
+    }
+
+    #[test]
+    fn the_tools_setting_has_a_standard_and_two_for_comparison() {
+        for on in ["1", "true", "YES", " on "] {
+            assert_eq!(
+                native_tools(on),
+                [true, true, false, false],
+                "{on}: the whole tool beside the agents' own"
+            );
+        }
+        assert_eq!(native_tools("choice"), [false, true, false, false]);
+        assert_eq!(native_tools("additive"), [true, false, false, false]);
+        assert_eq!(native_tools("Strict"), [true, false, true, false]);
+        assert_eq!(native_tools("cli"), [false, false, false, true]);
+        assert_eq!(native_tools(" CLI "), [false, false, false, true]);
+        for off in ["", "0", "off", "no", "strictly"] {
+            assert_eq!(native_tools(off), [false; 4], "{off}");
+        }
+    }
+
+    #[test]
+    fn cli_mode_uses_safe_mode_sets_ringo_do_env_and_appends_short_hint() {
+        for name in ["claude", "codex"] {
+            let mut s = record_session();
+            (s.native_cli, s.mode) = (true, Mode::Auto);
+            s.asker = s.dir.join("bin/ringo");
+            let agent = Agent::from_name(name).unwrap();
+            let id = s.new_job(Kind::Agent { agent, write: false }, "fix bug").unwrap();
+            let dir = s.dir.join(format!("job-{name}"));
+            fs::create_dir_all(&dir).unwrap();
+            let cwd = s.repo.clone();
+            fs::write(cwd.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+            let content = if name == "claude" {
+                serde_json::json!("fix bug")
+            } else {
+                serde_json::json!([{"type": "text", "text": "fix bug"}])
+            };
+            let prepared = s
+                .prepare_agent_command(agent_command::CommandRequest {
+                    agent,
+                    id,
+                    write: false,
+                    edits: true,
+                    connectors: false,
+                    prompt: "fix bug",
+                    cwd: &cwd,
+                    dir: &dir,
+                    resume: None,
+                    chosen_model: None,
+                    sent: "fix bug".into(),
+                    content,
+                    own: None,
+                    own_model: None,
+                    own_tools: None,
+                    ws_ctx: None,
+                    ws_in_prefix: false,
+                    raw_owner_turn: true,
+                })
+                .unwrap();
+            let args: Vec<String> = prepared
+                .cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let envs: HashMap<String, Option<String>> = prepared
+                .cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                envs.get("RINGO_DO_EDIT").and_then(|v| v.as_deref()),
+                Some("1"),
+                "{name}: RINGO_DO_EDIT"
+            );
+            assert_eq!(
+                envs.get("RINGO_DO_REPO").and_then(|v| v.as_deref()),
+                Some(cwd.to_string_lossy().as_ref()),
+                "{name}: RINGO_DO_REPO"
+            );
+            assert!(
+                envs.get("RINGO_DO_STATE").and_then(|v| v.as_deref()).is_some(),
+                "{name}: RINGO_DO_STATE"
+            );
+            let path = envs
+                .get("PATH")
+                .and_then(|v| v.as_deref())
+                .expect("PATH should be set in cli mode");
+            assert!(
+                path.ends_with(s.dir.join("bin").to_string_lossy().as_ref()),
+                "{name}: PATH={path}"
+            );
+            if name == "claude" {
+                assert!(
+                    args.iter().any(|a| a == "--safe-mode"),
+                    "expected --safe-mode: {args:?}"
+                );
+                assert!(
+                    !args.iter().any(|a| a == "--mcp-config"),
+                    "cli mode must not mount MCP: {args:?}"
+                );
+                assert!(
+                    args.iter().any(|a| a == "Agent"),
+                    "cli mode should deny Agent: {args:?}"
+                );
+                assert!(
+                    args.iter().any(|a| a == "NotebookEdit") && args.iter().any(|a| a == "Monitor"),
+                    "cli mode should deny dead schemas: {args:?}"
+                );
+                let pos = args
+                    .iter()
+                    .position(|a| a == "--append-system-prompt-file")
+                    .expect("expected --append-system-prompt-file");
+                let text = fs::read_to_string(&args[pos + 1]).unwrap();
+                assert!(
+                    text.contains("Batch independent reads/searches."),
+                    "hint missing: {text}"
+                );
+                assert!(
+                    !text.contains("[Repo layout:"),
+                    "repo layout must not enter cached system prompt: {text}"
+                );
+                let input = prepared.input.as_deref().unwrap_or_default();
+                assert!(
+                    input.contains("[Repo layout:"),
+                    "Turn-1 Claude message should carry repo orientation: {input}"
+                );
+            } else {
+                assert!(
+                    !args.iter().any(|a| a.contains("mcp_servers.ringo_work")),
+                    "cli mode must not mount MCP: {args:?}"
+                );
+                assert!(
+                    args.iter().any(|a| a == "agents.enabled=false"),
+                    "cli mode should disable Codex subagents: {args:?}"
+                );
+                let input = prepared.input.as_deref().unwrap_or_default();
+                assert!(
+                    input.contains("Batch independent reads/searches."),
+                    "Codex hint missing: {input}"
+                );
+                let turn_str = prepared.turn.as_ref().map(|v| v.to_string()).unwrap_or_default();
+                assert!(
+                    turn_str.contains("[Repo layout:"),
+                    "Turn-1 Codex turn/start should carry repo orientation: {turn_str}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cli_mode_skips_repo_orientation_on_resume_and_slash_commands() {
+        let mut s = record_session();
+        (s.native_cli, s.mode) = (true, Mode::Auto);
+        let agent = Agent::from_name("claude").unwrap();
+        let id = s.new_job(Kind::Agent { agent, write: false }, "follow up").unwrap();
+        let dir = s.dir.join("job-resume");
+        fs::create_dir_all(&dir).unwrap();
+        let cwd = s.repo.clone();
+        fs::write(cwd.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+
+        let resumed = s
+            .prepare_agent_command(agent_command::CommandRequest {
+                agent,
+                id,
+                write: false,
+                edits: true,
+                connectors: false,
+                prompt: "follow up",
+                cwd: &cwd,
+                dir: &dir,
+                resume: Some("sess-123"),
+                chosen_model: None,
+                sent: "follow up".into(),
+                content: serde_json::json!("follow up"),
+                own: None,
+                own_model: None,
+                own_tools: None,
+                ws_ctx: None,
+                ws_in_prefix: false,
+                raw_owner_turn: true,
+            })
+            .unwrap();
+        assert!(
+            !resumed.input.as_deref().unwrap_or_default().contains("[Repo layout:"),
+            "resumed turn must not inject repo layout"
+        );
+
+        let slash = s
+            .prepare_agent_command(agent_command::CommandRequest {
+                agent,
+                id,
+                write: false,
+                edits: true,
+                connectors: false,
+                prompt: "/compact",
+                cwd: &cwd,
+                dir: &dir,
+                resume: None,
+                chosen_model: None,
+                sent: "/compact".into(),
+                content: serde_json::json!("/compact"),
+                own: None,
+                own_model: None,
+                own_tools: None,
+                ws_ctx: None,
+                ws_in_prefix: false,
+                raw_owner_turn: true,
+            })
+            .unwrap();
+        assert!(
+            !slash.input.as_deref().unwrap_or_default().contains("[Repo layout:"),
+            "slash command must not inject repo layout"
+        );
     }
 
     #[test]
@@ -10414,6 +11841,196 @@ sleep 10 & wait $!"#;
         s.bases.insert(agent, VecDeque::from([13_000]));
         let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
         assert!(fresh && log.contains("ctx claude: fresh"), "{log}");
+    }
+
+    /// A resumed turn that ends with this said of its first call: `read` of `input` tokens came from the cache.
+    fn resumed_turn(s: &mut Session, agent: Agent, idle_s: u64, read: u64, model: &str) -> usize {
+        let id = s.new_job(Kind::Agent { agent, write: false }, "go on").unwrap();
+        let job = &mut s.jobs[id - 1];
+        job.opening_resumed = Some((idle_s, 60_000, 10_000));
+        job.opening_cache = Some((read, 0));
+        job.call_inputs = vec![61_000];
+        job.model = Some(model.into());
+        s.end_with(id, Status::Done, "ok".into());
+        id
+    }
+
+    #[test]
+    fn a_cache_life_is_learned_from_two_early_misses_and_kept_across_a_restart() {
+        let (mut s, agent) = ctx_session("codex", 60_000);
+        let default_s = context_policy::CODEX_TTL_S;
+        // the shared base (10k) read from the cache is not the conversation read from it
+        resumed_turn(&mut s, agent, 900, 12_000, "m");
+        assert_eq!(
+            s.effective_cache_ttl_s(agent),
+            default_s,
+            "one miss may have another cause"
+        );
+        assert!(!s.context_report(&[agent]).contains("m measured"));
+        let id = resumed_turn(&mut s, agent, 700, 12_000, "m");
+        assert_eq!(s.effective_cache_ttl_s(agent), 870);
+        assert!(
+            s.jobs[id - 1]
+                .log
+                .iter()
+                .any(|l| l.contains("taken to live 14m, not 30m"))
+        );
+        assert!(s.context_report(&[agent]).contains("ttl 14m measured"));
+
+        let kept = s.keep(None).unwrap();
+        let mut next = Session::new(&s.repo.clone()).unwrap();
+        assert!(next.go_on(&kept).is_some());
+        assert_eq!(next.effective_cache_ttl_s(agent), 870);
+        // it is dropped once old, as a shorter life makes sure no longer idle is ever resumed and seen to hit
+        next.observed_cache_ttl.get_mut(&agent).unwrap().at -= context_policy::LEARN_TTL_LIFE_S;
+        assert_eq!(next.effective_cache_ttl_s(agent), default_s);
+    }
+
+    #[test]
+    fn a_cache_life_is_not_learned_from_another_model_or_from_counts_nobody_reported() {
+        let (mut s, agent) = ctx_session("codex", 60_000);
+        for model in ["a", "b", "a", "b"] {
+            resumed_turn(&mut s, agent, 900, 0, model);
+        }
+        assert_eq!(s.effective_cache_ttl_s(agent), context_policy::CODEX_TTL_S);
+        for _ in 0..3 {
+            let id = s.new_job(Kind::Agent { agent, write: false }, "go on").unwrap();
+            s.jobs[id - 1].opening_resumed = Some((900, 60_000, 10_000));
+            s.jobs[id - 1].call_inputs = vec![61_000]; // no cache count: unknown, not a miss
+            s.end_with(id, Status::Done, "ok".into());
+        }
+        assert_eq!(s.effective_cache_ttl_s(agent), context_policy::CODEX_TTL_S);
+    }
+
+    #[test]
+    fn a_resumed_turn_remembers_how_it_began_and_a_fresh_one_does_not() {
+        let (mut s, agent) = ctx_session("claude", 20_000);
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.bases.insert(agent, VecDeque::from([13_000]));
+        let (fresh, log) = ctx_next(&mut s, agent, "go on");
+        assert!(!fresh, "{log}");
+        assert!(matches!(
+            s.jobs.last().unwrap().opening_resumed,
+            Some((_, 20_000, 13_000))
+        ));
+        let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.bases.insert(agent, VecDeque::from([13_000]));
+        let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
+        assert!(fresh, "{log}");
+        assert_eq!(s.jobs.last().unwrap().opening_resumed, None);
+    }
+
+    /// A long conversation whose fresh start leaves most turns out: what is sent, and the whole record beside it.
+    fn long_handoff(s: &mut Session, agent: Agent, prompt: &str) -> (String, String) {
+        let id = s.new_job(Kind::Agent { agent, write: false }, prompt).unwrap();
+        let mut resume = None;
+        let (text, _, _) = s.handoff(id, agent, &mut resume, prompt).unwrap();
+        (text, fs::read_to_string(s.jobs[id - 1].dir.join("record.md")).unwrap())
+    }
+
+    #[test]
+    fn the_archive_index_names_the_lines_of_the_whole_record_of_a_real_handoff() {
+        for (selecting, carried) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+            s.select_record = selecting;
+            if carried {
+                s.before
+                    .insert(agent, "#1 · the owner to claude: before\nthe restart\n\n".into());
+            }
+            for n in 0..30 {
+                let id = ctx_turn(&mut s, agent, Status::Done, 5);
+                s.jobs[id - 1].title_full = format!("Look at module {n}\nand its tests: {}", "word ".repeat(700));
+                s.jobs[id - 1].commands = VecDeque::from([format!("make \\\n  module-{n}")]);
+            }
+            let (text, whole) = long_handoff(&mut s, agent, "Check the result");
+            let lines: Vec<&str> = whole.lines().collect();
+            let mut seen = 0;
+            for row in text.lines().filter(|l| l.starts_with("- #") && l.contains(" claude L")) {
+                let id = row[3..].split(' ').next().unwrap();
+                let (from, to) = row.split(" L").nth(1).unwrap().split_once("-L").unwrap();
+                let (from, to): (usize, usize) =
+                    (from.parse().unwrap(), to.split(' ').next().unwrap().parse().unwrap());
+                assert!(
+                    lines[from - 1].starts_with(&format!("#{id} · ")),
+                    "{row}: {:?}",
+                    lines[from - 1]
+                );
+                assert!(
+                    !lines[to - 1].is_empty() && lines[to].is_empty(),
+                    "{row}: {:?}",
+                    &lines[to - 1..=to]
+                );
+                seen += 1;
+            }
+            assert!(selecting || seen > 10, "{seen} rows, carried {carried}");
+            assert_eq!(text.contains("<archive_index "), seen > 0);
+        }
+    }
+
+    #[test]
+    fn a_fresh_start_is_told_the_commands_that_still_fail_and_the_rules_its_record_leaves_out() {
+        let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+        let failed = |command: &str| format!("{}$ {command} · exit 101", parse::FAILED);
+        s.jobs[0].steps = vec![
+            failed("cargo test --features redis"),
+            failed("cargo test"),
+            failed("rg nothing-here"),
+            failed("deploy <prod> & wait"),
+        ];
+        for n in 0..30 {
+            let id = ctx_turn(&mut s, agent, Status::Done, 5);
+            s.jobs[id - 1].title_full = format!("Look at module {n}: {}", "word ".repeat(700));
+        }
+        s.jobs[3].steps.push("$ cargo test".into());
+        let mut ledger = state_ledger::StateLedger::load(&s.dir);
+        ledger.record_user_turn(1, "Never push to the release branch.").unwrap();
+        ledger
+            .record_user_turn(2, &format!("Never use {}.", "a very long name ".repeat(60).trim_end()))
+            .unwrap();
+        assert_eq!(
+            ledger.active_constraints().len(),
+            2,
+            "{:?}",
+            ledger.active_constraints()
+        );
+
+        let (text, _) = long_handoff(&mut s, agent, "Check the result");
+        assert!(
+            text.starts_with("Ringo's record of this conversation so far"),
+            "{}",
+            &text[..200]
+        );
+        let pins = text
+            .split("<ringo_pins ")
+            .nth(1)
+            .unwrap()
+            .split("</ringo_pins>")
+            .next()
+            .unwrap();
+        assert!(
+            pins.contains("- owner rule: Never push to the release branch"),
+            "{pins}"
+        );
+        assert!(
+            !pins.contains("a very long name"),
+            "a rule is told whole or not at all: {pins}"
+        );
+        assert!(pins.contains("$ cargo test --features redis · exit 101"), "{pins}");
+        assert!(pins.contains("deploy &lt;prod&gt; &amp; wait"), "{pins}");
+        assert!(!pins.contains("$ cargo test ·"), "it passed later: {pins}");
+        assert!(!pins.contains("nothing-here"), "a search that finds nothing: {pins}");
+        assert!(pins.len() < PINS_BYTES);
+        assert!(
+            state_ledger::StateLedger::load(&s.dir).refuted_hypotheses().is_empty(),
+            "a failed step refutes nothing"
+        );
+
+        // a record that holds everything has nothing to pin
+        let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+        s.jobs[0].steps = vec![failed("cargo test")];
+        let (text, _) = long_handoff(&mut s, agent, "Check the result");
+        assert!(!text.contains("<ringo_pins "), "{text}");
     }
 
     #[test]
@@ -11576,5 +13193,199 @@ mod release_home_tests {
         std::fs::write(dir.join("ringo.py"), "").unwrap();
         assert_eq!(super::release_home(Some(&exe), &dir, "commit"), dir);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn search_skips_a_damaged_file_and_cleans_a_name() {
+        let root = std::env::temp_dir().join(format!("ringo-search-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let good = root.join("shell/1");
+        let bad = root.join("shell/2");
+        fs::create_dir_all(&good).unwrap();
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(
+            good.join(KEPT),
+            r#"{"folder":"/proj","about":"fix it","name":"alpha\u001b]9;x","saved":2,"conversation":null}"#,
+        )
+        .unwrap();
+        fs::write(good.join("conversation.txt"), "the parser is slow\n").unwrap();
+        fs::write(bad.join(KEPT), "not json").unwrap();
+        let (found, damaged) = search_kept(&root, "parser");
+        assert_eq!(damaged, 1);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].matched.contains("parser"));
+        assert_eq!(clean_shown(&found[0].name), "alpha]9;x");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod compaction_gap_tests {
+    use super::*;
+
+    fn temp_repo(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ringo-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn claude_adaptive_mode_sets_backstop_window_instead_of_disabling_auto_compact() {
+        let dir = temp_repo("claude-backstop");
+        let mut s = Session::new(&dir).unwrap();
+        s.programs
+            .insert(Agent::from_name("claude").unwrap(), PathBuf::from("/usr/bin/true"));
+        s.add_job(
+            Kind::Agent {
+                agent: Agent::from_name("claude").unwrap(),
+                write: false,
+            },
+            "hello",
+        )
+        .unwrap();
+
+        let env_of = |s: &mut Session| -> HashMap<String, Option<String>> {
+            let prepared = s
+                .prepare_agent_command(agent_command::CommandRequest {
+                    agent: Agent::from_name("claude").unwrap(),
+                    id: 1,
+                    write: false,
+                    edits: false,
+                    connectors: false,
+                    prompt: "hello",
+                    cwd: &dir,
+                    dir: &dir,
+                    resume: None,
+                    chosen_model: None,
+                    sent: "hello".into(),
+                    content: serde_json::Value::Null,
+                    own: None,
+                    own_model: None,
+                    own_tools: None,
+                    ws_ctx: None,
+                    ws_in_prefix: false,
+                    raw_owner_turn: true,
+                })
+                .unwrap();
+            prepared
+                .cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+
+        // Adaptive mode without an explicit /compaction window passes the high-ceiling backstop, never DISABLE_AUTO_COMPACT=1.
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.compaction_window = None;
+        let envs = env_of(&mut s);
+        assert_eq!(
+            envs.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            Some(&Some(context_policy::CLAUDE_ADAPTIVE_BACKSTOP_WINDOW.to_string()))
+        );
+        assert!(!envs.contains_key("DISABLE_AUTO_COMPACT"));
+
+        // Explicit /compaction window still overrides the backstop.
+        s.context_mode = context_policy::Mode::Static;
+        s.compaction_window = Some(250_000);
+        let envs = env_of(&mut s);
+        assert_eq!(
+            envs.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            Some(&Some("250000".to_string()))
+        );
+        assert!(!envs.contains_key("DISABLE_AUTO_COMPACT"));
+
+        // Mode::Off leaves Claude Code's native auto-compact untouched.
+        s.context_mode = context_policy::Mode::Off;
+        s.compaction_window = None;
+        let envs = env_of(&mut s);
+        assert!(!envs.contains_key("CLAUDE_CODE_AUTO_COMPACT_WINDOW"));
+        assert!(!envs.contains_key("DISABLE_AUTO_COMPACT"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn idle_secs_detects_sleep_gap_from_wall_end_despite_fresh_monotonic_clock() {
+        let dir = temp_repo("sleep-idle");
+        let mut s = Session::new(&dir).unwrap();
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.threads.insert(Agent::from_name("claude").unwrap(), "t-1".into());
+        s.context.insert(Agent::from_name("claude").unwrap(), 90_000);
+        s.bases
+            .insert(Agent::from_name("claude").unwrap(), VecDeque::from([10_000]));
+        let id = s
+            .add_job(
+                Kind::Agent {
+                    agent: Agent::from_name("claude").unwrap(),
+                    write: false,
+                },
+                "inspect repo",
+            )
+            .unwrap();
+        // Simulate Mac sleep: monotonic `started` is fresh, but wall-clock `wall_end` was 4000s (> 1h TTL) ago.
+        let job = &mut s.jobs[id - 1];
+        job.status = Status::Done;
+        job.elapsed = Some(Duration::from_secs(1));
+        job.wall_end = Some(SystemTime::now() - Duration::from_secs(4_000));
+
+        let idle = s
+            .idle_secs(Agent::from_name("claude").unwrap(), Some(&s.jobs[id - 1]))
+            .unwrap();
+        assert!(idle >= 3_995, "expected wall-clock idle >= 3995s, got {idle}s");
+        let verdict = s.adaptive_preview(Agent::from_name("claude").unwrap()).unwrap();
+        assert_eq!(verdict.action, context_policy::Action::Fresh);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keep_and_go_on_preserve_last_turn_wall_across_restart() {
+        let dir = temp_repo("restart-idle");
+        let mut s = Session::new(&dir).unwrap();
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.threads.insert(Agent::from_name("claude").unwrap(), "t-resume".into());
+        s.context.insert(Agent::from_name("claude").unwrap(), 90_000);
+        s.last_turn_wall.insert(
+            Agent::from_name("claude").unwrap(),
+            SystemTime::now() - Duration::from_secs(4_000),
+        );
+
+        let kept_path = s.keep(None).unwrap();
+
+        let mut s2 = Session::new(&dir).unwrap();
+        s2.context_mode = context_policy::Mode::Adaptive;
+        s2.bases
+            .insert(Agent::from_name("claude").unwrap(), VecDeque::from([10_000]));
+        assert!(s2.go_on(&kept_path).is_some());
+
+        let idle = s2.idle_secs(Agent::from_name("claude").unwrap(), None).unwrap();
+        assert!(idle >= 3_990, "expected persisted wall idle >= 3990s, got {idle}s");
+        let report = s2.context_report(&[Agent::from_name("claude").unwrap()]);
+        assert!(
+            report.contains("cold ("),
+            "expected cold cache in report, got: {report}"
+        );
+        let verdict = s2.adaptive_preview(Agent::from_name("claude").unwrap()).unwrap();
+        assert_eq!(verdict.action, context_policy::Action::Fresh);
+
+        let _ = fs::remove_dir_all(dir);
     }
 }
