@@ -874,7 +874,7 @@ threads that can be resumed:
   that only just pays throws the conversation away for nothing) and at least 6,400 tokens. Revision 4 replaces the
   call-count forecast with a fixed per-call threshold. The 6,400 estimate comes from dividing the original 32,000-token
   margin by its baseline of five calls. The threshold drops to zero above `handoff_at` or once
-  idle time exceeds the assumed cache life (30 minutes for Codex, 1 hour for Claude, or 5 minutes when Claude Code's
+  idle time exceeds the assumed cache life (20 minutes for Codex, 1 hour for Claude, or 5 minutes when Claude Code's
   own variables ask for that; the agent's own resumed turns can shorten or lengthen it: see
   [TOKEN-USAGE.md](TOKEN-USAGE.md)). Worked, with B = 13k and
   R = 10k: f = 30k saves 12.75k - 10k = 2.75k a call, less than R, so the thread resumes; f = 40k saves 20.25k - 10k

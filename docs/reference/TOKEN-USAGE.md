@@ -363,8 +363,8 @@ under its own control.
 Whether a cache is still warm is measured by the wall clock from the end of the agent's last turn, so time the computer
 slept and time across a `/restart` or `ringo --resume` count. Claude's cache is taken to last an hour, as Claude Code
 asks for on a subscription, or five minutes (with a cache write at 1.25 instead of 2.0) when `FORCE_PROMPT_CACHING_5M`
-or `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` is set. Codex's default assumed cache lifetime is 20 minutes (`CODEX_TTL_S = 1200`),
-based on observed resumed-turn drop-off between 20m and 30m idle. Ringo does not read `promptCacheTtl` from Claude's
+or `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` is set. Codex's is taken to last 20 minutes (`CODEX_TTL_S`), because
+some turns resumed after 20 to 30 idle minutes missed it. Ringo does not read `promptCacheTtl` from Claude's
 settings, and cannot see Claude Code drop to five minutes once a plan's limit is used up.
 
 That life is an assumption, so Ringo corrects it from what Claude and Codex report for the first call of each resumed

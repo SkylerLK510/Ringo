@@ -3133,9 +3133,10 @@ impl Session {
     }
 
     /// Live prompt-cache warmth for `agent` when it has an active conversation and a recorded last-turn end time.
-    /// Returns `None` while the agent is running, has no active conversation, or has no idle timestamp.
+    /// Returns `None` while the agent is running, has no active conversation, or has no idle timestamp, and for an agent
+    /// whose cache Ringo knows nothing of: only Claude's and Codex's are measured.
     pub fn cache_warmth(&self, agent: Agent) -> Option<CacheWarmth> {
-        if !self.has_conversation(agent) {
+        if !self.has_conversation(agent) || !agent.spec().adapter.capabilities().supports_adaptive_compaction {
             return None;
         }
         let lane = self.lane(agent, self.jobs.len() + 1);
@@ -12124,6 +12125,11 @@ sleep 10 & wait $!"#;
         let cold = s.cache_warmth(agent).unwrap();
         assert!(!cold.warm);
         assert_eq!(cold.remaining_s, 0);
+
+        // nothing is claimed of an agent whose cache is not known
+        let (mut s, agent) = ctx_session("agy", 40_000);
+        s.last_turn_wall.insert(agent, SystemTime::now());
+        assert!(s.has_conversation(agent) && s.cache_warmth(agent).is_none());
     }
 
     #[test]
