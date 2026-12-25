@@ -422,6 +422,31 @@ fn a_named_server_reaches_each_agent_in_its_own_way_and_its_secret_no_file() {
 }
 
 #[test]
+fn a_projects_server_is_not_started_by_claude_itself() {
+    root();
+    let claude = agent("claude");
+    let mut b = Bench::new("suggested", &[(claude, CLAUDE)]);
+    fs::write(
+        b.s.repo.join(".mcp.json"),
+        r#"{"mcpServers":{"fix":{"command":"fix-mcp"}}}"#,
+    )
+    .unwrap();
+    // its name in a line loads nothing of the owner's, and says how to say yes
+    let id = b.turn(claude, false, "fix the parser");
+    let args = b.noted(claude, "argv");
+    assert!(args.contains("--safe-mode") && !args.contains("fix-mcp"), "{args}");
+    let log = format!("{:?}", b.s.job(id).unwrap().log);
+    assert!(log.contains("goes without fix") && log.contains("/mcp on fix"), "{log}");
+    // and a turn with the owner's connectors, where Claude Code would start it, leaves it out
+    b.turn(claude, false, "what is in my jira sprint?");
+    let args = b.noted(claude, "argv").split_off(args.len());
+    assert!(
+        !args.contains("--safe-mode") && args.contains(r#""disabledMcpjsonServers":["fix"]"#),
+        "{args}"
+    );
+}
+
+#[test]
 fn an_acp_agent_works_in_a_copy_and_asks_the_owner() {
     root();
     let bot = acp_agent("acpbot");

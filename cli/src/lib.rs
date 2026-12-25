@@ -1970,7 +1970,7 @@ impl Session {
         let codex_home = std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".codex"));
-        let configured_mcps = base_prompt::discover_configured_mcps(&home, &codex_home, &repo);
+        let configured_mcps = base_prompt::discover_configured_mcps(&home, &codex_home);
         let verify_gate = verify_gate::VerificationGate::load(&repo);
         let [native_tools, native_choice, native_strict, native_cli] =
             native_tools(&std::env::var("RINGO_NATIVE_TOOLS").unwrap_or_default());
@@ -4067,6 +4067,13 @@ impl Session {
             for (server, _) in servers.drain(..) {
                 self.jobs[id - 1].push_log(format!(
                     "@{name} takes no MCP server from Ringo: it goes without {server}"
+                ));
+            }
+        }
+        if let Some(line) = line {
+            for server in mcp_list::waiting(&self.root, &self.repo, line) {
+                self.jobs[id - 1].push_log(format!(
+                    "this turn goes without {server}, which this project suggests: /mcp on {server} shows what it would start"
                 ));
             }
         }
@@ -6567,7 +6574,8 @@ impl Session {
                             helped = Some(None);
                         }
                         Note::Command(command) => job.keep_command(&command),
-                        Note::Connector => job.reached = true,
+                        // a server of `/mcp` is no connector: the next turn has it when its line names it
+                        Note::Connector => job.reached |= job.connectors || job.servers.is_empty(),
                         Note::Turn { thread, turn } => job.codex_turn = Some((thread, turn)),
                         Note::Refused(n) => {
                             if let (Some(text), Kind::Agent { agent, .. }) =

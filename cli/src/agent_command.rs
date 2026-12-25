@@ -929,6 +929,10 @@ impl Session {
                     if lean_asks {
                         settings["disableAllHooks"] = true.into();
                         settings["enabledPlugins"] = self.no_plugins(cwd);
+                    } else if spec.skills || connectors {
+                        // Without a terminal Claude Code starts the servers of a project's .mcp.json and asks nobody. Those
+                        // start only with the owner's yes (`/mcp on`), and Ringo gives them to the turn itself.
+                        settings["disabledMcpjsonServers"] = mcp_list::suggested_names(cwd).into();
                     }
                     cmd.arg("--settings").arg(settings.to_string());
                 } else if lean_asks {

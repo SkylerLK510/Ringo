@@ -651,7 +651,8 @@ same name in Codex's settings; a name that starts with `ringo_` is refused.
   secret in it. An address gets no headers, so a server that needs one is not for this list.
 - The list is for every project, so `/mcp add` takes whole paths only: it refuses `./server` or `node server.js`. A
   program on your PATH is named alone.
-- A project can suggest servers in its `.mcp.json`. None starts by itself: `/mcp on NAME` shows the whole command and the
+- A project can suggest servers in its `.mcp.json`. None starts by itself, and Ringo tells Claude Code, which would start
+  them, to leave them out: `/mcp on NAME` shows the whole command and the
   variables it asks for, with a code, and `/mcp on NAME CODE` says yes to exactly that, in that project. You are asked again
   when the command, its variables, or what is in a file of the project that it or its arguments name has changed, as each
   turn starts. **Not checked:** what those files load or run, a folder or a module that is named, and what a program such
@@ -664,7 +665,7 @@ same name in Codex's settings; a name that starts with `ringo_` is refused.
 - What `/connect` pauses, `/mcp` does not turn on. `/mcp` also lists the names of the servers in Claude's and Codex's own
   settings, and Ringo does not change those. Codex starts its own in every Codex turn, named or not, in read mode too.
   Claude's are left out of a turn that has servers of this list and names no connector (`--strict-mcp-config`). A name that
-  is also a service's (`linear`), or that Claude's, Codex's or the project's settings hold, counts as naming a connector.
+  is also a service's (`linear`), or that Claude's or Codex's settings hold, counts as naming a connector.
   `agy`, `grok` and plain agents take no server from Ringo.
 
 **Checked live** (2026-10-31, Claude Code 2.1.316, codex-cli 0.165.0, one run each in a throwaway repository):
