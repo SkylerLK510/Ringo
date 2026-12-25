@@ -364,6 +364,14 @@ asks for on a subscription, or five minutes (with a cache write at 1.25 instead 
 or `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` is set. Ringo does not read `promptCacheTtl` from Claude's settings, and cannot see
 Claude Code drop to five minutes once a plan's limit is used up.
 
+That life is an assumption, so Ringo corrects it from what Claude and Codex report for the first call of each resumed
+turn (the conversation's part only: the fixed base can be in the cache for other reasons). Two early misses, with no
+hit after as long a pause between them, shorten it to the longer of the two pauses less 30 seconds, never under five
+minutes. One hit after a longer pause than the life in use lengthens it, to at most twice the assumed one. A turn on
+another model than the one before, one with under 8,000 carried tokens, or one whose first call reported no cache count
+teaches nothing. What was learned is kept in `resume.json`, shown by `/context` (`ttl 14m measured`), and dropped after
+five hours, when the assumed life changes, or on `/clear`. This adds no model call.
+
 These controls summarize history as the agent works, including history being re-read from
 cache.
 

@@ -874,7 +874,8 @@ threads that can be resumed:
   call-count forecast with a fixed per-call threshold. The 6,400 estimate comes from dividing the original 32,000-token
   margin by its baseline of five calls. The threshold drops to zero above `handoff_at` or once
   idle time exceeds the assumed cache life (30 minutes for Codex, 1 hour for Claude, or 5 minutes when Claude Code's
-  own variables ask for that: see [TOKEN-USAGE.md](TOKEN-USAGE.md)). Worked, with B = 13k and
+  own variables ask for that; the agent's own resumed turns can shorten or lengthen it: see
+  [TOKEN-USAGE.md](TOKEN-USAGE.md)). Worked, with B = 13k and
   R = 10k: f = 30k saves 12.75k - 10k = 2.75k a call, less than R, so the thread resumes; f = 40k saves 20.25k - 10k
   = 10.25k, at least R and the bar, so it starts fresh; with R = 2k, f = 23k saves 5.5k, at least R but under the bar,
   so it resumes while the cache is warm and starts fresh once it is cold. When only the record condition fails, the
@@ -979,8 +980,16 @@ drops the diff or the files-read line, and leaves the whole record as it was. Th
 in a long session the first turn, the owner's original request, was the first one left out. When any turn is left out, the
 inline record now starts with that first message from the owner, word for word up to 2,000 bytes (cut with the usual
 notice), then a line saying the rest of #1 is in the whole record, then the omission notice naming the range actually
-left out ("#2 to #k, n earlier turns"), then the newest turns. The pin comes out of the 60,000 bytes, not on top of
-them. A session whose turns all fit is unchanged byte for byte. (Unit-tested with synthetic 60-turn sessions; not
+left out ("#2 to #k, n earlier turns"), then the newest turns. Where there is room, an `<archive_index>` (at most 800
+bytes, the newest of the left-out turns first to stay) gives each left-out turn's line range in the whole record, so
+the agent can open those lines alone; an agent that cannot open the whole record gets none. The pin comes out of the 60,000 bytes, not on top of
+them. A session whose turns all fit is unchanged byte for byte.
+When a fresh start's record leaves something out, a `<ringo_pins>` block of at most 800 bytes stands before the record
+with what it does not tell: the owner's rules in force, each whole or not at all, and the commands whose last recorded
+run failed, with no later run that passed (searches and listings are not counted, as they fail when they find nothing).
+Its bytes count in the size the fresh start is judged by. An agent that gets the `<ringo_epoch_brief>` (the local
+worker, or any with `RINGO_EPOCH_BRIEF=1`) has the rules there and gets no pins. Neither block's effect on the answers
+is measured. (Unit-tested with synthetic 60-turn sessions; not
 measured on live conversations.) A brand-new conversation, and the record
 of turns an agent missed, get the lean form. How the richer record changes the answers is not measured, and no saving
 or quality gain is claimed for it.
