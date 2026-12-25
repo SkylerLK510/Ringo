@@ -160,6 +160,8 @@ const READ_LINE_PREFIX: &str = "files read (newest first; re-open what you need,
 const STEP_CHARS: usize = 160;
 /// What a shell keeps in its folder for a later one to go on from (`Session::keep`, `ringo --resume`).
 pub const KEPT: &str = "resume.json";
+/// Per-provider cache TTL observations shared across sessions in Ringo's global state home (`<root>/cache_ttl.json`).
+const GLOBAL_CACHE_TTL: &str = "cache_ttl.json";
 /// Ringo owns compaction via its own ground-truth handoff + adaptive/idle policy rather than clamping native
 /// provider compaction to 64k/100k. Users can still opt in via their own provider env/config.
 /// A running turn is warned in its log when its tokens so far pass `LIVE_WARN_AT`, then at each doubling (400k, 800k,
@@ -1775,6 +1777,28 @@ pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Load unexpired per-provider cache TTL observations from `<root>/cache_ttl.json`.
+/// Missing, unreadable, or corrupt files return an empty map so startup never fails.
+fn load_global_cache_ttl(root: &Path) -> HashMap<Agent, context_policy::LearnedTtl> {
+    let Ok(bytes) = fs::read(root.join(GLOBAL_CACHE_TTL)) else {
+        return HashMap::new();
+    };
+    let Ok(pairs) = serde_json::from_slice::<Vec<(String, context_policy::LearnedTtl)>>(&bytes) else {
+        return HashMap::new();
+    };
+    let now = limits::unix_now();
+    let mut out = HashMap::new();
+    for (name, learned) in pairs {
+        if let Some(agent) = Agent::from_name(&name) {
+            let default_s = agent.spec().adapter.protocol().cache_ttl_s();
+            if learned.holds(default_s, now) {
+                out.insert(agent, learned);
+            }
+        }
+    }
+    out
+}
+
 /// An absolute path with symlinks and `..`/`.` components resolved, even when the tail does not exist yet.
 pub(crate) fn resolved(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
@@ -2033,7 +2057,7 @@ impl Session {
             name: String::new(),
             reached_before: HashSet::new(),
             context: HashMap::new(),
-            observed_cache_ttl: HashMap::new(),
+            observed_cache_ttl: load_global_cache_ttl(&resolved(root)),
             last_turn_wall: HashMap::new(),
             windows: HashMap::new(),
             heard: HashMap::new(),
@@ -2575,9 +2599,20 @@ impl Session {
             .map(serde_json::Value::take)
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
+        let now = limits::unix_now();
         for (name, learned) in observed_ttls {
             if let Some(agent) = Agent::from_name(&name) {
-                self.observed_cache_ttl.insert(agent, learned);
+                let default_s = agent.spec().adapter.protocol().cache_ttl_s();
+                if !learned.holds(default_s, now) {
+                    continue;
+                }
+                let fresher = self
+                    .observed_cache_ttl
+                    .get(&agent)
+                    .is_none_or(|existing| learned.at > existing.at);
+                if fresher {
+                    self.observed_cache_ttl.insert(agent, learned);
+                }
             }
         }
         // Wall-clock end time of each agent's last completed turn, so idle/cold-cache compaction survives
@@ -3157,10 +3192,14 @@ impl Session {
         let default_s = agent.spec().adapter.protocol().cache_ttl_s();
         let was = self.effective_cache_ttl_s(agent);
         let prior = self.observed_cache_ttl.get(&agent).copied();
-        match context_policy::learn_cache_ttl(prior, default_s, limits::unix_now(), sample) {
+        let updated = context_policy::learn_cache_ttl(prior, default_s, limits::unix_now(), sample);
+        match updated {
             Some(learned) => self.observed_cache_ttl.insert(agent, learned),
             None => self.observed_cache_ttl.remove(&agent),
         };
+        if updated != prior {
+            self.persist_global_cache_ttl(agent, updated);
+        }
         let now = self.effective_cache_ttl_s(agent);
         (now != was).then(|| {
             format!(
@@ -3245,6 +3284,31 @@ impl Session {
             warm: idle_s <= ttl_s,
             measured: ttl_s != default_s,
         })
+    }
+
+    /// Atomically merge a single provider's updated cache TTL observation into `<root>/cache_ttl.json`.
+    /// Locking and merging on disk ensures concurrent sessions learning different providers do not clobber each other.
+    fn persist_global_cache_ttl(&mut self, agent: Agent, updated: Option<context_policy::LearnedTtl>) {
+        let path = self.root.join(GLOBAL_CACHE_TTL);
+        let write_result = (|| -> std::io::Result<()> {
+            let _guard = state_file::lock(&path)?;
+            let mut entries = load_global_cache_ttl(&self.root);
+            match updated {
+                Some(learned) => { entries.insert(agent, learned); }
+                None => { entries.remove(&agent); }
+            }
+            let mut pairs: Vec<(&str, context_policy::LearnedTtl)> = entries
+                .into_iter()
+                .map(|(a, l)| (a.name(), l))
+                .collect();
+            pairs.sort_by_key(|(name, _)| *name);
+            let bytes = serde_json::to_vec(&pairs)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            state_file::replace(&path, &bytes)
+        })();
+        if let Err(err) = write_result {
+            self.record_diagnostic("cache_ttl", format!("cache_ttl.json write skipped: {err}"));
+        }
     }
 
     /// Wall-clock seconds since `agent`'s last completed turn ended, surviving Mac sleep and `/restart`.
@@ -3544,7 +3608,7 @@ impl Session {
         self.reasoning_so_far.clear();
         self.usage_synced.clear();
         self.context.clear();
-        self.observed_cache_ttl.clear();
+        // `observed_cache_ttl` is provider-wide and persists across `/clear`, like `windows`.
         self.last_turn_wall.clear();
         self.heard.clear();
         self.told.clear();
@@ -9406,16 +9470,21 @@ sleep 10 & wait $!"#;
     /// Construct histories directly: no agents or providers, including when generating hundreds of turns.
     fn record_session() -> Session {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
+        let base = std::env::temp_dir().join(format!(
             "ringo-record-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::SeqCst)
         ));
+        let path = base.join("repo");
+        let state = base.join("state");
+        let home = base.join("home");
         fs::create_dir_all(&path).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&home).unwrap();
         // Exercise record diffs in a normal project repository; the outside-project undo store has a separate
         // Windows extended-path constraint that is unrelated to record sizing.
         git(&path, &["init", "-q"]).unwrap();
-        Session::new(&path).unwrap()
+        Session::with_state_home(&path, &state, &home).unwrap()
     }
 
     fn record_turn(s: &mut Session, task: &str) -> usize {
@@ -12335,7 +12404,9 @@ sleep 10 & wait $!"#;
         assert!(s.context_report(&[agent]).contains("ttl 14m measured"));
 
         let kept = s.keep(None).unwrap();
-        let mut next = Session::new(&s.repo.clone()).unwrap();
+        let next_state = s.root.parent().unwrap().join("next-state");
+        fs::create_dir_all(&next_state).unwrap();
+        let mut next = Session::with_state_home(&s.repo.clone(), &next_state, &s.home.clone()).unwrap();
         assert!(next.go_on(&kept).is_some());
         assert_eq!(next.effective_cache_ttl_s(agent), 870);
         // it is dropped once old, as a shorter life makes sure no longer idle is ever resumed and seen to hit
@@ -12447,6 +12518,64 @@ sleep 10 & wait $!"#;
         assert!(s.has_conversation(agent) && s.cache_warmth(agent).is_none());
         let report = s.context_report(&[agent]);
         assert!(report.contains("— (0m idle)") && !report.contains("warm ·"), "{report}");
+    }
+
+    #[test]
+    fn global_cache_ttl_persists_across_new_sessions_and_clear_and_expires() {
+        let tmp = std::env::temp_dir().join(format!("ringo-global-ttl-{}", crate::task::request_id()));
+        let repo = tmp.join("repo");
+        let state_home = tmp.join("state");
+        let home = tmp.join("home");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state_home).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let agent = Agent::from_name("codex").unwrap();
+        let default_s = context_policy::CODEX_TTL_S;
+
+        // Session 1 sees the first early miss; not yet shortened, but persisted globally.
+        let mut s1 = Session::with_state_home(&repo, &state_home, &home).unwrap();
+        resumed_turn(&mut s1, agent, 900, 12_000, "m");
+        assert_eq!(s1.effective_cache_ttl_s(agent), default_s);
+        assert!(state_home.join(GLOBAL_CACHE_TTL).exists());
+
+        // Brand-new Session 2 (no --resume) loads the first miss and shortens on the second miss.
+        let mut s2 = Session::with_state_home(&repo, &state_home, &home).unwrap();
+        resumed_turn(&mut s2, agent, 700, 12_000, "m");
+        assert_eq!(s2.effective_cache_ttl_s(agent), 870);
+
+        // `/clear` (`forget`) preserves learned provider TTL.
+        s2.forget();
+        assert_eq!(s2.effective_cache_ttl_s(agent), 870);
+
+        // Brand-new Session 3 immediately starts with the shortened TTL.
+        let mut s3 = Session::with_state_home(&repo, &state_home, &home).unwrap();
+        assert_eq!(s3.effective_cache_ttl_s(agent), 870);
+
+        // `go_on` keeps fresher global TTL over a stale `resume.json` entry.
+        let stale = context_policy::LearnedTtl {
+            ttl_s: 1_200,
+            default_s,
+            at: limits::unix_now().saturating_sub(600),
+            missed_s: None,
+        };
+        let mut old_session = Session::with_state_home(&repo, &state_home, &home).unwrap();
+        old_session.observed_cache_ttl.insert(agent, stale);
+        let kept = old_session.keep(None).unwrap();
+        assert!(s3.go_on(&kept).is_some());
+        assert_eq!(s3.effective_cache_ttl_s(agent), 870);
+
+        // Expired global entries are ignored on load.
+        let expired = context_policy::LearnedTtl {
+            ttl_s: 600,
+            default_s,
+            at: limits::unix_now().saturating_sub(context_policy::LEARN_TTL_LIFE_S + 10),
+            missed_s: None,
+        };
+        let raw = serde_json::to_vec(&vec![(agent.name(), expired)]).unwrap();
+        state_file::replace(&state_home.join(GLOBAL_CACHE_TTL), &raw).unwrap();
+        let s4 = Session::with_state_home(&repo, &state_home, &home).unwrap();
+        assert_eq!(s4.effective_cache_ttl_s(agent), default_s);
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
