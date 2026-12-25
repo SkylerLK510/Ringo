@@ -1013,6 +1013,46 @@ file without saying so. The rest are named in its log and stay out of `/undo`, s
 back the other's work. The limit: a file only a command wrote is left out, and an edit the other turn made just
 before this one ended may not be known yet.
 
+### Hooks in Claude turns
+
+Ringo can pass two Claude Code hooks to a turn with `--settings`. Claude Code runs `ringo compaction-hook` for them;
+you do not run it yourself. Both are off unless you set their variable.
+
+They work only in a Claude turn that loads your connectors: one whose task names a connector, or of a specialist with
+skills. Every other Claude turn, including every read-mode turn, runs in safe mode or with hooks turned off, and gets
+neither hook. Nor does any turn with `/compaction off`, and Codex and agy get neither.
+
+- **The brief after a compaction** (`RINGO_EPOCH_BRIEF=1`). When Claude compacts, the hook puts
+  `<ringo_epoch_brief>` back into its context: your rules and the rest of what the session's ledger holds. Claude
+  Code takes at most 10,000 characters from a hook, so a brief past 10,000 bytes is replaced by your rules alone.
+  Each rule is whole, the newest are kept first, and the text says how many older ones did not fit.
+- **Long command output** (`RINGO_POST_TOOL_FOLD_BYTES=N`, set before starting Ringo). When the stdout and stderr of
+  a `Bash` call pass `N` bytes, Claude is given their start, their end and the path of a file with the whole text,
+  which it can read in the same turn. Other tools are left as they are, and so is output Claude Code has already
+  saved to a file itself. The files are in `tool_spill/` in the session folder, readable by you only (on Unix). A
+  session keeps the newest 100.
+
+A hook that fails exits with 1, which does not stop the agent: the output or the context stays as it was.
+
+### A local model's quotes
+
+Set `RINGO_SLM_DELTA_MODEL` to a model name and, after a turn of the conversation, Ringo asks that model to copy out
+of the agent's reply the sentences that record a decision or a failed approach. The model is sent the reply only (its
+first 12,000 bytes), never your message, and it cannot add, change or remove your rules.
+
+- A quote is kept only when it is in the reply word for word, on one line, from 8 non-space characters to 300 bytes.
+- The brief lists the newest 20 under `agent_statements`, as said by the agent and not checked. The `@ollama` worker
+  always gets the brief. Claude and Codex get it with `RINGO_EPOCH_BRIEF=1`, or can read it with the `ringo_ctx`
+  tools (`RINGO_CONTEXT_MCP=1`). Otherwise the quotes are saved and no agent is shown them.
+- `RINGO_SLM_DELTA_ENDPOINT` is an OpenAI-compatible chat completions address over plain HTTP; the default is the
+  local Ollama's, `http://127.0.0.1:11434/v1/chat/completions`. As for the `@ollama` worker, an address on another
+  computer is refused unless `RINGO_LOCAL_ALLOW_REMOTE=1`.
+- One call runs at a time, for at most 60 seconds, and four replies can wait; a reply past that is skipped. Ringo does
+  not wait for the model when it closes. `/dev log` shows every failure, skipped reply and dropped quote.
+- Turns in a private copy, turns in separate lanes, `/compact`, and questions one agent asks another are not read.
+
+Whether these quotes make later turns better has not been measured.
+
 ## Tiers
 
 | Tier | Claude | Codex | agy | and |
