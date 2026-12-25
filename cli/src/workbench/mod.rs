@@ -21,7 +21,7 @@ pub mod kept;
 mod keys;
 pub mod local;
 pub mod mcp;
-mod os;
+pub(crate) mod os;
 mod pdf;
 mod run;
 mod screen;
@@ -45,7 +45,9 @@ use tree::{File, Found, Tree};
 
 /// Starts the note under a command that failed in Ringo's sandbox.
 pub(crate) const WALLED: &str = "note: the sandbox may have refused it something";
-/// Bytes of one reply, about 7,000 tokens. A caller with a small window passes less.
+/// Bytes of one reply, about 7,000 tokens. A caller with a small window passes less. Lines asked for by name may take
+/// it to 8/5 of this, which has to stay under what the agents take: past 50,000 characters Claude Code puts a reply in
+/// a file and sends its path, and Codex cuts one at about 40 KB.
 pub const DEFAULT_BUDGET: usize = 24 << 10;
 const LEAST_SHARE: usize = 1200;
 /// What a search is given before it is known what else wants room, and one that prints functions.
@@ -86,6 +88,9 @@ pub struct Config {
     pub free_rules: Vec<String>,
     /// Told to the model with the steps: what commands may reach here.
     pub note: String,
+    /// The agent has file tools and a shell of its own beside this one: it is told the core steps, and the others when
+    /// it asks (`more`).
+    pub beside: bool,
     /// Where to add a line about each call (`uses`), and the agent named in it.
     pub uses: Option<(PathBuf, String)>,
     /// How long a call waits for a command. One that takes longer is killed, or goes on in the background when there
@@ -100,6 +105,8 @@ pub struct Config {
     pub budget: usize,
     /// Text kept elsewhere under a name the workspace does not have: `ev:…` handles and the session's record.
     pub kept: Option<Arc<Kept>>,
+    /// Private socket served by `Session`'s `SecretBroker` for `run --secret NAME: COMMAND` (never holds a secret value).
+    pub secret_socket: Option<PathBuf>,
     /// Paths no step may read, list or change.
     pub hidden: Option<Arc<tree::Hidden>>,
 }
@@ -111,7 +118,9 @@ impl Config {
             run: self.run,
             keep: self.run && self.keeper.is_some(),
             leave: self.sandbox && self.asked,
+            secret: self.run && self.asked && self.secret_socket.is_some(),
             helpers: if self.keeper.is_some() { &self.helpers } else { &[] },
+            beside: self.beside,
             note: &self.note,
         }
     }
@@ -132,6 +141,7 @@ impl Config {
             sandbox: false,
             free_rules: Vec::new(),
             note: String::new(),
+            beside: false,
             uses: None,
             timeout: Duration::from_secs(300),
             keeper: None,
@@ -139,6 +149,7 @@ impl Config {
             helpers: Vec::new(),
             budget: DEFAULT_BUDGET,
             kept: None,
+            secret_socket: None,
             hidden: None,
         }
     }
@@ -367,16 +378,29 @@ impl Workbench {
                 }
                 Step::Find { .. } | Step::Refs { .. } => self.search(&tree, &steps[i], share),
                 Step::Diff => self.diff(&tree, share),
+                Step::More => Ok(mcp::steps(self.cfg.offer()) + "\n"),
                 Step::Undo => {
                     let undone = self.undo(&mut reply.events);
                     tree.refresh();
                     broken |= undone.is_err();
                     undone
                 }
-                Step::Run(_) | Step::Start(_) | Step::Free { .. } | Step::Term { .. } | Step::Agent(_) if broken => {
+                Step::Run(_)
+                | Step::Secret(_)
+                | Step::Start(_)
+                | Step::Free { .. }
+                | Step::Term { .. }
+                | Step::Agent(_)
+                    if broken =>
+                {
                     Err("not run, because a step above did not go through".into())
                 }
                 Step::Type { .. } if broken => Err("not typed, because a step above did not go through".into()),
+                Step::Secret(ask) => {
+                    let (text, ok) = self.run_secret(script, ask, steps.len(), &mut reply.events);
+                    reply.failed |= !ok;
+                    text
+                }
                 Step::Run(command) | Step::Start(command) | Step::Free { command, .. } | Step::Term { command, .. } => {
                     let how = run::How {
                         start: matches!(steps[i], Step::Start(_) | Step::Free { start: true, .. }),
@@ -478,6 +502,7 @@ impl Workbench {
             Step::Agent(_) => run::REPORT,
             Step::Diff
             | Step::Run(_)
+            | Step::Secret(_)
             | Step::Start(_)
             | Step::Free { .. }
             | Step::Term { .. }
@@ -489,9 +514,7 @@ impl Workbench {
 
     fn need_of(&self, tree: &Tree, addr: &Addr) -> usize {
         const UNKNOWN: usize = 4000;
-        let span = |f: &File, a: usize, b: usize| {
-            f.span(a, b.min(f.len())).len() + 6 * (b.min(f.len()).saturating_sub(a) + 1) + 200
-        };
+        let span = |f: &File, a: usize, b: usize| f.span(a, b.min(f.len())).len() + 200;
         if let Some(kept) = self.kept(tree, addr) {
             let (a, b) = addr.lines.unwrap_or((1, usize::MAX));
             return kept.map_or(200, |file| span(&file, a, b));
@@ -517,8 +540,12 @@ impl Workbench {
             (None, Some((a, b))) => span(&file, a, b),
             (None, None) => {
                 let whole = span(&file, 1, file.len());
-                // past the whole reply only its outline is sent
-                if whole > self.cfg.budget { view::OUTLINE } else { whole }
+                // past the single-file cap or reply budget only its outline is sent
+                if whole > self.cfg.budget.min(view::WHOLE_CAP) {
+                    view::OUTLINE
+                } else {
+                    whole
+                }
             }
         }
     }
@@ -783,29 +810,40 @@ impl Workbench {
         for step in steps {
             let done = match step {
                 Step::Edit { addr, change } => {
-                    self.region(tree, addr, &mut drafts, known, bases)
-                        .and_then(|(path, at)| {
-                            if let Some(why) = self.refuse_edit(&path) {
-                                return Err(why);
+                    let resolved = self.region(tree, addr, &mut drafts, known, bases);
+                    resolved.and_then(|(path, at)| {
+                        if let Some(why) = self.refuse_edit(&path) {
+                            return Err(why);
+                        }
+                        // Text that has to match proves a guessed file is the one meant. Nothing else does.
+                        let asked = tree.relative(&addr.name);
+                        let by_symbol = addr.symbol.is_none() && matches!(at, Region::Symbol(_));
+                        let proven = match change {
+                            Change::Swap { .. } => true,
+                            Change::Patch(hunks) => hunks.iter().any(|h| !h.old.is_empty()),
+                            _ => false,
+                        };
+                        if path != asked && !path.ends_with(&format!("/{asked}")) && !by_symbol && !proven {
+                            return Err(format!("no file {asked}; if you mean {path}, name it so"));
+                        }
+                        let draft = drafts.get_mut(&path).ok_or("no such file")?;
+                        if matches!((&at, change), (Region::File, Change::Delete)) {
+                            draft.after = None;
+                            return Ok(());
+                        }
+                        let file = File::new(&path, draft.after.clone().unwrap_or_default());
+                        let edited = edit::apply(&file, &at, change).map_err(|refused| {
+                            // the next edit may go by the numbers this answer prints
+                            for (a, b) in refused.lines {
+                                self.state.shown(&path, &file.text, a, b);
                             }
-                            let draft = drafts.get_mut(&path).ok_or("no such file")?;
-                            if matches!((&at, change), (Region::File, Change::Delete)) {
-                                draft.after = None;
-                                return Ok(());
-                            }
-                            let file = File::new(&path, draft.after.clone().unwrap_or_default());
-                            let edited = edit::apply(&file, &at, change).map_err(|refused| {
-                                // the next edit may go by the numbers this answer prints
-                                for (a, b) in refused.lines {
-                                    self.state.shown(&path, &file.text, a, b);
-                                }
-                                refused.why
-                            })?;
-                            notes.extend(edited.notes.into_iter().map(|n| (path.clone(), n)));
-                            draft.after = Some(edited.text);
-                            draft.cuts.extend(edited.cuts);
-                            Ok(())
-                        })
+                            refused.why
+                        })?;
+                        notes.extend(edited.notes.into_iter().map(|n| (path.clone(), n)));
+                        draft.after = Some(edited.text);
+                        draft.cuts.extend(edited.cuts);
+                        Ok(())
+                    })
                 }
                 Step::Write { path, text } => {
                     let path = tree.relative(path);

@@ -299,6 +299,26 @@ class CheckerBackendTest(unittest.TestCase):
             ok = {r['step']: r['backend'] for r in map(json.loads, t.read_text().splitlines()) if r['status'] == 'ok'}
             self.assertEqual(ok, {'r': 'good', 'k': 'reviewer'})
 
+    def test_single_pass_claude_arm_disables_prompt_caching_and_multipass_keeps_it(self):
+        s = Store(groups=1, fractions=(1, 0, 0))
+        arms = {'one': {'plan': None, 'backend': 'claude:good'},
+                'two': {'plan': self.checked_plan(s), 'backend': 'claude:good'}}
+        d = ev.freeze(s.dir, s.spec(split='dev', arms=arms, candidate='one', comparators=['two'],
+                                    graders=['grader-claude'], runs=1))
+        seen = []
+
+        def call(b, system, message, timeout_s, model=None):
+            seen.append(('INSTRUCTION' in message, bool(b.get('uncached'))))
+            if 'INSTRUCTION k.md' in message:
+                return 'r.1 KEEP', dict(USAGE)
+            return fake_call(b, system, message, timeout_s, model)
+
+        ev.run(s.dir, d, parallel=1, call_fn=call)
+        one_pass = [uncached for is_two, uncached in seen if not is_two]
+        two_pass = [uncached for is_two, uncached in seen if is_two]
+        self.assertEqual(one_pass, [True])
+        self.assertEqual(two_pass, [False, False])
+
 
 class RunGradeDecideTest(unittest.TestCase):
     def test_failed_grades_cannot_be_selectively_retried(self):

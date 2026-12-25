@@ -14,10 +14,12 @@ mod tests;
 mod trace;
 mod types;
 
-pub use acp::{initialize_line as acp_initialize, permission_answer as acp_permission_answer};
+pub use acp::{
+    cancel_lines as acp_cancel, initialize_line as acp_initialize, permission_answer as acp_permission_answer,
+};
 pub use types::{
-    FAILED, Note, Permission, RESUME_GONE, ReasoningScope, STARTED, STEER_ID, StepKind, StepMeta, StepStatus, Style,
-    Thought, Tokens, UNFINISHED, sanitize_event_type,
+    CODEX_LOGIN_ID, FAILED, Note, Permission, RESUME_GONE, ReasoningScope, STARTED, STEER_ID, StepKind, StepMeta,
+    StepStatus, Style, Thought, Tokens, UNFINISHED, sanitize_event_type,
 };
 
 use crate::limits::{self, Clock, Limit};
@@ -281,9 +283,9 @@ pub struct Parser {
     claude: ClaudeState,
     agy: AgyState,
     acp: AcpState,
-    /// When set, a Claude turn that should bill the plan fails if it reports a key, and one that should bill a
-    /// key fails if it reports the plan.
-    expect_api_key: Option<bool>,
+    /// The turn bills an API key (`/billing`), and fails if the agent says that it uses the plan. Without this it is the
+    /// other way round.
+    bills_key: bool,
 }
 
 pub(super) fn u(v: &Value, key: &str) -> u64 {
@@ -787,7 +789,7 @@ impl Parser {
             claude: ClaudeState::default(),
             agy: AgyState::default(),
             acp: AcpState::default(),
-            expect_api_key: None,
+            bills_key: false,
         }
     }
 
@@ -803,14 +805,10 @@ impl Parser {
         self
     }
 
-    /// Claude: whether this turn must report an API key (`true`) or the plan (`false`).
-    pub fn expect_api_key(mut self, expect: bool) -> Parser {
-        self.expect_api_key = Some(expect);
+    /// Whether this turn is to bill an API key and not the plan.
+    pub fn billing_key(mut self, key: bool) -> Parser {
+        self.bills_key = key;
         self
-    }
-
-    pub fn expects_api_key(&self) -> Option<bool> {
-        self.expect_api_key
     }
 
     /// A Codex parser that sends `turn` (a turn/start request without its threadId) once the thread is known.

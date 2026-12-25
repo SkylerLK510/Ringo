@@ -580,6 +580,7 @@ impl Session {
             commands.extend(p.wants.commands.iter().filter(free).map(|c| c.command.clone()));
             let typed = p.wants.typing.iter().filter(|t| t.held.is_none());
             commands.extend(typed.map(|t| t.typed.text()));
+            commands.extend(p.wants.secrets.iter().map(|s| s.command.clone()));
         } else {
             files.extend(
                 ["file_path", "notebook_path"]
@@ -1042,8 +1043,8 @@ mod tests {
             p.1.tx.send(Event::Note(id, Note::Permission(asked))).unwrap();
             p.1.pump();
             assert_eq!(p.1.waiting(), 1, "{tool}");
-            let request = p.1.waiting_id(id).unwrap_or_default();
-            p.1.decide(id, &request, yes).unwrap();
+            let pid = p.1.pending().unwrap().1.id.clone();
+            p.1.decide(id, &pid, yes).unwrap();
         };
         let dir = tree::spelled(&p.0);
         ask(&mut p, "Edit", "file_path", format!("{dir}/other/b"), Decision::Once);

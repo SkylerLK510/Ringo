@@ -13,6 +13,8 @@ pub(super) struct CodexState {
     pub(super) turn: Option<Value>,
     pub(super) thread: String,
     pub(super) usage: Value,
+    /// Codex: whether the turn's first call has been told (`Note::OpeningCache`).
+    pub(super) opening_observed: bool,
     /// Codex: whether the turn's usage has been reported.
     pub(super) counted: bool,
     /// Codex: the turn's id, once its turn/start was answered; its events are the turn's own, another turn's are not.
@@ -37,6 +39,7 @@ impl Default for CodexState {
     fn default() -> Self {
         Self {
             turn: None,
+            opening_observed: false,
             thread: String::new(),
             usage: Value::Null,
             counted: false,
@@ -173,8 +176,11 @@ impl Parser {
                     turn: turn.to_string(),
                 }];
             }
-            if id.as_u64() == Some(4) {
-                return Vec::new();
+            if id.as_u64() == Some(super::CODEX_LOGIN_ID) && self.bills_key {
+                return match m.pointer("/result/type").and_then(Value::as_str) {
+                    Some("apiKey") => Vec::new(),
+                    _ => self.fail("codex did not sign in with the API key that /billing chose".into()),
+                };
             }
             if id.as_u64() != Some(1) {
                 return self.fail(format!("codex: an answer to a request never made (id {id})"));
@@ -400,6 +406,14 @@ impl Parser {
                     && !self.codex.turn_id.is_empty()
                     && tagged.is_none_or(|t| t == self.codex.turn_id)
                 {
+                    if !self.codex.opening_observed {
+                        self.codex.opening_observed = true;
+                        let last = |k: &str| p.pointer("/tokenUsage/last").and_then(|l| l.get(k)).and_then(Value::as_u64);
+                        notes.push(Note::OpeningCache {
+                            read: last("cachedInputTokens"),
+                            write: Some(last("cacheWriteInputTokens").unwrap_or(0)),
+                        });
+                    }
                     notes.push(Note::Call);
                     notes.push(Note::CallInput(
                         p.pointer("/tokenUsage/last").map_or(0, |last| u(last, "inputTokens")),

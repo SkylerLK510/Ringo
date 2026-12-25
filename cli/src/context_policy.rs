@@ -191,6 +191,16 @@ impl Price {
         write_permille: 2_000,
         base_kept_percent: 70,
     };
+
+    /// `CLAUDE` with what a write costs at this cache lifetime: twice the input price for an hour, 1.25 times it for
+    /// five minutes.
+    pub fn claude(ttl_s: u64) -> Price {
+        let write_permille = if ttl_s <= CLAUDE_TTL_5M_S { 1_250 } else { 2_000 };
+        Price {
+            write_permille,
+            ..Price::CLAUDE
+        }
+    }
 }
 
 /// The calls over which a warm fresh start must pay for itself: the measured median of 5 calls a turn that revision 4's
@@ -238,12 +248,120 @@ pub fn could_start_fresh(fills: u64, base: Option<u64>, cold: bool, price: Price
     let best = fills.saturating_sub(base) * RHO_PERCENT_KEPT / 100;
     best > 0 && (cold || (best >= MIN_SAVING_PER_CALL && warm_margin(fills, base, 0, price) > 0))
 }
-/// Assumed prompt-cache lifetime of a Claude subscription turn, in seconds.
+/// Assumed prompt-cache lifetime of a Claude subscription turn (1-hour default), in seconds.
 pub const CLAUDE_TTL_S: u64 = 3600;
+/// Short 5-minute prompt-cache lifetime for Claude when 5m caching is forced or configured via env.
+pub const CLAUDE_TTL_5M_S: u64 = 300;
+/// The auto-compact window Claude Code is given when Ringo manages compaction between turns (adaptive or static, with
+/// no `/compaction` window). Claude Code caps it at the model's own window, so only a single turn that nears the limit
+/// compacts mid-way, where with auto-compaction off it would stop with a context-limit error. Checked with Claude Code
+/// 2.1.357: a 1M model compacted a turn at 790k and not at 740k, a 200k model at 190k.
+pub const CLAUDE_ADAPTIVE_BACKSTOP_WINDOW: u64 = 800_000;
 /// Assumed prompt-cache lifetime of a Codex turn, in seconds (not documented by the provider).
 pub const CODEX_TTL_S: u64 = 1800;
 /// Assumed KV-cache lifetime of a local Ollama/llama.cpp slot, in seconds (default 5 min keep-alive).
 pub const LOCAL_TTL_S: u64 = 300;
+
+/// The prompt-cache lifetime Claude Code asks for in a subscription turn, in seconds, read from the environment as it
+/// reads it: `FORCE_PROMPT_CACHING_5M` first, then `CLAUDE_CODE_PROMPT_CACHE_TTL`, where only `5m` and `1h` count and
+/// anything else (`300`, `5M`) is ignored (checked with Claude Code 2.1.357). A `promptCacheTtl` in Claude's own
+/// settings, and its drop to five minutes once a plan's limit is used up, are not seen here.
+pub fn claude_ttl_s(ttl_env: Option<&str>, force_5m: Option<&str>) -> u64 {
+    let forced =
+        force_5m.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    if forced || ttl_env == Some("5m") {
+        CLAUDE_TTL_5M_S
+    } else {
+        CLAUDE_TTL_S
+    }
+}
+/// The least carried context (tokens above the fixed base) whose cache reads say anything about the cache's life.
+pub const LEARN_TTL_MIN_CARRY: u64 = 8_000;
+/// The shortest cache life learned, in seconds: Anthropic's shortest offered, and nothing shorter is documented.
+pub const LEARN_TTL_MIN_S: u64 = 300;
+/// How long a learned cache life is used, in seconds. A shorter life makes Ringo start fresh where it would have
+/// resumed, so nothing would ever show that it had grown again; and Claude Code drops to five minutes only until a
+/// plan's five-hour limit starts over.
+pub const LEARN_TTL_LIFE_S: u64 = 5 * 3600;
+
+/// What a resumed turn's opening call showed, in tokens above the agent's fixed base (which other conversations may
+/// keep in the cache).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheSample {
+    pub idle_s: u64,
+    /// What the conversation carried from the turn before.
+    pub carried: u64,
+    /// What of it the call read from the cache.
+    pub read: u64,
+    /// The call's input that came from no cache.
+    pub uncached: u64,
+}
+
+/// A cache life learned from resumed turns, and what it was learned against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LearnedTtl {
+    pub ttl_s: u64,
+    /// The assumed life it stands in for: when that changes (a cache variable set), this no longer holds.
+    pub default_s: u64,
+    /// When it last changed, in Unix seconds.
+    pub at: u64,
+    /// The idle time of one early miss that no second one has confirmed.
+    pub missed_s: Option<u64>,
+}
+
+impl LearnedTtl {
+    pub fn holds(&self, default_s: u64, now: u64) -> bool {
+        self.default_s == default_s && now.saturating_sub(self.at) < LEARN_TTL_LIFE_S
+    }
+}
+
+/// What is known of a cache's life after one more resumed turn. Two early misses with no hit at as long an idle
+/// between them shorten it: one alone may come from a changed model, effort or tool list. One hit past the life in use lengthens it,
+/// to at most twice the assumed life.
+pub fn learn_cache_ttl(prior: Option<LearnedTtl>, default_s: u64, now: u64, sample: CacheSample) -> Option<LearnedTtl> {
+    let prior = prior.filter(|l| l.holds(default_s, now));
+    let CacheSample {
+        idle_s,
+        carried,
+        read,
+        uncached,
+    } = sample;
+    if carried < LEARN_TTL_MIN_CARRY {
+        return prior;
+    }
+    let ttl_s = prior.map_or(default_s, |l| l.ttl_s);
+    let learned = |ttl_s: u64, missed_s: Option<u64>| {
+        Some(LearnedTtl {
+            ttl_s,
+            default_s,
+            at: now,
+            missed_s,
+        })
+    };
+    if read.saturating_mul(2) >= carried {
+        let longer = idle_s.min(default_s.saturating_mul(2));
+        if longer > ttl_s {
+            return learned(longer, None);
+        }
+        return prior.map(|l| LearnedTtl {
+            missed_s: l.missed_s.filter(|missed| idle_s < *missed),
+            ..l
+        });
+    }
+    let missed = read.saturating_mul(4) < carried && uncached.saturating_mul(2) >= carried;
+    if !missed || idle_s <= LEARN_TTL_MIN_S || idle_s >= ttl_s {
+        return prior;
+    }
+    match prior.and_then(|l| l.missed_s) {
+        None => learned(ttl_s, Some(idle_s)),
+        // the longer of the two, less half a minute
+        Some(first) => learned(
+            first.max(idle_s).saturating_sub(30).max(LEARN_TTL_MIN_S).min(ttl_s),
+            None,
+        ),
+    }
+}
+
 /// Safety ceiling (85% of context window) above which even an open edit-without-test transaction
 /// yields to compaction to avoid hard context overflow.
 pub const EDIT_TX_SAFETY_PERCENT: u64 = 85;
@@ -1108,5 +1226,82 @@ mod tests {
         // With Opus 5.5's one-hour cache write at twice the input price, reading back a quarter of the carried
         // context costs more than five cached reads of all of it: warm, only the handoff threshold starts Claude fresh.
         assert_eq!(warm_record_room(900_000, 9_700, Price::CLAUDE), 0);
+    }
+
+    #[test]
+    fn a_cache_life_shortens_on_two_misses_and_lengthens_on_one_hit() {
+        const NOW: u64 = 1_800_000_000;
+        let miss = |idle_s: u64| CacheSample {
+            idle_s,
+            carried: 50_000,
+            read: 1_000,
+            uncached: 50_000,
+        };
+        let hit = |idle_s: u64| CacheSample {
+            read: 48_000,
+            uncached: 3_000,
+            ..miss(idle_s)
+        };
+        let after = |samples: &[CacheSample]| {
+            samples
+                .iter()
+                .fold(None, |known, s| learn_cache_ttl(known, CODEX_TTL_S, NOW, *s))
+                .map_or(CODEX_TTL_S, |l| l.ttl_s)
+        };
+        assert_eq!(after(&[miss(900)]), CODEX_TTL_S);
+        assert_eq!(after(&[miss(900), miss(600)]), 870, "the longer of the two");
+        assert_eq!(
+            after(&[miss(900), hit(1_000), miss(600)]),
+            CODEX_TTL_S,
+            "a hit clears the first"
+        );
+        assert_eq!(
+            after(&[miss(900), hit(60), miss(600)]),
+            870,
+            "a hit after a shorter idle says nothing of it"
+        );
+        assert_eq!(after(&[miss(310), miss(320)]), LEARN_TTL_MIN_S);
+        assert_eq!(after(&[miss(200), miss(300)]), CODEX_TTL_S, "no cache lives that short");
+        assert_eq!(
+            after(&[miss(2_000), miss(2_000)]),
+            CODEX_TTL_S,
+            "a late miss is expected"
+        );
+        assert_eq!(after(&[miss(900), miss(900), hit(1_500)]), 1_500);
+        assert_eq!(after(&[hit(9_000)]), CODEX_TTL_S * 2);
+        let small = CacheSample {
+            carried: LEARN_TTL_MIN_CARRY - 1,
+            read: 0,
+            ..miss(900)
+        };
+        assert_eq!(after(&[small, small]), CODEX_TTL_S);
+        // neither read nor resent in full (the provider compacted it, say): no evidence either way
+        let odd = CacheSample {
+            uncached: 9_000,
+            ..miss(900)
+        };
+        assert_eq!(after(&[odd, odd]), CODEX_TTL_S);
+
+        let known = learn_cache_ttl(None, CODEX_TTL_S, NOW, miss(900)).unwrap();
+        assert!(known.holds(CODEX_TTL_S, NOW + LEARN_TTL_LIFE_S - 1));
+        assert!(!known.holds(CODEX_TTL_S, NOW + LEARN_TTL_LIFE_S), "too old");
+        assert!(!known.holds(CLAUDE_TTL_S, NOW), "learned against another assumption");
+    }
+
+    #[test]
+    fn claude_ttl_honors_env_overrides() {
+        assert_eq!(claude_ttl_s(None, None), CLAUDE_TTL_S);
+        assert_eq!(claude_ttl_s(Some("1h"), None), CLAUDE_TTL_S);
+        assert_eq!(claude_ttl_s(Some("5m"), None), CLAUDE_TTL_5M_S);
+        // Claude Code ignores these and keeps its one-hour default, so Ringo must not call its cache cold after five minutes
+        for ignored in ["300", "300s", "5M", "", "unknown"] {
+            assert_eq!(claude_ttl_s(Some(ignored), None), CLAUDE_TTL_S, "{ignored:?}");
+        }
+        assert_eq!(claude_ttl_s(Some("1h"), Some("1")), CLAUDE_TTL_5M_S);
+        assert_eq!(claude_ttl_s(None, Some("true")), CLAUDE_TTL_5M_S);
+        assert_eq!(claude_ttl_s(None, Some("on")), CLAUDE_TTL_5M_S);
+        assert_eq!(claude_ttl_s(None, Some("0")), CLAUDE_TTL_S);
+        assert_eq!(Price::claude(CLAUDE_TTL_S), Price::CLAUDE);
+        assert_eq!(Price::claude(CLAUDE_TTL_5M_S).write_permille, 1_250);
     }
 }

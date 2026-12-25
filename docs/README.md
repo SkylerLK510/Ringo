@@ -46,6 +46,7 @@ Start with a task you want to do. The references and research notes can wait unt
 | [Terminal feedback](architecture/TERMINAL-PERFORMANCE.md) | Live status lines and throughput reporting |
 | [Idle efficiency](architecture/IDLE-EFFICIENCY.md) | CLI idle invariants, the idle benchmark script, and power budgets for a future GUI |
 | [Desktop app](architecture/DESKTOP-APP.md) | Design proposal for a native Mac window: connecting providers, the shared conversation core, speed goals, measurements and build order |
+| [Coding app parity plan](architecture/CODING-APP-PARITY-PLAN.md) | What Ringo lacks next to other coding apps, checked against the code, and six numbered build briefs with their review checks |
 | [Task engine plan](architecture/RINGO-TASK-ENGINE-PLAN.md) | Phased plan for persistent tasks, cross-agent handoff and evidence-backed completion |
 | [Task checks handoff](architecture/OPENCODE-TASK-VERIFICATION-HANDOFF.md) | Implementation brief for durable checks and reviews within a task |
 | [Provider system prompts](architecture/PROVIDER-SYSTEM-PROMPTS.md) | Design proposal, tradeoffs, and evaluation gate for Ringo-owned per-provider shell prompts |
@@ -94,6 +95,7 @@ the full workflow has shipped:
 - [Audit-Gated Continual Learning](research/AGCL.md) and the [preregistered MBPP study](research/prereg/2026-10-29-v3-refine-mbpp.md).
 - [Picking what a fresh agent is told](research/SELECTED-RECORD.md), the research behind the picked handoff record.
 - [Token usage research](research/TOKEN-USAGE-RESEARCH.md) and [prompt caching and parallel calls](research/PROMPT-CACHING-PARALLEL.md).
+- [What a choice of tools costs](research/TOOL-CHOICE-COST.md), the research behind `do` beside an agent's own tools.
 - [Research requirements](research/RESEARCH-REQUIREMENTS.md) and [research role](reference/RESEARCH-ROLE.md).
 - [Latency optimization](research/LATENCY-OPTIMIZATION.md), [results](research/LATENCY-RESULTS.md) and [verifier optimization](research/VERIFIER-OPTIMIZATION.md).
 - [Security and CI bot research](research/SECURITY-CI-BOT-RESEARCH.md).

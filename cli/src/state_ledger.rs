@@ -758,11 +758,22 @@ fn opens_with<'a>(text: &'a str, word: &str) -> Option<&'a str> {
         .map(|rest| rest.trim_start_matches(|c: char| !c.is_alphanumeric()))
 }
 
+/// The sentences of what the owner typed. A `.` ends one only before a space or the end, a closing quote or bracket
+/// aside, so `src/lib.rs` and `v1.2.3` stay whole.
 fn split_sentences(text: &str) -> Vec<&str> {
-    text.split(['\n', '.', ';'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect()
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (at, mark) in text.match_indices(['\n', ';', '.']) {
+        let after =
+            text[at + 1..].trim_start_matches(['.', '"', '\'', '`', ')', ']', '*', '_', '\u{201d}', '\u{2019}']);
+        if mark != "." || after.is_empty() || after.starts_with(char::is_whitespace) {
+            out.push(text[start..at].trim());
+            start = at + 1;
+        }
+    }
+    out.push(text[start..].trim());
+    out.retain(|s| !s.is_empty());
+    out
 }
 
 pub(crate) fn classify_constraint(lower: &str) -> Option<ConstraintKind> {
@@ -1150,5 +1161,22 @@ mod tests {
         assert_eq!(xml_escape(r#"a&b<c>"d""#), "a&amp;b&lt;c&gt;&quot;d&quot;");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_sentences_preserves_filename_and_version_dots() {
+        let got = split_sentences("Never edit cli/src/state_ledger.rs. Always pin v1.2.3; keep tests green.");
+        assert_eq!(
+            got,
+            vec![
+                "Never edit cli/src/state_ledger.rs",
+                "Always pin v1.2.3",
+                "keep tests green"
+            ]
+        );
+        assert_eq!(
+            split_sentences("\"Never push to main.\" Then (use ruff.) Wait... Read ../a.md"),
+            vec!["\"Never push to main", "\" Then (use ruff", ") Wait", "Read ../a.md"]
+        );
     }
 }

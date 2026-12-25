@@ -23,10 +23,7 @@ const STRIPPED_EXACT: &[&str] = &[
 ];
 
 fn billing_doctor_line(clean_env: bool) -> String {
-    let api: Vec<&str> = ["claude", "codex"]
-        .into_iter()
-        .filter(|a| ringo_cli::billing::bills_api(a))
-        .collect();
+    let api = ringo_cli::billing::with_key(&ringo_cli::state_root());
     if api.is_empty() {
         if clean_env {
             "  Billing   ✓ subscription-only (no API key or endpoint overrides in environment)".into()
@@ -134,6 +131,7 @@ fn probe_one(agent: Agent, configured: bool, include_limits: bool) -> Subscripti
     let version = crate::updates::agent_version(agent);
     let sign_in = ringo_cli::sign_in(agent, &program);
     let (signed_in, sign_in_detail) = match &sign_in {
+        SignIn::Yes(how) if ringo_cli::billing::bills_key(&ringo_cli::state_root(), agent) => (Some(true), how.clone()),
         SignIn::Yes(how) => (Some(true), format!("subscription ({how})")),
         SignIn::No(why) => (Some(false), why.clone()),
         SignIn::Unknown => (None, "status probe unsupported".into()),
@@ -837,10 +835,12 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
             );
         }
     }
-    if ringo_cli::billing::bills_api("claude") || ringo_cli::billing::bills_api("codex") {
+    let api = ringo_cli::billing::with_key(&ringo_cli::state_root());
+    if !api.is_empty() {
         println!(
-            "  Billing:    {} API key for the agents chosen with /billing; others stay on the plan",
-            t.paint(t.warn, "!")
+            "  Billing:    {} API key for {} (chosen with /billing); other agents stay on the plan",
+            t.paint(t.warn, "!"),
+            api.join(", ")
         );
     } else if overrides.is_empty() {
         println!(

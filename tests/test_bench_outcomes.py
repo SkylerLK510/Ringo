@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.bench_outcomes import CLAUDE_TOOLS, compare, load_run
+from scripts.bench_outcomes import CLAUDE_TOOLS, compare, cost, load_run
 
 
 class Outcomes(unittest.TestCase):
@@ -63,6 +63,21 @@ class Outcomes(unittest.TestCase):
         blocks = [dict(type="tool_use", name=name) for name in ("Bash", "mcp__ringo_work__do")]
         path.write_text(json.dumps(dict(type="assistant", message=dict(content=blocks))))
         self.assertEqual(self.report()["arms"]["additive"]["mixed_turns"], 1)
+
+    def test_cost_counts_helpers_and_is_left_out_when_unknown(self):
+        used = dict(provider="codex", model="gpt-6.1-sol", input=1_000_000, cache_read=0, cache_write=0, output=0)
+        self.assertEqual(cost(used), ("codex_credits", 50))
+        helped = dict(used, usage=[used, dict(used, input=0, cache_read=1_000_000)])
+        self.assertEqual(cost(helped), ("codex_credits", 52.5))
+        self.assertIsNone(cost(dict(used, model="unpriced")))
+        self.assertIsNone(cost(dict(used, input=0)))
+        claude = dict(used, provider="claude", model="claude-opus-5-5")
+        self.assertIsNone(cost(dict(used, usage=[used, claude])))
+        # Claude's own subagents and helper calls may run on a model that is not the turn's.
+        for models, known in ((["claude-sonnet-5-6"], True), ([], False),
+                              (["claude-haiku-5-5", "claude-sonnet-5-6"], False)):
+            turn = dict(claude, model="claude-sonnet-5-6", usage_models=models)
+            self.assertEqual(cost(turn) is not None, known)
 
     def events(self, *events):
         path = self.root / "0/state/shell/session/jobs/1/events.jsonl"

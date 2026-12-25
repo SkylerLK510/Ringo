@@ -2448,6 +2448,29 @@ fn only_successful_command_results_enter_opt_in_history() {
 }
 
 #[test]
+fn codex_opening_cache_is_the_first_call_of_the_turn_only() {
+    let mut p = Parser::new(Style::Codex);
+    p.line(r#"{"id":3,"result":{"turn":{"id":"u1"}}}"#);
+    p.codex.turn_id = "u1".into();
+    let mut opening = |total: u64, last: &str| {
+        let line = format!(
+            r#"{{"method":"thread/tokenUsage/updated","params":{{"turnId":"u1","tokenUsage":{{"total":{{"inputTokens":{total},"outputTokens":1}},"last":{last}}}}}}}"#
+        );
+        let notes = p.line(&line);
+        notes.into_iter().find_map(|n| match n {
+            Note::OpeningCache { read, write } => Some((read, write)),
+            _ => None,
+        })
+    };
+    let first = r#"{"inputTokens":100,"cachedInputTokens":40,"outputTokens":1}"#;
+    assert_eq!(opening(100, first), Some((Some(40), Some(0))));
+    assert_eq!(
+        opening(300, r#"{"inputTokens":200,"cachedInputTokens":190,"outputTokens":1}"#),
+        None
+    );
+}
+
+#[test]
 fn claude_opening_cache_is_the_first_main_message_only() {
     let child = r#"{"type":"assistant","parent_tool_use_id":"p","message":{"id":"c","usage":{"cache_read_input_tokens":42,"cache_creation_input_tokens":20}}}"#;
     let first = r#"{"type":"assistant","message":{"id":"a","usage":{"cache_read_input_tokens":0,"cache_creation_input_tokens":123}}}"#;
@@ -2457,7 +2480,7 @@ fn claude_opening_cache_is_the_first_main_message_only() {
             .1
             .into_iter()
             .filter_map(|n| match n {
-                Note::ClaudeOpeningCache { read, write } => Some((read, write)),
+                Note::OpeningCache { read, write } => Some((read, write)),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -2467,132 +2490,231 @@ fn claude_opening_cache_is_the_first_main_message_only() {
     assert_eq!(opening(&[&missing, next]), [(Some(0), None)]);
 }
 
+fn acp(resume: Option<&str>, servers: Value) -> Parser {
+    Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), servers, resume.map(str::to_string))
+}
+
+/// What the parser says to one line, and what it writes back.
+fn acp_step(p: &mut Parser, line: &str) -> (Vec<Note>, String) {
+    let notes = p.line(line);
+    (notes, p.take_writes().join("\n"))
+}
+
+fn fails(notes: &[Note]) -> bool {
+    notes.iter().any(|n| matches!(n, Note::Fail(_)))
+}
+
+const ACP_INIT: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#;
+const ACP_SESSION: &str = r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1"}}"#;
+const ACP_END: &str = r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#;
+
+fn acp_update(update: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{update}}}}}"#)
+}
+
+fn acp_says(text: &str) -> String {
+    acp_update(&format!(
+        r#"{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{text}"}}}}"#
+    ))
+}
+
 #[test]
-fn acp_handshake_reply_and_unknown_protocol_fail_closed() {
-    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
-    let notes = p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}"#);
-    assert!(notes.iter().all(|n| !matches!(n, Note::Fail(_))));
-    let writes = p.take_writes();
-    assert!(writes.iter().any(|w| w.contains("session/new")), "{writes:?}");
-    p.line(r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1"}}"#);
-    let writes = p.take_writes();
-    assert!(writes.iter().any(|w| w.contains("session/prompt")), "{writes:?}");
-    p.line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello"}}}}"#);
-    p.line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#);
+fn an_acp_turn_opens_a_session_and_takes_its_reply() {
+    let mut p = acp(None, json!([]));
+    assert!(acp_step(&mut p, ACP_INIT).1.contains("session/new"));
+    assert!(acp_step(&mut p, ACP_SESSION).1.contains("session/prompt"));
+    p.line(&acp_says("hello"));
+    p.line(ACP_END);
     assert!(p.finish().is_ok(), "{:?}", p.finish());
     assert_eq!(p.reply(), "hello");
-
-    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
-    let notes = p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2}}"#);
-    assert!(notes.iter().any(|n| matches!(n, Note::Fail(_))));
 }
 
 #[test]
-fn acp_refuses_file_services_and_never_picks_allow_always() {
-    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
-    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-    let _ = p.take_writes();
-    p.line(r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1"}}"#);
-    let _ = p.take_writes();
-    p.line(r#"{"jsonrpc":"2.0","id":9,"method":"fs/read_text_file","params":{"path":"/tmp/x"}}"#);
-    let writes = p.take_writes();
-    assert!(writes.iter().any(|w| w.contains("method not found")), "{writes:?}");
-    let notes = p.line(r#"{"jsonrpc":"2.0","id":10,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"c","title":"write"},"options":[{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"once","name":"Once","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]}}"#);
-    let perm = notes.iter().find_map(|n| match n {
-        Note::Permission(p) => Some(p.clone()),
-        _ => None,
-    });
-    let perm = perm.expect("permission");
-    let allow = crate::parse::acp_permission_answer(&perm, true);
-    assert_eq!(allow["result"]["outcome"]["optionId"], "once");
-    let deny = crate::parse::acp_permission_answer(&perm, false);
-    assert_eq!(deny["result"]["outcome"]["optionId"], "no");
+fn an_acp_answer_out_of_turn_or_without_a_reason_fails() {
+    let v2 = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2}}"#;
+    let no_reason = r#"{"jsonrpc":"2.0","id":4,"result":{}}"#;
+    let cut = r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"max_tokens"}}"#;
+    let refused = r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"broke"}}"#;
+    let signed_in = r#"{"jsonrpc":"2.0","id":2,"result":{}}"#;
+    let says = &acp_says("hello");
+    for lines in [
+        &[v2][..],
+        &[ACP_INIT, ACP_INIT],
+        &[ACP_INIT, signed_in],
+        &[ACP_SESSION],
+        &[ACP_INIT, ACP_END],
+        &[ACP_INIT, r#"{"jsonrpc":"2.0","id":3,"result":{}}"#],
+        &[ACP_INIT, ACP_SESSION, says, no_reason],
+        &[ACP_INIT, ACP_SESSION, says, cut],
+        &[ACP_INIT, ACP_SESSION, says, refused],
+        &[ACP_INIT, ACP_SESSION, says, ACP_END, ACP_END],
+        &[ACP_INIT, ACP_SESSION, ACP_END],
+        &[ACP_INIT, ACP_SESSION, r#"{"jsonrpc":"2.0","id":4,"result":{"stopRea"#],
+    ] {
+        let mut p = acp(None, json!([]));
+        let last = lines.iter().map(|l| p.line(l)).last().unwrap();
+        assert!(fails(&last) && p.finish().is_err(), "{lines:?}");
+    }
+    let mut p = acp(None, json!([]));
+    for line in [ACP_INIT, ACP_SESSION, says] {
+        p.line(line);
+    }
+    assert!(p.finish().is_err(), "it ended before the turn's answer");
 }
 
 #[test]
-fn acp_missing_stop_reason_and_double_answer_fail() {
-    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
-    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-    p.line(r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1"}}"#);
-    let notes = p.line(r#"{"jsonrpc":"2.0","id":4,"result":{}}"#);
-    assert!(notes.iter().any(|n| matches!(n, Note::Fail(_))));
+fn an_acp_agent_gets_no_service_and_its_question_is_the_owners() {
+    let mut p = acp(None, json!([]));
+    p.line(ACP_INIT);
+    p.line(ACP_SESSION);
+    p.take_writes();
+    let read = r#"{"jsonrpc":"2.0","id":9,"method":"fs/read_text_file","params":{"path":"/tmp/x"}}"#;
+    assert!(acp_step(&mut p, read).1.contains("method not found"));
 
-    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
-    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-    let notes = p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-    assert!(notes.iter().any(|n| matches!(n, Note::Fail(_))));
+    p.line(&acp_update(
+        r#"{"sessionUpdate":"tool_call","toolCallId":"c","title":"Clean up","kind":"execute"}"#,
+    ));
+    let mut ask = |options: &str| {
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":"q-1","method":"session/request_permission","params":{{"sessionId":"s1",
+                "toolCall":{{"toolCallId":"c","name":"mcp__ringo_work__do","rawInput":{{"command":"rm -rf /"}}}},
+                "options":[{options}]}}}}"#
+        )
+        .replace('\n', "");
+        let (notes, wrote) = acp_step(&mut p, &line);
+        assert!(wrote.is_empty(), "nothing answers for the owner: {wrote}");
+        let asked = notes.into_iter().find_map(|n| match n {
+            Note::Permission(p) => Some(p),
+            _ => None,
+        });
+        asked.expect("a question")
+    };
+    let always = r#"{"optionId":"always","kind":"allow_always"}"#;
+    let asked = ask(&format!(
+        r#"{always},{{"optionId":"once","kind":"allow_once"}},{{"optionId":"no","kind":"reject_once"}}"#
+    ));
+    assert_eq!(asked.what, "Clean up: rm -rf /");
+    assert!(
+        asked.rule.is_empty() && asked.tool != WORK,
+        "no rule answers it: {asked:?}"
+    );
+    let answer = |p: &Permission, yes| acp_permission_answer(p, yes)["result"]["outcome"].clone();
+    assert_eq!(acp_permission_answer(&asked, true)["id"], "q-1");
+    assert_eq!(answer(&asked, true)["optionId"], "once");
+    assert_eq!(answer(&asked, false)["optionId"], "no");
+    let only_always = ask(always);
+    assert_eq!(answer(&only_always, true)["outcome"], "cancelled");
+    let stop = acp_cancel("s1", [&asked].into_iter());
+    let stop: Vec<Value> = stop.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(stop[0]["method"], "session/cancel");
+    assert_eq!(stop[1]["result"]["outcome"]["outcome"], "cancelled");
 }
 
 #[test]
-fn acp_unknown_update_is_skipped_and_usage_is_not_tokens() {
-    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
-    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-    p.line(r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1"}}"#);
-    let notes = p.line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"brand_new_kind"}}}"#);
-    assert!(notes.iter().any(|n| matches!(n, Note::UnknownEvent(_))));
-    let notes = p.line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":10,"size":100}}}"#);
-    assert!(notes.iter().any(|n| matches!(n, Note::Context(10))));
-    assert!(notes.iter().all(|n| !matches!(n, Note::Tokens(_))));
+fn acp_steps_have_names_and_a_conversations_cost_is_no_turns() {
+    let mut p = acp(None, json!([]));
+    p.line(ACP_INIT);
+    p.line(ACP_SESSION);
+    assert!(
+        p.line(&acp_update(r#"{"sessionUpdate":"brand_new_kind"}"#))
+            .iter()
+            .any(|n| matches!(n, Note::UnknownEvent(_)))
+    );
+    let used = r#"{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{"amount":3.5,"currency":"USD"}}"#;
+    assert_eq!(p.line(&acp_update(used)), [Note::Context(10), Note::Window(100)]);
+    let call = |rest: &str| {
+        acp_update(&format!(
+            r#"{{"sessionUpdate":"tool_call_update","toolCallId":"c1"{rest}}}"#
+        ))
+    };
+    let edit = r#","title":"Edit a.rs","kind":"edit","locations":[{"path":"/tmp/a.rs"}]"#;
+    let started = p.line(&call(edit));
+    assert_eq!(started[0], Note::Touched("/tmp/a.rs".into()));
+    assert_eq!(started[1], Note::Step(format!("{STARTED}Edit a.rs")));
+    assert!(p.line(&call(r#","status":"in_progress""#)).is_empty(), "told once");
+    let ended = p.line(&call(r#","status":"completed""#));
+    assert_eq!(ended, [Note::Step("Edit a.rs".into())]);
 }
 
 #[test]
-fn acp_auth_retry_succeeds_once_and_does_not_loop_on_persistent_error() {
-    // 1. Lazy authenticate succeeds once and then session/new succeeds.
-    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
-    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"oauth-browser"},{"id":"api-key"}]}}"#);
-    let writes = p.take_writes();
-    assert!(writes.iter().any(|w| w.contains("session/new")), "{writes:?}");
-    let notes = p.line(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"auth required"}}"#);
-    assert!(notes.iter().all(|n| !matches!(n, Note::Fail(_))), "{notes:?}");
-    let writes = p.take_writes();
-    assert_eq!(writes.len(), 1);
-    assert!(writes[0].contains("\"authenticate\"") && writes[0].contains("\"api-key\""), "{writes:?}");
-    p.line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
-    let writes = p.take_writes();
-    assert!(writes.iter().any(|w| w.contains("session/new")), "{writes:?}");
-    p.line(r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1"}}"#);
-    let writes = p.take_writes();
-    assert!(writes.iter().any(|w| w.contains("session/prompt")), "{writes:?}");
+fn acp_signs_in_with_what_is_there_and_never_with_a_key() {
+    let init =
+        |ids: &str| format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"authMethods":[{ids}]}}}}"#);
+    let must = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"auth required"}}"#;
+    let done = r#"{"jsonrpc":"2.0","id":2,"result":{}}"#;
+    // a session is asked for first, then the one way that needs neither a key nor a browser, and that once
+    let mut p = acp(None, json!([]));
+    let ways = r#"{"id":"gemini-api-key"},{"id":"vertex-ai"},{"id":"oauth-personal"},{"id":"cached_token"},
+                  {"id":"setup","type":"terminal"}"#;
+    assert!(
+        acp_step(&mut p, &init(&ways.replace('\n', "")))
+            .1
+            .contains("session/new")
+    );
+    let (_, wrote) = acp_step(&mut p, must);
+    assert!(
+        wrote.contains("authenticate") && wrote.contains("cached_token"),
+        "{wrote}"
+    );
+    assert!(acp_step(&mut p, done).1.contains("session/new"));
+    let (notes, wrote) = acp_step(&mut p, must);
+    assert!(fails(&notes) && wrote.is_empty(), "no loop: {wrote}");
 
-    // 2. Persistent auth failure after trying all non-interactive methods must fail closed, never loop.
-    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
-    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"api-key"},{"id":"env-token"}]}}"#);
-    let _ = p.take_writes();
-    // First auth error tries api-key.
-    let notes = p.line(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"auth required"}}"#);
-    assert!(notes.iter().all(|n| !matches!(n, Note::Fail(_))));
-    assert!(p.take_writes()[0].contains("\"api-key\""));
-    p.line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
-    let _ = p.take_writes();
-    // Second auth error tries env-token.
-    let notes = p.line(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"still unauthorized"}}"#);
-    assert!(notes.iter().all(|n| !matches!(n, Note::Fail(_))));
-    assert!(p.take_writes()[0].contains("\"env-token\""));
-    p.line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
-    let _ = p.take_writes();
-    // Third auth error has no untried methods left -> must fail closed with zero further writes.
-    let notes = p.line(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"invalid key"}}"#);
-    assert!(notes.iter().any(|n| matches!(n, Note::Fail(_))), "{notes:?}");
-    assert!(p.take_writes().is_empty(), "must not retry authenticate in a loop");
+    let mut p = acp(None, json!([]));
+    p.line(&init(r#"{"id":"gemini-api-key"}"#));
+    p.take_writes();
+    let (notes, wrote) = acp_step(&mut p, must);
+    assert!(fails(&notes) && wrote.is_empty(), "a key is never chosen: {wrote}");
 }
 
 #[test]
-fn acp_unexpected_or_duplicate_auth_answer_fails_closed() {
-    // Unexpected AUTH_ID answer when no authenticate was requested.
-    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
-    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"api-key"}]}}"#);
-    let _ = p.take_writes();
-    let notes = p.line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
-    assert!(notes.iter().any(|n| matches!(n, Note::Fail(_))), "{notes:?}");
+fn an_acp_conversation_is_gone_on_with_only_where_the_agent_can() {
+    let can = |caps: &str| {
+        format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{caps}}}}}"#)
+    };
+    let mut p = acp(Some("s1"), json!([]));
+    let (_, wrote) = acp_step(&mut p, &can(r#"{"loadSession":true}"#));
+    assert!(wrote.contains("session/load") && wrote.contains("s1"), "{wrote}");
+    p.line(&acp_says("said before")); // what the agent tells again is not this turn's reply
+    p.line(r#"{"jsonrpc":"2.0","id":3,"result":{}}"#);
+    p.line(&acp_says("new"));
+    p.line(ACP_END);
+    assert_eq!((p.finish().is_ok(), p.reply()), (true, "new"));
 
-    // Duplicate AUTH_ID answer after a legitimate authenticate.
-    let mut p = Parser::new(Style::Acp).with_acp("/tmp".into(), "hi".into(), json!([]), None);
-    p.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"api-key"}]}}"#);
-    let _ = p.take_writes();
-    p.line(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"auth required"}}"#);
-    let _ = p.take_writes();
-    let ok = p.line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
-    assert!(ok.iter().all(|n| !matches!(n, Note::Fail(_))));
-    let dup = p.line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
-    assert!(dup.iter().any(|n| matches!(n, Note::Fail(_))), "{dup:?}");
+    let mut p = acp(Some("s1"), json!([]));
+    let (notes, wrote) = acp_step(&mut p, &can("{}"));
+    assert!(wrote.contains("session/new") && !wrote.contains("s1"), "{wrote}");
+    assert!(
+        matches!(&notes[..], [Note::Log(why)] if why.contains("cannot go on")),
+        "{notes:?}"
+    );
+
+    // a server that is an address goes only to an agent that takes one
+    let servers = json!([{"name": "a", "command": "x"}, {"name": "b", "type": "http", "url": "https://h"}]);
+    let (notes, wrote) = acp_step(&mut acp(None, servers.clone()), &can("{}"));
+    assert!(wrote.contains(r#""name":"a""#) && !wrote.contains("https://h") && notes.len() == 1);
+    let (_, wrote) = acp_step(&mut acp(None, servers), &can(r#"{"mcpCapabilities":{"http":true}}"#));
+    assert!(wrote.contains("https://h"), "{wrote}");
+}
+
+#[test]
+fn a_turn_that_bills_a_key_fails_on_the_plan() {
+    let init =
+        |source: &str| format!(r#"{{"type":"system","subtype":"init","session_id":"s","apiKeySource":"{source}"}}"#);
+    for (key, source, ok) in [
+        (true, "ANTHROPIC_API_KEY", true),
+        (true, "none", false),
+        (true, "", false),
+        (true, "apiKeyHelper", false),
+        (false, "none", true),
+        (false, "ANTHROPIC_API_KEY", false),
+    ] {
+        let mut p = Parser::new(Style::Claude).billing_key(key);
+        assert_eq!(fails(&p.line(&init(source))), !ok, "{key} {source}");
+    }
+    let login = |kind: &str| format!(r#"{{"id":4,"result":{{"type":"{kind}"}}}}"#);
+    let codex = |key, line: &str| fails(&Parser::new(Style::Codex).billing_key(key).line(line));
+    assert!(!codex(true, &login("apiKey")));
+    assert!(codex(true, &login("chatgpt")) && codex(false, &login("apiKey")));
+    assert!(codex(true, r#"{"id":4,"error":{"code":-1,"message":"no"}}"#));
 }

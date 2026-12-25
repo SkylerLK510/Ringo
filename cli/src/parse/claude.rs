@@ -72,20 +72,15 @@ impl Parser {
         match (s(e, "type"), s(e, "subtype")) {
             ("system", "init") => {
                 let source = s(e, "apiKeySource");
-                match self.expects_api_key() {
-                    Some(true) => {
-                        if source.is_empty() || source == "none" {
-                            return self.fail(
-                                "claude is using the subscription login, not the API key this turn should bill".into(),
-                            );
-                        }
+                match (self.bills_key, source) {
+                    (false, "" | "none") | (true, "ANTHROPIC_API_KEY") => {}
+                    (false, _) => {
+                        return self.fail(format!(
+                            "claude is using an API key ({source}), not the subscription login"
+                        ));
                     }
-                    _ => {
-                        if !source.is_empty() && source != "none" {
-                            return self.fail(format!(
-                                "claude is using an API key ({source}), not the subscription login"
-                            ));
-                        }
+                    (true, _) => {
+                        return self.fail("claude is not using the API key that /billing chose".into());
                     }
                 }
                 notes.push(Note::Session(s(e, "session_id").to_string()));
@@ -242,7 +237,7 @@ impl Parser {
                             if parent.is_none() {
                                 if !self.claude.opening_observed {
                                     self.claude.opening_observed = true;
-                                    notes.push(Note::ClaudeOpeningCache {
+                                    notes.push(Note::OpeningCache {
                                         read: usage.get("cache_read_input_tokens").and_then(Value::as_u64),
                                         write: usage.get("cache_creation_input_tokens").and_then(Value::as_u64),
                                     });

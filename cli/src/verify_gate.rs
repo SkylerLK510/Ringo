@@ -895,7 +895,6 @@ impl VerificationGate {
             args.push("--no-review".into());
         }
         let mut env = Vec::new();
-        env.push(("RINGO_FOLLOW_BILLING".to_string(), "1".to_string()));
         if let Some(model) = &req.author_model {
             env.push(("RINGO_AUTHOR_MODEL".to_string(), model.clone()));
         }

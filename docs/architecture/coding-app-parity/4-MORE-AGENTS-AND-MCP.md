@@ -3,12 +3,13 @@
 Before: [plan, build and fork](3-PLAN-BUILD-AND-FORK.md) · [Back to the plan](../CODING-APP-PARITY-PLAN.md) ·
 Next: [secrets and schedules](5-SECRETS-AND-SCHEDULES.md)
 
-**Status:** built on this branch. **Needs:** 3.1 (an answer names its question), included here. 4.4 and 4.5 need nothing first.
+**Status:** 4.1, 4.3 and 4.4 are built, except the parts under [Not built yet](#not-built-yet). **Needs:** 3.1 (an answer
+names its question).
 
 **Goal:** a new agent joins with an entry in `agents.json` and no new parser, an MCP server is set up once for all, and
 someone with only an API key can use Ringo.
 
-## What is there today
+## What was there before
 
 | Thing | Where |
 | --- | --- |
@@ -72,7 +73,8 @@ machine this was written on, so whether each speaks ACP well enough is **not kno
 
 - Kept in Ringo's state (`mcp.json`), written with `state_file::lock` and `replace`.
 - A project can suggest servers in `.mcp.json`. **One from a project is off until the owner says yes** to that command, and
-  is asked about again when it changes. A cloned project must not start a program.
+  is asked about again when it changes. A cloned project must not start a program. The yes repeats a code that stands for
+  the command, its arguments and its variables, and counts in that project alone.
 - Given to Claude with `--mcp-config`, to Codex with `-c mcp_servers.NAME...`, and to ACP agents in `mcpServers`.
 - **No secret in the file or in arguments.** Arguments can be read by other programs on the machine. The entry names a
   variable (`"env": ["LINEAR_TOKEN"]`). A value that looks like a secret (`looks_secret`) is refused, with how to do it.
@@ -94,7 +96,7 @@ any change.
 says each turn then costs money. `/billing claude plan` goes back. The choice is kept for the owner, not for a project, so
 a cloned project cannot turn it on.
 
-**What is there today.** `withheld` and `agent_env` in `cli/src/lib.rs` remove every key. `sign_in` turns away any login
+**What was there before.** `withheld` and `agent_env` in `cli/src/lib.rs` remove every key. `sign_in` turns away any login
 but claude.ai and ChatGPT. The parser fails a Claude turn whose `apiKeySource` is not `none` (`cli/src/parse/claude.rs`).
 
 **How each agent takes a key.** Tried here with a false key, an empty settings folder and no model call:
@@ -111,7 +113,7 @@ but claude.ai and ChatGPT. The parser fails a Claude turn whose `apiKeySource` i
   is built, a password manager's reference can take its place. A key typed into the message box is refused.
 - An agent signed in to Anthropic Console in its own way counts as `api` too, and needs no variable.
 - `agent_env` still removes everything and then adds back the one variable. The other vendor's key, the endpoint
-  overrides and the cloud switches stay out.
+  overrides and the cloud switches stay out. For Codex nothing is added back: the key goes over its input.
 - **Check it both ways.** A turn that should use the plan and reports a key fails, as now. A turn that should use the key
   and reports something else fails too. `account/read` tells this for Codex.
 - **Never a fallback.** A plan that is used up does not move to the key. `@auto`, helpers and peers do not pick an agent
@@ -123,7 +125,7 @@ but claude.ai and ChatGPT. The parser fails a Claude turn whose `apiKeySource` i
 - **The agent's own commands could read the key.** Start Claude with `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, which its
   [docs](https://code.claude.com/docs/en/env-vars) say takes credentials away from commands, hooks and local MCP servers.
   Prove it with a command that prints its environment. Codex never has the key in its environment.
-- Warm processes and saved conversations: changing `/billing` ends that agent's warm process.
+- A turn that bills a key has a process of its own, so what Claude says it cost is that turn's alone.
 
 Change with it: "never API keys" in the [user guide](../../guides/USER-GUIDE.md) and the
 [shell reference](../../reference/SHELL.md), and `/doctor`, which reports "subscription-only".
@@ -147,6 +149,18 @@ languages change together, and the parity gates pass.
 - The same server list gives the right arguments for all three kinds of agent, and a turn that names no server is
   started exactly as before.
 - No secret's value is in `ps`, the state folder, the log or `events.jsonl`.
+
+## Not built yet
+
+- 4.2: no ACP agent works in the owner's folder. `agy acp` 1.5.27 was started and asked for a session here, with no
+  prompt sent, so no ACP agent has taken a real turn yet.
+- 4.5: `ringo check` and reviews stay on the plan. A first version was taken out again: it did not count toward the day's
+  limit, and it wrote `api` on Codex reviews that had stayed on the plan.
+- A login of Anthropic Console does not count as `api`: Ringo turns it away as before.
+- A server or a key cannot come from a password manager's reference (5.2). Both name a variable.
+- No turn was billed to a real key. How Claude and Codex take one was tried with false keys, and the rest with stand-ins.
+- An agent whose Codex turn cannot ask uses only the tools that a server calls read-only (seen with codex-cli 0.179.0 and
+  a stand-in for the model).
 
 ## What I will check
 

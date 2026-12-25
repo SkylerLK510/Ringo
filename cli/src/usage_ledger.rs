@@ -316,9 +316,13 @@ pub fn used_windows(reader: &dyn UsageReader, secs: &[u64]) -> (Vec<BTreeMap<Str
         let n = |k: &str| r[k].as_u64().unwrap_or(0);
         for (window, &limit) in by.iter_mut().zip(secs) {
             if age <= limit {
-                let t: &mut Tokens = window
-                    .entry(r["agent"].as_str().unwrap_or("?").to_string())
-                    .or_default();
+                let agent = r["agent"].as_str().unwrap_or("?");
+                // what an API key was billed stays apart from the plan's
+                let name = match r["billing"].as_str() {
+                    Some("api") => format!("{agent} API"),
+                    _ => agent.to_string(),
+                };
+                let t: &mut Tokens = window.entry(name).or_default();
                 t.add(Tokens {
                     input: n("input"),
                     cache_read: n("cache_read"),

@@ -79,7 +79,7 @@ fn connect(agent: Agent, t: &Theme) -> bool {
 
 /// A command line split into words the way a shell splits a simple one: quotes ('…' or "…") group words, a backslash
 /// outside single quotes keeps the next character as it is. No variables, globs or pipes: Ringo runs no shell.
-fn words(line: &str) -> Result<Vec<String>, String> {
+pub(crate) fn words(line: &str) -> Result<Vec<String>, String> {
     let (mut out, mut word, mut quote, mut started) = (Vec::new(), String::new(), None, false);
     let mut chars = line.chars();
     while let Some(c) = chars.next() {

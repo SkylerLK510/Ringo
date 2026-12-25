@@ -9,7 +9,8 @@ allows and what it was measured to cost, is [docs/reference/SHELL.md](../referen
    `/undo` works, the project's own instructions load, and the agent does not have to search for what you mean.
 2. Type `ringo`.
 3. The first time, Ringo looks for the AI coding agents on your computer (Claude Code, Codex, Antigravity) and helps
-   you sign in to them. It uses your own subscription logins by default. `/billing` can bill an API key for Claude or Codex when you choose that; it is never a fallback.
+   you sign in to them. It uses your own subscription logins, and an API key only
+   for an agent you [choose one for](../reference/SHELL.md#an-api-key-in-place-of-a-plan).
 4. Ringo fills the window. The conversation is at the top, you type in the box at the bottom, and the line under the
    box shows the folder, the mode, which agent you are talking to, and how many tokens you have used.
 
@@ -53,9 +54,13 @@ add a dark mode switch to the settings page
   from the provider's cache at a fraction of the price. When it grows long (`/compaction` chooses when; by default
   Ringo decides from what it costs), the next turn starts fresh from Ringo's own record of it instead: your messages word for word, each
   reply, the steps taken, the files changed and the change itself. No extra call writes it, and the turn's log says
-  when it happens. Within one turn, the agents' own compaction is held off, since Ringo's record replaces it,
-  unless `/compaction` names a window, which they then compact within. Your explicit native overrides (Claude's
+  when it happens. Within one turn, the agents' own compaction is held back until the turn nears the
+  model's limit, unless `/compaction` names a window, which they then compact within. Your explicit native overrides (Claude's
   `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `DISABLE_AUTO_COMPACT`, Codex's `model_auto_compact_token_limit`) take precedence. `/compact` compacts any agent with zero model calls (starting a fresh thread from Ringo's ground-truth handoff; `/compact llm` runs Claude's native summary), `/handoff @AGENT` hands the conversation over to another agent with Ringo's record of it (bounded, with the whole record linked) at zero model cost, `/context` shows live fill, cache warmth, adaptive next-turn status, and session savings, and `/trace` (alias `/coverage`) shows thread lineage, compaction/handoff splits, and recorded turns across restarts, including which ran on the active native thread, how many peer turns are pending in this shell, and how many reasoning stretches each recent turn recorded.
+- Point at a file with `@`: `@src/app.rs` tells the agent which file you mean, `@src/app.rs:40-80` sends those lines,
+  `@src/` names what is in the folder, and `@diff` sends the uncommitted changes. Quote a name with spaces
+  (`@"my file.rs"`). The menu lists files after the agents. An agent's name always wins, so write `@./codex` for a file
+  called `codex`. A line under your message says what was added.
 - `/use [NAME] [TASK]` (also `/skills` or `/workflows`) auto-discovers your existing Claude Code skills (`.claude/skills`), commands (`.claude/commands`), agents (`.claude/agents`), and Codex skills (`.codex/skills`)—both project-local and user-home—and lets you run any of them on any connected subscription (e.g. `/use @codex my-claude-skill fix auth`).
 - To give every Claude turn your own rules (how you push, what never to do), write them in `rules.md` in Ringo's
   state folder (`~/.local/share/ringo/rules.md`). Keep it short: every line is read on every call.
@@ -69,8 +74,8 @@ Send screenshots to `@claude` or `@codex`:
 2. Look for an `[image:…]` marker in your draft.
 3. Add your question and press Enter.
 
-On macOS, you can copy a screenshot and press Ctrl-V, or use `/attach clipboard`. Typing `/attach` with no path also
-uses the clipboard.
+You can copy a screenshot and press Ctrl-V, or use `/attach clipboard`. Typing `/attach` with no path also
+uses the clipboard. On Linux that needs `wl-paste` or `xclip`; on Windows and WSL, PowerShell.
 
 Attaching alone starts no agent call. Delete the complete marker to remove an image. You can attach a screenshot
 while an agent is working too.
@@ -113,7 +118,7 @@ agent's settings.
 |---|---|
 | `ask` | read, and change files in this folder |
 | `auto` | act on their own; only what their safety review flags waits |
-| `read` | look only: no changes, no commands |
+| `read` | look only: no changes, no commands (with `RINGO_NATIVE_TOOLS=1` or `strict`, commands that can write nothing here and have no network) |
 | `full` | run any command on your machine, except those an always-ask rule names |
 
 Shift-Tab cycles the first three, `/mode ask|auto|read|full` sets one, and `/auto` turns auto on (never off: `/mode ask` does). A new mode
@@ -121,17 +126,17 @@ applies to the turns started after it and is remembered for next time. Codex can
 changes files in this folder but has no network. Grok runs only as `@grok!` in `auto` mode. Its tools run
 with automatic approval inside the job's worktree.
 
-`full` is never remembered and has to be typed. It works when Ringo was started with `RINGO_NATIVE_TOOLS=strict`, where
-agents have only Ringo's own tool to work with: Ringo passes each command, keeps a record of it, and Shift-Tab ends it
-at once, also for a turn already running. See [Full access](../reference/NATIVE-TOOLS.md#full-access) for what it does
+`full` is never remembered and has to be typed. It works when Ringo was started with `RINGO_NATIVE_TOOLS=1`, where
+agents have Ringo's own tool beside theirs. The access is that tool's: Ringo passes each command, keeps a record of it, and
+Shift-Tab ends it at once, also for a turn already running. See [Full access](../reference/NATIVE-TOOLS.md#full-access) for what it does
 not protect from.
 
-Started that way, Codex can ask you too. In the other modes the commands of both agents run in a sandbox of Ringo's on
+Started that way, Codex can ask you too, in `ask` and `full` mode. In the other modes the commands that go through Ringo's tool run in a sandbox of Ringo's on
 macOS and Linux, which hides your private files from them ([what is
 private](../reference/NATIVE-TOOLS.md#what-is-private)); on Windows each command waits for you. Agents can leave a command
 running and type into it (`/show claude@3` shows its output, `/kill claude@3` stops it), and give parts of their work to
 helpers, which you see as jobs. `/undo` also takes back [what a turn changed outside the
-project](../reference/NATIVE-TOOLS.md#undo-outside-the-project). [Strict mode](../reference/NATIVE-TOOLS.md#strict-mode)
+project](../reference/NATIVE-TOOLS.md#undo-outside-the-project). [Native tools](../reference/NATIVE-TOOLS.md#beside-an-agents-own-tools)
 has the details.
 
 ## Choose how hard agents think
@@ -315,10 +320,20 @@ Using two agents at once also uses both plans at once: `/usage` shows how much e
 
 - `@claude! TASK` gives the task to Claude in its own copy of the folder, so your files are not touched.
 - `@claude @codex TASK` gives the same task to both, each in its own copy, and `@all TASK` to every agent you set up.
-- When a copy is done, its line says `change ready`. `/diff 2` shows what it changed and `/apply 2` puts that change
-  into your folder. `/drop 2` throws the copy away.
+- When a copy is done, its line says `change ready`. `/diff 2` lists its files with lines added and removed (renames appear as two rows naming each other), `/diff 2 PATH` shows one file's numbered hunks, and `/diff 2 --all` prints the whole patch.
+- `/apply 2` applies all that is left, `/apply 2 PATH...` applies those files, and `/apply 2 PATH:1,3` applies those hunks of one modified text file (new, deleted, renamed, binary, and mode-changed files go whole; if the copy changed since `/diff 2 PATH`, Ringo refuses and shows it again; guardrails check only what is being applied; a patch that does not fit leaves your folder, index, and job untouched).
+- `/note 2 PATH:LINE TEXT` saves a comment on a line beside the job, `/note 2` lists comments, and `/note 2 send` sends them back in one turn in the same copy and conversation.
+- `/commit 2 [NAME]` shows the message and branch (`ringo/NAME`), asks, then commits job 2's change starting from the commit HEAD was on when the job began without touching your index, files, branch, or stash, without uncommitted work from then (refusing conflicts), using your git name, email, and signing setting with no trailer and no commit hooks run.
+- `/push 2` shows the remote, full branch ref, and commits, asks, then pushes without force and never to the default branch (no push hooks run).
+- `/pr 2` shows title, text, and base, asks, then opens a pull request via `gh` (or shows state, reviews, and checks afterwards). `/pr 2 logs` shows the tail of failed step logs, `/pr 2 fix` sends failed logs and open review comments (marked untrusted, with no `{#N}` or `@file` expansion) back to the agent in the same copy, `/pr 2 rerun` asks then reruns failed jobs, and `/pr 2 watch` checks every 30s slowing to 5m (stopping when checks end, the PR closes, 2 hours pass, or you quit). Merging stays on GitHub.
+- `/drop 2` refuses when changes were not applied; `/drop 2 --force` removes it anyway. An unchanged copy goes at once.
+- Copies that were not applied survive `/restart` and `ringo --resume` (shown with `(was #N)`), are not counted in `/usage` again, and `/quit` names any waiting copies without blocking.
 - When two copies change the same file, their lines say so before you apply either.
 - To hand one job's answer and change to another agent, write `{#1}` in the message: `@codex check this: {#1}`.
+- To point at a file, write `@src/lib.rs`. The agent is told the path and how many lines it has, not the file's text.
+  `@src/lib.rs:40-80` also sends those lines. `@src/` lists the names in that folder. `@diff` sends the uncommitted
+  changes. An agent's name wins over a file of the same name; `@./codex` is the file. The line under your message
+  says what was added.
 
 Copies need a git project.
 
@@ -392,6 +407,34 @@ Every turn and pipeline is a numbered job.
 | `/kill N` | stop job N and everything it started |
 | `/copy` | copy the last answer |
 | `/export [PATH]` | export this conversation, token usage, and changed files to a Markdown file |
+| `/name TEXT` | give this conversation a name |
+| `/find WORDS` | search the saved conversations of every project (`ringo --resume WORDS` does it from the terminal) |
+| `/alerts off\|bell\|notify` | a bell or a desktop notification when a turn ends or an agent waits for you, while you are in another window |
+
+## Secrets and schedules
+
+With `RINGO_NATIVE_TOOLS` on, an agent can ask for a password or token for one command. You type it into a hidden box, or
+name it as `op://vault/item/field` or `keychain:SERVICE/ACCOUNT`; Ringo runs the command and hides the value from its
+output. [What that covers and what it does not](../reference/NATIVE-TOOLS.md#a-command-with-a-secret).
+
+| Command | What it does |
+| --- | --- |
+| `/schedule` | this folder's schedules, with their runs, skips and tokens |
+| `/schedule in 30m [@agent] TEXT`, `/schedule at 09:00 [@agent] TEXT` | once |
+| `/schedule every 1h [@agent] [--runs N] [--days N] TEXT` | again and again: 10 runs or 7 days unless you say otherwise |
+| `/schedule every weekday 09:00 [@agent] [--runs N] [--days N] TEXT` | the same, Monday to Friday |
+| `/schedule drop N` | takes one away |
+| `/schedule closed on\|off` | also with Ringo closed (macOS and Linux), once you agreed to the timer entry it shows |
+| `/schedule check` | starts that timer once, without a model call; a minute later `/schedule` says what works |
+
+- A schedule runs in the mode it was made in, or the shell's present one if that allows less, and never in `full`. Each
+  time is one turn: no retry, review or handoff follows it.
+- A time missed by up to 12 hours, asleep or switched off, is run once, marked late. A run that was cut short is not run
+  again.
+- While a plan is used up, runs are skipped. After 3 failures in a row a schedule stops.
+- With Ringo closed, an agent that may edit works in a copy, which the next shell in that folder offers for `/diff` and
+  `/apply`. Questions get a no. `/connect`'s web and connector settings hold.
+- Before you remove Ringo, run `ringo schedule closed off`.
 
 ## Keys
 
@@ -401,7 +444,7 @@ Every turn and pipeline is a numbered job.
 | Shift-Enter, Ctrl-J | new line (so does `\` then Enter) |
 | Esc | close the completion menu first; otherwise clear the input (Up restores it); with it empty, stop the turn |
 | Up, Down | move between lines, then through earlier messages; Down past the newest restores your unfinished line and cursor |
-| `/` or `@` | a menu of commands or agents: Up and Down choose, PgUp/PgDn page, Tab or Enter completes; the input shows your position in the list. When scrolled up, page keys keep scrolling the conversation |
+| `/` or `@` | a menu of commands, agents, or files: Up and Down choose, PgUp/PgDn page, Tab or Enter completes; the input shows your position in the list. When scrolled up, page keys keep scrolling the conversation |
 | PgUp, PgDn | scroll the conversation (the mouse wheel does too); what you are reading then stays where it is while agents write, and the box counts the rows below |
 | Home, End | with nothing typed, the conversation's start and end |
 | drag | in the conversation, select and copy text; in the input, select text to edit or copy |
@@ -421,8 +464,14 @@ file and Ringo prints where.
 
 To go on with a conversation later, after you quit, a crash or a closed terminal, run `ringo --resume` (or `ringo -r`)
 in the same folder. It lists that folder's conversations, newest first, by your latest message; Enter takes the
-newest. Each agent goes on with its own conversation as if Ringo had only restarted. Ringo keeps the conversation
-after every turn, so a crash loses at most the turn it cut short.
+newest. `ringo --resume WORDS` and `/find WORDS` search every project's saved conversations. `/name TEXT` names the
+present one. A conversation from another folder is named with that folder; Ringo does not change folder. Each agent
+goes on with its own conversation as if Ringo had only restarted. Ringo keeps the conversation after every turn, so a
+crash loses at most the turn it cut short.
+
+When a turn ends or an agent waits for a yes, Ringo rings the bell if you are not looking at the terminal.
+`/alerts off|bell|notify` chooses; the default is the bell. The alert never includes the task, a reply, a command
+or a file name.
 
 ## Settings
 
@@ -432,8 +481,8 @@ after every turn, so a crash loses at most the turn it cut short.
 | `/connect [NAME\|web yes\|no]` | manage connected services (GitHub, Git, ClickUp...) and web access yes/no |
 | `/check auto on\|review\|off` | run `ringo check` after each turn that edits files, for this project (off by default). `on` runs the project's checks only (0 model calls); `review` also has a model from another vendor review a passing change (paid, at most $0.50 and 300 s a review). A failed check or review defects go back to the agent, at most twice a turn; anything Ringo can't decide is reported to you, not the agent |
 | `/check last` | inspect the last verification gate verdict, its receipt, and the review summary |
-| `/mcp` | one MCP list for every agent; a project server stays off until you say yes |
-| `/billing` | what each agent bills; `/billing claude api DOLLARS` after a yes that says each turn then costs money |
+| `/mcp`, `/mcp add NAME COMMAND` | MCP servers for every agent, on one list. A turn gets one when your line names it. One that a project suggests starts only after you say yes to its command |
+| `/billing` | what each agent bills: your plan, or an API key with a limit for each day, when you choose that |
 | `/doctor` | check connected subscriptions, billing hygiene, unknown vendor event canary, and Python/git readiness |
 | `/status` | alias for `/doctor` |
 | `/env [COMMAND]` | manage workspace targets and select prompt context. Agent processes run in the local project or job worktree |

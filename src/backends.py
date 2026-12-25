@@ -662,52 +662,35 @@ def _peek(f):
         return own.read(RAW_PEEK)
 
 
-def _billing_api(agent):
-    """Whether the owner chose an API key for this agent. Missing or unreadable billing stays on the plan."""
-    root = os.environ.get('RINGO_RELEASE_HOME') or os.path.join(os.path.expanduser('~'), '.local/share/ringo')
-    try:
-        data = json.loads(Path(root, 'billing.json').read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return False
-    return (data.get('agents') or {}).get(agent, {}).get('mode') == 'api'
-
-
-def child_env(subscription_auth=False, agent=None):
+def child_env(subscription_auth=False, uncached=False):
     """The environment a backend command gets: the caller's without the TypeSafe key; with subscription_auth also
-    without every *API_KEY variable and the endpoint and token overrides, so the CLI's own login is used.
-    RINGO_FOLLOW_BILLING lets /check and reviews keep the one key the owner chose for that agent."""
+    without every *API_KEY variable and the endpoint and token overrides, so the CLI's own login is used. uncached:
+    Claude Code does not write the prompt to its cache, unless the caller's environment already says either way."""
     env = {k: v for k, v in os.environ.items() if k != 'TYPESAFE_API_KEY'}
     env.update(RINGO_CHILD='1', RINGO_PIPELINE_CHILD='1')
+    if uncached:
+        env.setdefault('DISABLE_PROMPT_CACHING', '1')
     if subscription_auth:
         env = {k: v for k, v in env.items() if not k.endswith('API_KEY') and k not in {
             'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'OPENAI_ACCESS_TOKEN', 'ANTHROPIC_AUTH_TOKEN',
             'OPENAI_IDENTITY_TOKEN_FILE', 'OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID',
             # Claude's endpoint override and its cloud-provider switches would also move a call off the login
             'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX'}}
-        if os.environ.get('RINGO_FOLLOW_BILLING') == '1' and agent == 'claude' and _billing_api('claude'):
-            key = os.environ.get('ANTHROPIC_API_KEY')
-            if key:
-                env['ANTHROPIC_API_KEY'] = key
-                env['CLAUDE_CODE_SUBPROCESS_ENV_SCRUB'] = '1'
     return env
 
 
-def run_isolated(argv, prompt, timeout_s, *, subscription_auth=False, codex_home=False, lean=False, watch=None):
+def run_isolated(argv, prompt, timeout_s, *, subscription_auth=False, codex_home=False, lean=False, uncached=False, watch=None):
     """stdout of one run. The working folder is empty, so no project instructions or files
     load from it; it is not a file-system boundary. The command gets the caller's
     environment without the TypeSafe key, in a process tree of its own (see spawn), so a timeout kills
     it and everything it started, not only the direct child. codex_home: the command is a Codex CLI, so it
     gets a private CODEX_HOME and HOME (see _codex_home); a refreshed login is written back even
     when the call fails or times out. lean (with codex_home): the call is a single tool-free Codex turn, so
-    Codex's agent prompt and tool modes are replaced (see _lean_codex). watch: timeout_s becomes a soft limit
+    Codex's agent prompt and tool modes are replaced (see _lean_codex). uncached: see child_env. watch: timeout_s becomes a soft limit
     (see _wait); the call is never killed at it. A failure (JudgeError), a stop (Stopped) or a timeout
     (TimeoutExpired, .limit True) carries the stdout written so far as .stdout."""
     # ceiling: stdout is read whole; a command that floods it fills disk and memory
-    agent = None
-    if argv:
-        name = Path(argv[0]).name.lower()
-        agent = 'claude' if 'claude' in name else 'codex' if 'codex' in name else None
-    env = child_env(subscription_auth, agent)
+    env = child_env(subscription_auth, uncached)
     # Output goes to files, not pipes, so the wait ends when the command exits, even if something it
     # started still holds stdout open; whatever it started is then killed with its session.
     # stdin is a file too, so a long wait is plain slices of proc.wait() with nothing left to write.

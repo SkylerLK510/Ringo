@@ -1750,6 +1750,7 @@ fn rust_watch(case: &Value, sink: &Arc<Mutex<String>>) -> String {
         subscription_auth: None,
         lean: None,
         tools: None,
+        uncached: false,
     };
     let (label, attempt) = (case["label"].as_str().unwrap(), case["attempt"].as_i64().unwrap());
     let watch = Watch::new(
@@ -1890,6 +1891,7 @@ fn leash_and_watch_serve_the_call_watch_interface() {
         subscription_auth: None,
         lean: None,
         tools: None,
+        uncached: false,
     };
     let watch = Watch::new(&run, "review", 1, &backend, Num::Int(1), Num::Int(900), "review", None);
     let w: &dyn CallWatch = &watch;
@@ -1939,6 +1941,7 @@ fn rust_pure(fn_name: &str, a: &Value, roots: &[PathBuf]) -> Value {
                 subscription_auth: None,
                 lean: None,
                 tools: None,
+                uncached: false,
             };
             h::checker_pass(&a[0], a[1].as_bool().unwrap().then_some(&b)).map(|_| Value::Null)
         }
@@ -2617,6 +2620,7 @@ fn backend_of(v: &Value) -> Backend {
         subscription_auth: v.get("subscription_auth").and_then(Value::as_bool),
         lean: v.get("lean").and_then(Value::as_bool),
         tools: strs("tools"),
+        uncached: v.get("uncached").and_then(Value::as_bool).unwrap_or(false),
     }
 }
 

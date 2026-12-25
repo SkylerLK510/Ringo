@@ -257,9 +257,7 @@ def run_review(repo, base, head, reviewer, folder, timeout, max_cost, context_mo
         argv += ['--timeout', str(timeout)]
     if max_cost is not None:
         argv += ['--max-cost', str(max_cost), '--unpriced-call-usd', '0']
-    env = os.environ.copy()
-    env['RINGO_FOLLOW_BILLING'] = '1'
-    proc = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env)
+    proc = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     (folder / 'review.stderr').write_text(proc.stderr, encoding='utf-8')
     try:
         state = json.loads((trace / 'state.json').read_text(encoding='utf-8'))
@@ -268,17 +266,7 @@ def run_review(repo, base, head, reviewer, folder, timeout, max_cost, context_mo
     usage = {'calls': state.get('calls'), 'cost_usd': state.get('cost_usd'),
              'unpriced_calls': state.get('unpriced_calls'),
              'tokens': {k: state.get(k) for k in ('input', 'cache_read', 'cache_write', 'output')}}
-    billed = 'plan'
-    try:
-        root = os.environ.get('RINGO_RELEASE_HOME') or os.path.join(os.path.expanduser('~'), '.local/share/ringo')
-        data = json.loads((Path(root) / 'billing.json').read_text(encoding='utf-8'))
-        vendor = vendor_of(reviewer) if reviewer else ''
-        agent = 'claude' if vendor == 'claude' else 'codex' if vendor == 'codex' else ''
-        if agent and (data.get('agents') or {}).get(agent, {}).get('mode') == 'api':
-            billed = 'api'
-    except (OSError, ValueError, NameError):
-        billed = 'plan'
-    review = {'reviewer': reviewer, 'billed': billed, 'exit_code': proc.returncode, 'status': state.get('status') or 'failed',
+    review = {'reviewer': reviewer, 'exit_code': proc.returncode, 'status': state.get('status') or 'failed',
               'trace': str(trace), 'usage': usage, 'context_mode': mode,
               'context_telemetry': {'mode': mode, 'reason': reason}}
     if proc.returncode or not out.is_file():

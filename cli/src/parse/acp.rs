@@ -2,33 +2,37 @@
 
 use super::{FAILED, NULL, Note, Parser, Permission, STARTED, s, short};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 /// Protocol version Ringo speaks. An agent that answers with another is stopped.
-pub const PROTOCOL_VERSION: u64 = 1;
+const PROTOCOL_VERSION: u64 = 1;
 
-const INIT_ID: u64 = 1;
-const AUTH_ID: u64 = 2;
-const SESSION_ID: u64 = 3;
-const PROMPT_ID: u64 = 4;
+/// What the agent is asked for, one at a time. The number is the request's id.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Step {
+    #[default]
+    Init = 1,
+    Auth = 2,
+    Session = 3,
+    Prompt = 4,
+    Over = 5,
+}
 
 #[derive(Default)]
 pub(super) struct AcpState {
-    pub(super) cwd: String,
-    pub(super) prompt: String,
-    pub(super) mcp_servers: Value,
-    pub(super) resume: Option<String>,
-    pub(super) init: bool,
-    pub(super) authed: bool,
-    pub(super) auth_in_flight: bool,
-    pub(super) tried_auth: Vec<String>,
-    pub(super) session: String,
-    pub(super) prompt_sent: bool,
-    pub(super) prompt_acked: bool,
-    pub(super) load_session: bool,
-    pub(super) can_resume: bool,
-    pub(super) auth_methods: Vec<String>,
-    pub(super) open_asks: Vec<Value>,
-    pub(super) cancelled: bool,
+    cwd: String,
+    prompt: String,
+    mcp_servers: Vec<Value>,
+    resume: Option<String>,
+    /// The request whose answer comes next.
+    step: Step,
+    /// The method that goes on with `resume`, when the agent has one.
+    goes_on: Option<&'static str>,
+    /// Ways to sign in that were not tried yet.
+    sign_ins: Vec<String>,
+    session: String,
+    /// Each tool call's title and kind: an update names only what is new.
+    calls: HashMap<String, (String, String)>,
 }
 
 impl AcpState {
@@ -36,425 +40,303 @@ impl AcpState {
         Self {
             cwd,
             prompt,
-            mcp_servers,
+            mcp_servers: mcp_servers.as_array().cloned().unwrap_or_default(),
             resume,
             ..Self::default()
         }
     }
 }
 
-fn rpc_id(id: &Value) -> String {
-    id.to_string()
+fn request(step: Step, method: &str, params: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": step as u64, "method": method, "params": params}).to_string()
 }
 
-fn method_not_found(id: &Value) -> String {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "method not found"}}).to_string()
+/// The ways to sign in that a turn may use: with what the agent's own login left behind. Not with a key, which would
+/// bill it, nor in a browser or a terminal, which a turn has not.
+fn sign_ins(answer: &Value) -> Vec<String> {
+    const NOT: &[&str] = &[
+        "key", "api", "env", "vertex", "bedrock", "gateway", "oauth", "login", "browser", "terminal",
+    ];
+    let methods = answer.pointer("/result/authMethods").and_then(Value::as_array);
+    methods
+        .into_iter()
+        .flatten()
+        .filter(|m| matches!(s(m, "type"), "" | "agent"))
+        .map(|m| s(m, "id"))
+        .filter(|id| !id.is_empty() && !NOT.iter().any(|n| id.to_ascii_lowercase().contains(n)))
+        .map(str::to_string)
+        .collect()
 }
 
-fn option_of<'a>(options: &'a [Value], kind: &str) -> Option<&'a str> {
-    options.iter().find_map(|o| {
-        (s(o, "kind") == kind)
-            .then(|| o.get("optionId").and_then(Value::as_str))
-            .flatten()
-    })
+/// The first line written to an ACP agent.
+pub fn initialize_line() -> String {
+    // no file and no terminal service is offered: the agent works with its own tools, in its copy
+    let params = json!({"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": {},
+                        "clientInfo": {"name": "ringo", "title": "Ringo", "version": env!("CARGO_PKG_VERSION")}});
+    request(Step::Init, "initialize", params)
 }
 
-/// The permission request as the owner sees it. `allow_always` is never chosen.
-pub(super) fn permission_of(id: &Value, params: &Value) -> Permission {
-    let tool_call = params.get("toolCall").unwrap_or(&NULL);
-    let title = s(tool_call, "title");
-    let kind = s(tool_call, "kind");
-    let name = s(tool_call, "name");
-    let what = if !title.is_empty() {
-        title.to_string()
-    } else if !name.is_empty() {
-        name.to_string()
-    } else {
-        "an action".into()
-    };
-    let options = params
-        .get("options")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    Permission {
-        id: rpc_id(id),
-        tool: if name.is_empty() {
-            kind.to_string()
-        } else {
-            name.to_string()
-        },
-        input: json!({
-            "allowOnce": option_of(&options, "allow_once"),
-            "rejectOnce": option_of(&options, "reject_once"),
-            "toolCall": tool_call,
-        }),
-        what,
-        rule: String::new(),
-        wants: Box::default(),
-    }
-}
-
+/// The owner's answer to a permission request. An `allow_always` is never chosen: Ringo keeps the owner's rules.
 pub fn permission_answer(p: &Permission, allow: bool) -> Value {
-    let id: Value = serde_json::from_str(&p.id).unwrap_or(Value::Null);
-    let option = if allow {
-        p.input.get("allowOnce").and_then(Value::as_str)
-    } else {
-        p.input.get("rejectOnce").and_then(Value::as_str)
-    };
-    let outcome = match option {
+    let option = p.input.get(if allow { "allowOnce" } else { "rejectOnce" });
+    let outcome = match option.and_then(Value::as_str) {
         Some(option_id) => json!({"outcome": "selected", "optionId": option_id}),
         None => json!({"outcome": "cancelled"}),
     };
+    let id: Value = serde_json::from_str(&p.id).unwrap_or_default();
     json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}})
 }
 
-pub(super) fn cancelled_answer(id: &Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}})
+/// What a turn's agent is sent when the owner stops it: the cancel, and each open question answered with it.
+pub fn cancel_lines<'a>(session: &str, asks: impl Iterator<Item = &'a Permission>) -> String {
+    let cancel = json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}});
+    let mut out = format!("{cancel}\n");
+    for p in asks {
+        let id: Value = serde_json::from_str(&p.id).unwrap_or_default();
+        let answer = json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}});
+        out.push_str(&format!("{answer}\n"));
+    }
+    out
 }
 
-fn chunk_text(update: &Value) -> String {
+fn chunk_text(update: &Value) -> &str {
     let content = update.get("content").unwrap_or(&NULL);
-    if let Some(text) = content.as_str() {
-        return text.to_string();
-    }
-    s(content, "text").to_string()
+    content.as_str().unwrap_or_else(|| s(content, "text"))
 }
 
 impl Parser {
     pub(super) fn acp(&mut self, m: &Value) -> Vec<Note> {
         let method = s(m, "method");
-        if let Some(id) = m.get("id") {
-            if !method.is_empty() {
-                return self.acp_request(id, method, m.get("params").unwrap_or(&NULL));
+        let params = m.get("params").unwrap_or(&NULL);
+        match m.get("id") {
+            Some(id) if method.is_empty() => self.acp_answer(id, m),
+            Some(id) if method == "session/request_permission" => {
+                let p = self.acp_permission(id, params);
+                let waits = p.waits();
+                waits.into_iter().chain([Note::Permission(p)]).collect()
             }
-            return self.acp_answer(id, m);
+            Some(id) => {
+                // it uses a service that was not offered
+                let error = json!({"code": -32601, "message": "method not found"});
+                self.writes
+                    .push(json!({"jsonrpc": "2.0", "id": id, "error": error}).to_string());
+                vec![
+                    Note::UnknownEvent(super::sanitize_event_type(method)),
+                    Note::Log(format!("acp: {} was not offered", short(method, 80))),
+                ]
+            }
+            None if method == "session/update" => self.acp_update(params),
+            None if method.is_empty() => Vec::new(),
+            None => vec![Note::UnknownEvent(super::sanitize_event_type(method))],
         }
-        if method == "session/update" {
-            return self.acp_update(m.get("params").unwrap_or(&NULL));
-        }
-        if !method.is_empty() {
-            let name = super::sanitize_event_type(method);
-            return vec![Note::UnknownEvent(name), Note::Log(format!("acp: skipped {method}"))];
-        }
-        Vec::new()
     }
 
-    fn acp_request(&mut self, id: &Value, method: &str, params: &Value) -> Vec<Note> {
-        if method == "session/request_permission" {
-            if self.acp.cancelled {
-                self.writes.push(cancelled_answer(id).to_string());
-                return vec![Note::Log("acp: permission asked while cancelling; cancelled".into())];
-            }
-            self.acp.open_asks.push(id.clone());
-            let p = permission_of(id, params);
-            let waits = p.waits();
-            return waits.into_iter().chain([Note::Permission(p)]).collect();
+    /// The permission request as the owner sees it. No rule stands for it, so each one is asked.
+    fn acp_permission(&self, id: &Value, params: &Value) -> Permission {
+        let call = params.get("toolCall").unwrap_or(&NULL);
+        let known = self.acp.calls.get(s(call, "toolCallId"));
+        let mut what = match (s(call, "title"), known) {
+            ("", Some((title, _))) => title.clone(),
+            ("", None) => "an action it does not name".into(),
+            (title, _) => title.to_string(),
+        };
+        // the command itself, when the title is only about it
+        if let Some(command) = call.pointer("/rawInput/command").and_then(Value::as_str)
+            && !what.contains(command)
+        {
+            what.push_str(&format!(": {command}"));
         }
-        // File and terminal services were not offered. A call anyway is method not found.
-        self.writes.push(method_not_found(id));
-        let name = super::sanitize_event_type(method);
-        vec![
-            Note::UnknownEvent(name),
-            Note::Log(format!("acp: {method} was not offered")),
-        ]
+        let option = |kind: &str| {
+            let options = params.get("options").and_then(Value::as_array);
+            let of_kind = options.into_iter().flatten().find(|o| s(o, "kind") == kind);
+            of_kind.and_then(|o| o.get("optionId")).cloned().unwrap_or_default()
+        };
+        let once = option("allow_once");
+        if once.is_null() {
+            what.push_str(" (it offers no yes for this once, so a yes only stops it)");
+        }
+        Permission {
+            id: id.to_string(),
+            tool: "acp".into(),
+            input: json!({"allowOnce": once, "rejectOnce": option("reject_once")}),
+            what,
+            rule: String::new(),
+            wants: Box::default(),
+        }
     }
 
     fn acp_answer(&mut self, id: &Value, m: &Value) -> Vec<Note> {
+        let step = self.acp.step;
+        if step == Step::Over || id.as_u64() != Some(step as u64) {
+            return self.fail(format!("acp: an answer to a request not made (id {id})"));
+        }
         if let Some(e) = m.get("error") {
-            let message = e.get("message").and_then(Value::as_str).unwrap_or("an error");
-            let code = e.get("code").and_then(Value::as_i64).unwrap_or(0);
-            if id.as_u64() == Some(AUTH_ID) {
-                self.acp.auth_in_flight = false;
+            // -32000: "authentication required"
+            let sign_in = step == Step::Session && e.get("code").and_then(Value::as_i64) == Some(-32000);
+            if sign_in && !self.acp.sign_ins.is_empty() {
+                let method = self.acp.sign_ins.remove(0);
+                self.acp.step = Step::Auth;
+                self.writes
+                    .push(request(Step::Auth, "authenticate", json!({"methodId": method})));
+                return vec![Note::Log(format!("acp: signing in with {}", short(&method, 80)))];
             }
-            if id.as_u64() == Some(SESSION_ID) && (code == -32000 || message.to_ascii_lowercase().contains("auth")) {
-                if let Some(method) = self
-                    .acp
-                    .auth_methods
-                    .iter()
-                    .find(|m| {
-                        let lower = m.to_ascii_lowercase();
-                        !lower.contains("oauth")
-                            && !lower.contains("login")
-                            && !self.acp.tried_auth.iter().any(|t| t == *m)
-                    })
-                    .cloned()
-                {
-                    self.acp.tried_auth.push(method.clone());
-                    self.acp.authed = false;
-                    self.acp.auth_in_flight = true;
-                    self.writes.push(
-                        json!({"jsonrpc": "2.0", "id": AUTH_ID, "method": "authenticate",
-                               "params": {"methodId": method}})
-                        .to_string(),
-                    );
-                    return vec![Note::Log(format!("acp: signing in with {method}"))];
+            let why = short(s(e, "message"), 200);
+            return self.fail(match sign_in || step == Step::Auth {
+                true => format!("not signed in ({why}): sign in with the agent's own command"),
+                false => format!("acp: {why}"),
+            });
+        }
+        let result = m.get("result").unwrap_or(&NULL);
+        match step {
+            Step::Init => {
+                let version = result.get("protocolVersion").unwrap_or(&NULL);
+                if version.as_u64() != Some(PROTOCOL_VERSION) {
+                    return self.fail(format!(
+                        "acp: the agent speaks protocol version {version}, and Ringo {PROTOCOL_VERSION}"
+                    ));
                 }
-                if !self.acp.tried_auth.is_empty() {
-                    return self.fail(format!("acp: authentication failed ({})", short(message, 200)));
+                let mut notes = Vec::new();
+                let version = result.pointer("/agentInfo/version").and_then(Value::as_str);
+                notes.extend(version.map(|v| Note::CliVersion(v.to_string())));
+                let can = result.get("agentCapabilities").unwrap_or(&NULL);
+                self.acp.goes_on = if can.pointer("/sessionCapabilities/resume").is_some_and(|r| !r.is_null()) {
+                    Some("session/resume")
+                } else if can.get("loadSession") == Some(&true.into()) {
+                    Some("session/load")
+                } else {
+                    None
+                };
+                if self.acp.resume.is_some() && self.acp.goes_on.is_none() {
+                    self.acp.resume = None;
+                    notes.push(Note::Log(
+                        "this agent cannot go on with an earlier conversation: it has the files, and not what was said"
+                            .into(),
+                    ));
                 }
-                return self.fail(
-                    "acp: the agent needs a sign-in that Ringo does not take in a turn; sign in with the agent's own command"
-                        .into(),
-                );
-            }
-            return self.fail(format!("acp: {}", short(message, 200)));
-        }
-        let n = id.as_u64();
-        if n == Some(INIT_ID) {
-            if std::mem::replace(&mut self.acp.init, true) {
-                return self.fail("acp: initialize was answered twice".into());
-            }
-            let version = m.pointer("/result/protocolVersion").and_then(Value::as_u64);
-            if version != Some(PROTOCOL_VERSION) {
-                return self.fail(format!(
-                    "acp: the agent answered protocol version {}, and Ringo speaks {PROTOCOL_VERSION}",
-                    version.map(|v| v.to_string()).unwrap_or_else(|| "none".into())
-                ));
-            }
-            let caps = m.pointer("/result/agentCapabilities").unwrap_or(&NULL);
-            self.acp.load_session = caps.get("loadSession").and_then(Value::as_bool).unwrap_or(false);
-            self.acp.can_resume = caps.pointer("/sessionCapabilities/resume").is_some();
-            self.acp.auth_methods = m
-                .pointer("/result/authMethods")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut notes = Vec::new();
-            if let Some(version) = m
-                .pointer("/result/agentInfo/version")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty())
-            {
-                notes.push(Note::CliVersion(version.to_string()));
-            }
-            // Try the session first. Authenticate only if the agent then says it must, and only with a
-            // method that does not open a browser or a terminal.
-            self.acp.authed = true;
-            self.acp_send_session();
-            return notes;
-        }
-        if n == Some(AUTH_ID) {
-            if !self.acp.init {
-                return self.fail("acp: authenticate was answered before initialize".into());
-            }
-            if !std::mem::replace(&mut self.acp.auth_in_flight, false) {
-                return self.fail("acp: authenticate was answered unexpectedly".into());
-            }
-            self.acp.authed = true;
-            self.acp.session.clear();
-            self.acp.prompt_sent = false;
-            self.acp_send_session();
-            return Vec::new();
-        }
-        if n == Some(SESSION_ID) {
-            if !self.acp.authed {
-                return self.fail("acp: the session was answered before the start finished".into());
-            }
-            if !self.acp.session.is_empty() && self.acp.prompt_sent {
-                return self.fail("acp: the session was answered twice".into());
-            }
-            let session = m
-                .pointer("/result/sessionId")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| self.acp.resume.clone())
-                .unwrap_or_default();
-            if session.is_empty() {
-                return self.fail("acp: the session answer names no session".into());
-            }
-            self.acp.session = session.clone();
-            self.writes.push(
-                json!({"jsonrpc": "2.0", "id": PROMPT_ID, "method": "session/prompt",
-                       "params": {"sessionId": session, "prompt": [{"type": "text", "text": self.acp.prompt}]}})
-                .to_string(),
-            );
-            self.acp.prompt_sent = true;
-            return vec![Note::Session(self.acp.session.clone())];
-        }
-        if n == Some(PROMPT_ID) {
-            if !self.acp.prompt_sent {
-                return self.fail("acp: the turn was answered before it was asked for".into());
-            }
-            if std::mem::replace(&mut self.acp.prompt_acked, true) {
-                return self.fail("acp: the turn was answered twice".into());
-            }
-            let reason = m.pointer("/result/stopReason").and_then(Value::as_str).unwrap_or("");
-            if reason.is_empty() {
-                return self.fail("acp: the turn ended with no stopReason".into());
-            }
-            if !self.reply.is_empty() {
-                // already collected from chunks
-            }
-            self.completed = 1;
-            if reason == "end_turn" {
-                if self.reply.trim().is_empty() {
-                    return self.fail("no final reply".into());
+                if can.pointer("/mcpCapabilities/http") != Some(&true.into()) {
+                    let (http, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.acp.mcp_servers)
+                        .into_iter()
+                        .partition(|m| s(m, "type") == "http");
+                    self.acp.mcp_servers = rest;
+                    for m in http {
+                        notes.push(Note::Log(format!(
+                            "{} is left out: this agent takes no MCP server by its address",
+                            s(&m, "name")
+                        )));
+                    }
                 }
-                return vec![Note::Reply(self.reply.clone())];
+                self.acp.sign_ins = sign_ins(m);
+                self.acp_open();
+                notes
             }
-            return self.fail(format!("acp: the turn stopped ({reason})"));
+            Step::Auth => {
+                self.acp_open();
+                Vec::new()
+            }
+            Step::Session => {
+                let new = Some(s(result, "sessionId"))
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
+                let Some(session) = new.or_else(|| self.acp.resume.clone()) else {
+                    return self.fail("acp: the session answer names no session".into());
+                };
+                self.acp.session = session.clone();
+                self.acp.step = Step::Prompt;
+                let prompt = json!([{"type": "text", "text": self.acp.prompt}]);
+                let params = json!({"sessionId": session, "prompt": prompt});
+                self.writes.push(request(Step::Prompt, "session/prompt", params));
+                vec![Note::Session(session)]
+            }
+            Step::Prompt | Step::Over => {
+                self.acp.step = Step::Over;
+                self.completed = 1;
+                match s(result, "stopReason") {
+                    "" => self.fail("acp: the turn ended with no stopReason".into()),
+                    "end_turn" if self.reply.trim().is_empty() => self.fail("no final reply".into()),
+                    "end_turn" => vec![Note::Reply(self.reply.clone())],
+                    reason => self.fail(format!("the agent stopped early ({})", short(reason, 80))),
+                }
+            }
         }
-        self.fail(format!("acp: an answer to a request never made (id {id})"))
     }
 
-    fn acp_send_session(&mut self) {
-        let cwd = self.acp.cwd.clone();
-        let servers = if self.acp.mcp_servers.is_array() {
-            self.acp.mcp_servers.clone()
-        } else {
-            json!([])
+    /// Asks for the turn's session: a new one, or the one it goes on with. Signing in comes only after the agent says
+    /// it must.
+    fn acp_open(&mut self) {
+        self.acp.step = Step::Session;
+        let mut params = json!({"cwd": self.acp.cwd, "mcpServers": self.acp.mcp_servers});
+        let method = match (&self.acp.resume, self.acp.goes_on) {
+            (Some(id), Some(method)) => {
+                params["sessionId"] = id.as_str().into();
+                method
+            }
+            _ => "session/new",
         };
-        let (method, mut params) = match &self.acp.resume {
-            Some(id) if self.acp.can_resume => (
-                "session/resume",
-                json!({"sessionId": id, "cwd": cwd, "mcpServers": servers}),
-            ),
-            Some(id) if self.acp.load_session => (
-                "session/load",
-                json!({"sessionId": id, "cwd": cwd, "mcpServers": servers}),
-            ),
-            _ => ("session/new", json!({"cwd": cwd, "mcpServers": servers})),
-        };
-        if method == "session/new" {
-            params = json!({"cwd": cwd, "mcpServers": servers});
-        }
-        self.writes
-            .push(json!({"jsonrpc": "2.0", "id": SESSION_ID, "method": method, "params": params}).to_string());
+        self.writes.push(request(Step::Session, method, params));
     }
 
     fn acp_update(&mut self, params: &Value) -> Vec<Note> {
-        if !self.acp.session.is_empty()
-            && params
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id != self.acp.session)
-        {
+        // before the prompt, an agent tells the conversation it was asked to load again
+        if self.acp.step != Step::Prompt || s(params, "sessionId") != self.acp.session {
             return Vec::new();
         }
         let update = params.get("update").unwrap_or(&NULL);
-        let kind = s(update, "sessionUpdate");
-        match kind {
+        match s(update, "sessionUpdate") {
             "agent_message_chunk" => {
-                let text = chunk_text(update);
-                if text.is_empty() {
-                    return Vec::new();
-                }
+                let text = chunk_text(update).to_string();
                 self.reply.push_str(&text);
-                vec![Note::Partial(text)]
+                let thought = self.end_thinking();
+                let partial = (!text.is_empty()).then_some(Note::Partial(text));
+                thought.into_iter().chain(partial).collect()
             }
             "agent_thought_chunk" => {
-                let text = chunk_text(update);
-                if self.thinking.is_none() {
-                    let mut notes = vec![self.begin_thinking()];
-                    if !text.is_empty() {
-                        notes.push(self.more_thinking(&text, None));
-                    }
-                    notes
-                } else if !text.is_empty() {
-                    vec![self.more_thinking(&text, None)]
-                } else {
-                    Vec::new()
-                }
+                let begun = self.thinking.is_none().then(|| self.begin_thinking());
+                let more = self.more_thinking(chunk_text(update), None);
+                begun.into_iter().chain([more]).collect()
             }
-            "user_message_chunk" => Vec::new(),
-            "tool_call" | "tool_call_update" => {
-                let title = s(update, "title");
-                let status = s(update, "status");
-                let kind = s(update, "kind");
-                let mut notes = Vec::new();
-                if kind == "execute" {
-                    notes.push(Note::Ran);
-                }
-                if let Some(locs) = update.get("locations").and_then(Value::as_array) {
-                    for loc in locs {
-                        let path = s(loc, "path");
-                        if !path.is_empty() {
-                            if kind == "read" || kind == "search" {
-                                notes.push(Note::Read(path.to_string()));
-                            } else {
-                                notes.push(Note::Touched(path.to_string()));
-                            }
-                        }
-                    }
-                }
-                let line = if title.is_empty() {
-                    format!("{STARTED}{}", s(update, "toolCallId"))
-                } else if status == "failed" {
-                    format!("{FAILED}{title}")
-                } else if status == "completed" {
-                    title.to_string()
-                } else {
-                    format!("{STARTED}{title}")
-                };
-                notes.push(Note::Step(line));
-                notes
-            }
+            "tool_call" | "tool_call_update" => self.acp_call(update),
+            // how full the conversation is; its cost is of the whole conversation, so no turn's
             "usage_update" => {
-                let mut notes = Vec::new();
-                if let Some(used) = update.get("used").and_then(Value::as_u64) {
-                    notes.push(Note::Context(used));
-                }
-                if let Some(size) = update.get("size").and_then(Value::as_u64) {
-                    notes.push(Note::Window(size));
-                }
-                if let Some(cost) = update
-                    .pointer("/cost/amount")
-                    .and_then(Value::as_f64)
-                    .or_else(|| update.get("cost").and_then(Value::as_f64))
-                {
-                    notes.push(Note::CostUsd(cost));
-                }
-                notes
+                let n = |key| update.get(key).and_then(Value::as_u64);
+                let (used, size) = (n("used").map(Note::Context), n("size").map(Note::Window));
+                used.into_iter().chain(size).collect()
             }
-            "plan"
+            "user_message_chunk"
+            | "plan"
             | "available_commands_update"
             | "current_mode_update"
             | "config_option_update"
             | "session_info_update" => Vec::new(),
-            "" => self.fail("acp: a session update with no name".into()),
-            other => {
-                let name = super::sanitize_event_type(other);
-                vec![
-                    Note::UnknownEvent(name),
-                    Note::Log(format!("acp: skipped update {other}")),
-                ]
+            other => vec![Note::UnknownEvent(super::sanitize_event_type(other))],
+        }
+    }
+
+    /// A tool call when it starts and when it ends, and the files it names.
+    fn acp_call(&mut self, update: &Value) -> Vec<Note> {
+        let id = s(update, "toolCallId").to_string();
+        let first = !self.acp.calls.contains_key(&id);
+        let (title, kind) = self.acp.calls.entry(id).or_default();
+        for (kept, key) in [(&mut *title, "title"), (&mut *kind, "kind")] {
+            if !s(update, key).is_empty() {
+                *kept = short(s(update, key), 200);
             }
         }
+        let shown = if title.is_empty() { "a tool" } else { title.as_str() };
+        let step = match s(update, "status") {
+            "completed" => Some(shown.to_string()),
+            "failed" => Some(format!("{FAILED}{shown}")),
+            _ => first.then(|| format!("{STARTED}{shown}")),
+        };
+        let mut notes: Vec<Note> = (first && kind == "execute").then_some(Note::Ran).into_iter().collect();
+        for place in update.get("locations").and_then(Value::as_array).into_iter().flatten() {
+            let path = s(place, "path").to_string();
+            match kind.as_str() {
+                "edit" | "delete" | "move" => notes.push(Note::Touched(path)),
+                "read" => notes.push(Note::Read(path)),
+                _ => {}
+            }
+        }
+        notes.extend(step.map(Note::Step));
+        notes
     }
-
-    /// Stop the turn: `session/cancel`, then every open permission as cancelled.
-    pub fn acp_cancel(&mut self) -> Vec<String> {
-        if self.style != super::Style::Acp || self.acp.session.is_empty() {
-            return Vec::new();
-        }
-        self.acp.cancelled = true;
-        let mut out = vec![
-            json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.acp.session}})
-                .to_string(),
-        ];
-        for id in self.acp.open_asks.drain(..) {
-            out.push(cancelled_answer(&id).to_string());
-        }
-        out
-    }
-}
-
-/// The first line written to an ACP agent.
-pub fn initialize_line() -> String {
-    json!({
-        "jsonrpc": "2.0",
-        "id": INIT_ID,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": PROTOCOL_VERSION,
-            "clientCapabilities": {},
-            "clientInfo": {"name": "ringo", "title": "Ringo", "version": env!("CARGO_PKG_VERSION")}
-        }
-    })
-    .to_string()
 }

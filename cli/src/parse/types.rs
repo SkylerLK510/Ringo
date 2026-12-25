@@ -15,6 +15,8 @@ pub const RESUME_GONE: &str = "No conversation found with session ID";
 
 /// The id of the owner's first `turn/steer` request for a running Codex turn; the nth is STEER_ID + n.
 pub const STEER_ID: u64 = 100;
+/// The id of the request that signs a Codex turn in with the owner's API key.
+pub const CODEX_LOGIN_ID: u64 = 4;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tokens {
@@ -216,8 +218,8 @@ pub enum Note {
     Call,
     /// One model call's input side: what it read, cached or not; the fixed/carry/growth split.
     CallInput(u64),
-    /// First top-level Claude request. Absent counters stay unknown.
-    ClaudeOpeningCache {
+    /// The turn's first top-level request, as Claude and Codex report it. Absent counters stay unknown.
+    OpeningCache {
         read: Option<u64>,
         write: Option<u64>,
     },

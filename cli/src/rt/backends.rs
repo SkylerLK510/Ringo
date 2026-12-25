@@ -1047,6 +1047,10 @@ fn lossy(b: &[u8]) -> String {
 
 // ---------- run_isolated ----------
 
+/// Claude Code's own switch for sending a prompt at its plain price, without writing it to the cache.
+#[cfg(unix)]
+const UNCACHED: &str = "DISABLE_PROMPT_CACHING";
+
 /// run_isolated's keywords (all off by default, as in Python).
 #[derive(Clone, Default)]
 pub struct Isolated {
@@ -1056,6 +1060,8 @@ pub struct Isolated {
     pub codex_home: bool,
     /// With codex_home, a single tool-free Codex turn: its agent prompt and tool modes are replaced (see lean_codex).
     pub lean: bool,
+    /// Claude Code does not write this prompt to its cache, unless the caller's environment already says either way.
+    pub uncached: bool,
     /// timeout_s becomes a soft limit (see Watch and wait); the call is never killed at it.
     pub watch: Option<Arc<dyn Watch>>,
 }
@@ -1107,17 +1113,11 @@ pub fn run_isolated(argv: &[String], prompt: &str, timeout_s: f64, kw: Isolated)
         env.retain(|(k, _)| k != "RINGO_CHILD" && k != "RINGO_PIPELINE_CHILD");
         env.push(("RINGO_CHILD".into(), "1".into()));
         env.push(("RINGO_PIPELINE_CHILD".into(), "1".into()));
+        if kw.uncached && !env.iter().any(|(k, _)| k == UNCACHED) {
+            env.push((UNCACHED.into(), "1".into()));
+        }
         if kw.subscription_auth {
             env.retain(|(k, _)| !scrubbed(k));
-            if std::env::var("RINGO_FOLLOW_BILLING").ok().as_deref() == Some("1")
-                && argv.first().is_some_and(|a| a.to_ascii_lowercase().contains("claude"))
-                && crate::billing::claude_api()
-                && let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
-                && !key.is_empty()
-            {
-                env.push(("ANTHROPIC_API_KEY".into(), key.into()));
-                env.push(("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB".into(), "1".into()));
-            }
         }
         let tmp = py::mkdtemp("council-judge-")?;
         let inside = isolated_call(&tmp, argv, prompt, timeout_s, &kw, env);
