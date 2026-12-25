@@ -218,13 +218,16 @@ class OperationLedger:
                     with self.execution_lock(record.request_id) as abandoned:
                         if not abandoned:
                             continue
-                        changed.append(
-                            self._update_unlocked(
-                                record.operation_id,
-                                state="unknown",
-                                error="interrupted; outcome unresolved",
-                            )
+                        updated = OperationRecord(
+                            **{
+                                **record.to_dict(),
+                                "state": "unknown",
+                                "error": "interrupted; outcome unresolved",
+                                "updated_at": time.time(),
+                            }
                         )
+                        self._write_unlocked(path, updated)
+                        changed.append(updated)
         return changed
 
     def private_dir(self, operation_id: str) -> Path:
