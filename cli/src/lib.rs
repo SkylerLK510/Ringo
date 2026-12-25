@@ -10,6 +10,8 @@ pub mod base_prompt;
 pub mod blackboard_lock;
 pub mod context_policy;
 mod conversation_record;
+pub mod copy_git;
+pub mod copy_patch;
 pub mod decision_ledger;
 pub mod error;
 pub mod evidence;
@@ -39,7 +41,9 @@ pub mod task;
 pub mod task_assignment;
 pub mod task_check;
 
+pub mod alerts;
 pub mod images;
+pub mod mentions;
 pub mod snapshot;
 pub mod trace;
 mod trace_bridge;
@@ -56,6 +60,7 @@ pub mod workspace;
 pub use background::Behind;
 #[cfg(feature = "turnrun")]
 pub use conversation_record::replay_records;
+pub use copy_patch::{AppliedSet, ReviewNote};
 pub use error::{RingoError, TurnFailureKind, classify_turn_failure};
 use helpers::By;
 pub use helpers::Helper;
@@ -484,7 +489,26 @@ pub struct Job {
     pub dir: PathBuf,
     pub worktree: Option<PathBuf>,
     pub base: Option<String>,
-    pub applied: bool,
+    /// The commit `HEAD` pointed at when the job began (for copies and in-folder turns; used by `/commit`).
+    pub head_then: Option<String>,
+    pub applied: AppliedSet,
+    /// Restored from `resume.json` after `/restart` or `--resume`.
+    pub restored: bool,
+    /// The job's number in the shell before `/restart` or `--resume`.
+    pub was_id: Option<usize>,
+    /// Line-level review comments kept beside the job (`notes.json`).
+    pub notes: Vec<ReviewNote>,
+    /// Branch created by `/commit N [NAME]` (always `ringo/NAME`).
+    pub branch: Option<String>,
+    /// Commit OID created by `/commit N [NAME]`.
+    pub commit_sha: Option<String>,
+    /// Remote that `branch` was pushed to by `/push N`.
+    pub pushed_remote: Option<String>,
+    /// Pull request created or linked by `/pr N`.
+    pub pr: Option<copy_git::PrState>,
+    /// Links when a copy job is continued by `/note N send` or `/pr N fix`.
+    pub continued_from: Option<usize>,
+    pub continued_by: Option<usize>,
     /// A write job that finished without changing anything (an empty diff; its worktree is kept: a file git ignores,
     /// which the agent may have written, is not in the diff).
     pub unchanged: bool,
@@ -704,6 +728,18 @@ impl Job {
         self.status == Status::Running
     }
 
+    pub fn is_fully_applied(&self) -> bool {
+        self.applied.applied_all
+    }
+
+    pub fn has_unapplied_copy(&self) -> bool {
+        self.worktree.is_some() && !self.applied.applied_all && !self.unchanged
+    }
+
+    pub fn was_label(&self) -> String {
+        self.was_id.map_or(String::new(), |n| format!(" (was #{n})"))
+    }
+
     fn keep_command(&mut self, command: &str) {
         if command.is_empty() {
             return;
@@ -921,6 +957,8 @@ pub struct Session {
     pub source: Option<PathBuf>,
     /// The owner's latest message in the conversation it went on from: how `ringo --resume` lists it until a turn here.
     pub about: String,
+    /// `/name TEXT`: a name the owner gave this conversation, kept in `resume.json`.
+    pub name: String,
     /// The agents whose last turn in the conversation went on from called a connector: the next keeps them (`reached`).
     reached_before: HashSet<Agent>,
     /// How full each agent's conversation is, in tokens, as its latest call read it (see `handoff`).
@@ -1028,7 +1066,7 @@ pub struct Session {
     named: BTreeSet<PathBuf>,
     /// Rules the owner allowed for this session: answered at once, and given to every later Claude turn.
     pub allowed: BTreeSet<String>,
-    /// Unsandboxed (`run!` / `start!` / `term!`) command rules allowed for this session.
+    /// Command rules the owner explicitly allowed to run outside Ringo's sandbox (`run!`/`start!`/`term!`) this session.
     pub allowed_free: BTreeSet<String>,
     /// Plain lines the ask call answered with `ROUTE: <route>` (a task, not a question): (ask job, route), for the
     /// shell to start.
@@ -1087,6 +1125,53 @@ pub struct Session {
     background: Vec<Behind>,
     background_at: Option<Instant>,
     background_news: Vec<String>,
+    /// Copies listed in `resume.json` whose folder or base commit was gone (named once on startup).
+    pub restored_warnings: Vec<String>,
+    /// Job IDs of finished copies restored from `resume.json` on `go_on`.
+    pub restored_copies: Vec<usize>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+enum KeptStatus {
+    Done,
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct KeptCopy {
+    old_id: usize,
+    worktree: PathBuf,
+    base: String,
+    #[serde(default)]
+    head_then: Option<String>,
+    agent: String,
+    title: String,
+    #[serde(default)]
+    title_full: Option<String>,
+    status: KeptStatus,
+    #[serde(default)]
+    unchanged: bool,
+    #[serde(default)]
+    applied: AppliedSet,
+    #[serde(default)]
+    touched: Vec<String>,
+    #[serde(default)]
+    task_thread: Option<String>,
+    #[serde(default)]
+    so_far: Option<[u64; 4]>,
+    #[serde(default)]
+    job_dir: Option<PathBuf>,
+    #[serde(default)]
+    notes: Vec<ReviewNote>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    commit_sha: Option<String>,
+    #[serde(default)]
+    pushed_remote: Option<String>,
+    #[serde(default)]
+    pr: Option<copy_git::PrState>,
 }
 
 /// `RINGO_PROMPT_MAX_BYTES`: unset or empty is no ceiling; a positive whole number of bytes is the ceiling; anything
@@ -1272,6 +1357,86 @@ pub fn kept(root: &Path, folder: &Path) -> Vec<Kept> {
         .collect();
     all.sort_by_key(|k| std::cmp::Reverse(k.saved));
     all
+}
+
+/// A conversation found by `ringo --resume WORDS` or `/find WORDS`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub path: PathBuf,
+    pub folder: PathBuf,
+    pub saved: u64,
+    pub about: String,
+    pub name: String,
+    pub matched: String,
+}
+
+/// Search the saved text of every project's conversations, newest first. A damaged file is skipped and counted.
+pub fn search_kept(root: &Path, words: &str) -> (Vec<Found>, usize) {
+    let Ok(shells) = fs::read_dir(resolved(&root.join("shell"))) else {
+        return (Vec::new(), 0);
+    };
+    let needle = words.to_lowercase();
+    let mut damaged = 0usize;
+    let mut all = Vec::new();
+    for shell in shells.flatten() {
+        let dir = shell.path();
+        let path = dir.join(KEPT);
+        let kept: serde_json::Value = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(_) => {
+                    damaged += 1;
+                    continue;
+                }
+            },
+            Err(_) => continue,
+        };
+        let Some(folder) = kept["folder"].as_str().map(PathBuf::from) else {
+            damaged += 1;
+            continue;
+        };
+        let about = kept["about"].as_str().unwrap_or_default().to_string();
+        let name = kept["name"].as_str().unwrap_or_default().to_string();
+        let saved = kept["saved"].as_u64().unwrap_or(0);
+        let text_path = kept["conversation"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.join("conversation.txt"));
+        let text = match fs::read_to_string(&text_path) {
+            Ok(t) => t,
+            Err(_) if text_path.exists() => {
+                damaged += 1;
+                continue;
+            }
+            Err(_) => String::new(),
+        };
+        let hay = format!("{name}\n{about}\n{text}").to_lowercase();
+        if !needle.is_empty() && !hay.contains(&needle) {
+            continue;
+        }
+        let matched = text
+            .lines()
+            .chain(std::iter::once(name.as_str()))
+            .chain(std::iter::once(about.as_str()))
+            .find(|line| line.to_lowercase().contains(&needle))
+            .unwrap_or(about.as_str())
+            .to_string();
+        all.push(Found {
+            path,
+            folder,
+            saved,
+            about,
+            name,
+            matched,
+        });
+    }
+    all.sort_by_key(|k| std::cmp::Reverse(k.saved));
+    (all, damaged)
+}
+
+/// Strip control characters so a name or a matching line cannot move the cursor.
+pub fn clean_shown(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || *c == '\t').collect()
 }
 
 /// The strings in a JSON list (none if it is not one).
@@ -1765,6 +1930,7 @@ impl Session {
             before: HashMap::new(),
             source: None,
             about: String::new(),
+            name: String::new(),
             reached_before: HashSet::new(),
             context: HashMap::new(),
             windows: HashMap::new(),
@@ -1835,6 +2001,8 @@ impl Session {
             background: Vec::new(),
             background_at: None,
             background_news: Vec::new(),
+            restored_warnings: Vec::new(),
+            restored_copies: Vec::new(),
         })
     }
 
@@ -2306,6 +2474,7 @@ impl Session {
         self.trace = prior.next_epoch();
         self.source = Some(path.to_path_buf());
         self.about = kept["about"].as_str().unwrap_or_default().to_string();
+        self.name = kept["name"].as_str().unwrap_or_default().to_string();
         self.separate = kept["separate"].as_bool().unwrap_or(false);
         self.reached_before = list_names(&kept["reached"]).filter_map(Agent::from_name).collect();
         self.windows.clear();
@@ -2328,7 +2497,172 @@ impl Session {
         {
             self.selected_task_error = Some(why);
         }
+        self.restore_copies(kept.get_mut("copies").map(serde_json::Value::take));
         Some(kept)
+    }
+
+    fn restore_copies(&mut self, value: Option<serde_json::Value>) {
+        self.restored_warnings.clear();
+        self.restored_copies.clear();
+        let Some(value) = value else { return };
+        let copies: Vec<KeptCopy> = match serde_json::from_value(value) {
+            Ok(list) => list,
+            Err(e) => {
+                self.restored_warnings
+                    .push(format!("could not read saved copies from resume.json: {e}"));
+                return;
+            }
+        };
+        for entry in copies {
+            let Some(agent) = Agent::from_name(&entry.agent) else {
+                self.restored_warnings.push(format!(
+                    "left out copy #{} ({}): agent is no longer set up",
+                    entry.old_id, entry.agent
+                ));
+                continue;
+            };
+            if !entry.worktree.is_dir() {
+                self.restored_warnings.push(format!(
+                    "left out copy #{} ({}): folder is gone ({})",
+                    entry.old_id,
+                    entry.agent,
+                    entry.worktree.display()
+                ));
+                continue;
+            }
+            let base_ok = git(&self.repo, &["cat-file", "-e", &format!("{}^{{commit}}", entry.base)]).is_ok();
+            if !base_ok {
+                self.restored_warnings.push(format!(
+                    "left out copy #{} ({}): base commit {} is gone",
+                    entry.old_id,
+                    entry.agent,
+                    &entry.base[..entry.base.len().min(7)]
+                ));
+                continue;
+            }
+            let status = match entry.status {
+                KeptStatus::Done => Status::Done,
+                KeptStatus::Failed(msg) => Status::Failed(msg),
+                KeptStatus::Cancelled => Status::Cancelled,
+            };
+            let title_full = entry.title_full.unwrap_or_else(|| entry.title.clone());
+            let Ok(id) = self.add_job(Kind::Agent { agent, write: true }, &title_full) else {
+                continue;
+            };
+            let dir = match entry.job_dir.filter(|d| d.is_dir()) {
+                Some(existing) => {
+                    let _ = fs::remove_dir(&self.jobs[id - 1].dir);
+                    existing
+                }
+                None => self.jobs[id - 1].dir.clone(),
+            };
+            let mut notes = copy_patch::load_notes(&dir);
+            if notes.is_empty() && !entry.notes.is_empty() {
+                notes = entry.notes;
+                let _ = copy_patch::save_notes(&dir, &notes);
+            }
+            let head_then = entry.head_then.or_else(|| {
+                git(
+                    &self.repo,
+                    &["rev-parse", "--verify", "-q", &format!("{}^", entry.base)],
+                )
+                .ok()
+            });
+            let so_far = entry
+                .so_far
+                .map(|[input, cache_write, cache_read, output]| Tokens {
+                    input,
+                    cache_write,
+                    cache_read,
+                    output,
+                })
+                .unwrap_or_default();
+            let job = &mut self.jobs[id - 1];
+            job.title = entry.title;
+            job.title_full = title_full;
+            job.status = status;
+            job.elapsed = Some(Duration::ZERO);
+            job.dir = dir;
+            job.worktree = Some(entry.worktree);
+            job.base = Some(entry.base);
+            job.head_then = head_then;
+            job.applied = entry.applied;
+            job.unchanged = entry.unchanged;
+            job.touched = entry.touched.into_iter().collect();
+            job.restored = true;
+            job.was_id = Some(entry.old_id);
+            job.task_thread = entry.task_thread;
+            job.so_far = so_far;
+            job.notes = notes;
+            job.branch = entry.branch;
+            job.commit_sha = entry.commit_sha;
+            job.pushed_remote = entry.pushed_remote;
+            job.pr = entry.pr;
+            self.restored_copies.push(id);
+        }
+    }
+
+    fn kept_copies(&self) -> Vec<KeptCopy> {
+        self.jobs
+            .iter()
+            .filter(|j| {
+                j.worktree.is_some()
+                    && (j.running()
+                        || !j.is_fully_applied()
+                        || j.branch.is_some()
+                        || j.pr.is_some()
+                        || !j.notes.is_empty())
+            })
+            .filter_map(|j| {
+                let Kind::Agent { agent, write: true } = j.kind else {
+                    return None;
+                };
+                let (Some(wt), Some(base)) = (&j.worktree, &j.base) else {
+                    return None;
+                };
+                let status = match &j.status {
+                    Status::Done => KeptStatus::Done,
+                    Status::Failed(msg) => KeptStatus::Failed(msg.clone()),
+                    Status::Cancelled | Status::Running => KeptStatus::Cancelled,
+                };
+                let so_far = (j.so_far.total() > 0).then_some([
+                    j.so_far.input,
+                    j.so_far.cache_write,
+                    j.so_far.cache_read,
+                    j.so_far.output,
+                ]);
+                Some(KeptCopy {
+                    old_id: j.id,
+                    worktree: wt.clone(),
+                    base: base.clone(),
+                    head_then: j.head_then.clone(),
+                    agent: agent.name().to_string(),
+                    title: j.title.clone(),
+                    title_full: Some(j.title_full.clone()),
+                    status,
+                    unchanged: j.unchanged,
+                    applied: j.applied.clone(),
+                    touched: j.touched.iter().cloned().collect(),
+                    task_thread: j.task_thread.clone().or_else(|| j.task_resume.clone()),
+                    so_far,
+                    job_dir: Some(j.dir.clone()),
+                    notes: j.notes.clone(),
+                    branch: j.branch.clone(),
+                    commit_sha: j.commit_sha.clone(),
+                    pushed_remote: j.pushed_remote.clone(),
+                    pr: j.pr.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Finished copies that hold unapplied changes waiting for `/apply`, `/commit`, or `/drop --force`.
+    pub fn waiting_copies(&self) -> Vec<(usize, &Job)> {
+        self.jobs
+            .iter()
+            .filter(|j| !j.running() && j.has_unapplied_copy())
+            .map(|j| (j.id, j))
+            .collect()
     }
 
     /// Saves what a later shell goes on from, as /restart hands it on, with this folder and the owner's latest message
@@ -2387,11 +2721,13 @@ impl Session {
             .map(|(&agent, &w)| (agent.name(), w))
             .collect();
         windows.sort();
+        let copies = self.kept_copies();
         let kept = serde_json::json!({"threads": self.threads(), "told": self.carry(), "records": self.carry_record(),
                                       "separate": self.separate, "reached": reached, "usage": usage,
                                       "reasoning": reasoning, "refresh": refresh,
                                       "windows": windows, "conversation": conversation, "folder": self.repo,
-                                      "about": about, "saved": saved, "task": self.selected_task, "trace": self.trace});
+                                      "about": about, "name": self.name, "saved": saved, "task": self.selected_task, "trace": self.trace,
+                                      "copies": copies});
         let (path, part) = (self.dir.join(KEPT), self.dir.join(format!("{KEPT}.part")));
         // written whole, then renamed: a crash mid-write leaves the last one
         fs::write(&part, kept.to_string())
@@ -3069,7 +3405,17 @@ impl Session {
             dir,
             worktree: None,
             base: None,
-            applied: false,
+            head_then: None,
+            applied: AppliedSet::default(),
+            restored: false,
+            was_id: None,
+            notes: Vec::new(),
+            branch: None,
+            commit_sha: None,
+            pushed_remote: None,
+            pr: None,
+            continued_from: None,
+            continued_by: None,
             unchanged: false,
             touched: BTreeSet::new(),
             read: Vec::new(),
@@ -3174,23 +3520,49 @@ impl Session {
         model: Option<&str>,
         by: By,
     ) -> Result<usize, String> {
-        // `write` is a conversation of its own, and for a helper no more than that: it works where its asker does
-        let copy = write && !matches!(by, By::Helper(_));
+        // `write` is a conversation of its own, and for a helper or follow-up no more than that: a helper works where
+        // its asker does, and a follow-up works in the existing copy it continues.
+        let (followup_from, mark_notes_sent) = match &by {
+            By::FollowUp { from, mark_notes_sent } => (Some(*from), *mark_notes_sent),
+            _ => (None, false),
+        };
+        let copy = write && !matches!(by, By::Helper(_) | By::FollowUp { .. });
+        let touches_copy = write && !matches!(by, By::Helper(_));
         // the owner's words are this launch's alone: one refused below never hands them to a later launch
         let owner_words = self.owner_words.take();
-        let owner_typed = owner_words.as_deref() == Some(prompt);
+        let owner_typed = owner_words.as_deref() == Some(prompt) && followup_from.is_none();
         if let Some(model) = model
             && let Some(problem) = routing::model_problem(agent, model)
         {
             return Err(problem);
         }
-        if copy && !self.git {
+        if touches_copy && !self.git {
             return Err(format!(
                 "@{}! edits in a private git worktree, so it needs a git project: start ringo inside one \
                                 (or run git init here). @{} without ! works in any folder",
                 agent.name(),
                 agent.name()
             ));
+        }
+        if let Some(from) = followup_from {
+            let prev = self.job(from)?;
+            if let Some(next) = prev.continued_by {
+                return Err(format!("#{from} continued as #{next}; use #{next}"));
+            }
+            if prev.running() {
+                return Err(format!(
+                    "#{from} is still running; wait for it to finish or /kill {from}"
+                ));
+            }
+            let Some(wt) = prev.worktree.as_ref() else {
+                return Err(format!("#{from} has no worktree to continue in"));
+            };
+            if !wt.is_dir() {
+                return Err(format!("#{from}'s copy folder is gone ({})", wt.display()));
+            }
+            if prev.base.is_none() {
+                return Err(format!("#{from} has no base commit"));
+            }
         }
         let (name, spec) = (agent.name(), agent.spec());
         // Only a built-in agent that cannot ask (grok, which runs with --always-approve) is refused here: an agent the
@@ -3202,7 +3574,12 @@ impl Session {
             return Err(err);
         }
         // Validate before creating a job or taking a snapshot. A failed attachment starts no model call.
-        let mut content = images::content(spec.adapter, prompt, prompt)?;
+        // Follow-up turns carry diff lines, notes, CI logs, or PR comments, so never scan them for `[image:...]`.
+        let mut content = if followup_from.is_some() {
+            serde_json::Value::String(prompt.to_string())
+        } else {
+            images::content(spec.adapter, prompt, prompt)?
+        };
         // With the trial broker the turn runs through this process (the client holds no provider program or
         // credentials; see the Claude branch below), so the provider's own program need not be installed here.
         #[cfg(feature = "turnrun")]
@@ -3218,7 +3595,7 @@ impl Session {
         if !spec.read && !write {
             return Err(format!("{name} works only in its own copy of the folder: use @{name}!"));
         }
-        if copy && self.mode == Mode::Read {
+        if touches_copy && self.mode == Mode::Read {
             return Err(format!(
                 "read mode: agents do not edit. /mode ask (or Shift-Tab) lets @{name}! edit its own copy"
             ));
@@ -3232,7 +3609,7 @@ impl Session {
             ));
         }
         // A turn in the owner's folder edits it, unless in read mode; a write turn edits its own copy.
-        let edits = copy || self.mode != Mode::Read;
+        let edits = touches_copy || self.mode != Mode::Read;
         // a specialist of the owner's: what makes it one, or no turn at all
         let (own, own_model, own_tools) = match own_file(spec)? {
             Some(file) => (Some(file.text), file.model, file.tools),
@@ -3262,6 +3639,7 @@ impl Session {
         {
             self.named.extend(workbench::sight::named_in(words));
         }
+        let mut followup_wt: Option<PathBuf> = None;
         let id = match by {
             By::Owner => self.new_job(kind, prompt)?,
             By::Handoff(from) => {
@@ -3279,6 +3657,22 @@ impl Session {
                 let job = &mut self.jobs[id - 1];
                 job.helper = Some(Helper::new(wanted.after));
                 job.asked_by = Some((wanted.asker, wanted.answer));
+                id
+            }
+            By::FollowUp { from, .. } => {
+                let prev_title = self.jobs[from - 1].title.clone();
+                let prev_title_full = self.jobs[from - 1].title_full.clone();
+                let id = self.new_job(kind, &prev_title_full)?;
+                let prev = &self.jobs[from - 1];
+                going_on = prev.task_thread.clone().or_else(|| prev.task_resume.clone());
+                followup_wt = prev.worktree.clone();
+                let so_far = prev.so_far;
+                let job = &mut self.jobs[id - 1];
+                job.title = prev_title;
+                job.title_full = prev_title_full;
+                job.so_far = so_far;
+                // Keep `worktree` on `from` until `spawn()` succeeds so early failures never leave two owners.
+                job.continued_from = Some(from);
                 id
             }
         };
@@ -3327,6 +3721,7 @@ impl Session {
             let job = &mut self.jobs[id - 1];
             job.worktree = Some(wt.clone());
             job.base = Some(base);
+            job.head_then = head;
             job.push_log(format!("its own copy of this folder as it is now (/show {id}: where)"));
             wt
         } else {
@@ -3334,12 +3729,21 @@ impl Session {
             if edits && !write && self.undoable() {
                 // Kept for /undo; a turn whose before cannot be taken still runs, without an undo. Taken anew even
                 // right behind another turn: an /undo or an edit of yours in between belongs to neither.
+                if self.git {
+                    self.jobs[id - 1].head_then = git(&self.repo, &["rev-parse", "--verify", "-q", "HEAD"]).ok();
+                }
                 match self.snapshot(&dir.join("index")) {
                     Ok(tree) => self.jobs[id - 1].before = Some(tree),
                     Err(e) => self.jobs[id - 1].push_log(format!("no /undo for this turn: {e}")),
                 }
             }
-            self.copy_of(id).unwrap_or_else(|| self.repo.clone())
+            if let Some(from) = followup_from {
+                self.jobs[id - 1].push_log(format!("continuing #{from} in its copy (/show {id}: where)"));
+            }
+            followup_wt
+                .clone()
+                .or_else(|| self.copy_of(id))
+                .unwrap_or_else(|| self.repo.clone())
         };
         let mut resume = if write {
             going_on
@@ -3674,6 +4078,49 @@ impl Session {
             // the agent never got this turn's handoff, so its next turn is told those turns again
             self.roll_back_turn(id, agent, heard, untold);
             return Err(e);
+        }
+        if let Some(from) = followup_from {
+            // Ownership of the copy transfers to the new follow-up job only after spawn succeeds so COPIES, /quit,
+            // overlaps, /drop, and resume.json never see two active owners for one worktree.
+            let (wt, base, head_then, mut applied, touched, branch, commit_sha, pushed_remote, pr, mut notes) = {
+                let prev = &mut self.jobs[from - 1];
+                prev.continued_by = Some(id);
+                (
+                    prev.worktree.take(),
+                    prev.base.clone(),
+                    prev.head_then.clone(),
+                    prev.applied.clone(),
+                    prev.touched.clone(),
+                    prev.branch.clone(),
+                    prev.commit_sha.clone(),
+                    prev.pushed_remote.clone(),
+                    prev.pr.clone(),
+                    prev.notes.clone(),
+                )
+            };
+            applied.reopen_for_followup();
+            if mark_notes_sent {
+                for note in &mut notes {
+                    note.sent = true;
+                }
+            }
+            let dir_new = {
+                let job = &mut self.jobs[id - 1];
+                job.worktree = wt;
+                job.base = base;
+                job.head_then = head_then;
+                job.applied = applied;
+                job.touched = touched;
+                job.branch = branch;
+                job.commit_sha = commit_sha;
+                job.pushed_remote = pushed_remote;
+                job.pr = pr;
+                job.notes = notes.clone();
+                job.dir.clone()
+            };
+            if let Err(e) = copy_patch::save_notes(&dir_new, &notes) {
+                self.record_diagnostic("notes", format!("could not save {}: {e}", dir_new.display()));
+            }
         }
         // A turn that starts can still fail before its agent reads a word (`end_with` gives these back then).
         let before = heard.unwrap_or_default();
@@ -4648,6 +5095,35 @@ impl Session {
         {
             self.jobs[id - 1].unchanged = true;
         }
+        if let Some(from) = self.jobs[id - 1].continued_from {
+            let mut holder = id;
+            if self.jobs[id - 1].status != Status::Done {
+                // A failed follow-up gives the copy back, so /apply and /commit still reach the finished work. What it
+                // edited before it failed is in there too, and the conversation's total has grown.
+                holder = from;
+                let ended = &mut self.jobs[id - 1];
+                let (wt, so_far, touched) = (ended.worktree.take(), ended.so_far, ended.touched.clone());
+                let (pushed_remote, pr, notes) = (ended.pushed_remote.clone(), ended.pr.clone(), ended.notes.clone());
+                let job = &mut self.jobs[from - 1];
+                job.worktree = wt;
+                job.continued_by = None;
+                job.so_far = so_far;
+                job.touched.extend(touched);
+                job.pushed_remote = pushed_remote.or(job.pushed_remote.take());
+                job.pr = pr.or(job.pr.take());
+                // its own notes were not answered and stay unsent; those written while the follow-up ran come after
+                job.notes.extend(notes.into_iter().skip(job.notes.len()));
+                if let Err(e) = copy_patch::save_notes(&job.dir, &job.notes) {
+                    let dir = job.dir.display().to_string();
+                    self.record_diagnostic("notes", format!("could not save {dir}: {e}"));
+                }
+            }
+            // never "all applied" or "unchanged" on the word of the turn before: each file's hash says what is left
+            self.jobs[holder - 1].applied.reopen_for_followup();
+            if holder == from && self.jobs[from - 1].unchanged {
+                self.jobs[from - 1].unchanged = self.diff(from).is_ok_and(|patch| patch.is_empty());
+            }
+        }
         // A turn in the owner's folder, stopped or not: what it changed there, for its last line and /undo.
         if let Some(before) = self.jobs[id - 1].before.clone()
             && let Ok(after) = self.snapshot_with_reuse(&self.jobs[id - 1].dir.join("index"), true)
@@ -5465,9 +5941,9 @@ impl Session {
                                 // a job with a conversation of its own (a write job) can still report its total
                                 // more than once: a line the owner sent while it worked ends in a result of its own. A
                                 // helper that is asked more goes on with a conversation that has a total already
-                                Kind::Agent { agent, .. }
+                                Kind::Agent { agent, write }
                                     if so_far
-                                        || job.helper.is_some()
+                                        || (write || job.helper.is_some())
                                             && matches!(agent.spec().adapter, Adapter::Codex | Adapter::Agy) =>
                                 {
                                     let before = job.so_far;
@@ -5507,6 +5983,11 @@ impl Session {
                                     trusted = self.usage_synced.contains(&key);
                                     let before = self.usage_so_far.get(&key).copied().unwrap_or_default();
                                     t.since(before)
+                                }
+                                Kind::Agent { agent, write: true }
+                                    if matches!(agent.spec().adapter, Adapter::Codex) =>
+                                {
+                                    t.since(job.so_far)
                                 }
                                 _ => t,
                             };
@@ -5767,9 +6248,8 @@ impl Session {
         if decision == Decision::Session {
             match p.tool == parse::WORK {
                 true => {
-                    let (kept, free) = p.wants.split_rules();
-                    self.allowed.extend(kept);
-                    self.allowed_free.extend(free);
+                    self.allowed.extend(p.wants.rules());
+                    self.allowed_free.extend(p.wants.free_command_rules());
                 }
                 false => {
                     self.allowed.insert(p.rule.clone());
@@ -5888,10 +6368,10 @@ impl Session {
         if by_cage {
             return Some("");
         }
-        let free_rules = self.free_command_rules();
+        let free_rules: Vec<String> = self.free_rules.iter().chain(&self.allowed_free).cloned().collect();
         let runs = |c: &gate::Asked| match c.free {
             true => gate::goes_ahead(&c.command, &free_rules),
-            false => held || gate::goes_ahead(&c.command, &rules) || gate::goes_ahead(&c.command, &free_rules),
+            false => held || gate::goes_ahead(&c.command, &rules),
         };
         let writes = |w: &String| held && cage::is_temporary(Path::new(w)) || gate::reaches(&rules, "Edit", w);
         let types = |t: &gate::Typing| caged(t) || t.rule().is_some_and(|rule| rules.contains(&rule));
@@ -5906,11 +6386,6 @@ impl Session {
     /// The rules that let something go ahead: the owner's own, and those allowed for this session.
     fn rules(&self) -> Vec<String> {
         self.free_rules.iter().chain(&self.allowed).cloned().collect()
-    }
-
-    /// Rules that allow unsandboxed (`run!` / `start!` / `term!`) commands for this session.
-    fn free_command_rules(&self) -> Vec<String> {
-        self.free_rules.iter().chain(&self.allowed_free).cloned().collect()
     }
 
     /// Whether any of these paths is the owner's own business (`workbench::sight`), and not opened to job `id`.
@@ -6064,17 +6539,25 @@ impl Session {
     }
 
     /// Other unapplied write jobs that edit the same files as job `id`: (job, shared files). Zero tokens: it is
-    /// the agents' own edit events, compared as they arrive.
+    /// the agents' own edit events, compared as they arrive. Uses `Job::applied` so files already taken no longer warn.
     pub fn overlaps(&self, id: usize) -> Vec<(usize, Vec<String>)> {
         let Ok(job) = self.job(id) else { return Vec::new() };
-        if job.worktree.is_none() || job.applied {
+        if job.worktree.is_none() || job.is_fully_applied() {
+            return Vec::new();
+        }
+        let mine: BTreeSet<&String> = job.touched.iter().filter(|f| !job.applied.is_file_applied(f)).collect();
+        if mine.is_empty() {
             return Vec::new();
         }
         self.jobs
             .iter()
-            .filter(|o| o.id != id && o.worktree.is_some() && !o.applied && o.status != Status::Cancelled)
+            .filter(|o| o.id != id && o.worktree.is_some() && !o.is_fully_applied() && o.status != Status::Cancelled)
             .filter_map(|o| {
-                let shared: Vec<String> = job.touched.intersection(&o.touched).cloned().collect();
+                let shared: Vec<String> = mine
+                    .iter()
+                    .filter(|f| o.touched.contains(**f) && !o.applied.is_file_applied(f))
+                    .map(|f| (*f).clone())
+                    .collect();
                 (!shared.is_empty()).then_some((o.id, shared))
             })
             .collect()
@@ -6091,23 +6574,71 @@ impl Session {
         Ok(())
     }
 
+    /// Refuses operations on a copy job whose ownership moved to a follow-up turn.
+    pub fn active_copy(&self, id: usize) -> Result<&Job, String> {
+        let job = self.job(id)?;
+        if let Some(next) = job.continued_by {
+            return Err(format!("#{id} continued as #{next}; use #{next}"));
+        }
+        Ok(job)
+    }
+
     /// The job's change against its base, untracked files included, as a binary patch (also saved in the job
     /// folder).
     pub fn diff(&self, id: usize) -> Result<String, String> {
-        let job = self.job(id)?;
+        let job = self.active_copy(id)?;
         let (Some(wt), Some(base)) = (&job.worktree, &job.base) else {
             return Err(format!("#{id} is not a write job with a worktree"));
         };
         git(wt, &["add", "-A"])?;
-        let patch = git_raw(wt, &["diff", "--cached", "--binary", base])?;
+        let patch = copy_patch::git_literal_raw(
+            wt,
+            &[
+                "diff",
+                "--cached",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--binary",
+                base,
+            ],
+        )?;
         fs::write(job.dir.join("change.patch"), &patch).map_err(|e| e.to_string())?;
         Ok(String::from_utf8_lossy(&patch).into_owned())
     }
 
-    /// Applies a finished write job's change to the owner's files. Nothing is staged or committed. The copy began
-    /// as the folder was, so the change applies onto it as it is, uncommitted changes and all; where the folder has
-    /// moved on (a commit since), a clean tree gets a three-way merge. Anything else that does not apply leaves both
-    /// the folder and the job as they were.
+    /// `/diff N`: list changed files with lines added/removed, rename cross-links, and applied markers.
+    pub fn diff_summary(&self, id: usize) -> Result<String, String> {
+        let job = self.active_copy(id)?;
+        let (Some(wt), Some(base)) = (&job.worktree, &job.base) else {
+            return Err(format!("#{id} is not a write job with a worktree"));
+        };
+        let entries = copy_patch::list_diff_files(wt, base)?;
+        Ok(copy_patch::format_file_list(id, &entries, &job.applied))
+    }
+
+    /// `/diff N PATH`: show one file's change with numbered hunks and persist the snapshot for `/apply N PATH:1,3`.
+    pub fn diff_file(&self, id: usize, path: &str) -> Result<String, String> {
+        let job = self.active_copy(id)?;
+        let (Some(wt), Some(base)) = (&job.worktree, &job.base) else {
+            return Err(format!("#{id} is not a write job with a worktree"));
+        };
+        let entry = copy_patch::load_file_entry(wt, base, path)?;
+        if entry.supports_hunks() {
+            let mut snaps = copy_patch::load_snapshots(&job.dir);
+            snaps.insert(
+                path.to_string(),
+                copy_patch::DiffSnapshot {
+                    patch_sha: copy_patch::patch_sha(&entry.raw_patch),
+                    hunks: entry.hunks.iter().map(|h| h.fingerprint.clone()).collect(),
+                },
+            );
+            copy_patch::save_snapshots(&job.dir, &snaps)?;
+        }
+        Ok(copy_patch::format_file_diff(id, &entry, &job.applied))
+    }
+
+    /// Applies all remaining unapplied parts of a finished write job's change to the owner's files.
     pub fn apply(&mut self, id: usize) -> Result<String, String> {
         self.apply_with_override(id, false)
     }
@@ -6115,74 +6646,408 @@ impl Session {
     /// Like `apply`, with an explicit `allow_protected` override for diffs that touch paths listed
     /// in `ringo.guardrails.json`.
     pub fn apply_with_override(&mut self, id: usize, allow_protected: bool) -> Result<String, String> {
-        let job = self.job(id)?;
-        if job.status != Status::Done {
-            return Err(format!("#{id} has not finished successfully"));
-        }
-        if job.applied {
-            return Err(format!("#{id} was already applied"));
-        }
+        self.apply_selection(id, &[], allow_protected)
+    }
+
+    /// Applies all remaining changes (`specs` empty), specific files (`PATH...`), or selected hunks (`PATH:1,3`).
+    /// Checks guardrails against only what is being applied, validates the patch before touching disk, and leaves
+    /// the folder, index, and job untouched on any refusal.
+    pub fn apply_selection(&mut self, id: usize, specs: &[String], allow_protected: bool) -> Result<String, String> {
+        let (wt, base, job_dir, applied_before) = {
+            let job = self.active_copy(id)?;
+            if job.status != Status::Done {
+                return Err(format!("#{id} has not finished successfully"));
+            }
+            if job.is_fully_applied() && specs.is_empty() {
+                return Err(format!("#{id} was already applied"));
+            }
+            let (Some(wt), Some(base)) = (&job.worktree, &job.base) else {
+                return Err(format!("#{id} is not a write job with a worktree"));
+            };
+            (wt.clone(), base.clone(), job.dir.clone(), job.applied.clone())
+        };
         self.idle(&format!("/apply {id}"))?;
-        let patch = self.diff(id)?;
-        if patch.is_empty() {
+
+        let entries = copy_patch::list_diff_files(&wt, &base)?;
+        if entries.is_empty() {
             return Err(format!("#{id} changed nothing"));
         }
-        if let Some(g) = guardrails::Guardrails::load(&self.repo)? {
-            let job = self.job(id)?;
-            if let (Some(wt), Some(base)) = (&job.worktree, &job.base) {
-                let raw = git_raw(
-                    wt,
-                    &[
-                        "-c",
-                        "core.quotepath=false",
-                        "diff",
-                        "--cached",
-                        "--no-renames",
-                        "--name-only",
-                        "-z",
-                        base,
-                    ],
-                )?;
-                let changed: Vec<String> = raw
-                    .split(|&b| b == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8_lossy(s).into_owned())
-                    .collect();
-                let hits = g.protected_hits(&changed);
-                if !hits.is_empty() && !allow_protected {
-                    return Err(format!(
-                        "guardrail blocked /apply #{id}: touches protected path(s): {}.\nInspect with /diff {id}, or run `/apply {id} --allow-protected` if intentional.",
-                        hits.join(", ")
-                    ));
+
+        let mut selected_patch: Vec<u8> = Vec::new();
+        let mut selected_paths: Vec<String> = Vec::new();
+        let mut apply_whole: Vec<(String, String)> = Vec::new();
+        let mut apply_hunks: Vec<(String, String, usize)> = Vec::new();
+        let selecting_all = specs.is_empty();
+
+        if selecting_all {
+            for entry in &entries {
+                if let Some(bytes) = copy_patch::build_remaining_hunk_patch(entry, &applied_before) {
+                    selected_patch.extend_from_slice(&bytes);
+                    selected_paths.push(entry.path.clone());
+                    apply_whole.push((entry.path.clone(), copy_patch::patch_sha(&entry.raw_patch)));
+                }
+            }
+            if selected_paths.is_empty() {
+                self.jobs[id - 1].applied.mark_all(
+                    entries
+                        .into_iter()
+                        .map(|e| (e.path, copy_patch::patch_sha(&e.raw_patch))),
+                );
+                return Err(format!("#{id} was already applied"));
+            }
+        } else {
+            let mut snaps = copy_patch::load_snapshots(&job_dir);
+            let mut seen_paths = BTreeSet::new();
+            for raw_spec in specs {
+                let (path, wanted_hunks) = copy_patch::parse_hunk_spec(raw_spec)?;
+                let entry = entries
+                    .iter()
+                    .find(|e| e.path == path)
+                    .ok_or_else(|| format!("#{id}: `{path}` is not changed in this copy"))?;
+                if applied_before.is_entry_applied(entry) {
+                    return Err(format!("#{id}: `{path}` was already applied"));
+                }
+                if !seen_paths.insert(path.clone()) {
+                    return Err(format!("#{id}: `{path}` was named more than once"));
+                }
+                match wanted_hunks {
+                    None => {
+                        let Some(bytes) = copy_patch::build_remaining_hunk_patch(entry, &applied_before) else {
+                            return Err(format!("#{id}: `{path}` was already applied"));
+                        };
+                        selected_patch.extend_from_slice(&bytes);
+                        selected_paths.push(path.clone());
+                        apply_whole.push((path, copy_patch::patch_sha(&entry.raw_patch)));
+                    }
+                    Some(indices) => {
+                        if !entry.supports_hunks() {
+                            let reason = entry.whole_reason().unwrap_or("whole file only");
+                            return Err(format!(
+                                "#{id}: `{path}` ({reason}) cannot be applied by hunk; apply it whole with `/apply {id} {path}`"
+                            ));
+                        }
+                        let live_sha = copy_patch::patch_sha(&entry.raw_patch);
+                        let stale = snaps.get(&path).is_none_or(|snap| snap.patch_sha != live_sha);
+                        if stale {
+                            snaps.insert(
+                                path.clone(),
+                                copy_patch::DiffSnapshot {
+                                    patch_sha: live_sha,
+                                    hunks: entry.hunks.iter().map(|h| h.fingerprint.clone()).collect(),
+                                },
+                            );
+                            let _ = copy_patch::save_snapshots(&job_dir, &snaps);
+                            let refreshed = copy_patch::format_file_diff(id, entry, &applied_before);
+                            return Err(format!(
+                                "the copy changed since `/diff {id} {path}` was shown (or it was not shown yet); nothing was applied. Showing it again:\n{refreshed}"
+                            ));
+                        }
+                        let (bytes, picked) = copy_patch::build_hunk_patch(&entry.raw_patch, &indices)?;
+                        for hunk in &picked {
+                            if applied_before.is_hunk_applied(&path, &hunk.fingerprint) {
+                                return Err(format!(
+                                    "#{id}: `{path}` hunk {} was already applied; nothing was applied",
+                                    hunk.index
+                                ));
+                            }
+                        }
+                        let total = entry.hunks.len();
+                        selected_patch.extend_from_slice(&bytes);
+                        selected_paths.push(path.clone());
+                        for hunk in picked {
+                            apply_hunks.push((path.clone(), hunk.fingerprint, total));
+                        }
+                    }
                 }
             }
         }
-        let file = self.job(id)?.dir.join("change.patch").to_string_lossy().into_owned();
-        if git(&self.repo, &["apply", "--check", &file]).is_ok() {
-            git(&self.repo, &["apply", &file])?;
-        } else if git(&self.repo, &["status", "--porcelain"])?.is_empty() {
-            git(&self.repo, &["apply", "--check", "--3way", &file])
-                .map_err(|e| format!("{e}\n#{id} is untouched; inspect it with /diff {id}"))?;
-            git(&self.repo, &["apply", "--3way", &file])?;
-        } else {
-            return Err(format!(
-                "your files changed where #{id} edits them, so nothing was applied; /diff {id} shows its \
-                                change (commit or stash yours and /apply {id} again for a three-way merge)"
-            ));
+
+        // Guardrails check ONLY what is being applied, not the whole change.
+        if let Some(g) = guardrails::Guardrails::load(&self.repo)? {
+            let hits = g.protected_hits(&selected_paths);
+            if !hits.is_empty() && !allow_protected {
+                return Err(format!(
+                    "guardrail blocked /apply #{id}: touches protected path(s): {}.\nInspect with /diff {id}, or run `/apply {id} --allow-protected` if intentional.",
+                    hits.join(", ")
+                ));
+            }
         }
-        self.jobs[id - 1].applied = true;
-        git(&self.repo, &["apply", "--stat", &file])
+
+        let tmp_patch = job_dir.join("apply.patch");
+        fs::write(&tmp_patch, &selected_patch).map_err(|e| e.to_string())?;
+        let file = tmp_patch.to_string_lossy().into_owned();
+        let stat_result = (|| -> Result<String, String> {
+            let use_3way = if git(&self.repo, &["apply", "--check", &file]).is_ok() {
+                false
+            } else if git(&self.repo, &["--no-optional-locks", "status", "--porcelain"])?.is_empty() {
+                git(&self.repo, &["apply", "--check", "--3way", &file])
+                    .map_err(|e| format!("{e}\n#{id} is untouched; inspect it with /diff {id}"))?;
+                true
+            } else {
+                return Err(format!(
+                    "your files changed where #{id} edits them, so nothing was applied; /diff {id} shows its \
+                                    change (commit or stash yours and /apply {id} again for a three-way merge)"
+                ));
+            };
+            let stat = git(&self.repo, &["apply", "--stat", &file])?;
+            if use_3way {
+                git(&self.repo, &["apply", "--3way", &file])?;
+            } else {
+                git(&self.repo, &["apply", &file])?;
+            }
+            Ok(stat)
+        })();
+        let _ = fs::remove_file(&tmp_patch);
+        let stat = stat_result?;
+
+        let applied = &mut self.jobs[id - 1].applied;
+        if selecting_all {
+            applied.mark_all(
+                entries
+                    .iter()
+                    .map(|e| (e.path.clone(), copy_patch::patch_sha(&e.raw_patch))),
+            );
+        } else {
+            for (p, sha) in apply_whole {
+                applied.mark_file_applied_with_sha(&p, sha);
+            }
+            for (p, fp, total) in apply_hunks {
+                applied.mark_hunk_applied(&p, fp, total);
+            }
+            if entries.iter().all(|e| applied.is_entry_applied(e)) {
+                applied.applied_all = true;
+            }
+        }
+        Ok(stat)
     }
 
-    /// Removes a finished write job's worktree (its folder and logs stay).
+    /// Removes a finished write job's worktree (its folder and logs stay). Refuses when changes were not applied
+    /// unless `force` is true; an unchanged copy goes at once.
     pub fn drop_worktree(&mut self, id: usize) -> Result<(), String> {
-        let job = self.job(id)?;
+        self.drop_worktree_with_force(id, false)
+    }
+
+    pub fn drop_worktree_with_force(&mut self, id: usize, force: bool) -> Result<(), String> {
+        let job = self.active_copy(id)?;
         if job.running() {
             return Err(format!("#{id} is running; /kill it first"));
         }
         let wt = job.worktree.clone().ok_or(format!("#{id} has no worktree"))?;
+        if !force && !job.unchanged && !job.is_fully_applied() {
+            let has_unapplied = match &job.base {
+                Some(base) if wt.is_dir() => {
+                    copy_patch::git_literal_raw(&wt, &["diff", "--no-renames", "--name-status", "-z", base])
+                        .and_then(|raw| copy_patch::parse_name_status_z(&raw))
+                        .map(|statuses| {
+                            statuses.iter().any(|(_, path)| {
+                                if !job.applied.is_file_applied(path) {
+                                    return true;
+                                }
+                                if let Some(saved_sha) = job.applied.file_hashes.get(path) {
+                                    let live = copy_patch::git_literal_raw(
+                                        &wt,
+                                        &[
+                                            "diff",
+                                            "--no-renames",
+                                            "--no-ext-diff",
+                                            "--no-textconv",
+                                            "--binary",
+                                            base,
+                                            "--",
+                                            path,
+                                        ],
+                                    );
+                                    return match live {
+                                        Ok(bytes) => &copy_patch::patch_sha(&bytes) != saved_sha,
+                                        Err(_) => true,
+                                    };
+                                }
+                                false
+                            })
+                        })
+                        .unwrap_or(true)
+                        || git(&wt, &["ls-files", "--others", "--exclude-standard"])
+                            .map(|u| !u.is_empty())
+                            .unwrap_or(true)
+                }
+                _ => true,
+            };
+            if has_unapplied {
+                return Err(format!(
+                    "#{id} has changes that were not applied; inspect with /diff {id}, apply with /apply {id}, or run /drop {id} --force to remove it"
+                ));
+            }
+        }
         git(&self.repo, &["worktree", "remove", "--force", &wt.to_string_lossy()])?;
         self.jobs[id - 1].worktree = None;
+        Ok(())
+    }
+
+    /// `/note N PATH:LINE TEXT`: saves a comment on a line of job N's change beside the job.
+    pub fn add_note(&mut self, id: usize, path: &str, line: usize, text: &str) -> Result<ReviewNote, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("note text cannot be empty".into());
+        }
+        let (wt, base, job_dir) = {
+            let job = self.active_copy(id)?;
+            let (Some(wt), Some(base)) = (&job.worktree, &job.base) else {
+                return Err(format!("#{id} is not a write job with a worktree"));
+            };
+            (wt.clone(), base.clone(), job.dir.clone())
+        };
+        let line_text = copy_patch::extract_line_from_patch(&wt, &base, path, line)?;
+        let note = ReviewNote {
+            path: path.to_string(),
+            line,
+            line_text,
+            text: text.to_string(),
+            sent: false,
+        };
+        let job = &mut self.jobs[id - 1];
+        job.notes.push(note.clone());
+        copy_patch::save_notes(&job_dir, &job.notes)?;
+        Ok(note)
+    }
+
+    /// `/note N`: returns all comments kept beside job N.
+    pub fn list_notes(&self, id: usize) -> Result<Vec<ReviewNote>, String> {
+        let job = self.active_copy(id)?;
+        Ok(job.notes.clone())
+    }
+
+    /// `/note N send`: sends all unsent notes in one turn in the same copy and same conversation.
+    pub fn send_notes(&mut self, id: usize) -> Result<usize, String> {
+        let (agent, unsent) = {
+            let job = self.active_copy(id)?;
+            let Kind::Agent { agent, write: true } = job.kind else {
+                return Err(format!("#{id} is not a write job"));
+            };
+            let unsent: Vec<ReviewNote> = job.notes.iter().filter(|n| !n.sent).cloned().collect();
+            (agent, unsent)
+        };
+        if unsent.is_empty() {
+            return Err(format!("#{id} has no unsent notes"));
+        }
+        let mut prompt = String::from(
+            "Please address these review comments in this copy. Each lists the file, line, line text from the change, and comment:\n",
+        );
+        for (i, n) in unsent.iter().enumerate() {
+            prompt.push_str(&format!(
+                "\n{}. {}:{}\n   Line: {}\n   Comment: {}\n",
+                i + 1,
+                n.path.replace("[image:", "[image :"),
+                n.line,
+                n.line_text.replace("[image:", "[image :"),
+                n.text.replace("[image:", "[image :")
+            ));
+        }
+        let new_id = self.launch_turn(
+            agent,
+            true,
+            &prompt,
+            None,
+            By::FollowUp {
+                from: id,
+                mark_notes_sent: true,
+            },
+        )?;
+        Ok(new_id)
+    }
+
+    /// Starts a follow-up turn in the same copy and same conversation as job `id`.
+    /// Never runs `{#N}`, `@file`, or `[image:...]` expansion on `prompt`, and leaves unsent `/note` comments intact.
+    pub fn launch_copy_followup(&mut self, id: usize, agent: Agent, prompt: &str) -> Result<usize, String> {
+        self.launch_turn(
+            agent,
+            true,
+            prompt,
+            None,
+            By::FollowUp {
+                from: id,
+                mark_notes_sent: false,
+            },
+        )
+    }
+
+    /// Prepares `/commit N [NAME]` without mutating the repo, index, branch, or stash.
+    pub fn prepare_commit(&self, id: usize, requested_name: Option<&str>) -> Result<copy_git::CommitPlan, String> {
+        if !self.git {
+            return Err("/commit needs a git project".into());
+        }
+        let job = self.active_copy(id)?;
+        if job.running() {
+            return Err(format!("#{id} is running; wait for it to finish"));
+        }
+        if job.status != Status::Done {
+            return Err(format!("#{id} has not finished successfully"));
+        }
+        let (head_then, base_tree, result_tree) = match (&job.worktree, &job.base, &job.before, &job.after) {
+            (Some(wt), Some(base), ..) => {
+                git(wt, &["add", "-A"])?;
+                let result_tree = git(wt, &["write-tree"])?;
+                let base_tree = git(&self.repo, &["rev-parse", "--verify", &format!("{base}^{{tree}}")])?;
+                let head_then = job
+                    .head_then
+                    .clone()
+                    .or_else(|| git(&self.repo, &["rev-parse", "--verify", "-q", &format!("{base}^")]).ok())
+                    .ok_or_else(|| format!("the folder had no commit when #{id} began"))?;
+                (head_then, base_tree, result_tree)
+            }
+            (_, _, Some(before), Some(after)) => {
+                let head_then = job
+                    .head_then
+                    .clone()
+                    .ok_or_else(|| format!("the folder's starting commit was not recorded for #{id}"))?;
+                (head_then, before.clone(), after.clone())
+            }
+            _ => {
+                return Err(format!(
+                    "#{id} has no recorded change (neither a copy nor a before/after snapshot)"
+                ));
+            }
+        };
+        copy_git::prepare_commit_plan(
+            &self.repo,
+            id,
+            &job.title_full,
+            requested_name,
+            &head_then,
+            &base_tree,
+            &result_tree,
+        )
+    }
+
+    /// Executes a previously shown `CommitPlan` without running any commit hooks.
+    pub fn execute_commit(&mut self, plan: &copy_git::CommitPlan) -> Result<String, String> {
+        let sha = copy_git::execute_commit_plan(&self.repo, plan)?;
+        self.record_committed(plan, sha)
+    }
+
+    /// Records a committed branch on job `plan.job_id`, clearing any stale push/PR linkage.
+    pub fn record_committed(&mut self, plan: &copy_git::CommitPlan, sha: String) -> Result<String, String> {
+        let _ = self.job(plan.job_id)?;
+        let job = &mut self.jobs[plan.job_id - 1];
+        job.branch = Some(plan.branch.clone());
+        job.commit_sha = Some(sha.clone());
+        job.pushed_remote = None;
+        job.pr = None;
+        Ok(copy_git::format_commit_result(plan, &sha))
+    }
+
+    /// Records the remote to which job `id`'s branch was pushed.
+    pub fn record_pushed(&mut self, id: usize, remote: String) -> Result<(), String> {
+        let job = self.job(id)?;
+        let _ = job;
+        self.jobs[id - 1].pushed_remote = Some(remote);
+        Ok(())
+    }
+
+    /// Records the pull request linked to job `id`.
+    pub fn record_pr(&mut self, id: usize, pr: copy_git::PrState) -> Result<(), String> {
+        let job = self.job(id)?;
+        let _ = job;
+        self.jobs[id - 1].pr = Some(pr);
         Ok(())
     }
 
@@ -6207,7 +7072,10 @@ impl Session {
                 ));
             }
             out.push_str(&rest[..start]);
-            out.push_str(&format!("\n--- reply of job #{n} ---\n{}\n", job.reply().trim_end()));
+            out.push_str(&format!(
+                "\n--- reply of job #{n} ---\n{}\n",
+                job.reply().trim_end().replace("[image:", "[image :")
+            ));
             // The change as text: a binary file is one "Binary files ... differ" line, not base85 the agent cannot
             // read (a 20 KB binary file was 19,546 tokens of it). /apply keeps the binary patch.
             let patch = match (&job.worktree, &job.base, &job.before, &job.after) {
@@ -6221,7 +7089,7 @@ impl Session {
             if let Some(patch) = patch.filter(|p| !p.is_empty()) {
                 out.push_str(&format!(
                     "--- change made by job #{n} ---\n{}\n",
-                    String::from_utf8_lossy(&patch)
+                    String::from_utf8_lossy(&patch).replace("[image:", "[image :")
                 ));
             }
             out.push_str("---\n");
@@ -6229,6 +7097,15 @@ impl Session {
         }
         out.push_str(rest);
         Ok(out)
+    }
+
+    /// `prompt` with `{#N}` inlined, then what the mentions in `words`, the owner's own part of it, add. Text a mention
+    /// or a handoff brought in is not scanned again.
+    pub fn expand_owner(&self, prompt: &str, words: &str, agents: &[&str]) -> Result<(String, Option<String>), String> {
+        let mentioned = mentions::expand(words, &self.repo, self.git, agents)?;
+        let mut text = self.expand(prompt)?;
+        text.push_str(mentioned.text.strip_prefix(words).unwrap_or(""));
+        Ok((text, mentioned.note))
     }
 
     /// Stops every running job (the shell is closing).
@@ -9047,30 +9924,9 @@ sleep 10 & wait $!"#;
             s.allowed.insert("Edit(/opt/x/**)".into());
             assert!(judged(&s, Path::new("/opt/x")) && !judged(&s, Path::new("/opt/xy")));
             s.pump();
-            let mut got = access().write;
-            got.sort();
             let mut expected = vec![PathBuf::from("/opt/x"), other.clone()];
             expected.sort();
-            assert_eq!(got, expected);
-
-            // Approving a sandboxed `run` for the session must never auto-approve unsandboxed `run!`.
-            let mut ask_s = record_session();
-            (ask_s.native_strict, ask_s.mode) = (true, Mode::Ask);
-            let aid = ask_s.new_job(Kind::Agent { agent, write: true }, "x").unwrap();
-            ask_s.jobs[aid - 1].judged = true;
-            let send = |s: &mut Session, steps: &str| -> Option<String> {
-                let input = serde_json::json!({ "steps": steps });
-                let p = parse::work_permission("0".into(), &input, Path::new(""), None);
-                s.tx.send(Event::Note(aid, Note::Permission(p))).unwrap();
-                s.pump();
-                s.jobs[aid - 1].asks.back().map(|p| p.what.clone())
-            };
-            assert!(send(&mut ask_s, "run ls").is_some());
-            ask_s.decide(aid, Decision::Session).unwrap();
-            assert_eq!(send(&mut ask_s, "run ls"), None, "{name}: sandboxed run should reuse session grant");
-            assert!(send(&mut ask_s, "run! ls").is_some(), "{name}: sandboxed grant must NOT escalate to run!");
-            ask_s.decide(aid, Decision::Session).unwrap();
-            assert_eq!(send(&mut ask_s, "run! ls"), None, "{name}: explicit free session grant should allow run!");
+            assert_eq!(access().write, expected);
 
             // a switch down of the mode reaches the running turn; Codex's commands go on, without the network
             s.mode = Mode::Ask;
@@ -9093,6 +9949,55 @@ sleep 10 & wait $!"#;
             s.decide(id, Decision::Deny).unwrap();
             assert!(!typed(&s, "type @1 sudo ls").0 && typed(&s, "type @1 ls").0);
         }
+    }
+
+    /// Approving a sandboxed `run` for the session must never silently escalate to an unsandboxed `run!`.
+    #[cfg(unix)]
+    #[test]
+    fn session_approval_of_sandboxed_run_never_escalates_to_free_run() {
+        let mut s = record_session();
+        (s.native_strict, s.mode) = (true, Mode::Ask);
+        let agent = Agent::from_name("claude").unwrap();
+        let id = s.new_job(Kind::Agent { agent, write: false }, "x").unwrap();
+        let file = s.dir.join("access-escalation.json");
+        s.jobs[id - 1].judged = true;
+        s.jobs[id - 1].leave = Some(Leave {
+            file,
+            edit: true,
+            boxed: true,
+            access: Default::default(),
+        });
+        s.put_access(id, s.access(id)).unwrap();
+        let ask = |s: &mut Session, steps: &str| -> Option<String> {
+            let input = serde_json::json!({ "steps": steps });
+            let p = parse::work_permission("0".into(), &input, Path::new(""), None);
+            s.tx.send(Event::Note(id, Note::Permission(p))).unwrap();
+            s.pump();
+            s.jobs[id - 1].asks.back().map(|p| p.what.clone())
+        };
+
+        // 1. In Ask mode, approving sandboxed `run cargo test` for the session allows later `run cargo test`,
+        //    but `run! cargo test` (outside the sandbox) must still prompt.
+        assert!(ask(&mut s, "run cargo test").is_some());
+        s.decide(id, Decision::Session).unwrap();
+        assert_eq!(ask(&mut s, "run cargo test --lib"), None);
+        assert!(
+            ask(&mut s, "run! cargo test --lib").is_some(),
+            "session approval of sandboxed run must not auto-allow run!"
+        );
+        s.decide(id, Decision::Deny).unwrap();
+
+        // 2. In Auto mode, approving a mixed call (`run ls` + `run! docker ps`) for the session allows
+        //    `run! docker ps`, but must not allow `run! ls`.
+        s.mode = Mode::Auto;
+        assert!(ask(&mut s, "run ls\nrun! docker ps").is_some());
+        s.decide(id, Decision::Session).unwrap();
+        assert_eq!(ask(&mut s, "run! docker ps"), None);
+        assert!(
+            ask(&mut s, "run! ls").is_some(),
+            "mixed call session approval must not promote sandboxed `run ls` to `run! ls`"
+        );
+        s.decide(id, Decision::Deny).unwrap();
     }
 
     #[test]
@@ -11338,5 +12243,33 @@ mod release_home_tests {
         std::fs::write(dir.join("ringo.py"), "").unwrap();
         assert_eq!(super::release_home(Some(&exe), &dir, "commit"), dir);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn search_skips_a_damaged_file_and_cleans_a_name() {
+        let root = std::env::temp_dir().join(format!("ringo-search-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let good = root.join("shell/1");
+        let bad = root.join("shell/2");
+        fs::create_dir_all(&good).unwrap();
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(
+            good.join(KEPT),
+            r#"{"folder":"/proj","about":"fix it","name":"alpha\u001b]9;x","saved":2,"conversation":null}"#,
+        )
+        .unwrap();
+        fs::write(good.join("conversation.txt"), "the parser is slow\n").unwrap();
+        fs::write(bad.join(KEPT), "not json").unwrap();
+        let (found, damaged) = search_kept(&root, "parser");
+        assert_eq!(damaged, 1);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].matched.contains("parser"));
+        assert_eq!(clean_shown(&found[0].name), "alpha]9;x");
+        fs::remove_dir_all(root).unwrap();
     }
 }

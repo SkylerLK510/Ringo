@@ -204,55 +204,44 @@ impl Wants {
     /// The rules "allow for this session" adds. None at all when a part of the call has none: a yes to it would then
     /// allow less than was shown.
     pub fn rules(&self) -> Vec<String> {
-        let (mut kept, free) = self.split_rules();
-        for rule in free {
-            if !kept.contains(&rule) {
-                kept.push(rule);
+        let commands: Vec<String> = self.commands.iter().map(|c| c.command.clone()).collect();
+        let mut out = rules(&commands);
+        if out.is_empty() && !commands.is_empty() {
+            return out;
+        }
+        for typing in &self.typing {
+            match typing.rule() {
+                Some(rule) if !out.contains(&rule) => out.push(rule),
+                Some(_) => {}
+                None => return Vec::new(),
             }
         }
-        kept
+        for (tool, paths) in [("Read", &self.reads), ("Edit", &self.writes)] {
+            if paths.iter().any(|p| sight::is_too_wide(Path::new(p))) {
+                return Vec::new();
+            }
+            for rule in paths.iter().map(|p| folder_rule(tool, p)) {
+                if !out.contains(&rule) {
+                    out.push(rule);
+                }
+            }
+        }
+        out
     }
 
-    /// Splits "allow for this session" rules into `(sandboxed_and_other_rules, free_command_rules)` so approving a
-    /// sandboxed `run` command never escalates to an unsandboxed `run!` command. Returns empty vectors if any part
-    /// of the call cannot be expressed as a session rule.
-    pub fn split_rules(&self) -> (Vec<String>, Vec<String>) {
-        let all_commands: Vec<String> = self.commands.iter().map(|c| c.command.clone()).collect();
-        if !all_commands.is_empty() && rules(&all_commands).is_empty() {
-            return (Vec::new(), Vec::new());
+    /// Command rules for steps that explicitly asked to run outside Ringo's sandbox (`free: true`).
+    /// Empty when `self.rules()` is empty so a call that cannot be allowed for the session grants no partial rules.
+    pub fn free_command_rules(&self) -> Vec<String> {
+        if self.rules().is_empty() {
+            return Vec::new();
         }
-        let caged: Vec<String> = self
-            .commands
-            .iter()
-            .filter(|c| !c.free)
-            .map(|c| c.command.clone())
-            .collect();
-        let free_cmds: Vec<String> = self
+        let commands: Vec<String> = self
             .commands
             .iter()
             .filter(|c| c.free)
             .map(|c| c.command.clone())
             .collect();
-        let mut kept = rules(&caged);
-        let free = rules(&free_cmds);
-        for typing in &self.typing {
-            match typing.rule() {
-                Some(rule) if !kept.contains(&rule) => kept.push(rule),
-                Some(_) => {}
-                None => return (Vec::new(), Vec::new()),
-            }
-        }
-        for (tool, paths) in [("Read", &self.reads), ("Edit", &self.writes)] {
-            if paths.iter().any(|p| sight::is_too_wide(Path::new(p))) {
-                return (Vec::new(), Vec::new());
-            }
-            for rule in paths.iter().map(|p| folder_rule(tool, p)) {
-                if !kept.contains(&rule) {
-                    kept.push(rule);
-                }
-            }
-        }
-        (kept, free)
+        rules(&commands)
     }
 }
 
@@ -513,5 +502,16 @@ mod tests {
         assert!(goes_ahead("cargo test --release", &given));
         assert!(!goes_ahead("cargo test --release && rm x", &given));
         assert!(!goes_ahead("rm x", &given));
+
+        let mixed = wants(&json!("run cargo test\nrun! docker ps"), Path::new("/work"), None);
+        assert_eq!(mixed.rules(), ["Bash(cargo test:*)", "Bash(docker ps)"]);
+        assert_eq!(mixed.free_command_rules(), ["Bash(docker ps)"]);
+
+        let sandboxed_only = wants(&json!("run cargo test"), Path::new("/work"), None);
+        assert_eq!(sandboxed_only.rules(), ["Bash(cargo test:*)"]);
+        assert!(sandboxed_only.free_command_rules().is_empty());
+
+        let wild = wants(&json!("run ls *\nrun! docker ps"), Path::new("/work"), None);
+        assert!(wild.rules().is_empty() && wild.free_command_rules().is_empty());
     }
 }

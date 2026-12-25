@@ -1089,12 +1089,7 @@ impl Session {
                 }
                 (false, _) => "Commands run in Ringo's sandbox, which writes nothing here and has no network. ",
             });
-            for rule in self
-            .free_rules
-            .iter()
-            .chain(&self.allowed_free)
-            .filter(|r| judged && r.starts_with("Bash("))
-        {
+            for rule in self.free_rules.iter().filter(|r| judged && r.starts_with("Bash(")) {
                 args.extend(["--free-rule".into(), rule.clone()]);
             }
         } else if codex && waits(adapter) {
