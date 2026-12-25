@@ -176,6 +176,12 @@ impl Parser {
                     turn: turn.to_string(),
                 }];
             }
+            if id.as_u64() == Some(super::CODEX_LOGIN_ID) && self.bills_key {
+                return match m.pointer("/result/type").and_then(Value::as_str) {
+                    Some("apiKey") => Vec::new(),
+                    _ => self.fail("codex did not sign in with the API key that /billing chose".into()),
+                };
+            }
             if id.as_u64() != Some(1) {
                 return self.fail(format!("codex: an answer to a request never made (id {id})"));
             }
