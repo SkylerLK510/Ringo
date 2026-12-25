@@ -942,6 +942,7 @@ fn driver() {
         subscription_auth: flag("subscription_auth"),
         codex_home: flag("codex_home"),
         lean: flag("lean"),
+        uncached: false,
         watch: watch.clone().map(|w| w as Arc<dyn Watch>),
     };
     let mut res = serde_json::Map::new();

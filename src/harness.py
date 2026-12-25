@@ -561,6 +561,14 @@ def codex_reply(output, name='codex-chatgpt', tools=()):
     return messages[-1], usage
 
 
+def for_plan(backend, plan):
+    """The backend for a run of plan. Claude Code writes every prompt to its cache, which on a subscription costs
+    twice the tokens' price. Passes share their material, so a plan of several reads it back. A plan of one never does."""
+    if backend['style'] != 'claude' or len(plan['passes']) != 1:
+        return backend
+    return {**backend, 'uncached': True}
+
+
 def call(backend, system, message, timeout_s, model=None, watch=None):
     """(reply text, usage) of one isolated, single-turn call through backends.run_isolated (empty folder, no
     TypeSafe key, the whole process session killed on exit). usage is None when the backend does not report it.
@@ -600,7 +608,7 @@ def call(backend, system, message, timeout_s, model=None, watch=None):
         try:
             out = backends.run_isolated([*argv, '--system-prompt-file', str(path), '--output-format', 'json'],
                                        message, timeout_s, subscription_auth=backend.get('subscription_auth', False),
-                                       watch=watch)
+                                       uncached=backend.get('uncached', False), watch=watch)
         except backends.JudgeError as exc:  # a failed call may still have reported its cost
             try:
                 reply = json.loads(getattr(exc, 'stdout', '') or 'null')
@@ -1379,7 +1387,7 @@ def task(args, kind):
         return (time.perf_counter_ns() - started) / 1_000_000_000
     try:
         with TerminalProgress(run, getattr(args, 'progress', 'auto')):
-            text, stats = run_plan(plan, material, b, run, timeout_s=args.timeout, checker_spec=c)
+            text, stats = run_plan(plan, material, for_plan(b, plan), run, timeout_s=args.timeout, checker_spec=c)
     except (backends.JudgeError, ValueError, OSError, subprocess.TimeoutExpired, BudgetExceeded,
             pipelines.NeedVerdicts, KeyboardInterrupt) as exc:
         interrupted = isinstance(exc, KeyboardInterrupt)
