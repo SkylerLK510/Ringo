@@ -1095,7 +1095,7 @@ def run(spec_path, out, call_fn=harness.call, *, progress='auto',
                 guard(timeout)
                 return call_fn(backend, system, message, timeout)
         plan = pipelines.load_plan(HERE / 'plans' / 'review-doc.json' if kind == 'doc' else None, 'review')
-        backend = role_backend(harness.backend(spec['judge']), spec['roles'].get('review'))
+        backend = harness.for_plan(role_backend(harness.backend(spec['judge']), spec['roles'].get('review')), plan)
         extra = []
         if spec_suite:
             extra.append(('spec_tests', '=== spec tests written from the brief alone ===\n' + spec_summary(last_spec)))

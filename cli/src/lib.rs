@@ -130,6 +130,8 @@ impl<W: Write> EventLog<W> {
 const RECORD_BYTES: usize = 60_000;
 /// The most a fresh start's anchor takes of RECORD_BYTES: a pointer to the task assignment and one failure line.
 const ANCHOR_BYTES: usize = 2_048;
+/// The most `Session::handoff_pins` adds to a fresh start.
+const PINS_BYTES: usize = 800;
 /// The most of the owner's first message the inline record pins at its top when a long session leaves turn #1 out.
 const OWNER_PIN_BYTES: usize = 2_000;
 /// When a long session leaves turns out, the owner's words in them stay inline (a correction in a middle turn is
@@ -615,17 +617,19 @@ pub struct Job {
     started_fresh: bool,
     /// Each model call's input side, in order (`Note::CallInput`): the fixed/carry/growth split of the usage record.
     call_inputs: Vec<u64>,
-    /// Reported cache reads and writes on the first Claude call, if both counts were available.
-    pub claude_opening_cache: Option<(u64, u64)>,
-    /// Idle gap (seconds) observed when this resumed turn started, for empirical cache-TTL learning.
-    opening_idle_s: Option<u64>,
-    /// Prior context fill (tokens) when this resumed turn started, for empirical cache-TTL learning.
-    opening_prior_fills: u64,
+    /// Reported cache reads and writes on the turn's first call, if both counts were available.
+    pub opening_cache: Option<(u64, u64)>,
+    /// A resumed turn, as it started: how long the agent had been idle, how full its conversation was, and its
+    /// measured fixed base. What `learn_cache_ttl` reads the opening call against.
+    opening_resumed: Option<(u64, u64, u64)>,
     /// The agent CLI's version, as it told it (Codex's initialize answer, Claude's system/init): the usage row's `cli_version`.
     cli_version: Option<String>,
     /// The wall-clock time the job started: `started` is monotonic and does not run while the computer sleeps, so
     /// the two clocks disagree by the length of a sleep (see `awake::slept_secs`).
     wall_start: SystemTime,
+    /// The wall-clock time the job ended: unlike `started.elapsed()`, this advances while the computer sleeps,
+    /// so prompt-cache idle detection stays accurate across Mac sleep.
+    wall_end: Option<SystemTime>,
     /// A turn that started fresh from Ringo's record: the inline handoff text and record.md, in bytes.
     record_bytes: Option<(u64, Option<u64>)>,
     /// Only an archive actually referenced in this turn's handoff can be read.
@@ -967,9 +971,12 @@ pub struct Session {
     reached_before: HashSet<Agent>,
     /// How full each agent's conversation is, in tokens, as its latest call read it (see `handoff`).
     context: HashMap<Agent, u64>,
-    /// Empirically learned prompt-cache TTL (seconds) per agent from observed resumed-turn hits/misses,
-    /// overriding the static default TTL when present and persisted in `resume.json`.
-    observed_cache_ttl: HashMap<Agent, u64>,
+    /// What resumed turns told of how long each agent's prompt cache really lives (`context_policy::learn_cache_ttl`),
+    /// kept in `resume.json`.
+    observed_cache_ttl: HashMap<Agent, context_policy::LearnedTtl>,
+    /// Wall-clock end time of each agent's latest completed turn, persisted in `resume.json` so
+    /// cache-warmth / idle compaction stays accurate across `/restart` and `ringo --resume`.
+    last_turn_wall: HashMap<Agent, SystemTime>,
     /// Each agent's model window, as its CLI last reported it (`Note::Window`); kept across `/clear`, as it is the
     /// model's, not the conversation's.
     windows: HashMap<Agent, u64>,
@@ -1948,6 +1955,7 @@ impl Session {
             reached_before: HashSet::new(),
             context: HashMap::new(),
             observed_cache_ttl: HashMap::new(),
+            last_turn_wall: HashMap::new(),
             windows: HashMap::new(),
             heard: HashMap::new(),
             handoff_at: HANDOFF_AT,
@@ -2154,7 +2162,7 @@ impl Session {
                 context_policy::fmt_window(w),
                 context_policy::fmt_window(self.handoff_at)
             ),
-            // RINGO_CONTEXT=static, or an evaluation's policy: the size test alone, the agents' own compaction held off
+            // RINGO_CONTEXT=static, or an evaluation's policy: the size test alone, the agents' own compaction held back
             (Mode::Static, None) if self.handoff_pinned => format!(
                 "static: a conversation past {} starts fresh from Ringo's record",
                 fmt_k(self.handoff_at)
@@ -2447,17 +2455,29 @@ impl Session {
                 self.reasoning_so_far.insert((agent, thread), n);
             }
         }
-        // Empirically learned prompt-cache TTL per agent from earlier resumed turns.
-        let observed_ttls: Vec<(String, u64)> = kept
+        // What earlier resumed turns told of each agent's cache lifetime; one that is too old is not used.
+        let observed_ttls: Vec<(String, context_policy::LearnedTtl)> = kept
             .get_mut("observed_cache_ttl")
             .map(serde_json::Value::take)
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
-        for (name, ttl) in observed_ttls {
-            if ttl >= context_policy::OBSERVED_TTL_MIN_IDLE_S
-                && let Some(agent) = Agent::from_name(&name)
+        for (name, learned) in observed_ttls {
+            if let Some(agent) = Agent::from_name(&name) {
+                self.observed_cache_ttl.insert(agent, learned);
+            }
+        }
+        // Wall-clock end time of each agent's last completed turn, so idle/cold-cache compaction survives
+        // `/restart` and `ringo --resume` instead of resetting `idle_s` to None.
+        let last_turn_wall: Vec<(String, u64)> = kept
+            .get_mut("last_turn_wall")
+            .map(serde_json::Value::take)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        for (name, secs) in last_turn_wall {
+            if let Some(agent) = Agent::from_name(&name).filter(|a| self.threads.contains_key(a))
+                && let Some(ended) = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
             {
-                self.observed_cache_ttl.insert(agent, ttl);
+                self.last_turn_wall.insert(agent, ended);
             }
         }
         // A conversation the provider compacted before the shell ended still owes the complete owner task state: the
@@ -2750,16 +2770,28 @@ impl Session {
             .map(|(&agent, &w)| (agent.name(), w))
             .collect();
         windows.sort();
-        let mut observed_cache_ttl: Vec<(&str, u64)> = self
+        let mut observed_cache_ttl: Vec<(&str, context_policy::LearnedTtl)> = self
             .observed_cache_ttl
             .iter()
-            .map(|(&agent, &ttl)| (agent.name(), ttl))
+            .map(|(&agent, &learned)| (agent.name(), learned))
             .collect();
-        observed_cache_ttl.sort();
+        observed_cache_ttl.sort_by_key(|(name, _)| *name);
+        let mut last_turn_wall: Vec<(&str, u64)> = self
+            .last_turn_wall
+            .iter()
+            .filter(|(agent, _)| self.threads.contains_key(agent))
+            .filter_map(|(&agent, &ended)| {
+                ended
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| (agent.name(), d.as_secs()))
+            })
+            .collect();
+        last_turn_wall.sort();
         let copies = self.kept_copies();
         let kept = serde_json::json!({"threads": self.threads(), "told": self.carry(), "records": self.carry_record(),
                                       "separate": self.separate, "reached": reached, "usage": usage,
-                                      "reasoning": reasoning, "refresh": refresh,
+                                      "reasoning": reasoning, "refresh": refresh, "last_turn_wall": last_turn_wall,
                                       "observed_cache_ttl": observed_cache_ttl,
                                       "windows": windows, "conversation": conversation, "folder": self.repo,
                                       "about": about, "name": self.name, "saved": saved, "task": self.selected_task, "trace": self.trace,
@@ -2816,6 +2848,7 @@ impl Session {
         self.reasoning_so_far.remove(&(agent, old.clone()));
         self.usage_synced.remove(&(agent, old));
         self.context.remove(&agent);
+        self.last_turn_wall.remove(&agent);
         self.task_validators.retain(|(a, _), _| *a != agent);
         true
     }
@@ -2925,7 +2958,7 @@ impl Session {
             .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
             .collect();
         let last = mine.last();
-        let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
+        let idle_s = self.idle_secs(agent, last.map(|j| **j));
         let ttl_s = self.effective_cache_ttl_s(agent);
         let cold = idle_s.is_some_and(|i| i > ttl_s);
         let price = self.price_of(agent);
@@ -2960,13 +2993,77 @@ impl Session {
         ))
     }
 
-    /// Effective prompt-cache TTL for `agent` in seconds: uses empirically learned TTL from
-    /// resumed-turn cache telemetry when available, otherwise falls back to the adapter's default.
+    /// How long `agent`'s prompt cache is taken to live, in seconds: as its own resumed turns showed lately, or else
+    /// the adapter's assumption.
     pub(crate) fn effective_cache_ttl_s(&self, agent: Agent) -> u64 {
+        let default_s = agent.spec().adapter.protocol().cache_ttl_s();
         self.observed_cache_ttl
             .get(&agent)
-            .copied()
-            .unwrap_or_else(|| agent.spec().adapter.protocol().cache_ttl_s())
+            .filter(|l| l.holds(default_s, limits::unix_now()))
+            .map_or(default_s, |l| l.ttl_s)
+    }
+
+    /// What the opening call of a resumed turn that finished says about how long the agent's cache lives. Only a call
+    /// that reported its cache counts, on the model the conversation was on before, is evidence. Returns a log line
+    /// when the lifetime in use changed.
+    fn learn_cache_ttl(&mut self, id: usize) -> Option<String> {
+        let job = &self.jobs[id - 1];
+        let Kind::Agent { agent, write: false } = job.kind else {
+            return None;
+        };
+        let (idle_s, prior_fills, base) = job.opening_resumed?;
+        let (read, _) = job.opening_cache?;
+        let input = *job.call_inputs.first()?;
+        if job.resume_lost {
+            return None;
+        }
+        let before = self.jobs[..id - 1]
+            .iter()
+            .rev()
+            .find(|j| j.lane == job.lane && matches!(j.kind, Kind::Agent { agent: a, write: false } if a == agent));
+        if before.is_some_and(|j| j.model.is_some() && job.model.is_some() && j.model != job.model) {
+            return None; // another model has a cache of its own
+        }
+        let sample = context_policy::CacheSample {
+            idle_s,
+            carried: prior_fills.saturating_sub(base),
+            read: read.saturating_sub(base),
+            uncached: input.saturating_sub(read),
+        };
+        let default_s = agent.spec().adapter.protocol().cache_ttl_s();
+        let was = self.effective_cache_ttl_s(agent);
+        let prior = self.observed_cache_ttl.get(&agent).copied();
+        match context_policy::learn_cache_ttl(prior, default_s, limits::unix_now(), sample) {
+            Some(learned) => self.observed_cache_ttl.insert(agent, learned),
+            None => self.observed_cache_ttl.remove(&agent),
+        };
+        let now = self.effective_cache_ttl_s(agent);
+        (now != was).then(|| {
+            format!(
+                "ctx {}: its cache is now taken to live {}m, not {}m, as its resumed turns showed",
+                agent.name(),
+                now / 60,
+                was / 60
+            )
+        })
+    }
+
+    /// Wall-clock seconds since `agent`'s last completed turn ended, surviving Mac sleep and `/restart`.
+    /// Prefers the in-session `Job::wall_end`, then persisted `last_turn_wall` from `resume.json`;
+    /// falls back to monotonic elapsed if `wall_end` is unset or the system wall clock moved backwards.
+    pub(crate) fn idle_secs(&self, agent: Agent, last: Option<&Job>) -> Option<u64> {
+        if last.is_some_and(|j| j.running()) {
+            return None;
+        }
+        let ended = last
+            .and_then(|j| j.wall_end)
+            .or_else(|| self.last_turn_wall.get(&agent).copied());
+        if let Some(ended) = ended
+            && let Ok(d) = SystemTime::now().duration_since(ended)
+        {
+            return Some(d.as_secs());
+        }
+        last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()))
     }
 
     /// Whether Claude and Codex read turns get the session-scoped `ringo context-server` MCP tools. Opt-in with
@@ -3002,9 +3099,9 @@ impl Session {
                 .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
                 .collect();
             let last = mine.last();
-            let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
+            let idle_s = self.idle_secs(agent, last.map(|j| **j));
             let ttl_s = self.effective_cache_ttl_s(agent);
-            let measured = if self.observed_cache_ttl.contains_key(&agent) {
+            let measured = if ttl_s != agent.spec().adapter.protocol().cache_ttl_s() {
                 format!(", ttl {}m measured", ttl_s / 60)
             } else {
                 String::new()
@@ -3240,6 +3337,7 @@ impl Session {
         self.usage_synced.clear();
         self.context.clear();
         self.observed_cache_ttl.clear();
+        self.last_turn_wall.clear();
         self.heard.clear();
         self.told.clear();
         self.before.clear();
@@ -3516,12 +3614,12 @@ impl Session {
             first_base: None,
             started_fresh: false,
             call_inputs: Vec::new(),
-            claude_opening_cache: None,
-            opening_idle_s: None,
-            opening_prior_fills: 0,
+            opening_cache: None,
+            opening_resumed: None,
             record_bytes: None,
             archive: None,
             wall_start: SystemTime::now(),
+            wall_end: None,
             cli_version: None,
             limit: None,
             rate_limits: None,
@@ -4862,8 +4960,15 @@ impl Session {
             Kind::Agent { agent, .. } => self.price_of(agent),
             _ => context_policy::Price::TOKENS,
         };
+        let now_wall = SystemTime::now();
+        if let Kind::Agent { agent, write: false } = self.jobs[id - 1].kind
+            && self.jobs[id - 1].title_full.trim() != "/compact"
+        {
+            self.last_turn_wall.insert(agent, now_wall);
+        }
         let job = &mut self.jobs[id - 1];
         job.elapsed = Some(job.started.elapsed());
+        job.wall_end = Some(now_wall);
         // The monotonic clock stops while the computer sleeps and the wall clock does not: a turn whose wall time ran
         // more than 60 s past its own elapsed time had the computer asleep under it, and a connection that broke then
         // is the sleep's doing, not the backend's.
@@ -4896,58 +5001,6 @@ impl Session {
             cache_write: job.tokens.cache_write + job.live.cache_write,
             output: job.tokens.output + job.live.output,
         };
-        // Learn empirical provider prompt-cache TTL from resumed-turn opening cache telemetry.
-        let ttl_update = if status == Status::Done
-            && !job.started_fresh
-            && let Kind::Agent { agent, write: false } = job.kind
-            && let Some(idle_s) = job.opening_idle_s
-        {
-            let (cache_read, uncached_input) = job
-                .claude_opening_cache
-                .unwrap_or((used.cache_read, used.input.saturating_add(used.cache_write)));
-            let default_ttl = agent.spec().adapter.protocol().cache_ttl_s();
-            let prior_obs = self.observed_cache_ttl.get(&agent).copied();
-            context_policy::update_observed_ttl(
-                default_ttl,
-                prior_obs,
-                idle_s,
-                cache_read,
-                uncached_input,
-                job.opening_prior_fills,
-            )
-            .map(|new_ttl| (agent, new_ttl, idle_s))
-        } else {
-            None
-        };
-        // Capture distinct failed steps / turn failure as witness-linked dead ends in StateLedger so
-        // future fresh handoffs never repeat the same failed command or approach.
-        let dead_ends: Vec<String> = if matches!(job.kind, Kind::Agent { write: false, .. }) {
-            let mut seen = BTreeSet::new();
-            let mut claims: Vec<String> = job
-                .steps
-                .iter()
-                .filter(|s| parse::StepMeta::from_display(s).is_failed())
-                .filter(|s| seen.insert(s.as_str()))
-                .take(3)
-                .map(|s| parse::short(s, 160))
-                .collect();
-            if let Status::Failed(why) = &status
-                && !why.trim().is_empty()
-            {
-                claims.push(format!("turn failed: {}", parse::short(why.trim(), 140)));
-            }
-            claims
-        } else {
-            Vec::new()
-        };
-        if let Some((agent, new_ttl, idle_s)) = ttl_update {
-            job.push_log(format!(
-                "ctx {}: updated measured cache TTL to {}s (after {}s idle)",
-                agent.name(),
-                new_ttl,
-                idle_s
-            ));
-        }
         // A job that finished without reporting a count used tokens nobody counted: recorded as unknown, not left
         // out. A reported zero delta is retained; a pipeline that made no call leaves no line.
         let called = match job.kind {
@@ -5183,15 +5236,10 @@ impl Session {
                 self.start_over(agent);
             }
         }
-        if let Some((agent, new_ttl, _)) = ttl_update {
-            self.observed_cache_ttl.insert(agent, new_ttl);
-        }
-        if !dead_ends.is_empty() {
-            let mut ledger = crate::state_ledger::StateLedger::load(&self.dir);
-            let witness = format!("turn:#{id}");
-            for claim in &dead_ends {
-                let _ = ledger.record_refuted(id as u32, claim, &witness);
-            }
+        if status == Status::Done
+            && let Some(line) = self.learn_cache_ttl(id)
+        {
+            self.jobs[id - 1].push_log(line);
         }
         let job = &mut self.jobs[id - 1];
         job.asks.clear(); // nobody is waiting for these answers any more
@@ -6153,10 +6201,10 @@ impl Session {
                         }
                         Note::Call => job.calls += 1,
                         Note::CallInput(n) => job.call_inputs.push(n),
-                        Note::ClaudeOpeningCache { read, write } if job.calls == 0 => {
-                            job.claude_opening_cache = read.zip(write);
+                        Note::OpeningCache { read, write } if job.calls == 0 => {
+                            job.opening_cache = read.zip(write);
                         }
-                        Note::ClaudeOpeningCache { .. } => {}
+                        Note::OpeningCache { .. } => {}
                         Note::Touched(path) => {
                             let cwd = copy.clone().unwrap_or_else(|| self.repo.clone());
                             let path = Path::new(&path);
@@ -11431,6 +11479,196 @@ sleep 10 & wait $!"#;
         assert!(fresh && log.contains("ctx claude: fresh"), "{log}");
     }
 
+    /// A resumed turn that ends with this said of its first call: `read` of `input` tokens came from the cache.
+    fn resumed_turn(s: &mut Session, agent: Agent, idle_s: u64, read: u64, model: &str) -> usize {
+        let id = s.new_job(Kind::Agent { agent, write: false }, "go on").unwrap();
+        let job = &mut s.jobs[id - 1];
+        job.opening_resumed = Some((idle_s, 60_000, 10_000));
+        job.opening_cache = Some((read, 0));
+        job.call_inputs = vec![61_000];
+        job.model = Some(model.into());
+        s.end_with(id, Status::Done, "ok".into());
+        id
+    }
+
+    #[test]
+    fn a_cache_life_is_learned_from_two_early_misses_and_kept_across_a_restart() {
+        let (mut s, agent) = ctx_session("codex", 60_000);
+        let default_s = context_policy::CODEX_TTL_S;
+        // the shared base (10k) read from the cache is not the conversation read from it
+        resumed_turn(&mut s, agent, 900, 12_000, "m");
+        assert_eq!(
+            s.effective_cache_ttl_s(agent),
+            default_s,
+            "one miss may have another cause"
+        );
+        assert!(!s.context_report(&[agent]).contains("m measured"));
+        let id = resumed_turn(&mut s, agent, 700, 12_000, "m");
+        assert_eq!(s.effective_cache_ttl_s(agent), 870);
+        assert!(
+            s.jobs[id - 1]
+                .log
+                .iter()
+                .any(|l| l.contains("taken to live 14m, not 30m"))
+        );
+        assert!(s.context_report(&[agent]).contains("ttl 14m measured"));
+
+        let kept = s.keep(None).unwrap();
+        let mut next = Session::new(&s.repo.clone()).unwrap();
+        assert!(next.go_on(&kept).is_some());
+        assert_eq!(next.effective_cache_ttl_s(agent), 870);
+        // it is dropped once old, as a shorter life makes sure no longer idle is ever resumed and seen to hit
+        next.observed_cache_ttl.get_mut(&agent).unwrap().at -= context_policy::LEARN_TTL_LIFE_S;
+        assert_eq!(next.effective_cache_ttl_s(agent), default_s);
+    }
+
+    #[test]
+    fn a_cache_life_is_not_learned_from_another_model_or_from_counts_nobody_reported() {
+        let (mut s, agent) = ctx_session("codex", 60_000);
+        for model in ["a", "b", "a", "b"] {
+            resumed_turn(&mut s, agent, 900, 0, model);
+        }
+        assert_eq!(s.effective_cache_ttl_s(agent), context_policy::CODEX_TTL_S);
+        for _ in 0..3 {
+            let id = s.new_job(Kind::Agent { agent, write: false }, "go on").unwrap();
+            s.jobs[id - 1].opening_resumed = Some((900, 60_000, 10_000));
+            s.jobs[id - 1].call_inputs = vec![61_000]; // no cache count: unknown, not a miss
+            s.end_with(id, Status::Done, "ok".into());
+        }
+        assert_eq!(s.effective_cache_ttl_s(agent), context_policy::CODEX_TTL_S);
+    }
+
+    #[test]
+    fn a_resumed_turn_remembers_how_it_began_and_a_fresh_one_does_not() {
+        let (mut s, agent) = ctx_session("claude", 20_000);
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.bases.insert(agent, VecDeque::from([13_000]));
+        let (fresh, log) = ctx_next(&mut s, agent, "go on");
+        assert!(!fresh, "{log}");
+        assert!(matches!(
+            s.jobs.last().unwrap().opening_resumed,
+            Some((_, 20_000, 13_000))
+        ));
+        let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.bases.insert(agent, VecDeque::from([13_000]));
+        let (fresh, log) = ctx_next(&mut s, agent, "fix the failing tests");
+        assert!(fresh, "{log}");
+        assert_eq!(s.jobs.last().unwrap().opening_resumed, None);
+    }
+
+    /// A long conversation whose fresh start leaves most turns out: what is sent, and the whole record beside it.
+    fn long_handoff(s: &mut Session, agent: Agent, prompt: &str) -> (String, String) {
+        let id = s.new_job(Kind::Agent { agent, write: false }, prompt).unwrap();
+        let mut resume = None;
+        let (text, _, _) = s.handoff(id, agent, &mut resume, prompt).unwrap();
+        (text, fs::read_to_string(s.jobs[id - 1].dir.join("record.md")).unwrap())
+    }
+
+    #[test]
+    fn the_archive_index_names_the_lines_of_the_whole_record_of_a_real_handoff() {
+        for (selecting, carried) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+            s.select_record = selecting;
+            if carried {
+                s.before
+                    .insert(agent, "#1 · the owner to claude: before\nthe restart\n\n".into());
+            }
+            for n in 0..30 {
+                let id = ctx_turn(&mut s, agent, Status::Done, 5);
+                s.jobs[id - 1].title_full = format!("Look at module {n}\nand its tests: {}", "word ".repeat(700));
+                s.jobs[id - 1].commands = VecDeque::from([format!("make \\\n  module-{n}")]);
+            }
+            let (text, whole) = long_handoff(&mut s, agent, "Check the result");
+            let lines: Vec<&str> = whole.lines().collect();
+            let mut seen = 0;
+            for row in text.lines().filter(|l| l.starts_with("- #") && l.contains(" claude L")) {
+                let id = row[3..].split(' ').next().unwrap();
+                let (from, to) = row.split(" L").nth(1).unwrap().split_once("-L").unwrap();
+                let (from, to): (usize, usize) =
+                    (from.parse().unwrap(), to.split(' ').next().unwrap().parse().unwrap());
+                assert!(
+                    lines[from - 1].starts_with(&format!("#{id} · ")),
+                    "{row}: {:?}",
+                    lines[from - 1]
+                );
+                assert!(
+                    !lines[to - 1].is_empty() && lines[to].is_empty(),
+                    "{row}: {:?}",
+                    &lines[to - 1..=to]
+                );
+                seen += 1;
+            }
+            assert!(selecting || seen > 10, "{seen} rows, carried {carried}");
+            assert_eq!(text.contains("<archive_index "), seen > 0);
+        }
+    }
+
+    #[test]
+    fn a_fresh_start_is_told_the_commands_that_still_fail_and_the_rules_its_record_leaves_out() {
+        let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+        let failed = |command: &str| format!("{}$ {command} · exit 101", parse::FAILED);
+        s.jobs[0].steps = vec![
+            failed("cargo test --features redis"),
+            failed("cargo test"),
+            failed("rg nothing-here"),
+            failed("deploy <prod> & wait"),
+        ];
+        for n in 0..30 {
+            let id = ctx_turn(&mut s, agent, Status::Done, 5);
+            s.jobs[id - 1].title_full = format!("Look at module {n}: {}", "word ".repeat(700));
+        }
+        s.jobs[3].steps.push("$ cargo test".into());
+        let mut ledger = state_ledger::StateLedger::load(&s.dir);
+        ledger.record_user_turn(1, "Never push to the release branch.").unwrap();
+        ledger
+            .record_user_turn(2, &format!("Never use {}.", "a very long name ".repeat(60).trim_end()))
+            .unwrap();
+        assert_eq!(
+            ledger.active_constraints().len(),
+            2,
+            "{:?}",
+            ledger.active_constraints()
+        );
+
+        let (text, _) = long_handoff(&mut s, agent, "Check the result");
+        assert!(
+            text.starts_with("Ringo's record of this conversation so far"),
+            "{}",
+            &text[..200]
+        );
+        let pins = text
+            .split("<ringo_pins ")
+            .nth(1)
+            .unwrap()
+            .split("</ringo_pins>")
+            .next()
+            .unwrap();
+        assert!(
+            pins.contains("- owner rule: Never push to the release branch"),
+            "{pins}"
+        );
+        assert!(
+            !pins.contains("a very long name"),
+            "a rule is told whole or not at all: {pins}"
+        );
+        assert!(pins.contains("$ cargo test --features redis · exit 101"), "{pins}");
+        assert!(pins.contains("deploy &lt;prod&gt; &amp; wait"), "{pins}");
+        assert!(!pins.contains("$ cargo test ·"), "it passed later: {pins}");
+        assert!(!pins.contains("nothing-here"), "a search that finds nothing: {pins}");
+        assert!(pins.len() < PINS_BYTES);
+        assert!(
+            state_ledger::StateLedger::load(&s.dir).refuted_hypotheses().is_empty(),
+            "a failed step refutes nothing"
+        );
+
+        // a record that holds everything has nothing to pin
+        let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+        s.jobs[0].steps = vec![failed("cargo test")];
+        let (text, _) = long_handoff(&mut s, agent, "Check the result");
+        assert!(!text.contains("<ringo_pins "), "{text}");
+    }
+
     #[test]
     fn adaptive_handoff_shortens_a_large_record_and_keeps_recovery_evidence() {
         for writable in [true, false] {
@@ -12623,7 +12861,7 @@ mod search_tests {
 }
 
 #[cfg(test)]
-mod compaction_capabilities_tests {
+mod compaction_gap_tests {
     use super::*;
 
     fn temp_repo(label: &str) -> PathBuf {
@@ -12641,132 +12879,148 @@ mod compaction_capabilities_tests {
     }
 
     #[test]
-    fn observed_cache_ttl_learns_from_early_eviction_and_persists_across_restart() {
-        let dir = temp_repo("observed-ttl");
-        let codex = Agent::from_name("codex").unwrap();
+    fn claude_adaptive_mode_sets_backstop_window_instead_of_disabling_auto_compact() {
+        let dir = temp_repo("claude-backstop");
         let mut s = Session::new(&dir).unwrap();
-        s.threads.insert(codex, "t-codex".into());
-        s.context.insert(codex, 60_000);
+        s.programs
+            .insert(Agent::from_name("claude").unwrap(), PathBuf::from("/usr/bin/true"));
+        s.add_job(
+            Kind::Agent {
+                agent: Agent::from_name("claude").unwrap(),
+                write: false,
+            },
+            "hello",
+        )
+        .unwrap();
+
+        let env_of = |s: &mut Session| -> HashMap<String, Option<String>> {
+            let prepared = s
+                .prepare_agent_command(agent_command::CommandRequest {
+                    agent: Agent::from_name("claude").unwrap(),
+                    id: 1,
+                    write: false,
+                    edits: false,
+                    connectors: false,
+                    prompt: "hello",
+                    cwd: &dir,
+                    dir: &dir,
+                    resume: None,
+                    chosen_model: None,
+                    sent: "hello".into(),
+                    content: serde_json::Value::Null,
+                    own: None,
+                    own_model: None,
+                    own_tools: None,
+                    ws_ctx: None,
+                    ws_in_prefix: false,
+                    raw_owner_turn: true,
+                })
+                .unwrap();
+            prepared
+                .cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+
+        // Adaptive mode without an explicit /compaction window passes the high-ceiling backstop, never DISABLE_AUTO_COMPACT=1.
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.compaction_window = None;
+        let envs = env_of(&mut s);
+        assert_eq!(
+            envs.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            Some(&Some(context_policy::CLAUDE_ADAPTIVE_BACKSTOP_WINDOW.to_string()))
+        );
+        assert!(!envs.contains_key("DISABLE_AUTO_COMPACT"));
+
+        // Explicit /compaction window still overrides the backstop.
+        s.context_mode = context_policy::Mode::Static;
+        s.compaction_window = Some(250_000);
+        let envs = env_of(&mut s);
+        assert_eq!(
+            envs.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            Some(&Some("250000".to_string()))
+        );
+        assert!(!envs.contains_key("DISABLE_AUTO_COMPACT"));
+
+        // Mode::Off leaves Claude Code's native auto-compact untouched.
+        s.context_mode = context_policy::Mode::Off;
+        s.compaction_window = None;
+        let envs = env_of(&mut s);
+        assert!(!envs.contains_key("CLAUDE_CODE_AUTO_COMPACT_WINDOW"));
+        assert!(!envs.contains_key("DISABLE_AUTO_COMPACT"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn idle_secs_detects_sleep_gap_from_wall_end_despite_fresh_monotonic_clock() {
+        let dir = temp_repo("sleep-idle");
+        let mut s = Session::new(&dir).unwrap();
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.threads.insert(Agent::from_name("claude").unwrap(), "t-1".into());
+        s.context.insert(Agent::from_name("claude").unwrap(), 90_000);
+        s.bases
+            .insert(Agent::from_name("claude").unwrap(), VecDeque::from([10_000]));
         let id = s
             .add_job(
                 Kind::Agent {
-                    agent: codex,
+                    agent: Agent::from_name("claude").unwrap(),
                     write: false,
                 },
-                "follow up",
+                "inspect repo",
             )
             .unwrap();
-        {
-            let job = &mut s.jobs[id - 1];
-            job.opening_idle_s = Some(900);
-            job.opening_prior_fills = 60_000;
-            job.tokens = Tokens {
-                input: 58_000,
-                cache_read: 2_000,
-                cache_write: 0,
-                output: 500,
-            };
-        }
-        s.end_with(id, Status::Done, "ok".into());
-        assert_eq!(s.effective_cache_ttl_s(codex), 870);
-        assert!(s.context_report(&[codex]).contains("measured"));
+        // Simulate Mac sleep: monotonic `started` is fresh, but wall-clock `wall_end` was 4000s (> 1h TTL) ago.
+        let job = &mut s.jobs[id - 1];
+        job.status = Status::Done;
+        job.elapsed = Some(Duration::from_secs(1));
+        job.wall_end = Some(SystemTime::now() - Duration::from_secs(4_000));
+
+        let idle = s
+            .idle_secs(Agent::from_name("claude").unwrap(), Some(&s.jobs[id - 1]))
+            .unwrap();
+        assert!(idle >= 3_995, "expected wall-clock idle >= 3995s, got {idle}s");
+        let verdict = s.adaptive_preview(Agent::from_name("claude").unwrap()).unwrap();
+        assert_eq!(verdict.action, context_policy::Action::Fresh);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keep_and_go_on_preserve_last_turn_wall_across_restart() {
+        let dir = temp_repo("restart-idle");
+        let mut s = Session::new(&dir).unwrap();
+        s.context_mode = context_policy::Mode::Adaptive;
+        s.threads.insert(Agent::from_name("claude").unwrap(), "t-resume".into());
+        s.context.insert(Agent::from_name("claude").unwrap(), 90_000);
+        s.last_turn_wall.insert(
+            Agent::from_name("claude").unwrap(),
+            SystemTime::now() - Duration::from_secs(4_000),
+        );
 
         let kept_path = s.keep(None).unwrap();
+
         let mut s2 = Session::new(&dir).unwrap();
+        s2.context_mode = context_policy::Mode::Adaptive;
+        s2.bases
+            .insert(Agent::from_name("claude").unwrap(), VecDeque::from([10_000]));
         assert!(s2.go_on(&kept_path).is_some());
-        assert_eq!(s2.effective_cache_ttl_s(codex), 870);
 
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn end_with_records_failed_steps_as_dead_ends_and_renders_compact_pins() {
-        let dir = temp_repo("dead-ends");
-        let claude = Agent::from_name("claude").unwrap();
-        let mut s = Session::new(&dir).unwrap();
-        let id = s
-            .add_job(
-                Kind::Agent {
-                    agent: claude,
-                    write: false,
-                },
-                "try redis pooling",
-            )
-            .unwrap();
-        s.jobs[id - 1]
-            .steps
-            .push(format!("{}$ cargo test --features redis-pool · exit 101", parse::FAILED));
-        s.end_with(id, Status::Done, "failed to compile".into());
-
-        let ledger = crate::state_ledger::StateLedger::load(&s.dir);
-        assert_eq!(ledger.refuted_hypotheses().len(), 1);
-        assert_eq!(ledger.refuted_hypotheses()[0].witness_ref, format!("turn:#{id}"));
-        let pins = ledger.render_compact_pins(600);
-        assert!(pins.contains("<ringo_pins "), "{pins}");
-        assert!(pins.contains("redis-pool"), "{pins}");
-
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn omitted_turns_include_exact_archive_line_ranges() {
-        let dir = temp_repo("archive-index");
-        let claude = Agent::from_name("claude").unwrap();
-        let mut s = Session::new(&dir).unwrap();
-        for n in 1..=6 {
-            let id = s
-                .add_job(
-                    Kind::Agent {
-                        agent: claude,
-                        write: false,
-                    },
-                    &format!("task step {n}: investigate module_{n}"),
-                )
-                .unwrap();
-            fs::write(
-                s.jobs[id - 1].dir.join("reply.md"),
-                format!("Detailed findings for step {n}: {}", "x".repeat(1200)),
-            )
-            .unwrap();
-            s.jobs[id - 1].status = if n == 2 {
-                Status::Failed("exit 1".into())
-            } else {
-                Status::Done
-            };
-        }
-        let turns: Vec<&Job> = s.jobs.iter().collect();
-        let (inline, archive, complete) = s.record_within(&turns, 0, 4_000);
-        assert!(!complete, "expected older turns to be omitted");
+        let idle = s2.idle_secs(Agent::from_name("claude").unwrap(), None).unwrap();
+        assert!(idle >= 3_990, "expected persisted wall idle >= 3990s, got {idle}s");
+        let report = s2.context_report(&[Agent::from_name("claude").unwrap()]);
         assert!(
-            inline.contains("<archive_index "),
-            "expected <archive_index> in inline record:
-{inline}"
+            report.contains("cold ("),
+            "expected cold cache in report, got: {report}"
         );
-        assert!(
-            inline.contains("#2 claude L") && inline.contains("[failed]"),
-            "expected failed turn #2 with line range in archive index:
-{inline}"
-        );
-        // Verify line number in <archive_index> actually points to `#2 ·` in `record.md`.
-        let archive_lines: Vec<&str> = archive.lines().collect();
-        let marker = inline
-            .lines()
-            .find(|l| l.starts_with("- #2 claude L"))
-            .expect("missing #2 archive index line");
-        let start: usize = marker
-            .split(" L")
-            .nth(1)
-            .unwrap()
-            .split("-L")
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!(
-            archive_lines[start - 1].starts_with("#2 ·"),
-            "line {start} in archive was: {:?}",
-            archive_lines[start - 1]
-        );
+        let verdict = s2.adaptive_preview(Agent::from_name("claude").unwrap()).unwrap();
+        assert_eq!(verdict.action, context_policy::Action::Fresh);
 
         let _ = fs::remove_dir_all(dir);
     }

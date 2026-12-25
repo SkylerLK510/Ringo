@@ -942,6 +942,7 @@ fn driver() {
         subscription_auth: flag("subscription_auth"),
         codex_home: flag("codex_home"),
         lean: flag("lean"),
+        uncached: flag("uncached"),
         watch: watch.clone().map(|w| w as Arc<dyn Watch>),
     };
     let mut res = serde_json::Map::new();
@@ -1412,6 +1413,20 @@ fn run_isolated_environment_stdin_and_working_folder() {
     for kept in ["API_KEY_PREFIXED", "KEEP_ME", "HOME", "PATH"] {
         assert!(keys.contains(&kept.to_string()), "{kept} was removed");
     }
+
+    // Claude's switch for sending a prompt without writing it to the cache; the caller's own value is kept
+    let caching = |seen: &Seen| -> Vec<Value> {
+        let env = seen.env.as_array().unwrap().iter();
+        env.filter(|p| p[0] == "DISABLE_PROMPT_CACHING")
+            .map(|p| p[1].clone())
+            .collect()
+    };
+    let uncached = || Case::new("uncached", &["claude", "-p"]).kw(json!({"uncached": true}));
+    assert_eq!(caching(&same(uncached())), [json!("1")]);
+    assert_eq!(
+        caching(&same(uncached().env("DISABLE_PROMPT_CACHING", "0"))),
+        [json!("0")]
+    );
 
     same(Case::new("by-name", &["codex", "exec", "-"]).prompt(""));
     same(Case::new("claude-style", &["claude", "-p", "--output-format", "json"]).env("FAKE_STDOUT", "claude"));

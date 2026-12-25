@@ -65,6 +65,11 @@ held as integers over a divisor so both runtimes add exactly the same numbers.
   Fable / Mythos 5 models). The cache write uses the 1-hour figure (2.0, not the 5-minute 1.25) because the code already assumes a
   1-hour cache for Claude Code subscriptions (`CLAUDE_TTL_S = 3600` in the context policy). Reasoning tokens are already
   inside `output`.
+- A `review`, `design`, `work` review, or `evaluate` arm on Claude whose plan has one pass, as the default plans do,
+  sends its material without writing it to the cache (`DISABLE_PROMPT_CACHING=1`), because nothing reads it again. Its
+  tokens then count as `input` at 1, not as `cache_write` at 2. A pass asked a second time costs no more this way either
+  (1 + 1, against a write at 2 and a read). Plans of several passes still use the cache. Set the variable yourself to
+  decide: `0` keeps the cache on.
 - The model is matched exactly. For Codex, in a pipeline it is the one Ringo asked for (`--model`,
   `codex-chatgpt@MODEL`); a call on the CLI default names none. A shell row's model is the one the agent itself reports,
   when it reports one (Codex and Claude both do).
@@ -339,16 +344,35 @@ does not cover twice the record. The effect on quality or cost is not measured.
 
 Within a running turn, the agents' own compaction is set by the mode:
 
-- `adaptive` and `static` (without a window): Ringo's record replaces native compaction. Claude Code gets
-  `DISABLE_AUTO_COMPACT=1` and Codex gets `model_auto_compact_token_limit=1000000`.
-- a `/compaction` window `W`: Claude Code gets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=W` instead and Codex
+- `adaptive` and `static` (without a window): Ringo's record replaces native compaction between turns, and the agents
+  keep theirs only for a single turn that nears the model's limit. Claude Code gets
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW=800000` (it compacts at about 767k on a 1M model, and caps the window at the model's
+  own on a smaller one); Codex gets `model_auto_compact_token_limit=1000000`, which it caps at 90% of the model's
+  window. Before, Claude Code got `DISABLE_AUTO_COMPACT=1`, and such a turn stopped with a context-limit error.
+- a `/compaction` window `W`: Claude Code gets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=W` and Codex
   `model_auto_compact_token_limit` at 9W/10, so an agent compacts a turn that outgrows the window mid-way, and Ringo
   starts the next turn fresh at four fifths of `W`.
 - `off`: Ringo sets nothing, and each agent compacts on its own.
 
 An owner's own setting takes precedence in every mode: Codex's `model_auto_compact_token_limit` in its config, or
 Claude's `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `DISABLE_AUTO_COMPACT` in the environment. agy's compaction remains
-under its own control. These controls summarize history as the agent works, including history being re-read from
+under its own control.
+
+Whether a cache is still warm is measured by the wall clock from the end of the agent's last turn, so time the computer
+slept and time across a `/restart` or `ringo --resume` count. Claude's cache is taken to last an hour, as Claude Code
+asks for on a subscription, or five minutes (with a cache write at 1.25 instead of 2.0) when `FORCE_PROMPT_CACHING_5M`
+or `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` is set. Ringo does not read `promptCacheTtl` from Claude's settings, and cannot see
+Claude Code drop to five minutes once a plan's limit is used up.
+
+That life is an assumption, so Ringo corrects it from what Claude and Codex report for the first call of each resumed
+turn (the conversation's part only: the fixed base can be in the cache for other reasons). Two early misses, with no
+hit after as long a pause between them, shorten it to the longer of the two pauses less 30 seconds, never under five
+minutes. One hit after a longer pause than the life in use lengthens it, to at most twice the assumed one. A turn on
+another model than the one before, one with under 8,000 carried tokens, or one whose first call reported no cache count
+teaches nothing. What was learned is kept in `resume.json`, shown by `/context` (`ttl 14m measured`), and dropped after
+five hours, when the assumed life changes, or on `/clear`. This adds no model call.
+
+These controls summarize history as the agent works, including history being re-read from
 cache.
 
 The threshold applies to context size, not the accumulated cache-read counter.

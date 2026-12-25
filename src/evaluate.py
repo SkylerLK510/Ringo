@@ -740,9 +740,11 @@ def run(store, d, parallel=3, call_fn=harness.call, stop_on_failure=False):
             return text, usage
 
         try:
-            text, stats = harness.run_plan(pipelines.load_plan(a.get('plan'), spec['kind']),
+            plan = pipelines.load_plan(a.get('plan'), spec['kind'])
+            text, stats = harness.run_plan(plan,
                                            (store / 'cases' / cid / 'material.txt').read_text(encoding='utf-8'),
-                                           harness.backend(a['backend']), tracker, call_fn=review_call,
+                                           harness.for_plan(harness.backend(a['backend']), plan), tracker,
+                                           call_fn=review_call,
                                            timeout_s=spec['timeout_s'], scope=sha(f'{d}:{cid}:{arm}:{r}'),
                                            checker_spec=harness.backend(a['checker_backend'])
                                            if a.get('checker_backend') else None)

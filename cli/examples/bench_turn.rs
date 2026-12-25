@@ -82,7 +82,7 @@ fn main() -> Result<(), String> {
         json!({
             "offered": offered, "done": matches!(j.status, Status::Done) && !timeout, "timeout":timeout,
             "status": format!("{:?}", j.status), "model":j.model, "denied":denied, "approved":approved,
-            "opening_cache":j.claude_opening_cache.map(|(read, write)| json!({"read":read,"write":write})),
+            "opening_cache":j.opening_cache.map(|(read, write)| json!({"read":read,"write":write})),
             "calls":calls,"usage":usage, "input":t.input, "cache_read":t.cache_read,
             "cache_write":t.cache_write,"output":t.output,"tokens":t.total(),
             "reply":j.reply(),"tree":j.worktree.as_ref().unwrap_or(&root.join("repo")),

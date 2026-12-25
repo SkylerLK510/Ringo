@@ -528,50 +528,6 @@ impl StateLedger {
         results
     }
 
-    /// Renders a compact, bounded `<ringo_pins>` block carrying active owner constraints and
-    /// witness-linked dead ends / failed attempts for fresh handoffs when the full `<ringo_epoch_brief>`
-    /// is not enabled. Returns an empty string if there are no active constraints or refuted items.
-    pub fn render_compact_pins(&self, max_bytes: usize) -> String {
-        let active = self.active_constraints();
-        let refuted = self.refuted_hypotheses();
-        if (active.is_empty() && refuted.is_empty()) || max_bytes < 64 {
-            return String::new();
-        }
-        let header = "<ringo_pins note=\"active constraints & failed attempts to avoid repeating\">\n";
-        let footer = "</ringo_pins>";
-        let mut out = String::from(header);
-        let mut used = header.len() + footer.len();
-        let mut shown = 0usize;
-        for c in &active {
-            let line = format!("- [{}] {}\n", c.id, truncate_chars(&c.text, 120));
-            if used + line.len() > max_bytes {
-                break;
-            }
-            out.push_str(&line);
-            used += line.len();
-            shown += 1;
-        }
-        for r in refuted.iter().rev() {
-            let line = format!(
-                "- [{} dead-end {}] {}\n",
-                r.id,
-                r.witness_ref,
-                truncate_chars(&r.claim, 120)
-            );
-            if used + line.len() > max_bytes {
-                break;
-            }
-            out.push_str(&line);
-            used += line.len();
-            shown += 1;
-        }
-        if shown == 0 {
-            return String::new();
-        }
-        out.push_str(footer);
-        out
-    }
-
     /// Renders a deterministic, structured XML `<ringo_epoch_brief>` for fresh session handoffs.
     /// Superseded constraints are listed apart from the active ones, with the words that replaced them.
     /// `tools` says whether the agent has the `ringo_ctx` lookup tools; the lookup contract names them
@@ -1053,11 +1009,6 @@ mod tests {
 
         assert!(ledger.record_refuted(1, "redis cache works", "").is_err());
         assert!(ledger.record_refuted(1, "redis cache works", "ev:abc123def456").is_ok());
-        let pins = ledger.render_compact_pins(600);
-        assert!(pins.contains("<ringo_pins "));
-        assert!(pins.contains("redis cache works"));
-        assert!(pins.contains("ev:abc123def456"));
-        assert!(pins.len() <= 600);
 
         let brief = ledger.render_epoch_brief(1, 1, None, false);
         assert!(!brief.xml.contains("ringo_hydrate"));

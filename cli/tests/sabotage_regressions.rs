@@ -100,6 +100,7 @@ fn harness_max_tokens_skips_probe() {
         subscription_auth: None,
         lean: None,
         tools: None,
+        uncached: false,
     };
     let out = harness::probe(&run, &b, "step", None, None).unwrap();
     assert_eq!(out.get("status").and_then(Value::as_str), Some("skipped"));

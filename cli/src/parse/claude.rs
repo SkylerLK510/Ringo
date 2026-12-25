@@ -231,7 +231,7 @@ impl Parser {
                             if parent.is_none() {
                                 if !self.claude.opening_observed {
                                     self.claude.opening_observed = true;
-                                    notes.push(Note::ClaudeOpeningCache {
+                                    notes.push(Note::OpeningCache {
                                         read: usage.get("cache_read_input_tokens").and_then(Value::as_u64),
                                         write: usage.get("cache_creation_input_tokens").and_then(Value::as_u64),
                                     });

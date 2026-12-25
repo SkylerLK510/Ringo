@@ -2448,6 +2448,29 @@ fn only_successful_command_results_enter_opt_in_history() {
 }
 
 #[test]
+fn codex_opening_cache_is_the_first_call_of_the_turn_only() {
+    let mut p = Parser::new(Style::Codex);
+    p.line(r#"{"id":3,"result":{"turn":{"id":"u1"}}}"#);
+    p.codex.turn_id = "u1".into();
+    let mut opening = |total: u64, last: &str| {
+        let line = format!(
+            r#"{{"method":"thread/tokenUsage/updated","params":{{"turnId":"u1","tokenUsage":{{"total":{{"inputTokens":{total},"outputTokens":1}},"last":{last}}}}}}}"#
+        );
+        let notes = p.line(&line);
+        notes.into_iter().find_map(|n| match n {
+            Note::OpeningCache { read, write } => Some((read, write)),
+            _ => None,
+        })
+    };
+    let first = r#"{"inputTokens":100,"cachedInputTokens":40,"outputTokens":1}"#;
+    assert_eq!(opening(100, first), Some((Some(40), Some(0))));
+    assert_eq!(
+        opening(300, r#"{"inputTokens":200,"cachedInputTokens":190,"outputTokens":1}"#),
+        None
+    );
+}
+
+#[test]
 fn claude_opening_cache_is_the_first_main_message_only() {
     let child = r#"{"type":"assistant","parent_tool_use_id":"p","message":{"id":"c","usage":{"cache_read_input_tokens":42,"cache_creation_input_tokens":20}}}"#;
     let first = r#"{"type":"assistant","message":{"id":"a","usage":{"cache_read_input_tokens":0,"cache_creation_input_tokens":123}}}"#;
@@ -2457,7 +2480,7 @@ fn claude_opening_cache_is_the_first_main_message_only() {
             .1
             .into_iter()
             .filter_map(|n| match n {
-                Note::ClaudeOpeningCache { read, write } => Some((read, write)),
+                Note::OpeningCache { read, write } => Some((read, write)),
                 _ => None,
             })
             .collect::<Vec<_>>()

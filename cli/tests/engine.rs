@@ -1058,11 +1058,11 @@ fn codex_is_told_it_is_in_ringo_and_compact_keeps_claudes_commands() {
     );
 }
 
-/// Every Claude turn runs with a 100k auto-compact window, so a long conversation is compacted by Claude itself
-/// instead of growing toward the 1M window; the owner's own rules file, when there is one, goes in ahead of the
+/// Ringo starts conversations fresh between turns, so Claude's own auto-compaction is left only the 800k window that
+/// saves a single turn from running into the model's limit; the owner's own rules file, when there is one, goes in ahead of the
 /// project's instructions.
 #[test]
-fn claude_turns_suppress_native_compaction_and_carry_the_owners_rules() {
+fn claude_turns_keep_native_compaction_as_a_backstop_and_carry_the_owners_rules() {
     let r = repo("compact-rules");
     fs::write(r.join("AGENTS.md"), "Project rule.\n").unwrap();
     let claude = fake(
@@ -1084,7 +1084,7 @@ fn claude_turns_suppress_native_compaction_and_carry_the_owners_rules() {
             fs::read_to_string(claude.with_extension("appended")).unwrap_or_default(),
         )
     };
-    // Ringo suppresses Claude's native auto-compactor unless the owner opted in via env
+    // Ringo sets Claude's auto-compact window high, unless the owner set either variable
     let expected_env = match (
         std::env::var("DISABLE_AUTO_COMPACT").ok(),
         std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW").ok(),
@@ -1092,7 +1092,7 @@ fn claude_turns_suppress_native_compaction_and_carry_the_owners_rules() {
         (Some(d), Some(w)) => format!("{d}|{w}"),
         (Some(d), None) => format!("{d}|"),
         (None, Some(w)) => format!("|{w}"),
-        (None, None) => "1|".to_string(),
+        (None, None) => "|800000".to_string(),
     };
     assert_eq!(
         run(&mut s),
@@ -1102,7 +1102,7 @@ fn claude_turns_suppress_native_compaction_and_carry_the_owners_rules() {
     assert_eq!(
         run(&mut s),
         (expected_env.clone(), "Project rule.\n".to_string()),
-        "resumed turn suppresses native auto-compact"
+        "resumed turn keeps the backstop"
     );
     // a window chosen with /compaction is Claude's own instead, unless the owner set either variable themselves
     s.set_compaction(ringo_cli::context_policy::Compaction::Window(400_000));
@@ -6308,14 +6308,14 @@ fn the_retry_watchdog_leaves_a_process_that_has_exited_alone() {
 }
 
 /// End-to-end safeguard & streamed-payload regression test for BOTH Claude and Codex:
-/// 1. Both providers have native auto-compaction suppressed while Ringo compaction is active
-///    (`DISABLE_AUTO_COMPACT=1` on Claude, `-c model_auto_compact_token_limit=1000000` on Codex).
+/// 1. Both providers' native auto-compaction is held back to near the model's limit while Ringo compaction is active
+///    (`CLAUDE_CODE_AUTO_COMPACT_WINDOW=800000` on Claude, `-c model_auto_compact_token_limit=1000000` on Codex).
 /// 2. Once context crosses `HANDOFF_AT`, Ringo routes the next turn through its own compaction
 ///    (fresh thread, zero native compactions) and streams the exact ground-truth payload:
 ///    full `RINGO TASK ASSIGNMENT` (objective, constraint, accepted decision, rejected approach),
 ///    `### Ground truth (pinned across compaction)`, git diff of edits, and the current user message.
 #[test]
-fn ringo_compaction_suppresses_native_compactors_and_streams_exact_ground_truth_payload() {
+fn ringo_compaction_holds_native_compactors_back_and_streams_exact_ground_truth_payload() {
     let r = repo("compaction-e2e-stream");
     fs::write(r.join("app.txt"), "v1\n").unwrap();
     let claude = fake(
@@ -6399,11 +6399,11 @@ echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'
     // --- Claude path: turn 1 edits app.txt and grows past HANDOFF_AT; turn 2 compacts via Ringo ---
     let c1 = said(&mut s, "claude", "EDIT-APP");
     assert_eq!(s.job(c1).unwrap().compactions, 0);
-    assert_eq!(fs::read_to_string(claude.with_extension("env")).unwrap(), "1|");
+    assert_eq!(fs::read_to_string(claude.with_extension("env")).unwrap(), "|800000");
 
     let c2 = said(&mut s, "claude", "verify claude handoff");
     assert_eq!(s.job(c2).unwrap().compactions, 0);
-    assert_eq!(fs::read_to_string(claude.with_extension("env")).unwrap(), "1|");
+    assert_eq!(fs::read_to_string(claude.with_extension("env")).unwrap(), "|800000");
     let (c_payload, c_resumed) = claude_heard(&claude);
     assert!(
         !c_resumed,
