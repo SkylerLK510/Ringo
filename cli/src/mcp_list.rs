@@ -696,13 +696,20 @@ pub fn waiting(root: &Path, repo: &Path, line: &str) -> Vec<String> {
     suggested(repo).into_iter().filter_map(waits).collect()
 }
 
-/// Every name in the `.mcp.json` of a folder and of those above it, where Claude Code looks too.
-pub fn suggested_names(folder: &Path) -> Vec<String> {
-    let read =
-        |dir: &Path| -> Option<Value> { serde_json::from_slice(&std::fs::read(dir.join(".mcp.json")).ok()?).ok() };
-    let files = folder.ancestors().filter_map(read);
-    let names = files.filter_map(|file| Some(file.get("mcpServers")?.as_object()?.keys().cloned().collect::<Vec<_>>()));
-    names.flatten().collect()
+/// Every name in the `.mcp.json` of a folder and of those above it, where Claude Code looks too. An error names a file
+/// that is there and that Ringo cannot read: Claude Code may still find servers in it.
+pub fn suggested_names(folder: &Path) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for path in folder.ancestors().map(|dir| dir.join(".mcp.json")) {
+        let bytes = match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            read => read.map_err(|e| format!("{}: {e}", path.display()))?,
+        };
+        let file: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        let servers = file.get("mcpServers").and_then(Value::as_object);
+        names.extend(servers.into_iter().flat_map(|s| s.keys().cloned()));
+    }
+    Ok(names)
 }
 
 /// The variables these servers need that are set here, with their values.

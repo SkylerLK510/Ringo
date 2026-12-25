@@ -652,7 +652,7 @@ same name in Codex's settings; a name that starts with `ringo_` is refused.
 - The list is for every project, so `/mcp add` takes whole paths only: it refuses `./server` or `node server.js`. A
   program on your PATH is named alone.
 - A project can suggest servers in its `.mcp.json`. None starts by itself, and Ringo tells Claude Code, which would start
-  them, to leave them out: `/mcp on NAME` shows the whole command and the
+  them, to leave them out (a turn goes without your connectors when that file cannot be read): `/mcp on NAME` shows the whole command and the
   variables it asks for, with a code, and `/mcp on NAME CODE` says yes to exactly that, in that project. You are asked again
   when the command, its variables, or what is in a file of the project that it or its arguments name has changed, as each
   turn starts. **Not checked:** what those files load or run, a folder or a module that is named, and what a program such

@@ -932,7 +932,16 @@ impl Session {
                     } else if spec.skills || connectors {
                         // Without a terminal Claude Code starts the servers of a project's .mcp.json and asks nobody. Those
                         // start only with the owner's yes (`/mcp on`), and Ringo gives them to the turn itself.
-                        settings["disabledMcpjsonServers"] = mcp_list::suggested_names(cwd).into();
+                        match mcp_list::suggested_names(cwd) {
+                            Ok(names) => settings["disabledMcpjsonServers"] = names.into(),
+                            Err(why) => {
+                                cmd.arg("--strict-mcp-config");
+                                self.jobs[id - 1].push_log(format!(
+                                    "this turn goes without your connectors, because Ringo cannot tell which servers the \
+                                     project would start: {why}"
+                                ));
+                            }
+                        }
                     }
                     cmd.arg("--settings").arg(settings.to_string());
                 } else if lean_asks {
