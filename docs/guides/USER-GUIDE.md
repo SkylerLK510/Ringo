@@ -69,8 +69,8 @@ Send screenshots to `@claude` or `@codex`:
 2. Look for an `[image:…]` marker in your draft.
 3. Add your question and press Enter.
 
-On macOS, you can copy a screenshot and press Ctrl-V, or use `/attach clipboard`. Typing `/attach` with no path also
-uses the clipboard.
+You can copy a screenshot and press Ctrl-V, or use `/attach clipboard`. Typing `/attach` with no path also
+uses the clipboard. On Linux that needs `wl-paste` or `xclip`; on Windows and WSL, PowerShell.
 
 Attaching alone starts no agent call. Delete the complete marker to remove an image. You can attach a screenshot
 while an agent is working too.
@@ -315,10 +315,20 @@ Using two agents at once also uses both plans at once: `/usage` shows how much e
 
 - `@claude! TASK` gives the task to Claude in its own copy of the folder, so your files are not touched.
 - `@claude @codex TASK` gives the same task to both, each in its own copy, and `@all TASK` to every agent you set up.
-- When a copy is done, its line says `change ready`. `/diff 2` shows what it changed and `/apply 2` puts that change
-  into your folder. `/drop 2` throws the copy away.
+- When a copy is done, its line says `change ready`. `/diff 2` lists its files with lines added and removed (renames appear as two rows naming each other), `/diff 2 PATH` shows one file's numbered hunks, and `/diff 2 --all` prints the whole patch.
+- `/apply 2` applies all that is left, `/apply 2 PATH...` applies those files, and `/apply 2 PATH:1,3` applies those hunks of one modified text file (new, deleted, renamed, binary, and mode-changed files go whole; if the copy changed since `/diff 2 PATH`, Ringo refuses and shows it again; guardrails check only what is being applied; a patch that does not fit leaves your folder, index, and job untouched).
+- `/note 2 PATH:LINE TEXT` saves a comment on a line beside the job, `/note 2` lists comments, and `/note 2 send` sends them back in one turn in the same copy and conversation.
+- `/commit 2 [NAME]` shows the message and branch (`ringo/NAME`), asks, then commits job 2's change starting from the commit HEAD was on when the job began without touching your index, files, branch, or stash, without uncommitted work from then (refusing conflicts), using your git name, email, and signing setting with no trailer and no commit hooks run.
+- `/push 2` shows the remote, full branch ref, and commits, asks, then pushes without force and never to the default branch (no push hooks run).
+- `/pr 2` shows title, text, and base, asks, then opens a pull request via `gh` (or shows state, reviews, and checks afterwards). `/pr 2 logs` shows the tail of failed step logs, `/pr 2 fix` sends failed logs and open review comments (marked untrusted, with no `{#N}` or `@file` expansion) back to the agent in the same copy, `/pr 2 rerun` asks then reruns failed jobs, and `/pr 2 watch` checks every 30s slowing to 5m (stopping when checks end, the PR closes, 2 hours pass, or you quit). Merging stays on GitHub.
+- `/drop 2` refuses when changes were not applied; `/drop 2 --force` removes it anyway. An unchanged copy goes at once.
+- Copies that were not applied survive `/restart` and `ringo --resume` (shown with `(was #N)`), are not counted in `/usage` again, and `/quit` names any waiting copies without blocking.
 - When two copies change the same file, their lines say so before you apply either.
 - To hand one job's answer and change to another agent, write `{#1}` in the message: `@codex check this: {#1}`.
+- To point at a file, write `@src/lib.rs`. The agent is told the path and how many lines it has, not the file's text.
+  `@src/lib.rs:40-80` also sends those lines. `@src/` lists the names in that folder. `@diff` sends the uncommitted
+  changes. An agent's name wins over a file of the same name; `@./codex` is the file. The line under your message
+  says what was added.
 
 Copies need a git project.
 
@@ -401,7 +411,7 @@ Every turn and pipeline is a numbered job.
 | Shift-Enter, Ctrl-J | new line (so does `\` then Enter) |
 | Esc | close the completion menu first; otherwise clear the input (Up restores it); with it empty, stop the turn |
 | Up, Down | move between lines, then through earlier messages; Down past the newest restores your unfinished line and cursor |
-| `/` or `@` | a menu of commands or agents: Up and Down choose, PgUp/PgDn page, Tab or Enter completes; the input shows your position in the list. When scrolled up, page keys keep scrolling the conversation |
+| `/` or `@` | a menu of commands, agents, or files: Up and Down choose, PgUp/PgDn page, Tab or Enter completes; the input shows your position in the list. When scrolled up, page keys keep scrolling the conversation |
 | PgUp, PgDn | scroll the conversation (the mouse wheel does too); what you are reading then stays where it is while agents write, and the box counts the rows below |
 | Home, End | with nothing typed, the conversation's start and end |
 | drag | in the conversation, select and copy text; in the input, select text to edit or copy |
@@ -421,8 +431,14 @@ file and Ringo prints where.
 
 To go on with a conversation later, after you quit, a crash or a closed terminal, run `ringo --resume` (or `ringo -r`)
 in the same folder. It lists that folder's conversations, newest first, by your latest message; Enter takes the
-newest. Each agent goes on with its own conversation as if Ringo had only restarted. Ringo keeps the conversation
-after every turn, so a crash loses at most the turn it cut short.
+newest. `ringo --resume WORDS` and `/find WORDS` search every project's saved conversations. `/name TEXT` names the
+present one. A conversation from another folder is named with that folder; Ringo does not change folder. Each agent
+goes on with its own conversation as if Ringo had only restarted. Ringo keeps the conversation after every turn, so a
+crash loses at most the turn it cut short.
+
+When a turn ends or an agent waits for a yes, Ringo rings the bell if you are not looking at the terminal.
+`/alerts off|bell|notify` chooses; the default is the bell. The alert never includes the task, a reply, a command
+or a file name.
 
 ## Settings
 

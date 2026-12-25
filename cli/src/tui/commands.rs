@@ -257,22 +257,50 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
     },
     CommandHelp {
         name: "diff",
-        usage: "/diff N",
-        description: "job N's change",
+        usage: "/diff N [PATH|--all]",
+        description: "job N's files (+added -removed), one file's numbered hunks, or the full patch",
         aliases: &[],
         takes_args: true,
     },
     CommandHelp {
         name: "apply",
-        usage: "/apply N",
-        description: "put job N's change in your tree",
+        usage: "/apply N [PATH|PATH:1,3 ...] [--allow-protected]",
+        description: "put job N's remaining change, named files, or selected hunks in your tree",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "note",
+        usage: "/note N [PATH:LINE TEXT|send]",
+        description: "keep line comments on job N's copy, list them, or send them back in the same copy",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "commit",
+        usage: "/commit N [NAME]",
+        description: "commit job N's change to a new branch ringo/NAME without running hooks",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "push",
+        usage: "/push N",
+        description: "show remote, branch and commits, ask, then push job N's branch without force",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "pr",
+        usage: "/pr N [logs|fix|rerun|watch]",
+        description: "open/check job N's pull request, read failed logs, fix, rerun failed jobs, or watch",
         aliases: &[],
         takes_args: true,
     },
     CommandHelp {
         name: "drop",
-        usage: "/drop N",
-        description: "remove job N's worktree",
+        usage: "/drop N [--force]",
+        description: "remove job N's worktree (refuses unapplied changes without --force)",
         aliases: &[],
         takes_args: true,
     },
@@ -384,7 +412,7 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "quit",
         usage: "/quit",
-        description: "leave; /quit --force confirms stopping active work",
+        description: "leave (names waiting copies; /quit --force confirms stopping active work)",
         aliases: &["exit", "q"],
         takes_args: true,
     },
@@ -516,6 +544,22 @@ pub enum DevCmd {
 }
 
 #[derive(Debug, PartialEq)]
+pub enum DiffTarget {
+    Summary,
+    All,
+    File(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PrAction {
+    ShowOrOpen,
+    Logs,
+    Fix,
+    Rerun,
+    Watch,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Cmd {
     /// A plain line: for the agent the owner is talking to.
     Talk(String),
@@ -553,10 +597,33 @@ pub enum Cmd {
         agent: Option<String>,
         n: u32,
     },
-    Diff(usize),
-    Apply(usize),
-    ApplyAllowProtected(usize),
-    Drop(usize),
+    Diff {
+        id: usize,
+        target: DiffTarget,
+    },
+    Apply {
+        id: usize,
+        specs: Vec<String>,
+        allow_protected: bool,
+    },
+    Drop(usize, bool),
+    NoteList(usize),
+    NoteAdd {
+        id: usize,
+        path: String,
+        line: usize,
+        text: String,
+    },
+    NoteSend(usize),
+    Commit {
+        id: usize,
+        name: Option<String>,
+    },
+    Push(usize),
+    Pr {
+        id: usize,
+        action: PrAction,
+    },
     ReviewJob(usize),
     ReviewRepo(String, String),
     Design(String),
@@ -607,6 +674,87 @@ fn job_number(word: Option<&str>) -> Result<usize, String> {
     word.map(|w| w.trim_start_matches('#'))
         .and_then(|w| w.parse().ok())
         .ok_or("give a job number, e.g. 3".into())
+}
+
+/// Parses `/note N`, `/note N send`, or `/note N PATH:LINE TEXT`, keeping `TEXT` verbatim.
+fn parse_note_cmd(tail: &str) -> Result<Cmd, String> {
+    fn take_one(input: &str) -> Result<(String, &str), String> {
+        let s = input.trim_start();
+        if s.is_empty() {
+            return Err("/note N [PATH:LINE TEXT | send]".into());
+        }
+        let mut out = String::new();
+        let mut chars = s.char_indices().peekable();
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                c if c.is_whitespace() => return Ok((out, s[idx..].trim_start())),
+                '\'' => {
+                    let mut closed = false;
+                    for (_, sc) in chars.by_ref() {
+                        if sc == '\'' {
+                            closed = true;
+                            break;
+                        }
+                        out.push(sc);
+                    }
+                    if !closed {
+                        return Err("unclosed single quote".into());
+                    }
+                }
+                '"' => {
+                    let mut closed = false;
+                    while let Some((_, dc)) = chars.next() {
+                        if dc == '"' {
+                            closed = true;
+                            break;
+                        }
+                        if dc == '\\' {
+                            match chars.next() {
+                                Some((_, esc @ ('"' | '\\'))) => out.push(esc),
+                                Some((_, other)) => {
+                                    out.push('\\');
+                                    out.push(other);
+                                }
+                                None => return Err("unclosed escape inside double quote".into()),
+                            }
+                        } else {
+                            out.push(dc);
+                        }
+                    }
+                    if !closed {
+                        return Err("unclosed double quote".into());
+                    }
+                }
+                '\\' => match chars.next() {
+                    Some((_, esc)) => out.push(esc),
+                    None => return Err("trailing backslash".into()),
+                },
+                other => out.push(other),
+            }
+        }
+        Ok((out, ""))
+    }
+
+    let (id_s, rest) = take_one(tail)?;
+    let id = job_number(Some(&id_s))?;
+    if rest.is_empty() {
+        return Ok(Cmd::NoteList(id));
+    }
+    let (second, text_rest) = take_one(rest)?;
+    if second == "send" && text_rest.is_empty() {
+        return Ok(Cmd::NoteSend(id));
+    }
+    let (path, line) = ringo_cli::copy_patch::parse_note_spec(&second)?;
+    let text = text_rest.trim();
+    if text.is_empty() {
+        return Err("give a comment after PATH:LINE".into());
+    }
+    Ok(Cmd::NoteAdd {
+        id,
+        path,
+        line,
+        text: text.to_string(),
+    })
 }
 
 fn task_command(tail: &str) -> Result<Cmd, String> {
@@ -953,23 +1101,110 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
                 let agent = (!agent.is_empty()).then(|| agent.to_lowercase());
                 Ok(Cmd::Behind { stop: name == "kill", agent, n })
             }
-            "show" | "kill" | "diff" | "drop" => {
+            "show" | "kill" => {
                 let id = job_number(words.next())?;
                 if words.next().is_some() {
                     return Err(format!("/{name} expects exactly one job number"));
                 }
                 Ok(match name {
                     "show" => Cmd::Show(id),
-                    "kill" => Cmd::Kill(id),
-                    "diff" => Cmd::Diff(id),
-                    _ => Cmd::Drop(id),
+                    _ => Cmd::Kill(id),
                 })
             }
-            "apply" => match (job_number(words.next()), words.next(), words.next()) {
-                (Ok(n), None, None) => Ok(Cmd::Apply(n)),
-                (Ok(n), Some("--allow-protected"), None) => Ok(Cmd::ApplyAllowProtected(n)),
-                (Err(e), _, _) => Err(e),
-                _ => Err("/apply N [--allow-protected]".into()),
+            "diff" => {
+                let args = ringo_cli::copy_patch::split_words(tail)?;
+                match args.as_slice() {
+                    [id_s] => Ok(Cmd::Diff {
+                        id: job_number(Some(id_s))?,
+                        target: DiffTarget::Summary,
+                    }),
+                    [id_s, flag] if flag == "--all" => Ok(Cmd::Diff {
+                        id: job_number(Some(id_s))?,
+                        target: DiffTarget::All,
+                    }),
+                    [id_s, path] => Ok(Cmd::Diff {
+                        id: job_number(Some(id_s))?,
+                        target: DiffTarget::File(path.clone()),
+                    }),
+                    _ => Err("/diff N [PATH | --all]".into()),
+                }
+            }
+            "drop" => {
+                let args = ringo_cli::copy_patch::split_words(tail)?;
+                match args.as_slice() {
+                    [id_s] => Ok(Cmd::Drop(job_number(Some(id_s))?, false)),
+                    [id_s, flag] if flag == "--force" => Ok(Cmd::Drop(job_number(Some(id_s))?, true)),
+                    _ => Err("/drop N [--force]".into()),
+                }
+            }
+            "apply" => {
+                let args = ringo_cli::copy_patch::split_words(tail)?;
+                let Some((first, rest)) = args.split_first() else {
+                    return Err("/apply N [PATH | PATH:1,3 ...] [--allow-protected]".into());
+                };
+                let id = job_number(Some(first))?;
+                let mut allow_protected = false;
+                let mut specs = Vec::new();
+                for arg in rest {
+                    if arg == "--allow-protected" {
+                        allow_protected = true;
+                    } else {
+                        specs.push(arg.clone());
+                    }
+                }
+                Ok(Cmd::Apply {
+                    id,
+                    specs,
+                    allow_protected,
+                })
+            }
+            "note" => parse_note_cmd(tail),
+            "commit" => {
+                let args = ringo_cli::copy_patch::split_words(tail)?;
+                match args.as_slice() {
+                    [id_s] => Ok(Cmd::Commit {
+                        id: job_number(Some(id_s))?,
+                        name: None,
+                    }),
+                    [id_s, name] => Ok(Cmd::Commit {
+                        id: job_number(Some(id_s))?,
+                        name: Some(name.clone()),
+                    }),
+                    _ => Err("/commit N [NAME]".into()),
+                }
+            }
+            "push" => {
+                let id = job_number(words.next())?;
+                if words.next().is_some() {
+                    return Err("/push N".into());
+                }
+                Ok(Cmd::Push(id))
+            }
+            "pr" => match (words.next(), words.next(), words.next()) {
+                (Some(id_s), None, None) => Ok(Cmd::Pr {
+                    id: job_number(Some(id_s))?,
+                    action: PrAction::ShowOrOpen,
+                }),
+                (Some(id_s), Some("logs"), None) => Ok(Cmd::Pr {
+                    id: job_number(Some(id_s))?,
+                    action: PrAction::Logs,
+                }),
+                (Some(id_s), Some("fix"), None) => Ok(Cmd::Pr {
+                    id: job_number(Some(id_s))?,
+                    action: PrAction::Fix,
+                }),
+                (Some(id_s), Some("rerun"), None) => Ok(Cmd::Pr {
+                    id: job_number(Some(id_s))?,
+                    action: PrAction::Rerun,
+                }),
+                (Some(id_s), Some("watch"), None) => Ok(Cmd::Pr {
+                    id: job_number(Some(id_s))?,
+                    action: PrAction::Watch,
+                }),
+                (Some(_), Some("merge"), _) => {
+                    Err("merging stays on GitHub; Ringo has no merge command".into())
+                }
+                _ => Err("/pr N [logs|fix|rerun|watch]".into()),
             },
             "review" => match (words.next(), words.next(), words.next()) {
                 (Some(w), None, None) if w.starts_with('#') => job_number(Some(w)).map(Cmd::ReviewJob),
