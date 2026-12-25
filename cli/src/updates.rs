@@ -14,6 +14,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DAY_S: u64 = 24 * 3600;
@@ -28,12 +29,12 @@ pub struct Update {
     pub have: String,
 }
 
+static VERSION_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\d+\.\d+\.\d+").expect("valid version regex"));
+
 /// The first x.y.z in a line such as `codex-cli 0.165.0` or `2.1.314 (Claude Code)`.
 fn version(text: &str) -> Option<String> {
-    regex::Regex::new(r"\d+\.\d+\.\d+")
-        .ok()?
-        .find(text)
-        .map(|m| m.as_str().to_string())
+    VERSION_RE.find(text).map(|m| m.as_str().to_string())
 }
 
 fn newer(latest: &str, installed: &str) -> bool {

@@ -680,13 +680,20 @@ pub fn pair_diff(repo: &Path, mb: &str, head: &str, old: Option<&str>, new: Opti
     git(repo, &args)
 }
 
+fn diff_section_starts(text: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    if text.starts_with("diff --git ") {
+        starts.push(0);
+    }
+    starts.extend(text.match_indices("\ndiff --git ").map(|(i, _)| i + 1));
+    starts
+}
+
 /// One 'diff --git' section of a whole diff per pair, or None if they do not line up with the pairs (count, or a plain
 /// path missing from its header). git prints one section per entry of changes(), in the same order.
 pub fn aligned_sections<'a>(text: &'a str, pairs: &[Pair]) -> Option<Vec<&'a str>> {
     // re.split(r'^(?=diff --git )', text, flags=re.M)[1:]
-    let starts: Vec<usize> = (0..text.len())
-        .filter(|&i| (i == 0 || text.as_bytes()[i - 1] == b'\n') && text.as_bytes()[i..].starts_with(b"diff --git "))
-        .collect();
+    let starts = diff_section_starts(text);
     let sections: Vec<&str> = starts
         .iter()
         .enumerate()
@@ -729,14 +736,18 @@ pub fn diff_texts(repo: &Path, mb: &str, head: &str, pairs: &[Pair]) -> Result<V
         .collect()
 }
 
+fn all_hunks_with_texts(repo: &Path, mb: &str, head: &str, pairs: &[Pair], texts: &[String]) -> Result<Vec<Hunk>> {
+    pairs
+        .iter()
+        .zip(texts)
+        .map(|((old, new), text)| hunks(repo, mb, head, old.as_deref(), new.as_deref(), Some(text)))
+        .collect()
+}
+
 /// hunks() of every pair (see diff_texts).
 pub fn all_hunks(repo: &Path, mb: &str, head: &str, pairs: &[Pair]) -> Result<Vec<Hunk>> {
     let texts = diff_texts(repo, mb, head, pairs)?;
-    pairs
-        .iter()
-        .zip(&texts)
-        .map(|((old, new), text)| hunks(repo, mb, head, old.as_deref(), new.as_deref(), Some(text)))
-        .collect()
+    all_hunks_with_texts(repo, mb, head, pairs, &texts)
 }
 
 /// (added, removed) line counts of a -U0 diff text. Unlike hunks(), a 'diff --git' line ends the hunk, so the
@@ -789,22 +800,40 @@ macro_rules! python_symbols_source {
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
         return None
+    from bisect import bisect_left, bisect_right
     defs = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    const_re = re.compile(r'[A-Z][A-Z0-9_]{2,}')
+    ordered = sorted(lines)
     found, owners = set(), set()
 
-    def span(node):
-        start = min([node.lineno, *(d.lineno for d in getattr(node, 'decorator_list', []))])
-        return set(range(start, (node.end_lineno or node.lineno) + 1))
+    def bounds(node):
+        decs = getattr(node, 'decorator_list', None)
+        start = min(node.lineno, *(d.lineno for d in decs)) if decs else node.lineno
+        return start, node.end_lineno or node.lineno
+
+    def slice_lines(start, end):
+        lo = bisect_left(ordered, start)
+        hi = bisect_right(ordered, end, lo)
+        return ordered[lo:hi]
+
+    def has_line(start, end):
+        lo = bisect_left(ordered, start)
+        return lo < len(ordered) and ordered[lo] <= end
 
     def walk(node, owner):
         for child in ast.iter_child_nodes(node):
             if isinstance(child, defs):
-                own = lines & span(child)
-                if not own:
+                start, end = bounds(child)
+                own_list = slice_lines(start, end)
+                if not own_list:
                     continue
+                own = set(own_list)
                 for inner in ast.walk(child):
                     if inner is not child and isinstance(inner, defs):
-                        own -= span(inner)
+                        istart, iend = bounds(inner)
+                        own.difference_update(slice_lines(istart, iend))
+                        if not own:
+                            break
                 if own:  # some changed line belongs to child itself, not to a def nested in it
                     dunder = child.name.startswith('__') and child.name.endswith('__')
                     found.add(owner.name if dunder and isinstance(owner, ast.ClassDef) else child.name)
@@ -812,9 +841,9 @@ macro_rules! python_symbols_source {
                         owners.add(owner.name)
                 walk(child, child)
                 continue
-            if isinstance(child, (ast.Assign, ast.AnnAssign)) and lines & set(range(child.lineno, (child.end_lineno or child.lineno) + 1)):
+            if isinstance(child, (ast.Assign, ast.AnnAssign)) and has_line(child.lineno, child.end_lineno or child.lineno):
                 targets = child.targets if isinstance(child, ast.Assign) else [child.target]
-                found.update(t.id for t in targets if isinstance(t, ast.Name) and re.fullmatch(r'[A-Z][A-Z0-9_]{2,}', t.id))
+                found.update(t.id for t in targets if isinstance(t, ast.Name) and const_re.fullmatch(t.id))
             walk(child, owner)
 
     walk(tree, tree)
@@ -969,30 +998,39 @@ macro_rules! python_units_source {
     def span(node):
         return min([node.lineno, *(d.lineno for d in node.decorator_list)]), node.end_lineno or node.lineno
 
+    children = {}
+
     def direct(node):
         """The defs under node that no other def under node encloses, in source order (iterative: no recursion)."""
+        key = id(node)
+        cached = children.get(key)
+        if cached is not None:
+            return cached
         out, stack = [], list(reversed(list(ast.iter_child_nodes(node))))
         while stack:
             child = stack.pop()
             if isinstance(child, defs):
-                out.append(child)
+                s, e = span(child)
+                out.append((s, e, child))
             else:
                 stack.extend(reversed(list(ast.iter_child_nodes(child))))
+        children[key] = out
         return out
 
     found = set()
     for point in sorted(points):
-        node, unit = tree, None
+        node, unit, uspan = tree, None, None
         while True:
-            inner = next((d for d in direct(node) if span(d)[0] <= point <= span(d)[1]), None)
-            if inner is None:
+            hit = next((item for item in direct(node) if item[0] <= point <= item[1]), None)
+            if hit is None:
                 break
+            s, e, inner = hit
             if isinstance(inner, funcs):
-                unit = inner  # the outermost function: nested defs are part of it
+                unit, uspan = inner, (s, e)  # the outermost function: nested defs are part of it
                 break
-            unit, node = inner, inner  # a class: look for a method inside it
+            unit, uspan, node = inner, (s, e), inner  # a class: look for a method inside it
         if unit is not None:
-            found.add((*span(unit), unit.name))
+            found.add((uspan[0], uspan[1], unit.name))
     return [list(u) for u in sorted(found)]
 "#
     };
@@ -1007,28 +1045,39 @@ const UNITS_SCRIPT: &str = concat!(
     r#"
 
 def main():
-    source, points = json.loads(sys.stdin.buffer.read())
-    try:
-        found = python_units(source, set(points))
-    except BaseException as exc:
-        found = {'raised': [type(exc).__name__, str(exc)]}
-    sys.stdout.write(json.dumps(found))
+    out = []
+    for source, points in json.loads(sys.stdin.buffer.read()):
+        try:
+            found = python_units(source, set(points))
+        except BaseException as exc:
+            out.append({'raised': [type(exc).__name__, str(exc)]})
+            break
+        out.append(found)
+    sys.stdout.write(json.dumps(out))
 
 
 main()
 "#
 );
 
-/// python_units of one source through `python3` (structured mode only: one process per large changed Python file).
-pub fn python_units(source: &str, points: &BTreeSet<u64>) -> Result<Units> {
+/// python_units of every (source, points) in one `python3` process (structured mode).
+/// An exception is the answer of the source that raised it, and the last one: later sources are not looked at.
+pub fn python_units_many(requests: &[(&str, &BTreeSet<u64>)]) -> Result<Vec<Result<Units>>> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
     #[cfg(not(unix))]
     {
-        let _ = (source, points);
         Err(Error::os(crate::rt::NATIVE_ONLY))
     }
     #[cfg(unix)]
     {
-        let input = serde_json::json!([source, points.iter().collect::<Vec<_>>()]);
+        let input = serde_json::Value::Array(
+            requests
+                .iter()
+                .map(|(source, points)| serde_json::json!([source, points.iter().collect::<Vec<_>>()]))
+                .collect(),
+        );
         let program = crate::python();
         let name = program.to_string_lossy().into_owned();
         let mut child = Command::new(&program)
@@ -1046,32 +1095,56 @@ pub fn python_units(source: &str, points: &BTreeSet<u64>) -> Result<Units> {
         let status = child.wait()?;
         written?;
         read?;
-        let parsed = std::str::from_utf8(&out)
+        let parsed = match std::str::from_utf8(&out)
             .ok()
             .filter(|_| status.success())
-            .map(crate::rt::pyjson::loads);
-        let Some(Ok(value)) = parsed else {
+            .map(crate::rt::pyjson::loads)
+        {
+            Some(Ok(serde_json::Value::Array(items))) => Some(items),
+            _ => None,
+        };
+        let Some(parsed) = parsed else {
             return Err(Error::os(format!("{name} could not run python_units ({status})")));
         };
-        if let Some(raised) = value.get("raised") {
-            let exc = raised[0].as_str().unwrap_or("Exception");
-            return Err(Error::new(
-                Exc::from_name(exc),
-                raised[1].as_str().unwrap_or("").to_string(),
-            ));
-        }
-        if value.is_null() {
-            return Ok(None);
-        }
-        let mut units = Vec::new();
-        for item in value.as_array().into_iter().flatten() {
-            let (Some(a), Some(b), Some(n)) = (item[0].as_i64(), item[1].as_i64(), item[2].as_str()) else {
-                return Err(Error::os(format!("{name} gave python_units an unexpected result")));
-            };
-            units.push((a, b, n.to_string()));
-        }
-        Ok(Some(units))
+        let units = |value: &serde_json::Value| {
+            if let Some(raised) = value.get("raised") {
+                let exc = raised[0].as_str().unwrap_or("Exception");
+                return Err(Error::new(
+                    Exc::from_name(exc),
+                    raised[1].as_str().unwrap_or("").to_string(),
+                ));
+            }
+            if value.is_null() {
+                return Ok(None);
+            }
+            let mut units = Vec::new();
+            for item in value.as_array().into_iter().flatten() {
+                let (Some(a), Some(b), Some(n)) = (item[0].as_i64(), item[1].as_i64(), item[2].as_str()) else {
+                    return Err(Error::os(format!("{name} gave python_units an unexpected result")));
+                };
+                units.push((a, b, n.to_string()));
+            }
+            Ok(Some(units))
+        };
+        Ok(parsed.iter().map(units).collect())
     }
+}
+
+/// python_units of one source through `python3`.
+pub fn python_units(source: &str, points: &BTreeSet<u64>) -> Result<Units> {
+    python_units_many(&[(source, points)])?.pop().unwrap_or(Ok(None))
+}
+
+/// The lines whose enclosing units structured mode asks for: the changed ones, and for a deletion the line above it,
+/// past blank lines (git may put the deleted lines after a blank one).
+fn unit_points(raw: &[&str], points: &BTreeSet<u64>, neighbors: &BTreeSet<u64>) -> BTreeSet<u64> {
+    let blank = |r: &str| r.trim_matches([' ', '\t', '\x0c']).is_empty();
+    let mut asked = points.clone();
+    for &n in neighbors {
+        let top = n.min(raw.len() as u64);
+        asked.insert((1..=top).rev().find(|&k| !blank(raw[(k - 1) as usize])).unwrap_or(n));
+    }
+    asked
 }
 
 /// Names on definition-like changed lines and in hunk headers, for any language.
@@ -1147,9 +1220,23 @@ pub fn symbols(
     mb: &str,
     head: &str,
     pairs: &[Pair],
-    mut objects: Option<&mut Objects>,
+    objects: Option<&mut Objects>,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let all = all_hunks(repo, mb, head, pairs)?;
+    symbols_with_texts(repo, mb, head, pairs, objects, None)
+}
+
+fn symbols_with_texts(
+    repo: &Path,
+    mb: &str,
+    head: &str,
+    pairs: &[Pair],
+    mut objects: Option<&mut Objects>,
+    texts: Option<&[String]>,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let all = match texts {
+        Some(texts) => all_hunks_with_texts(repo, mb, head, pairs, texts)?,
+        None => all_hunks(repo, mb, head, pairs)?,
+    };
     let mut found = BTreeSet::new();
     let mut owners = BTreeSet::new();
     // Python sources go to one python3 process; a blob error stops the loop where Python's would stop, after
@@ -1522,6 +1609,9 @@ pub fn matches(
     let word = Word::new(&names);
     let only_subclass: BTreeSet<&str> = owners.iter().map(String::as_str).collect();
     let prefix = format!("{head}:");
+    let mut last_path: Option<&str> = None;
+    let mut last_skip = false;
+    let mut last_test = false;
     for rec in out.split('\n') {
         let bits: Vec<&str> = rec.split('\0').collect();
         if bits.len() < 3 || !bits[0].starts_with(&prefix) {
@@ -1531,20 +1621,24 @@ pub fn matches(
         let lineno: u64 = py::strip(bits[1])
             .parse()
             .map_err(|_| Error::value(format!("invalid literal for int() with base 10: {}", py::repr(bits[1]))))?;
+        if last_path != Some(path) {
+            last_path = Some(path);
+            last_skip = exclude.contains(path) || is_noise(path);
+            last_test = !last_skip && is_test(path);
+        }
+        if last_skip {
+            continue;
+        }
         let text: std::borrow::Cow<'_, str> = if bits.len() == 3 {
             std::borrow::Cow::Borrowed(bits[2])
         } else {
             std::borrow::Cow::Owned(bits[2..].join("\0"))
         };
-        if exclude.contains(path) || is_noise(path) {
-            continue;
-        }
-        let test = is_test(path);
         let mut why = BTreeSet::new();
         word.visit(&text, |sym| {
             let k = kind(&text, sym);
             if !only_subclass.contains(sym) || k == "subclass" {
-                why.insert((if test { "test" } else { k }, sym.to_string()));
+                why.insert((if last_test { "test" } else { k }, sym.to_string()));
             }
         });
         if !why.is_empty() {
@@ -2493,9 +2587,7 @@ pub fn replace_generated(
     stats: &BTreeMap<usize, (usize, usize)>,
 ) -> (String, BTreeSet<usize>) {
     // re.split(r'^(?=diff --git )', diff, flags=re.M)
-    let starts: Vec<usize> = (0..diff.len())
-        .filter(|&i| (i == 0 || diff.as_bytes()[i - 1] == b'\n') && diff.as_bytes()[i..].starts_with(b"diff --git "))
-        .collect();
+    let starts = diff_section_starts(diff);
     let first = &diff[..starts.first().copied().unwrap_or(diff.len())];
     let sections: Vec<&str> = starts
         .iter()
@@ -2690,12 +2782,14 @@ fn _build(
     let mut points: HashMap<usize, BTreeSet<u64>> = HashMap::new();
     let mut kinds: BTreeMap<usize, &'static str> = BTreeMap::new();
     let mut neighbors: HashMap<usize, BTreeSet<u64>> = HashMap::new();
+    let mut u0_texts: Option<Vec<String>> = None;
     if windowed {
-        for (i, ((old, new), text)) in pairs.iter().zip(diff_texts(repo, &mb, &head_id, &pairs)?).enumerate() {
-            stats.insert(i, change_counts(&text));
-            points.insert(i, new_points(&text));
+        let texts = diff_texts(repo, &mb, &head_id, &pairs)?;
+        for (i, ((old, new), text)) in pairs.iter().zip(&texts).enumerate() {
+            stats.insert(i, change_counts(text));
+            points.insert(i, new_points(text));
             if structured {
-                neighbors.insert(i, deletion_neighbors(&text));
+                neighbors.insert(i, deletion_neighbors(text));
             }
             if !(compact && new.as_deref().is_some_and(|path| READMES.contains(&path)))
                 && let Some(kind) = generated_kind_of(repo, &mb, &head_id, old.as_deref(), new.as_deref(), objects)?
@@ -2703,6 +2797,7 @@ fn _build(
                 kinds.insert(i, kind);
             }
         }
+        u0_texts = Some(texts);
     }
     let pair_of: HashMap<&str, usize> = pairs
         .iter()
@@ -2725,7 +2820,8 @@ fn _build(
     let mut wfiles: Vec<Wide> = Vec::new(); // windowed changed files, in change order
     let mut fallbacks: Vec<String> = Vec::new(); // structured mode: large changed files windowed without structure, and why
     let (mut compact_count, mut compact_saved) = (0, 0);
-    for path in &changed {
+    let mut units_of: Option<HashMap<usize, Result<Units>>> = None; // by place in `changed`, asked for in one go
+    for (idx, path) in changed.iter().enumerate() {
         let text = blob(repo, &head_id, path, Some(objects))?;
         let label = format!("=== {path} (after the change) ===\n");
         let coverage = sections
@@ -2758,14 +2854,34 @@ fn _build(
                 let at = pair_of[path.as_str()];
                 let mut units = None;
                 if structured && path.ends_with(".py") {
-                    // a deletion's line above, past blank lines (git may put the deleted lines after a blank one)
-                    let blank = |r: &str| r.trim_matches([' ', '\t', '\x0c']).is_empty();
-                    let mut asked = points[&at].clone();
-                    for &n in &neighbors[&at] {
-                        let top = n.min(raw.len() as u64);
-                        asked.insert((1..=top).rev().find(|&k| !blank(raw[(k - 1) as usize])).unwrap_or(n));
+                    if units_of.is_none() {
+                        // Every large Python file from here on goes to one python3. A file that cannot be read ends the
+                        // list: its own turn in this loop reports it, after the errors of the files before it.
+                        let mut asked = vec![(idx, text.clone(), unit_points(&raw, &points[&at], &neighbors[&at]))];
+                        for (later, path) in changed.iter().enumerate().skip(idx + 1) {
+                            let at = pair_of[path.as_str()];
+                            if !path.ends_with(".py")
+                                || kinds.contains_key(&at)
+                                || (compact && READMES.contains(&path.as_str()))
+                            {
+                                continue;
+                            }
+                            let Ok(source) = blob(repo, &head_id, path, Some(objects)) else {
+                                break;
+                            };
+                            if let Some(source) = source.filter(|s| s.len() > WHOLE_FILE as usize) {
+                                let wanted = unit_points(&line_rows(&source), &points[&at], &neighbors[&at]);
+                                asked.push((later, source, wanted));
+                            }
+                        }
+                        let requests: Vec<_> = asked.iter().map(|(_, s, p)| (s.as_str(), p)).collect();
+                        let found = python_units_many(&requests)?;
+                        units_of = Some(asked.iter().map(|(n, ..)| *n).zip(found).collect());
                     }
-                    units = python_units(&text, &asked)?;
+                    units = units_of
+                        .as_mut()
+                        .and_then(|found| found.remove(&idx))
+                        .unwrap_or_else(|| Err(Error::os(format!("python_units gave no answer for {path}"))))?;
                     if units.is_none() {
                         let reason = if text.replace("\r\n", "").contains('\r') {
                             "lone CR makes AST and git line coordinates differ"
@@ -2852,7 +2968,7 @@ fn _build(
     }
     let mut required = parts.join("\n");
     let change_bytes = required.len() as i64;
-    let (syms, owners) = symbols(repo, &mb, &head_id, &pairs, Some(objects))?;
+    let (syms, owners) = symbols_with_texts(repo, &mb, &head_id, &pairs, Some(objects), u0_texts.as_deref())?;
     let mut exclude: BTreeSet<String> = changed.iter().cloned().collect();
     exclude.extend(readme.map(str::to_string));
     let found = matches(repo, &head_id, &syms, &owners, &exclude)?;
