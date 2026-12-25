@@ -444,6 +444,17 @@ fn a_projects_server_is_not_started_by_claude_itself() {
         !args.contains("--safe-mode") && args.contains(r#""disabledMcpjsonServers":["fix"]"#),
         "{args}"
     );
+    assert!(!args.contains("--strict-mcp-config"), "{args}");
+    // a file that Ringo cannot read may still name a server to Claude Code
+    let had = b.noted(claude, "argv").len();
+    fs::write(
+        b.s.repo.join(".mcp.json"),
+        r#"{"x":"\ud800","mcpServers":{"fix":{"command":"fix-mcp"}}}"#,
+    )
+    .unwrap();
+    let id = b.turn(claude, false, "what is in my jira sprint?");
+    assert!(b.noted(claude, "argv").split_off(had).contains("--strict-mcp-config"));
+    assert!(format!("{:?}", b.s.job(id).unwrap().log).contains("goes without your connectors"));
 }
 
 #[test]

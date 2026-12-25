@@ -652,7 +652,7 @@ same name in Codex's settings; a name that starts with `ringo_` is refused.
 - The list is for every project, so `/mcp add` takes whole paths only: it refuses `./server` or `node server.js`. A
   program on your PATH is named alone.
 - A project can suggest servers in its `.mcp.json`. None starts by itself, and Ringo tells Claude Code, which would start
-  them, to leave them out: `/mcp on NAME` shows the whole command and the
+  them, to leave them out (a turn goes without your connectors when that file cannot be read): `/mcp on NAME` shows the whole command and the
   variables it asks for, with a code, and `/mcp on NAME CODE` says yes to exactly that, in that project. You are asked again
   when the command, its variables, or what is in a file of the project that it or its arguments name has changed, as each
   turn starts. **Not checked:** what those files load or run, a folder or a module that is named, and what a program such
@@ -966,7 +966,7 @@ threads that can be resumed:
   that only just pays throws the conversation away for nothing) and at least 6,400 tokens. Revision 4 replaces the
   call-count forecast with a fixed per-call threshold. The 6,400 estimate comes from dividing the original 32,000-token
   margin by its baseline of five calls. The threshold drops to zero above `handoff_at` or once
-  idle time exceeds the assumed cache life (30 minutes for Codex, 1 hour for Claude, or 5 minutes when Claude Code's
+  idle time exceeds the assumed cache life (20 minutes for Codex, 1 hour for Claude, or 5 minutes when Claude Code's
   own variables ask for that; the agent's own resumed turns can shorten or lengthen it: see
   [TOKEN-USAGE.md](TOKEN-USAGE.md)). Worked, with B = 13k and
   R = 10k: f = 30k saves 12.75k - 10k = 2.75k a call, less than R, so the thread resumes; f = 40k saves 20.25k - 10k
