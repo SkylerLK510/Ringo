@@ -3188,7 +3188,8 @@ impl Session {
         Ok(id)
     }
 
-    /// Launch a turn started by a schedule: clamped to `mode` (never `full`) and marked `scheduled` so secrets are refused.
+    /// Launch a turn started by a schedule: clamped to `mode` (never `full`) and marked `scheduled` before command
+    /// preparation so no `SecretBroker` or `--secret-socket` is ever created for it.
     pub fn launch_scheduled_agent(
         &mut self,
         agent: Agent,
@@ -3199,11 +3200,9 @@ impl Session {
         let saved = self.mode;
         let clamped = schedules::ScheduleMode::from_session(mode).to_session();
         self.mode = clamped;
-        let launched = self.launch_agent(agent, write, prompt);
+        let launched = self.launch_turn(agent, write, prompt, None, By::Scheduled);
         self.mode = saved;
-        let id = launched?;
-        self.jobs[id - 1].scheduled = true;
-        Ok(id)
+        launched
     }
 
     /// One turn with an explicit model from a task assignment. The explicit model wins over the shell's /model choice;
@@ -3317,6 +3316,11 @@ impl Session {
         }
         let id = match by {
             By::Owner => self.new_job(kind, prompt)?,
+            By::Scheduled => {
+                let id = self.new_job(kind, prompt)?;
+                self.jobs[id - 1].scheduled = true;
+                id
+            }
             By::Handoff(from) => {
                 let id = self.new_job(kind, prompt)?;
                 self.jobs[id - 1].handoff_from = Some(from);
@@ -11576,5 +11580,32 @@ mod release_home_tests {
         std::fs::write(dir.join("ringo.py"), "").unwrap();
         assert_eq!(super::release_home(Some(&exe), &dir, "commit"), dir);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheduled_open_shell_turn_never_spawns_secret_broker() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!("ringo-sched-broker-{}", task::request_id()));
+        let repo = root.join("repo");
+        let state = root.join("state");
+        let home = root.join("home");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let mut s = Session::with_state_home(&repo, &state, &home).unwrap();
+        s.native_tools = true;
+        s.native_strict = true;
+        s.mode = Mode::Ask;
+        let agent = Agent::from_name("claude").unwrap();
+        s.programs.insert(agent, PathBuf::from("/usr/bin/true"));
+        let id = s.launch_scheduled_agent(agent, false, "check status", Mode::Ask).unwrap();
+        let job = &s.jobs[id - 1];
+        assert!(job.scheduled, "scheduled flag must be set before command preparation");
+        assert!(
+            job.secret_broker.is_none(),
+            "open-shell scheduled turn must never start SecretBroker or bind secret.sock"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

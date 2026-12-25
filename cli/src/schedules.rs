@@ -29,6 +29,8 @@ pub const DEFAULT_CLOSED_TIMEOUT_SECS: u64 = 30 * 60;
 pub const SCHEDULES_FILE: &str = "schedules.json";
 /// File name storing the result of the latest `/schedule check`.
 pub const CHECK_FILE: &str = "schedule-check.json";
+/// macOS launchd job label for Ringo's single per-user schedule timer.
+pub const LAUNCHD_LABEL: &str = "com.ringo.schedule";
 
 /// Calendar date + clock minute in local wall time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1262,7 +1264,7 @@ pub fn render_timer_files(
                  <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
                  <plist version=\"1.0\">\n\
                  <dict>\n\
-                   <key>Label</key><string>com.ringo.schedule</string>\n\
+                   <key>Label</key><string>{LAUNCHD_LABEL}</string>\n\
                    <key>ProgramArguments</key>\n\
                    <array>\n\
                      <string>{exe}</string>\n\
@@ -1277,6 +1279,7 @@ pub fn render_timer_files(
                      <key>Minute</key><integer>{}</integer>\n\
                    </dict>\n\
                    <key>RunAtLoad</key><false/>\n\
+                   <key>AbandonProcessGroup</key><true/>\n\
                  </dict>\n\
                  </plist>\n",
                 dt.month, dt.day, dt.hour, dt.minute
@@ -1380,23 +1383,15 @@ fn sync_os_timer_inner(
             let plist = &files[0].0;
             let uid = current_uid();
             let domain = format!("gui/{uid}");
+            let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
             if in_timer_job {
-                // Run bootout + bootstrap from a detached helper so launchd does not kill us mid-reload.
-                let plist_s = plist.to_string_lossy().replace('\'', "'\\''");
-                let script = format!(
-                    "sleep 1; launchctl bootout '{domain}' '{plist_s}' >/dev/null 2>&1; launchctl bootstrap '{domain}' '{plist_s}' >/dev/null 2>&1"
-                );
-                let _ = Command::new("/bin/sh")
-                    .args(["-c", &script])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                // Run bootout + bootstrap from a detached session (`setsid`) so launchd does not kill it on job exit or bootout.
+                let script = launchd_rearm_script(uid, plist);
+                let _ = spawn_detached_shell(&script);
                 return Ok(());
             }
             let _ = Command::new("launchctl")
-                .args(["bootout", &domain])
-                .arg(plist)
+                .args(["bootout", &target])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -1422,7 +1417,7 @@ fn sync_os_timer_inner(
             Ok(())
         }
         TimerBackend::TaskScheduler => {
-            let dt = tz.local_at(due);
+            let dt = tz.local_at(armed_due);
             let subarg = if is_check { "check-run" } else { "run" };
             let status = Command::new("schtasks")
                 .args([
@@ -1450,6 +1445,45 @@ fn sync_os_timer_inner(
     }
 }
 
+/// Detached shell script used on macOS when re-arming from inside the running launchd job.
+/// Targets `gui/<uid>/com.ringo.schedule` for `bootout` and retries `bootstrap` in case teardown is still completing.
+pub fn launchd_rearm_script(uid: u32, plist: &Path) -> String {
+    let domain = format!("gui/{uid}");
+    let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
+    let plist_s = plist.to_string_lossy().replace('\'', "'\\''");
+    format!(
+        "sleep 1; launchctl bootout '{target}' >/dev/null 2>&1 || true; \
+         for _ in 1 2 3 4 5; do launchctl bootstrap '{domain}' '{plist_s}' >/dev/null 2>&1 && break; sleep 1; done"
+    )
+}
+
+/// Detached shell script used on macOS when removing the timer from inside the running launchd job.
+pub fn launchd_remove_script(uid: u32) -> String {
+    let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
+    format!("sleep 1; launchctl bootout '{target}' >/dev/null 2>&1 || true")
+}
+
+fn spawn_detached_shell(script: &str) -> std::io::Result<std::process::Child> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid()` is async-signal-safe and moves the helper into its own session/process group so launchd
+        // cannot kill it when the parent job exits or during `bootout`.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    cmd.spawn()
+}
+
 /// Remove the single per-user OS timer entry (used when last schedule ends, `/schedule closed off`, or uninstall).
 pub fn remove_os_timer(backend: TimerBackend, home: &Path) -> Result<(), String> {
     remove_os_timer_inner(backend, home, false)
@@ -1460,25 +1494,22 @@ fn remove_os_timer_inner(backend: TimerBackend, home: &Path, in_timer_job: bool)
         TimerBackend::Launchd => {
             let plist = home.join("Library/LaunchAgents/com.ringo.schedule.plist");
             let uid = current_uid();
-            if plist.exists() {
-                fs::remove_file(&plist).map_err(|e| format!("{}: {e}", plist.display()))?;
-            }
+            let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
             if in_timer_job {
-                let plist_s = plist.to_string_lossy().replace('\'', "'\\''");
-                let script = format!("sleep 1; launchctl bootout 'gui/{uid}' '{plist_s}' >/dev/null 2>&1");
-                let _ = Command::new("/bin/sh")
-                    .args(["-c", &script])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                if plist.exists() {
+                    fs::remove_file(&plist).map_err(|e| format!("{}: {e}", plist.display()))?;
+                }
+                let script = launchd_remove_script(uid);
+                let _ = spawn_detached_shell(&script);
             } else {
                 let _ = Command::new("launchctl")
-                    .args(["bootout", &format!("gui/{uid}")])
-                    .arg(&plist)
+                    .args(["bootout", &target])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
+                if plist.exists() {
+                    fs::remove_file(&plist).map_err(|e| format!("{}: {e}", plist.display()))?;
+                }
             }
             Ok(())
         }
@@ -1749,6 +1780,14 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 }
 
+/// Returns true if persisted `usage.jsonl` records an active (not-yet-reset) plan or rate limit for `agent_name`.
+pub fn is_agent_exhausted_at(state_root: &Path, agent_name: &str, now_unix: u64) -> bool {
+    let ledger = crate::usage_ledger::JsonlUsageLedger::new(state_root.join("usage.jsonl"));
+    crate::usage_ledger::limits_hit_since(&ledger, 86_400)
+        .into_iter()
+        .any(|(agent, _kind, _at, resets_at)| agent == agent_name && resets_at.is_some_and(|r| r > now_unix))
+}
+
 /// Entry point invoked by the OS timer (`ringo schedule run`): runs due schedules whose folder has no open shell,
 /// always using a detached worktree copy for editing turns, declining any permission prompt, timing out after
 /// `closed_timeout_secs`, sending a sanitized desktop notification, re-arming the single timer, and exiting.
@@ -1764,7 +1803,7 @@ pub fn run_due_closed(state_root: &Path, home: &Path, exe: &Path) -> Result<Stri
             now,
             pid,
         },
-        |_| false,
+        |agent_name| is_agent_exhausted_at(state_root, agent_name, now.max(0) as u64),
         |repo| is_shell_open(state_root, repo),
         pid_alive,
     )?;
@@ -2292,7 +2331,7 @@ mod tests {
         let st = load_store(&dir).unwrap();
         assert_eq!(st.schedules[0].status, ScheduleStatus::Stopped);
 
-        // Render macOS and Linux timer files without any secrets
+        // Render macOS and Linux timer files without any secrets, including AbandonProcessGroup for launchd re-arming.
         let mac = render_timer_files(
             TimerBackend::Launchd,
             Path::new("/Users/me"),
@@ -2303,6 +2342,18 @@ mod tests {
         );
         assert_eq!(mac.len(), 1);
         assert!(mac[0].1.contains("com.ringo.schedule") && mac[0].1.contains("<string>run</string>"));
+        assert!(
+            mac[0].1.contains("<key>AbandonProcessGroup</key><true/>"),
+            "launchd plist must keep AbandonProcessGroup=true so detached re-arm survives job exit: {}",
+            mac[0].1
+        );
+        let rearm = launchd_rearm_script(501, Path::new("/Users/me/Library/LaunchAgents/com.ringo.schedule.plist"));
+        assert!(rearm.contains("launchctl bootout 'gui/501/com.ringo.schedule'"), "{rearm}");
+        assert!(rearm.contains("|| true"), "{rearm}");
+        assert!(rearm.contains("for _ in 1 2 3 4 5; do launchctl bootstrap 'gui/501'"), "{rearm}");
+        assert!(!rearm.contains("--wait"), "macOS 15 rejects bootout --wait: {rearm}");
+        let remove = launchd_remove_script(501);
+        assert!(remove.contains("launchctl bootout 'gui/501/com.ringo.schedule'"), "{remove}");
         let linux = render_timer_files(
             TimerBackend::SystemdUser,
             Path::new("/home/me"),
@@ -2318,6 +2369,83 @@ mod tests {
         let msg = notification_text("claude", "needs you", Path::new("/tmp/my\x1b]9;bad\x07proj"));
         assert_eq!(msg, "Ringo: claude needs you · my]9;badproj");
         assert!(!msg.contains('\x1b') && !msg.contains('\x07'));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closed_exhaustion_check_skips_active_limit_without_burning_failures() {
+        use crate::usage_ledger::UsageWriter;
+        let dir = std::env::temp_dir().join(format!("ringo-sched-exhaust-{}", crate::task::request_id()));
+        let repo = dir.join("proj");
+        fs::create_dir_all(&repo).unwrap();
+        let now = crate::limits::unix_now();
+        let ledger = crate::usage_ledger::JsonlUsageLedger::new(dir.join("usage.jsonl"));
+        assert!(ledger.append(&serde_json::json!({
+            "at": now.saturating_sub(60),
+            "agent": "claude",
+            "limit": { "kind": "5h", "resets_at": now + 3600 }
+        })));
+        assert!(ledger.append(&serde_json::json!({
+            "at": now.saturating_sub(120),
+            "agent": "codex",
+            "limit": { "kind": "5h", "resets_at": now.saturating_sub(60) }
+        })));
+
+        assert!(is_agent_exhausted_at(&dir, "claude", now));
+        assert!(!is_agent_exhausted_at(&dir, "codex", now));
+        assert!(!is_agent_exhausted_at(&dir, "agy", now));
+
+        let tz = FakeDstTz;
+        let now_i = now as i64;
+        add_schedule(
+            &dir,
+            Schedule {
+                id: 0,
+                repo: repo.clone(),
+                agent: "claude".into(),
+                text: "check status".into(),
+                cadence: Cadence::EverySecs { secs: 600 },
+                mode: ScheduleMode::Read,
+                status: ScheduleStatus::Active,
+                created_at: now_i - 1200,
+                due_at: now_i - 60,
+                max_runs: 5,
+                ends_at: Some(now_i + 86_400),
+                runs_started: 0,
+                runs_finished: 0,
+                skipped: 0,
+                consecutive_failures: 0,
+                tokens_used: None,
+                tokens_partial: false,
+                last_fired_at: None,
+                last_note: None,
+                running_pid: None,
+                last_late: false,
+                saved_path: None,
+                agent_paths: BTreeMap::new(),
+                closed_timeout_secs: DEFAULT_CLOSED_TIMEOUT_SECS,
+            },
+        )
+        .unwrap();
+
+        let claimed = claim_next_due(
+            &dir,
+            ClaimRequest {
+                repo_filter: None,
+                tz: &tz,
+                now: now_i,
+                pid: 4242,
+            },
+            |name| is_agent_exhausted_at(&dir, name, now),
+            |_| false,
+            |_| false,
+        )
+        .unwrap();
+        assert!(claimed.is_empty(), "exhausted agent must not be claimed");
+        let store = load_store(&dir).unwrap();
+        assert_eq!(store.schedules[0].skipped, 1);
+        assert_eq!(store.schedules[0].consecutive_failures, 0);
+        assert_eq!(store.schedules[0].status, ScheduleStatus::Active);
         let _ = fs::remove_dir_all(&dir);
     }
 
