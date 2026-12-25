@@ -13,7 +13,7 @@
 
 use crate::limits;
 use crate::parse::Tokens;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -316,13 +316,7 @@ pub fn used_windows(reader: &dyn UsageReader, secs: &[u64]) -> (Vec<BTreeMap<Str
         let n = |k: &str| r[k].as_u64().unwrap_or(0);
         for (window, &limit) in by.iter_mut().zip(secs) {
             if age <= limit {
-                let agent = r["agent"].as_str().unwrap_or("?");
-                // what an API key was billed stays apart from the plan's
-                let name = match r["billing"].as_str() {
-                    Some("api") => format!("{agent} API"),
-                    _ => agent.to_string(),
-                };
-                let t: &mut Tokens = window.entry(name).or_default();
+                let t: &mut Tokens = window.entry(row_name(r)).or_default();
                 t.add(Tokens {
                     input: n("input"),
                     cache_read: n("cache_read"),
@@ -333,6 +327,26 @@ pub fn used_windows(reader: &dyn UsageReader, secs: &[u64]) -> (Vec<BTreeMap<Str
         }
     }
     (by, first)
+}
+
+/// The name a row counts under: what an API key was billed stays apart from the plan's.
+fn row_name(row: &serde_json::Value) -> String {
+    let agent = row["agent"].as_str().unwrap_or("?");
+    match row["billing"].as_str() {
+        Some("api") => format!("{agent} API"),
+        _ => agent.to_string(),
+    }
+}
+
+/// The names, as `used_windows` has them, with a turn in the last `secs` seconds whose counts are unknown.
+pub fn unknown_since(reader: &dyn UsageReader, secs: u64) -> BTreeSet<String> {
+    let now = limits::unix_now();
+    let rows = reader.read_rows();
+    rows.0
+        .iter()
+        .filter(|r| r["unknown"] == true && now.saturating_sub(r["at"].as_u64().unwrap_or(0)) <= secs)
+        .map(row_name)
+        .collect()
 }
 
 /// Latest rate-limit events hit by each agent in the last `secs` seconds.

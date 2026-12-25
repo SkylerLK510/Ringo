@@ -109,10 +109,14 @@ case "$prompt" in
 *ASK*) echo '{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s-acp","toolCall":{"toolCallId":"c","title":"git push"},"options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}}'
   read -r answer; printf '%s\n' "$answer" >> "$0.answers" ;;
 *HALF*) printf '{"jsonrpc":"2.0","id":4,"result":{"stopRea'; exit 0 ;;
-*HANG*) echo ready > "$0.hangs"; while read -r line; do printf '%s\n' "$line" >> "$0.after"; done; exit 0 ;;
+*HANG*) echo ready > "$0.hangs"; while read -r line; do sleep 0.3; printf '%s\n' "$line" >> "$0.after"; done; exit 0 ;;
 esac
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-acp","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello from acp"}}}}'
 echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+case "$prompt" in
+*STAYS*) exec sleep 30 ;;
+*MUTE*) exec sleep 30 >&- ;;
+esac
 "#;
 
 /// A session whose state is its own, with stand-ins for its agents.
@@ -263,7 +267,7 @@ fn a_named_server_reaches_each_agent_in_its_own_way_and_its_secret_no_file() {
     root();
     let (claude, codex, bot) = (agent("claude"), agent("codex"), acp_agent("acpmcp"));
     let mut b = Bench::new("mcp", &[(claude, CLAUDE), (codex, CODEX), (bot, ACP)]);
-    b.mcp("add search --env BRAVE_API_KEY npx -y search-mcp");
+    b.mcp("add search --env BRAVE_API_KEY sh -y search-mcp");
     for a in [claude, codex, bot] {
         b.turn(a, a == bot, "hi");
         let all = format!("{}{}{}", b.noted(a, "argv"), b.noted(a, "env"), b.noted(a, "session"));
@@ -290,6 +294,11 @@ fn a_named_server_reaches_each_agent_in_its_own_way_and_its_secret_no_file() {
     );
     assert!(b.noted(claude, "env").contains(SEARCH_KEY) && b.noted(codex, "env").contains(SEARCH_KEY));
     assert!(b.noted(bot, "session").contains(SEARCH_KEY) && !b.noted(bot, "session").contains(KEY_A));
+    assert!(
+        b.noted(bot, "session").contains(r#""command":"/"#),
+        "{}",
+        b.noted(bot, "session")
+    );
     assert_eq!(holding(&b.state, SEARCH_KEY), Vec::<PathBuf>::new());
 
     // read mode, a paused name, and words that are not the owner's give none
@@ -351,6 +360,47 @@ fn an_acp_agent_works_in_a_copy_and_asks_the_owner() {
         b.s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }
+    // a turn that has its prompt may take as long as it takes
+    b.s.check_retry_stalls(Instant::now() + Duration::from_secs(3600));
+    b.s.pump();
+    assert!(b.s.job(id).unwrap().running());
+    // and one that is stopped has time to act on the cancel before it is signalled
     b.s.kill(id).unwrap();
-    assert!(!matches!(wait(&mut b.s, id), Status::Running | Status::Done));
+    assert_eq!(wait(&mut b.s, id), Status::Cancelled);
+    assert!(
+        b.noted(bot, "after").contains("session/cancel"),
+        "{}",
+        b.noted(bot, "after")
+    );
+
+    // an agent that stays after its answer, with its output open or closed, is stopped, and the turn is done
+    for stays in ["STAYS", "MUTE"] {
+        let begun = Instant::now();
+        let id = b.turn(bot, true, stays);
+        assert!(begun.elapsed() < Duration::from_secs(10), "{stays}");
+        assert_eq!(b.s.job(id).unwrap().reply(), "hello from acp");
+    }
+}
+
+#[test]
+fn an_acp_agent_that_never_starts_is_stopped() {
+    root();
+    let bot = acp_agent("acpdumb");
+    let mut b = Bench::new("acpstart", &[(bot, "read -r init\nexec sleep 30\n")]);
+    let mute = acp_agent("acpmute");
+    let mut closed = Bench::new("acpmute", &[(mute, "read -r init\nexec sleep 30 >&-\n")]);
+    let id = closed.s.launch_agent(mute, true, "hi").unwrap();
+    let status = wait(&mut closed.s, id);
+    assert!(
+        matches!(status, Status::Failed(_)),
+        "one that closes its output and stays: {status:?}"
+    );
+    let id = b.s.launch_agent(bot, true, "hi").unwrap();
+    b.s.check_retry_stalls(Instant::now() + Duration::from_secs(60));
+    assert!(b.s.job(id).unwrap().running(), "a minute is not the limit");
+    b.s.check_retry_stalls(Instant::now() + Duration::from_secs(121));
+    let Status::Failed(why) = wait(&mut b.s, id) else {
+        panic!("{:?}", b.s.job(id).unwrap().status)
+    };
+    assert!(why.contains("did not start its turn within 120 s"), "{why}");
 }

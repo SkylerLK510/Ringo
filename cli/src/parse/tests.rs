@@ -2594,6 +2594,7 @@ fn an_acp_agent_gets_no_service_and_its_question_is_the_owners() {
         r#"{always},{{"optionId":"once","kind":"allow_once"}},{{"optionId":"no","kind":"reject_once"}}"#
     ));
     assert_eq!(asked.what, "Clean up: rm -rf /");
+    assert_eq!(asked.input["wants"], "run a command");
     assert!(
         asked.rule.is_empty() && asked.tool != WORK,
         "no rule answers it: {asked:?}"
@@ -2608,6 +2609,115 @@ fn an_acp_agent_gets_no_service_and_its_question_is_the_owners() {
     let stop: Vec<Value> = stop.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(stop[0]["method"], "session/cancel");
     assert_eq!(stop[1]["result"]["outcome"]["outcome"], "cancelled");
+}
+
+/// The question an ACP agent's request puts to the owner, after these updates.
+fn acp_asks(updates: &[&str], call: &str) -> Permission {
+    let mut p = acp(None, json!([]));
+    p.line(ACP_INIT);
+    p.line(ACP_SESSION);
+    for update in updates {
+        p.line(&acp_update(update));
+    }
+    let line = format!(
+        r#"{{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{{"sessionId":"s1","toolCall":{call},"options":[{{"optionId":"y","kind":"allow_once"}}]}}}}"#
+    );
+    let asked = p.line(&line).into_iter().find_map(|n| match n {
+        Note::Permission(p) => Some(p),
+        _ => None,
+    });
+    asked.expect("a question")
+}
+
+#[test]
+fn an_acp_question_shows_what_the_call_would_do() {
+    // the command is shown though the title holds it, and an array of words is one line
+    let call = r#"{"toolCallId":"c","title":"echo ok && rm -rf build","rawInput":{"command":["echo","ok"]}}"#;
+    assert_eq!(acp_asks(&[], call).what, "echo ok && rm -rf build: echo ok");
+    let call = r#"{"toolCallId":"c","title":"git push","rawInput":{"command":["git","push"]}}"#;
+    assert_eq!(acp_asks(&[], call).what, "git push", "not said twice");
+
+    // the request names only the call: the rest is from its updates, and a later one replaces what it names
+    let start = r#"{"sessionUpdate":"tool_call","toolCallId":"c","title":"Deploy","name":"deploy",
+        "rawInput":{"command":"make deploy","cwd":"/srv"},"locations":[{"path":"/srv/a","line":3}],
+        "content":[{"type":"content","content":{"type":"text","text":"old words"}}]}"#
+        .replace('\n', "");
+    let more = r#"{"sessionUpdate":"tool_call_update","toolCallId":"c",
+        "content":[{"type":"content","content":{"type":"text","text":"to production"}},
+        {"type":"diff","path":"/srv/b","oldText":"x = 1","newText":"x = 2"}]}"#
+        .replace('\n', "");
+    let asked = acp_asks(&[&start, &more], r#"{"toolCallId":"c"}"#);
+    assert_eq!(
+        asked.what,
+        "Deploy: make deploy\ninput: {\"cwd\":\"/srv\"}\nto production\nchange to /srv/b:\n- x = 1\n+ x = 2\nfiles: /srv/a:3"
+    );
+    assert_eq!(asked.input["wants"], "use deploy");
+
+    // what has no command is shown as it was sent
+    let call = r#"{"toolCallId":"c","title":"Send","kind":"other","rawInput":{"to":"everyone"}}"#;
+    let asked = acp_asks(&[], call);
+    assert_eq!(
+        (asked.what.as_str(), &asked.input["wants"]),
+        ("Send\ninput: {\"to\":\"everyone\"}", &json!("use a tool"))
+    );
+
+    let long = "x".repeat(9_000);
+    let call = format!(r#"{{"toolCallId":"c","title":"Run","rawInput":{{"command":"{long}"}}}}"#);
+    let what = acp_asks(&[], &call).what;
+    assert!(what.ends_with("x… (cut: 1000 more characters are not shown)"), "{what}");
+}
+
+#[test]
+fn an_acp_message_that_is_no_request_and_no_answer_ends_the_turn() {
+    for line in [
+        r#"{"jsonrpc":"2.0"}"#,
+        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}"#,
+    ] {
+        let mut p = acp(None, json!([]));
+        let notes = p.line(line);
+        assert!(
+            matches!(&notes[..], [Note::Fail(why)] if why.contains("no method and no id")),
+            "{notes:?}"
+        );
+        assert!(p.finish().is_err());
+    }
+}
+
+#[test]
+fn an_acp_conversation_that_cannot_be_loaded_is_started_anew() {
+    let can = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#;
+    let gone = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"no such session"}}"#;
+    let mut p = acp(Some("old"), json!([]));
+    p.line(can);
+    p.take_writes();
+    let (notes, wrote) = acp_step(&mut p, gone);
+    assert!(wrote.contains("session/new") && !wrote.contains("old"), "{wrote}");
+    assert!(
+        matches!(&notes[..], [Note::Log(why)] if why.contains("starts a new one") && why.contains("no such session")),
+        "{notes:?}"
+    );
+    let notes = p.line(ACP_SESSION);
+    assert_eq!(notes, [Note::Session("s1".into())]);
+    // a new session that fails too is the turn's failure
+    let mut p = acp(Some("old"), json!([]));
+    p.line(can);
+    p.line(gone);
+    assert!(fails(&p.line(gone)));
+}
+
+#[test]
+fn an_acp_server_is_named_by_its_full_path() {
+    let shell = if cfg!(windows) { "cmd" } else { "sh" };
+    let servers = json!([{"name": "a", "command": shell}, {"name": "b", "command": "no-such-program-here"}]);
+    let (notes, wrote) = acp_step(&mut acp(None, servers), ACP_INIT);
+    let sent: Value = serde_json::from_str(&wrote).unwrap();
+    let sent = sent["params"]["mcpServers"].as_array().unwrap();
+    let path = std::path::Path::new(sent[0]["command"].as_str().unwrap());
+    assert!(sent.len() == 1 && path.is_absolute() && path.is_file(), "{wrote}");
+    assert!(
+        matches!(&notes[..], [Note::Log(why)] if why == "b is left out: no program no-such-program-here was found"),
+        "{notes:?}"
+    );
 }
 
 #[test]
@@ -2642,9 +2752,9 @@ fn acp_signs_in_with_what_is_there_and_never_with_a_key() {
         |ids: &str| format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"authMethods":[{ids}]}}}}"#);
     let must = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"auth required"}}"#;
     let done = r#"{"jsonrpc":"2.0","id":2,"result":{}}"#;
-    // a session is asked for first, then the one way that needs neither a key nor a browser, and that once
+    // a session is asked for first, then the one way that takes a saved login, and that once
     let mut p = acp(None, json!([]));
-    let ways = r#"{"id":"gemini-api-key"},{"id":"vertex-ai"},{"id":"oauth-personal"},{"id":"cached_token"},
+    let ways = r#"{"id":"gemini-api-key"},{"id":"chatgpt"},{"id":"chat-gpt"},{"id":"cached_token"},
                   {"id":"setup","type":"terminal"}"#;
     assert!(
         acp_step(&mut p, &init(&ways.replace('\n', "")))
@@ -2660,11 +2770,18 @@ fn acp_signs_in_with_what_is_there_and_never_with_a_key() {
     let (notes, wrote) = acp_step(&mut p, must);
     assert!(fails(&notes) && wrote.is_empty(), "no loop: {wrote}");
 
-    let mut p = acp(None, json!([]));
-    p.line(&init(r#"{"id":"gemini-api-key"}"#));
-    p.take_writes();
-    let (notes, wrote) = acp_step(&mut p, must);
-    assert!(fails(&notes) && wrote.is_empty(), "a key is never chosen: {wrote}");
+    // one that wants a key, or would open a browser, is never chosen, whatever it is called
+    for id in ["gemini-api-key", "chatgpt", "chat-gpt", "google"] {
+        let mut p = acp(None, json!([]));
+        p.line(&init(&format!(r#"{{"id":"{id}"}}"#)));
+        p.take_writes();
+        let (notes, wrote) = acp_step(&mut p, must);
+        assert!(wrote.is_empty(), "{id}: {wrote}");
+        assert!(
+            matches!(&notes[..], [Note::Fail(why)] if why.contains("sign in with the agent's own command")),
+            "{notes:?}"
+        );
+    }
 }
 
 #[test]
@@ -2690,7 +2807,8 @@ fn an_acp_conversation_is_gone_on_with_only_where_the_agent_can() {
     );
 
     // a server that is an address goes only to an agent that takes one
-    let servers = json!([{"name": "a", "command": "x"}, {"name": "b", "type": "http", "url": "https://h"}]);
+    let program = std::env::current_exe().unwrap();
+    let servers = json!([{"name": "a", "command": program}, {"name": "b", "type": "http", "url": "https://h"}]);
     let (notes, wrote) = acp_step(&mut acp(None, servers.clone()), &can("{}"));
     assert!(wrote.contains(r#""name":"a""#) && !wrote.contains("https://h") && notes.len() == 1);
     let (_, wrote) = acp_step(&mut acp(None, servers), &can(r#"{"mcpCapabilities":{"http":true}}"#));

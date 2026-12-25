@@ -392,6 +392,19 @@ fn plan_rows(agent: &str, style: Style, plan: &ringo_cli::Plan, t: &Theme) -> Ve
 
 pub use ringo_cli::parse::fmt_tokens;
 
+/// Tokens as the shell says them. Where a turn's agent did not say what it used, that is unknown and never zero.
+fn said_tokens(n: u64, unknown: bool) -> String {
+    match (n, unknown) {
+        (n, false) => fmt_tokens(n),
+        (0, true) => "unknown".into(),
+        (n, true) => format!("{} + unknown", fmt_tokens(n)),
+    }
+}
+
+fn session_tokens(s: &Session) -> String {
+    said_tokens(s.tokens(), s.jobs.iter().any(ringo_cli::Job::tokens_unknown))
+}
+
 /// The names of up to three files, or two and how many more.
 fn few(files: &[String]) -> String {
     match files.len() {
@@ -2657,7 +2670,7 @@ impl App {
         let mut tail = format!(
             " · {}{thought}{ttft} · {} tokens{calls}",
             fmt_age(job.age()),
-            fmt_tokens(job.tokens_so_far())
+            said_tokens(job.tokens_so_far(), job.tokens_unknown())
         );
         if job.unchanged {
             tail += &format!(" · no change; /drop {} removes its copy", job.id);
@@ -3322,12 +3335,16 @@ impl App {
     fn usage(&mut self) -> Option<String> {
         use std::collections::BTreeMap;
         let mut session: BTreeMap<String, u64> = BTreeMap::new();
+        let mut untold = std::collections::BTreeSet::new();
         for job in &self.s.jobs {
             let who = match job.kind {
                 Kind::Agent { agent, .. } if job.billed.is_some() => format!("{} API", agent.name()),
                 Kind::Agent { agent, .. } => agent.name().to_string(),
                 Kind::Ringo { .. } => "ringo".into(),
             };
+            if job.tokens_unknown() {
+                untold.insert(who.clone());
+            }
             *session.entry(who).or_default() += job.tokens_so_far();
         }
         let sums = |m: BTreeMap<String, ringo_cli::parse::Tokens>| -> BTreeMap<String, u64> {
@@ -3347,7 +3364,10 @@ impl App {
             Some(_) => String::new(),
             None => " (Ringo keeps this record from now on)".into(),
         };
-        let total = |m: &BTreeMap<String, u64>| fmt_tokens(m.values().sum());
+        let (day_untold, week_untold) = (self.s.unknown_since(86_400), self.s.unknown_since(7 * 86_400));
+        let total = |m: &BTreeMap<String, u64>, u: &std::collections::BTreeSet<String>| {
+            said_tokens(m.values().sum(), !u.is_empty())
+        };
         let t = self.theme;
         let unreadable = self.s.unreadable_usage_rows();
         let kept = match unreadable {
@@ -3361,9 +3381,9 @@ impl App {
                 Span::styled(
                     format!(
                         " · this session {} · last 24 hours {} · last 7 days {}{kept}",
-                        total(&session),
-                        total(&day),
-                        total(&week)
+                        total(&session, &untold),
+                        total(&day, &day_untold),
+                        total(&week, &week_untold)
                     ),
                     t.dim,
                 ),
@@ -3391,12 +3411,12 @@ impl App {
                 label: name.clone(),
                 pad,
                 percent: got(&week) as f64 * 100.0 / all as f64,
-                value: fmt_tokens(got(&week)),
+                value: said_tokens(got(&week), week_untold.contains(name)),
                 fill: Some(fill),
                 note: format!(
                     "in 7 days · {} in 24 hours · {} this session",
-                    fmt_tokens(got(&day)),
-                    fmt_tokens(got(&session))
+                    said_tokens(got(&day), day_untold.contains(name)),
+                    said_tokens(got(&session), untold.contains(name))
                 ),
             });
         }
@@ -7145,7 +7165,7 @@ impl App {
         self.input_top = live.top;
         self.input_mark_w = live.mark_w;
         // the head: the mark and the folder; the mode and the session's tokens at the right
-        let (mode, tokens) = (self.s.mode.name(), fmt_tokens(self.s.tokens()));
+        let (mode, tokens) = (self.s.mode.name(), session_tokens(&self.s));
         let api = if self.bills_key(self.main) { "API · " } else { "" };
         let tier = match self.s.tier {
             Tier::Standard => String::new(),
@@ -7533,6 +7553,7 @@ impl App {
                 "WebFetch" => "open a web page".into(),
                 "WebSearch" => "search the web".into(),
                 "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "change a file".into(),
+                "acp" => p.input["wants"].as_str().unwrap_or("use a tool").into(),
                 tool if tool.starts_with("mcp__") => "use a connector".into(),
                 tool => format!("use {tool}"),
             }
@@ -8461,11 +8482,7 @@ pub fn run(start: Start) -> ExitCode {
     {
         let _ = writeln!(stdout(), "ringo: {}", notice.trim_start());
     }
-    let _ = writeln!(
-        stdout(),
-        "ringo: {} tokens this session{saved}",
-        fmt_tokens(app.s.tokens())
-    );
+    let _ = writeln!(stdout(), "ringo: {} tokens this session{saved}", session_tokens(&app.s));
     ExitCode::SUCCESS
 }
 
@@ -11315,6 +11332,82 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let _ = std::fs::remove_file(dir.join("claude.hold"));
         finish(&mut a);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_acp_turn_names_what_it_asks_and_says_its_tokens_are_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let spec = serde_json::json!({"name": "acptui", "adapter": "acp"});
+        Agent::register(ringo_cli::Spec::from_json(&spec, true).unwrap()).unwrap();
+        // made before the app: a session looks once whether its folder is a git project
+        let dir = std::env::temp_dir().join(format!("ringo-tui-test-{}-acptui", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        let git = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            assert!(
+                git.arg("-C")
+                    .arg(dir.join("folder"))
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "init",
+            "--allow-empty",
+        ]);
+        let mut a = app(&["acptui"]);
+        let fake = a.s.state().join("fake-acp");
+        let script = r#"#!/bin/sh
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r session
+echo '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s"}}'
+read -r prompt
+echo '{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c","title":"git push","kind":"execute"},"options":[{"optionId":"y","kind":"allow_once"}]}}'
+read -r answer
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pushed"}}}}'
+echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+"#;
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        a.s.programs.insert(a.main, fake);
+        a.s.launch_agent(a.main, true, "push it").unwrap();
+        let until = Instant::now() + Duration::from_secs(15);
+        while a.s.jobs[0].asks.is_empty() && Instant::now() < until {
+            a.s.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let rows = screen(&mut a, 120, 30);
+        let has = |want: &str| rows.iter().any(|r| r.contains(want));
+        assert!(has("#1 wants to run a command"), "{rows:#?}");
+        assert!(has("unknown tokens") && !has("0 tokens"), "{rows:#?}");
+        let ask = a.s.jobs[0].asks[0].id.clone();
+        a.s.decide(1, &ask, ringo_cli::Decision::Once).unwrap();
+        while a.s.jobs[0].running() && Instant::now() < until {
+            a.s.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let end = format!("{:?}", a.job_end(&a.s.jobs[0]));
+        assert!(end.contains("unknown tokens") && !end.contains("0 tokens"), "{end}");
+        a.run(Cmd::Usage, "/usage").unwrap();
+        let said: String = a.out.iter().map(|o| format!("{o:?}")).collect();
+        for want in [
+            "this session unknown · last 24 hours unknown · last 7 days unknown",
+            "in 7 days · unknown in 24 hours · unknown this session",
+        ] {
+            assert!(said.contains(want), "{want}: {said}");
+        }
+        a.s.shutdown();
     }
 
     #[cfg(unix)]

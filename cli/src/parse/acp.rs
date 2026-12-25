@@ -1,11 +1,19 @@
 //! Agent Client Protocol: JSON-RPC 2.0, one message a line, over the agent's stdin and stdout.
 
-use super::{FAILED, NULL, Note, Parser, Permission, STARTED, s, short};
+use super::{FAILED, NULL, Note, Parser, Permission, STARTED, edit_rows, preview, s, short};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::Path;
 
 /// Protocol version Ringo speaks. An agent that answers with another is stopped.
 const PROTOCOL_VERSION: u64 = 1;
+
+/// The one way to sign in that a turn uses: it takes a login the agent saved. The others want a key, which would bill
+/// it, or start a sign-in in a browser or a terminal, which a turn has not.
+const SAVED_LOGIN: &str = "cached_token";
+
+/// How much of one part of a question is shown.
+const SHOWN: usize = 8_000;
 
 /// What the agent is asked for, one at a time. The number is the request's id.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -28,11 +36,167 @@ pub(super) struct AcpState {
     step: Step,
     /// The method that goes on with `resume`, when the agent has one.
     goes_on: Option<&'static str>,
-    /// Ways to sign in that were not tried yet.
-    sign_ins: Vec<String>,
+    /// The agent offers `SAVED_LOGIN`, and it was not tried yet.
+    saved_login: bool,
     session: String,
-    /// Each tool call's title and kind: an update names only what is new.
-    calls: HashMap<String, (String, String)>,
+    calls: HashMap<String, Call>,
+}
+
+/// What is known of a tool call: an update names only what is new.
+#[derive(Clone, Default)]
+struct Call {
+    title: String,
+    kind: String,
+    name: String,
+    input: Value,
+    content: Value,
+    locations: Value,
+}
+
+impl Call {
+    fn take(&mut self, update: &Value) {
+        for (kept, key) in [
+            (&mut self.title, "title"),
+            (&mut self.kind, "kind"),
+            (&mut self.name, "name"),
+        ] {
+            if !s(update, key).is_empty() {
+                *kept = s(update, key).to_string();
+            }
+        }
+        for (kept, key) in [
+            (&mut self.input, "rawInput"),
+            (&mut self.content, "content"),
+            (&mut self.locations, "locations"),
+        ] {
+            if let Some(new) = update.get(key).filter(|v| !v.is_null()) {
+                *kept = new.clone();
+            }
+        }
+    }
+
+    /// What the agent wants to do, in a few words.
+    fn wants(&self) -> String {
+        match self.kind.as_str() {
+            "execute" => "run a command".into(),
+            "edit" => "change a file".into(),
+            "delete" => "delete a file".into(),
+            "move" => "move a file".into(),
+            "read" => "read a file".into(),
+            "search" => "search".into(),
+            "fetch" => "fetch from the network".into(),
+            "switch_mode" => "change its mode".into(),
+            _ if !self.name.is_empty() => format!("use {}", short(&self.name, 40)),
+            _ => "use a tool".into(),
+        }
+    }
+
+    /// The call as the owner is asked about it: its title, then all that says what it would do.
+    fn question(&self) -> String {
+        let title = match self.title.as_str() {
+            "" => "an action it does not name",
+            title => title,
+        };
+        let mut what = bounded(title);
+        let mut input = self.input.clone();
+        let command = input.as_object_mut().and_then(|input| {
+            let line = match input.get("command")? {
+                Value::String(line) => line.clone(),
+                Value::Array(words) => words.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?.join(" "),
+                _ => return None,
+            };
+            input.remove("command");
+            Some(line)
+        });
+        let command = command.unwrap_or_default();
+        if !command.is_empty() && command != self.title {
+            what.push_str(&format!(": {}", bounded(&command)));
+        }
+        let input = match input {
+            Value::Null => String::new(),
+            Value::String(text) => text,
+            Value::Object(rest) if rest.is_empty() => String::new(),
+            other => other.to_string(),
+        };
+        if !input.is_empty() && input != self.title {
+            what.push_str(&format!("\ninput: {}", bounded(&input)));
+        }
+        let mut content = Vec::new();
+        for part in self.content.as_array().into_iter().flatten() {
+            match s(part, "type") {
+                "content" => {
+                    let inner = part.get("content").unwrap_or(&NULL);
+                    match s(inner, "text") {
+                        "" => content.push(inner.to_string()),
+                        text if text != self.title && text != command => content.push(text.to_string()),
+                        _ => {}
+                    }
+                }
+                "diff" => {
+                    let rows = edit_rows(s(part, "oldText"), s(part, "newText"));
+                    content.push(format!("change to {}:{}", s(part, "path"), preview(&rows, 40)));
+                }
+                // one that runs already, and Ringo offers none
+                "terminal" => {}
+                _ => content.push(part.to_string()),
+            }
+        }
+        if !content.is_empty() {
+            what.push_str(&format!("\n{}", bounded(&content.join("\n"))));
+        }
+        let places: Vec<String> = self
+            .locations
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|place| match place.get("line").and_then(Value::as_u64) {
+                Some(line) => format!("{}:{line}", s(place, "path")),
+                None => s(place, "path").to_string(),
+            })
+            .collect();
+        if !places.is_empty() {
+            what.push_str(&format!("\nfiles: {}", bounded(&places.join(", "))));
+        }
+        what
+    }
+}
+
+/// Text for the owner, cut only where it is very long, and then saying so.
+fn bounded(text: &str) -> String {
+    match text.char_indices().nth(SHOWN) {
+        Some((end, _)) => format!(
+            "{}… (cut: {} more characters are not shown)",
+            &text[..end],
+            text[end..].chars().count()
+        ),
+        None => text.to_string(),
+    }
+}
+
+/// Where a server's program is, as ACP wants its full path: a name is looked for on PATH, a path is from `cwd`.
+fn full_path(command: &str, cwd: &str) -> Option<String> {
+    let named = Path::new(command);
+    let folders = match named.components().count() > 1 {
+        true => vec![Path::new(cwd).to_path_buf()],
+        false => std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|folder| Path::new(cwd).join(folder))
+            .collect(),
+    };
+    // on Windows a program is found by the ending of its name, which is left out
+    let endings: &[&str] = match cfg!(windows) && named.extension().is_none() {
+        true => &["exe", "cmd", "bat"],
+        false => &[""],
+    };
+    let found = folders
+        .iter()
+        .flat_map(|folder| {
+            endings.iter().map(move |ending| match *ending {
+                "" => folder.join(named),
+                ending => folder.join(named).with_extension(ending),
+            })
+        })
+        .find(|file| file.is_file())?;
+    Some(std::path::absolute(found).ok()?.to_string_lossy().into_owned())
 }
 
 impl AcpState {
@@ -49,23 +213,6 @@ impl AcpState {
 
 fn request(step: Step, method: &str, params: Value) -> String {
     json!({"jsonrpc": "2.0", "id": step as u64, "method": method, "params": params}).to_string()
-}
-
-/// The ways to sign in that a turn may use: with what the agent's own login left behind. Not with a key, which would
-/// bill it, nor in a browser or a terminal, which a turn has not.
-fn sign_ins(answer: &Value) -> Vec<String> {
-    const NOT: &[&str] = &[
-        "key", "api", "env", "vertex", "bedrock", "gateway", "oauth", "login", "browser", "terminal",
-    ];
-    let methods = answer.pointer("/result/authMethods").and_then(Value::as_array);
-    methods
-        .into_iter()
-        .flatten()
-        .filter(|m| matches!(s(m, "type"), "" | "agent"))
-        .map(|m| s(m, "id"))
-        .filter(|id| !id.is_empty() && !NOT.iter().any(|n| id.to_ascii_lowercase().contains(n)))
-        .map(str::to_string)
-        .collect()
 }
 
 /// The first line written to an ACP agent.
@@ -105,10 +252,27 @@ fn chunk_text(update: &Value) -> &str {
 }
 
 impl Parser {
+    /// Whether an ACP agent was given the prompt: until then it is still starting.
+    pub fn acp_prompted(&self) -> bool {
+        matches!(self.acp.step, Step::Prompt | Step::Over)
+    }
+
     pub(super) fn acp(&mut self, m: &Value) -> Vec<Note> {
         let method = s(m, "method");
         let params = m.get("params").unwrap_or(&NULL);
         match m.get("id") {
+            // neither a request nor an answer to one: the request it was meant for would be waited on forever
+            None | Some(Value::Null) if method.is_empty() => {
+                if self.acp.step == Step::Over {
+                    return Vec::new();
+                }
+                let why = m.pointer("/error/message").and_then(Value::as_str).unwrap_or("");
+                let why = match why {
+                    "" => String::new(),
+                    why => format!(" ({})", short(why, 200)),
+                };
+                self.fail(format!("acp: the agent sent a message with no method and no id{why}"))
+            }
             Some(id) if method.is_empty() => self.acp_answer(id, m),
             Some(id) if method == "session/request_permission" => {
                 let p = self.acp_permission(id, params);
@@ -126,26 +290,17 @@ impl Parser {
                 ]
             }
             None if method == "session/update" => self.acp_update(params),
-            None if method.is_empty() => Vec::new(),
             None => vec![Note::UnknownEvent(super::sanitize_event_type(method))],
         }
     }
 
     /// The permission request as the owner sees it. No rule stands for it, so each one is asked.
     fn acp_permission(&self, id: &Value, params: &Value) -> Permission {
-        let call = params.get("toolCall").unwrap_or(&NULL);
-        let known = self.acp.calls.get(s(call, "toolCallId"));
-        let mut what = match (s(call, "title"), known) {
-            ("", Some((title, _))) => title.clone(),
-            ("", None) => "an action it does not name".into(),
-            (title, _) => title.to_string(),
-        };
-        // the command itself, when the title is only about it
-        if let Some(command) = call.pointer("/rawInput/command").and_then(Value::as_str)
-            && !what.contains(command)
-        {
-            what.push_str(&format!(": {command}"));
-        }
+        let update = params.get("toolCall").unwrap_or(&NULL);
+        let known = self.acp.calls.get(s(update, "toolCallId"));
+        let mut call = known.cloned().unwrap_or_default();
+        call.take(update);
+        let mut what = call.question();
         let option = |kind: &str| {
             let options = params.get("options").and_then(Value::as_array);
             let of_kind = options.into_iter().flatten().find(|o| s(o, "kind") == kind);
@@ -153,12 +308,12 @@ impl Parser {
         };
         let once = option("allow_once");
         if once.is_null() {
-            what.push_str(" (it offers no yes for this once, so a yes only stops it)");
+            what.push_str("\n(it offers no yes for this once, so a yes only stops it)");
         }
         Permission {
             id: id.to_string(),
             tool: "acp".into(),
-            input: json!({"allowOnce": once, "rejectOnce": option("reject_once")}),
+            input: json!({"allowOnce": once, "rejectOnce": option("reject_once"), "wants": call.wants()}),
             what,
             rule: String::new(),
             wants: Box::default(),
@@ -171,17 +326,26 @@ impl Parser {
             return self.fail(format!("acp: an answer to a request not made (id {id})"));
         }
         if let Some(e) = m.get("error") {
-            // -32000: "authentication required"
-            let sign_in = step == Step::Session && e.get("code").and_then(Value::as_i64) == Some(-32000);
-            if sign_in && !self.acp.sign_ins.is_empty() {
-                let method = self.acp.sign_ins.remove(0);
-                self.acp.step = Step::Auth;
-                self.writes
-                    .push(request(Step::Auth, "authenticate", json!({"methodId": method})));
-                return vec![Note::Log(format!("acp: signing in with {}", short(&method, 80)))];
-            }
             let why = short(s(e, "message"), 200);
-            return self.fail(match sign_in || step == Step::Auth {
+            // -32000: "authentication required"
+            let must_sign_in = e.get("code").and_then(Value::as_i64) == Some(-32000);
+            if step == Step::Session {
+                if must_sign_in && std::mem::take(&mut self.acp.saved_login) {
+                    self.acp.step = Step::Auth;
+                    self.writes
+                        .push(request(Step::Auth, "authenticate", json!({"methodId": SAVED_LOGIN})));
+                    return vec![Note::Log(format!("acp: signing in with {SAVED_LOGIN}"))];
+                }
+                // the earlier conversation could not be had; asking for it again would fail every later turn too
+                if !must_sign_in && self.acp.goes_on.is_some() && self.acp.resume.take().is_some() {
+                    self.acp_open();
+                    return vec![Note::Log(format!(
+                        "the agent could not go on with the earlier conversation ({why}): it starts a new one, with \
+                         the files and not what was said"
+                    ))];
+                }
+            }
+            return self.fail(match must_sign_in || step == Step::Auth {
                 true => format!("not signed in ({why}): sign in with the agent's own command"),
                 false => format!("acp: {why}"),
             });
@@ -213,19 +377,29 @@ impl Parser {
                             .into(),
                     ));
                 }
-                if can.pointer("/mcpCapabilities/http") != Some(&true.into()) {
-                    let (http, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.acp.mcp_servers)
-                        .into_iter()
-                        .partition(|m| s(m, "type") == "http");
-                    self.acp.mcp_servers = rest;
-                    for m in http {
-                        notes.push(Note::Log(format!(
-                            "{} is left out: this agent takes no MCP server by its address",
-                            s(&m, "name")
-                        )));
+                let by_address = can.pointer("/mcpCapabilities/http") == Some(&true.into());
+                for mut server in std::mem::take(&mut self.acp.mcp_servers) {
+                    let left_out = match s(&server, "type") {
+                        "http" if !by_address => Some("this agent takes no MCP server by its address".into()),
+                        "http" => None,
+                        _ => match full_path(s(&server, "command"), &self.acp.cwd) {
+                            Some(path) => {
+                                server["command"] = path.into();
+                                None
+                            }
+                            None => Some(format!("no program {} was found", short(s(&server, "command"), 200))),
+                        },
+                    };
+                    match left_out {
+                        Some(why) => notes.push(Note::Log(format!("{} is left out: {why}", s(&server, "name")))),
+                        None => self.acp.mcp_servers.push(server),
                     }
                 }
-                self.acp.sign_ins = sign_ins(m);
+                let offered = result.get("authMethods").and_then(Value::as_array);
+                self.acp.saved_login = offered
+                    .into_iter()
+                    .flatten()
+                    .any(|m| s(m, "id") == SAVED_LOGIN && matches!(s(m, "type"), "" | "agent"));
                 self.acp_open();
                 notes
             }
@@ -315,12 +489,9 @@ impl Parser {
     fn acp_call(&mut self, update: &Value) -> Vec<Note> {
         let id = s(update, "toolCallId").to_string();
         let first = !self.acp.calls.contains_key(&id);
-        let (title, kind) = self.acp.calls.entry(id).or_default();
-        for (kept, key) in [(&mut *title, "title"), (&mut *kind, "kind")] {
-            if !s(update, key).is_empty() {
-                *kept = short(s(update, key), 200);
-            }
-        }
+        let call = self.acp.calls.entry(id).or_default();
+        call.take(update);
+        let (title, kind) = (short(&call.title, 200), call.kind.as_str());
         let shown = if title.is_empty() { "a tool" } else { title.as_str() };
         let step = match s(update, "status") {
             "completed" => Some(shown.to_string()),
@@ -330,7 +501,7 @@ impl Parser {
         let mut notes: Vec<Note> = (first && kind == "execute").then_some(Note::Ran).into_iter().collect();
         for place in update.get("locations").and_then(Value::as_array).into_iter().flatten() {
             let path = s(place, "path").to_string();
-            match kind.as_str() {
+            match kind {
                 "edit" | "delete" | "move" => notes.push(Note::Touched(path)),
                 "read" => notes.push(Note::Read(path)),
                 _ => {}

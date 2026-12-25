@@ -746,6 +746,17 @@ impl Job {
         self.tokens.total() + self.live.total()
     }
 
+    /// Whether the turn's agent ran and its protocol told no count: what it used is unknown, which is not zero.
+    pub fn tokens_unknown(&self) -> bool {
+        let silent = matches!(self.kind, Kind::Agent { agent, .. }
+            if agent.spec().adapter.protocol().usage_coverage() == routing::UsageCoverage::Unknown);
+        silent && self.pid.is_some() && self.tokens_so_far() == 0
+    }
+
+    fn speaks_acp(&self) -> bool {
+        matches!(self.kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Acp)
+    }
+
     pub fn running(&self) -> bool {
         self.status == Status::Running
     }
@@ -864,7 +875,7 @@ fn step_poll_key(step: &str) -> Option<String> {
 
 /// Codex's retries as the output thread sees them (since when, the last error), shared with the runner so a turn
 /// that keeps retrying and then goes quiet is still stopped (`Session::check_retry_stalls`); `stalled` is the message
-/// the output thread ends the job with.
+/// the output thread ends the job with. Of an ACP agent, since when it has been starting.
 #[derive(Default)]
 pub(crate) struct RetryWatch {
     pub(crate) since: Option<Instant>,
@@ -887,6 +898,22 @@ impl RetryWatch {
         }
         clock
     }
+}
+
+/// How long an ACP agent has to act on what it was told (a cancel, its closed input) before it is stopped.
+const ACP_GRACE: Duration = Duration::from_secs(2);
+
+/// Stops an agent's process group after `ACP_GRACE`, unless it has ended by then: its pid is then no longer its own.
+/// `stopped` says afterwards that the end was Ringo's doing.
+fn stop_later(watch: Arc<Mutex<RetryWatch>>, pid: u32, stopped: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        thread::sleep(ACP_GRACE);
+        let watch = watch.lock().unwrap_or_else(|e| e.into_inner());
+        if !watch.done {
+            stopped.store(true, Ordering::SeqCst);
+            stop_group(pid, Duration::from_secs(1), false);
+        }
+    });
 }
 
 /// How many of the owner's lines went to a running turn, and whether its stdin has closed: the sender and the reader
@@ -4808,6 +4835,9 @@ impl Session {
         let (tx, cancel, pid) = (self.tx.clone(), self.jobs[id - 1].cancel.clone(), child.id());
         let gate = self.jobs[id - 1].gate.clone();
         let watch = self.jobs[id - 1].retry.clone();
+        if style == Style::Acp {
+            watch.lock().unwrap_or_else(|e| e.into_inner()).since = Some(Instant::now());
+        }
         let stdout = child.stdout.take();
         thread::spawn(move || {
             // An agent's raw stream; a pipeline's would only copy its trace.jsonl.
@@ -4824,6 +4854,8 @@ impl Session {
                 framing::MAX_EVENTS_LOG,
             );
             let mut stdin_close_requested = false;
+            // an ACP agent that stayed after its answer, and was stopped: the turn is done all the same
+            let stopped = Arc::new(AtomicBool::new(false));
             let mut handle = |line: &str, parser: &mut Parser| {
                 events.write(line);
                 for note in parser.line(line) {
@@ -4835,6 +4867,9 @@ impl Session {
                         stop_group(pid, Duration::from_secs(3), false); // fail closed: stop the turn now
                     }
                     let _ = tx.send(Event::Note(id, note));
+                }
+                if style == Style::Acp && parser.acp_prompted() {
+                    watch.lock().unwrap_or_else(|e| e.into_inner()).since = None;
                 }
                 if style == Style::Codex {
                     let mut w = watch.lock().unwrap_or_else(|e| e.into_inner());
@@ -4856,6 +4891,9 @@ impl Session {
                     {
                         gate.closed = true;
                         stdin_close_requested = close.send(None).is_ok();
+                        if style == Style::Acp {
+                            stop_later(watch.clone(), pid, stopped.clone());
+                        }
                     }
                 }
             };
@@ -4940,6 +4978,25 @@ impl Session {
             for note in parser.leftover(end) {
                 let _ = tx.send(Event::Note(id, note));
             }
+            // An ACP agent may close its output and stay. It gets the same moment, here, because nothing may signal it
+            // once it is reaped.
+            if style == Style::Acp {
+                let until = Instant::now() + ACP_GRACE;
+                loop {
+                    let mut w = watch.lock().unwrap_or_else(|e| e.into_inner());
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        w.done = true;
+                        break;
+                    }
+                    if Instant::now() >= until {
+                        stopped.store(true, Ordering::SeqCst);
+                        stop_group(pid, Duration::from_secs(1), false);
+                        break;
+                    }
+                    drop(w);
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
             // Set under the watch's lock before the process is reaped: the runner signals under the same lock, so it
             // either signals a process that is still there or sees `done` and leaves it alone.
             watch.lock().unwrap_or_else(|e| e.into_inner()).done = true;
@@ -4970,7 +5027,7 @@ impl Session {
                 }
             } else {
                 match &exit {
-                    Ok(code) if code.success() => Status::Done,
+                    Ok(code) if code.success() || stopped.load(Ordering::SeqCst) => Status::Done,
                     Ok(code) if sigterm_exit.is_some() && stdin_close_requested && parser.settled(sent) => {
                         let why = exit_reason(code, &stderr_tail(&dir.join("stderr.txt")));
                         let _ = tx.send(Event::Note(
@@ -6011,22 +6068,30 @@ impl Session {
         .min()
     }
 
-    /// Stops a Codex turn that has been retrying for `CODEX_RETRY_STALL` with no progress at `now`, with its last
-    /// error as the failure. The parser counts the same ten minutes when another retry error arrives; this is the
-    /// look from outside for the turn that retries and then says nothing more. `now` is a parameter so a test can say
-    /// what time it is.
+    /// Stops an ACP turn whose agent has not taken its prompt within `ACP_START_LIMIT`, and a Codex turn that has been
+    /// retrying for `CODEX_RETRY_STALL` with no progress at `now`, with its last error as the failure. The parser counts
+    /// the same ten minutes when another retry error arrives; this is the look from outside for the turn that retries
+    /// and then says nothing more. `now` is a parameter so a test can say what time it is.
     pub fn check_retry_stalls(&mut self, now: Instant) {
         for job in self.jobs.iter_mut().filter(|j| j.running()) {
             let Some(pid) = job.pid else { continue };
+            let acp = job.speaks_acp();
+            let limit = match acp {
+                true => limits::ACP_START_LIMIT,
+                false => limits::CODEX_RETRY_STALL,
+            };
             let stalled = {
                 let mut w = job.retry.lock().unwrap_or_else(|e| e.into_inner());
                 match w.since {
-                    Some(since)
-                        if !w.done
-                            && w.stalled.is_none()
-                            && now.saturating_duration_since(since) >= limits::CODEX_RETRY_STALL =>
-                    {
-                        let message = limits::retry_stall_message(&w.last);
+                    Some(since) if !w.done && w.stalled.is_none() && now.saturating_duration_since(since) >= limit => {
+                        let message = match acp {
+                            true => format!(
+                                "the agent did not start its turn within {} s: check that its command speaks ACP and \
+                                 that it is signed in",
+                                limit.as_secs()
+                            ),
+                            false => limits::retry_stall_message(&w.last),
+                        };
                         w.stalled = Some(message.clone());
                         w.stopped_at.get_or_insert(now);
                         // still under the lock: the process cannot have been reaped, so its pid is still its own
@@ -6555,6 +6620,11 @@ impl Session {
     /// and the record is one short line a job (a year of daily use is a few MB).
     pub fn used_windows(&self, secs: &[u64]) -> (Vec<BTreeMap<String, Tokens>>, Option<u64>) {
         usage_ledger::used_windows(self.usage_ledger.as_ref(), secs)
+    }
+
+    /// The agents with a turn in the last `secs` seconds whose tokens are unknown: their counts above are not all.
+    pub fn unknown_since(&self, secs: u64) -> std::collections::BTreeSet<String> {
+        usage_ledger::unknown_since(self.usage_ledger.as_ref(), secs)
     }
 
     /// The limits turns ran into in the last `secs` seconds, from `usage.jsonl` (every session's): for each agent the
@@ -7129,10 +7199,14 @@ impl Session {
             .filter(|_| job.running())
             .ok_or(format!("#{id} is not running"))?;
         job.request_cancel();
-        if matches!(job.kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Acp)
+        if job.speaks_acp()
             && let (Some(session), Some(input)) = (&job.task_thread, &job.input)
+            && input.send(Some(parse::acp_cancel(session, job.asks.iter()))).is_ok()
         {
-            let _ = input.send(Some(parse::acp_cancel(session, job.asks.iter())));
+            // the agent gets a moment to act on the cancel before the signal; its questions are answered by it
+            stop_later(job.retry.clone(), pid, Default::default());
+            self.jobs[id - 1].asks.clear();
+            return Ok(());
         }
         stop_group(pid, Duration::from_secs(3), matches!(job.kind, Kind::Ringo { .. }));
         Ok(())
