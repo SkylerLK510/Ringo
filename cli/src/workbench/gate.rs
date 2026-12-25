@@ -163,7 +163,7 @@ pub fn wants(args: &Value, root: &Path, state: Option<&Path>) -> Wants {
             // each thing it does
             Step::Agent(_) => {}
             Step::Undo => undos += 1,
-            Step::Wait { .. } | Step::Stop(_) | Step::Diff | Step::Bad(_) => {}
+            Step::Wait { .. } | Step::Stop(_) | Step::Diff | Step::More | Step::Bad(_) => {}
         }
     }
     for path in state.map_or(Vec::new(), |dir| super::state::undone(dir, undos)) {
