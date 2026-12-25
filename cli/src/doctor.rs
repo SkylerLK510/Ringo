@@ -23,7 +23,10 @@ const STRIPPED_EXACT: &[&str] = &[
 ];
 
 fn billing_doctor_line(clean_env: bool) -> String {
-    let api = ringo_cli::billing::with_key(&ringo_cli::state_root());
+    let api = match ringo_cli::billing::with_key(&ringo_cli::state_root()) {
+        Ok(api) => api,
+        Err(why) => return format!("  Billing   ! {why}"),
+    };
     if api.is_empty() {
         if clean_env {
             "  Billing   ✓ subscription-only (no API key or endpoint overrides in environment)".into()
@@ -835,8 +838,11 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
             );
         }
     }
-    let api = ringo_cli::billing::with_key(&ringo_cli::state_root());
-    if !api.is_empty() {
+    let billing = ringo_cli::billing::with_key(&ringo_cli::state_root());
+    let api = billing.as_deref().unwrap_or_default();
+    if let Err(why) = &billing {
+        println!("  Billing:    {} {why}", t.paint(t.warn, "!"));
+    } else if !api.is_empty() {
         println!(
             "  Billing:    {} API key for {} (chosen with /billing); other agents stay on the plan",
             t.paint(t.warn, "!"),
