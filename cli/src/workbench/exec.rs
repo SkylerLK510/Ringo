@@ -146,7 +146,7 @@ fn shell_program() -> &'static (PathBuf, bool) {
 
 /// The shell that runs a command, through `wrap` (a sandbox and its arguments) when there is one. Its input and
 /// output are the caller's to set. With a `mark` it ends its output with how the parts of its last pipe ended.
-pub(super) fn shell(command: &str, cwd: &Path, wrap: &[String], mark: Option<&str>) -> Command {
+pub(crate) fn shell(command: &str, cwd: &Path, wrap: &[String], mark: Option<&str>) -> Command {
     let (shell, bash) = shell_program();
     let mut cmd = match wrap {
         [] => Command::new(shell),

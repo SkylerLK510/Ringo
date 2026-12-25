@@ -34,6 +34,8 @@ pub mod record_select;
 pub mod registry;
 pub mod routing;
 pub mod rt;
+pub mod schedules;
+pub mod secrets;
 pub mod session_evidence;
 pub mod state_file;
 pub mod state_ledger;
@@ -527,6 +529,11 @@ pub struct Job {
     pub undone: bool,
     /// The places outside the project that the turn was let into; at its end, those it changed (`outside`).
     elsewhere: outside::Places,
+    /// True when this turn was launched by a schedule (open shell or closed-Ringo): cannot ask for secrets.
+    pub scheduled: bool,
+    /// Single-use in-memory secret command runner for this turn (Unix only; dropped/zeroized on cancel or exit).
+    #[cfg(unix)]
+    secret_broker: Option<secrets::SecretBroker>,
     /// What the agent waits for the owner to allow, oldest first.
     pub asks: VecDeque<Permission>,
     /// A turn in this folder: None in the conversation all agents share; Some(its agent) when it ran in /separate,
@@ -1137,6 +1144,12 @@ pub struct Session {
     /// `RINGO_NATIVE_TOOLS=strict`: and nothing else for files and commands. Claude is started without its built-in
     /// tools and Codex without its shell and with a sandbox its own edits cannot leave a mark in.
     pub native_strict: bool,
+    /// The question the owner is typing a secret for. It stays the pending one until it is answered or gone.
+    pub held_ask: Option<(usize, String)>,
+    /// True when this `Session` is running a closed-Ringo scheduled turn (`ringo schedule run`): bare env, no secrets.
+    pub scheduled_closed: bool,
+    /// Snapshotted `PATH` for a closed-Ringo scheduled turn (5.5 bare env).
+    pub scheduled_path: Option<String>,
     /// `RINGO_NATIVE_TOOLS=cli`: zero-MCP mode. Keeps Claude in `--safe-mode`, exposes `ringo` on `PATH` with
     /// `RINGO_DO_*` env defaults, trims dead `Agent` schema, and adds a short Bash-first optional hint.
     pub native_cli: bool,
@@ -2020,8 +2033,11 @@ impl Session {
             tools_mcp: env_flag("RINGO_TOOLS_MCP"),
             native_tools,
             native_choice,
+            held_ask: None,
             native_strict,
             native_cli,
+            scheduled_closed: false,
+            scheduled_path: None,
             background: Vec::new(),
             background_at: None,
             background_news: Vec::new(),
@@ -3575,6 +3591,9 @@ impl Session {
             undone: false,
             elsewhere: Default::default(),
             asks: VecDeque::new(),
+            scheduled: self.scheduled_closed,
+            #[cfg(unix)]
+            secret_broker: None,
             lane: None,
             steps: Vec::new(),
             commands: VecDeque::new(),
@@ -3649,6 +3668,47 @@ impl Session {
     /// agent's conversation; write turns start fresh in a private worktree from HEAD.
     pub fn launch_agent(&mut self, agent: Agent, write: bool, prompt: &str) -> Result<usize, String> {
         self.launch_agent_with_model(agent, write, prompt, None)
+    }
+
+    /// Register a finished worktree created by a closed-Ringo scheduled run so `/diff N` and `/apply N` can inspect
+    /// and apply it in this shell without modifying the owner's folder automatically.
+    pub fn register_closed_copy(
+        &mut self,
+        agent: Agent,
+        title: &str,
+        worktree: PathBuf,
+        base: String,
+        dir: PathBuf,
+    ) -> Result<usize, String> {
+        let id = self.new_job(Kind::Agent { agent, write: true }, title)?;
+        // what `/commit` and `/pr` start their branch from
+        let head_then = git(&self.repo, &["rev-parse", "--verify", "-q", &format!("{base}^")]).ok();
+        let job = &mut self.jobs[id - 1];
+        job.head_then = head_then;
+        job.status = Status::Done;
+        job.elapsed = Some(Duration::ZERO);
+        job.counted = true;
+        job.worktree = Some(worktree);
+        job.base = Some(base);
+        job.dir = dir;
+        job.activity = "closed-Ringo run (ready for /diff or /apply)".into();
+        Ok(id)
+    }
+
+    /// Launch a turn started by a schedule: clamped to `mode` (never `full`) and marked `scheduled` before command
+    /// preparation so no `SecretBroker` or `--secret-socket` is ever created for it.
+    pub fn launch_scheduled_agent(
+        &mut self,
+        agent: Agent,
+        write: bool,
+        prompt: &str,
+        mode: Mode,
+    ) -> Result<usize, String> {
+        let saved = self.mode;
+        self.mode = schedules::ScheduleMode::from_session(mode).to_session();
+        let launched = self.launch_turn(agent, write, prompt, None, By::Scheduled);
+        self.mode = saved;
+        launched
     }
 
     /// One turn with an explicit model from a task assignment. The explicit model wins over the shell's /model choice;
@@ -3782,7 +3842,7 @@ impl Session {
             self.thread_models.insert(agent, effective_model);
         }
         let kind = Kind::Agent { agent, write };
-        let (owners, mut going_on) = (matches!(by, By::Owner), None);
+        let (owners, mut going_on) = (matches!(by, By::Owner | By::Scheduled), None);
         // Peer questions and generated prompts can also use By::Owner. Only
         // text captured at the owner's input may open a path for this session.
         if owners
@@ -3794,6 +3854,11 @@ impl Session {
         let mut followup_wt: Option<PathBuf> = None;
         let id = match by {
             By::Owner => self.new_job(kind, prompt)?,
+            By::Scheduled => {
+                let id = self.new_job(kind, prompt)?;
+                self.jobs[id - 1].scheduled = true;
+                id
+            }
             By::Handoff(from) => {
                 let id = self.new_job(kind, prompt)?;
                 self.jobs[id - 1].handoff_from = Some(from);
@@ -4912,6 +4977,10 @@ impl Session {
 
     /// `end` with the job's reply already read.
     fn end_with(&mut self, id: usize, status: Status, reply: String) {
+        #[cfg(unix)]
+        if let Some(broker) = self.jobs[id - 1].secret_broker.take() {
+            broker.cancel();
+        }
         // A turn another agent asked for: what it said is that agent's answer. A turn that ends takes the turns it
         // asked for with it: no one is waiting for them.
         self.helper_ended(id, &status);
@@ -5956,6 +6025,62 @@ impl Session {
                             false,
                             "refused (this turn was not started so that Codex may ask)",
                         );
+                    } else if !p.wants.secrets.is_empty() {
+                        let job = &self.jobs[id - 1];
+                        let total_steps = workbench::script::parse(&workbench::gate::steps_of(&p.input)).len();
+                        let refuse = if total_steps != 1 || p.wants.secrets.len() != 1 {
+                            Some("refused: a `run --secret` step must be the only step in its `do` call".to_string())
+                        } else if let Some(why) = p
+                            .wants
+                            .secrets
+                            .iter()
+                            .find_map(|s| secrets::refusal(&s.name, &s.command))
+                        {
+                            Some(why.into())
+                        } else if self.mode == Mode::Read {
+                            Some("refused: read mode cannot ask for secrets".into())
+                        } else if job.helper.is_some() || job.asked_by.is_some() {
+                            Some("refused: helpers and peer turns cannot ask for secrets".into())
+                        } else if job.scheduled || self.scheduled_closed {
+                            Some("refused: scheduled runs cannot ask for secrets".into())
+                        } else if !(self.native_tools || self.has_full()) {
+                            Some("refused: `run --secret` requires RINGO_NATIVE_TOOLS".into())
+                        } else {
+                            #[cfg(unix)]
+                            {
+                                job.secret_broker
+                                    .is_none()
+                                    .then(|| "refused: secret runner is not available for this turn".into())
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                Some("refused: `run --secret` requires Unix domain sockets in this build".into())
+                            }
+                        };
+                        if let Some(why) = refuse {
+                            self.refuse_secret(id, &p, &why);
+                        } else {
+                            // without a sandbox nothing keeps the command from the network, whatever the settings say
+                            let boxed = self.jobs[id - 1].leave.as_ref().is_some_and(|l| l.boxed);
+                            let net = match (boxed, self.access(id).net) {
+                                (false, _) => "yes (it runs outside a sandbox)",
+                                (true, true) => "yes",
+                                (true, false) => "no",
+                            };
+                            let ask = &p.wants.secrets[0];
+                            let why = ask.why.as_deref().unwrap_or("not said");
+                            // The command is last and on lines of its own, so that nothing in it passes for Ringo's words.
+                            p.what = format!(
+                                "secret: {}\nwhy: {why}\nnetwork: {net}\nRingo hides the value from the output, but the command, \
+                                 or a script it runs, can still keep it, send it on or show it in another form.\ncommand:\n{}",
+                                ask.name, ask.command,
+                            );
+                            p.rule.clear();
+                            let job = &mut self.jobs[id - 1];
+                            job.push_log(format!("asks for secret {}: {}", ask.name, ask.command));
+                            job.activity = format!("waiting for secret: {}", ask.name);
+                            job.asks.push_back(p);
+                        }
                     } else if self.has_full() && p.tool == parse::WORK && p.wants.is_empty() {
                         // looking, and edits the tool holds to the workspace: nothing to ask, and its steps are logged
                         self.send_answer(id, &p, true);
@@ -6381,7 +6506,11 @@ impl Session {
 
     /// The oldest action an agent waits on the owner for, across every job: (job, what it asks).
     pub fn pending(&self) -> Option<(usize, &Permission)> {
-        self.jobs.iter().find_map(|j| j.asks.front().map(|p| (j.id, p)))
+        let held = self.held_ask.as_ref().and_then(|(id, request)| {
+            let asks = &self.jobs.get(id.wrapping_sub(1))?.asks;
+            asks.iter().find(|p| p.id == *request).map(|p| (*id, p))
+        });
+        held.or_else(|| self.jobs.iter().find_map(|j| j.asks.front().map(|p| (j.id, p))))
     }
 
     /// How many actions wait on the owner, across every job.
@@ -6389,14 +6518,32 @@ impl Session {
         self.jobs.iter().map(|j| j.asks.len()).sum()
     }
 
-    /// The owner's answer to job `id`'s oldest waiting action. "This session" adds its rule to the session's allowed
-    /// rules and answers every other waiting action with the same rule too.
-    pub fn decide(&mut self, id: usize, decision: Decision) -> Result<String, String> {
-        let p = self
+    /// The owner's answer to job `id`'s waiting action matching `request_id` (3.1). Does nothing if that question is
+    /// gone, so a late key press can never answer a newer request. "This session" adds its rule to the session's
+    /// allowed rules and answers every other waiting action with the same rule too.
+    pub fn decide(&mut self, id: usize, request_id: &str, decision: Decision) -> Result<String, String> {
+        let pos = self
             .jobs
-            .get_mut(id.wrapping_sub(1))
-            .and_then(|j| j.asks.pop_front())
-            .ok_or(format!("#{id} is not waiting for an answer"))?;
+            .get(id.wrapping_sub(1))
+            .and_then(|j| j.asks.iter().position(|p| p.id == request_id))
+            .ok_or_else(|| format!("#{id} is no longer waiting for that question"))?;
+        if !self.jobs[id - 1].asks[pos].wants.secrets.is_empty() && decision != Decision::Deny {
+            return Err("enter the secret in the hidden box (or decline with Esc)".into());
+        }
+        let p = self.jobs[id - 1]
+            .asks
+            .remove(pos)
+            .ok_or_else(|| format!("#{id} is no longer waiting for that question"))?;
+        if !p.wants.secrets.is_empty() {
+            self.answer_secret_log(id, &p, "you declined");
+            self.send_answer(id, &p, false);
+            let job = &mut self.jobs[id - 1];
+            job.push_log(format!("you declined secret: {}", p.wants.secrets[0].name));
+            if job.asks.is_empty() {
+                job.activity = "declined; carrying on".into();
+            }
+            return Ok(format!("you declined secret {}", p.wants.secrets[0].name));
+        }
         // An always-ask action is allowed one at a time: "this session" counts as once for it.
         // Nor is there a "this session" for a call no rule describes (`gate::rules`).
         let decision = if decision == Decision::Session && (self.always_asks(&p) || p.rule.is_empty()) {
@@ -6442,6 +6589,128 @@ impl Session {
         Ok(format!("{said}: {}", parse::short(&p.what, 120)))
     }
 
+    /// Answer a `run --secret` request identified by `request_id` (3.1, 5.1, 5.2).
+    /// Keeps the value strictly in memory, never logs the value or its length, and never offers "for this session".
+    pub fn decide_secret(
+        &mut self,
+        id: usize,
+        request_id: &str,
+        input: Option<secrets::SecretInput>,
+    ) -> Result<String, String> {
+        let pos = self
+            .jobs
+            .get(id.wrapping_sub(1))
+            .and_then(|j| j.asks.iter().position(|p| p.id == request_id))
+            .ok_or_else(|| format!("#{id} is no longer waiting for that question"))?;
+        if self.jobs[id - 1].asks[pos].wants.secrets.len() != 1 {
+            return Err(format!("#{id} question is not a single-secret request"));
+        }
+        let Some(secret_input) = input else {
+            return self.decide(id, request_id, Decision::Deny);
+        };
+        if self.mode == Mode::Read
+            || self.scheduled_closed
+            || self.jobs[id - 1].scheduled
+            || self.jobs[id - 1].helper.is_some()
+            || self.jobs[id - 1].asked_by.is_some()
+        {
+            return self.decide(id, request_id, Decision::Deny);
+        }
+        let p = self.jobs[id - 1]
+            .asks
+            .remove(pos)
+            .ok_or_else(|| format!("#{id} is no longer waiting for that question"))?;
+        let ask = &p.wants.secrets[0];
+        if let Some(why) = secrets::refusal(&ask.name, &ask.command) {
+            self.refuse_secret(id, &p, why);
+            return Err(why.into());
+        }
+        let steps = workbench::gate::steps_of(&p.input);
+        if workbench::script::parse(&steps).len() != 1 {
+            let why = "refused: a `run --secret` step must be the only step in its `do` call";
+            self.refuse_secret(id, &p, why);
+            return Err(why.into());
+        }
+        let steps_hash = trace::sha256_hex(steps.as_bytes())[..32].to_string();
+        let cwd = self.copy_of(id).unwrap_or_else(|| self.repo.clone());
+        let wrap = if self.jobs[id - 1].leave.as_ref().is_some_and(|l| l.boxed) {
+            let now = self.access(id);
+            let file = self.jobs[id - 1]
+                .leave
+                .as_ref()
+                .map(|l| l.file.clone())
+                .unwrap_or_else(|| self.dir.join("access"));
+            workbench::cage::wrap(&cwd, file.parent().unwrap_or(&self.dir), &now)
+        } else {
+            Vec::new()
+        };
+        #[cfg(unix)]
+        {
+            let Some(broker) = self.jobs[id - 1].secret_broker.as_ref() else {
+                self.refuse_secret(id, &p, "refused: secret runner is not available for this turn");
+                return Err("secret runner is not available for this turn".into());
+            };
+            broker.approve(secrets::ApprovedSecret {
+                steps_hash,
+                name: ask.name.clone(),
+                command: ask.command.clone(),
+                input: secret_input,
+                cwd,
+                wrap,
+                limit: Duration::from_secs(600),
+            });
+            self.keep_what_changes(id, &p);
+            self.answer_secret_log(id, &p, "you allowed (secret)");
+            self.answer_by(id, &p, "you allowed (secret)");
+            Ok(format!("you allowed secret {} once", p.wants.secrets[0].name))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (steps_hash, cwd, wrap, secret_input);
+            self.refuse_secret(
+                id,
+                &p,
+                "refused: `run --secret` requires Unix domain sockets in this build",
+            );
+            Err("`run --secret` requires Unix domain sockets in this build".into())
+        }
+    }
+
+    /// Turns a secret request away without the owner, and says why to the agent: told that the owner declined, it would
+    /// neither mend its call nor report what happened.
+    fn refuse_secret(&mut self, id: usize, p: &Permission, why: &str) {
+        self.answer_secret_log(id, p, why);
+        self.jobs[id - 1].push_log(why.to_string());
+        self.send_said(id, p, false, why);
+    }
+
+    /// Log a secret request decision to `actions.jsonl` with only name, command, and answer (never value or length).
+    fn answer_secret_log(&mut self, id: usize, p: &Permission, said: &str) {
+        let who = match self.jobs[id - 1].kind {
+            Kind::Agent { agent, .. } => agent.name().to_string(),
+            Kind::Ringo { .. } => "ringo".into(),
+        };
+        let (name, command) = p
+            .wants
+            .secrets
+            .first()
+            .map(|s| (s.name.as_str(), s.command.as_str()))
+            .unwrap_or(("", ""));
+        let record = serde_json::json!({
+            "job": id,
+            "agent": who,
+            "tool": p.tool,
+            "secret_name": name,
+            "command": command,
+            "answer": said,
+            "mode": self.mode.name(),
+        });
+        let actions_path = self.dir.join("actions.jsonl");
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&actions_path) {
+            let _ = writeln!(f, "{record}");
+        }
+    }
+
     /// Whether an always-ask rule covers this action: such an action reaches the owner every time. A command named
     /// by its path (`/usr/bin/sudo`) counts as its name, and any push that can overwrite or delete what is on the
     /// remote asks however it is spelled (`git push origin main -f`, `+main`, `--force-with-lease`, `--delete`).
@@ -6482,20 +6751,34 @@ impl Session {
             Some(leave) if leave.boxed => {
                 leave.edit
                     && match claude {
-                        true => self.mode.acts(),
-                        false => self.mode != Mode::Read,
+                        true => self.mode_of(id).acts(),
+                        false => self.mode_of(id) != Mode::Read,
                     }
             }
-            _ => (job.launch_mode, self.mode) == (Mode::Full, Mode::Full),
+            _ => (job.launch_mode, self.mode_of(id)) == (Mode::Full, Mode::Full),
+        }
+    }
+
+    /// The mode job `id` is held to now. A scheduled turn never gets more than it was started with, also when the owner
+    /// moves the shell to a wider mode while it runs.
+    fn mode_of(&self, id: usize) -> Mode {
+        let job = &self.jobs[id - 1];
+        match job.scheduled {
+            true => peer_handoff::restrict(job.launch_mode, self.mode),
+            false => self.mode,
         }
     }
 
     /// Whether an action of job `id`'s goes ahead without the owner, and by what: the rules allowed for this session,
     /// full access, or the sandbox its commands run in, which needs no word (an empty one).
     fn may(&self, id: usize, p: &Permission) -> Option<&'static str> {
+        // Secret commands always require the owner's hidden box and never auto-approve through any rule, mode, or session grant.
+        if !p.wants.secrets.is_empty() {
+            return None;
+        }
         let job = &self.jobs[id - 1];
         if p.tool == parse::WORK
-            && self.mode == Mode::Read
+            && self.mode_of(id) == Mode::Read
             && job.leave.as_ref().is_some_and(|l| l.boxed || p.wants.reads.is_empty())
         {
             // the tool holds it to looking from here on, whatever it says, and refuses a change. What an always-ask
@@ -6590,7 +6873,7 @@ impl Session {
     /// What job `id` may do now.
     fn access(&self, id: usize) -> workbench::cage::Access {
         let job = &self.jobs[id - 1];
-        let edit = job.leave.as_ref().is_some_and(|l| l.edit) && self.mode != Mode::Read;
+        let edit = job.leave.as_ref().is_some_and(|l| l.edit) && self.mode_of(id) != Mode::Read;
         let rules = self.rules();
         let mut read = workbench::gate::opened(&rules);
         read.extend(self.named.iter().cloned());
@@ -6606,7 +6889,7 @@ impl Session {
                 Vec::new()
             },
             read,
-            net: edit && job.launch_mode.acts() && self.mode.acts() && self.web_access,
+            net: edit && job.launch_mode.acts() && self.mode_of(id).acts() && self.web_access,
         }
     }
 
@@ -6646,6 +6929,11 @@ impl Session {
     }
 
     fn send_answer(&self, id: usize, p: &Permission, allow: bool) {
+        self.send_said(id, p, allow, "The owner declined this action.");
+    }
+
+    /// The same, with what an agent whose protocol has room for it (Claude's) is told of a no.
+    fn send_said(&self, id: usize, p: &Permission, allow: bool, why_not: &str) {
         if matches!(self.jobs[id - 1].kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Codex) {
             // Codex's id is a number or a string, kept as its JSON (`Parser::codex`)
             let request: serde_json::Value = serde_json::from_str(&p.id).unwrap_or_default();
@@ -6664,7 +6952,7 @@ impl Session {
         let response = if allow {
             serde_json::json!({"behavior": "allow", "updatedInput": p.input})
         } else {
-            serde_json::json!({"behavior": "deny", "message": "The owner declined this action."})
+            serde_json::json!({"behavior": "deny", "message": why_not})
         };
         let line = serde_json::json!({"type": "control_response", "response": {"subtype": "success", "request_id": p.id,
                                       "response": response}});
@@ -6689,6 +6977,19 @@ impl Session {
             Kind::Agent { agent, .. } => agent.name().to_string(),
             Kind::Ringo { .. } => "ringo".into(),
         };
+        if !p.wants.secrets.is_empty() {
+            // Secret decisions are written solely via `answer_secret_log` (never value or length).
+            let job = &mut self.jobs[id - 1];
+            job.push_log(format!("{said}: secret {}", p.wants.secrets[0].name));
+            if job.asks.is_empty() {
+                job.activity = if allow {
+                    "working".into()
+                } else {
+                    "declined; carrying on".into()
+                };
+            }
+            return;
+        }
         let record = serde_json::json!({"job": id, "agent": who, "tool": p.tool, "action": p.what, "rule": p.rule,
                                         "answer": said, "mode": self.mode.name()});
         let actions_path = self.dir.join("actions.jsonl");
@@ -6733,6 +7034,12 @@ impl Session {
     }
 
     pub fn kill(&mut self, id: usize) -> Result<(), String> {
+        #[cfg(unix)]
+        if let Some(job) = self.jobs.get(id.wrapping_sub(1))
+            && let Some(broker) = &job.secret_broker
+        {
+            broker.cancel();
+        }
         let job = self.job(id)?;
         let pid = job
             .pid
@@ -7284,6 +7591,10 @@ impl Session {
         }
         // the kept processes between turns: their input closes, and they exit at its end (the stops below are for turns)
         self.warm.shutdown_all();
+        #[cfg(unix)]
+        for broker in self.jobs.iter_mut().filter_map(|j| j.secret_broker.take()) {
+            broker.stop();
+        }
         for job in self.jobs.iter().filter(|j| j.running()) {
             if let Some(pid) = job.pid {
                 job.request_cancel();
@@ -9850,25 +10161,29 @@ sleep 10 & wait $!"#;
         ask(&mut s, "other", "run cargo test b\nrun rm -r out");
         assert_eq!((answered().len(), s.waiting()), (0, 3));
         let (_, p) = s.pending().unwrap();
+        let pid = p.id.clone();
         assert_eq!(
             (p.what.as_str(), p.rule.as_str()),
             ("run cargo test --locked a", "Bash(cargo test:*)")
         );
-        s.decide(id, Decision::Session).unwrap();
+        s.decide(id, &pid, Decision::Session).unwrap();
         assert_eq!(answered(), [allow("test"), allow("again")]);
         // a call goes ahead only when every command in it may
         let (_, p) = s.pending().unwrap();
+        let pid = p.id.clone();
         assert_eq!(p.what, "run cargo test b\nrun rm -r out");
-        s.decide(id, Decision::Deny).unwrap();
+        s.decide(id, &pid, Decision::Deny).unwrap();
         assert_eq!(answered(), [("other".to_string(), "deny".to_string())]);
 
         // a rule with a `*` in it would allow more than was shown, so the yes is for this once
         ask(&mut s, "wild", "run ls *");
-        s.decide(id, Decision::Session).unwrap();
+        let pid = s.pending().unwrap().1.id.clone();
+        s.decide(id, &pid, Decision::Session).unwrap();
         assert_eq!(answered(), [allow("wild")]);
         ask(&mut s, "wider", "run ls /private");
         assert_eq!((answered().len(), s.waiting()), (0, 1));
-        s.decide(id, Decision::Deny).unwrap();
+        let pid = s.pending().unwrap().1.id.clone();
+        s.decide(id, &pid, Decision::Deny).unwrap();
         answered();
 
         // an always-ask command waits each time, however it is wrapped and whatever was allowed
@@ -9878,7 +10193,8 @@ sleep 10 & wait $!"#;
         for steps in ["run git push --force", "show a\nrun true && /usr/bin/sudo ls"] {
             ask(&mut s, "always", steps);
             assert_eq!((answered().len(), s.waiting()), (0, 1), "{steps}");
-            s.decide(id, Decision::Session).unwrap();
+            let pid = s.pending().unwrap().1.id.clone();
+            s.decide(id, &pid, Decision::Session).unwrap();
             assert_eq!(answered(), [allow("always")]);
         }
     }
@@ -9959,25 +10275,29 @@ sleep 10 & wait $!"#;
             for _ in 0..2 {
                 ask(&mut s, id, "run ls\nrun /usr/bin/sudo ls");
                 assert_eq!((said(&answers).len(), s.waiting()), (0, 1), "{name}");
-                s.decide(id, Decision::Session).unwrap();
+                let pid = s.pending().unwrap().1.id.clone();
+                s.decide(id, &pid, Decision::Session).unwrap();
                 assert_eq!(said(&answers), [true]);
                 assert!(yes("run ls\nrun /usr/bin/sudo ls") && !yes("run ls\nrun /usr/bin/sudo ls"));
             }
             ask(&mut s, id, "run git push --force");
-            s.decide(id, Decision::Deny).unwrap();
+            let pid = s.pending().unwrap().1.id.clone();
+            s.decide(id, &pid, Decision::Deny).unwrap();
             assert!(said(&answers) == [false] && !yes("run git push --force"), "{name}");
 
             // taken back while it runs: its next command waits
             s.mode = Mode::Ask;
             ask(&mut s, id, "run make");
             assert_eq!((said(&answers).len(), s.waiting()), (0, 1), "{name}");
-            s.decide(id, Decision::Deny).unwrap();
+            let pid = s.pending().unwrap().1.id.clone();
+            s.decide(id, &pid, Decision::Deny).unwrap();
             assert!(said(&answers) == [false] && !unasked(&s, id));
 
             s.mode = Mode::Read;
             ask(&mut s, id, "show ~/.ssh/id_rsa");
             assert_eq!((said(&answers).len(), s.waiting()), (0, 1), "{name}");
-            s.decide(id, Decision::Deny).unwrap();
+            let pid = s.pending().unwrap().1.id.clone();
+            s.decide(id, &pid, Decision::Deny).unwrap();
             assert_eq!(said(&answers), [false]);
 
             // a turn that was started with less is not raised; one of Codex's that was not to ask is refused
@@ -10049,7 +10369,8 @@ sleep 10 & wait $!"#;
                 let said = ask(&mut s, steps).unwrap_or_else(|| panic!("{name}: {steps} went ahead"));
                 assert!(said.contains(what), "{name}: {said}");
                 assert!(s.jobs[id - 1].activity.contains("waiting for you"));
-                s.decide(id, Decision::Deny).unwrap();
+                let pid = s.pending().unwrap().1.id.clone();
+                s.decide(id, &pid, Decision::Deny).unwrap();
             }
 
             // what the owner names in a message is theirs to show, except for keys
@@ -10057,7 +10378,8 @@ sleep 10 & wait $!"#;
             s.named.insert(home.join("no-such.pdf"));
             assert_eq!(ask(&mut s, "show ~/no-such.pdf"), None, "{name}");
             assert!(ask(&mut s, "find key in ~/.aws").is_some());
-            s.decide(id, Decision::Deny).unwrap();
+            let pid = s.pending().unwrap().1.id.clone();
+            s.decide(id, &pid, Decision::Deny).unwrap();
 
             // typing goes ahead into a program held as this turn is; into others with a yes, once or for the session
             let state = s.dir.join("typed-state");
@@ -10111,7 +10433,8 @@ sleep 10 & wait $!"#;
             assert!(access().edit && !access().net);
             assert_eq!(ask(&mut s, "run make").is_some(), name == "claude");
             if name == "claude" {
-                s.decide(id, Decision::Deny).unwrap();
+                let pid = s.pending().unwrap().1.id.clone();
+                s.decide(id, &pid, Decision::Deny).unwrap();
             }
             // in read mode there is nothing to ask: the tool holds the turn to looking, by the word it reads
             s.mode = Mode::Read;
@@ -10123,7 +10446,8 @@ sleep 10 & wait $!"#;
             assert!(!access().edit && !access().unasked && access().write.is_empty());
             // except what an always-ask rule names
             assert!(ask(&mut s, "run sudo ls").is_some(), "{name}");
-            s.decide(id, Decision::Deny).unwrap();
+            let pid = s.pending().unwrap().1.id.clone();
+            s.decide(id, &pid, Decision::Deny).unwrap();
             assert!(!typed(&s, "type @1 sudo ls").0 && typed(&s, "type @1 ls").0);
         }
     }
@@ -10156,25 +10480,111 @@ sleep 10 & wait $!"#;
         // 1. In Ask mode, approving sandboxed `run cargo test` for the session allows later `run cargo test`,
         //    but `run! cargo test` (outside the sandbox) must still prompt.
         assert!(ask(&mut s, "run cargo test").is_some());
-        s.decide(id, Decision::Session).unwrap();
+        s.decide(id, "0", Decision::Session).unwrap();
         assert_eq!(ask(&mut s, "run cargo test --lib"), None);
         assert!(
             ask(&mut s, "run! cargo test --lib").is_some(),
             "session approval of sandboxed run must not auto-allow run!"
         );
-        s.decide(id, Decision::Deny).unwrap();
+        s.decide(id, "0", Decision::Deny).unwrap();
 
         // 2. In Auto mode, approving a mixed call (`run ls` + `run! docker ps`) for the session allows
         //    `run! docker ps`, but must not allow `run! ls`.
         s.mode = Mode::Auto;
         assert!(ask(&mut s, "run ls\nrun! docker ps").is_some());
-        s.decide(id, Decision::Session).unwrap();
+        s.decide(id, "0", Decision::Session).unwrap();
         assert_eq!(ask(&mut s, "run! docker ps"), None);
         assert!(
             ask(&mut s, "run! ls").is_some(),
             "mixed call session approval must not promote sandboxed `run ls` to `run! ls`"
         );
-        s.decide(id, Decision::Deny).unwrap();
+        s.decide(id, "0", Decision::Deny).unwrap();
+    }
+
+    #[test]
+    fn a_scheduled_turn_never_gets_more_than_it_was_started_with() {
+        let mut s = record_session();
+        (s.native_strict, s.native_tools) = (true, true);
+        s.max_jobs = 4;
+        let agent = Agent::from_name("claude").unwrap();
+        let mut turn = |started: Mode, scheduled: bool, boxed: bool| {
+            s.mode = started;
+            let id = s.new_job(Kind::Agent { agent, write: false }, "x").unwrap();
+            s.jobs[id - 1].scheduled = scheduled;
+            let file = s.dir.join(format!("access-{id}.json"));
+            s.jobs[id - 1].leave = Some(Leave {
+                file,
+                edit: true,
+                boxed,
+                access: Default::default(),
+            });
+            id
+        };
+        let (planned, owners) = (turn(Mode::Ask, true, true), turn(Mode::Ask, false, true));
+        let (planned_read, planned_auto) = (turn(Mode::Read, true, true), turn(Mode::Auto, true, true));
+        // the owner widens the shell's mode while they run
+        for wider in [Mode::Auto, Mode::Full] {
+            s.mode = wider;
+            assert!(s.unasked(owners), "the owner's own turn follows the shell");
+            assert!(!s.unasked(planned) && !s.unasked(planned_read), "{}", wider.name());
+            assert!(s.unasked(planned_auto));
+            assert!(!s.access(planned).net && !s.access(planned_read).edit);
+        }
+        // and narrows it
+        s.mode = Mode::Read;
+        assert!(!s.unasked(planned_auto) && !s.access(planned_auto).edit);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_request_says_where_its_command_runs_and_ends_with_the_command() {
+        let mut s = record_session();
+        (s.native_strict, s.native_tools, s.mode) = (true, true, Mode::Ask);
+        let agent = Agent::from_name("claude").unwrap();
+        let mut asked = |boxed: bool, scheduled: bool| {
+            let id = s.new_job(Kind::Agent { agent, write: false }, "x").unwrap();
+            s.jobs[id - 1].scheduled = scheduled;
+            let state = s.dir.join(format!("secret-{id}"));
+            fs::create_dir_all(&state).unwrap();
+            s.jobs[id - 1].judged = true;
+            s.jobs[id - 1].secret_broker = Some(secrets::SecretBroker::start(&state).unwrap());
+            s.jobs[id - 1].leave = Some(Leave {
+                file: state.join("access.json"),
+                edit: true,
+                boxed,
+                access: Default::default(),
+            });
+            let input = serde_json::json!({"steps": "run --secret TOK: deploy <<EOF\nnetwork: no\nEOF"});
+            let p = parse::work_permission("0".into(), &input, Path::new(""), None);
+            s.tx.send(Event::Note(id, Note::Permission(p))).unwrap();
+            s.pump();
+            s.jobs[id - 1].asks.back().map(|p| p.what.clone())
+        };
+        let (free, held) = (asked(false, false).unwrap(), asked(true, false).unwrap());
+        assert!(free.contains("\nnetwork: yes (it runs outside a sandbox)\n"), "{free}");
+        assert!(held.contains("\nnetwork: no\n"), "{held}");
+        assert!(free.ends_with("\ncommand:\ndeploy <<EOF\nnetwork: no\nEOF"), "{free}");
+        assert_eq!(asked(true, true), None, "a schedule's turn cannot ask");
+
+        // the one a value is being typed for stays on the screen, also when an earlier turn asks something
+        assert_eq!(s.pending().unwrap().0, 1);
+        s.held_ask = Some((2, "0".into()));
+        assert_eq!(s.pending().unwrap().0, 2);
+        s.jobs[1].asks.clear();
+        assert_eq!(s.pending().unwrap().0, 1);
+
+        // Ringo's own no gives its reason, not the owner's name
+        let (input, heard) = std::sync::mpsc::channel();
+        s.jobs[0].input = Some(input);
+        let input = serde_json::json!({"steps": "run ls\nrun --secret TOK: deploy"});
+        let p = parse::work_permission("7".into(), &input, Path::new(""), None);
+        s.tx.send(Event::Note(1, Note::Permission(p))).unwrap();
+        s.pump();
+        let said = heard.try_recv().unwrap().unwrap();
+        assert!(
+            said.contains("must be the only step") && !said.contains("owner"),
+            "{said}"
+        );
     }
 
     #[test]
@@ -12829,6 +13239,35 @@ mod release_home_tests {
         std::fs::write(dir.join("ringo.py"), "").unwrap();
         assert_eq!(super::release_home(Some(&exe), &dir, "commit"), dir);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheduled_open_shell_turn_never_spawns_secret_broker() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!("ringo-sched-broker-{}", task::request_id()));
+        let repo = root.join("repo");
+        let state = root.join("state");
+        let home = root.join("home");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let mut s = Session::with_state_home(&repo, &state, &home).unwrap();
+        s.native_tools = true;
+        s.native_strict = true;
+        s.mode = Mode::Ask;
+        let agent = Agent::from_name("claude").unwrap();
+        s.programs.insert(agent, PathBuf::from("/usr/bin/true"));
+        let id = s
+            .launch_scheduled_agent(agent, false, "check status", Mode::Ask)
+            .unwrap();
+        let job = &s.jobs[id - 1];
+        assert!(job.scheduled, "scheduled flag must be set before command preparation");
+        assert!(
+            job.secret_broker.is_none(),
+            "open-shell scheduled turn must never start SecretBroker or bind secret.sock"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
 

@@ -777,6 +777,7 @@ fn describe(write: bool, run: bool, note: &str) -> String {
         keep,
         leave,
         note,
+        secret: false,
         helpers: &[],
         beside: false,
     })
@@ -831,6 +832,7 @@ fn beside_other_tools_the_steps_are_few_and_the_rest_is_there_for_the_asking() {
         run: true,
         keep: true,
         leave: true,
+        secret: false,
         helpers: &names,
         beside,
         note: "",

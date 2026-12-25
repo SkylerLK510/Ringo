@@ -150,6 +150,93 @@ impl Workbench {
         }
     }
 
+    /// Executes `run --secret NAME: COMMAND` by asking the shell's in-memory `SecretBroker`.
+    /// Ringo's shell runs the command itself and returns only redacted output, so the value never enters this process.
+    pub(super) fn run_secret(
+        &mut self,
+        script: &str,
+        ask: &crate::secrets::SecretAsk,
+        total_steps: usize,
+        events: &mut Vec<Event>,
+    ) -> (Result<String, String>, bool) {
+        let line = first_line(&ask.command);
+        if total_steps != 1 {
+            events.push(Event::Step(format!("✗ $ {line} · not run")));
+            return (
+                Err("refused: a `run --secret` step must be the only step in its `do` call".into()),
+                false,
+            );
+        }
+        if let Some(why) = crate::secrets::refusal(&ask.name, &ask.command) {
+            events.push(Event::Step(format!("✗ $ {line} · not run")));
+            return (Err(why.into()), false);
+        }
+        if !self.cfg.run || !self.cfg.asked {
+            events.push(Event::Step(format!("✗ $ {line} · not run")));
+            return (
+                Err(
+                    "run --secret requires RINGO_NATIVE_TOOLS in an interactive shell turn, where Ringo runs the command and keeps the secret out of the agent"
+                        .into(),
+                ),
+                false,
+            );
+        }
+        let Some(socket) = self.cfg.secret_socket.as_deref() else {
+            events.push(Event::Step(format!("✗ $ {line} · not run")));
+            return (
+                Err("run --secret is not available here (read mode, helpers, peers, and schedules cannot ask for secrets)".into()),
+                false,
+            );
+        };
+        if let Ok(Some(now)) = self.access()
+            && !now.edit
+        {
+            events.push(Event::Step(format!("✗ $ {line} · not run")));
+            return (Err(ONLY_LOOKS.into()), false);
+        }
+        let req = crate::secrets::BrokerRequest {
+            steps_hash: crate::trace::sha256_hex(script.as_bytes())[..32].to_string(),
+            name: ask.name.clone(),
+            command: ask.command.clone(),
+        };
+        events.push(Event::Ran);
+        let res = match crate::secrets::request_via_socket(socket, &req) {
+            Ok(res) => res,
+            Err(why) => {
+                events.push(Event::Step(format!("✗ $ {line} · not run")));
+                return (Err(why), false);
+            }
+        };
+        if let Some(err) = &res.error
+            && res.output.is_empty()
+            && !res.timed_out
+        {
+            events.push(Event::Step(format!("✗ $ {line} · {err}")));
+            return (Err(err.clone()), false);
+        }
+        let n = self.state.log(&res.output);
+        let how = if let Some(err) = &res.error {
+            err.clone()
+        } else if let Some(code) = res.code {
+            format!("exit {code}")
+        } else {
+            "ended by a signal".into()
+        };
+        let mark = if res.ok { "✓" } else { "✗" };
+        events.push(Event::Step(format!("{mark} $ {line} (secret {}) · {how}", ask.name)));
+        let head = format!(
+            "== run --secret {}: {line} · {how} · {:.1}s (@{n})\n",
+            ask.name,
+            res.took_ms as f64 / 1000.0
+        );
+        let mut out = head;
+        out.push_str(&res.output);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        (Ok(out), res.ok)
+    }
+
     /// Runs a command and waits for it, or with `start` only until it is under way. One that takes longer than a call
     /// waits goes on in the background, where there is something to keep it.
     pub(super) fn command(

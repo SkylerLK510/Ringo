@@ -410,6 +410,31 @@ Every turn and pipeline is a numbered job.
 | `/find WORDS` | search the saved conversations of every project (`ringo --resume WORDS` does it from the terminal) |
 | `/alerts off\|bell\|notify` | a bell or a desktop notification when a turn ends or an agent waits for you, while you are in another window |
 
+## Secrets and schedules
+
+With `RINGO_NATIVE_TOOLS` on, an agent can ask for a password or token for one command. You type it into a hidden box, or
+name it as `op://vault/item/field` or `keychain:SERVICE/ACCOUNT`; Ringo runs the command and hides the value from its
+output. [What that covers and what it does not](../reference/NATIVE-TOOLS.md#a-command-with-a-secret).
+
+| Command | What it does |
+| --- | --- |
+| `/schedule` | this folder's schedules, with their runs, skips and tokens |
+| `/schedule in 30m [@agent] TEXT`, `/schedule at 09:00 [@agent] TEXT` | once |
+| `/schedule every 1h [@agent] [--runs N] [--days N] TEXT` | again and again: 10 runs or 7 days unless you say otherwise |
+| `/schedule every weekday 09:00 [@agent] [--runs N] [--days N] TEXT` | the same, Monday to Friday |
+| `/schedule drop N` | takes one away |
+| `/schedule closed on\|off` | also with Ringo closed (macOS and Linux), once you agreed to the timer entry it shows |
+| `/schedule check` | starts that timer once, without a model call; a minute later `/schedule` says what works |
+
+- A schedule runs in the mode it was made in, or the shell's present one if that allows less, and never in `full`. Each
+  time is one turn: no retry, review or handoff follows it.
+- A time missed by up to 12 hours, asleep or switched off, is run once, marked late. A run that was cut short is not run
+  again.
+- While a plan is used up, runs are skipped. After 3 failures in a row a schedule stops.
+- With Ringo closed, an agent that may edit works in a copy, which the next shell in that folder offers for `/diff` and
+  `/apply`. Questions get a no. `/connect`'s web and connector settings hold.
+- Before you remove Ringo, run `ringo schedule closed off`.
+
 ## Keys
 
 | Key | What it does |
