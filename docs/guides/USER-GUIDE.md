@@ -53,8 +53,8 @@ add a dark mode switch to the settings page
   from the provider's cache at a fraction of the price. When it grows long (`/compaction` chooses when; by default
   Ringo decides from what it costs), the next turn starts fresh from Ringo's own record of it instead: your messages word for word, each
   reply, the steps taken, the files changed and the change itself. No extra call writes it, and the turn's log says
-  when it happens. Within one turn, the agents' own compaction is held off, since Ringo's record replaces it,
-  unless `/compaction` names a window, which they then compact within. Your explicit native overrides (Claude's
+  when it happens. Within one turn, the agents' own compaction is held back until the turn nears the
+  model's limit, unless `/compaction` names a window, which they then compact within. Your explicit native overrides (Claude's
   `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `DISABLE_AUTO_COMPACT`, Codex's `model_auto_compact_token_limit`) take precedence. `/compact` compacts any agent with zero model calls (starting a fresh thread from Ringo's ground-truth handoff; `/compact llm` runs Claude's native summary), `/handoff @AGENT` hands the conversation over to another agent with Ringo's record of it (bounded, with the whole record linked) at zero model cost, `/context` shows live fill, cache warmth, adaptive next-turn status, and session savings, and `/trace` (alias `/coverage`) shows thread lineage, compaction/handoff splits, and recorded turns across restarts, including which ran on the active native thread, how many peer turns are pending in this shell, and how many reasoning stretches each recent turn recorded.
 - Point at a file with `@`: `@src/app.rs` tells the agent which file you mean, `@src/app.rs:40-80` sends those lines,
   `@src/` names what is in the folder, and `@diff` sends the uncommitted changes. Quote a name with spaces

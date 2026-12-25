@@ -381,7 +381,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
     turn(&mut terminal, &mut all, "@claude past-window", 2, "|400007|resume");
     turn(&mut terminal, &mut all, "@claude inspect handoff", 3, "|400007|fresh");
     send_line(&mut terminal, &mut all, "/compaction adaptive");
-    turn(&mut terminal, &mut all, "@claude inspect adaptive", 4, "1||resume");
+    turn(&mut terminal, &mut all, "@claude inspect adaptive", 4, "|800000|resume");
     quit(shell, terminal, all);
     let _ = fs::remove_dir_all(&dir);
 }

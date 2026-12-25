@@ -339,16 +339,27 @@ does not cover twice the record. The effect on quality or cost is not measured.
 
 Within a running turn, the agents' own compaction is set by the mode:
 
-- `adaptive` and `static` (without a window): Ringo's record replaces native compaction. Claude Code gets
-  `DISABLE_AUTO_COMPACT=1` and Codex gets `model_auto_compact_token_limit=1000000`.
-- a `/compaction` window `W`: Claude Code gets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=W` instead and Codex
+- `adaptive` and `static` (without a window): Ringo's record replaces native compaction between turns, and the agents
+  keep theirs only for a single turn that nears the model's limit. Claude Code gets
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW=800000` (it compacts at about 767k on a 1M model, and caps the window at the model's
+  own on a smaller one); Codex gets `model_auto_compact_token_limit=1000000`, which it caps at 90% of the model's
+  window. Before, Claude Code got `DISABLE_AUTO_COMPACT=1`, and such a turn stopped with a context-limit error.
+- a `/compaction` window `W`: Claude Code gets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=W` and Codex
   `model_auto_compact_token_limit` at 9W/10, so an agent compacts a turn that outgrows the window mid-way, and Ringo
   starts the next turn fresh at four fifths of `W`.
 - `off`: Ringo sets nothing, and each agent compacts on its own.
 
 An owner's own setting takes precedence in every mode: Codex's `model_auto_compact_token_limit` in its config, or
 Claude's `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `DISABLE_AUTO_COMPACT` in the environment. agy's compaction remains
-under its own control. These controls summarize history as the agent works, including history being re-read from
+under its own control.
+
+Whether a cache is still warm is measured by the wall clock from the end of the agent's last turn, so time the computer
+slept and time across a `/restart` or `ringo --resume` count. Claude's cache is taken to last an hour, as Claude Code
+asks for on a subscription, or five minutes (with a cache write at 1.25 instead of 2.0) when `FORCE_PROMPT_CACHING_5M`
+or `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` is set. Ringo does not read `promptCacheTtl` from Claude's settings, and cannot see
+Claude Code drop to five minutes once a plan's limit is used up.
+
+These controls summarize history as the agent works, including history being re-read from
 cache.
 
 The threshold applies to context size, not the accumulated cache-read counter.

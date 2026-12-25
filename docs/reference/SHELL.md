@@ -854,11 +854,11 @@ that cutoff until it has measured the agent's base context.
 starts with the saved choice unless `RINGO_CONTEXT` is set. `adaptive` and `off` are the modes below. A window `W`
 from 200k to 1M (`/compaction 400k`; `Compaction::parse` reads `400k`, `1m`, `400000` and bare thousands as Claude
 Code does) is the static size test at `handoff_at = 4W/5`, so 200k gives the 160k default. It is also told to the
-agents: Claude Code gets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=W` in place of `DISABLE_AUTO_COMPACT=1`, and Codex
+agents: Claude Code gets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=W` in place of 800,000, and Codex
 `model_auto_compact_token_limit=9W/10` in place of 1,000,000. A turn that outgrows the window mid-way is then
 compacted by the agent instead of overflowing, and a window past the model's own is capped by the agent. An owner's
 own native setting still wins. `RINGO_CONTEXT=static` and an evaluation arm's `static` keep native compaction held
-off, so a matched evaluation is unchanged.
+back to the model's limit, so a matched evaluation differs only in a turn that would have failed there.
 
 `RINGO_CONTEXT`, read when the session opens, chooses how the between-turn decision is made for Codex and Claude
 threads that can be resumed:
@@ -873,7 +873,8 @@ threads that can be resumed:
   that only just pays throws the conversation away for nothing) and at least 6,400 tokens. Revision 4 replaces the
   call-count forecast with a fixed per-call threshold. The 6,400 estimate comes from dividing the original 32,000-token
   margin by its baseline of five calls. The threshold drops to zero above `handoff_at` or once
-  idle time exceeds the assumed cache life (30 minutes for Codex, 1 hour for Claude). Worked, with B = 13k and
+  idle time exceeds the assumed cache life (30 minutes for Codex, 1 hour for Claude, or 5 minutes when Claude Code's
+  own variables ask for that: see [TOKEN-USAGE.md](TOKEN-USAGE.md)). Worked, with B = 13k and
   R = 10k: f = 30k saves 12.75k - 10k = 2.75k a call, less than R, so the thread resumes; f = 40k saves 20.25k - 10k
   = 10.25k, at least R and the bar, so it starts fresh; with R = 2k, f = 23k saves 5.5k, at least R but under the bar,
   so it resumes while the cache is warm and starts fresh once it is cold. When only the record condition fails, the
@@ -884,7 +885,7 @@ threads that can be resumed:
   base less the share a new conversation still finds cached, the record and the quarter of the carried context the
   fresh agent reads back, each at `w`, then four calls of the smaller context at `r`. It starts fresh only when that
   is cheaper. The prices are `context_policy::Price`: Codex `r` 0.05, `w` 1 (a new Codex thread reads none of its
-  base from cache), Claude `r` 0.05, `w` 2.0 (the one-hour cache write; about 70% of the base is shared across
+  base from cache), Claude `r` 0.05, `w` 2.0 (the one-hour cache write; 1.25 for a five-minute one; about 70% of the base is shared across
   sessions). At these prices a warm thread under `handoff_at` resumes (`: cached tokens cost less than the rebuild`),
   and fresh starts come from a cold cache or the size. In ringo-bench's 2026-12-09 runs revision 4 started warm
   Codex threads fresh at 26-44k: 32% fewer tokens than Codex's own compaction, 14% more cost at list prices, all

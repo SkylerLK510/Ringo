@@ -476,7 +476,7 @@ impl Session {
                 .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
                 .collect();
             let last = mine.last();
-            let idle_s = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()));
+            let idle_s = self.idle_secs(agent, last.map(|j| **j));
             let ttl_s = agent.spec().adapter.protocol().cache_ttl_s();
             let open_edit_tx = self.edit_tx_guard && last.is_some_and(|j| !j.touched.is_empty() && !j.ran);
             let price = self.price_of(agent);
