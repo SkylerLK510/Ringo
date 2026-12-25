@@ -9,7 +9,8 @@ allows and what it was measured to cost, is [docs/reference/SHELL.md](../referen
    `/undo` works, the project's own instructions load, and the agent does not have to search for what you mean.
 2. Type `ringo`.
 3. The first time, Ringo looks for the AI coding agents on your computer (Claude Code, Codex, Antigravity) and helps
-   you sign in to them. It uses your own subscription logins, never API keys.
+   you sign in to them. It uses your own subscription logins, and an API key only
+   for an agent you [choose one for](../reference/SHELL.md#an-api-key-in-place-of-a-plan).
 4. Ringo fills the window. The conversation is at the top, you type in the box at the bottom, and the line under the
    box shows the folder, the mode, which agent you are talking to, and how many tokens you have used.
 
@@ -480,7 +481,9 @@ or a file name.
 | `/connect [NAME\|web yes\|no]` | manage connected services (GitHub, Git, ClickUp...) and web access yes/no |
 | `/check auto on\|review\|off` | run `ringo check` after each turn that edits files, for this project (off by default). `on` runs the project's checks only (0 model calls); `review` also has a model from another vendor review a passing change (paid, at most $0.50 and 300 s a review). A failed check or review defects go back to the agent, at most twice a turn; anything Ringo can't decide is reported to you, not the agent |
 | `/check last` | inspect the last verification gate verdict, its receipt, and the review summary |
-| `/doctor` | check connected subscriptions, subscription-only billing hygiene, unknown vendor event canary, and Python/git readiness |
+| `/mcp`, `/mcp add NAME COMMAND` | MCP servers for Claude, Codex and ACP agents, on one list. A turn you start gets one when your line names it; helpers get none. One that a project suggests starts only after you say yes to its command |
+| `/billing` | what each agent bills: your plan, or an API key with a limit for each day, when you choose that |
+| `/doctor` | check connected subscriptions, billing hygiene, unknown vendor event canary, and Python/git readiness |
 | `/status` | alias for `/doctor` |
 | `/env [COMMAND]` | manage workspace targets and select prompt context. Agent processes run in the local project or job worktree |
 | `/dev` | toggle prompt-assembly diagnostics |

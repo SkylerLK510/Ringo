@@ -392,6 +392,19 @@ fn plan_rows(agent: &str, style: Style, plan: &ringo_cli::Plan, t: &Theme) -> Ve
 
 pub use ringo_cli::parse::fmt_tokens;
 
+/// Tokens as the shell says them. Where a turn's agent did not say what it used, that is unknown and never zero.
+fn said_tokens(n: u64, unknown: bool) -> String {
+    match (n, unknown) {
+        (n, false) => fmt_tokens(n),
+        (0, true) => "unknown".into(),
+        (n, true) => format!("{} + unknown", fmt_tokens(n)),
+    }
+}
+
+fn session_tokens(s: &Session) -> String {
+    said_tokens(s.tokens(), s.jobs.iter().any(ringo_cli::Job::tokens_unknown))
+}
+
 /// The names of up to three files, or two and how many more.
 fn few(files: &[String]) -> String {
     match files.len() {
@@ -1385,6 +1398,8 @@ struct App {
     revision_id: Option<usize>,
     /// One-shot fresh retry queued after a resumed turn failed with zero work due to a lost/poisoned session.
     auto_retry: Option<String>,
+    /// The servers of `/mcp` that the turn being retried had.
+    auto_retry_servers: String,
     /// Whether zero-work lost-session turns auto-retry once on a fresh session (opt-out via `auto_retry_fresh: false`).
     auto_retry_fresh: bool,
     /// Explicit task starts never schedule automatic review or repair turns.
@@ -1785,6 +1800,7 @@ impl App {
             revision: None,
             revision_id: None,
             auto_retry: None,
+            auto_retry_servers: String::new(),
             auto_retry_fresh: true,
             task_turns: Default::default(),
             reviewer: None,
@@ -1817,7 +1833,17 @@ impl App {
             .iter()
             .filter(|(_, plan)| plan.windows.iter().any(|w| w.percent >= 100.0))
             .map(|(agent, _)| *agent)
+            .filter(|agent| !self.bills_key(*agent))
             .collect()
+    }
+
+    fn bills_key(&self, agent: Agent) -> bool {
+        ringo_cli::billing::bills_key(self.s.state(), agent)
+    }
+
+    /// The agents Ringo may pick by itself: those on a plan. A plan that is used up is no reason to spend money.
+    fn on_plan(&self) -> Vec<Agent> {
+        self.agents.iter().copied().filter(|a| !self.bills_key(*a)).collect()
     }
 
     /// What the shell opens with: only what this session needs said. An empty conversation shows where to start
@@ -2647,7 +2673,7 @@ impl App {
         let mut tail = format!(
             " · {}{thought}{ttft} · {} tokens{calls}",
             fmt_age(job.age()),
-            fmt_tokens(job.tokens_so_far())
+            said_tokens(job.tokens_so_far(), job.tokens_unknown())
         );
         if job.unchanged {
             tail += &format!(" · no change; /drop {} removes its copy", job.id);
@@ -2895,7 +2921,8 @@ impl App {
     /// was typed, `line`, it shows when it starts). An agent that works only in its own copy takes it there.
     fn talk(&mut self, agent: Agent, task: String, line: String) -> Result<Option<String>, String> {
         if !agent.spec().read {
-            let (expanded, _) = self.expand_line(&task)?;
+            let (expanded, words) = self.expand_line(&task)?;
+            self.s.owner_words = Some(words);
             let id = self.s.launch_agent(agent, true, &expanded)?;
             self.keep();
             return Ok(Some(format!(
@@ -3113,6 +3140,7 @@ impl App {
             && self.auto_retry.is_none()
         {
             let task = job.title_full.clone();
+            self.auto_retry_servers = job.servers.join(" ");
             self.say(format!(
                 "  retrying #{id} on a fresh {} session from Ringo's record",
                 agent.name()
@@ -3139,7 +3167,7 @@ impl App {
             let task = job.title_full.clone();
             if let Some((next, why)) = ringo_cli::receipt_routing::next_best_after_limit(
                 &receipts,
-                &self.agents,
+                &self.on_plan(),
                 agent,
                 &exhausted,
                 Some(&repo),
@@ -3311,11 +3339,16 @@ impl App {
     fn usage(&mut self) -> Option<String> {
         use std::collections::BTreeMap;
         let mut session: BTreeMap<String, u64> = BTreeMap::new();
+        let mut untold = std::collections::BTreeSet::new();
         for job in &self.s.jobs {
             let who = match job.kind {
+                Kind::Agent { agent, .. } if job.billed.is_some() => format!("{} API", agent.name()),
                 Kind::Agent { agent, .. } => agent.name().to_string(),
                 Kind::Ringo { .. } => "ringo".into(),
             };
+            if job.tokens_unknown() {
+                untold.insert(who.clone());
+            }
             *session.entry(who).or_default() += job.tokens_so_far();
         }
         let sums = |m: BTreeMap<String, ringo_cli::parse::Tokens>| -> BTreeMap<String, u64> {
@@ -3335,7 +3368,10 @@ impl App {
             Some(_) => String::new(),
             None => " (Ringo keeps this record from now on)".into(),
         };
-        let total = |m: &BTreeMap<String, u64>| fmt_tokens(m.values().sum());
+        let (day_untold, week_untold) = (self.s.unknown_since(86_400), self.s.unknown_since(7 * 86_400));
+        let total = |m: &BTreeMap<String, u64>, u: &std::collections::BTreeSet<String>| {
+            said_tokens(m.values().sum(), !u.is_empty())
+        };
         let t = self.theme;
         let unreadable = self.s.unreadable_usage_rows();
         let kept = match unreadable {
@@ -3349,9 +3385,9 @@ impl App {
                 Span::styled(
                     format!(
                         " · this session {} · last 24 hours {} · last 7 days {}{kept}",
-                        total(&session),
-                        total(&day),
-                        total(&week)
+                        total(&session, &untold),
+                        total(&day, &day_untold),
+                        total(&week, &week_untold)
                     ),
                     t.dim,
                 ),
@@ -3379,12 +3415,12 @@ impl App {
                 label: name.clone(),
                 pad,
                 percent: got(&week) as f64 * 100.0 / all as f64,
-                value: fmt_tokens(got(&week)),
+                value: said_tokens(got(&week), week_untold.contains(name)),
                 fill: Some(fill),
                 note: format!(
                     "in 7 days · {} in 24 hours · {} this session",
-                    fmt_tokens(got(&day)),
-                    fmt_tokens(got(&session))
+                    said_tokens(got(&day), day_untold.contains(name)),
+                    said_tokens(got(&session), untold.contains(name))
                 ),
             });
         }
@@ -4525,6 +4561,9 @@ impl App {
         // whom this turn may ask in the middle of its work: the agents set up here
         self.s.peers = self.agents.clone();
         self.s.owner_words = (!ringos_own).then_some(words);
+        if self.auto_retry.as_deref() == Some(task) {
+            self.s.retry_names = Some(self.auto_retry_servers.clone());
+        }
         // Only a failed owner turn with zero peer requests can retry with its original tools.
         let repair =
             self.revision.as_deref() == Some(task) || self.check_retry.as_ref().is_some_and(|(retry, _)| retry == task);
@@ -4719,6 +4758,10 @@ impl App {
     fn submit(&mut self) {
         self.input_anchor = None;
         let line: String = self.input.iter().collect();
+        // before anything keeps or sends the line; it stays in the box, where the key can be taken out
+        if ringo_cli::billing::typed_key(&line) {
+            return self.say(format!("  {}", ringo_cli::billing::NOT_SENT));
+        }
         self.input.clear();
         self.cursor = 0;
         self.draft = None;
@@ -4860,11 +4903,18 @@ impl App {
                 let exhausted = self.exhausted_agents();
                 let repo = self.s.repo.to_string_lossy().into_owned();
                 let kind = ringo_cli::receipt_routing::infer_prompt_task_kind(&text);
+                let agents = self.on_plan();
+                let default = agents
+                    .iter()
+                    .copied()
+                    .find(|a| *a == self.main)
+                    .or(agents.first().copied())
+                    .ok_or("@auto picks among agents on a plan, and each of yours bills a key: name one, as @claude")?;
                 let decision = ringo_cli::receipt_routing::choose_auto_agent(
                     &receipts,
-                    &self.agents,
+                    &agents,
                     &exhausted,
-                    self.main,
+                    default,
                     Some(&repo),
                     kind,
                 );
@@ -5401,6 +5451,16 @@ impl App {
                 self.setup = true;
                 None
             }
+            Cmd::Mcp(args) => {
+                let (s, words) = (&self.s, crate::setup::words(&args)?);
+                let said =
+                    ringo_cli::mcp_list::handle(s.state(), &s.repo, &s.paused_connectors, &s.configured_mcps, &words)?;
+                Some(format!("  {}", said.replace('\n', "\n  ")))
+            }
+            Cmd::Billing(args) => {
+                let said = ringo_cli::billing::handle(self.s.state(), &crate::setup::words(&args)?)?;
+                Some(format!("  {}", said.replace('\n', "\n  ")))
+            }
             Cmd::Connect(args) => {
                 let out = crate::connect::handle_shell(&args, &mut self.access, &self.s.repo)?;
                 self.s.web_access = self.access.web_access;
@@ -5770,6 +5830,7 @@ impl App {
                 }
                 let mut launched_any = false;
                 for (agent, _) in agents {
+                    self.s.owner_words = Some(prompt.clone());
                     match self.s.launch_agent(agent, true, &expanded) {
                         Ok(_) => launched_any = true,
                         Err(e) => notes.push(format!("  {}: {e}", agent.name())),
@@ -7130,7 +7191,8 @@ impl App {
         self.input_top = live.top;
         self.input_mark_w = live.mark_w;
         // the head: the mark and the folder; the mode and the session's tokens at the right
-        let (mode, tokens) = (self.s.mode.name(), fmt_tokens(self.s.tokens()));
+        let (mode, tokens) = (self.s.mode.name(), session_tokens(&self.s));
+        let api = if self.bills_key(self.main) { "API · " } else { "" };
         let tier = match self.s.tier {
             Tier::Standard => String::new(),
             t => format!("{} · ", t.name()),
@@ -7155,8 +7217,8 @@ impl App {
             tier.clone()
         };
         let right = [
-            format!("{mode} mode · {tier}{tokens} tokens "),
-            format!("{mode} · {tier}{tokens} "),
+            format!("{api}{mode} mode · {tier}{tokens} tokens "),
+            format!("{api}{mode} · {tier}{tokens} "),
             format!("{} ", last.trim_end_matches(['·', ' '])),
             String::new(),
         ]
@@ -7517,6 +7579,7 @@ impl App {
                 "WebFetch" => "open a web page".into(),
                 "WebSearch" => "search the web".into(),
                 "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "change a file".into(),
+                "acp" => p.input["wants"].as_str().unwrap_or("use a tool").into(),
                 tool if tool.starts_with("mcp__") => "use a connector".into(),
                 tool => format!("use {tool}"),
             }
@@ -8445,11 +8508,7 @@ pub fn run(start: Start) -> ExitCode {
     {
         let _ = writeln!(stdout(), "ringo: {}", notice.trim_start());
     }
-    let _ = writeln!(
-        stdout(),
-        "ringo: {} tokens this session{saved}",
-        fmt_tokens(app.s.tokens())
-    );
+    let _ = writeln!(stdout(), "ringo: {} tokens this session{saved}", session_tokens(&app.s));
     ExitCode::SUCCESS
 }
 
@@ -9809,6 +9868,62 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         a.s.shutdown();
         std::fs::remove_dir_all(repo).unwrap();
         std::fs::remove_file(fake).unwrap();
+    }
+
+    #[test]
+    fn a_typed_key_is_kept_nowhere_and_sent_to_no_one() {
+        let mut a = app(&["claude"]);
+        let key = format!("sk-ant-{}", "a1".repeat(20));
+        for command in ["", "/research ", "/design ", "@claude ", "/separate @claude "] {
+            let line = format!("{command}use {key}");
+            a.input = line.chars().collect();
+            a.cursor = a.input.len();
+            a.submit();
+            let said = a.out.iter().map(|o| format!("{o:?}")).collect::<String>();
+            assert!(said.contains("not sent") && !said.contains(&key), "{command}: {said}");
+            assert!(
+                a.history.is_empty() && a.queue.is_empty() && a.s.jobs.is_empty(),
+                "{command}"
+            );
+            // the line stays in the box, to take the key out of
+            assert_eq!(a.input.iter().collect::<String>(), line);
+        }
+        a.s.shutdown();
+    }
+
+    #[test]
+    fn ringo_never_picks_an_agent_that_bills_a_key() {
+        let mut a = app(&["claude", "codex", "agy"]);
+        let agent = |name| Agent::from_name(name).unwrap();
+        a.main = agent("claude");
+        let full = |name| ringo_cli::Plan {
+            name,
+            notes: Vec::new(),
+            windows: vec![ringo_cli::Window {
+                name: "weekly".into(),
+                percent: 100.0,
+                resets: None,
+            }],
+        };
+        let bill = |a: &App, json: &str| std::fs::write(a.s.state().join("billing.json"), json).unwrap();
+        a.limits = ["claude", "codex", "agy"].map(|n| (agent(n), full(n.into()))).into();
+        assert_eq!(a.exhausted_agents().len(), 3);
+        bill(&a, r#"{"agents":{"claude":{"daily_limit":5.0}}}"#);
+        assert_eq!(a.on_plan(), [agent("codex"), agent("agy")]);
+        assert_eq!(
+            a.exhausted_agents(),
+            [agent("codex"), agent("agy")],
+            "the limit is the plan's"
+        );
+        // with each plan used up, the one it is talking to still is not taken: it would cost money
+        let _ = a.run(Cmd::AutoRoute("hi".into()), "@auto hi");
+        let said = a.out.iter().map(|o| format!("{o:?}")).collect::<String>();
+        assert!(said.contains("@auto -> codex"), "{said}");
+        a.agents = vec![agent("claude")];
+        let refused = a.run(Cmd::AutoRoute("hi".into()), "@auto hi").unwrap_err();
+        assert!(refused.contains("bills a key"), "{refused}");
+        bill(&a, "{}");
+        a.s.shutdown();
     }
 
     #[cfg(unix)]
@@ -11264,6 +11379,82 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let _ = std::fs::remove_file(dir.join("claude.hold"));
         finish(&mut a);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_acp_turn_names_what_it_asks_and_says_its_tokens_are_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let spec = serde_json::json!({"name": "acptui", "adapter": "acp"});
+        Agent::register(ringo_cli::Spec::from_json(&spec, true).unwrap()).unwrap();
+        // made before the app: a session looks once whether its folder is a git project
+        let dir = std::env::temp_dir().join(format!("ringo-tui-test-{}-acptui", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        let git = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            assert!(
+                git.arg("-C")
+                    .arg(dir.join("folder"))
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "init",
+            "--allow-empty",
+        ]);
+        let mut a = app(&["acptui"]);
+        let fake = a.s.state().join("fake-acp");
+        let script = r#"#!/bin/sh
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r session
+echo '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s"}}'
+read -r prompt
+echo '{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c","title":"git push","kind":"execute"},"options":[{"optionId":"y","kind":"allow_once"}]}}'
+read -r answer
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pushed"}}}}'
+echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+"#;
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        a.s.programs.insert(a.main, fake);
+        a.s.launch_agent(a.main, true, "push it").unwrap();
+        let until = Instant::now() + Duration::from_secs(15);
+        while a.s.jobs[0].asks.is_empty() && Instant::now() < until {
+            a.s.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let rows = screen(&mut a, 120, 30);
+        let has = |want: &str| rows.iter().any(|r| r.contains(want));
+        assert!(has("#1 wants to run a command"), "{rows:#?}");
+        assert!(has("unknown tokens") && !has("0 tokens"), "{rows:#?}");
+        let ask = a.s.jobs[0].asks[0].id.clone();
+        a.s.decide(1, &ask, ringo_cli::Decision::Once).unwrap();
+        while a.s.jobs[0].running() && Instant::now() < until {
+            a.s.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let end = format!("{:?}", a.job_end(&a.s.jobs[0]));
+        assert!(end.contains("unknown tokens") && !end.contains("0 tokens"), "{end}");
+        a.run(Cmd::Usage, "/usage").unwrap();
+        let said: String = a.out.iter().map(|o| format!("{o:?}")).collect();
+        for want in [
+            "this session unknown · last 24 hours unknown · last 7 days unknown",
+            "in 7 days · unknown in 24 hours · unknown this session",
+        ] {
+            assert!(said.contains(want), "{want}: {said}");
+        }
+        a.s.shutdown();
     }
 
     #[cfg(unix)]
@@ -13025,7 +13216,9 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
             Theme::named("mono", crate::theme::Depth::Mono).unwrap(),
             Vec::new(),
         );
-        a.s.programs.insert(a.main, claude);
+        a.s.programs.insert(a.main, claude.clone());
+        let add = ["add", "tracker", "npx", "tracker-mcp"].map(String::from);
+        ringo_cli::mcp_list::handle(&state, &repo, &[], &[], &add).unwrap();
 
         // Turn 1: establishes session.
         assert_eq!(a.talk(a.main, "hello".into(), "hello".into()), Ok(None));
@@ -13044,7 +13237,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let peer = Agent::from_name("codex").unwrap();
         a.agents.push(peer);
         a.s.programs.insert(peer, dir.join("claude"));
-        let message = "ask codex for a second opinion";
+        let message = "ask codex for a second opinion on the tracker";
         assert_eq!(a.talk(a.main, message.into(), message.into()), Ok(None));
         let deadline = Instant::now() + Duration::from_secs(15);
         while a.s.jobs.len() < 3 || a.s.running() > 0 || !a.queue.is_empty() {
@@ -13063,6 +13256,11 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert!(a.s.jobs[1].retry_fresh);
         assert_eq!(a.s.jobs[2].status, Status::Done);
         assert_eq!(a.s.jobs[2].reply(), "recovered fresh");
+        let argv = std::fs::read_to_string(format!("{}.argv", claude.display())).unwrap();
+        assert!(
+            argv.contains("tracker-mcp"),
+            "the retry has the server the line named: {argv}"
+        );
         assert!(a.s.jobs[1].can_ask && a.s.jobs[2].can_ask);
         assert!(a.auto_retry.is_none());
         let _ = std::fs::remove_dir_all(&dir);
