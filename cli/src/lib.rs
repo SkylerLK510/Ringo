@@ -41,7 +41,9 @@ pub mod task;
 pub mod task_assignment;
 pub mod task_check;
 
+pub mod alerts;
 pub mod images;
+pub mod mentions;
 pub mod snapshot;
 pub mod trace;
 mod trace_bridge;
@@ -955,6 +957,8 @@ pub struct Session {
     pub source: Option<PathBuf>,
     /// The owner's latest message in the conversation it went on from: how `ringo --resume` lists it until a turn here.
     pub about: String,
+    /// `/name TEXT`: a name the owner gave this conversation, kept in `resume.json`.
+    pub name: String,
     /// The agents whose last turn in the conversation went on from called a connector: the next keeps them (`reached`).
     reached_before: HashSet<Agent>,
     /// How full each agent's conversation is, in tokens, as its latest call read it (see `handoff`).
@@ -1353,6 +1357,86 @@ pub fn kept(root: &Path, folder: &Path) -> Vec<Kept> {
         .collect();
     all.sort_by_key(|k| std::cmp::Reverse(k.saved));
     all
+}
+
+/// A conversation found by `ringo --resume WORDS` or `/find WORDS`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub path: PathBuf,
+    pub folder: PathBuf,
+    pub saved: u64,
+    pub about: String,
+    pub name: String,
+    pub matched: String,
+}
+
+/// Search the saved text of every project's conversations, newest first. A damaged file is skipped and counted.
+pub fn search_kept(root: &Path, words: &str) -> (Vec<Found>, usize) {
+    let Ok(shells) = fs::read_dir(resolved(&root.join("shell"))) else {
+        return (Vec::new(), 0);
+    };
+    let needle = words.to_lowercase();
+    let mut damaged = 0usize;
+    let mut all = Vec::new();
+    for shell in shells.flatten() {
+        let dir = shell.path();
+        let path = dir.join(KEPT);
+        let kept: serde_json::Value = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(_) => {
+                    damaged += 1;
+                    continue;
+                }
+            },
+            Err(_) => continue,
+        };
+        let Some(folder) = kept["folder"].as_str().map(PathBuf::from) else {
+            damaged += 1;
+            continue;
+        };
+        let about = kept["about"].as_str().unwrap_or_default().to_string();
+        let name = kept["name"].as_str().unwrap_or_default().to_string();
+        let saved = kept["saved"].as_u64().unwrap_or(0);
+        let text_path = kept["conversation"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.join("conversation.txt"));
+        let text = match fs::read_to_string(&text_path) {
+            Ok(t) => t,
+            Err(_) if text_path.exists() => {
+                damaged += 1;
+                continue;
+            }
+            Err(_) => String::new(),
+        };
+        let hay = format!("{name}\n{about}\n{text}").to_lowercase();
+        if !needle.is_empty() && !hay.contains(&needle) {
+            continue;
+        }
+        let matched = text
+            .lines()
+            .chain(std::iter::once(name.as_str()))
+            .chain(std::iter::once(about.as_str()))
+            .find(|line| line.to_lowercase().contains(&needle))
+            .unwrap_or(about.as_str())
+            .to_string();
+        all.push(Found {
+            path,
+            folder,
+            saved,
+            about,
+            name,
+            matched,
+        });
+    }
+    all.sort_by_key(|k| std::cmp::Reverse(k.saved));
+    (all, damaged)
+}
+
+/// Strip control characters so a name or a matching line cannot move the cursor.
+pub fn clean_shown(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || *c == '\t').collect()
 }
 
 /// The strings in a JSON list (none if it is not one).
@@ -1846,6 +1930,7 @@ impl Session {
             before: HashMap::new(),
             source: None,
             about: String::new(),
+            name: String::new(),
             reached_before: HashSet::new(),
             context: HashMap::new(),
             windows: HashMap::new(),
@@ -2389,6 +2474,7 @@ impl Session {
         self.trace = prior.next_epoch();
         self.source = Some(path.to_path_buf());
         self.about = kept["about"].as_str().unwrap_or_default().to_string();
+        self.name = kept["name"].as_str().unwrap_or_default().to_string();
         self.separate = kept["separate"].as_bool().unwrap_or(false);
         self.reached_before = list_names(&kept["reached"]).filter_map(Agent::from_name).collect();
         self.windows.clear();
@@ -2640,7 +2726,7 @@ impl Session {
                                       "separate": self.separate, "reached": reached, "usage": usage,
                                       "reasoning": reasoning, "refresh": refresh,
                                       "windows": windows, "conversation": conversation, "folder": self.repo,
-                                      "about": about, "saved": saved, "task": self.selected_task, "trace": self.trace,
+                                      "about": about, "name": self.name, "saved": saved, "task": self.selected_task, "trace": self.trace,
                                       "copies": copies});
         let (path, part) = (self.dir.join(KEPT), self.dir.join(format!("{KEPT}.part")));
         // written whole, then renamed: a crash mid-write leaves the last one
@@ -7011,6 +7097,15 @@ impl Session {
         }
         out.push_str(rest);
         Ok(out)
+    }
+
+    /// `prompt` with `{#N}` inlined, then what the mentions in `words`, the owner's own part of it, add. Text a mention
+    /// or a handoff brought in is not scanned again.
+    pub fn expand_owner(&self, prompt: &str, words: &str, agents: &[&str]) -> Result<(String, Option<String>), String> {
+        let mentioned = mentions::expand(words, &self.repo, self.git, agents)?;
+        let mut text = self.expand(prompt)?;
+        text.push_str(mentioned.text.strip_prefix(words).unwrap_or(""));
+        Ok((text, mentioned.note))
     }
 
     /// Stops every running job (the shell is closing).
@@ -12148,5 +12243,33 @@ mod release_home_tests {
         std::fs::write(dir.join("ringo.py"), "").unwrap();
         assert_eq!(super::release_home(Some(&exe), &dir, "commit"), dir);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn search_skips_a_damaged_file_and_cleans_a_name() {
+        let root = std::env::temp_dir().join(format!("ringo-search-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let good = root.join("shell/1");
+        let bad = root.join("shell/2");
+        fs::create_dir_all(&good).unwrap();
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(
+            good.join(KEPT),
+            r#"{"folder":"/proj","about":"fix it","name":"alpha\u001b]9;x","saved":2,"conversation":null}"#,
+        )
+        .unwrap();
+        fs::write(good.join("conversation.txt"), "the parser is slow\n").unwrap();
+        fs::write(bad.join(KEPT), "not json").unwrap();
+        let (found, damaged) = search_kept(&root, "parser");
+        assert_eq!(damaged, 1);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].matched.contains("parser"));
+        assert_eq!(clean_shown(&found[0].name), "alpha]9;x");
+        fs::remove_dir_all(root).unwrap();
     }
 }

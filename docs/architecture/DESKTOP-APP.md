@@ -474,5 +474,6 @@ Old saved conversations keep opening through the current code until move 6 has s
 
 Windows and Linux, a built-in browser, code editing, a phone app, voice and a theme editor.
 
-API keys are left out too. Ringo removes them from every agent it starts, so a turn cannot quietly bill one. People
-who only have a key would need that decision changed.
+API keys are left out of the app's first version too. Ringo removes them from every agent it starts, so a turn cannot
+quietly bill one. The owner decided on 24 December 2026 that people who need a key can choose one for an agent. The
+[parity plan](coding-app-parity/4-MORE-AGENTS-AND-MCP.md#pull-request-44-an-api-key-for-owners-who-need-one) says how.

@@ -55,7 +55,7 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "attach",
         usage: "/attach PATH",
-        description: "attach an image; /attach clipboard or Ctrl-V pastes a screenshot on macOS",
+        description: "attach an image; /attach clipboard or Ctrl-V pastes a screenshot",
         aliases: &[],
         takes_args: true,
     },
@@ -403,6 +403,27 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
         takes_args: true,
     },
     CommandHelp {
+        name: "alerts",
+        usage: "/alerts off|bell|notify",
+        description: "a bell or a notification when a turn ends or waits, while you are away",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "find",
+        usage: "/find WORDS",
+        description: "search saved conversations in every project",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "name",
+        usage: "/name TEXT",
+        description: "give this conversation a name",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
         name: "backend",
         usage: "/backend SPEC",
         description: "backend for the pipelines",
@@ -668,6 +689,12 @@ pub enum Cmd {
     /// `/restart`: this shell ends and the installed `ringo` takes over the conversations.
     Restart,
     Quit(bool),
+    /// `/alerts` (None: show it) or `/alerts off|bell|notify`.
+    Alerts(Option<ringo_cli::alerts::Mode>),
+    /// `/find WORDS`: search saved conversations.
+    Find(String),
+    /// `/name TEXT`: name this conversation.
+    Name(String),
 }
 
 fn job_number(word: Option<&str>) -> Result<usize, String> {
@@ -946,7 +973,13 @@ fn parse_task_update(tail: &str) -> Result<TaskUpdate, String> {
 
 /// One input line as a command. A line without `/` or `@` is for the agent the owner is talking to; @all means every
 /// set-up agent.
+#[cfg(test)]
 pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
+    parse_in(line, all, &std::env::current_dir().unwrap_or_default())
+}
+
+/// `parse`, with the project whose files a line may start by mentioning.
+pub fn parse_in(line: &str, all: &[Agent], repo: &std::path::Path) -> Result<Cmd, String> {
     let line = line.trim();
     if line == "?" {
         return Ok(Cmd::Keys);
@@ -1019,6 +1052,14 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "together" => Ok(Cmd::Separate(false)),
             "ask" if !tail.is_empty() => Ok(Cmd::Ask(tail.into())),
             "auto" => Ok(Cmd::Auto),
+            "alerts" => match tail {
+                "" => Ok(Cmd::Alerts(None)),
+                choice => ringo_cli::alerts::Mode::parse(choice)
+                    .map(|m| Cmd::Alerts(Some(m)))
+                    .ok_or_else(|| "/alerts off|bell|notify".into()),
+            },
+            "find" if !tail.is_empty() => Ok(Cmd::Find(tail.into())),
+            "name" if !tail.is_empty() => Ok(Cmd::Name(tail.into())),
             "usage" => Ok(Cmd::Usage),
             "stats" => Ok(Cmd::Stats),
             "tier" => match words.next() {
@@ -1243,15 +1284,18 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             Some(name) => (name, true),
             None => (&word[1..], false),
         };
-        match name {
-            "all" => agents.extend(all.iter().map(|a| (*a, true))), // each in its own copy, to compare
-            _ => agents.push((
-                Agent::from_name(name).ok_or_else(|| {
-                    let known: Vec<&str> = Agent::all().into_iter().map(|a| a.name()).collect();
-                    format!("no agent {name}: {}, auto, or all (/setup adds one)", known.join(", "))
-                })?,
-                write,
-            )),
+        match (name, Agent::from_name(name)) {
+            ("all", _) => agents.extend(all.iter().map(|a| (*a, true))), // each in its own copy, to compare
+            (_, Some(agent)) => agents.push((agent, write)),
+            // An agent's name always wins. `@file` is a mention only when that path exists.
+            _ if name != "auto" && ringo_cli::mentions::starts_with_one(rest, repo) => break,
+            _ => {
+                let known: Vec<&str> = Agent::all().into_iter().map(|a| a.name()).collect();
+                return Err(format!(
+                    "no agent {name}: {}, auto, or all (/setup adds one)",
+                    known.join(", ")
+                ));
+            }
         }
         rest = rest.trim_start()[word.len()..].trim_start();
     }

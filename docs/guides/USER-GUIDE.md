@@ -56,6 +56,10 @@ add a dark mode switch to the settings page
   when it happens. Within one turn, the agents' own compaction is held off, since Ringo's record replaces it,
   unless `/compaction` names a window, which they then compact within. Your explicit native overrides (Claude's
   `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `DISABLE_AUTO_COMPACT`, Codex's `model_auto_compact_token_limit`) take precedence. `/compact` compacts any agent with zero model calls (starting a fresh thread from Ringo's ground-truth handoff; `/compact llm` runs Claude's native summary), `/handoff @AGENT` hands the conversation over to another agent with Ringo's record of it (bounded, with the whole record linked) at zero model cost, `/context` shows live fill, cache warmth, adaptive next-turn status, and session savings, and `/trace` (alias `/coverage`) shows thread lineage, compaction/handoff splits, and recorded turns across restarts, including which ran on the active native thread, how many peer turns are pending in this shell, and how many reasoning stretches each recent turn recorded.
+- Point at a file with `@`: `@src/app.rs` tells the agent which file you mean, `@src/app.rs:40-80` sends those lines,
+  `@src/` names what is in the folder, and `@diff` sends the uncommitted changes. Quote a name with spaces
+  (`@"my file.rs"`). The menu lists files after the agents. An agent's name always wins, so write `@./codex` for a file
+  called `codex`. A line under your message says what was added.
 - `/use [NAME] [TASK]` (also `/skills` or `/workflows`) auto-discovers your existing Claude Code skills (`.claude/skills`), commands (`.claude/commands`), agents (`.claude/agents`), and Codex skills (`.codex/skills`)—both project-local and user-home—and lets you run any of them on any connected subscription (e.g. `/use @codex my-claude-skill fix auth`).
 - To give every Claude turn your own rules (how you push, what never to do), write them in `rules.md` in Ringo's
   state folder (`~/.local/share/ringo/rules.md`). Keep it short: every line is read on every call.
@@ -402,6 +406,9 @@ Every turn and pipeline is a numbered job.
 | `/kill N` | stop job N and everything it started |
 | `/copy` | copy the last answer |
 | `/export [PATH]` | export this conversation, token usage, and changed files to a Markdown file |
+| `/name TEXT` | give this conversation a name |
+| `/find WORDS` | search the saved conversations of every project (`ringo --resume WORDS` does it from the terminal) |
+| `/alerts off\|bell\|notify` | a bell or a desktop notification when a turn ends or an agent waits for you, while you are in another window |
 
 ## Keys
 

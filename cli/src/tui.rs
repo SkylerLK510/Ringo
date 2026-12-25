@@ -8,9 +8,9 @@
 use crate::theme::Theme;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as Term, KeyCode,
-    KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
+    EnableMouseCapture, Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -41,7 +41,9 @@ mod talk;
 mod tasks;
 use bg::{BgBus, BgEvent, Pick, PrPrepareOutcome, panic_message};
 use commands::menu;
-pub use commands::{Cmd, DevCmd, DiffTarget, OwnAgent, PrAction, TaskCmd, parse};
+#[cfg(test)]
+pub use commands::parse;
+pub use commands::{Cmd, DevCmd, DiffTarget, OwnAgent, PrAction, TaskCmd, parse_in};
 
 fn flatten_bg<T>(r: Result<Result<T, String>, String>) -> Result<T, String> {
     match r {
@@ -793,6 +795,8 @@ fn open() -> std::io::Result<DefaultTerminal> {
     // A paste arrives as one event, not as keys (its newlines as Enter). Not fatal: the legacy Windows console has no
     // bracketed paste, and there a paste's keys are told apart by their timing (see BURST).
     let _ = execute!(stdout(), EnableBracketedPaste);
+    // Focus events tell alerts whether the owner is looking. A terminal that never reports them stays unknown.
+    let _ = execute!(stdout(), EnableFocusChange);
     // Shift-Enter reaches the shell only where the terminal speaks the kitty keyboard protocol; elsewhere it is Enter.
     let keys = supports_keyboard_enhancement().unwrap_or(false)
         && execute!(
@@ -812,6 +816,7 @@ fn restore() {
     }
     let _ = execute!(
         stdout(),
+        DisableFocusChange,
         DisableBracketedPaste,
         DisableMouseCapture,
         LeaveAlternateScreen
@@ -1261,6 +1266,13 @@ struct PrWatch {
     last_reviews: Option<usize>,
 }
 
+/// The owner's own words in a text Ringo sends for them.
+struct OwnerPart {
+    words: String,
+    /// `{#N}` and mentions are already inlined in the text: it goes as it is.
+    expanded: bool,
+}
+
 struct App {
     capability_probes: std::cell::RefCell<std::collections::HashMap<Agent, CapabilityProbe>>,
     s: Session,
@@ -1308,8 +1320,11 @@ struct App {
     queue: VecDeque<(Agent, String, String)>,
     /// Texts Ringo sends for the owner that are not their words alone, and the owner's own words in each: a
     /// workflow's prompt (the task they typed after its name) and an /ask question with `{#N}` inlined (as they typed
-    /// it). Only the owner's part reaches the owner-rules ledger (`turn_with_model`).
-    owner_part: std::collections::HashMap<String, String>,
+    /// it). Only the owner's part reaches the owner-rules ledger (`turn_with_model`), and only it can mention a file.
+    owner_part: std::collections::HashMap<String, OwnerPart>,
+    /// The owner's own words in a job whose text also holds what they mentioned or handed over, for a turn that
+    /// sends the text again (a retry, a limit handoff).
+    owner_said: std::collections::HashMap<usize, String>,
     /// The menu's chosen row (see `menu`), and the chosen answer to a permission request.
     pick: usize,
     menu_off: bool,
@@ -1378,6 +1393,15 @@ struct App {
     reviewer: Option<(usize, Pick)>,
     /// Keypress-gated limit-hit handoff offer: (limited_agent, next_agent, task). Never auto-starts.
     limit_offer: Option<(Agent, Agent, String)>,
+    /// `/alerts off|bell|notify`.
+    alerts: ringo_cli::alerts::Mode,
+    /// Terminal focus, unknown until the first focus event.
+    focus: ringo_cli::alerts::Focus,
+    alert_burst: ringo_cli::alerts::Coalesce,
+    /// File names for the `@` menu, filled off the drawing thread.
+    file_names: Option<Vec<String>>,
+    file_list: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    files_stale: bool,
     /// Owner confirmation waiting before commit, push, PR creation, or CI rerun.
     confirm: Option<PendingConfirm>,
     /// When the confirm dialog appeared; answer keys wait ANSWER_GRACE after that.
@@ -1683,6 +1707,7 @@ impl App {
             main: first_choice(&agents),
             queue: VecDeque::new(),
             owner_part: Default::default(),
+            owner_said: Default::default(),
             pick: 0,
             menu_off: false,
             menu_page: 6,
@@ -1725,6 +1750,12 @@ impl App {
             task_turns: Default::default(),
             reviewer: None,
             limit_offer: None,
+            alerts: ringo_cli::alerts::Mode::Bell,
+            focus: ringo_cli::alerts::Focus::Unknown,
+            alert_burst: ringo_cli::alerts::Coalesce::default(),
+            file_names: None,
+            file_list: None,
+            files_stale: true,
             confirm: None,
             confirm_at: None,
             pr_watch: None,
@@ -2094,6 +2125,33 @@ impl App {
             self.say(format!("  {line}"));
         }
         let any = !ended.is_empty();
+        for id in &ended {
+            let job = &self.s.jobs[id - 1];
+            if !job.changed.is_empty() {
+                self.files_stale = true;
+            }
+            if job.helper.is_some() || job.asked_by.is_some() {
+                continue;
+            }
+            let agent = match job.kind {
+                Kind::Agent { agent, .. } => agent.name(),
+                _ => continue,
+            };
+            let event = if matches!(job.status, Status::Failed(_)) || job.limit.is_some() {
+                ringo_cli::alerts::Event::Stopped
+            } else if job.status == Status::Done {
+                ringo_cli::alerts::Event::Finished
+            } else {
+                continue;
+            };
+            if event == ringo_cli::alerts::Event::Finished
+                && (!self.queue.is_empty() || self.s.running() > 0 || (job.talk && self.talking.is_some()))
+            {
+                continue;
+            }
+            let turn = job.elapsed.unwrap_or_else(|| job.started.elapsed());
+            self.alert(agent, event, turn);
+        }
         for id in ended {
             self.after_end(id);
         }
@@ -2420,8 +2478,9 @@ impl App {
     /// was typed, `line`, it shows when it starts). An agent that works only in its own copy takes it there.
     fn talk(&mut self, agent: Agent, task: String, line: String) -> Result<Option<String>, String> {
         if !agent.spec().read {
-            let expanded = self.s.expand(&task)?;
+            let (expanded, _) = self.expand_line(&task)?;
             let id = self.s.launch_agent(agent, true, &expanded)?;
+            self.keep();
             return Ok(Some(format!(
                 "  #{id}: {} works only in its own copy; /apply {id} keeps its change",
                 agent.name()
@@ -2439,12 +2498,18 @@ impl App {
                 && task != "/compact"
                 && !self.queue.iter().any(|(a, ..)| *a == agent)
             {
-                let expanded = self.s.expand(&task)?;
+                let (expanded, words) = self.expand_line(&task)?;
+                let before = self.s.jobs[id - 1].title_full.trim_end().to_string();
                 if self.s.steer(id, &expanded) {
+                    if expanded != words || self.owner_said.contains_key(&id) {
+                        let said = self.owner_said.entry(id).or_insert(before);
+                        said.push_str(&format!("\n\nthen, while it worked: {words}"));
+                    }
                     // a line the turn ends before taking in comes back expanded (`returned`) and goes as its own turn:
                     // its owner words are still the line as typed, never a reply `{#N}` inlined
-                    if expanded != task {
-                        self.owner_part.insert(expanded, task.clone());
+                    self.owner_part.remove(&task);
+                    if expanded != words {
+                        self.owner_part.insert(expanded, OwnerPart { words, expanded: true });
                     }
                     self.echo(&line);
                     return Ok(Some(format!("  ↳ #{id} takes this as it works")));
@@ -2603,6 +2668,7 @@ impl App {
                 "  retrying #{id} on a fresh {} session from Ringo's record",
                 agent.name()
             ));
+            self.keep_owner_words(id, &task);
             self.auto_retry = Some(task.clone());
             self.queue.push_front((agent, task.clone(), task));
             return;
@@ -2629,6 +2695,7 @@ impl App {
                 &exhausted,
                 Some(&repo),
             ) {
+                self.keep_owner_words(id, &task);
                 self.limit_offer = Some((agent, next, task));
                 self.say(format!(
                     "  {} hit its limit. Hand this task to @{} ({why})? Send y to hand off, n (or any other message) to drop it.",
@@ -3947,6 +4014,35 @@ impl App {
         self.last = 0;
     }
 
+    /// Job `id`'s text goes to an agent again: with the owner's own words in it, when it holds more than those.
+    fn keep_owner_words(&mut self, id: usize, text: &str) {
+        if let Some(words) = self.owner_said.get(&id).cloned() {
+            self.owner_part
+                .insert(text.to_string(), OwnerPart { words, expanded: true });
+        }
+    }
+
+    /// What the agent is sent for `task`, and the owner's own words in it. Mentions are looked for in those words
+    /// only, and a text that is already expanded (a returned or a routed line) goes as it is.
+    fn expand_line(&mut self, task: &str) -> Result<(String, String), String> {
+        let words = match self.owner_part.get(task) {
+            Some(part) if part.expanded => return Ok((task.to_string(), part.words.clone())),
+            Some(part) => part.words.clone(),
+            None => task.to_string(),
+        };
+        Ok((self.expand_typed(task, &words)?, words))
+    }
+
+    /// `prompt` with what the owner's `words` in it name, and a line saying what the mentions added.
+    fn expand_typed(&mut self, prompt: &str, words: &str) -> Result<String, String> {
+        let names: Vec<&str> = self.agents.iter().map(|a| a.name()).collect();
+        let (expanded, note) = self.s.expand_owner(prompt, words, &names)?;
+        if let Some(note) = note {
+            self.say(note);
+        }
+        Ok(expanded)
+    }
+
     fn turn(&mut self, agent: Agent, task: &str) -> Result<Option<String>, String> {
         self.turn_with_model(agent, None, task)
     }
@@ -3969,8 +4065,14 @@ impl App {
         // patch), only the owner's part of a text Ringo built around it, and nothing for Ringo's own turns (a review's
         // revision; the retry of a turn whose words the ledger already has).
         let ringos_own = self.ringos_own(task);
-        let words = self.owner_part.remove(task).unwrap_or_else(|| task.to_string());
-        let expanded = self.s.expand(task)?;
+        let (expanded, words) = if ringos_own {
+            let words = self.owner_part.get(task).map_or(task, |part| &part.words).to_string();
+            (self.s.expand(task)?, words)
+        } else {
+            self.expand_line(task)?
+        };
+        self.owner_part.remove(task);
+        let said = (expanded != words).then(|| words.clone());
         // whom this turn may ask in the middle of its work: the agents set up here
         self.s.peers = self.agents.clone();
         self.s.owner_words = (!ringos_own).then_some(words);
@@ -3983,6 +4085,9 @@ impl App {
             self.s.peers = peers;
         }
         let id = started?;
+        if let Some(said) = said {
+            self.owner_said.insert(id, said);
+        }
         // Ultra: the plans are read while the turn runs (about a second, no model call), so its review can go to
         // a plan with room, and when none has any the owner hears it now, not after the turn.
         if self.s.tier == Tier::Ultra
@@ -4024,6 +4129,55 @@ impl App {
                 expanded_chars - task_chars
             )
         }))
+    }
+
+    fn alert(&mut self, agent: &str, event: ringo_cli::alerts::Event, turn: Duration) {
+        if !ringo_cli::alerts::should_alert(self.focus, event, turn) {
+            return;
+        }
+        if !self.alert_burst.take(Instant::now()) {
+            return;
+        }
+        let project = self
+            .s
+            .repo
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let text = ringo_cli::alerts::text(agent, event, &project);
+        let _ = ringo_cli::alerts::emit(self.alerts, &text);
+    }
+
+    fn want_files(&mut self) {
+        if self.file_list.is_some() || (!self.files_stale && self.file_names.is_some()) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repo = self.s.repo.clone();
+        let git = self.s.git;
+        std::thread::spawn(move || {
+            let _ = tx.send(ringo_cli::mentions::list_names(&repo, git));
+        });
+        self.file_list = Some(rx);
+        self.files_stale = false;
+    }
+
+    fn drain_files(&mut self) -> bool {
+        let Some(rx) = &self.file_list else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(names) => {
+                self.file_names = Some(names);
+                self.file_list = None;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.file_list = None;
+                false
+            }
+        }
     }
 
     /// What holds this folder now, for Esc and Ctrl-C to stop: the turn running here, or ultra's review of one.
@@ -4072,7 +4226,8 @@ impl App {
                 }
                 self.input = back.chars().collect();
                 self.cursor = self.input.len();
-            } else if one == Some(self.main) && matches!(parse(&typed, &self.agents), Ok(Cmd::Talk(_))) {
+            } else if one == Some(self.main) && matches!(parse_in(&typed, &self.agents, &self.s.repo), Ok(Cmd::Talk(_)))
+            {
                 self.cursor += back.chars().count() + 1; // where it was in the line being typed
                 self.input = format!("{back}\n{typed}").chars().collect();
             } else {
@@ -4166,13 +4321,16 @@ impl App {
                     return;
                 }
                 "n" | "no" => {
+                    self.owner_part.remove(&task);
                     self.echo(line);
                     return self.say("  limit handoff dismissed.");
                 }
-                _ => {}
+                _ => {
+                    self.owner_part.remove(&task);
+                }
             }
         }
-        let cmd = parse(line, &self.agents.clone());
+        let cmd = parse_in(line, &self.agents, &self.s.repo);
         if !self.waits(&cmd) {
             self.echo(line); // a queued line shows when it starts
         }
@@ -4296,6 +4454,7 @@ impl App {
             }
             Cmd::Clear => {
                 self.s.forget();
+                self.s.name.clear(); // it named the conversation that ended
                 self.out.clear();
                 self.fitted.clear();
                 self.saved_rows.clear();
@@ -4403,7 +4562,9 @@ impl App {
                 let wf = crate::workflows::find_checked(&self.s.repo, &self.s.home, &name)?;
                 let prompt = crate::workflows::render_prompt(&wf, &task)?;
                 // the workflow's text is its file's, not the owner's words: only their task is
-                self.owner_part.insert(prompt.clone(), task.trim().to_string());
+                let words = task.trim().to_string();
+                self.owner_part
+                    .insert(prompt.clone(), OwnerPart { words, expanded: false });
                 return self.talk(agent, prompt, line.to_string());
             }
             Cmd::Agent(None) => {
@@ -4540,6 +4701,62 @@ impl App {
                 Some("  auto mode is already on (/mode ask: back to asking first)".into())
             }
             Cmd::Auto => Some(self.set_mode(Mode::Auto)),
+            Cmd::Alerts(None) => Some(format!("  alerts: {} (/alerts off|bell|notify)", self.alerts.name())),
+            Cmd::Alerts(Some(mode)) => {
+                self.alerts = mode;
+                match crate::theme::set_setting("alerts", serde_json::json!(mode.name())) {
+                    Ok(()) => Some(format!("  alerts: {} (saved for next time)", mode.name())),
+                    Err(e) => Some(format!("  alerts: {} (not saved: {e})", mode.name())),
+                }
+            }
+            Cmd::Find(words) => {
+                let root = self.s.dir.parent().and_then(Path::parent).unwrap_or(&self.s.dir);
+                let (found, damaged) = ringo_cli::search_kept(root, &words);
+                if found.is_empty() {
+                    let extra = if damaged > 0 {
+                        format!(
+                            " ({damaged} damaged file{} skipped)",
+                            if damaged == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        String::new()
+                    };
+                    Some(format!("  no conversation matches {words}{extra}"))
+                } else {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let mut lines = vec![format!("  conversations matching {words}, newest first:")];
+                    for hit in found.iter().take(20) {
+                        let title = if hit.name.is_empty() { &hit.about } else { &hit.name };
+                        lines.push(format!(
+                            "  {} · {} ago · {} · {}",
+                            ringo_cli::clean_shown(&hit.folder.display().to_string()),
+                            fmt_ago(now.saturating_sub(hit.saved)),
+                            ringo_cli::clean_shown(title),
+                            ringo_cli::clean_shown(&hit.matched)
+                        ));
+                        if hit.folder != self.s.repo {
+                            lines.push(format!(
+                                "    that conversation is in {}; cd there and run ringo --resume",
+                                hit.folder.display()
+                            ));
+                        }
+                    }
+                    if damaged > 0 {
+                        lines.push(format!(
+                            "  {damaged} damaged file{} skipped",
+                            if damaged == 1 { "" } else { "s" }
+                        ));
+                    }
+                    Some(lines.join("\n"))
+                }
+            }
+            Cmd::Name(text) => {
+                self.s.name = ringo_cli::clean_shown(&text);
+                self.keep();
+                Some(format!("  this conversation is named {}", self.s.name))
+            }
             Cmd::Theme(None) => Some(format!(
                 "  theme: {} (also: {})",
                 self.theme.name,
@@ -4987,21 +5204,22 @@ impl App {
                 None
             }
             Cmd::Design(text) => {
-                let brief = self.s.expand(&text)?;
+                let brief = self.expand_typed(&text, &text)?;
                 self.s.design(&brief)?;
                 None
             }
             Cmd::Ask(question) => {
-                let expanded = self.s.expand(&question)?;
+                let expanded = self.expand_typed(&question, &question)?;
                 self.s.ask(&expanded)?;
                 // a question the ask call routes to an agent (`start_routed`) carries the owner's words as typed
                 if expanded != question {
-                    self.owner_part.insert(expanded, question);
+                    let words = question;
+                    self.owner_part.insert(expanded, OwnerPart { words, expanded: true });
                 }
                 None
             }
             Cmd::Research(topic) => {
-                let topic = self.s.expand(&topic)?;
+                let topic = self.expand_typed(&topic, &topic)?;
                 self.s.research(&topic)?;
                 None
             }
@@ -5027,27 +5245,36 @@ impl App {
                             .into(),
                     );
                 }
-                let expanded = self.s.expand(&prompt)?;
+                let names: Vec<&str> = self.agents.iter().map(|a| a.name()).collect();
+                let (expanded, mention_note) = self.s.expand_owner(&prompt, &prompt, &names)?;
                 let mut notes = Vec::new();
+                if let Some(note) = mention_note {
+                    notes.push(note);
+                }
                 let (expanded_chars, prompt_chars) = (expanded.chars().count(), prompt.chars().count());
-                if expanded_chars != prompt_chars {
+                if prompt.contains("{#") && expanded_chars != prompt_chars {
                     notes.push(format!(
                         "  the handoff adds {} characters to the task:",
                         expanded_chars - prompt_chars
                     ));
                     notes.push(expanded.clone());
                 }
+                let mut launched_any = false;
                 for (agent, _) in agents {
-                    if let Err(e) = self.s.launch_agent(agent, true, &expanded) {
-                        notes.push(format!("  {}: {e}", agent.name()));
+                    match self.s.launch_agent(agent, true, &expanded) {
+                        Ok(_) => launched_any = true,
+                        Err(e) => notes.push(format!("  {}: {e}", agent.name())),
                     }
+                }
+                if launched_any {
+                    self.keep();
                 }
                 if notes.is_empty() { None } else { Some(notes.join("\n")) }
             }
         })
     }
 
-    fn menu_entries(&self) -> Vec<(String, String, String)> {
+    fn menu_entries(&mut self) -> Vec<(String, String, String)> {
         if self.menu_off {
             return Vec::new();
         }
@@ -5059,7 +5286,14 @@ impl App {
             return self.model_menu(args);
         }
         let agents: Vec<(&str, bool)> = self.agents.iter().map(|a| (a.name(), a.spec().read)).collect();
-        menu(&before, &agents)
+        let mut rows = menu(&before, &agents);
+        let word = before.rsplit([' ', '\n']).next().unwrap_or("");
+        if word.starts_with('@') {
+            self.want_files();
+            let names = self.file_names.clone().unwrap_or_default();
+            rows.extend(ringo_cli::mentions::menu_rows(word, &names));
+        }
+        rows
     }
 
     /// Ctrl-W, Alt-Backspace: the word before the cursor goes, with the spaces after it.
@@ -5467,6 +5701,10 @@ impl App {
                 .collect();
             let word: String = word.chars().rev().collect();
             let whole = entries.iter().any(|(to, ..)| *to == word);
+            // a file's or folder's whole name is typed: Enter sends the line, unless another row was chosen
+            let named = pick == 0
+                && Agent::from_name(word.trim_start_matches('@')).is_none()
+                && ringo_cli::mentions::starts_with_one(&word, &self.s.repo);
             let pasted = burst || event::poll(Duration::ZERO).unwrap_or(false);
             let choosing = entries.len() > 1 && !whole; // else Up and Down still reach earlier lines
             match k.code {
@@ -5484,7 +5722,7 @@ impl App {
                     return;
                 }
                 KeyCode::Tab if !shift => return self.complete(&entries[pick].0),
-                KeyCode::Enter if !(ctrl || alt || shift || pasted || whole) => {
+                KeyCode::Enter if !(ctrl || alt || shift || pasted || whole || named) => {
                     let to = entries[pick].0.clone();
                     self.complete(&to);
                     // a model picked from /model's list is the whole command: it goes as it is picked
@@ -6990,6 +7228,54 @@ fn pick(session: &Session) -> Option<PathBuf> {
     }
 }
 
+/// `ringo --resume WORDS`: search every project's conversations, newest first.
+fn pick_search(session: &Session, words: &str) -> Option<PathBuf> {
+    let root = session.dir.parent().and_then(Path::parent).unwrap_or(&session.dir);
+    let (found, damaged) = ringo_cli::search_kept(root, words);
+    if found.is_empty() {
+        eprintln!("ringo: no conversation matches {words}");
+        if damaged > 0 {
+            eprintln!("ringo: {damaged} damaged file(s) skipped");
+        }
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    println!("Conversations matching {words}, newest first:");
+    for (n, hit) in found.iter().enumerate() {
+        let title = if hit.name.is_empty() { &hit.about } else { &hit.name };
+        println!(
+            "  {}. {} · {} ago · {} · {}",
+            n + 1,
+            ringo_cli::clean_shown(&hit.folder.display().to_string()),
+            fmt_ago(now.saturating_sub(hit.saved)),
+            ringo_cli::clean_shown(title),
+            ringo_cli::clean_shown(&hit.matched)
+        );
+    }
+    if damaged > 0 {
+        println!("  {damaged} damaged file(s) skipped");
+    }
+    print!("Go on with which (Enter for 1, q to cancel)? ");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).ok()?;
+    let chosen = match line.trim() {
+        "" => found.first(),
+        "q" => return None,
+        n => n.parse::<usize>().ok().and_then(|n| found.get(n.checked_sub(1)?)),
+    }?;
+    if chosen.folder != session.repo {
+        println!(
+            "That conversation is in {}. cd there and run ringo --resume.",
+            chosen.folder.display()
+        );
+        return None;
+    }
+    Some(chosen.path.clone())
+}
+
 /// A time ago, roughly: 40 s, 12 min, 3 h, 2 d.
 fn fmt_ago(secs: u64) -> String {
     match secs {
@@ -7009,6 +7295,7 @@ pub enum Start {
     New,
     Restarted(PathBuf),
     Pick,
+    Search(String),
 }
 
 /// The shell.
@@ -7052,6 +7339,13 @@ pub fn run(start: Start) -> ExitCode {
                 return ExitCode::from(1);
             }
         },
+        Start::Search(words) => match pick_search(&session, &words) {
+            Some(path) => Some((path, true)),
+            None => {
+                let _ = std::fs::remove_dir(&session.dir);
+                return ExitCode::from(1);
+            }
+        },
     };
     let name = session
         .repo
@@ -7067,6 +7361,7 @@ pub fn run(start: Start) -> ExitCode {
     if let Some(mode) = saved.get("mode").and_then(|v| v.as_str().and_then(Mode::from_name)) {
         app.s.mode = mode;
     }
+    app.alerts = ringo_cli::alerts::Mode::from_setting(saved.get("alerts").and_then(|v| v.as_str()));
     // The compaction rule chosen with /compaction, unless RINGO_CONTEXT names one for this shell.
     if std::env::var("RINGO_CONTEXT").ok().is_none_or(|v| v.trim().is_empty())
         && let Some(choice) = saved["compaction"]
@@ -7215,7 +7510,11 @@ pub fn run(start: Start) -> ExitCode {
         // while streaming, 25 ms while jobs or background workers are in flight, and deadline-driven up to
         // IDLE_POLL_MAX when idle (terminal input still wakes `event::poll` immediately).
         let now = Instant::now();
-        let active_work = app.s.running() > 0 || app.s.has_active_transfers() || app.bg.has_in_flight() || updating;
+        let active_work = app.s.running() > 0
+            || app.s.has_active_transfers()
+            || app.bg.has_in_flight()
+            || updating
+            || app.file_list.is_some();
         let mood_deadline = app.ended_at.map(|(_, at)| at + MOOD).filter(|&deadline| deadline > now);
         let wait = next_poll_wait(
             now,
@@ -7243,6 +7542,12 @@ pub fn run(start: Start) -> ExitCode {
                     }
                     Ok(Term::Mouse(m)) => dirty |= app.mouse(m),
                     Ok(Term::Resize(..)) => dirty = true,
+                    Ok(Term::FocusGained) => {
+                        app.focus = ringo_cli::alerts::Focus::Focused;
+                    }
+                    Ok(Term::FocusLost) => {
+                        app.focus = ringo_cli::alerts::Focus::Away;
+                    }
                     _ => {}
                 }
                 // ENDED: told to end from outside, the shell takes no more keys
@@ -7284,6 +7589,8 @@ pub fn run(start: Start) -> ExitCode {
         // stopped goes back in the input, as the waiting lines do.
         for (id, agent, text) in std::mem::take(&mut app.s.returned).into_iter().rev() {
             if app.s.stopped(id) {
+                // as the owner typed it: what it mentions is looked up again when it is sent
+                let text = app.owner_part.remove(&text).map_or(text, |part| part.words);
                 let rest: String = app.input.iter().collect();
                 app.input = if rest.is_empty() {
                     text
@@ -7307,8 +7614,21 @@ pub fn run(start: Start) -> ExitCode {
         }
         dirty |= app.dispatch();
         dirty |= app.drain_bg_events();
+        dirty |= app.drain_files();
         let asking = app.s.pending().map(|(_, p)| p.id.clone());
         if asking != app.asked.as_ref().map(|(id, _)| id.clone()) {
+            if asking.is_some()
+                && let Some((id, _)) = app.s.pending()
+                && app.s.jobs[id - 1].helper.is_none()
+                && app.s.jobs[id - 1].asked_by.is_none()
+            {
+                let agent = match app.s.jobs[id - 1].kind {
+                    Kind::Agent { agent, .. } => agent.name(),
+                    _ => "ringo",
+                };
+                let turn = app.s.jobs[id - 1].started.elapsed();
+                app.alert(agent, ringo_cli::alerts::Event::NeedsYou, turn);
+            }
             app.asked = asking.map(|id| (id, Instant::now()));
             app.choice = 0;
             dirty = true;
@@ -8796,6 +9116,73 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         assert_eq!(active, ["Never push on Fridays"]);
         assert!(ledger.superseded_constraints().is_empty());
         a.s.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workflow_keeps_its_own_text_and_only_the_owners_task_mentions_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut a = app(&["claude"]);
+        let claude = Agent::from_name("claude").unwrap();
+        let fake = std::env::temp_dir().join(format!("ringo-tui-workflow-{}", std::process::id()));
+        std::fs::write(&fake, "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        a.s.programs.insert(claude, fake.clone());
+        let repo = std::env::temp_dir().join(format!("ringo-tui-workflow-repo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(repo.join(".claude/commands")).unwrap();
+        std::fs::write(
+            repo.join(".claude/commands/tidy.md"),
+            "Sort the imports. Read @notes.md first.\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("lib.rs"), "one\ntwo\n").unwrap();
+        std::fs::write(repo.join("notes.md"), "n\n").unwrap();
+        a.s.repo = repo.clone();
+        a.send("/use tidy only @lib.rs, please");
+        let sent = a.s.jobs[0].title_full.clone();
+        assert!(sent.contains("Sort the imports."), "{sent}");
+        assert!(sent.contains("only @lib.rs, please"), "{sent}");
+        assert_eq!(sent.matches("The owner means").count(), 1, "{sent}");
+        assert!(sent.contains("The owner means lib.rs (2 lines)."), "{sent}");
+        assert!(a.owner_part.is_empty());
+        // sent again, as a returned line or a limit handoff is, it does not grow
+        let words = "only @lib.rs, please".to_string();
+        a.owner_part.insert(
+            sent.clone(),
+            OwnerPart {
+                words: words.clone(),
+                expanded: true,
+            },
+        );
+        assert_eq!(a.expand_line(&sent), Ok((sent.clone(), words)));
+        a.owner_part.clear();
+        // the job keeps the owner's words apart, for a retry or a limit handoff
+        assert_eq!(a.owner_said[&1], "only @lib.rs, please");
+        a.keep_owner_words(1, &sent);
+        assert_eq!(a.owner_part[&sent].words, "only @lib.rs, please");
+        // a file or a folder may follow the agent, a mistyped second agent may not
+        let all = [claude];
+        assert!(matches!(
+            parse_in("@claude @lib.rs explain", &all, &repo),
+            Ok(Cmd::Agents(..))
+        ));
+        assert!(matches!(parse_in("@lib.rs, explain", &all, &repo), Ok(Cmd::Talk(_))));
+        for line in [
+            "@auto! fix it",
+            "@claude @auto fix it",
+            "@claude @codx fix it",
+            "@nobody hi",
+        ] {
+            let err = parse_in(line, &all, &repo).unwrap_err();
+            assert!(err.contains("no agent"), "{line}: {err}");
+        }
+        a.s.name = "auth bug".into();
+        a.run(Cmd::Clear, "/clear").unwrap();
+        assert!(a.s.name.is_empty());
+        a.s.shutdown();
+        std::fs::remove_dir_all(repo).unwrap();
+        std::fs::remove_file(fake).unwrap();
     }
 
     #[cfg(unix)]
