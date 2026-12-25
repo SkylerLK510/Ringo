@@ -393,6 +393,21 @@ Every turn and pipeline is a numbered job.
 | `/copy` | copy the last answer |
 | `/export [PATH]` | export this conversation, token usage, and changed files to a Markdown file |
 
+## Secrets and schedules
+
+- With `RINGO_NATIVE_TOOLS` enabled in an interactive shell turn, an agent can ask to run one command with a secret via
+  `run --secret NAME: COMMAND`. Ringo shows the name, whole command, reason, and whether network is enabled, and opens a
+  hidden input box (supporting raw values of at least 6 characters, `op://vault/item/field`, or `keychain:SERVICE/ACCOUNT`).
+  Ringo runs the command itself, keeps the value in memory only (never in the agent, logs, arguments, or disk), redacts
+  raw/base64/URL-encoded occurrences from output, and refuses provider logins (`claude auth`, `codex login`).
+- `/schedule` lists and manages timed tasks for this folder: `/schedule in 30m [@agent] TEXT`,
+  `/schedule at 09:00 [@agent] TEXT`, `/schedule every 1h [@agent] [--runs N] [--days N] TEXT`,
+  `/schedule every weekday 09:00 [@agent] [--runs N] [--days N] TEXT`, `/schedule drop N`,
+  `/schedule closed on|off`, and `/schedule check`. Repeating schedules default to 10 runs or 7 days, never run in
+  `full` mode, skip when busy or at plan limits, and stop after 3 failures in a row. When closed-Ringo mode is enabled
+  (after confirming the exact timer file), the system timer runs due jobs in a detached copy and leaves `/diff` and
+  `/apply` for the next shell.
+
 ## Keys
 
 | Key | What it does |

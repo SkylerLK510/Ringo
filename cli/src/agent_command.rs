@@ -974,6 +974,47 @@ impl Session {
             }
         };
         cmd.current_dir(cwd);
+        if self.scheduled_closed {
+            // Preserve explicit per-turn overrides already set on `cmd` (e.g. compaction/CLAUDE_MD flags) before clearing host env.
+            let preserved: Vec<(OsString, Option<OsString>)> = cmd
+                .get_envs()
+                .map(|(k, v)| (k.to_os_string(), v.map(OsString::from)))
+                .collect();
+            let dummy = schedules::Schedule {
+                id: 0,
+                repo: cwd.to_path_buf(),
+                agent: String::new(),
+                text: String::new(),
+                cadence: schedules::Cadence::Once,
+                mode: schedules::ScheduleMode::Read,
+                status: schedules::ScheduleStatus::Active,
+                created_at: 0,
+                due_at: 0,
+                max_runs: 1,
+                ends_at: None,
+                runs_started: 0,
+                runs_finished: 0,
+                skipped: 0,
+                consecutive_failures: 0,
+                tokens_used: None,
+                tokens_partial: false,
+                last_fired_at: None,
+                last_note: None,
+                running_pid: None,
+                last_late: false,
+                saved_path: self.scheduled_path.clone(),
+                agent_paths: Default::default(),
+                closed_timeout_secs: schedules::DEFAULT_CLOSED_TIMEOUT_SECS,
+            };
+            schedules::apply_bare_env(&mut cmd, &dummy);
+            for (k, v) in preserved {
+                if let Some(val) = v {
+                    cmd.env(k, val);
+                } else {
+                    cmd.env_remove(k);
+                }
+            }
+        }
         agent_env(&mut cmd);
         Ok(PreparedCommand {
             cmd,
@@ -994,7 +1035,7 @@ impl Session {
     /// working `bwrap`), Claude's wait for the owner and Codex's run in Codex's own (`--wrap`), as its shell would; on
     /// Windows they wait as well ([`waits`]). The turn is refused where the tool cannot be given, rather than run on
     /// other tools unnoticed.
-    fn native_tools_args(&self, request: &CommandRequest) -> Result<Option<Vec<String>>, String> {
+    fn native_tools_args(&mut self, request: &CommandRequest) -> Result<Option<Vec<String>>, String> {
         if !(self.native_tools || self.native_choice)
             || request.prompt.trim() == "/compact"
             || request.own_tools.is_some()
@@ -1157,6 +1198,17 @@ impl Session {
             }
             if judged {
                 args.push("--asked".into());
+                #[cfg(unix)]
+                if !self.scheduled_closed
+                    && !self.jobs[request.id - 1].scheduled
+                    && self.jobs[request.id - 1].helper.is_none()
+                    && self.jobs[request.id - 1].asked_by.is_none()
+                    && let Ok(broker) = secrets::SecretBroker::start(&state)
+                {
+                    let sock = broker.socket().to_path_buf();
+                    args.extend(["--secret-socket".into(), text(&sock)]);
+                    self.jobs[request.id - 1].secret_broker = Some(broker);
+                }
             } else if adapter == Adapter::Claude && self.mode != Mode::Read {
                 for rule in self.allowed.iter().filter(|r| r.starts_with("Bash(")) {
                     args.extend(["--allow".into(), rule.clone()]);

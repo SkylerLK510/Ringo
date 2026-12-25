@@ -21,7 +21,7 @@ pub mod kept;
 mod keys;
 pub mod local;
 pub mod mcp;
-mod os;
+pub(crate) mod os;
 mod pdf;
 mod run;
 mod screen;
@@ -100,6 +100,8 @@ pub struct Config {
     pub budget: usize,
     /// Text kept elsewhere under a name the workspace does not have: `ev:…` handles and the session's record.
     pub kept: Option<Arc<Kept>>,
+    /// Private socket served by `Session`'s `SecretBroker` for `run --secret NAME: COMMAND` (never holds a secret value).
+    pub secret_socket: Option<PathBuf>,
     /// Paths no step may read, list or change.
     pub hidden: Option<Arc<tree::Hidden>>,
 }
@@ -111,6 +113,7 @@ impl Config {
             run: self.run,
             keep: self.run && self.keeper.is_some(),
             leave: self.sandbox && self.asked,
+            secret: self.run && self.asked && self.secret_socket.is_some(),
             helpers: if self.keeper.is_some() { &self.helpers } else { &[] },
             note: &self.note,
         }
@@ -139,6 +142,7 @@ impl Config {
             helpers: Vec::new(),
             budget: DEFAULT_BUDGET,
             kept: None,
+            secret_socket: None,
             hidden: None,
         }
     }
@@ -373,10 +377,22 @@ impl Workbench {
                     broken |= undone.is_err();
                     undone
                 }
-                Step::Run(_) | Step::Start(_) | Step::Free { .. } | Step::Term { .. } | Step::Agent(_) if broken => {
+                Step::Run(_)
+                | Step::Secret(_)
+                | Step::Start(_)
+                | Step::Free { .. }
+                | Step::Term { .. }
+                | Step::Agent(_)
+                    if broken =>
+                {
                     Err("not run, because a step above did not go through".into())
                 }
                 Step::Type { .. } if broken => Err("not typed, because a step above did not go through".into()),
+                Step::Secret(ask) => {
+                    let (text, ok) = self.run_secret(script, ask, steps.len(), &mut reply.events);
+                    reply.failed |= !ok;
+                    text
+                }
                 Step::Run(command) | Step::Start(command) | Step::Free { command, .. } | Step::Term { command, .. } => {
                     let how = run::How {
                         start: matches!(steps[i], Step::Start(_) | Step::Free { start: true, .. }),
@@ -478,6 +494,7 @@ impl Workbench {
             Step::Agent(_) => run::REPORT,
             Step::Diff
             | Step::Run(_)
+            | Step::Secret(_)
             | Step::Start(_)
             | Step::Free { .. }
             | Step::Term { .. }

@@ -100,6 +100,7 @@ fn parse(args: &[OsString]) -> Result<Option<Options>, String> {
                     std::fs::read_to_string(&file).ok()
                 }));
             }
+            "--secret-socket" => o.cfg.secret_socket = Some(PathBuf::from(value()?)),
             "--note" => o.cfg.note = value()?.to_string_lossy().into_owned(),
             "--uses" => {
                 let agent = value()?.to_string_lossy().into_owned();
@@ -171,6 +172,7 @@ pub fn run(args: &[OsString]) -> i32 {
                 run: true,
                 keep: true,
                 leave: super::cage::available(),
+                secret: false,
                 helpers: &[],
                 note: "",
             };

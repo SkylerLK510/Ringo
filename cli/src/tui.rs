@@ -1310,7 +1310,7 @@ struct App {
     theme: Theme,
     started: Instant,
     /// The permission request on screen and when it appeared (answer keys wait ANSWER_GRACE after that).
-    asked: Option<(String, Instant)>,
+    asked: Option<((usize, String), Instant)>,
     /// Agent updates found when the shell opened (None until that check reports), and `/update` asked for.
     pending: Option<Vec<crate::updates::Update>>,
     update: bool,
@@ -1352,6 +1352,19 @@ struct App {
     /// Ultra: the plan read a turn here started (the turn, the read), then its answer (see `reviewer`).
     reviewer: Option<(usize, Pick)>,
     /// Keypress-gated limit-hit handoff offer: (limited_agent, next_agent, task). Never auto-starts.
+    /// A pending yes/no offer to install the OS timer for closed-Ringo schedules: (is_check, due_unix).
+    schedule_consent_pending: Option<(bool, Option<i64>)>,
+    /// Secret value being typed into the hidden prompt box (zeroized on submit/cancel/change/restart).
+    secret_input: Vec<char>,
+    secret_err: Option<String>,
+    /// Open-shell flock held until `App` drops so `ringo schedule run` lets this shell go first for this folder.
+    _shell_lock: Option<std::fs::File>,
+    /// Cached earliest due unix time for active schedules in this folder (avoids polling disk while idle).
+    schedule_next_due_unix: Option<i64>,
+    /// Due scheduled turns waiting for a free slot (owner-typed lines in `self.queue` always go first).
+    schedule_queue: VecDeque<(Agent, u64, String, Mode)>,
+    /// Active job ID -> schedule ID so completion updates run counts, failures, and token totals.
+    active_schedule_jobs: std::collections::HashMap<usize, u64>,
     limit_offer: Option<(Agent, Agent, String)>,
 }
 
@@ -1616,6 +1629,15 @@ fn paint_row(buf: &mut ratatui::buffer::Buffer, row: Rect, line: &Line<'_>) {
 
 impl App {
     fn new(s: Session, agents: Vec<Agent>, label: String, theme: Theme, history: Vec<String>) -> App {
+        let state_root = ringo_cli::state_root();
+        let shell_lock = ringo_cli::schedules::acquire_shell_lock(&state_root, &s.repo);
+        let schedule_next_due_unix = ringo_cli::schedules::load_store(&state_root).ok().and_then(|st| {
+            st.schedules
+                .iter()
+                .filter(|sc| sc.repo_matches(&s.repo) && sc.status == ringo_cli::schedules::ScheduleStatus::Active)
+                .map(|sc| sc.due_at)
+                .min()
+        });
         App {
             capability_probes: Default::default(),
             s,
@@ -1691,6 +1713,13 @@ impl App {
             auto_retry_fresh: true,
             task_turns: Default::default(),
             reviewer: None,
+            schedule_consent_pending: None,
+            secret_input: Vec::new(),
+            secret_err: None,
+            _shell_lock: shell_lock,
+            schedule_next_due_unix,
+            schedule_queue: VecDeque::new(),
+            active_schedule_jobs: std::collections::HashMap::new(),
             limit_offer: None,
         }
     }
@@ -1719,6 +1748,298 @@ impl App {
                       have to search for it.",
             );
         }
+        self.report_closed_schedules();
+    }
+
+    fn clear_secret_input(&mut self) {
+        for c in &mut self.secret_input {
+            // SAFETY: exclusive mutable reference owned by `self`.
+            unsafe { std::ptr::write_volatile(c, '\0') };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        self.secret_input.clear();
+        self.secret_err = None;
+    }
+
+    fn refresh_schedule_deadline(&mut self) {
+        let state = ringo_cli::state_root();
+        let repo = &self.s.repo;
+        self.schedule_next_due_unix = ringo_cli::schedules::load_store(&state).ok().and_then(|st| {
+            st.schedules
+                .iter()
+                .filter(|sc| sc.repo_matches(repo) && sc.status == ringo_cli::schedules::ScheduleStatus::Active)
+                .map(|sc| sc.due_at)
+                .min()
+        });
+    }
+
+    fn next_schedule_deadline(&self) -> Option<Instant> {
+        let due = self.schedule_next_due_unix?;
+        let now_wall = ringo_cli::schedules::now_unix();
+        let wait_secs = due.saturating_sub(now_wall).max(0) as u64;
+        Some(Instant::now() + Duration::from_secs(wait_secs))
+    }
+
+    fn report_closed_schedules(&mut self) {
+        let state = ringo_cli::state_root();
+        let repo = self.s.repo.clone();
+        let unseen = ringo_cli::schedules::with_store_mut(&state, |store| {
+            let mut items = Vec::new();
+            for run in &mut store.closed_runs {
+                if !run.seen && run.repo == repo {
+                    run.seen = true;
+                    items.push(run.clone());
+                }
+            }
+            Ok(items)
+        })
+        .unwrap_or_default();
+        for run in unseen {
+            let mut msg = format!(
+                "  scheduled run #{} ({}) while Ringo was closed: {}",
+                run.schedule_id, run.agent, run.status
+            );
+            if let Some(asked) = &run.needed_you {
+                msg.push_str(&format!(" — needed you: {asked}"));
+            }
+            if let (Some(wt), Some(base), Some(job_dir)) = (&run.worktree, &run.base, &run.job_dir)
+                && wt.is_dir()
+                && let Some(agent) = Agent::from_name(&run.agent)
+                && let Ok(jid) = self.s.register_closed_copy(
+                    agent,
+                    &format!("schedule #{} (closed)", run.schedule_id),
+                    wt.clone(),
+                    base.clone(),
+                    job_dir.clone(),
+                )
+            {
+                msg.push_str(&format!(" · copy ready: /diff {jid}, /apply {jid}"));
+            }
+            self.say(msg);
+        }
+    }
+
+    fn poll_schedules(&mut self) -> bool {
+        let state = ringo_cli::state_root();
+        let repo = self.s.repo.clone();
+        let exhausted: Vec<String> = self
+            .exhausted_agents()
+            .into_iter()
+            .map(|a| a.name().to_string())
+            .collect();
+        let now = ringo_cli::schedules::now_unix();
+        let Ok(outcomes) = ringo_cli::schedules::claim_next_due(
+            &state,
+            ringo_cli::schedules::ClaimRequest {
+                repo_filter: Some(&repo),
+                tz: &ringo_cli::schedules::SystemTz,
+                now,
+                pid: std::process::id(),
+            },
+            |name| exhausted.iter().any(|e| e == name),
+            |_| false,
+            ringo_cli::schedules::pid_alive,
+        ) else {
+            self.refresh_schedule_deadline();
+            return false;
+        };
+        let mut changed = false;
+        for outcome in outcomes {
+            changed = true;
+            match outcome {
+                ringo_cli::schedules::ClaimOutcome::Run { schedule, late } => {
+                    let Some(agent) = Agent::from_name(&schedule.agent) else {
+                        let _ = ringo_cli::schedules::finish_run(
+                            &state,
+                            schedule.id,
+                            false,
+                            None,
+                            Some(format!("unknown agent `{}`", schedule.agent)),
+                            now,
+                        );
+                        continue;
+                    };
+                    let mode = schedule.mode.effective_with(self.s.mode);
+                    if late {
+                        self.say(format!("  schedule #{} running late: {}", schedule.id, schedule.text));
+                    } else {
+                        self.say(format!("  schedule #{} due: {}", schedule.id, schedule.text));
+                    }
+                    self.schedule_queue.push_back((agent, schedule.id, schedule.text, mode));
+                }
+                ringo_cli::schedules::ClaimOutcome::Interrupted(id) => {
+                    self.say(format!(
+                        "  schedule #{id} was interrupted by an earlier crash and will not run again"
+                    ));
+                }
+                ringo_cli::schedules::ClaimOutcome::Missed(id) => {
+                    self.say(format!("  schedule #{id} was missed (more than 12 hours late)"));
+                }
+                ringo_cli::schedules::ClaimOutcome::SkippedOverlap(id) => {
+                    self.say(format!("  schedule #{id} skipped: previous run still going"));
+                }
+                ringo_cli::schedules::ClaimOutcome::FolderMissing(id) => {
+                    self.say(format!("  schedule #{id} stopped: folder no longer exists"));
+                }
+            }
+        }
+        self.refresh_schedule_deadline();
+        changed
+    }
+
+    fn handle_schedule_cmd(&mut self, args: &str) -> Result<String, String> {
+        use ringo_cli::schedules::{self, ScheduleMode, ScheduleSpec, ScheduleStatus, TimerBackend};
+        schedules::refuse_if_nested()?;
+        let state = ringo_cli::state_root();
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ringo"));
+        let now = schedules::now_unix();
+        let spec = schedules::parse_schedule_args(args, &schedules::SystemTz, now)?;
+        let out = match spec {
+            ScheduleSpec::List => {
+                let store = schedules::load_store(&state)?;
+                schedules::format_list(&store, &self.s.repo, &schedules::SystemTz)
+            }
+            ScheduleSpec::Drop(id) => {
+                let dropped = schedules::drop_schedule(&state, Some(&self.s.repo), id)?;
+                let _ = schedules::rearm_timer_if_enabled(&state, &home, &exe);
+                format!("  dropped schedule #{} ({}).", dropped.id, dropped.cadence.describe())
+            }
+            ScheduleSpec::Closed(false) => {
+                let _ = schedules::remove_os_timer(TimerBackend::current(), &home);
+                schedules::with_store_mut(&state, |store| {
+                    store.closed_timer_enabled = false;
+                    store.closed_timer_consent = false;
+                    Ok(())
+                })?;
+                "  closed-Ringo timer removed. Ringo must be open for schedules to run.".into()
+            }
+            ScheduleSpec::Closed(true) => {
+                let backend = TimerBackend::current();
+                let store = schedules::load_store(&state)?;
+                let due = schedules::earliest_global_due(&store);
+                if store.closed_timer_consent {
+                    schedules::with_store_mut(&state, |st| {
+                        st.closed_timer_enabled = true;
+                        Ok(())
+                    })?;
+                    schedules::sync_os_timer(backend, &home, &exe, due, &schedules::SystemTz, false)?;
+                    format!("  closed-Ringo timer enabled.\n  {}", backend.disclosure())
+                } else {
+                    let preview_due = due.unwrap_or(now + 3600);
+                    let files =
+                        schedules::render_timer_files(backend, &home, &exe, preview_due, &schedules::SystemTz, false);
+                    if files.is_empty() {
+                        return Err(backend.disclosure().into());
+                    }
+                    let mut msg = format!(
+                        "  enable closed-Ringo timer (this user only, never root, no secrets)?\n  {}\n",
+                        backend.disclosure()
+                    );
+                    for (path, content) in files {
+                        msg.push_str(&format!("\n  file: {}\n{}\n", path.display(), content.trim_end()));
+                    }
+                    msg.push_str("\n  type y to agree and write this timer, or n to cancel.");
+                    self.schedule_consent_pending = Some((false, due));
+                    msg
+                }
+            }
+            ScheduleSpec::Check => {
+                let backend = TimerBackend::current();
+                let due = now + 60;
+                let store = schedules::load_store(&state)?;
+                if store.check_timer_consent {
+                    schedules::sync_os_timer(backend, &home, &exe, Some(due), &schedules::SystemTz, true)?;
+                    format!(
+                        "  scheduled a zero-model-call check timer for 1 minute from now.\n  result will be saved to {}",
+                        schedules::check_path(&state).display()
+                    )
+                } else {
+                    let files = schedules::render_timer_files(backend, &home, &exe, due, &schedules::SystemTz, true);
+                    if files.is_empty() {
+                        return Err(backend.disclosure().into());
+                    }
+                    let mut msg = format!(
+                        "  schedule a one-shot check timer 1 minute from now (zero model calls)?\n  {}\n",
+                        backend.disclosure()
+                    );
+                    for (path, content) in files {
+                        msg.push_str(&format!("\n  file: {}\n{}\n", path.display(), content.trim_end()));
+                    }
+                    msg.push_str("\n  type y to agree and run the check timer, or n to cancel.");
+                    self.schedule_consent_pending = Some((true, Some(due)));
+                    msg
+                }
+            }
+            ScheduleSpec::Create {
+                cadence,
+                due_at,
+                agent,
+                text,
+                max_runs,
+                ends_at,
+            } => {
+                let chosen = match agent {
+                    Some(name) => Agent::from_name(&name).ok_or_else(|| format!("unknown agent `{name}`"))?,
+                    None => self.main,
+                };
+                let mode = ScheduleMode::from_session(self.s.mode);
+                let created = schedules::add_schedule(
+                    &state,
+                    schedules::Schedule {
+                        id: 0,
+                        repo: self.s.repo.clone(),
+                        agent: chosen.name().to_string(),
+                        text,
+                        cadence,
+                        mode,
+                        status: ScheduleStatus::Active,
+                        created_at: now,
+                        due_at,
+                        max_runs,
+                        ends_at,
+                        runs_started: 0,
+                        runs_finished: 0,
+                        skipped: 0,
+                        consecutive_failures: 0,
+                        tokens_used: None,
+                        tokens_partial: false,
+                        last_fired_at: None,
+                        last_note: None,
+                        running_pid: None,
+                        last_late: false,
+                        saved_path: None,
+                        agent_paths: schedules::snapshot_agent_paths(),
+                        closed_timeout_secs: schedules::DEFAULT_CLOSED_TIMEOUT_SECS,
+                    },
+                )?;
+                let store = schedules::load_store(&state)?;
+                let _ = schedules::rearm_timer_if_enabled(&state, &home, &exe);
+                let closed_note = if store.closed_timer_enabled {
+                    "closed-Ringo timer updated"
+                } else {
+                    "Ringo must be open (/schedule closed on enables the system timer)"
+                };
+                let mode_note = if self.s.mode == Mode::Full {
+                    " (clamped from full to ask — schedules never run in full mode)"
+                } else {
+                    ""
+                };
+                format!(
+                    "  schedule #{} set: {} · @{} · {} mode{mode_note} · next {} · limit {max_runs} run(s) · {closed_note}",
+                    created.id,
+                    created.cadence.describe(),
+                    created.agent,
+                    created.mode.name(),
+                    schedules::fmt_local(&schedules::SystemTz, created.due_at),
+                )
+            }
+        };
+        self.refresh_schedule_deadline();
+        Ok(out)
     }
 
     /// The lines /usrman starts with: where Ringo is, who works here, and how to begin.
@@ -2436,6 +2757,33 @@ impl App {
             self.s.busy_for(agent).is_none() && !self.queue.iter().take(i).any(|(a, ..)| *a == agent)
         });
         let Some((agent, task, line)) = free.and_then(|i| self.queue.remove(i)) else {
+            // Owner-typed lines always go before scheduled turns.
+            if let Some(idx) = (0..self.schedule_queue.len()).find(|&i| {
+                let agent = self.schedule_queue[i].0;
+                self.s.busy_for(agent).is_none() && !self.queue.iter().any(|(a, ..)| *a == agent)
+            }) {
+                let (agent, sched_id, text, mode) = self.schedule_queue.remove(idx).expect("checked index");
+                let edit = mode != Mode::Read && !agent.spec().read;
+                self.echo(&format!("[schedule #{sched_id}] {text}"));
+                match self.s.launch_scheduled_agent(agent, edit, &text, mode) {
+                    Ok(jid) => {
+                        self.active_schedule_jobs.insert(jid, sched_id);
+                    }
+                    Err(e) => {
+                        let _ = ringo_cli::schedules::finish_run(
+                            &ringo_cli::state_root(),
+                            sched_id,
+                            false,
+                            None,
+                            Some(e.clone()),
+                            ringo_cli::schedules::now_unix(),
+                        );
+                        self.refresh_schedule_deadline();
+                        self.say(format!("  schedule #{sched_id} failed: {e}"));
+                    }
+                }
+                return true;
+            }
             if self.talking.is_none()
                 && self.bg.verify_running().is_none()
                 && let Some(note) = self.s.dispatch_transfer(&self.agents)
@@ -2483,6 +2831,27 @@ impl App {
     /// the task, one Codex call); a review that finds defects gives the same agent one turn to fix them. Nothing
     /// follows that revision, so a turn costs at most one review and one more turn.
     fn after_end(&mut self, id: usize) {
+        if let Some(sched_id) = self.active_schedule_jobs.remove(&id) {
+            let job = &self.s.jobs[id - 1];
+            let ok = job.status == Status::Done;
+            let total = job.tokens.total();
+            let tokens = (total > 0).then_some(total);
+            let _ = ringo_cli::schedules::finish_run(
+                &ringo_cli::state_root(),
+                sched_id,
+                ok,
+                tokens,
+                None,
+                ringo_cli::schedules::now_unix(),
+            );
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ringo"));
+            let _ = ringo_cli::schedules::rearm_timer_if_enabled(&ringo_cli::state_root(), &home, &exe);
+            self.refresh_schedule_deadline();
+        }
         // the side panel's gauges, read again after a turn when the last read is ten minutes old
         // ceiling: a plan used up mid-turn shows at the next turn's end; /usage reads it at once
         if self.limits_at.is_some_and(|at| at.elapsed() > LIMITS_FRESH) && !self.bg.has_plans_in_flight() {
@@ -3814,6 +4183,70 @@ impl App {
 
     /// One line from the input: a command, or a message for an agent.
     fn send(&mut self, line: &str) {
+        if let Some((is_check, due)) = self.schedule_consent_pending.take() {
+            match line.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => {
+                    self.echo(line);
+                    let state = ringo_cli::state_root();
+                    let home = std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .map(PathBuf::from)
+                        .unwrap_or_default();
+                    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ringo"));
+                    let backend = ringo_cli::schedules::TimerBackend::current();
+                    if is_check {
+                        let res = ringo_cli::schedules::with_store_mut(&state, |st| {
+                            st.check_timer_consent = true;
+                            Ok(())
+                        })
+                        .and_then(|()| {
+                            ringo_cli::schedules::sync_os_timer(
+                                backend,
+                                &home,
+                                &exe,
+                                due,
+                                &ringo_cli::schedules::SystemTz,
+                                true,
+                            )
+                        });
+                        match res {
+                            Ok(()) => self.say(format!(
+                                "  check timer armed for 1 minute from now (zero model calls); result goes to {}",
+                                ringo_cli::schedules::check_path(&state).display()
+                            )),
+                            Err(e) => self.say(format!("  could not arm check timer: {e}")),
+                        }
+                    } else {
+                        let res = ringo_cli::schedules::with_store_mut(&state, |st| {
+                            st.closed_timer_consent = true;
+                            st.closed_timer_enabled = true;
+                            Ok(())
+                        })
+                        .and_then(|()| {
+                            ringo_cli::schedules::sync_os_timer(
+                                backend,
+                                &home,
+                                &exe,
+                                due,
+                                &ringo_cli::schedules::SystemTz,
+                                false,
+                            )
+                        });
+                        match res {
+                            Ok(()) => self.say("  closed-Ringo timer enabled."),
+                            Err(e) => self.say(format!("  could not enable closed-Ringo timer: {e}")),
+                        }
+                    }
+                    self.refresh_schedule_deadline();
+                    return;
+                }
+                "n" | "no" => {
+                    self.echo(line);
+                    return self.say("  closed-Ringo timer cancelled; nothing was written.");
+                }
+                _ => {}
+            }
+        }
         // A limit offer is answered by a whole line of `y` or `n`, so a message that merely starts with y or n
         // ("yes, and also...") is never taken as the answer. Any other line drops the offer and runs as usual.
         if let Some((from, to, task)) = self.limit_offer.take() {
@@ -4355,6 +4788,7 @@ impl App {
                     &mut self.s.workspace,
                 )?)
             }
+            Cmd::Schedule(args) => Some(self.handle_schedule_cmd(&args)?),
             Cmd::Dev(DevCmd::Toggle) => {
                 self.s.dev_mode = !self.s.dev_mode;
                 Some(if self.s.dev_mode {
@@ -4564,7 +4998,17 @@ impl App {
     }
 
     /// A paste goes into the input as it is, its lines kept; nothing is sent until Enter.
+    /// When the hidden secret box is open, pasted text goes straight into `secret_input` (never echoed).
     fn paste(&mut self, text: &str) {
+        if self.s.pending().is_some_and(|(_, p)| !p.wants.secrets.is_empty()) && self.input.is_empty() {
+            if self.asked.as_ref().is_some_and(|(_, at)| at.elapsed() < ANSWER_GRACE) {
+                return;
+            }
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            self.secret_input.extend(normalized.chars());
+            self.secret_err = None;
+            return;
+        }
         if self
             .input
             .iter()
@@ -4687,12 +5131,61 @@ impl App {
         let Some((id, p)) = self.s.pending().filter(|_| self.input.is_empty()) else {
             return false;
         };
+        let req_id = p.id.clone();
+        let is_secret = !p.wants.secrets.is_empty();
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && matches!(k.code, KeyCode::Char('c' | 'd')) {
             return false; // Ctrl-C still quits
         }
         if self.asked.as_ref().is_some_and(|(_, at)| at.elapsed() < ANSWER_GRACE) {
             return true; // keys of a word being typed as the request appeared never answer it
+        }
+        if is_secret {
+            let alt = k.modifiers.contains(KeyModifiers::ALT);
+            match k.code {
+                KeyCode::Esc => {
+                    self.clear_secret_input();
+                    if let Err(e) = self.s.decide_secret(id, &req_id, None) {
+                        self.say(format!("  #{id}: {e}"));
+                    }
+                    self.choice = 0;
+                }
+                KeyCode::Enter => {
+                    let mut raw: String = self.secret_input.iter().collect();
+                    self.clear_secret_input();
+                    match ringo_cli::secrets::parse_input(&raw) {
+                        Ok(input) => {
+                            // Zeroize local copy immediately before calling decide_secret.
+                            unsafe {
+                                ringo_cli::secrets::zeroize_bytes(raw.as_bytes_mut());
+                            }
+                            if let Err(e) = self.s.decide_secret(id, &req_id, Some(input)) {
+                                self.say(format!("  #{id}: {e}"));
+                            }
+                            self.choice = 0;
+                        }
+                        Err(e) => {
+                            unsafe {
+                                ringo_cli::secrets::zeroize_bytes(raw.as_bytes_mut());
+                            }
+                            self.secret_err = Some(e);
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(ch) = self.secret_input.last_mut() {
+                        *ch = '\0';
+                    }
+                    self.secret_input.pop();
+                    self.secret_err = None;
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    self.secret_input.push(c);
+                    self.secret_err = None;
+                }
+                _ => {}
+            }
+            return true;
         }
         let choices = self.choices(p);
         let pick = |d: Decision| choices.iter().position(|(c, _)| *c == d);
@@ -4715,7 +5208,7 @@ impl App {
         };
         if let Some(i) = chosen {
             // the job's own lines say what was answered
-            if let Err(e) = self.s.decide(id, choices[i].0) {
+            if let Err(e) = self.s.decide(id, &req_id, choices[i].0) {
                 self.say(format!("  #{id}: {e}"));
             }
             self.choice = 0;
@@ -5950,13 +6443,18 @@ impl App {
         let job = self.s.job(id).ok()?;
         let (who, _) = self.who(job);
         let more = self.s.waiting() - 1;
-        let wants = match p.tool.as_str() {
-            "Bash" => "run a command".to_string(),
-            "WebFetch" => "open a web page".into(),
-            "WebSearch" => "search the web".into(),
-            "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "change a file".into(),
-            tool if tool.starts_with("mcp__") => "use a connector".into(),
-            tool => format!("use {tool}"),
+        let is_secret = !p.wants.secrets.is_empty();
+        let wants = if is_secret {
+            "use a secret once".to_string()
+        } else {
+            match p.tool.as_str() {
+                "Bash" => "run a command".to_string(),
+                "WebFetch" => "open a web page".into(),
+                "WebSearch" => "search the web".into(),
+                "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "change a file".into(),
+                tool if tool.starts_with("mcp__") => "use a connector".into(),
+                tool => format!("use {tool}"),
+            }
         };
         let title = format!(
             " {who} #{id} wants to {wants}{} ",
@@ -5976,6 +6474,23 @@ impl App {
         if !self.input.is_empty() {
             lines.push(Line::styled(
                 "your line is still in the input: send it, or clear it with Esc, to answer",
+                self.theme.dim,
+            ));
+        } else if is_secret {
+            let state = if self.secret_input.is_empty() {
+                "empty"
+            } else {
+                "hidden"
+            };
+            lines.push(Line::styled(
+                format!("value (or op:// / keychain: ref): [{state}]"),
+                self.theme.focus,
+            ));
+            if let Some(err) = &self.secret_err {
+                lines.push(Line::styled(clean(err), self.theme.fail));
+            }
+            lines.push(Line::styled(
+                "Enter submits once · Esc declines (no 'for this session')",
                 self.theme.dim,
             ));
         } else {
@@ -6471,6 +6986,7 @@ pub fn run(start: Start) -> ExitCode {
                 app.toast.as_ref().map(|(_, at)| *at + TOAST),
                 mood_deadline,
                 app.s.next_idle_deadline(),
+                app.next_schedule_deadline(),
                 (!updating).then(|| updated_at + Duration::from_secs(3600)),
             ],
         );
@@ -6549,11 +7065,18 @@ pub fn run(start: Start) -> ExitCode {
             app.start_routed(ask, &route);
             dirty = true;
         }
+        if app
+            .schedule_next_due_unix
+            .is_some_and(|due| ringo_cli::schedules::now_unix() >= due)
+        {
+            dirty |= app.poll_schedules();
+        }
         dirty |= app.dispatch();
         dirty |= app.drain_bg_events();
-        let asking = app.s.pending().map(|(_, p)| p.id.clone());
-        if asking != app.asked.as_ref().map(|(id, _)| id.clone()) {
-            app.asked = asking.map(|id| (id, Instant::now()));
+        let asking = app.s.pending().map(|(jid, p)| (jid, p.id.clone()));
+        if asking != app.asked.as_ref().map(|(k, _)| k.clone()) {
+            app.clear_secret_input();
+            app.asked = asking.map(|k| (k, Instant::now()));
             app.choice = 0;
             dirty = true;
         }
@@ -6703,6 +7226,10 @@ pub fn run(start: Start) -> ExitCode {
             dirty = true; // the spinner and the running clocks
             tick = Instant::now();
         }
+    }
+    app.clear_secret_input();
+    for (_, sched_id, _, _) in app.schedule_queue.drain(..) {
+        let _ = ringo_cli::schedules::release_unstarted_claim(&ringo_cli::state_root(), sched_id);
     }
     app.feed();
     close(&mut terminal);

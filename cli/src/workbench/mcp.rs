@@ -18,6 +18,8 @@ pub struct Offer<'a> {
     pub keep: bool,
     /// Commands run in Ringo's sandbox, and the owner can be asked to let one out.
     pub leave: bool,
+    /// `run --secret NAME: COMMAND` can be put to the owner's hidden box in this interactive shell turn.
+    pub secret: bool,
     /// Agents that take tasks, the one that asks first.
     pub helpers: &'a [String],
     /// What only the one who started the server knows: what its commands may reach, and which of the agent's own tools
@@ -32,6 +34,7 @@ pub fn steps(offer: Offer) -> String {
         run,
         keep,
         leave,
+        secret,
         helpers,
         ..
     } = offer;
@@ -74,6 +77,11 @@ pub fn steps(offer: Offer) -> String {
     }
     if leave {
         out.push_str("run! COMMAND          outside the sandbox, once the owner says yes; also start! and term!\n");
+    }
+    if secret {
+        out.push_str(
+            "run --secret NAME: COMMAND    Ringo asks the owner in a hidden box, runs it itself, and hides the value from output\n",
+        );
     }
     if let [_, others @ ..] = helpers {
         out.push_str(

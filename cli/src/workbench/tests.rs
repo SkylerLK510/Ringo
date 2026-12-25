@@ -780,6 +780,7 @@ fn describe(write: bool, run: bool, note: &str) -> String {
         keep,
         leave,
         note,
+        secret: false,
         helpers: &[],
     })
 }

@@ -361,6 +361,13 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
         takes_args: true,
     },
     CommandHelp {
+        name: "schedule",
+        usage: "/schedule [in|at|every|drop|closed|check ...]",
+        description: "schedule work for later (and with Ringo closed via system timer)",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
         name: "restart",
         usage: "/restart",
         description: "start Ringo again (an update applies), the conversations going on",
@@ -598,6 +605,8 @@ pub enum Cmd {
     Usage,
     /// `/stats`: verified pass rate and priced cost per agent from past `ringo check` receipts.
     Stats,
+    /// `/schedule ...`: list, add, drop, toggle closed-Ringo timer, or check.
+    Schedule(String),
     /// `/restart`: this shell ends and the installed `ringo` takes over the conversations.
     Restart,
     Quit(bool),
@@ -827,6 +836,7 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
             "setup" => Ok(Cmd::Setup),
             "connect" => Ok(Cmd::Connect(tail.into())),
             "env" => Ok(Cmd::Env(tail.into())),
+            "schedule" => Ok(Cmd::Schedule(tail.into())),
             "dev" => match tail {
                 "" => Ok(Cmd::Dev(DevCmd::Toggle)),
                 "log" | "errors" | "status" => Ok(Cmd::Dev(DevCmd::Log)),

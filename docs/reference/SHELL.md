@@ -439,6 +439,7 @@ renamed `resumed.json`, so one conversation is listed once. /restart goes throug
 | `{#N}` inside a task | hands job N's reply (and its change) to the agent; the shell shows exactly what was added |
 | `/diff N`, `/apply N`, `/drop N` | see a copy's change, apply it to your files (uncommitted, onto what is there now), remove the copy |
 | `/restart` | start the installed Ringo in this terminal, the conversations going on (applies an update; see Ringo's own updates) |
+| `/schedule ...` | schedule one-shot or bounded repeating tasks for this folder (`in`, `at`, `every`, `drop`, `closed on\|off`, `check`); never runs in `full` mode, and closed-Ringo editing runs use a detached copy |
 | `/update`, `/update approve` | update the agents found out of date; when a release runs the pipelines, check this Ringo's against it offline, then move them on your approval (see The pipelines' release) |
 | `/show N`, `/kill N` (`claude@3` for a command an agent left in the background), `/copy`, `/backend SPEC`, `/theme NAME`, `/setup`, `/quit` | print a job's log (its last 2,000 lines; the whole stream is in its folder), stop it with everything it started, copy the last answer, set the backend for `/ask` and pipelines, change colours, add an agent, quit |
 

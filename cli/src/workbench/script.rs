@@ -74,6 +74,8 @@ pub enum Step {
         to: String,
     },
     Run(String),
+    /// `run --secret NAME [--why TEXT]: COMMAND`: Ringo runs the command itself and never hands the value to the agent.
+    Secret(crate::secrets::SecretAsk),
     /// A command that goes on while the work does.
     Start(String),
     /// `run!` and `start!`: the same outside Ringo's sandbox, which the owner has to allow.
@@ -148,6 +150,7 @@ impl Step {
         matches!(
             self,
             Self::Run(_)
+                | Self::Secret(_)
                 | Self::Start(_)
                 | Self::Free { .. }
                 | Self::Term { .. }
@@ -174,6 +177,7 @@ impl Step {
             Self::Write { path, .. } => format!("write {path}"),
             Self::Move { from, to } => format!("move {from} {to}"),
             Self::Run(command) => format!("run {command}"),
+            Self::Secret(ask) => format!("run --secret {}: {}", ask.name, ask.command),
             Self::Start(command) => format!("start {command}"),
             Self::Free { command, start: true } => format!("start! {command}"),
             Self::Free { command, start: false } => format!("run! {command}"),
@@ -478,6 +482,9 @@ pub fn parse(script: &str) -> Vec<Step> {
                 other => other,
             },
             Some("run") if matches!(typed.as_str(), "bash" | "sh") => p.command(&line),
+            Some("run") if rest.starts_with("--secret") && rest[8..].starts_with(char::is_whitespace) => {
+                parse_secret_step(&mut p, rest["--secret".len()..].trim())
+            }
             Some("run") => p.command(rest),
             Some("start") => match p.command(rest) {
                 Step::Run(command) => Step::Start(command),
@@ -519,6 +526,61 @@ pub fn parse(script: &str) -> Vec<Step> {
         });
     }
     steps
+}
+
+/// Parse `NAME [--why TEXT]: COMMAND` after `run --secret`, collecting any heredoc body through `p.command` so body
+/// lines can never be interpreted as extra `do` steps.
+fn parse_secret_step(p: &mut Parser<'_>, rest: &str) -> Step {
+    let usage = "write it as: run --secret NAME [--why TEXT]: COMMAND";
+    let (mut quote, mut colon) = (None::<char>, None);
+    let mut chars = rest.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match (quote, c) {
+            (Some(q), _) if q == c => quote = None,
+            (Some(_), '\\') => {
+                chars.next();
+            }
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, ':') => {
+                colon = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(at) = colon else {
+        return Step::Bad(usage.into());
+    };
+    let head = rest[..at].trim();
+    let command_head = rest[at + 1..].trim();
+    if command_head.is_empty() {
+        return Step::Bad(usage.into());
+    }
+    let head_words = words(head);
+    let Some(name) = head_words.first() else {
+        return Step::Bad(usage.into());
+    };
+    if !crate::secrets::valid_secret_name(name) {
+        return Step::Bad(format!(
+            "secret name `{}` must match [A-Za-z_][A-Za-z0-9_]*",
+            crate::parse::short(name, 40)
+        ));
+    }
+    let why = match head_words.get(1).map(String::as_str) {
+        None => None,
+        Some("--why") if head_words.len() >= 3 => Some(head_words[2..].join(" ")),
+        _ => return Step::Bad(usage.into()),
+    };
+    let command = match p.command(command_head) {
+        Step::Run(cmd) => cmd,
+        other => return other,
+    };
+    Step::Secret(crate::secrets::SecretAsk {
+        name: name.clone(),
+        command,
+        why,
+    })
 }
 
 /// `@3 @4`, all of it.
