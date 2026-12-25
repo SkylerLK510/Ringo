@@ -25,6 +25,10 @@ pub(super) struct CommandRequest<'a> {
     /// `sent` is the owner's message exactly as they typed it, with nothing of Ringo's around it: the local worker
     /// may then read the files it names (`--raw-user-prompt`), which it must not do for records or other agents' text.
     pub raw_owner_turn: bool,
+    /// The servers of `/mcp` this turn is given.
+    pub servers: &'a [(String, mcp_list::Server)],
+    /// The API key the turn bills, where the owner chose one (`/billing`).
+    pub key: Option<&'a billing::Key>,
 }
 
 pub(super) struct PreparedCommand {
@@ -418,6 +422,8 @@ impl Session {
             ws_ctx,
             ws_in_prefix,
             raw_owner_turn,
+            servers,
+            key,
         } = request;
         if cli_tools
             && resume.is_none()
@@ -499,6 +505,7 @@ impl Session {
                 // for the API (codex-cli 0.165.0: a new turn in each mode, and a resumed one). The thread's settings
                 // go in thread/start or thread/resume; turn/start follows once the thread's id is known.
                 cmd.arg("app-server");
+                cmd.args(mcp_list::codex_args(servers));
                 // The means to ask another agent here in the middle of the turn, as Claude's turn is given them
                 // (`serve_asks`): one MCP server in Codex's settings, for this run only. The values are TOML, and a
                 // JSON string or list of strings reads as the same TOML.
@@ -642,12 +649,17 @@ impl Session {
                 if !self.web_access {
                     cmd.args(["-c", "web_search=\"disabled\""]);
                 }
+                let login = if key.is_some() { "api" } else { "chatgpt" };
                 cmd.args([
                     "-c",
-                    "forced_login_method=\"chatgpt\"",
+                    &format!("forced_login_method=\"{login}\""),
                     "-c",
                     "model_provider=\"openai\"",
                 ]);
+                if key.is_some() {
+                    // the key stays in this process: neither read from nor written to the login file of the plan
+                    cmd.args(["-c", "cli_auth_credentials_store=\"ephemeral\""]);
+                }
                 // Codex cannot stop to ask here, so the ask tool and its mode instructions go, and analytics (its
                 // upload delays the exit by about 0.33 s). Plugins and apps (documents, browser and computer-use
                 // skills, a computer-use tool that acts outside the sandbox) load only for a task that names a
@@ -768,10 +780,12 @@ impl Session {
                 if judged {
                     hello["params"]["capabilities"] = serde_json::json!({"experimentalApi": true});
                 }
-                input = Some(format!(
-                    "{hello}\n{}\n{thread_req}\n",
-                    serde_json::json!({"method": "initialized"})
-                ));
+                let mut start = format!("{hello}\n{}\n", serde_json::json!({"method": "initialized"}));
+                if let Some(key) = key {
+                    start.push_str(&format!("{}\n", key.codex_login()));
+                }
+                start.push_str(&format!("{thread_req}\n"));
+                input = Some(start);
                 warm_payload = Some(format!("{thread_req}\n"));
                 // The effort goes with every turn, as well as in `-c` above. turn/start takes `effort` ("Override the
                 // reasoning effort for this turn and subsequent turns", codex-cli 0.170.0's schema), and it sticks:
@@ -807,7 +821,7 @@ impl Session {
                 let others = self.turn_peers(agent, write, prompt);
                 let can_ask = !others.is_empty();
                 let mount_ctx = !write && prompt.trim() != "/compact" && self.context_mcp_enabled();
-                let any_mcp = can_ask || mount_ctx || mount_tools_mcp || native_tools.is_some();
+                let any_mcp = can_ask || mount_ctx || mount_tools_mcp || native_tools.is_some() || !servers.is_empty();
                 // a turn that would have run in safe mode, and has Ringo's read-only MCP tool(s) instead
                 let lean_asks = any_mcp && !(self.mode != Mode::Read && (spec.skills || connectors));
                 if self.mode != Mode::Read && (spec.skills || connectors) {
@@ -915,6 +929,19 @@ impl Session {
                     if lean_asks {
                         settings["disableAllHooks"] = true.into();
                         settings["enabledPlugins"] = self.no_plugins(cwd);
+                    } else if spec.skills || connectors {
+                        // Without a terminal Claude Code starts the servers of a project's .mcp.json and asks nobody. Those
+                        // start only with the owner's yes (`/mcp on`), and Ringo gives them to the turn itself.
+                        match mcp_list::suggested_names(cwd) {
+                            Ok(names) => settings["disabledMcpjsonServers"] = names.into(),
+                            Err(why) => {
+                                cmd.arg("--strict-mcp-config");
+                                self.jobs[id - 1].push_log(format!(
+                                    "this turn goes without your connectors, because Ringo cannot tell which servers the \
+                                     project would start: {why}"
+                                ));
+                            }
+                        }
                     }
                     cmd.arg("--settings").arg(settings.to_string());
                 } else if lean_asks {
@@ -936,7 +963,7 @@ impl Session {
                 } else {
                     Vec::new()
                 };
-                let mut mcp_servers = serde_json::Map::new();
+                let mut mcp_servers = mcp_list::claude_config(servers);
                 if can_ask {
                     let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];
                     args.extend(others.iter().map(|a| a.name().to_string()));
@@ -1036,7 +1063,7 @@ impl Session {
                     if self.web_access {
                         tools.extend(["WebSearch", "WebFetch"]);
                     }
-                    if connectors {
+                    if connectors || !servers.is_empty() {
                         tools.push("ToolSearch");
                     }
                     if spec.skills {
@@ -1328,6 +1355,13 @@ impl Session {
                 input = Some(sent.clone());
                 Style::Local
             }
+            Adapter::Acp => {
+                for arg in &spec.args {
+                    cmd.arg(arg.replace("{cwd}", &cwd.to_string_lossy()));
+                }
+                input = Some(format!("{}\n", parse::acp_initialize()));
+                Style::Acp
+            }
             Adapter::Plain => {
                 // The entry's own command line, e.g. grok's documented headless flags (docs.x.ai/build/cli/
                 // headless-scripting; unverified here). Grok's --always-approve runs every tool call unsandboxed
@@ -1359,6 +1393,17 @@ impl Session {
             }
         }
         agent_env(&mut cmd);
+        // for the servers alone, and named in their entries: but the agent's own commands can read them too. An ACP agent
+        // is sent them in the protocol, so it needs none of them itself.
+        if spec.adapter != Adapter::Acp {
+            for (var, value) in mcp_list::variables(servers) {
+                cmd.env(var, value);
+            }
+        }
+        if let Some(key) = key.filter(|_| spec.adapter == Adapter::Claude) {
+            key.give(&mut cmd);
+            cmd.arg("--max-budget-usd").arg(format!("{:.2}", key.left.max(0.01)));
+        }
         if cli_tools {
             let state = self.tool_state(id, agent, write);
             if resume.is_none() {
